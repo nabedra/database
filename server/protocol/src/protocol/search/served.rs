@@ -11,5 +11,5 @@ pub(super) const DROP_COLUMN: bool = false; // J
 pub(super) const ADD_FULL_TEXT: bool = false; // J
 pub(super) const DROP_FULL_TEXT: bool = false; // J
 pub(super) const SEARCH_STATUS: bool = false; // J
-pub(super) const RANK: bool = false; // I
-pub(super) const RANK_MANY: bool = false; // I
+pub(super) const RANK: bool = true; // I
+pub(super) const RANK_MANY: bool = true; // I

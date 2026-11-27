@@ -80,6 +80,8 @@ mod search_ddl;
 mod search_ops;
 #[allow(unused_imports)] // `http.rs` passes the queued path.
 pub(crate) use many::{HttpQueue, QueuedRows};
+#[allow(unused_imports)] // Installed once the search ports have production clients.
+pub(crate) use rank::{RankPorts, Ranker, SearchCatalog};
 
 /// Time a direct request may take at the gateway, forward included.
 pub(crate) const GATEWAY_DEADLINE: Duration = Duration::from_secs(10);
@@ -598,6 +600,8 @@ pub(crate) struct DirectGateway {
     fill: tokio::sync::Mutex<()>,
     stats: GatewayStats,
     deadline: Duration,
+    /// `query.rank*` (`rank`): installed once its search ports exist.
+    ranker: std::sync::OnceLock<Arc<rank::Ranker>>,
 }
 
 impl DirectGateway {
@@ -622,7 +626,16 @@ impl DirectGateway {
             #[cfg(feature = "sim")]
             deadline: crate::oltp_runtime::sim::limits()
                 .map_or(GATEWAY_DEADLINE, |limits| limits.direct_deadline),
+            ranker: std::sync::OnceLock::new(),
         })
+    }
+    /// Installs the ranked-query service; the first one stays.
+    #[allow(dead_code)] // Wired once the search ports have production clients.
+    pub(crate) fn install_ranker(&self, ranker: Arc<rank::Ranker>) {
+        let _ = self.ranker.set(ranker);
+    }
+    fn ranker(&self) -> Option<&Arc<rank::Ranker>> {
+        self.ranker.get()
     }
     /// As `new` with another deadline (tests).
     #[cfg(test)]

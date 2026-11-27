@@ -1472,9 +1472,13 @@ impl Operation {
         Ok(())
     }
     /// As `check_served`, for the queued path, which runs the rows of a
-    /// `*_many` call one by one.
+    /// `*_many` call one by one and never ranks: a ranked query is answered
+    /// by search workers through the gateway only.
     pub fn check_queued(&self, vector: bool) -> Result<(), ProtocolError> {
-        if matches!(self, Self::UpsertMany(_) | Self::DeleteMany(_)) {
+        if matches!(
+            self,
+            Self::UpsertMany(_) | Self::DeleteMany(_) | Self::Rank(_) | Self::RankMany(_)
+        ) {
             return Err(unsupported("the operation needs the direct path"));
         }
         self.check_served(vector)

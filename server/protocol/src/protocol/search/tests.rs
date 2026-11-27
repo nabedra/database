@@ -1575,10 +1575,6 @@ fn vs17_arbitrary_bytes_never_panic() {
 /// cluster feature on or off.
 #[test]
 fn vs00_check_served_refuses_every_search_operation_until_its_owner_flips_it() {
-    let many = rank(|p| {
-        p["batch"] = p["rank"]["rankings"].clone();
-        p["rank"]["rankings"] = json!([]);
-    });
     for (op, payload) in [
         (
             "table.add_column",
@@ -1597,8 +1593,6 @@ fn vs00_check_served_refuses_every_search_operation_until_its_owner_flips_it() {
             json!({"table_id":ID,"column":"body"}),
         ),
         ("table.search_status", json!({"table_id":ID})),
-        ("query.rank", rank(|_| ())),
-        ("query.rank_many", many.clone()),
     ] {
         let operation = parse_op(op, payload).unwrap();
         for vector in [true, false] {
@@ -1610,6 +1604,25 @@ fn vs00_check_served_refuses_every_search_operation_until_its_owner_flips_it() {
                 assert_eq!(error.code, ErrorCode::UnsupportedOperation, "{op}");
                 assert_eq!(error.message, "the operation is not supported yet", "{op}");
             }
+        }
+    }
+}
+
+/// Task I flipped `RANK` and `RANK_MANY`: the gateway serves them, and the
+/// queued path, which cannot rank, still refuses them.
+#[test]
+fn vs00_ranked_queries_are_served_by_the_gateway_and_never_queued() {
+    let many = rank(|p| {
+        p["batch"] = p["rank"]["rankings"].clone();
+        p["rank"]["rankings"] = json!([]);
+    });
+    for (op, payload) in [("query.rank", rank(|_| ())), ("query.rank_many", many)] {
+        let operation = parse_op(op, payload).unwrap();
+        for vector in [true, false] {
+            operation.check_served(vector).unwrap();
+            let error = operation.check_queued(vector).unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsupportedOperation, "{op}");
+            assert_eq!(error.message, "the operation needs the direct path", "{op}");
         }
     }
 }
