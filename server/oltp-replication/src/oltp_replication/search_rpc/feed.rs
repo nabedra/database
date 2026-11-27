@@ -372,10 +372,11 @@ mod tests {
             self.0.clone()
         }
     }
-    /// A worker that hosts no replica.
-    struct Empty(Arc<WorkerSharedResources>);
+    /// A worker that hosts no replica, and remembers what it was asked for.
+    struct Empty(Arc<WorkerSharedResources>, std::sync::Mutex<Vec<GroupIdentity>>);
     impl LocalReplicas for Empty {
-        fn participant(&self, _: &GroupIdentity) -> Option<Arc<ParticipantHandle>> {
+        fn participant(&self, group: &GroupIdentity) -> Option<Arc<ParticipantHandle>> {
+            self.1.lock().unwrap().push(group.clone());
             None
         }
         fn resources(&self) -> &Arc<WorkerSharedResources> {
@@ -407,7 +408,7 @@ mod tests {
             Purpose::SearchFeed,
             group(2),
             Arc::new(Role(role)),
-            Arc::new(Empty(shared.clone())),
+            Arc::new(Empty(shared.clone(), Default::default())),
             CursorLimits::default(),
         )
     }
@@ -465,9 +466,13 @@ mod tests {
     #[tokio::test]
     async fn vs02_not_hosted_on_a_worker_without_the_group() {
         let shared = shared();
-        let endpoint = endpoint(
-            Some(CallerRole::Search(Text::try_from("db").unwrap())),
-            &shared,
+        let local = Arc::new(Empty(shared.clone(), Default::default()));
+        let endpoint = SearchRpcEndpoint::serving(
+            Purpose::SearchFeed,
+            group(2),
+            Arc::new(Role(Some(CallerRole::Search(Text::try_from("db").unwrap())))),
+            local.clone(),
+            CursorLimits::default(),
         );
         let mut other = group(2);
         other.group_format_version = 2;
@@ -493,6 +498,8 @@ mod tests {
                 SearchAnswer::SnapshotOpen(SnapshotOpenReply::NotHosted)
             );
         }
+        // Another group or generation is refused before any replica is read.
+        assert_eq!(*local.1.lock().unwrap(), vec![group(2), group(2)]);
         let page = SearchMethod::SnapshotPage(SnapshotPageRequest {
             group: group(2),
             cursor: Uuid::from_u128(77),
