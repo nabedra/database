@@ -145,11 +145,12 @@ async fn vs09_q21_prefix_bound_of_dropped_the_bound_covers_every_commit() {
             retained = at;
         }
         // A collector at `safe` drops the versions a newer one superseded below
-        // it, and a tombstone below it with its head.
+        // it, and a tombstone below it with its head. Its timestamp may be above
+        // every commit, so that every tombstone goes.
         let safe = if rng.one_in(4) {
             0
         } else {
-            s.clock - rng.below(32) as u64
+            s.clock + 8 - rng.below(40) as u64
         };
         let mut doomed = Vec::new();
         for (key, versions) in &mut log {

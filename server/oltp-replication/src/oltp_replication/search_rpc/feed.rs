@@ -61,9 +61,7 @@ pub(super) async fn handle(
             SearchAnswer::SnapshotOpen(open(endpoint, local, request).await?)
         }
         SearchMethod::SnapshotPage(request) => {
-            let _wire = local
-                .resources()
-                .reserve_scratch(ByteClass::Data, 2 * request.max_bytes as usize)?;
+            let _wire = wire_charge(local, request.max_bytes)?;
             SearchAnswer::SnapshotPage(page(endpoint, request, &mut vectors).await?)
         }
         SearchMethod::SnapshotClose(request) => {
@@ -81,6 +79,20 @@ pub(super) async fn handle(
     )
 }
 
+/// The wire copy of a page of `max_bytes`: at most its rows, vectors and keys
+/// again. The page's bound is checked first, so a request cannot reserve more.
+fn wire_charge(
+    local: &Arc<dyn LocalReplicas>,
+    max_bytes: u32,
+) -> Result<crate::oltp::pool::ScratchLease, ProtocolError> {
+    let max_bytes = max_bytes as usize;
+    if !(64 << 10..=MAX_FIXED_COMMAND_BYTES).contains(&max_bytes) {
+        return Err(invalid());
+    }
+    local
+        .resources()
+        .reserve_scratch(ByteClass::Data, 2 * max_bytes)
+}
 /// The local replica that serves `group` on this endpoint, if any.
 fn hosted(
     endpoint: &SearchRpcEndpoint,
@@ -108,10 +120,7 @@ async fn tail(
         TailFrom::After(position) => FeedFrom::After(position.index),
         TailFrom::Start => FeedFrom::Start,
     };
-    // The wire copy of a page: at most its rows, vectors and keys again.
-    let _wire = local
-        .resources()
-        .reserve_scratch(ByteClass::Data, 2 * request.max_bytes as usize)?;
+    let _wire = wire_charge(local, request.max_bytes)?;
     let page = handle
         .tail_page_local(
             request.routing_epoch,
@@ -519,6 +528,18 @@ mod tests {
             });
             let answer = call(&endpoint, &shared, close).await.unwrap();
             assert_eq!(answer, SearchAnswer::SnapshotClose);
+        }
+        // A page bound out of range is refused before anything is reserved.
+        for max_bytes in [0, 1 << 10, u32::MAX] {
+            let page = SearchMethod::SnapshotPage(SnapshotPageRequest {
+                group: group(2),
+                cursor: Uuid::from_u128(77),
+                after: None,
+                max_items: 8,
+                max_bytes,
+            });
+            let refused = call(&endpoint, &shared, page).await.err().unwrap();
+            assert_eq!(refused.code, ErrorCode::ValidationError, "{max_bytes}");
         }
     }
 

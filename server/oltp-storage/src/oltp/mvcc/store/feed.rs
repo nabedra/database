@@ -699,3 +699,49 @@ fn decode_schema(bytes: &[u8]) -> Result<RowChange, ProtocolError> {
         text,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oltp::mvcc::store::search::TextColumn;
+    use nabedra_oltp_types::types::Text;
+
+    /// A `Schema` item names the served vector columns and the published
+    /// full-text ones, and decodes back; a cut or padded item is damage.
+    #[test]
+    fn vs14_a_schema_item_names_the_served_columns() {
+        let text = |id, serving| TextColumn {
+            id,
+            column: Text::try_from("body").unwrap(),
+            language: Text::try_from("en").unwrap(),
+            serving,
+        };
+        let schema = SearchSchema {
+            epoch: 7,
+            columns: Vec::new(),
+            high: 9,
+            serving: vec![1, 4],
+            text: vec![text(5, true), text(6, false), text(9, true)],
+        };
+        let mut changes = Changes {
+            on: true,
+            items: Vec::new(),
+        };
+        changes.schema(&schema).unwrap();
+        let (head, bytes) = changes.items.split_first_chunk::<13>().unwrap();
+        assert_eq!(head[0], SCHEMA);
+        assert_eq!(u32::from_be_bytes(head[9..].try_into().unwrap()) as usize, bytes.len());
+        let RowChange::Schema { epoch, serving, text } = decode_schema(bytes).unwrap() else {
+            panic!()
+        };
+        assert_eq!((epoch, serving, text), (7, vec![1, 4], vec![5, 9]));
+        assert!(decode_schema(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_schema(&[bytes, &[0]].concat()).is_err());
+        let mut off = Changes {
+            on: false,
+            items: Vec::new(),
+        };
+        off.schema(&schema).unwrap();
+        assert!(off.items.is_empty());
+    }
+}
