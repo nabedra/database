@@ -336,6 +336,10 @@ export class Table<
 
   /** Delete keys in bounded requests. A missing key counts as applied. */
   deleteMany(keys: Iterable<KeyOf<S, K>> | AsyncIterable<KeyOf<S, K>>): Promise<number> {
+    // A string is iterable: it would delete one key per character.
+    if (typeof keys === "string" || keys instanceof String) {
+      return Promise.reject(new ValidationError("Keys must be an iterable of keys, not one string"))
+    }
     return writeMany(this, "table.delete_many", "keys", keys, (key) => {
       const checked = validateKey(key, layoutOf(this).schema, this.key)
       return [checked, checked]
