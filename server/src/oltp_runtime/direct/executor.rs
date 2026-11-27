@@ -1597,6 +1597,9 @@ impl DirectExecutor {
             let MvccKey::Row { primary_key, .. } = &key else {
                 unreachable!("row keys only");
             };
+            // Vector values leave the row for the write's search part.
+            let (new, search) =
+                super::search_write::build(&self.resources, table, new).map_err(failed)?;
             let value = new
                 .as_ref()
                 .map(|row| {
@@ -1645,9 +1648,7 @@ impl DirectExecutor {
                 expected_version: version,
                 value,
                 index,
-                // C1: `Some` (also with no vector) for every row of a table with
-                // search columns; apply refuses `None` there.
-                search: None,
+                search,
             });
         }
         Ok(Some(Computed { writes, result }))
