@@ -60,6 +60,8 @@ pub mod scoped_queue;
 #[doc(hidden)]
 pub mod search;
 #[doc(hidden)]
+pub mod search_image;
+#[doc(hidden)]
 pub mod split_closure;
 #[doc(hidden)]
 pub mod split_usage;

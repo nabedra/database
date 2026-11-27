@@ -47,6 +47,7 @@ pub use damage_tests::{acceptance_o06_storage, acceptance_overlapped_append};
 #[cfg(test)]
 mod damage_scheduler_tests;
 mod retirement;
+mod search_replicas;
 mod supervision;
 pub(crate) use retirement::{ReplicaRetired, ReplicaRetirementPermit};
 #[doc(hidden)]
@@ -554,7 +555,11 @@ impl HostedGroupManager {
                         if matches!(identity.kind, GroupKind::Data { .. }) {
                             group.bind(
                                 Purpose::SearchFeed,
-                                super::search_rpc::feed_endpoint(identity.clone(), roles.clone()),
+                                super::search_rpc::feed_endpoint(
+                                    identity.clone(),
+                                    roles.clone(),
+                                    search_replicas::HostedReplicas::new(self),
+                                ),
                             )?;
                             group.bind(
                                 Purpose::SearchEmbed,
