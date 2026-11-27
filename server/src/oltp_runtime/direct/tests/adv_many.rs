@@ -80,6 +80,7 @@ fn vector_table(table: Uuid) -> TableDescriptor {
 }
 fn install_vector_table(cluster: &Cluster) {
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: vector_table(cluster.table),
         schema_epoch: 1,
         lifecycle_id: cluster.table,

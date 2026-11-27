@@ -172,6 +172,7 @@ impl Measure {
         ));
         let schema = Arc::new(StaticSchema::default());
         schema.insert(DirectTable {
+            search: None,
             descriptor: descriptor(table),
             schema_epoch: 1,
             lifecycle_id: table,

@@ -14,7 +14,7 @@
 use crate::{
     oltp::mvcc::{
         MvccKey,
-        catalog::{CatalogHandle, CatalogRead},
+        catalog::{CatalogHandle, CatalogRead, CatalogSearch},
         index::{IndexDefinition, IndexPage, IndexRecord, IndexRoot},
         store::direct::DirectSchema as GroupSchema,
         store::direct::MAX_DIRECT_INDEX_CHANGES,
@@ -44,6 +44,8 @@ pub(crate) struct DirectTable {
     pub lifecycle_id: Uuid,
     /// Every writable (building or ready) index at `schema_epoch`.
     pub indexes: Vec<IndexDefinition>,
+    /// The table's search columns (`TableRecord::search`), from the same record.
+    pub search: Option<CatalogSearch>,
 }
 
 pub(crate) enum SchemaLookup {
@@ -307,6 +309,7 @@ impl CatalogSchema {
             schema_epoch: table.schema_epoch,
             lifecycle_id: table.lifecycle_id,
             indexes,
+            search: table.search.clone(),
         });
         self.remember((table_id, schema_epoch, group), table.clone());
         Ok(SchemaLookup::Table(table))
