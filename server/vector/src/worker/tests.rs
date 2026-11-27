@@ -1133,3 +1133,47 @@ fn vs02_a_page_out_of_log_order_or_of_an_older_term_takes_nothing() {
     );
     assert!(t.status(R).unwrap().damage.is_some());
 }
+
+/// A table checkpointed once under `/w/t42`, then a crash that keeps only what was synced.
+fn checkpoint_then_crash(columns: Vec<ColumnSpec>) -> (TableIndex, Vec<Damage>) {
+    let fs = FaultFs::new();
+    let dir: (Arc<dyn Fs>, PathBuf) = (Arc::new(fs.clone()), PathBuf::from("/w/t42"));
+    let spec = TableSpec {
+        columns: columns.clone(),
+        ..spec(false)
+    };
+    let mut t = TableIndex::new(spec.clone(), cfg(1_000), Some(dir)).unwrap();
+    install(&mut t, &[], 0);
+    t.checkpoint().unwrap();
+    let dir: (Arc<dyn Fs>, PathBuf) = (Arc::new(fs.crash()), PathBuf::from("/w/t42"));
+    TableIndex::recover(spec, cfg(1_000), dir).unwrap()
+}
+
+#[test]
+fn vs10_the_manifest_rename_survives_a_crash_only_after_its_directory_is_synced() {
+    let columns = vec![ColumnSpec::Dense {
+        id: DENSE,
+        dim: 3,
+        seed: 5,
+    }];
+    let (back, damage) = checkpoint_then_crash(columns.clone());
+    assert!(damage.is_empty(), "{damage:?}");
+    assert_eq!(back.ranges(), vec![R]);
+    // LSM-10: without the directory sync the crash loses the rename, and the range with it.
+    let (back, _) = with_mutant("manifest_without_dir_sync", || {
+        checkpoint_then_crash(columns)
+    });
+    assert!(back.ranges().is_empty());
+}
+
+#[test]
+fn vs10_a_new_checkpoint_directory_survives_a_crash_only_after_its_parents_are_synced() {
+    // No column: only the table's own checkpoint creates `/w/t42`.
+    let (back, damage) = checkpoint_then_crash(Vec::new());
+    assert!(damage.is_empty(), "{damage:?}");
+    assert_eq!(back.ranges(), vec![R]);
+    let (back, _) = with_mutant("checkpoint_dir_without_parent_sync", || {
+        checkpoint_then_crash(Vec::new())
+    });
+    assert!(back.ranges().is_empty());
+}

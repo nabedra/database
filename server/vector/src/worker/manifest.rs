@@ -18,6 +18,7 @@ use std::sync::Arc;
 use crc_fast::CrcAlgorithm;
 use nabedra_rt::fs::{Fs, OpenMode};
 
+use super::mutant::mutant;
 use super::{Column, FeedRow, Range, Service, TableIndex, TableSpec, Version, WorkerConfig};
 use crate::index::Damage;
 use crate::types::{Error, Key, RangeId, Result, Value};
@@ -398,9 +399,14 @@ fn write_file(fs: &dyn Fs, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<(
     file.sync_data()
 }
 
+/// Publishes a manifest by rename. The rename is durable only once the directory that holds it is
+/// synced (LSM-10).
 fn install(fs: &dyn Fs, dir: &Path, manifest: &Manifest) -> io::Result<()> {
     write_file(fs, dir, MANIFEST_TMP, &manifest.encode())?;
     fs.rename(&dir.join(MANIFEST_TMP), &dir.join(MANIFEST))?;
+    if mutant("manifest_without_dir_sync") {
+        return Ok(());
+    }
     fs.sync_dir(dir)
 }
 
@@ -461,12 +467,13 @@ impl TableIndex {
             .max()
             .map_or(0, |n| n.saturating_add(1));
         let io = (|| {
+            // A new directory is durable once every parent it was linked into is synced.
             fs.create_dir_all(&dir)?;
-            for parent in dir
+            let parents = dir
                 .ancestors()
                 .skip(1)
-                .filter(|p| !p.as_os_str().is_empty())
-            {
+                .filter(|p| !p.as_os_str().is_empty());
+            for parent in parents.filter(|_| !mutant("checkpoint_dir_without_parent_sync")) {
                 fs.sync_dir(parent)?;
             }
             write_file(fs.as_ref(), &dir, &rows_name(number), &o.finish())?;
