@@ -39,6 +39,8 @@ mod query;
 use query::schedule::QueryScheduler;
 mod query_metrics;
 #[doc(hidden)]
+pub mod search_put;
+#[doc(hidden)]
 pub mod split;
 pub type ResolveFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ProtocolError>> + Send + 'a>>;
@@ -146,6 +148,8 @@ type MutationGroups = BTreeMap<GroupIdentity, (Arc<ParticipantHandle>, Vec<Prepa
 struct CandidateRow {
     key: Key,
     canonical: CanonicalJson,
+    /// The vectors the row names, for a table with search columns.
+    search: Option<Box<super::vector::RowSearch>>,
     insert: bool,
 }
 impl NativePlanner {
@@ -354,26 +358,31 @@ impl NativePlanner {
                     let change = if let Some(row) = row {
                         let shared = self.catalog.resources().clone();
                         let values = p.values;
-                        let canonical = self
+                        let written = table.clone();
+                        let change = self
                             .cpu(owner.clone(), move || {
-                                let candidate = updated_row(&row, values);
-                                CanonicalJson::from_serializable(
+                                let mut candidate = updated_row(&row, values);
+                                let search = search_put::split(
+                                    &shared,
+                                    written.search.as_ref(),
+                                    &written.descriptor,
+                                    &mut candidate,
+                                )?;
+                                let canonical = CanonicalJson::from_serializable(
                                     &shared,
                                     &candidate,
                                     super::MAX_FIXED_COMMAND_BYTES,
-                                )
+                                )?;
+                                Ok(search_put::change(canonical, search))
                             })
                             .await?;
                         result = serde_json::Value::Bool(true);
-                        Change::Put(canonical)
+                        change
                     } else {
                         result = serde_json::Value::Bool(false);
                         Change::Keep
                     };
-                    let new_index_row = match &change {
-                        Change::Put(c) => Some(c.clone()),
-                        _ => None,
-                    };
+                    let new_index_row = change.value().cloned();
                     let mut indexes = self
                         .index_changes(
                             pin,
@@ -455,18 +464,25 @@ impl NativePlanner {
             let mut pending_participant: Option<Arc<ParticipantHandle>> = None;
             let mut pending_bytes = 4096usize;
             for (row, insert) in rows {
-                let column = table.descriptor.key.clone();
                 let shared = self.catalog.resources().clone();
-                let (key, key_order, canonical) = self
+                let written = table.clone();
+                let (key, key_order, canonical, search) = self
                     .cpu(owner.clone(), move || {
-                        let key = primary_key_of(&column, &row);
+                        let mut row = row;
+                        let key = primary_key_of(&written.descriptor.key, &row);
                         let order = key_sort(&key);
+                        let search = search_put::split(
+                            &shared,
+                            written.search.as_ref(),
+                            &written.descriptor,
+                            &mut row,
+                        )?;
                         let canonical = CanonicalJson::from_serializable(
                             &shared,
                             &row,
                             super::MAX_FIXED_COMMAND_BYTES,
                         )?;
-                        Ok((key, order, canonical))
+                        Ok((key, order, canonical, search))
                     })
                     .await?;
                 if !seen.insert(key_order) {
@@ -509,6 +525,7 @@ impl NativePlanner {
                 pending.push(CandidateRow {
                     key,
                     canonical,
+                    search,
                     insert,
                 });
                 pending_participant = Some(participant);
@@ -1073,7 +1090,7 @@ impl NativePlanner {
                 primary_key: candidate.key.clone(),
             },
             expected_version: expected,
-            change: Change::Put(candidate.canonical.clone()),
+            change: search_put::change(candidate.canonical.clone(), candidate.search.clone()),
         });
         writes.append(&mut indexes);
         Ok(())
