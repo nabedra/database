@@ -290,6 +290,11 @@ pub(super) fn fence(
     tx.put_serialized(CONFIG, &config)?;
     if first {
         feed::start(tx, position)?;
+    } else if let Some(schema) = &config.search {
+        // The served columns reach a worker in log order (E, contract-w2 2.7).
+        let mut changes = Changes::new(&config);
+        changes.schema(schema)?;
+        changes.flush(tx, position)?;
     }
     reply(
         tx,
