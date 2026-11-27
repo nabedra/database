@@ -221,6 +221,16 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(str(error), '1 rows were applied and their embeddings can still be pending')
             self.assertEqual(type(error.__cause__), cause or type(None))
 
+    @unittest.skip('VEC-BUG-sdk-delete-many-string')
+    def test_vs60_delete_many_refuses_one_string_key_as_its_iterable(self):
+        # A str is iterable: delete_many('doc7') would delete the keys 'd', 'o', 'c' and '7'.
+        # contains_any refuses a bare string for the same reason.
+        self.server.descriptor = {'id': TABLE_ID, 'name': 'users', 'schema': {'id': 'utf8', 'note': 'utf8'},
+                                  'key': 'id', 'format': 'parquet'}
+        with self.assertRaises(ValidationError):
+            self.table().delete_many('doc7')
+        self.assertEqual(self.server.chunks, [])
+
 
 if __name__ == '__main__':
     unittest.main()

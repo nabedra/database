@@ -208,6 +208,15 @@ test("VS15 duplicate delete keys stop at the chunk boundary", async (t) => {
   assert.ok(error.cause instanceof ValidationError)
 })
 
+// A string is iterable: deleteMany("doc7") would delete the keys "d", "o", "c" and "7".
+test("VS60 deleteMany refuses one string key as its iterable", { skip: "VEC-BUG-sdk-delete-many-string" }, async (t) => {
+  const server = await setUp(t)
+  server.descriptor.schema.id = "utf8"
+  const table = await server.table()
+  await assert.rejects(table.deleteMany("doc7"), ValidationError)
+  assert.deepEqual(server.sizes(), [])
+})
+
 function embedded(server) {
   server.descriptor.schema.vec = { type: "vector", dim: 2 }
   server.descriptor.embed = { vec: { source: "note", model: "m" } }
