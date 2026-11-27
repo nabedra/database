@@ -1,0 +1,17 @@
+id = "VEC-BUG-get-omits-vectors"
+title = "A get of a row on a range with search columns answers the row without its vector columns"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G10"]
+scenarios = ["VS16", "VS18"]
+found_by = "review"
+found_date = "2026-11-27"
+lowest_regression = "server/src/oltp_runtime/direct/tests/search_range.rs::vs18_a_get_of_a_search_row_answers_its_vectors"
+seed = "unknown"
+why_not_caught = "Until task X no product write stored a vector as an 'x' record, so every vector a read met was still inside the row JSON."
+invariant_added = "table.get of a search row answers the stored row with every vector column (RowMode::Stored), its values read from the 'x' records the row version references. The direct get reads only the row JSON (LatestRead::Value); the queued get (planner row_on) and query.collect do the same. The regression is ignored and fails today: the answer lacks \"v\"."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "oltp-vector lead (read path: direct executor get, planner get and scans; fx-oltp-direct owns the executor)"
+expires = "2026-12-27"

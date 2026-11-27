@@ -225,10 +225,13 @@ async fn vs16_a_search_table_survives_a_native_backup_and_restore_with_its_colum
 }
 
 /// C1 duty (review-C2 (5)): a queued row put of a search range is a `PutRow`.
-/// The planner still builds `Change::Put`, which apply refuses there, so no
-/// queued write of a search table can land once its range has columns. Today
-/// it also waits for the Catalog to publish the fence's epoch (task J), which
-/// this test does not model: both must land before it passes.
+/// The planner builds it from the table record's `CatalogSearch` (task X,
+/// `planner/search_put.rs`; its apply is tested in
+/// `store/direct/tests/search/write_path.rs`). A table created here has no
+/// `CatalogSearch` yet (`catalog.rs` `create_writes`, TODO(J)), so the planner
+/// still sends a plain `Put`, which apply refuses there (Conflict at prepare,
+/// `w3/x/t1-queued.log`). It also waits for the Catalog to publish the fence's
+/// epoch (task J), which this test does not model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "VEC-BUG-queued-put-row"]
 async fn vs15_a_queued_row_write_of_a_fenced_search_range_is_applied() {
