@@ -73,6 +73,8 @@ pub use handle::{
     ParticipantReplyProof, RemoteParticipant, ScheduledReadFuture, VerifiedParticipantResolution,
     VerifiedParticipantSeal,
 };
+#[doc(hidden)]
+pub use handle::search as search_leader;
 const CONFIG: &[u8] = b"mvcc/config/v1";
 const HEAD: u8 = b'h';
 const VALUE: u8 = b'v';

@@ -38,6 +38,8 @@ pub type ScheduledReadFuture<'a> = std::pin::Pin<
     >,
 >;
 mod direct;
+/// Task F: the search barrier and leader memory (contract-w2 2.8).
+pub mod search;
 mod timestamp_point;
 pub use direct::LatestRead;
 pub use timestamp_point::PointEvidenceRead;
