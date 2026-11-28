@@ -673,6 +673,19 @@ async fn vs01_vs02_a_reader_on_the_real_feed_holds_every_acknowledged_write_at_a
     cluster.writes(&mut model, &mut rng, 12).await;
     let through = model.acks.last().unwrap().0;
     cluster.purge(voter, through).await;
+    // Records after the purged ones: the chain has a hole, not just an end
+    // (mutant `purge_serves_shorter_page` would serve past the hole).
+    for key in 0..3 {
+        let vector = [3.0f32, key as f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let value = serde_json::json!({ "id": key, "after_purge": true });
+        cluster.commit(&mut model, key, Some((value, vector))).await;
+    }
+    let last = model.acks.last().unwrap().0;
+    watchdog(|| async {
+        let applied = cluster.voters[voter].consensus.applied_index().unwrap_or(0);
+        (applied >= last).then_some(())
+    })
+    .await;
     let sent = cluster.tail(&reader, voter, reader.pos, 8).await;
     assert!(
         matches!(sent.reply, TailReply::SnapshotRequired { .. }),

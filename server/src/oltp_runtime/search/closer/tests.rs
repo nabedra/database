@@ -1190,10 +1190,13 @@ impl Cluster {
 /// restore or a restart in the same process could not open it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vs04_the_closer_ends_with_its_owner_and_holds_nothing_after() {
-    struct Holding(Arc<WorkerSharedResources>, Arc<Stamped>);
+    struct Holding {
+        _shared: Arc<WorkerSharedResources>,
+        stamps: Arc<Stamped>,
+    }
     impl DirectTimestampSource for Holding {
         fn allocate_direct(&self, count: u64) -> ConsensusFuture<'_, DirectTimestampRange> {
-            self.1.allocate_direct(count)
+            self.stamps.allocate_direct(count)
         }
     }
     let dir = Dir(std::env::temp_dir().join(format!("f-closer-{}", nabedra_rt::ids::uuid_v4())));
@@ -1217,7 +1220,11 @@ async fn vs04_the_closer_ends_with_its_owner_and_holds_nothing_after() {
         catalog: None,
     });
     let stamps = Stamped::new(&Arc::new(AtomicU64::new(0)));
-    let running = start(&shared, services, Arc::new(Holding(shared.clone(), stamps))).unwrap();
+    let holding = Holding {
+        _shared: shared.clone(),
+        stamps,
+    };
+    let running = start(&shared, services, Arc::new(holding)).unwrap();
     assert!(SearchLeader::of(worker).is_some());
     drop(pool);
     let weak = Arc::downgrade(&shared);
