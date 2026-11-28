@@ -274,8 +274,34 @@ fn full() -> KeySpan {
     }
 }
 
+async fn publish_search_column(pool: &OltpPool, group: Uuid) {
+    let pool = pool.clone();
+    nabedra_rt::task::spawn_blocking(move || {
+        let store = pool.kv_store();
+        let snapshot = store.snapshot();
+        let scope = [&[0x40][..], group.as_bytes()].concat();
+        let generation = snapshot
+            .get(&[&scope[..], b"a"].concat())
+            .unwrap()
+            .unwrap();
+        let key = [&scope[..], b"s", &generation, b"mvcc/config/v1"].concat();
+        let raw = snapshot.get(&key).unwrap().unwrap();
+        let mut config: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        config["search"]["serving"] = serde_json::json!([1]);
+        let mut batch = nabedra_kv::WriteBatch::new();
+        batch.put(&key, &serde_json::to_vec(&config).unwrap());
+        store
+            .submit(batch, nabedra_kv::Durability::Sync, Box::new(()))
+            .unwrap()
+            .wait()
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 impl Cluster {
-    /// A fenced search range on three voters, every one an elector.
+    /// A serving search range on three voters, every one an elector.
     async fn new() -> Self {
         let dir =
             Dir(std::env::temp_dir().join(format!("f-search-{}", nabedra_rt::ids::uuid_v4())));
@@ -469,7 +495,7 @@ impl Cluster {
                 },
             ))
             .await;
-        let (_, fenced) = cluster
+        let (position, fenced) = cluster
             .until(ParticipantCommand::SearchFence(SearchFence {
                 authority: cluster.authority,
                 table_id: table,
@@ -493,6 +519,18 @@ impl Cluster {
             panic!("{fenced:?}")
         };
         cluster.direct_epoch = direct.epoch;
+        // J owns publication of the fence's serving columns. Seed the same
+        // published schema on every replica after the Raft fence applies.
+        for voter in &cluster.voters {
+            voter
+                .consensus
+                .raft
+                .wait(Some(Duration::from_secs(10)))
+                .applied_index_at_least(Some(position.index), "search fence applied")
+                .await
+                .unwrap();
+            publish_search_column(&voter.pool, cluster.group.group_id).await;
+        }
         cluster
     }
 
@@ -571,6 +609,14 @@ impl Cluster {
         voter: usize,
         method: SearchMethod,
     ) -> Result<(SearchAnswer, Vec<u8>), ProtocolError> {
+        self.call_with_deadline(voter, method, 5_000).await
+    }
+    async fn call_with_deadline(
+        &self,
+        voter: usize,
+        method: SearchMethod,
+        deadline_ms: u32,
+    ) -> Result<(SearchAnswer, Vec<u8>), ProtocolError> {
         let shared = &self.voters[voter].shared;
         let call = CallId {
             process: Uuid::from_u128(7),
@@ -579,7 +625,7 @@ impl Cluster {
         let header = SearchHeader {
             version: SEARCH_VERSION,
             call,
-            deadline_ms: 5_000,
+            deadline_ms,
             method,
         };
         let body = serde_json::to_vec(&header).unwrap();
@@ -893,6 +939,76 @@ async fn vs01_a_barrier_after_an_ack_covers_it_across_a_leader_change() {
     cluster.shutdown().await;
 }
 
+/// A quorum can commit while the leader's state machine is paused. The
+/// barrier must wait before reading Status and include any resolution in
+/// its final position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs01_vs03_a_lagging_leader_waits_then_resolves_open_intents() {
+    let cluster = Cluster::new().await;
+    let committed = cluster.prepare(1).await;
+    cluster.prepare(2).await;
+    cluster.decide(committed, Some(30));
+    let leader = cluster.leader().await;
+    let voter = &cluster.voters[leader];
+    let applied = voter
+        .consensus
+        .ensure_linearizable()
+        .await
+        .unwrap()
+        .applied
+        .index;
+    let resume = voter.consensus.state.pause_apply_for_test();
+    let mut write = Box::pin(cluster.write());
+    // Drive the proposal until another voter has durably applied it.
+    let committed_index = tokio::select! {
+        index = watchdog(|| async {
+            cluster.voters[(leader + 1) % 3]
+                .consensus.applied_index().filter(|index| *index > applied)
+        }) => index,
+        _ = &mut write => panic!("the paused leader applied the proposal"),
+    };
+    assert!(voter.consensus.applied_index().unwrap() < committed_index);
+    assert_eq!(cluster.row(leader, 1).await, None);
+    let mut range = cluster.range();
+    range.columns = vec![1];
+    let request = SearchMethod::Barrier(BarrierRequest {
+        table_id: cluster.table,
+        ranges: vec![range],
+    });
+
+    // A Status lookup while apply is paused is observable and cannot block.
+    cluster.status.down.store(true, Ordering::SeqCst);
+    let (SearchAnswer::Barrier(reply), _) =
+        cluster
+            .call_with_deadline(leader, request.clone(), 500)
+            .await
+            .unwrap()
+    else {
+        panic!("expected a barrier reply");
+    };
+    assert_eq!(reply.ranges, vec![BarrierAnswer::Unavailable]);
+    assert!(
+        cluster.status.sources.lock().unwrap().is_empty(),
+        "settled before apply"
+    );
+    assert!(voter.consensus.applied_index().unwrap() < committed_index);
+
+    resume.send(()).unwrap();
+    assert_eq!(write.await.index, committed_index);
+    cluster.status.down.store(false, Ordering::SeqCst);
+    let SearchAnswer::Barrier(reply) = cluster.call(leader, request).await.unwrap() else {
+        panic!("expected a barrier reply");
+    };
+    let answer = at(&reply.ranges[0]);
+    assert!(
+        answer.index > committed_index,
+        "the answer must include the resolution"
+    );
+    assert_eq!(cluster.row(leader, 1).await.as_deref(), Some(r#"{"id":1}"#));
+    assert_eq!(cluster.row(leader, 2).await, None);
+    cluster.shutdown().await;
+}
+
 /// VS03: an `insert_many` batch whose coordinator died after Status decided
 /// it: the leader resolves it before it answers, so a worker that reaches the
 /// answer sees the row. An undecided batch is not waited for, and Status
@@ -951,7 +1067,7 @@ async fn vs11_barrier_requests_are_checked_before_any_read() {
     let mut stranger = cluster.range();
     stranger.group.group_id = nabedra_rt::ids::uuid_v4();
     let mut columns = cluster.range();
-    columns.columns = vec![1];
+    columns.columns = vec![2];
     let ask = |ranges| {
         SearchMethod::Barrier(BarrierRequest {
             table_id: cluster.table,

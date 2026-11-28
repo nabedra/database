@@ -6,14 +6,16 @@
 //! `FinishInstall`, `AnswerBarrier`; `snapshot/SearchSnapshot.tla` `Forget`).
 //!
 //! Real: Raft, apply and the change records, the log purge after a Raft
-//! snapshot, the range image, a leader change, a lagging voter, a missing
+//! snapshot, the range image, a leader change, a lagging follower, a missing
 //! `'x'` record and the quarantine it causes. Modelled: the network between
 //! the worker and the voters, which duplicates, reorders, loses and pipelines
 //! pages as the test script says, and the worker, which keeps the newest
 //! version per key by `(key, commit_ts)` (the rules W's index keeps).
 //!
 //! The oracle: after the worker reaches a barrier's answer, its live rows,
-//! vector bytes included, equal the rows of every acknowledged write.
+//! vector bytes included, equal the rows of every acknowledged write. The feed
+//! workload writes directly and creates no intents. The sibling VS01/VS03 test
+//! pauses leader apply and checks the barrier with open intents.
 use super::*;
 use crate::{
     oltp::mvcc::{
