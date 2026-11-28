@@ -289,3 +289,89 @@ async fn vs18_queued_get_point_query_and_scan_read_the_pinned_vectors() {
         }
     }
 }
+
+/// rv-x2: a change of the source text removes the embedding from the new
+/// version only. A read at the embedding's cut still answers it, and a
+/// read at the new cut answers no stale vector, on get, point query and scan.
+#[tokio::test]
+async fn rv_x2_a_changed_source_drops_the_embedding_only_from_the_new_version() {
+    let mut s = S::new().await;
+    let dense = VectorChange {
+        column: PLAIN,
+        value: Some(VectorValue::new(s.f.shared(), VectorKind::Dense, &[0, 0, 128, 63, 0, 0, 0, 64]).unwrap()),
+    };
+    let row = json!({"id":1,"body":"a cat","tag":"first"});
+    let write = s.write(1, None, Some(row.clone()), vec![dense]);
+    assert_eq!(s.direct(10, write).await, applied(10));
+    let embedded = VectorValue::new(s.f.shared(), VectorKind::Dense, &[0, 0, 64, 64, 0, 0, 128, 64]).unwrap();
+    let set = SetVector {
+        value: embedded,
+        ..s.set_vector(1, 10, 10, 12)
+    };
+    assert_eq!(s.embed(set).await, SearchReply::Set { commit_ts: ts(12) });
+    let mut changed = row.clone();
+    changed["body"] = json!("a dog");
+    let write = s.write(1, Some(12), Some(changed.clone()), Vec::new());
+    assert_eq!(s.direct(13, write).await, applied(13));
+    assert!(!s.at(1, 13).await.vectors.contains_key(&EMBEDDED));
+
+    let (catalog, planner) = planner(&s).await;
+    let get = Operation::Get(KeyPayload {
+        table_id: s.f.table,
+        key: Key::Int64(1),
+    });
+    let query = |filter| {
+        Operation::Collect(QueryPayload {
+            table_id: s.f.table,
+            query: Query {
+                select: None,
+                filter,
+                order_by: None,
+                limit: None,
+            },
+        })
+    };
+    for (at, mut want) in [(12, row), (13, changed)] {
+        let pin = catalog.snapshot(ts(at), s.f.authority).unwrap();
+        want["v"] = json!(Vector::Dense(vec![1.0, 2.0]));
+        want["s"] = Value::Null;
+        want["m"] = Value::Null;
+        if at == 12 {
+            want["e"] = json!(Vector::Dense(vec![3.0, 4.0]));
+        }
+        let point = query(Some(Predicate::Comparison(Comparison {
+            op: ComparisonOp::Eq,
+            column: "id".to_owned(),
+            value: Scalar::Int64(1),
+        })));
+        for (op, want) in [
+            (get.clone(), want.clone()),
+            (point, json!([want.clone()])),
+            (query(None), json!([want])),
+        ] {
+            let request = RequestBinding {
+                run_id: s.f.authority.run_id,
+                request_id: nabedra_rt::ids::uuid_v4(),
+                digest: digest(1),
+                accepted_context: digest(2),
+            };
+            let owner = Arc::new(s.f.shared().reserve_scratch(ByteClass::Data, 1 << 20).unwrap());
+            let txn = TxnId {
+                request_id: request.request_id,
+                attempt: 0,
+            };
+            let PlannedOperation::Read(result) = planner
+                .plan(op, &pin, txn, request, owner, None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected a planned read")
+            };
+            assert_eq!(
+                serde_json::from_slice::<Value>(result.as_slice()).unwrap(),
+                want,
+                "cut {at}"
+            );
+        }
+    }
+}

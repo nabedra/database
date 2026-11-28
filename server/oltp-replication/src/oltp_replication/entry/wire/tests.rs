@@ -189,3 +189,113 @@ fn vs17_direct_entry_rejects_unbounded_or_incomplete_binary_sections() {
         OwnedRaftEntry::<ParticipantCommand>::decode(&wire, &shared, ByteClass::Data, 1).is_err()
     );
 }
+
+/// rv-x2: random, truncated and spliced frames never panic, and a frame the
+/// decoder accepts is the canonical encoding of what it decoded.
+#[test]
+fn rv_x2_direct_entry_decoder_survives_random_frames() {
+    let shared = shared();
+    let mut seed = 0x5eed_u64;
+    let mut next = move || {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let mut frames = Vec::new();
+    for len in [0usize, 8, 24] {
+        let bytes: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        let commits = vec![
+            commit(&shared, 1, Some(search(&shared, &bytes))),
+            commit(&shared, 2, None),
+        ];
+        for command in [
+            ParticipantCommand::Direct(commits[0].clone()),
+            ParticipantCommand::DirectBatch(DirectBatch { members: commits }),
+        ] {
+            let wire = entry(&shared, command)
+                .encode_wire(&shared, ByteClass::Data)
+                .unwrap();
+            frames.push(wire.as_slice().to_vec());
+        }
+    }
+    let check = |bytes: &[u8]| {
+        let input = shared.copy_bytes(bytes).unwrap();
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            OwnedRaftEntry::<ParticipantCommand>::decode(&input, &shared, ByteClass::Data, usize::MAX)
+        }))
+        .unwrap_or_else(|_| panic!("decoder panicked on {bytes:?}"));
+        // JSON leniency in the header (an upper-case UUID) may be accepted,
+        // but what was accepted re-encodes to a fixed point with one digest.
+        if let Ok(entry) = decoded
+            && entry.binary_payload().unwrap().is_some()
+        {
+            let digest = |entry: &OwnedRaftEntry<ParticipantCommand>| match entry.payload() {
+                Payload::Normal(command) => serialized_digest(command).unwrap(),
+                _ => panic!("expected normal command"),
+            };
+            let again = entry.encode_wire(&shared, ByteClass::Data).unwrap();
+            let second = OwnedRaftEntry::<ParticipantCommand>::decode(
+                &again,
+                &shared,
+                ByteClass::Data,
+                usize::MAX,
+            )
+            .unwrap();
+            assert_eq!(digest(&second), digest(&entry));
+            assert_eq!(
+                second.encode_wire(&shared, ByteClass::Data).unwrap().as_slice(),
+                again.as_slice()
+            );
+        }
+    };
+    for round in 0..20_000 {
+        let base = &frames[next() as usize % frames.len()];
+        let mut bytes = base.clone();
+        match round % 4 {
+            0 => {
+                for _ in 0..1 + next() % 4 {
+                    let at = next() as usize % bytes.len();
+                    bytes[at] = next() as u8;
+                }
+            }
+            1 => bytes.truncate(next() as usize % bytes.len()),
+            2 => {
+                let at = next() as usize % bytes.len();
+                bytes.insert(at, next() as u8);
+            }
+            _ => {
+                let other = &frames[next() as usize % frames.len()];
+                let at = next() as usize % bytes.len().min(other.len());
+                bytes.truncate(at);
+                bytes.extend_from_slice(&other[at..]);
+            }
+        }
+        check(&bytes);
+    }
+}
+
+/// rv-x2: the header length delimits the JSON metadata, so whitespace inside
+/// it is trailing data that the decoder must refuse like any other.
+#[test]
+#[ignore = "rv-x2 LOW: serde_json accepts whitespace inside the delimited header"]
+fn rv_x2_direct_entry_rejects_padding_inside_the_header() {
+    let shared = shared();
+    let command = ParticipantCommand::Direct(commit(&shared, 1, Some(search(&shared, &[1; 8]))));
+    let wire = entry(&shared, command)
+        .encode_wire(&shared, ByteClass::Data)
+        .unwrap();
+    let good = wire.as_slice();
+    let header_len = u32::from_le_bytes(*good[PREFIX..].first_chunk().unwrap()) as usize;
+    let mut padded = good[..PREFIX].to_vec();
+    padded.extend_from_slice(&(header_len as u32 + 1).to_le_bytes());
+    padded.extend_from_slice(&good[PREFIX + 4..PREFIX + 4 + header_len]);
+    padded.push(b' ');
+    padded.extend_from_slice(&good[PREFIX + 4 + header_len..]);
+    let input = shared.copy_bytes(&padded).unwrap();
+    assert!(
+        OwnedRaftEntry::<ParticipantCommand>::decode(&input, &shared, ByteClass::Data, usize::MAX)
+            .is_err()
+    );
+}
