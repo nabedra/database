@@ -765,6 +765,69 @@ async fn vs08_a_frozen_source_answers_while_its_split_is_unpublished() {
     assert_eq!(at(plain.barrier(1, &[1]).await), plain.model.applied());
 }
 
+#[derive(Default)]
+struct StuckServices {
+    settling: AtomicBool,
+    reading_catalog: AtomicBool,
+}
+
+impl SearchServices for StuckServices {
+    fn settle<'a>(
+        &'a self,
+        _: &'a ParticipantHandle,
+        _: Authority,
+        _: TxnId,
+        _: ManifestRef,
+    ) -> ParticipantFuture<'a, ()> {
+        self.settling.store(true, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+
+    fn moved<'a>(
+        &'a self,
+        _: &'a GroupIdentity,
+        _: Authority,
+        _: u64,
+    ) -> ParticipantFuture<'a, Option<u64>> {
+        self.reading_catalog.store(true, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn vs03_vs08_a_stuck_status_or_catalog_read_obeys_the_barrier_deadline() {
+    for frozen in [false, true] {
+        let range = Range::new().await;
+        if frozen {
+            let split = nabedra_rt::ids::uuid_v4();
+            let reply = range
+                .model
+                .apply(ParticipantCommand::SplitFreeze {
+                    authority: range.authority,
+                    children: Box::new(range.bindings(split, 40)),
+                })
+                .await;
+            assert!(matches!(reply, ParticipantReply::SplitSourceFrozen(_)));
+        } else {
+            range.prepare(1).await;
+        }
+
+        let services = StuckServices::default();
+        let deadline = nabedra_rt::time::now() + Duration::from_millis(200);
+        let barrier = range
+            .handle
+            .search_barrier(1, &[1], Confirm::ReadIndex, &services, deadline);
+        let reply = nabedra_rt::time::timeout(Duration::from_secs(2), barrier)
+            .await
+            .expect("barrier stayed blocked after its deadline")
+            .unwrap();
+        assert_eq!(reply, SearchBarrier::Unavailable);
+        assert!(nabedra_rt::time::now() >= deadline);
+        assert_eq!(services.reading_catalog.load(Ordering::SeqCst), frozen);
+        assert_eq!(services.settling.load(Ordering::SeqCst), !frozen);
+    }
+}
+
 impl Range {
     fn bindings(&self, split_id: Uuid, cut: u64) -> [SplitBinding; 2] {
         let txn = TxnId {

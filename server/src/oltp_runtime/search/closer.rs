@@ -219,6 +219,7 @@ impl Closer {
     }
     /// One tick: the ranges it closed, or `None` once the worker is gone.
     pub(crate) async fn tick(&mut self) -> Option<usize> {
+        let deadline = nabedra_rt::time::now() + TICK;
         let resources = self.resources.upgrade()?;
         let wanted = self.leader.wanted((self.clock)());
         // A range closes only while it has interest; otherwise nothing is
@@ -226,9 +227,13 @@ impl Closer {
         if wanted.is_empty() {
             return Some(0);
         }
-        match self.timestamps.allocate_direct(1).await {
-            Ok(range) => self.stamps.fetched(range.first(), (self.clock)()),
-            Err(error) => tracing::debug!(code = ?error.code, "closer timestamp fetch failed"),
+        match nabedra_rt::time::timeout_at(deadline, self.timestamps.allocate_direct(1)).await {
+            Ok(Ok(range)) => self.stamps.fetched(range.first(), (self.clock)()),
+            Ok(Err(error)) => tracing::debug!(code = ?error.code, "closer timestamp fetch failed"),
+            Err(_) => {
+                tracing::debug!("closer timestamp fetch timed out");
+                return Some(0);
+            }
         }
         let Some((ts, unix_ms)) = self.stamps.ripe((self.clock)()) else {
             return Some(0);
@@ -238,7 +243,7 @@ impl Closer {
             .filter(|handle| wanted.contains(&handle.identity().group_id));
         let leader = &self.leader;
         let closed = futures_util::future::join_all(
-            ranges.map(|handle| async move { close(leader, &handle, ts, unix_ms).await }),
+            ranges.map(|handle| async move { close(leader, &handle, ts, unix_ms, deadline).await }),
         )
         .await;
         Some(closed.into_iter().filter(|closed| *closed).count())
@@ -252,6 +257,7 @@ async fn close(
     handle: &ParticipantHandle,
     ts: CommitTs,
     unix_ms: u64,
+    deadline: tokio::time::Instant,
 ) -> bool {
     let group = handle.identity().group_id;
     if leader.floor(group).is_some_and(|(floor, _)| floor >= ts) {
@@ -264,7 +270,9 @@ async fn close(
         return false;
     }
     let proposed = async {
-        let epochs = handle.direct_epochs().await?;
+        let epochs = nabedra_rt::time::timeout_at(deadline, handle.direct_epochs())
+            .await
+            .map_err(|_| unknown("closed epoch read timed out"))??;
         let command = OwnedCommand::new_owned(
             ParticipantCommand::Closed(Closed {
                 authority: epochs.authority,

@@ -140,8 +140,7 @@ impl ParticipantHandle {
                 Confirm::Lease => consensus.lease_read_position().await,
             }
         };
-        let wait = deadline.saturating_duration_since(nabedra_rt::time::now());
-        let Ok(Ok(captured)) = nabedra_rt::time::timeout(wait, confirmed).await else {
+        let Ok(Ok(captured)) = nabedra_rt::time::timeout_at(deadline, confirmed).await else {
             return Ok(not_leader());
         };
         // A follower may have applied, and fed a worker, up to the committed
@@ -174,13 +173,17 @@ impl ParticipantHandle {
         }
         // A frozen source serves only while its split is unpublished.
         if state.source {
-            match services
-                .moved(&self.identity, state.authority, state.routing_epoch)
-                .await
+            match nabedra_rt::time::timeout_at(
+                deadline,
+                services.moved(&self.identity, state.authority, state.routing_epoch),
+            )
+            .await
             {
-                Ok(None) => {}
-                Ok(Some(routing_epoch)) => return Ok(SearchBarrier::StaleRoute { routing_epoch }),
-                Err(_) => return Ok(SearchBarrier::Unavailable),
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(routing_epoch))) => {
+                    return Ok(SearchBarrier::StaleRoute { routing_epoch });
+                }
+                _ => return Ok(SearchBarrier::Unavailable),
             }
         }
         // Every committed intent at or below the answer is resolved first
@@ -195,10 +198,14 @@ impl ParticipantHandle {
                     continue;
                 }
                 if nabedra_rt::time::now() >= deadline
-                    || services
-                        .settle(self, state.authority, txn, manifest)
-                        .await
-                        .is_err()
+                    || !matches!(
+                        nabedra_rt::time::timeout_at(
+                            deadline,
+                            services.settle(self, state.authority, txn, manifest),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    )
                 {
                     return Ok(SearchBarrier::Unavailable);
                 }

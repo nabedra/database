@@ -1324,6 +1324,27 @@ impl DirectTimestampSource for StuckTimestamps {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs04_a_stuck_timestamp_allocation_obeys_the_tick_deadline() {
+    let cluster = Cluster::new().await;
+    let leader = cluster.leader().await;
+    let mut closer = cluster.closer(leader);
+    let stamps = Arc::new(StuckTimestamps::default());
+    closer.timestamps = stamps.clone();
+    cluster.interest(leader, cluster.now() + 5_000).await;
+
+    let before = nabedra_rt::time::now();
+    let ticked = nabedra_rt::time::timeout(TICK * 3, closer.tick())
+        .await
+        .expect("closer stayed blocked after its tick deadline");
+    assert_eq!(ticked, Some(0));
+    assert!(nabedra_rt::time::now() >= before + TICK);
+    nabedra_rt::time::timeout(TICK, stamps.0.notified())
+        .await
+        .expect("closer requested a timestamp");
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs04_direct_switch_stop_ends_the_closer_and_refuses_barriers() {
     use crate::oltp_replication::authority::control::PublishedControlRoutes;
     use crate::oltp_runtime::{search::LeaderTasks, worker_runtime::direct_capability::DirectSwitch};
