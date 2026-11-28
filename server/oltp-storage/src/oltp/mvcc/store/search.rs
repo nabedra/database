@@ -274,21 +274,13 @@ pub(super) fn fence(
     };
     let first = config.search.is_none();
     let last = command.columns.last().map_or(0, |column| column.id);
-    // TODO(J): validate and store `command.text` (contract-w2 2.7, DB-9). INT2
-    // stand-in until J's dc672ca4 merges (revert this hunk then): `serving`,
-    // published vector columns of this fence, is stored; `text` stays empty.
-    if !command
-        .serving
-        .iter()
-        .all(|id| command.columns.iter().any(|column| column.id == *id))
-    {
-        return rejected(tx, Fault::InvalidBinding);
-    }
+    // TODO(J): validate and store `command.serving` and `command.text`
+    // (contract-w2 2.7, DB-9); S stores both empty.
     config.search = Some(SearchSchema {
         epoch: command.epoch,
         columns: command.columns.clone(),
         high: last.max(high),
-        serving: command.serving.clone(),
+        serving: Vec::new(),
         text: Vec::new(),
     });
     config.direct_schema = Some(direct);
