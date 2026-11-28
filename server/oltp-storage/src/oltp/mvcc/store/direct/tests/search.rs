@@ -20,6 +20,8 @@ mod copies;
 mod crash;
 mod embed;
 mod feed;
+mod image;
+mod tail;
 
 /// A dense vector, an embedded dense vector, a sparse and a multi-vector column.
 const PLAIN: ColumnId = 1;
@@ -507,6 +509,7 @@ fn seen(entries: &[EntryChanges]) -> Vec<Seen> {
                     all.push((entry.at.index, *key, commit_ts.get(), row));
                 }
                 RowChange::Closed { ts, .. } => all.push((entry.at.index, i64::MIN, ts.get(), None)),
+                RowChange::Schema { epoch, .. } => all.push((entry.at.index, i64::MAX, *epoch, None)),
                 other => panic!("{other:?}"),
             }
         }

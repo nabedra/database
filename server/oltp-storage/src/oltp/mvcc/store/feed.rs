@@ -1,28 +1,34 @@
 //! Per-entry change records (`plans/oltp-vector.md`, section 3, DB-5).
 //!
-//! Apply writes one record per log entry that changed a row or closed a
-//! timestamp, in the entry's own batch: what it did, after rejections, replays
-//! and resolves. A rejected entry's batch is discarded, so it leaves none. The
-//! feed is a function of these records only, never of the current rows.
+//! Apply writes one record per log entry that changed a row, closed a
+//! timestamp or fenced the search columns, in the entry's own batch: what it
+//! did, after rejections, replays and resolves. A rejected entry's batch is
+//! discarded, so it leaves none. The feed is a function of these records only,
+//! never of the current rows: a delete is a change like a write, also of a key
+//! the reader never saw, and so is a rewrite of an unchanged row (OD-2).
 //!
 //! Records belong to one replica, like its log: they live outside the state
 //! generation, no snapshot carries them, and the log's purge deletes them with
 //! its entries (`GroupTransaction::purge_changes`). Each record names the index
 //! of the record before it, and the replicated state names the last one. So a
 //! reader sees every gap, whatever purge, snapshot or upgrade caused it.
-use super::{row::RowImage, *};
+use super::{row::RowImage, search::SearchSchema, *};
 use crate::oltp::{
-    mvcc::CanonicalJson,
+    mvcc::{CanonicalJson, vector::ColumnId},
     pool::{ByteClass, GroupRead, ScratchLease},
 };
 
 /// The index of the last entry with a record, or the one the feed starts after.
 const LAST: &[u8] = b"mvcc/changes/v1";
+/// The index the record chain of this range starts after (`start`).
+const START: &[u8] = b"mvcc/changes/start/v1";
 const FORMAT: u8 = 1;
 const HEADER: usize = 1 + 8 + 8 + 8;
 const PUT: u8 = 1;
 const DELETE: u8 = 2;
 const CLOSED: u8 = 3;
+/// `epoch u64 ‖ n u16 ‖ serving ‖ n u16 ‖ text`, ids as u16, big endian.
+const SCHEMA: u8 = 4;
 
 /// What one entry did, collected while it applies.
 pub(super) struct Changes {
@@ -47,12 +53,34 @@ impl Changes {
         if logical.first() != Some(&1) {
             return Ok(());
         }
-        self.push(if live { PUT } else { DELETE }, commit_ts, logical)
+        self.push(if live { PUT } else { DELETE }, commit_ts.get(), logical)
     }
     pub(super) fn closed(&mut self, ts: CommitTs, unix_ms: u64) -> Result<(), ProtocolError> {
-        self.push(CLOSED, ts, &unix_ms.to_be_bytes())
+        self.push(CLOSED, ts.get(), &unix_ms.to_be_bytes())
     }
-    fn push(&mut self, kind: u8, ts: CommitTs, bytes: &[u8]) -> Result<(), ProtocolError> {
+    /// The columns a fence left served, so a worker learns them in log order
+    /// (contract-w2 2.7). Only published full-text columns are named.
+    pub(super) fn schema(&mut self, schema: &SearchSchema) -> Result<(), ProtocolError> {
+        let text: Vec<ColumnId> = schema
+            .text
+            .iter()
+            .filter(|column| column.serving)
+            .map(|column| column.id)
+            .collect();
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve(12 + 2 * (schema.serving.len() + text.len()))
+            .map_err(|_| invalid())?;
+        bytes.extend_from_slice(&schema.epoch.to_be_bytes());
+        for ids in [&schema.serving, &text] {
+            let count = u16::try_from(ids.len()).map_err(|_| invalid())?;
+            bytes.extend_from_slice(&count.to_be_bytes());
+            ids.iter()
+                .for_each(|id| bytes.extend_from_slice(&id.to_be_bytes()));
+        }
+        self.push(SCHEMA, 0, &bytes)
+    }
+    fn push(&mut self, kind: u8, ts: u64, bytes: &[u8]) -> Result<(), ProtocolError> {
         if !self.on {
             return Ok(());
         }
@@ -61,7 +89,7 @@ impl Changes {
             .try_reserve(bytes.len() + 13)
             .map_err(|_| invalid())?;
         self.items.push(kind);
-        self.items.extend_from_slice(&ts.get().to_be_bytes());
+        self.items.extend_from_slice(&ts.to_be_bytes());
         self.items.extend_from_slice(&length.to_be_bytes());
         self.items.extend_from_slice(bytes);
         Ok(())
@@ -92,7 +120,8 @@ pub(super) fn start(
     tx: &mut GroupTransaction<'_>,
     position: AppliedPosition,
 ) -> Result<(), ProtocolError> {
-    tx.put_serialized(LAST, &position.index)
+    tx.put_serialized(LAST, &position.index)?;
+    tx.put_serialized(START, &position.index)
 }
 
 /// One change in log order.
@@ -108,6 +137,12 @@ pub enum RowChange {
     Closed {
         ts: CommitTs,
         unix_ms: u64,
+    },
+    /// A search fence: the published vector and full-text columns.
+    Schema {
+        epoch: u64,
+        serving: Vec<ColumnId>,
+        text: Vec<ColumnId>,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,12 +167,37 @@ pub enum ChangePage {
         through: AppliedPosition,
     },
     /// A record after the requested index, or a row or vector it names, is gone:
-    /// the reader installs a range snapshot.
-    Gone { applied: AppliedPosition },
+    /// the reader installs a range snapshot at or after `purged_through`.
+    Gone {
+        applied: AppliedPosition,
+        purged_through: u64,
+    },
     /// This replica has not applied the requested index yet.
     Behind { applied: AppliedPosition },
     /// The range has no search columns.
     Inactive,
+    /// The range's routing epoch is not the reader's.
+    StaleRoute { routing_epoch: u64 },
+    /// Value damage (L6): nothing is served until repair or reinstall.
+    Quarantined,
+}
+/// Where a tail starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedFrom {
+    /// After this log index.
+    After(u64),
+    /// After the index the range's record chain starts after: a split child.
+    Start,
+}
+/// A page of the search feed, with what a reader needs to place it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TailPage {
+    pub page: ChangePage,
+    /// The index the range's record chain starts after (`FeedFrom::Start`).
+    pub start: u64,
+    /// The cut of a split that froze this range.
+    pub frozen_at: Option<AppliedPosition>,
 }
 impl OwnedPayload for ChangePage {
     fn heap_bytes(&self) -> Result<usize, ProtocolError> {
@@ -148,8 +208,13 @@ impl OwnedPayload for ChangePage {
         for entry in entries {
             bytes += entry.changes.capacity() * std::mem::size_of::<RowChange>();
             for change in &entry.changes {
-                let RowChange::Row { key, row, .. } = change else {
-                    continue;
+                let (key, row) = match change {
+                    RowChange::Row { key, row, .. } => (key, row),
+                    RowChange::Schema { serving, text, .. } => {
+                        bytes += 2 * (serving.capacity() + text.capacity());
+                        continue;
+                    }
+                    RowChange::Closed { .. } => continue,
                 };
                 bytes = bytes.checked_add(key.heap_bytes()).ok_or_else(invalid)?;
                 if let Some(row) = row {
@@ -177,9 +242,19 @@ impl OwnedPayload for ChangePage {
     }
     fn fields_attached(&self) -> bool {
         self.rows().all(|row| {
-            row.value.is_charged()
-                && row.search.as_ref().is_none_or(|search| search.is_charged())
+            row.value.is_charged() && row.search.as_ref().is_none_or(|search| search.is_charged())
         })
+    }
+}
+impl OwnedPayload for TailPage {
+    fn heap_bytes(&self) -> Result<usize, ProtocolError> {
+        self.page.heap_bytes()
+    }
+    fn attach_fields(&self, owner: Arc<ScratchLease>) -> Result<(), ProtocolError> {
+        self.page.attach_fields(owner)
+    }
+    fn fields_attached(&self) -> bool {
+        self.page.fields_attached()
     }
 }
 impl ChangePage {
@@ -193,7 +268,7 @@ impl ChangePage {
             .flat_map(|entry| &entry.changes)
             .filter_map(|change| match change {
                 RowChange::Row { row, .. } => row.as_ref(),
-                RowChange::Closed { .. } => None,
+                RowChange::Closed { .. } | RowChange::Schema { .. } => None,
             })
     }
 }
@@ -208,6 +283,56 @@ impl ParticipantMachine {
         max_entries: u16,
         max_bytes: usize,
     ) -> Result<OwnedCommand<ChangePage>, ProtocolError> {
+        self.feed_read(
+            None,
+            FeedFrom::After(after),
+            max_entries,
+            max_bytes,
+            |page| page.page,
+        )
+        .await
+    }
+    /// The search feed's page (SearchLatest `SendPage`): `change_page` that
+    /// also checks the reader's routing epoch, refuses a quarantined range and
+    /// says where the record chain starts and whether a split froze the range.
+    pub async fn tail_page(
+        &self,
+        routing_epoch: u64,
+        from: FeedFrom,
+        max_entries: u16,
+        max_bytes: usize,
+    ) -> Result<OwnedCommand<TailPage>, ProtocolError> {
+        let page = self
+            .feed_read(Some(routing_epoch), from, max_entries, max_bytes, |page| {
+                page
+            })
+            .await;
+        if page.is_err() && self.quarantined() {
+            return self.tail_quarantined();
+        }
+        page
+    }
+    fn quarantined(&self) -> bool {
+        self.store
+            .pool()
+            .is_group_quarantined(self.store.identity().group_id)
+    }
+    fn tail_quarantined(&self) -> Result<OwnedCommand<TailPage>, ProtocolError> {
+        let page = TailPage {
+            page: ChangePage::Quarantined,
+            start: 0,
+            frozen_at: None,
+        };
+        OwnedCommand::new_owned(page, self.store.resources(), ByteClass::Data)
+    }
+    async fn feed_read<D: OwnedPayload>(
+        &self,
+        routing_epoch: Option<u64>,
+        from: FeedFrom,
+        max_entries: u16,
+        max_bytes: usize,
+        map: impl FnOnce(TailPage) -> D + Send + 'static,
+    ) -> Result<OwnedCommand<D>, ProtocolError> {
         if max_entries == 0
             || max_entries > 1024
             || !(64 << 10..=super::super::MAX_FIXED_COMMAND_BYTES).contains(&max_bytes)
@@ -222,6 +347,7 @@ impl ParticipantMachine {
                 .await?,
         );
         let store = self.store.clone();
+        let quarantined = routing_epoch.is_some() && self.quarantined();
         let result = self
             .store
             .read_owned(
@@ -235,8 +361,22 @@ impl ParticipantMachine {
                     let applied = store
                         .applied_position_in(view)?
                         .ok_or_else(recovery_unknown)?;
-                    let page = read_page(view, applied, after, max_entries, max_bytes, &owner)?;
-                    OwnedCommand::new_with_owner(page, owner)
+                    let read = Read {
+                        routing_epoch,
+                        from,
+                        max_entries,
+                        max_bytes,
+                    };
+                    let page = if quarantined {
+                        TailPage {
+                            page: ChangePage::Quarantined,
+                            start: 0,
+                            frozen_at: None,
+                        }
+                    } else {
+                        read_page(view, applied, read, &owner)?
+                    };
+                    OwnedCommand::new_with_owner(map(page), owner)
                 },
             )
             .await;
@@ -260,50 +400,104 @@ impl ParticipantHandle {
             .change_page(after, max_entries, max_bytes)
             .await
     }
+    /// `ParticipantMachine::tail_page` on a local replica, without a barrier.
+    pub async fn tail_page_local(
+        &self,
+        routing_epoch: u64,
+        from: FeedFrom,
+        max_entries: u16,
+        max_bytes: usize,
+    ) -> Result<OwnedCommand<TailPage>, ProtocolError> {
+        if self.remote.is_some() {
+            return Err(invalid());
+        }
+        self.local_machine()
+            .tail_page(routing_epoch, from, max_entries, max_bytes)
+            .await
+    }
 }
 
+struct Read {
+    routing_epoch: Option<u64>,
+    from: FeedFrom,
+    max_entries: u16,
+    max_bytes: usize,
+}
 fn read_page(
     view: &mut GroupRead<'_>,
     applied: AppliedPosition,
-    after: u64,
-    max_entries: u16,
-    max_bytes: usize,
+    read: Read,
     owner: &Arc<ScratchLease>,
-) -> Result<ChangePage, ProtocolError> {
+) -> Result<TailPage, ProtocolError> {
     let raw = view.pinned(CONFIG)?.ok_or_else(invalid)?;
     if raw.len() > METADATA_BYTES {
         return Err(recovery_unknown());
     }
     let config: Config = serde_json::from_slice(&raw).map_err(|_| recovery_unknown())?;
+    let frozen_at = config
+        .split_source
+        .as_ref()
+        .map(|source| source.statement.frozen_at);
+    let mut out = TailPage {
+        page: ChangePage::Inactive,
+        start: 0,
+        frozen_at,
+    };
+    if read
+        .routing_epoch
+        .is_some_and(|epoch| epoch != config.routing_epoch)
+    {
+        out.page = ChangePage::StaleRoute {
+            routing_epoch: config.routing_epoch,
+        };
+        return Ok(out);
+    }
     if config.search.is_none() {
-        return Ok(ChangePage::Inactive);
+        return Ok(out);
     }
-    let last: u64 = view
-        .pinned(LAST)?
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .ok_or_else(recovery_unknown)?;
+    let number = |view: &mut GroupRead<'_>, key| -> Result<u64, ProtocolError> {
+        view.pinned(key)?
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .ok_or_else(recovery_unknown)
+    };
+    let last = number(view, LAST)?;
+    out.start = number(view, START)?;
+    let after = match read.from {
+        FeedFrom::After(after) => after,
+        FeedFrom::Start => out.start,
+    };
     if after > applied.index {
-        return Ok(ChangePage::Behind { applied });
+        out.page = ChangePage::Behind { applied };
+        return Ok(out);
     }
-    let gone = || Ok(ChangePage::Gone { applied });
+    let gone = |mut out: TailPage, purged_through: u64| {
+        out.page = ChangePage::Gone {
+            applied,
+            purged_through,
+        };
+        Ok(out)
+    };
     let config = &config;
     let mut entries: Vec<EntryChanges> = Vec::new();
-    let mut budget = max_bytes;
+    let mut budget = read.max_bytes;
     let mut reached = after;
     while reached < last {
         let Some(next) = reached.checked_add(1) else {
             return Err(recovery_unknown());
         };
         let Some((index, raw)) = view.change_from(next)? else {
-            return gone();
+            return gone(out, last);
         };
         let entry = Entry::decode(index, &raw)?;
-        if entry.previous > reached || index > last {
-            return gone();
+        if index > last {
+            return gone(out, last);
+        }
+        if entry.previous > reached {
+            return gone(out, entry.previous);
         }
         // A page ends before an entry that does not fit.
         let Some(changes) = entry.read(view, config, &mut budget, owner)? else {
-            return gone();
+            return gone(out, index);
         };
         let Some(changes) = changes else {
             if entries.is_empty() {
@@ -319,7 +513,7 @@ fn read_page(
             changes,
         });
         reached = index;
-        if entries.len() == usize::from(max_entries) {
+        if entries.len() == usize::from(read.max_entries) {
             break;
         }
     }
@@ -327,8 +521,13 @@ fn read_page(
         Some(entry) if reached < last => entry.at,
         _ => applied,
     };
-    owner.shrink_unused((max_bytes - budget).saturating_add(192 << 10).min(owner.bytes()))?;
-    Ok(ChangePage::Changes { entries, through })
+    owner.shrink_unused(
+        (read.max_bytes - budget)
+            .saturating_add(192 << 10)
+            .min(owner.bytes()),
+    )?;
+    out.page = ChangePage::Changes { entries, through };
+    Ok(out)
 }
 
 struct Entry<'a> {
@@ -342,9 +541,8 @@ impl<'a> Entry<'a> {
             .split_first_chunk::<HEADER>()
             .filter(|(header, _)| header[0] == FORMAT)
             .ok_or_else(recovery_unknown)?;
-        let number = |at: usize| {
-            u64::from_be_bytes(header[at..at + 8].try_into().expect("fixed header"))
-        };
+        let number =
+            |at: usize| u64::from_be_bytes(header[at..at + 8].try_into().expect("fixed header"));
         Ok(Self {
             at: AppliedPosition {
                 term: number(1),
@@ -369,9 +567,11 @@ impl<'a> Entry<'a> {
         let mut changes = Vec::new();
         let mut items = self.items;
         while !items.is_empty() {
-            let (head, rest) = items.split_first_chunk::<13>().ok_or_else(recovery_unknown)?;
-            let ts = u64::from_be_bytes(head[1..9].try_into().expect("fixed item"));
-            let ts = CommitTs::new(ts).map_err(|_| recovery_unknown())?;
+            let (head, rest) = items
+                .split_first_chunk::<13>()
+                .ok_or_else(recovery_unknown)?;
+            let raw_ts = u64::from_be_bytes(head[1..9].try_into().expect("fixed item"));
+            let ts = || CommitTs::new(raw_ts).map_err(|_| recovery_unknown());
             let length = u32::from_be_bytes(head[9..].try_into().expect("fixed item"));
             let (bytes, rest) = rest
                 .split_at_checked(length as usize)
@@ -381,14 +581,15 @@ impl<'a> Entry<'a> {
                 return Ok(Some(None));
             };
             left = cost;
+            changes.try_reserve(1).map_err(|_| invalid())?;
             changes.push(match head[0] {
                 CLOSED => RowChange::Closed {
-                    ts,
-                    unix_ms: u64::from_be_bytes(
-                        bytes.try_into().map_err(|_| recovery_unknown())?,
-                    ),
+                    ts: ts()?,
+                    unix_ms: u64::from_be_bytes(bytes.try_into().map_err(|_| recovery_unknown())?),
                 },
+                SCHEMA => decode_schema(bytes)?,
                 PUT | DELETE => {
+                    let ts = ts()?;
                     let Some(raw) = row::exact(view, bytes, ts)? else {
                         return Ok(None);
                     };
@@ -432,5 +633,115 @@ impl<'a> Entry<'a> {
         }
         *budget = left;
         Ok(Some(Some(changes)))
+    }
+}
+/// The wall clock of the `Closed` entry that set floor `ts`, from the newest
+/// records, at most 64 back. 0 when they do not hold it (a split child, an
+/// installed snapshot): a floor of unknown age reads as an old one.
+pub(super) fn floor_unix_ms(view: &mut GroupRead<'_>, ts: CommitTs) -> Result<u64, ProtocolError> {
+    let Some(mut index) = view
+        .pinned(LAST)?
+        .and_then(|raw| serde_json::from_slice::<u64>(&raw).ok())
+    else {
+        return Ok(0);
+    };
+    for _ in 0..64 {
+        let Some((found, raw)) = view.change_from(index)? else {
+            break;
+        };
+        if found != index {
+            break;
+        }
+        let entry = Entry::decode(index, &raw)?;
+        let mut items = entry.items;
+        while let Some((head, rest)) = items.split_first_chunk::<13>() {
+            let length = u32::from_be_bytes(head[9..].try_into().expect("fixed item"));
+            let (bytes, rest) = rest
+                .split_at_checked(length as usize)
+                .ok_or_else(recovery_unknown)?;
+            items = rest;
+            if head[0] == CLOSED && head[1..9] == ts.get().to_be_bytes() {
+                return Ok(u64::from_be_bytes(
+                    bytes.try_into().map_err(|_| recovery_unknown())?,
+                ));
+            }
+        }
+        if entry.previous >= index {
+            break;
+        }
+        index = entry.previous;
+    }
+    Ok(0)
+}
+fn decode_schema(bytes: &[u8]) -> Result<RowChange, ProtocolError> {
+    let (epoch, mut rest) = bytes
+        .split_first_chunk::<8>()
+        .ok_or_else(recovery_unknown)?;
+    let mut ids = || -> Result<Vec<ColumnId>, ProtocolError> {
+        let (count, tail) = rest.split_first_chunk::<2>().ok_or_else(recovery_unknown)?;
+        let (list, tail) = tail
+            .split_at_checked(2 * usize::from(u16::from_be_bytes(*count)))
+            .ok_or_else(recovery_unknown)?;
+        rest = tail;
+        Ok(list
+            .chunks_exact(2)
+            .map(|id| u16::from_be_bytes([id[0], id[1]]))
+            .collect())
+    };
+    let serving = ids()?;
+    let text = ids()?;
+    if !rest.is_empty() {
+        return Err(recovery_unknown());
+    }
+    Ok(RowChange::Schema {
+        epoch: u64::from_be_bytes(*epoch),
+        serving,
+        text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oltp::mvcc::store::search::TextColumn;
+    use nabedra_oltp_types::types::Text;
+
+    /// A `Schema` item names the served vector columns and the published
+    /// full-text ones, and decodes back; a cut or padded item is damage.
+    #[test]
+    fn vs14_a_schema_item_names_the_served_columns() {
+        let text = |id, serving| TextColumn {
+            id,
+            column: Text::try_from("body").unwrap(),
+            language: Text::try_from("en").unwrap(),
+            serving,
+        };
+        let schema = SearchSchema {
+            epoch: 7,
+            columns: Vec::new(),
+            high: 9,
+            serving: vec![1, 4],
+            text: vec![text(5, true), text(6, false), text(9, true)],
+        };
+        let mut changes = Changes {
+            on: true,
+            items: Vec::new(),
+        };
+        changes.schema(&schema).unwrap();
+        let (head, bytes) = changes.items.split_first_chunk::<13>().unwrap();
+        assert_eq!(head[0], SCHEMA);
+        assert_eq!(u32::from_be_bytes(head[9..].try_into().unwrap()) as usize, bytes.len());
+        let RowChange::Schema { epoch, serving, text } = decode_schema(bytes).unwrap() else {
+            panic!()
+        };
+        assert_eq!((epoch, serving, text), (7, vec![1, 4], vec![5, 9]));
+        assert!(decode_schema(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_schema(&[bytes, &[0]].concat()).is_err());
+        let mut off = Changes {
+            on: false,
+            items: Vec::new(),
+        };
+        off.schema(&schema).unwrap();
+        assert!(off.items.is_empty());
     }
 }

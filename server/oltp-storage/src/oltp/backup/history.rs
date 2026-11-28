@@ -794,6 +794,10 @@ impl Chain {
                     return Err(invalid());
                 }
                 group.searched = true;
+                // The columns the restore checks every vector against are part
+                // of what the group's root binds.
+                group.root =
+                    serialized_digest(&(b"nabedra/history-search/v1", group.root, schema))?;
             }
             HistoryFrame::EndGroup {
                 group_id,

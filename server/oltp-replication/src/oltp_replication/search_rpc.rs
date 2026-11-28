@@ -15,11 +15,19 @@
 //! [`SearchReplyFrame`] (the reply); section 1 carries vector bytes, referenced
 //! by [`VecRef`] (Q9).
 use crate::{
-    oltp::mvcc::{
-        MvccKey,
-        catalog::{CatalogSearchColumn, ShardRoute},
-        store::{KeySpan, row::Columns, search::SearchSchema},
-        vector::VectorKind,
+    oltp::{
+        mvcc::{
+            MvccKey,
+            catalog::{CatalogSearchColumn, ShardRoute},
+            store::{
+                KeySpan, ParticipantHandle,
+                row::Columns,
+                search::SearchSchema,
+                search_image::{CursorLimits, ImageCursors},
+            },
+            vector::VectorKind,
+        },
+        pool::WorkerSharedResources,
     },
     oltp_replication::multiplex::{
         AuthenticatedSession, ChargedReply, ChargedSections, Endpoint, EndpointFuture, Purpose,
@@ -985,6 +993,14 @@ impl RoleCheck for NoSearchRoles {
         None
     }
 }
+/// The replicas this worker hosts, as the handlers of an endpoint find them
+/// (E, F, K). The manager implements it over its routes; tests use fakes.
+pub trait LocalReplicas: Send + Sync + 'static {
+    /// A local, running replica of `group`, if this worker hosts one.
+    fn participant(&self, group: &GroupIdentity) -> Option<Arc<ParticipantHandle>>;
+    /// The worker's memory, which replies are charged to.
+    fn resources(&self) -> &Arc<WorkerSharedResources>;
+}
 
 // ---- endpoints ----
 
@@ -996,6 +1012,10 @@ pub struct SearchRpcEndpoint {
     purpose: Purpose,
     group: GroupIdentity,
     roles: Arc<dyn RoleCheck>,
+    /// `None`: an endpoint without replicas, which serves nothing.
+    local: Option<Arc<dyn LocalReplicas>>,
+    /// The search image cursors of this group's voter (E).
+    images: ImageCursors,
 }
 impl SearchRpcEndpoint {
     pub fn new(purpose: Purpose, group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<Self> {
@@ -1003,6 +1023,24 @@ impl SearchRpcEndpoint {
             purpose,
             group,
             roles,
+            local: None,
+            images: ImageCursors::default(),
+        })
+    }
+    /// An endpoint whose handlers serve from this worker's replicas.
+    pub fn serving(
+        purpose: Purpose,
+        group: GroupIdentity,
+        roles: Arc<dyn RoleCheck>,
+        local: Arc<dyn LocalReplicas>,
+        limits: CursorLimits,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            purpose,
+            group,
+            roles,
+            local: Some(local),
+            images: ImageCursors::new(limits),
         })
     }
     pub fn group(&self) -> &GroupIdentity {
@@ -1110,8 +1148,12 @@ impl Endpoint for SearchRpcEndpoint {
     }
 }
 /// The SearchFeed endpoint of a Data group (E, F).
-pub fn feed_endpoint(group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<SearchRpcEndpoint> {
-    SearchRpcEndpoint::new(Purpose::SearchFeed, group, roles)
+pub fn feed_endpoint(
+    group: GroupIdentity,
+    roles: Arc<dyn RoleCheck>,
+    local: Arc<dyn LocalReplicas>,
+) -> Arc<SearchRpcEndpoint> {
+    SearchRpcEndpoint::serving(Purpose::SearchFeed, group, roles, local, CursorLimits::default())
 }
 /// The SearchFeed endpoint of a Catalog group (J: `Routes`).
 pub fn routes_endpoint(group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<SearchRpcEndpoint> {
