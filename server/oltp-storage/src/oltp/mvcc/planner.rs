@@ -41,6 +41,8 @@ mod query_metrics;
 #[doc(hidden)]
 pub mod search_put;
 #[doc(hidden)]
+pub mod search_read;
+#[doc(hidden)]
 pub mod split;
 pub type ResolveFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ProtocolError>> + Send + 'a>>;
@@ -292,7 +294,9 @@ impl NativePlanner {
         }
         if let Operation::Get(payload) = operation {
             let (participant, _) = self.route(pin, id, &payload.key, point).await?;
-            let (_, row) = self.row_on(pin, id, &payload.key, &participant).await?;
+            let (_, row) = self
+                .visible_row_on(pin, table, &payload.key, &participant)
+                .await?;
             let shared = self.catalog.resources().clone();
             return Ok(PlannedOperation::Read(
                 self.cpu(owner.clone(), move || match row {
