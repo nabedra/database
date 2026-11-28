@@ -237,9 +237,10 @@ pub enum SearchAnswer {
 
 // ---- wire vectors (2.7) and row images ----
 
-/// Bytes `[offset, offset + len)` of section 1. Dense `dim × f32 LE`, sparse
-/// indices `n × u32 LE` and weights `n × f32 LE` as two refs, multi
-/// `n × dim × f32 LE`; values as written, never normalized.
+/// Bytes `[offset, offset + len)` of section 1. A feed vector uses one ref:
+/// dense `dim × f32 LE`, sparse `n × u32 LE` indices followed by
+/// `n × f32 LE` weights, or multi `n × dim × f32 LE`. The values are as
+/// written, without normalization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VecRef {

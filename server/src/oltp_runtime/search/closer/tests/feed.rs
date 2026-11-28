@@ -15,7 +15,8 @@
 //! The oracle: after the worker reaches a barrier's answer, its live rows,
 //! vector bytes included, equal the rows of every acknowledged write. The feed
 //! workload writes directly and creates no intents. The sibling VS01/VS03 test
-//! pauses leader apply and checks the barrier with open intents.
+//! pauses leader apply and checks the barrier with open intents. The test
+//! output prints `NABEDRA_SEARCH_TEST_SEED` for replay.
 use super::*;
 use crate::{
     oltp::mvcc::{
@@ -40,6 +41,22 @@ fn live(rows: &BTreeMap<i64, Row>) -> Live {
                 .map(|(value, vector)| (*key, (*at, value.clone(), vector.clone())))
         })
         .collect()
+}
+
+const SEED_ENV: &str = "NABEDRA_SEARCH_TEST_SEED";
+
+fn test_rng(salt: u64) -> Rng {
+    let seed = match std::env::var(SEED_ENV) {
+        Ok(value) => match value.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16),
+            None => value.parse(),
+        }
+        .unwrap_or_else(|error| panic!("invalid {SEED_ENV}={value:?}: {error}")),
+        Err(std::env::VarError::NotPresent) => salt ^ nabedra_rt::time::unix_ms(),
+        Err(error) => panic!("invalid {SEED_ENV}: {error}"),
+    };
+    eprintln!("{SEED_ENV}={seed:#x}");
+    Rng(seed)
 }
 
 /// Seeded and stable: a failure names the seed that repeats its script.
@@ -653,9 +670,7 @@ impl Cluster {
 /// (`Behind`), and after each barrier holds exactly the acknowledged rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs01_vs02_a_reader_on_the_real_feed_holds_every_acknowledged_write_at_a_barrier() {
-    let seed = 0x1a7e_0001 ^ nabedra_rt::time::unix_ms();
-    eprintln!("seed {seed:#x}");
-    let mut rng = Rng(seed);
+    let mut rng = test_rng(0x1a7e_0001);
     let mut cluster = Cluster::new().await;
     let mut model = Model::default();
     let leader = cluster.leader().await;
@@ -728,9 +743,7 @@ async fn vs01_vs02_a_reader_on_the_real_feed_holds_every_acknowledged_write_at_a
 /// barrier with exactly the acknowledged rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs02_a_reader_leaves_an_unhosted_or_quarantined_voter() {
-    let seed = 0x1a7e_0002 ^ nabedra_rt::time::unix_ms();
-    eprintln!("seed {seed:#x}");
-    let mut rng = Rng(seed);
+    let mut rng = test_rng(0x1a7e_0002);
     let mut cluster = Cluster::new().await;
     let mut model = Model::default();
     let leader = cluster.leader().await;
