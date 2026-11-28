@@ -158,7 +158,41 @@ fn routes(columns: &[(u16, &str)]) -> RoutesReply {
     }
 }
 
+fn config() -> Config {
+    Config {
+        worker_id: ME,
+        database: "db".into(),
+        zone: "a".into(),
+        tables: vec![TABLE],
+        poll: Duration::from_millis(100),
+        barrier_retry: Duration::from_millis(40),
+        lag_entries: 2,
+        reply_bytes: 1 << 20,
+        ..Config::default()
+    }
+}
+
+pub(crate) fn shared() -> Arc<crate::oltp::pool::WorkerSharedResources> {
+    crate::oltp::pool::WorkerSharedResources::new(
+        2,
+        crate::config::WorkerResources {
+            max_threads: 4,
+            ..Default::default()
+        },
+        crate::oltp::pool::SharedResourceConfig::default(),
+    )
+    .unwrap()
+}
+
 fn fx(mutant: &'static str) -> Fx {
+    fx_with(mutant, |feed| feed)
+}
+
+/// `fx` with the worker's feed client wrapped.
+fn fx_with(
+    mutant: &'static str,
+    wrap: impl FnOnce(Arc<dyn FeedClient>) -> Arc<dyn FeedClient>,
+) -> Fx {
     let (feed, leader, control) = (
         Arc::new(FakeFeed::default()),
         Arc::new(FakeLeader::default()),
@@ -195,23 +229,13 @@ fn fx(mutant: &'static str) -> Fx {
         .lock()
         .unwrap()
         .insert(Uuid::from_u128(G), voters);
-    let config = Config {
-        worker_id: ME,
-        database: "db".into(),
-        zone: "a".into(),
-        tables: vec![TABLE],
-        poll: Duration::from_millis(100),
-        barrier_retry: Duration::from_millis(40),
-        lag_entries: 2,
-        ..Config::default()
-    };
     let ports = Ports {
-        feed: feed.clone(),
+        feed: wrap(feed.clone()),
         leader: leader.clone(),
         control: control.clone(),
         directory,
     };
-    let worker = Worker::start(config, ports, Mutants(mutant)).unwrap();
+    let worker = Worker::start(config(), ports, shared(), Mutants(mutant)).unwrap();
     Fx {
         worker,
         feed,
@@ -864,9 +888,9 @@ fn vs06_key_bytes_sort_like_primary_keys() {
     }
 }
 
-async fn slow_peer(
-    mutant: &'static str,
-) -> (Result<(), ProtocolError>, Option<Result<(), ProtocolError>>) {
+/// One reply held by a peer that never takes it, then a second query: the arena bytes in use
+/// while the first is held, and the second reply's frame size.
+async fn slow_peer(mutant: &'static str) -> (usize, Result<usize, ProtocolError>) {
     let f = fx(mutant);
     f.put(1, 11, [1.0, 0.0]);
     f.until(Phase::Ready).await;
@@ -907,54 +931,170 @@ async fn slow_peer(
         process: f.worker.process,
         seq,
     };
-    // A peer that never takes its reply.
+    let soon = |ms| nabedra_rt::time::now() + Duration::from_millis(ms);
+    // A peer that never takes its reply: the transport holds it, and its charge, until the
+    // session's write deadline.
     let (req, vectors) = request();
-    let w = f.worker.clone();
-    let slow = nabedra_rt::task::spawn(async move {
-        w.respond(
-            CallId {
-                process: w.process,
-                seq: 1,
-            },
-            req,
-            vectors,
-            Duration::from_millis(600),
-            |_, _| std::future::pending(),
-        )
-        .await
-    });
-    nabedra_rt::time::sleep(Duration::from_millis(100)).await;
+    let held = f.worker.respond(call(1), req, vectors, soon(600)).await;
+    assert!(held.is_ok(), "{:?}", held.as_ref().err());
     let (req, vectors) = request();
-    let fast = f.worker.respond(
-        call(2),
-        req,
-        vectors,
-        Duration::from_millis(1_000),
-        |header, _| async move {
-            assert!(header.len() < 4096);
-            Ok(())
-        },
-    );
-    let fast = nabedra_rt::time::timeout(Duration::from_millis(250), fast)
+    let fast = f.worker.respond(call(2), req, vectors, soon(300));
+    let fast = nabedra_rt::time::timeout(Duration::from_millis(1_000), fast)
         .await
-        .ok();
-    (slow.await.unwrap(), fast)
+        .expect("a reply wait ends at its deadline")
+        .map(|reply| {
+            let frame: SearchReplyFrame = serde_json::from_slice(reply.frame.as_slice()).unwrap();
+            assert_eq!(frame.call, call(2));
+            let head: SearchPrologue = serde_json::from_slice(reply.header.as_slice()).unwrap();
+            assert_eq!(head.body_bytes as usize, reply.frame.len());
+            reply.frame.len()
+        });
+    let used = f.worker.replies.used();
+    drop(held);
+    (used, fast)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vs11_a_slow_peer_holding_one_reply_does_not_block_another_query() {
-    let (slow, fast) = slow_peer("none").await;
-    assert_eq!(
-        fast.map(|r| r.is_ok()),
-        Some(true),
-        "the second reply went out at once"
+    let (used, fast) = slow_peer("none").await;
+    let size = fast.expect("the second reply went out at once");
+    assert!(size < 4096);
+    // Each reply holds only its own bytes of the lane's arena.
+    assert!(used <= 2 * 4096, "{used}");
+    // A reply that reserves the whole arena makes every later one wait for it, so the second
+    // query ends at its own deadline with `Overloaded`, never answered.
+    let (used, fast) = slow_peer("reply_takes_the_arena").await;
+    assert_eq!(fast.unwrap_err().code, ErrorCode::Overloaded);
+    assert_eq!(used, 1 << 20);
+}
+
+/// The wait for reply bytes ends at the call's deadline: a full arena answers `Overloaded`
+/// instead of holding the call (and its handler slot) for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs11_a_reply_behind_a_full_arena_ends_at_its_deadline() {
+    async fn behind_full(mutant: &'static str) -> Option<Result<usize, ProtocolError>> {
+        let f = fx(mutant);
+        let arena = f.worker.replies.clone();
+        let _full = arena.reserve(arena.capacity()).unwrap();
+        let call = CallId {
+            process: f.worker.process,
+            seq: 1,
+        };
+        let deadline = nabedra_rt::time::now() + Duration::from_millis(100);
+        let reply = f
+            .worker
+            .reply(MethodName::Ping, call, SearchAnswer::Ping, Bytes::new(), deadline);
+        nabedra_rt::time::timeout(Duration::from_millis(1_000), reply)
+            .await
+            .ok()
+            .map(|r| r.map(|reply| reply.frame.len()))
+    }
+    let refused = behind_full("none").await.expect("ends at its deadline");
+    assert_eq!(refused.unwrap_err().code, ErrorCode::Overloaded);
+    assert!(behind_full("reply_waits_forever").await.is_none());
+}
+
+/// No reply is built that the SearchQuery lane would refuse to send.
+#[test]
+fn vs11_the_largest_reply_fits_the_query_lane() {
+    use crate::oltp_replication::multiplex::{TrafficClass, TransportConfig};
+    let lane = TransportConfig::default().payload_bytes[TrafficClass::SearchQuery as usize];
+    assert!(serve::MAX_REPLY_BYTES <= lane, "{} > {lane}", serve::MAX_REPLY_BYTES);
+}
+
+/// A sparse value travels as E writes it (contract-w2 2.7): one buffer of `n` indices then `n`
+/// weights, under one `VecRef`. The worker indexes exactly those pairs.
+#[test]
+fn vs16_a_sparse_value_is_read_as_one_buffer_of_indices_then_weights() {
+    let mut layout = Layout::new(&descriptor());
+    layout.columns.insert(
+        7,
+        convert::Column::Vector {
+            kind: VectorKind::Sparse,
+            dim: 0,
+        },
     );
-    assert_eq!(
-        slow.unwrap_err().code,
-        ErrorCode::Overloaded,
-        "the held reply ends at its deadline"
-    );
-    // A reply that reserves the whole arena blocks every later one until the slow peer's deadline.
-    let (_, fast) = slow_peer("reply_takes_the_arena").await;
-    assert!(fast.is_none());
+    let (indices, weights) = ([3u32, 9, 70_000], [0.5f32, -1.25, 8.0]);
+    let bytes: Vec<u8> = indices
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .chain(weights.iter().flat_map(|v| v.to_le_bytes()))
+        .collect();
+    let mut section = VectorSection::new(1 << 10);
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let at = section.push_u32(&words).unwrap();
+    let row = WireRow {
+        value: RowJson(
+            serde_json::value::RawValue::from_string(r#"{"id":4,"tag":"x"}"#.into()).unwrap(),
+        ),
+        blobs: Default::default(),
+        source: Default::default(),
+        vectors: vec![(7, VectorKind::Sparse, at)],
+    };
+    let key = crate::oltp::mvcc::MvccKey::Row {
+        table_id: TABLE,
+        primary_key: Key::Int64(4),
+    };
+    let (_, out) = layout.row(&key, &row, &section.into_bytes()).unwrap();
+    let [(7, ref i, ref w)] = out.sparse[..] else {
+        panic!("{:?}", out.sparse)
+    };
+    assert_eq!((&i[..], &w[..]), (&indices[..], &weights[..]));
+    // An odd number of words cannot be n indices and n weights.
+    assert!(convert::sparse(&bytes[..20]).is_err());
+}
+
+/// A voter refuses a page whose first entry does not fit the asked size. The worker asks
+/// again with the largest page a voter serves, so one big entry never stops its range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_an_entry_larger_than_a_page_is_asked_again_in_a_larger_page() {
+    /// A feed whose voters hold one entry larger than the worker's usual page.
+    struct Big(Arc<dyn FeedClient>);
+    impl FeedClient for Big {
+        fn tail<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: TailRequest,
+        ) -> SearchFuture<'a, (TailReply, Bytes)> {
+            Box::pin(async move {
+                if req.max_bytes < 8 << 20 {
+                    return Err(ProtocolError::new(
+                        ErrorCode::LimitExceeded,
+                        "one log entry's changes exceed the page budget",
+                        crate::protocol::Outcome::NotApplied,
+                    ));
+                }
+                self.0.tail(voter, req).await
+            })
+        }
+        fn snapshot_open<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotOpen,
+        ) -> SearchFuture<'a, SnapshotOpenReply> {
+            self.0.snapshot_open(voter, req)
+        }
+        fn snapshot_page<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotPageRequest,
+        ) -> SearchFuture<'a, (SnapshotPageReply, Bytes)> {
+            self.0.snapshot_page(voter, req)
+        }
+        fn snapshot_close<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotClose,
+        ) -> SearchFuture<'a, ()> {
+            self.0.snapshot_close(voter, req)
+        }
+    }
+    let f = fx_with("none", |feed| Arc::new(Big(feed)));
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    f.put(2, 12, [0.0, 1.0]);
+    assert_eq!(keys(&f.latest().await), Some([(1, 11), (2, 12)].into()));
 }

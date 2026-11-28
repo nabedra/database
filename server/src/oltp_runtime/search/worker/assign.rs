@@ -64,21 +64,28 @@ impl Worker {
         self.ports.directory.enroll(member).await
     }
 
-    /// Enrolls, then runs the poll loop until the process ends.
+    /// Enrolls, then runs the poll loop until the worker shuts down.
     pub(crate) fn spawn_loops(self: &Arc<Self>) {
         let me = self.clone();
+        let mut stopped = self.stopped.subscribe();
         nabedra_rt::task::spawn(async move {
-            while me.enroll().await.is_err() {
-                nabedra_rt::time::sleep(me.config.poll).await;
-            }
-            let mut last_checkpoint = nabedra_rt::time::now();
-            loop {
-                me.poll().await;
-                if nabedra_rt::time::elapsed(last_checkpoint) >= me.config.checkpoint {
-                    me.checkpoint_all().await;
-                    last_checkpoint = nabedra_rt::time::now();
+            let run = async move {
+                while me.enroll().await.is_err() {
+                    nabedra_rt::time::sleep(me.config.poll).await;
                 }
-                nabedra_rt::time::sleep(me.config.poll).await;
+                let mut last_checkpoint = nabedra_rt::time::now();
+                loop {
+                    me.poll().await;
+                    if nabedra_rt::time::elapsed(last_checkpoint) >= me.config.checkpoint {
+                        me.checkpoint_all().await;
+                        last_checkpoint = nabedra_rt::time::now();
+                    }
+                    nabedra_rt::time::sleep(me.config.poll).await;
+                }
+            };
+            tokio::select! {
+                _ = run => {}
+                _ = stopped.wait_for(|stopped| *stopped) => {}
             }
         });
     }
@@ -122,11 +129,6 @@ impl Worker {
         self: &Arc<Self>,
         table: Uuid,
     ) -> Result<(), crate::protocol::ProtocolError> {
-        if !self.tables().contains_key(&table) {
-            let descriptor = self.ports.directory.descriptor(table).await?;
-            self.open_table(&descriptor).await?;
-        }
-        let assignment = self.ports.control.assignment(table).await?;
         let routes = self
             .ports
             .control
@@ -136,6 +138,11 @@ impl Worker {
                 max: 1024,
             })
             .await?;
+        if !self.tables().contains_key(&table) {
+            let descriptor = self.ports.directory.descriptor(table).await?;
+            self.open_table(&descriptor, &routes.columns).await?;
+        }
+        let assignment = self.ports.control.assignment(table).await?;
         let me = self.config.worker_id;
         let dropped = self.tables().get(&table).map_or(0, |t| t.dropped);
         let mut wanted: BTreeMap<RangeId, Wanted> = BTreeMap::new();

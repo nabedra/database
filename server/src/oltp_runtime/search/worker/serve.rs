@@ -10,17 +10,22 @@ use super::{
     convert::{self, Invalid, Layout},
 };
 use crate::{
+    oltp::pool::{ByteClass, ChargedBytes},
     oltp_replication::{
+        multiplex::ChargedReply,
         search_rpc::{
-            BarrierAnswer, BarrierRange, Candidate, Covered, FloorsReply, FloorsRequest,
-            QueryClass, QueryReply, QueryRequest, ReadMode, Refusal, RowOut, StatsReply,
-            StatsRequest, TextStats,
+            BarrierAnswer, BarrierRange, CallId, Candidate, Covered, FloorsReply, FloorsRequest,
+            MAX_PROLOGUE_BYTES, MethodName, QueryClass, QueryReply, QueryRequest, ReadMode,
+            Refusal, RowOut, SEARCH_VERSION, SearchAnswer, SearchPrologue, SearchReplyFrame,
+            StatsReply, StatsRequest, TextStats,
         },
         types::{AppliedPosition, ColumnId, CommitTs, GroupIdentity},
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
 use bytes::Bytes;
+use nabedra_resources::memory::{ByteReservation, CountingWriter};
+use nabedra_rt::time::Instant;
 use nabedra_vector::{
     impact,
     index::ReadAt,
@@ -605,50 +610,64 @@ impl Worker {
     }
 }
 
-/// The largest reply of one query: its header and its vector section (the SearchQuery lane's
-/// reply bound).
-pub(crate) const MAX_REPLY_BYTES: usize = 8 << 20;
+/// The largest reply of one call: its frame and its vector section. It is the SearchQuery lane's
+/// payload bound (`TransportConfig::default().payload_bytes[SearchQuery]`), which the transport
+/// refuses to send past.
+pub(crate) const MAX_REPLY_BYTES: usize = 4 << 20;
+
+/// One encoded reply of the SearchQuery lane. Its frame and vectors are charged to the lane's
+/// arena by their size and keep the charge for as long as the transport holds them: until the
+/// reply is written, or the transport's write deadline closes a session that does not take it.
+pub(crate) struct Reply {
+    pub header: ChargedBytes,
+    pub frame: ChargedBytes,
+    pub vectors: Option<ChargedBytes>,
+    /// Only under the mutant `reply_takes_the_arena`: the rest of the arena, held with the reply.
+    _held: Option<ByteReservation>,
+}
+
+impl Reply {
+    pub(crate) fn into_charged(self) -> ChargedReply {
+        ChargedReply {
+            header: self.header,
+            sections: [Some(self.frame), self.vectors, None],
+        }
+    }
+}
 
 impl Worker {
-    /// Answers one `Query` call and sends the reply with `send`. The reply holds only its own
-    /// encoded bytes of the worker's reply budget, never a fixed arena, and both the reservation
-    /// and the send end at `deadline`: a slow peer that holds one reply delays nobody else's, and
-    /// lets its bytes go when its deadline passes.
-    pub(crate) async fn respond<F, Fut>(
-        self: &Arc<Self>,
-        call: crate::oltp_replication::search_rpc::CallId,
-        req: QueryRequest,
+    /// Encodes `answer` as the reply of `call`. Its bytes are reserved from the lane's arena by
+    /// their size, never the whole arena (the 8 MiB arena of the gateway's Query reads, ledger
+    /// 2026-11-27), and the wait for them ends at `deadline` with `Overloaded`: a slow peer holds
+    /// only its own reply, and a call behind a full arena does not wait past its deadline.
+    pub(crate) async fn reply(
+        &self,
+        method: MethodName,
+        call: CallId,
+        answer: SearchAnswer,
         vectors: Bytes,
-        deadline: Duration,
-        send: F,
-    ) -> Result<(), ProtocolError>
-    where
-        F: FnOnce(Vec<u8>, Bytes) -> Fut,
-        Fut: std::future::Future<Output = Result<(), ProtocolError>>,
-    {
-        use crate::oltp_replication::search_rpc::{SearchAnswer, SearchReplyFrame};
-        let start = nabedra_rt::time::now();
-        let (reply, out) = self.query(req, vectors).await?;
-        let frame = SearchReplyFrame {
-            call,
-            answer: SearchAnswer::Query(reply),
-        };
-        let header =
-            serde_json::to_vec(&frame).map_err(|_| invalid("the reply cannot be encoded"))?;
-        let size = header.len().saturating_add(out.len());
-        if size > MAX_REPLY_BYTES.min(self.config.reply_bytes) {
-            return Err(ProtocolError::new(
+        deadline: Instant,
+    ) -> Result<Reply, ProtocolError> {
+        let over = || {
+            ProtocolError::new(
                 ErrorCode::LimitExceeded,
                 "the reply is over its bound",
                 Outcome::NotApplied,
-            ));
-        }
-        let want = if self.mutants.on("reply_takes_the_arena") {
-            self.config.reply_bytes
-        } else {
-            size.max(1)
+            )
         };
-        let left = deadline.saturating_sub(nabedra_rt::time::elapsed(start));
+        let frame = SearchReplyFrame { call, answer };
+        let limit = MAX_REPLY_BYTES
+            .min(self.replies.capacity())
+            .checked_sub(vectors.len())
+            .ok_or_else(over)?;
+        let mut count = CountingWriter { bytes: 0, limit };
+        serde_json::to_writer(&mut count, &frame).map_err(|_| over())?;
+        let size = count.bytes.saturating_add(vectors.len());
+        let share = if self.mutants.on("reply_takes_the_arena") {
+            self.replies.capacity()
+        } else {
+            size
+        };
         let overloaded = || {
             ProtocolError::new(
                 ErrorCode::Overloaded,
@@ -656,17 +675,47 @@ impl Worker {
                 Outcome::NotApplied,
             )
         };
-        let permits = u32::try_from(want).map_err(|_| overloaded())?;
-        let held = nabedra_rt::time::timeout(left, self.replies.acquire_many(permits)).await;
-        let _held = held.map_err(|_| overloaded())?.map_err(|_| overloaded())?;
-        let left = deadline.saturating_sub(nabedra_rt::time::elapsed(start));
-        match nabedra_rt::time::timeout(left, send(header, out)).await {
-            Ok(sent) => sent,
-            Err(_) => Err(ProtocolError::new(
-                ErrorCode::Overloaded,
-                "the reply was not taken before its deadline",
-                Outcome::NotApplied,
-            )),
+        let wait = self.replies.reserve_wait(share);
+        let mut reserved = if self.mutants.on("reply_waits_forever") {
+            wait.await
+        } else {
+            nabedra_rt::time::timeout_at(deadline, wait)
+                .await
+                .map_err(|_| overloaded())?
         }
+        .map_err(|_| overloaded())?;
+        let frame = reserved.split(count.bytes)?.encode(&frame)?;
+        let vectors = (!vectors.is_empty())
+            .then(|| reserved.copy(&vectors))
+            .transpose()?;
+        let prologue = SearchPrologue {
+            version: SEARCH_VERSION,
+            method,
+            body_bytes: u32::try_from(frame.len()).map_err(|_| over())?,
+            vector_bytes: u32::try_from(vectors.as_ref().map_or(0, ChargedBytes::len))
+                .map_err(|_| over())?,
+        };
+        let header = self
+            .shared
+            .encode_in(ByteClass::Progress, &prologue, MAX_PROLOGUE_BYTES)?;
+        Ok(Reply {
+            header,
+            frame,
+            vectors,
+            _held: (reserved.remaining() > 0).then_some(reserved),
+        })
+    }
+
+    /// One `Query` call and its reply, as the lane's endpoint answers it.
+    pub(crate) async fn respond(
+        self: &Arc<Self>,
+        call: CallId,
+        req: QueryRequest,
+        vectors: Bytes,
+        deadline: Instant,
+    ) -> Result<Reply, ProtocolError> {
+        let (reply, out) = self.query(req, vectors).await?;
+        self.reply(MethodName::Query, call, SearchAnswer::Query(reply), out, deadline)
+            .await
     }
 }

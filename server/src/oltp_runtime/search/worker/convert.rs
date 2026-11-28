@@ -4,8 +4,9 @@
 //! integer before every string, integers by value, strings by bytes). Filter columns come from the
 //! row JSON by the table descriptor; the image is the row JSON itself.
 //!
-//! Wire vectors: a dense column is `dim` f32, a multi-vector column `n * dim` f32, and a sparse
-//! column is two consecutive entries of the same column, indices (u32) then weights (f32).
+//! Wire vectors (2.7): a dense column is `dim` f32, a multi-vector column `n * dim` f32, and a
+//! sparse column one buffer of `n` u32 indices followed by `n` f32 weights, as the value was
+//! written and as E's feed sends it (one `VecRef` per column).
 use crate::{
     oltp::mvcc::{MvccKey, store::KeySpan, vector::VectorKind},
     oltp_replication::{
@@ -159,8 +160,7 @@ impl Layout {
                 out.texts.push((*id, text.as_str().into()));
             }
         }
-        let mut vectors = row.vectors.iter().peekable();
-        while let Some((id, kind, at)) = vectors.next() {
+        for (id, kind, at) in &row.vectors {
             let bad = Invalid("a vector does not fit its column");
             let Some(Column::Vector { kind: want, dim }) = self.columns.get(id) else {
                 // A column this worker does not index yet (a later fence): the next install has it.
@@ -186,16 +186,7 @@ impl Layout {
                     out.multi.push((*id, v.len() / dim, v.into()));
                 }
                 VectorKind::Sparse => {
-                    let indices = at
-                        .u32s(section)
-                        .map_err(|_| Invalid("bad sparse indices"))?;
-                    let Some((wid, VectorKind::Sparse, w)) = vectors.next() else {
-                        return Err(Invalid("a sparse vector lacks its weights"));
-                    };
-                    let weights = w.f32s(section).map_err(|_| Invalid("bad sparse weights"))?;
-                    if wid != id || weights.len() != indices.len() {
-                        return Err(Invalid("a sparse vector lacks its weights"));
-                    }
+                    let (indices, weights) = sparse(at.bytes(section).map_err(|_| bad)?)?;
                     out.sparse.push((*id, indices.into(), weights.into()));
                 }
             }
@@ -383,6 +374,26 @@ impl Layout {
             _ => return Err(bad),
         })
     }
+}
+
+/// A sparse value as written (contract-w2 2.7): `n` u32 indices, then `n` f32 weights, in one
+/// buffer of `8 * n` bytes.
+pub(crate) fn sparse(bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), Invalid> {
+    if bytes.len() % 8 != 0 {
+        return Err(Invalid("a sparse vector is not n indices and n weights"));
+    }
+    let (indices, weights) = bytes.split_at(bytes.len() / 2);
+    let word = |b: &[u8]| [b[0], b[1], b[2], b[3]];
+    Ok((
+        indices
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(word(b)))
+            .collect(),
+        weights
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(word(b)))
+            .collect(),
+    ))
 }
 
 pub(crate) fn rank_op(op: WireOp) -> RankOp {

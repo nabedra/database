@@ -468,12 +468,18 @@ impl TableIndex {
             .map_or(0, |n| n.saturating_add(1));
         let io = (|| {
             // A new directory is durable once every parent it was linked into is synced.
+            // Every ancestor, as `index/checkpoint.rs` `prepare` does: a relative directory's
+            // first link is in the working directory.
             fs.create_dir_all(&dir)?;
-            let parents = dir
-                .ancestors()
-                .skip(1)
-                .filter(|p| !p.as_os_str().is_empty());
-            for parent in parents.filter(|_| !mutant("checkpoint_dir_without_parent_sync")) {
+            for parent in dir.ancestors().skip(1) {
+                if mutant("checkpoint_dir_without_parent_sync") {
+                    break;
+                }
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
                 fs.sync_dir(parent)?;
             }
             write_file(fs.as_ref(), &dir, &rows_name(number), &o.finish())?;

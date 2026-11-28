@@ -14,6 +14,7 @@ use crate::{
     },
     oltp_replication::types::AppliedPosition,
 };
+use nabedra_resources::decode_budget::MAX_FIXED_COMMAND_BYTES;
 use nabedra_vector::{
     runtime::Class,
     types::{Error as IndexError, RangeId},
@@ -24,8 +25,17 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 const MAX_ENTRIES: u16 = 256;
+/// The page a feed call asks for.
 const MAX_BYTES: u32 = 4 << 20;
+/// The page asked again when one log entry's changes or one image row do not fit `MAX_BYTES`:
+/// the largest a voter serves, so a big entry never stops the range (a page holds whole entries).
+const MAX_PAGE_BYTES: u32 = MAX_FIXED_COMMAND_BYTES as u32;
 const PAGE_ROWS: u16 = 256;
+
+/// The voter refused the page because one entry or row is larger than the page asked for.
+fn too_large<T>(reply: &Result<T, crate::protocol::ProtocolError>) -> bool {
+    matches!(reply, Err(e) if e.code == crate::protocol::ErrorCode::LimitExceeded)
+}
 
 /// Why a pass of the loop ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -139,7 +149,14 @@ impl Worker {
             max_entries: MAX_ENTRIES,
             max_bytes: MAX_BYTES,
         };
-        let reply = self.ports.feed.tail(&voter, req).await;
+        let mut reply = self.ports.feed.tail(&voter, req.clone()).await;
+        if too_large(&reply) {
+            let req = TailRequest {
+                max_bytes: MAX_PAGE_BYTES,
+                ..req
+            };
+            reply = self.ports.feed.tail(&voter, req).await;
+        }
         match reply {
             Ok((
                 TailReply::Changes {
@@ -317,7 +334,15 @@ impl Worker {
                 max_items: PAGE_ROWS,
                 max_bytes: MAX_BYTES,
             };
-            let (rows, next, done) = match self.ports.feed.snapshot_page(&voter, req).await {
+            let mut page = self.ports.feed.snapshot_page(&voter, req.clone()).await;
+            if too_large(&page) {
+                let req = SnapshotPageRequest {
+                    max_bytes: MAX_PAGE_BYTES,
+                    ..req
+                };
+                page = self.ports.feed.snapshot_page(&voter, req).await;
+            }
+            let (rows, next, done) = match page {
                 Ok((SnapshotPageReply::Rows { rows, next, done }, section)) => {
                     let converted: Result<Vec<_>, _> = match self.tables().get(&table) {
                         Some(t) => rows

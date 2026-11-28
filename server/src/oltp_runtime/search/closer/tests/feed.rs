@@ -563,7 +563,7 @@ impl Cluster {
         assert!(reader.schema.is_none_or(|epoch| epoch == 1), "{:?}", reader.schema);
     }
     /// Raft snapshot and log purge on `voter` up to what it applied.
-    async fn purge(&self, voter: usize, through: u64) {
+    pub(super) async fn purge(&self, voter: usize, through: u64) {
         let raft = &self.voters[voter].consensus.raft;
         watchdog(|| async {
             let applied = self.voters[voter].consensus.applied_index().unwrap_or(0);
@@ -591,7 +591,7 @@ impl Cluster {
     /// back: every vector record of the range's state is gone from the pool's
     /// store (a missing `'x'` is value damage, C2 and L6). The state keys are
     /// `0x40 ‖ group ‖ 's' ‖ generation ‖ key`, the generation at `'a'`.
-    async fn lose_vectors(&self, voter: usize) -> usize {
+    pub(super) async fn lose_vectors(&self, voter: usize) -> usize {
         let pool = self.voters[voter].pool.clone();
         let group = self.group.group_id;
         nabedra_rt::task::spawn_blocking(move || {
@@ -629,7 +629,7 @@ impl Cluster {
     }
     /// Stops a voter whose replica may already have failed (a quarantined
     /// group refuses its own log writes).
-    async fn halt(&mut self, voter: usize) {
+    pub(super) async fn halt(&mut self, voter: usize) {
         let v = &mut self.voters[voter];
         if !v.running {
             return;

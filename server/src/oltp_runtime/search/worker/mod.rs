@@ -6,42 +6,59 @@
 //! step on it is a task of that core, so a pin and the rankings of a query are one step (L16: the
 //! index keeps one shared state).
 //!
-//! The feed, barrier and Control clients are ports (`search/ports.rs`): E, F and J implement them
-//! and tests use the fakes. This process adds one port of its own, [`Directory`], for what Control
-//! does not offer yet: enrollment, the voters of a group with their zones (Q19) and the table
-//! descriptor (its filter columns).
-// `run` builds the process once the RPC clients of E, F and J land; until then only tests do.
+//! The feed and barrier clients are E's and F's RPCs over the worker transport ([`rpc`]); the
+//! SearchQuery lane is [`endpoint`]. Control is a port (`search/ports.rs`) that J implements and
+//! tests fake. This process adds one port of its own, [`Directory`], for what Control does not
+//! offer yet: enrollment, the voters of a group with their zones (Q19) and the table descriptor
+//! (its filter columns).
+// `run` builds the process once J's Control client and directory land; until then only the
+// integration tests start it, through `launch`.
 #![allow(dead_code)]
 mod assign;
 mod barrier;
 mod config;
 mod convert;
+mod endpoint;
 mod feed;
+mod rpc;
 mod serve;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use assign::Enrollment;
 pub(crate) use barrier::Barriers;
 pub(crate) use config::Config;
+pub(crate) use endpoint::QueryEndpoint;
+pub(crate) use rpc::SearchClient;
 
 use super::ports::{FeedClient, LeaderClient, SearchControl, SearchFuture, VoterAddr};
 use crate::{
-    oltp::mvcc::store::KeySpan,
+    oltp::{
+        mvcc::{
+            catalog::{CatalogSearchColumn, CatalogSearchKind},
+            store::KeySpan,
+            vector::VectorKind,
+        },
+        pool::WorkerSharedResources,
+    },
     oltp_replication::{
-        search_rpc::Draining,
+        multiplex::{Purpose, ResidentGroup, WorkerClient},
+        search_rpc::{Draining, RoleCheck},
         types::{ColumnId, GroupIdentity},
     },
     protocol::{ErrorCode, Outcome, ProtocolError, TableDescriptor},
 };
 use convert::Layout;
+use nabedra_resources::memory::ByteArena;
 use nabedra_vector::{
     runtime::{Class, Cores, Limits},
     types::{Error as IndexError, RangeId},
-    worker::{TableIndex, TableSpec, WorkerConfig},
+    worker::{ColumnSpec, TableIndex, TableSpec, WorkerConfig},
 };
 use std::{
+    any::Any,
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
@@ -58,14 +75,65 @@ pub async fn run(options: WorkerOptions) -> Result<(), &'static str> {
     let text = std::fs::read_to_string(&options.config)
         .map_err(|_| "cannot read the search worker configuration")?;
     let _config = Config::parse(&text)?;
-    // E's feed client, F's barrier client and J's Control client are built in parallel tasks:
-    // `Worker::start` takes them as ports once they land (contract-w2 section 3, integration).
-    Err("the search worker's feed, barrier and Control clients are not wired yet")
+    // The feed, barrier and query lanes are wired (`launch`); the process still needs J's
+    // Control client, its peer directory for the transport and the worker's TLS enrollment.
+    Err("the search worker needs Control's search client (J), which is not built yet")
+}
+
+/// What a running search worker holds: the worker and the binding of its query lane.
+pub(crate) struct Running {
+    pub worker: Arc<Worker>,
+    /// The feed and barrier client, with its call counts.
+    pub client: Arc<SearchClient>,
+    _query: ResidentGroup,
+}
+
+impl Running {
+    /// Stops the loops, every range's feed and the cores. The query lane stays bound until the
+    /// transport closes its registry, and refuses meanwhile.
+    pub(crate) fn shutdown(self) {
+        self.worker.shutdown();
+    }
+}
+
+/// Starts a search worker on a worker transport: E's and F's RPCs as the feed and barrier
+/// clients, `control` and `directory` for J's parts, and the SearchQuery lane bound under the
+/// cluster's Control identity in `query`, the transport's registry reservation of it (Q4).
+pub(crate) fn launch(
+    config: Config,
+    transport: WorkerClient,
+    shared: Arc<WorkerSharedResources>,
+    query: ResidentGroup,
+    roles: Arc<dyn RoleCheck>,
+    control: Arc<dyn SearchControl>,
+    directory: Arc<dyn Directory>,
+) -> Result<Running, &'static str> {
+    let client = SearchClient::new(transport, shared.clone(), nabedra_rt::ids::uuid_v4());
+    let ports = Ports {
+        feed: client.clone(),
+        leader: client.clone(),
+        control,
+        directory,
+    };
+    let worker = Worker::start(config, ports, shared, Mutants::default())?;
+    let identity = query.lease().identity().clone();
+    query
+        .bind(
+            Purpose::SearchQuery,
+            QueryEndpoint::new(worker.clone(), identity, roles),
+        )
+        .map_err(|_| "cannot bind the search query lane")?;
+    worker.spawn_loops();
+    Ok(Running {
+        worker,
+        client,
+        _query: query,
+    })
 }
 
 /// What Control does not offer through `SearchControl` yet (W's addition, for J).
 pub(crate) trait Directory: Send + Sync {
-    fn enroll<'a>(&'a self, member: assign::Enrollment) -> SearchFuture<'a, ()>;
+    fn enroll<'a>(&'a self, member: Enrollment) -> SearchFuture<'a, ()>;
     /// The voters of a group with their zones.
     fn voters<'a>(&'a self, group: &'a GroupIdentity) -> SearchFuture<'a, Vec<Voter>>;
     fn descriptor<'a>(&'a self, table_id: Uuid) -> SearchFuture<'a, TableDescriptor>;
@@ -159,9 +227,27 @@ pub(crate) struct Worker {
     pub barriers: Arc<Barriers>,
     pub cores: Cores<CoreState>,
     pub tables: Mutex<BTreeMap<Uuid, TableState>>,
-    /// The reply budget of the SearchQuery lane, in bytes (see `serve::respond`).
-    pub replies: Arc<tokio::sync::Semaphore>,
+    pub shared: Arc<WorkerSharedResources>,
+    /// The SearchQuery lane's own reply arena, `config.reply_bytes` (see `serve::Worker::reply`).
+    pub replies: Arc<ByteArena>,
+    /// True once the worker shuts down: its loops end.
+    pub stopped: watch::Sender<bool>,
     pub mutants: Mutants,
+}
+
+/// The lane's reply arena, charged to the worker's memory like the shared arenas.
+fn reply_arena(
+    shared: &Arc<WorkerSharedResources>,
+    bytes: usize,
+) -> Result<Arc<ByteArena>, &'static str> {
+    let charge = shared
+        .scheduler()
+        .charge_memory(shared.scheduler_node_id(), bytes as u64)
+        .map_err(|_| "the search worker's reply arena does not fit its memory")?;
+    let arena = ByteArena::new(bytes, charge).map_err(|_| "cannot make the reply arena")?;
+    let owner: Weak<dyn Any + Send + Sync> = Arc::downgrade(shared) as Weak<WorkerSharedResources>;
+    arena.bind_owner(owner);
+    Ok(arena)
 }
 
 fn refused(code: ErrorCode, message: &'static str) -> ProtocolError {
@@ -172,15 +258,16 @@ impl Worker {
     pub(crate) fn start(
         config: Config,
         ports: Ports,
+        shared: Arc<WorkerSharedResources>,
         mutants: Mutants,
     ) -> Result<Arc<Worker>, &'static str> {
         let process = nabedra_rt::ids::uuid_v4();
+        let replies = reply_arena(&shared, config.reply_bytes)?;
         let cores = Cores::start(config.cores, Limits::default(), config.pin_cores, |_| {
             CoreState::default()
         })
         .map_err(|_| "cannot start the search worker's cores")?;
         let barriers = Barriers::new(ports.leader.clone(), process, config.barrier_retry, mutants);
-        let replies = Arc::new(tokio::sync::Semaphore::new(config.reply_bytes));
         Ok(Arc::new(Worker {
             config,
             ports,
@@ -188,9 +275,23 @@ impl Worker {
             barriers,
             cores,
             tables: Mutex::new(BTreeMap::new()),
+            shared,
             replies,
+            stopped: watch::channel(false).0,
             mutants,
         }))
+    }
+
+    /// Ends the poll loop and every range's feed, and stops the cores: running core tasks
+    /// finish, queued ones are dropped and later calls refused.
+    pub(crate) fn shutdown(&self) {
+        self.stopped.send_replace(true);
+        for t in self.tables().values() {
+            for r in t.ranges.values() {
+                r.stop.send_replace(true);
+            }
+        }
+        self.cores.stop();
     }
 
     pub(crate) fn tables(&self) -> MutexGuard<'_, BTreeMap<Uuid, TableState>> {
@@ -230,12 +331,47 @@ impl Worker {
 
     /// Opens a table: its index from its checkpoint, or empty. Returns the ranges recovery found
     /// whole enough to catch up.
+    ///
+    /// `columns` are the table's search columns as the Catalog names them. A checkpoint brings
+    /// back exactly the columns named here whose identity it recorded (VS10); the others start
+    /// empty and sync.
     pub(crate) async fn open_table(
         &self,
         descriptor: &TableDescriptor,
+        columns: &[CatalogSearchColumn],
     ) -> Result<Vec<RangeId>, ProtocolError> {
         let id = descriptor.id;
-        let layout = Layout::new(descriptor);
+        let mut layout = Layout::new(descriptor);
+        let mut specs = Vec::new();
+        for c in columns {
+            let (spec, col) = match &c.kind {
+                CatalogSearchKind::Vector(v) => {
+                    let (seed, dim) = (convert::column_seed(id, c.id), v.dim as usize);
+                    let spec = match v.kind {
+                        VectorKind::Dense => ColumnSpec::Dense { id: c.id, dim, seed },
+                        VectorKind::Sparse => ColumnSpec::Sparse { id: c.id },
+                        VectorKind::Multi => ColumnSpec::Multi { id: c.id, dim, seed },
+                    };
+                    let col = convert::Column::Vector {
+                        kind: v.kind,
+                        dim: v.dim,
+                    };
+                    (spec, col)
+                }
+                CatalogSearchKind::FullText { column, language } => (
+                    ColumnSpec::Text {
+                        id: c.id,
+                        language: language.as_str().to_owned(),
+                    },
+                    convert::Column::Text {
+                        column: column.as_str().to_owned(),
+                        language: language.as_str().to_owned(),
+                    },
+                ),
+            };
+            specs.push(spec);
+            layout.columns.insert(c.id, col);
+        }
         let core = (id.as_u128() % self.cores.len().max(1) as u128) as usize;
         {
             let mut tables = self.tables();
@@ -257,7 +393,7 @@ impl Worker {
             table_id: id.as_u128(),
             filter_columns: layout.filters.clone(),
             partition_by: None,
-            columns: Vec::new(),
+            columns: specs,
         };
         let cfg = self.index_config();
         let dir = self
