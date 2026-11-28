@@ -153,6 +153,9 @@ fn fake_row(
     }
 }
 
+/// One row of an open fake image: key, commit ts, row JSON and dense vector.
+type FakeImageRow = (i64, u64, String, Option<Vec<f32>>);
+
 /// W's feed: a model of each group's voters (contract-w2 section 3).
 #[derive(Default)]
 pub(crate) struct FakeFeed {
@@ -163,7 +166,7 @@ pub(crate) struct FakeFeed {
     /// Nodes whose calls fail with a transport error.
     pub down: Mutex<BTreeSet<u64>>,
     /// Open cursors: the newest row of each key at the voter's applied index.
-    cursors: Mutex<BTreeMap<Uuid, (Uuid, Vec<(i64, u64, String, Option<Vec<f32>>)>)>>,
+    cursors: Mutex<BTreeMap<Uuid, (Uuid, Vec<FakeImageRow>)>>,
 }
 impl FakeFeed {
     pub(crate) fn group(&self, id: Uuid, f: impl FnOnce(&mut FakeGroup)) {
@@ -423,7 +426,7 @@ impl LeaderClient for FakeLeader {
             let committed = self.committed.lock().unwrap();
             let ranges = (req.ranges.iter())
                 .map(|r| match committed.get(&r.group.group_id) {
-                    Some(p) => BarrierAnswer::At(p.clone()),
+                    Some(p) => BarrierAnswer::At(*p),
                     None => BarrierAnswer::NotLeader { hint: None },
                 })
                 .collect();

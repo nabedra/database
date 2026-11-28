@@ -18,7 +18,7 @@ use crate::{
         vector::{RowSearch, VectorChange, VectorValue},
     },
     oltp_replication::{
-        multiplex::{RequestTarget, WorkerClient},
+        multiplex::RequestTarget,
         search_rpc::{
             MethodName, Probe, QueryBudget, QueryClass, QueryRange, QueryReply, QueryRequest,
             ReadMode, RoutesReply, SearchAssignment, SearchReplica, SearchShard, VectorSection,

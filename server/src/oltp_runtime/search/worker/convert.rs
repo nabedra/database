@@ -379,7 +379,7 @@ impl Layout {
 /// A sparse value as written (contract-w2 2.7): `n` u32 indices, then `n` f32 weights, in one
 /// buffer of `8 * n` bytes.
 pub(crate) fn sparse(bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), Invalid> {
-    if bytes.len() % 8 != 0 {
+    if !bytes.len().is_multiple_of(8) {
         return Err(Invalid("a sparse vector is not n indices and n weights"));
     }
     let (indices, weights) = bytes.split_at(bytes.len() / 2);
