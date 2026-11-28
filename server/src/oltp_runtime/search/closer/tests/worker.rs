@@ -10,6 +10,7 @@
 //! install, a log purge that sends the restarted worker to an install (`SnapshotRequired`), and
 //! a voter whose range is quarantined.
 use super::*;
+use super::feed::Rng;
 use crate::{
     oltp::mvcc::{
         catalog::{CatalogSearchColumn, CatalogSearchKind, ColumnLife, ShardRoute},
@@ -38,17 +39,6 @@ fn live(rows: &Rows) -> BTreeMap<i64, (u64, i64)> {
     rows.iter()
         .filter_map(|(k, (ts, n))| n.map(|n| (*k, (*ts, n))))
         .collect()
-}
-
-struct Rng(u64);
-impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)) % n
-    }
 }
 
 /// The gateway's role on the query lane; the voters' transports carry it.
@@ -104,6 +94,8 @@ impl Directory for Voters {
 /// One search worker process: its transport, registry and the running worker.
 struct Search {
     running: Running,
+    /// The process's memory: a worker id has one live owner, so a restart waits for it.
+    shared: std::sync::Weak<WorkerSharedResources>,
     registry: Arc<EndpointRegistry>,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), ProtocolError>>,
@@ -233,6 +225,7 @@ impl Fx {
             ..Config::default()
         };
         let query = registry.reserve(self.control_group.clone()).unwrap();
+        let weak = Arc::downgrade(&shared);
         let running = worker::launch(
             config,
             transport.client(),
@@ -245,6 +238,7 @@ impl Fx {
         .unwrap();
         self.search = Some(Search {
             running,
+            shared: weak,
             registry,
             stop,
             task,
@@ -257,8 +251,11 @@ impl Fx {
         search.running.worker.checkpoint_all().await;
         search.running.shutdown();
         let _ = search.registry.close_worker();
+        drop(search.registry);
         let _ = search.stop.send(());
         let _ = search.task.await;
+        let shared = search.shared;
+        watchdog(|| async { (shared.strong_count() == 0).then_some(()) }).await;
     }
 
     fn client(&self) -> &SearchClient {
@@ -346,7 +343,7 @@ impl Fx {
         let voter = (self.cluster.voters.iter())
             .find(|v| v.running)
             .expect("a running voter");
-        let (gateway, shared) = (voter.clone_client(), voter.shared.clone());
+        let (gateway, shared) = (voter.client.clone(), voter.shared.clone());
         let mut section = VectorSection::new(1 << 10);
         let probe = Probe::Dense(section.push_f32(&[1.0, 0.0]).unwrap());
         let request = QueryRequest {
@@ -483,12 +480,6 @@ impl Fx {
     }
 }
 
-impl Voter {
-    fn clone_client(&self) -> WorkerClient {
-        self.transport.client()
-    }
-}
-
 /// VS01, VS02, VS05, VS10 on the real feed: a search worker follows the range through a leader
 /// change, an entry larger than the feed lane's old 256 KiB bound, a restart from its
 /// checkpoint (no install) and a log purge that sends the restarted worker to an install
@@ -496,9 +487,7 @@ impl Voter {
 /// acknowledged rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs01_vs10_a_search_worker_on_the_real_feed_answers_every_acknowledged_write() {
-    let seed = 0x1a7e_0021 ^ nabedra_rt::time::unix_ms();
-    eprintln!("seed {seed:#x}");
-    let mut rng = Rng(seed);
+    let mut rng = super::feed::test_rng(0x1a7e_0021);
     let mut fx = Fx::new().await;
     fx.writes(&mut rng, 12).await;
     fx.start().await;
@@ -555,9 +544,7 @@ async fn vs01_vs10_a_search_worker_on_the_real_feed_answers_every_acknowledged_w
 /// still answers exactly the acknowledged rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs02_a_search_worker_leaves_a_quarantined_voter() {
-    let seed = 0x1a7e_0022 ^ nabedra_rt::time::unix_ms();
-    eprintln!("seed {seed:#x}");
-    let mut rng = Rng(seed);
+    let mut rng = super::feed::test_rng(0x1a7e_0022);
     let mut fx = Fx::new().await;
     fx.writes(&mut rng, 6).await;
     fx.start().await;

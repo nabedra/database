@@ -215,6 +215,12 @@ impl Worker {
                     Some(BarrierAnswer::SchemaChanged { .. }) => {
                         refused.push((h.group, Refusal::SchemaChanged))
                     }
+                    // No answer by the deadline: the node it asked may be down (a stopped
+                    // leader never says NotLeader), so the next barrier asks another voter.
+                    None => {
+                        self.not_leader(table, h.id, None);
+                        refused.push((h.group, Refusal::Unavailable))
+                    }
                     _ => refused.push((h.group, Refusal::Unavailable)),
                 }
             }

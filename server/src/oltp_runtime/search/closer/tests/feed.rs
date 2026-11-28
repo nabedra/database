@@ -45,7 +45,7 @@ fn live(rows: &BTreeMap<i64, Row>) -> Live {
 
 const SEED_ENV: &str = "NABEDRA_SEARCH_TEST_SEED";
 
-fn test_rng(salt: u64) -> Rng {
+pub(super) fn test_rng(salt: u64) -> Rng {
     let seed = match std::env::var(SEED_ENV) {
         Ok(value) => match value.strip_prefix("0x") {
             Some(hex) => u64::from_str_radix(hex, 16),
@@ -60,16 +60,16 @@ fn test_rng(salt: u64) -> Rng {
 }
 
 /// Seeded and stable: a failure names the seed that repeats its script.
-struct Rng(u64);
+pub(super) struct Rng(u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }

@@ -1098,3 +1098,78 @@ async fn vs02_an_entry_larger_than_a_page_is_asked_again_in_a_larger_page() {
     f.put(2, 12, [0.0, 1.0]);
     assert_eq!(keys(&f.latest().await), Some([(1, 11), (2, 12)].into()));
 }
+
+/// VS11 on lane 21: the query endpoint checks the session's lane and group and the caller's
+/// role before any payload; an `Api` caller only for this worker's database, never a search or
+/// embedder process, and a call that is not a query carries no vectors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs11_the_query_lane_checks_lane_role_and_database_before_the_payload() {
+    use crate::oltp_replication::multiplex::{AuthenticatedSession, Endpoint, Purpose};
+    struct Role(Option<CallerRole>);
+    impl RoleCheck for Role {
+        fn role(&self, _: &crate::oltp_replication::types::WorkerIdentity) -> Option<CallerRole> {
+            self.0.clone()
+        }
+    }
+    let f = fx("none");
+    let control = GroupIdentity {
+        kind: GroupKind::Control,
+        ..group(0xc0)
+    };
+    let identity = crate::oltp_replication::types::WorkerIdentity::from(&voter(G, 1).worker);
+    let session = |group: &GroupIdentity, purpose| {
+        AuthenticatedSession::for_test(identity, identity, group.clone(), purpose, Uuid::nil())
+    };
+    let prologue = |method, vector_bytes| {
+        serde_json::to_vec(&SearchPrologue {
+            version: SEARCH_VERSION,
+            method,
+            body_bytes: 64,
+            vector_bytes,
+        })
+        .unwrap()
+    };
+    let text = |s: &str| Text::new(s.into()).unwrap();
+    let ask = |role: Option<CallerRole>, group: &GroupIdentity, purpose, method, vectors| {
+        let endpoint = QueryEndpoint::new(f.worker.clone(), control.clone(), Arc::new(Role(role)));
+        let session = session(group, purpose);
+        let header = prologue(method, vectors);
+        async move {
+            endpoint
+                .preflight(&session, &header)
+                .await
+                .map(|plan| plan.section_lengths)
+                .map_err(|e| e.code)
+        }
+    };
+    let api = || Some(CallerRole::Api(text("db")));
+    let q = Purpose::SearchQuery;
+    assert_eq!(
+        ask(api(), &control, q, MethodName::Query, 8).await,
+        Ok([64, 8, 0])
+    );
+    assert_eq!(
+        ask(Some(CallerRole::Worker), &control, q, MethodName::Ping, 0).await,
+        Ok([64, 0, 0])
+    );
+    let unauthorized = Err(ErrorCode::Unauthorized);
+    for role in [
+        None,
+        Some(CallerRole::Api(text("other"))),
+        Some(CallerRole::Search(text("db"))),
+        Some(CallerRole::Embed(text("db"))),
+    ] {
+        assert_eq!(ask(role, &control, q, MethodName::Query, 0).await, unauthorized);
+    }
+    // Another lane, another group, or a feed method on this lane.
+    assert_eq!(
+        ask(api(), &control, Purpose::SearchFeed, MethodName::Query, 0).await,
+        unauthorized
+    );
+    assert_eq!(ask(api(), &group(G), q, MethodName::Query, 0).await, unauthorized);
+    assert_eq!(ask(api(), &control, q, MethodName::Tail, 0).await, unauthorized);
+    assert_eq!(
+        ask(api(), &control, q, MethodName::Stats, 4).await,
+        Err(ErrorCode::ValidationError)
+    );
+}

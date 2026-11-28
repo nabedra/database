@@ -417,10 +417,19 @@ impl Worker {
             let Some(leader) = self.leader(&info) else {
                 return;
             };
+            // A barrier names the columns it reads (F refuses none, DB-9): the ones this range
+            // serves. With none served yet there is nothing to serve, and the range waits.
+            let columns = self
+                .on_core(table, Class::Apply, move |t| t.serving(range).to_vec())
+                .await
+                .unwrap_or_default();
+            if columns.is_empty() {
+                return;
+            }
             let barrier = BarrierRange {
                 group: info.group.clone(),
                 routing_epoch: info.routing_epoch,
-                columns: Vec::new(),
+                columns,
             };
             let wait = self.barriers.wait(table, vec![(leader, barrier)]);
             match nabedra_rt::time::timeout(self.config.barrier_retry * 4, wait).await {
@@ -430,9 +439,11 @@ impl Worker {
                         self.update(table, range, |r| r.seen = r.seen.max(p.index));
                     }
                     Some(BarrierAnswer::NotLeader { hint }) => self.not_leader(table, range, hint),
+                    None => self.not_leader(table, range, None),
                     _ => {}
                 },
-                Err(_) => {}
+                // No answer: the asked node may be down; ask the next voter.
+                Err(_) => self.not_leader(table, range, None),
             }
         }
         let Some(barrier) = *target else { return };
