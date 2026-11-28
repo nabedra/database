@@ -17,6 +17,24 @@ use std::{
 /// and String capacity. Field attachment must retain the same whole-command
 /// owner when a canonical JSON field is extracted or cloned.
 pub trait OwnedPayload: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// Optional binary encoding for a normal Raft entry. Other uses of the
+    /// payload, including JSON digests, retain its ordinary Serde encoding.
+    fn has_binary_section(&self) -> bool {
+        false
+    }
+    fn binary_len(&self) -> Result<usize, ProtocolError> {
+        Err(invalid())
+    }
+    fn encode_binary(&self, _out: &mut [u8]) -> Result<(), ProtocolError> {
+        Err(invalid())
+    }
+    fn binary_decode_budget(_input: &[u8]) -> Result<usize, ProtocolError> {
+        Err(invalid())
+    }
+    fn decode_binary(_input: &[u8], _owner: &Arc<ScratchLease>) -> Result<Self, ProtocolError> {
+        Err(invalid())
+    }
+
     fn heap_bytes(&self) -> Result<usize, ProtocolError>;
     fn attach_fields(&self, owner: Arc<ScratchLease>) -> Result<(), ProtocolError>;
     fn fields_attached(&self) -> bool;

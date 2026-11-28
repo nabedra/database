@@ -8,7 +8,13 @@
 // T6 (gateway) and T7 (activation) construct and call this; until then only tests do.
 #![cfg_attr(not(test), allow(dead_code))]
 use super::*;
-use crate::oltp::mvcc::store::consensus::ReadBarrier;
+use crate::oltp::{
+    mvcc::store::{
+        consensus::ReadBarrier,
+        row::{ReadVectors, VectorImage},
+    },
+    pool::ByteClass,
+};
 
 /// The newest committed state of one key on this replica.
 #[derive(Debug)]
@@ -118,13 +124,15 @@ impl ParticipantHandle {
     /// `direct_dedup_after_barrier` and `direct_latest`, one native job each,
     /// with one Query-class job. `None` means this replica has not applied
     /// the barrier's index yet. Each part keeps its own error, so callers
-    /// map them exactly as they mapped the separate reads.
+    /// map them exactly as they mapped the separate reads. A get also reads
+    /// the selected row version's vectors from this snapshot.
     pub async fn direct_snapshot(
         &self,
         barrier: u64,
         table_id: Uuid,
         anchor: Key,
         request_id: Uuid,
+        include_vectors: bool,
     ) -> Result<Option<DirectSnapshot>, ProtocolError> {
         self.direct_local()?;
         let machine = self.local_machine();
@@ -135,7 +143,7 @@ impl ParticipantHandle {
         machine.range_clock().wait_latest(&key).await?;
         let group = self.identity.clone();
         let store = machine.store.clone();
-        let raw = machine
+        let result = machine
             .store
             .read(
                 TransactionBudget {
@@ -153,7 +161,7 @@ impl ParticipantHandle {
                     if applied.is_none_or(|applied| applied < barrier) {
                         tracing::error!(group=%group.group_id, ?applied, required=barrier,
                             "direct read barrier not applied in the read snapshot");
-                        return view.encode(&SnapshotReply::<'_>::default());
+                        return view.encode(&SnapshotReply::<ReadVectors>::default());
                     }
                     let raw = view.pinned(CONFIG)?.ok_or_else(invalid)?;
                     if raw.len() > METADATA_BYTES {
@@ -175,7 +183,7 @@ impl ParticipantHandle {
                         Ok(found) => (found, None),
                         Err(error) => (None, Some(error)),
                     };
-                    latest_in(view, &group, &config, &key, |view, latest| {
+                    latest_in(view, &group, &config, &key, |view, latest, version, logical| {
                         let (latest, latest_error) = match latest {
                             // A dedup hit answers both callers from the
                             // record: the row value is not needed, and the
@@ -190,19 +198,42 @@ impl ParticipantHandle {
                             Ok(latest) => (Some(latest), None),
                             Err(error) => (None, Some(error)),
                         };
+                        let vectors = match version {
+                            Some(version) if include_vectors && dedup.is_none() => {
+                                ReadVectors::load(view, logical, &version)?
+                            }
+                            _ => ReadVectors::default(),
+                        };
                         view.encode(&SnapshotReply {
                             epochs: Some(epochs),
                             dedup,
                             dedup_error,
                             latest,
                             latest_error,
+                            vectors: (!vectors.is_empty()).then_some(vectors),
                         })
                     })
                 },
             )
-            .await?;
-        let reply: SnapshotReply<'_> =
+            .await;
+        let raw = machine.note_damage(result).await?;
+        let reply: SnapshotReply<'_, &RawValue> =
             serde_json::from_slice(raw.as_slice()).map_err(|_| recovery_unknown())?;
+        let vectors = match reply.vectors {
+            Some(vectors) => {
+                let owner = Arc::new(machine.store.resources().reserve_scratch(
+                    ByteClass::Data,
+                    crate::oltp::mvcc::json_decode_budget(vectors.get().as_bytes())?,
+                )?);
+                let vectors: Vec<VectorImage> =
+                    serde_json::from_str(vectors.get()).map_err(|_| recovery_unknown())?;
+                for vector in &vectors {
+                    vector.value.attach_charge(owner.clone())?;
+                }
+                vectors
+            }
+            None => Vec::new(),
+        };
         let Some(epochs) = reply.epochs else {
             return Ok(None);
         };
@@ -218,6 +249,7 @@ impl ParticipantHandle {
                 None => Ok(reply.dedup),
             },
             latest,
+            vectors,
         }))
     }
 
@@ -245,7 +277,7 @@ impl ParticipantHandle {
                     let config: Config =
                         serde_json::from_slice(&raw).map_err(|_| recovery_unknown())?;
                     drop(raw);
-                    latest_in(view, &group, &config, &key, |view, reply| {
+                    latest_in(view, &group, &config, &key, |view, reply, _, _| {
                         view.encode(&reply?)
                     })
                 },
@@ -262,19 +294,22 @@ pub struct DirectSnapshot {
     pub epochs: ParticipantEpochs,
     pub dedup: Result<Option<crate::oltp::mvcc::store::direct::DedupLookup>, ProtocolError>,
     pub latest: Result<LatestRead, ProtocolError>,
+    pub vectors: Vec<VectorImage>,
 }
 
 /// `direct_snapshot`'s native reply. No `epochs`: the barrier index was not
 /// applied in the snapshot.
 #[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SnapshotReply<'a> {
+#[serde(deny_unknown_fields, bound(deserialize = "Vectors: Deserialize<'de>"))]
+struct SnapshotReply<'a, Vectors> {
     epochs: Option<ParticipantEpochs>,
     dedup: Option<crate::oltp::mvcc::store::direct::DedupLookup>,
     dedup_error: Option<ProtocolError>,
     #[serde(borrow)]
     latest: Option<LatestReply<'a>>,
     latest_error: Option<ProtocolError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vectors: Option<Vectors>,
 }
 
 impl From<LatestReply<'_>> for LatestRead {
@@ -303,28 +338,30 @@ fn latest_in<'a, R>(
     finish: impl for<'r> FnOnce(
         &mut crate::oltp::pool::GroupRead<'a>,
         Result<LatestReply<'r>, ProtocolError>,
+        Option<row::Version<'r>>,
+        &[u8],
     ) -> Result<R, ProtocolError>,
 ) -> Result<R, ProtocolError> {
     let latest = match ReadTs::new(u64::MAX) {
         Ok(latest) => latest,
-        Err(_) => return finish(view, Err(invalid())),
+        Err(_) => return finish(view, Err(invalid()), None, &[]),
     };
     match lineage::validate_read(config, latest) {
         Ok(()) => {}
         Err(error) if error.code == ErrorCode::SplitPublicationPending => {
-            return finish(view, Ok(LatestReply::SplitInProgress));
+            return finish(view, Ok(LatestReply::SplitInProgress), None, &[]);
         }
         Err(error) if error.code == ErrorCode::StorageUnavailable => {
-            return finish(view, Ok(LatestReply::NotOwned));
+            return finish(view, Ok(LatestReply::NotOwned), None, &[]);
         }
-        Err(error) => return finish(view, Err(error)),
+        Err(error) => return finish(view, Err(error), None, &[]),
     }
     if !owns(group, &config.span, key) {
-        return finish(view, Ok(LatestReply::NotOwned));
+        return finish(view, Ok(LatestReply::NotOwned), None, &[]);
     }
     let length = match key_length(key) {
         Ok(length) => length,
-        Err(error) => return finish(view, Err(error)),
+        Err(error) => return finish(view, Err(error), None, &[]),
     };
     view.with_scratch_buffer(length + 9, |view, buffer| {
         encode_key(key, &mut buffer[1..1 + length]);
@@ -338,14 +375,14 @@ fn latest_in<'a, R>(
             None => Ok(false),
         });
         match blocked {
-            Err(error) => return finish(view, Err(error)),
-            Ok(true) => return finish(view, Ok(LatestReply::Blocked)),
+            Err(error) => return finish(view, Err(error), None, &[]),
+            Ok(true) => return finish(view, Ok(LatestReply::Blocked), None, &[]),
             Ok(false) => {}
         }
         buffer[0] = VALUE;
         buffer[end..].copy_from_slice(&0u64.to_be_bytes());
         let record = match view.first_from(&buffer[..end], buffer) {
-            Err(error) => return finish(view, Err(error)),
+            Err(error) => return finish(view, Err(error), None, &[]),
             Ok(None) => {
                 return finish(
                     view,
@@ -353,6 +390,8 @@ fn latest_in<'a, R>(
                         version: None,
                         value: None,
                     }),
+                    None,
+                    &[],
                 );
             }
             Ok(Some(record)) => record,
@@ -368,16 +407,18 @@ fn latest_in<'a, R>(
             ))
             .map_err(|_| recovery_unknown())?;
             let value = row::Version::decode(record.value())?;
-            Ok((version, value.value))
+            Ok((version, value))
         })();
         match decoded {
-            Err(error) => finish(view, Err(error)),
+            Err(error) => finish(view, Err(error), None, &[]),
             Ok((version, value)) => finish(
                 view,
                 Ok(LatestReply::Value {
                     version: Some(version),
-                    value,
+                    value: value.value,
                 }),
+                Some(value),
+                &buffer[1..end],
             ),
         }
     })

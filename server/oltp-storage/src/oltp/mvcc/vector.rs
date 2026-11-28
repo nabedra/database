@@ -33,14 +33,14 @@ pub enum VectorKind {
     Multi,
 }
 impl VectorKind {
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         match self {
             Self::Dense => 1,
             Self::Sparse => 2,
             Self::Multi => 3,
         }
     }
-    fn from_code(code: u8) -> Option<Self> {
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
         Some(match code {
             1 => Self::Dense,
             2 => Self::Sparse,
@@ -134,6 +134,9 @@ impl VectorValue {
         head[0] = kind;
         head[1..].copy_from_slice(&checksum(kind, bytes).to_le_bytes());
         Some(())
+    }
+    pub(crate) fn decode_into(&self, out: &mut [u8]) -> Option<()> {
+        decode(self.text(), out)
     }
     /// The value bytes, for tests and readers that own their memory.
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
@@ -260,7 +263,7 @@ impl RowSearch {
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 with padding, written without an intermediate buffer.
-struct Base64<'a>(&'a [u8]);
+pub(crate) struct Base64<'a>(pub(crate) &'a [u8]);
 impl fmt::Display for Base64<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for part in self.0.chunks(768) {

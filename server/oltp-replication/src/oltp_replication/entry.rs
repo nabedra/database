@@ -18,6 +18,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+mod wire;
+
 pub type LeaderId = openraft::impls::leader_id_adv::LeaderId<u64, u64>;
 pub type CommittedLeaderId = <LeaderId as RaftLeaderId>::Committed;
 pub type LogId = openraft::LogId<CommittedLeaderId>;
@@ -181,12 +183,17 @@ impl<D: CommandData> OwnedRaftEntry<D> {
         class: ByteClass,
         max_decode_bytes: usize,
     ) -> Result<Self, ProtocolError> {
-        Self::from_owned(OwnedCommand::decode_json(
-            input,
-            shared,
-            class,
-            max_decode_bytes,
-        )?)
+        if wire::binary_body(input.as_slice())?.is_some() {
+            let required = Self::wire_decode_budget(input.as_slice())?;
+            if required > max_decode_bytes {
+                return Err(invalid("Raft entry does not fit its decode budget"));
+            }
+            let owner = Arc::new(shared.reserve_scratch(class, required)?);
+            return Self::from_owned(Self::decode_reserved(input, owner)?);
+        }
+        let entry = Self::from_owned(OwnedCommand::decode_json(input, shared, class, max_decode_bytes)?)?;
+        entry.reject_json_binary()?;
+        Ok(entry)
     }
     /// Native log_read_owned returns this envelope directly from the pinned
     /// value's decode task. No apply or small-reply buffer leaves that task.

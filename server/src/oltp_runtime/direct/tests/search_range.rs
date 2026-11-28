@@ -21,6 +21,8 @@ use crate::oltp_replication::{owned::OwnedCommand, types::Timestamp};
 use crate::protocol::{Embed, Vector};
 use serde_json::{Value, json};
 
+mod x2;
+
 struct VectorGate;
 impl DirectGate for VectorGate {
     fn direct_active(&self) -> bool {
@@ -395,14 +397,10 @@ async fn vs18_upsert_many_and_delete_many_on_a_fenced_range_answer_every_row() {
     search.shutdown().await;
 }
 
-/// The rv-oltp suspicion, decided: a row of a search table may hold 1 MiB of
-/// vector bytes (contract "Limits"), but a `DirectCommit` carries them as
-/// base64 JSON, a third larger, and the leader proposes at most
-/// `MAX_DIRECT_ENTRY_BYTES`. A row with up to about 768 KiB of vectors commits
-/// directly; a larger one falls back to the queued path (as a resource limit),
-/// where it is a `PutRow` (`store/direct/tests/search/write_path.rs`, vs17).
+/// Large values that used to exceed the direct entry budget in base64 fit
+/// when the entry carries the vector bytes directly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn vs17_a_row_near_one_mebibyte_of_vectors_takes_the_queued_path() {
+async fn vs17_a_row_near_one_mebibyte_of_vectors_commits_directly() {
     const DIM: u16 = 4096;
     let search = Search::new(vec![multi(4, "m", DIM)]).await;
     let row = |id: i64, n: u16| {
@@ -416,20 +414,15 @@ async fn vs17_a_row_near_one_mebibyte_of_vectors_takes_the_queued_path() {
     let values: Vec<f32> = (0..40 * u32::from(DIM)).map(|i| i as f32).collect();
     assert_eq!(seen.vectors, BTreeMap::from([(4, (seen.version, le(&values)))]));
     // 63 vectors: 1,032,192 bytes, inside the row limit, 1.31 MiB of base64.
-    let answer = search.execute("table.insert", json!({"row": row(2, 63)})).await;
-    assert!(
-        matches!(answer, DirectResponse::Fallback { reason: FallbackReason::ResourceLimit }),
-        "{answer:?}"
-    );
-    assert_eq!(search.read(2).await.value, None);
+    assert_eq!(search.run("table.insert", json!({"row": row(2, 63)})).await, "null");
+    let seen = search.read(2).await;
+    let values: Vec<f32> = (0..63 * u32::from(DIM)).map(|i| i as f32).collect();
+    assert_eq!(seen.vectors, BTreeMap::from([(4, (seen.version, le(&values)))]));
     search.shutdown().await;
 }
 
-/// `table.get` answers a stored row (`RowMode::Stored`): every column but the
-/// embedded ones. On a search range the vectors are `'x'` records, which the
-/// direct read path does not put back into the row yet.
+/// A direct get includes vector values stored under `'x'`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "VEC-BUG-get-omits-vectors"]
 async fn vs18_a_get_of_a_search_row_answers_its_vectors() {
     let search = Search::new(vec![dense(1, "v", 2, None)]).await;
     let row = json!({"id": 1, "value": 1, "tag": "t", "score": 0.5, "v": {"f32": "AACAPwAAAEA="}});

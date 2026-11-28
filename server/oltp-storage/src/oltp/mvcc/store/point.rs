@@ -151,6 +151,7 @@ impl ParticipantMachine {
                                 key: key.clone(),
                                 version: stamp,
                                 value,
+                                vectors: Vec::new(),
                             })))
                         })?;
                         match outcome {

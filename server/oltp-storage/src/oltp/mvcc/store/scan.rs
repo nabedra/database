@@ -39,6 +39,8 @@ pub struct ScanRecord {
     pub key: MvccKey,
     pub version: Option<CommitTs>,
     pub value: Option<super::super::CanonicalJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vectors: Vec<row::VectorImage>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -95,7 +97,7 @@ impl ParticipantMachine {
             resources.reserve_scratch(ByteClass::Data, bytes)?
         });
         let group = self.store.identity().clone();
-        self.store
+        let result = self.store
             .read_owned(
                 TransactionBudget {
                     scratch_bytes: 32 << 20,
@@ -270,7 +272,7 @@ impl ParticipantMachine {
                             buffer[0] = VALUE;
                             buffer[end..].copy_from_slice(&(!request.read_ts.get()).to_be_bytes());
                             let version = view.first_from(&buffer[..end], buffer)?;
-                            let (stamp, value) = if let Some(version) = &version {
+                            let (stamp, value, vectors) = if let Some(version) = &version {
                                 if version.key().len() != buffer.len() {
                                     return Err(recovery_unknown());
                                 }
@@ -281,9 +283,10 @@ impl ParticipantMachine {
                                 ))
                                 .map_err(|_| recovery_unknown())?;
                                 let decoded = row::Version::decode(version.value())?;
-                                (Some(stamp), decoded.value)
+                                let vectors = row::ReadVectors::load(view, logical, &decoded)?;
+                                (Some(stamp), decoded.value, vectors)
                             } else {
-                                (None, None)
+                                (None, None, row::ReadVectors::default())
                             };
                             let cost = logical
                                 .len()
@@ -296,6 +299,7 @@ impl ParticipantMachine {
                                     })
                                 })
                                 .and_then(|n| n.checked_add(512))
+                                .and_then(|n| n.checked_add(vectors.retained_bytes()))
                                 .ok_or_else(invalid)?;
                             if used.checked_add(cost).is_none_or(|n| n > request.max_bytes) {
                                 return Ok(None);
@@ -314,6 +318,7 @@ impl ParticipantMachine {
                                 key,
                                 version: stamp,
                                 value,
+                                vectors: vectors.into_images(&owner)?,
                             })))
                         })?;
                         match outcome {
@@ -360,7 +365,8 @@ impl ParticipantMachine {
                     )
                 },
             )
-            .await
+            .await;
+        self.note_damage(result).await
     }
 }
 impl ParticipantHandle {
@@ -569,9 +575,13 @@ impl OwnedPayload for ScanPage {
             Self::Records { records, .. } => records.iter().try_fold(
                 records.capacity() * std::mem::size_of::<ScanRecord>(),
                 |n, r| {
-                    n.checked_add(r.key.heap_bytes())
+                    let bytes = n.checked_add(r.key.heap_bytes())
                         .and_then(|n| n.checked_add(512))
-                        .ok_or_else(invalid)
+                        .and_then(|n| n.checked_add(r.vectors.capacity().checked_mul(size_of::<row::VectorImage>())?))
+                        .ok_or_else(invalid)?;
+                    r.vectors.iter().try_fold(bytes, |n, image| {
+                        n.checked_add(image.value.heap_bytes()?).ok_or_else(invalid)
+                    })
                 },
             ),
         }
@@ -582,6 +592,9 @@ impl OwnedPayload for ScanPage {
                 if let Some(v) = &record.value {
                     v.attach_charge(owner.clone())?
                 }
+                for vector in &record.vectors {
+                    vector.value.attach_charge(owner.clone())?;
+                }
             }
         }
         Ok(())
@@ -591,7 +604,8 @@ impl OwnedPayload for ScanPage {
             Self::Blocked { .. } => true,
             Self::Records { records, .. } => records
                 .iter()
-                .all(|r| r.value.as_ref().is_none_or(|v| v.is_charged())),
+                .all(|r| r.value.as_ref().is_none_or(|v| v.is_charged())
+                    && r.vectors.iter().all(|v| v.value.is_charged())),
         }
     }
 }
