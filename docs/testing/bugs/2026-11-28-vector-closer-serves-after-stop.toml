@@ -1,0 +1,14 @@
+id = "VEC-BUG-closer-serves-after-stop"
+title = "A stopped direct switch still answers search barriers and retains the closer"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G02"]
+scenarios = ["VS01", "VS04"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/src/oltp_runtime/search/closer/tests.rs::vs04_direct_switch_stop_ends_the_closer_and_refuses_barriers"
+seed = "unknown"
+why_not_caught = "The ownership test dropped Running directly without stopping the direct switch."
+invariant_added = "Stop withdraws the barrier registration and joins the closer even during a pending timestamp call."
+fix_commits = ["db007054daee38890386bac60d49f758a42814ea"]
+revert_patch_ok = false

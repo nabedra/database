@@ -66,12 +66,13 @@ pub trait SearchServices: Send + Sync {
     ) -> ParticipantFuture<'a, Option<u64>>;
 }
 
-/// DB-9: the barrier serves only published column incarnations. An empty
-/// `serving` and `text` serve nothing.
+/// DB-9: the barrier requires at least one column and serves only published
+/// column incarnations.
 pub fn serves(schema: &SearchSchema, columns: &[ColumnId]) -> bool {
-    columns.iter().all(|id| {
-        schema.serving.contains(id) || schema.text.iter().any(|t| t.id == *id && t.serving)
-    })
+    !columns.is_empty()
+        && columns.iter().all(|id| {
+            schema.serving.contains(id) || schema.text.iter().any(|t| t.id == *id && t.serving)
+        })
 }
 
 /// Intents read per page of the barrier's scan.
@@ -139,8 +140,7 @@ impl ParticipantHandle {
                 Confirm::Lease => consensus.lease_read_position().await,
             }
         };
-        let wait = deadline.saturating_duration_since(nabedra_rt::time::now());
-        let Ok(Ok(captured)) = nabedra_rt::time::timeout(wait, confirmed).await else {
+        let Ok(Ok(captured)) = nabedra_rt::time::timeout_at(deadline, confirmed).await else {
             return Ok(not_leader());
         };
         // A follower may have applied, and fed a worker, up to the committed
@@ -173,13 +173,17 @@ impl ParticipantHandle {
         }
         // A frozen source serves only while its split is unpublished.
         if state.source {
-            match services
-                .moved(&self.identity, state.authority, state.routing_epoch)
-                .await
+            match nabedra_rt::time::timeout_at(
+                deadline,
+                services.moved(&self.identity, state.authority, state.routing_epoch),
+            )
+            .await
             {
-                Ok(None) => {}
-                Ok(Some(routing_epoch)) => return Ok(SearchBarrier::StaleRoute { routing_epoch }),
-                Err(_) => return Ok(SearchBarrier::Unavailable),
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(routing_epoch))) => {
+                    return Ok(SearchBarrier::StaleRoute { routing_epoch });
+                }
+                _ => return Ok(SearchBarrier::Unavailable),
             }
         }
         // Every committed intent at or below the answer is resolved first
@@ -194,10 +198,14 @@ impl ParticipantHandle {
                     continue;
                 }
                 if nabedra_rt::time::now() >= deadline
-                    || services
-                        .settle(self, state.authority, txn, manifest)
-                        .await
-                        .is_err()
+                    || !matches!(
+                        nabedra_rt::time::timeout_at(
+                            deadline,
+                            services.settle(self, state.authority, txn, manifest),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    )
                 {
                     return Ok(SearchBarrier::Unavailable);
                 }
@@ -337,6 +345,14 @@ impl SearchLeader {
         all.push(Arc::downgrade(&leader));
         Ok(leader)
     }
+    /// Withdraws this leader's registration if it is still current.
+    pub fn uninstall(&self) {
+        leaders()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|leader| !std::ptr::eq(leader.as_ptr(), self));
+    }
+
     /// The search leader installed for `worker_id`, if any.
     pub fn of(worker_id: Uuid) -> Option<Arc<Self>> {
         leaders()

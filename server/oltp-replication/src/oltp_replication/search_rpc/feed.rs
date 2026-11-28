@@ -31,7 +31,7 @@ pub(super) fn plan(
     prologue: &SearchPrologue,
     default: ReceivePlan,
 ) -> Result<ReceivePlan, ProtocolError> {
-    if endpoint.local.is_none() {
+    if endpoint.feed.is_none() {
         return Err(unsupported());
     }
     if prologue.vector_bytes != 0 || prologue.body_bytes > MAX_REQUEST_BYTES {
@@ -46,7 +46,8 @@ pub(super) async fn handle(
     prologue: SearchPrologue,
     sections: ChargedSections,
 ) -> Result<ChargedReply, ProtocolError> {
-    let local = endpoint.local.as_ref().ok_or_else(unsupported)?;
+    let feed = endpoint.feed.as_ref().ok_or_else(unsupported)?;
+    let local = &feed.local;
     if prologue.vector_bytes != 0 || prologue.body_bytes > MAX_REQUEST_BYTES {
         return Err(invalid());
     }
@@ -58,14 +59,20 @@ pub(super) async fn handle(
             SearchAnswer::Tail(tail(endpoint, local, request, &mut vectors).await?)
         }
         SearchMethod::SnapshotOpen(request) => {
-            SearchAnswer::SnapshotOpen(open(endpoint, local, request).await?)
+            SearchAnswer::SnapshotOpen(open(endpoint, feed, request).await?)
         }
         SearchMethod::SnapshotPage(request) => {
             let _wire = wire_charge(local, request.max_bytes)?;
-            SearchAnswer::SnapshotPage(page(endpoint, request, &mut vectors).await?)
+            SearchAnswer::SnapshotPage(if &request.group == endpoint.group() {
+                page(&feed.images, request, &mut vectors).await?
+            } else {
+                SnapshotPageReply::Expired
+            })
         }
         SearchMethod::SnapshotClose(request) => {
-            endpoint.images.close(&request.group, request.cursor);
+            if &request.group == endpoint.group() {
+                feed.images.close(&request.group, request.cursor);
+            }
             SearchAnswer::SnapshotClose
         }
         _ => return Err(invalid()),
@@ -236,14 +243,14 @@ fn row_json(value: &CanonicalJson) -> Result<RowJson, ProtocolError> {
 
 async fn open(
     endpoint: &SearchRpcEndpoint,
-    local: &Arc<dyn LocalReplicas>,
+    feed: &FeedState,
     request: SnapshotOpen,
 ) -> Result<SnapshotOpenReply, ProtocolError> {
-    let Some(handle) = hosted(endpoint, local, &request.group) else {
+    let Some(handle) = hosted(endpoint, &feed.local, &request.group) else {
         return Ok(SnapshotOpenReply::NotHosted);
     };
     Ok(
-        match endpoint
+        match feed
             .images
             .open_local(&handle, request.routing_epoch)
             .await?
@@ -268,12 +275,11 @@ async fn open(
 }
 
 async fn page(
-    endpoint: &SearchRpcEndpoint,
+    images: &ImageCursors,
     request: SnapshotPageRequest,
     vectors: &mut VectorSection,
 ) -> Result<SnapshotPageReply, ProtocolError> {
-    let Some(page) = endpoint
-        .images
+    let Some(page) = images
         .page(
             &request.group,
             request.cursor,
@@ -418,7 +424,7 @@ mod tests {
             group(2),
             Arc::new(Role(role)),
             Arc::new(Empty(shared.clone(), Default::default())),
-            CursorLimits::default(),
+            ImageCursors::default(),
         )
     }
     fn prologue(method: MethodName, body_bytes: usize, vector_bytes: u32) -> Vec<u8> {
@@ -481,7 +487,7 @@ mod tests {
             group(2),
             Arc::new(Role(Some(CallerRole::Search(Text::try_from("db").unwrap())))),
             local.clone(),
-            CursorLimits::default(),
+            ImageCursors::default(),
         );
         let mut other = group(2);
         other.group_format_version = 2;

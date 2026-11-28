@@ -23,7 +23,7 @@ use crate::{
                 KeySpan, ParticipantHandle,
                 row::Columns,
                 search::SearchSchema,
-                search_image::{CursorLimits, ImageCursors},
+                search_image::ImageCursors,
             },
             vector::VectorKind,
         },
@@ -237,9 +237,10 @@ pub enum SearchAnswer {
 
 // ---- wire vectors (2.7) and row images ----
 
-/// Bytes `[offset, offset + len)` of section 1. Dense `dim × f32 LE`, sparse
-/// indices `n × u32 LE` and weights `n × f32 LE` as two refs, multi
-/// `n × dim × f32 LE`; values as written, never normalized.
+/// Bytes `[offset, offset + len)` of section 1. A feed vector uses one ref:
+/// dense `dim × f32 LE`, sparse `n × u32 LE` indices followed by
+/// `n × f32 LE` weights, or multi `n × dim × f32 LE`. The values are as
+/// written, without normalization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VecRef {
@@ -1012,19 +1013,22 @@ pub struct SearchRpcEndpoint {
     purpose: Purpose,
     group: GroupIdentity,
     roles: Arc<dyn RoleCheck>,
-    /// `None`: an endpoint without replicas, which serves nothing.
-    local: Option<Arc<dyn LocalReplicas>>,
-    /// The search image cursors of this group's voter (E).
+    feed: Option<FeedState>,
+}
+
+struct FeedState {
+    local: Arc<dyn LocalReplicas>,
+    /// The shared registry for this voter.
     images: ImageCursors,
 }
+
 impl SearchRpcEndpoint {
     pub fn new(purpose: Purpose, group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<Self> {
         Arc::new(Self {
             purpose,
             group,
             roles,
-            local: None,
-            images: ImageCursors::default(),
+            feed: None,
         })
     }
     /// An endpoint whose handlers serve from this worker's replicas.
@@ -1033,14 +1037,13 @@ impl SearchRpcEndpoint {
         group: GroupIdentity,
         roles: Arc<dyn RoleCheck>,
         local: Arc<dyn LocalReplicas>,
-        limits: CursorLimits,
+        images: ImageCursors,
     ) -> Arc<Self> {
         Arc::new(Self {
             purpose,
             group,
             roles,
-            local: Some(local),
-            images: ImageCursors::new(limits),
+            feed: Some(FeedState { local, images }),
         })
     }
     pub fn group(&self) -> &GroupIdentity {
@@ -1152,8 +1155,9 @@ pub fn feed_endpoint(
     group: GroupIdentity,
     roles: Arc<dyn RoleCheck>,
     local: Arc<dyn LocalReplicas>,
+    images: ImageCursors,
 ) -> Arc<SearchRpcEndpoint> {
-    SearchRpcEndpoint::serving(Purpose::SearchFeed, group, roles, local, CursorLimits::default())
+    SearchRpcEndpoint::serving(Purpose::SearchFeed, group, roles, local, images)
 }
 /// The SearchFeed endpoint of a Catalog group (J: `Routes`).
 pub fn routes_endpoint(group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<SearchRpcEndpoint> {

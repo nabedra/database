@@ -174,7 +174,7 @@ impl HostedGroupManager {
 
 /// Stops routing to this host's replica and shuts the host down. Returns the
 /// route it removed, or `None` when another host took the route meanwhile.
-async fn retire<C, M>(
+pub(super) async fn retire<C, M>(
     routes: &Routes,
     identity: &GroupIdentity,
     node: u64,

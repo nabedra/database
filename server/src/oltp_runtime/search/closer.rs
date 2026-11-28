@@ -85,12 +85,28 @@ pub(crate) struct LeaderPorts {
     pub(crate) control: Arc<ControlClient>,
 }
 
-/// A running closer and the search leader memory it holds. Its task holds it
-/// weakly, so the closer, the leader memory and their clients (each of which
-/// holds the worker's shared resources) end when the owner drops this, as the
-/// executor's expiry task ends with the executor.
+/// Owns the closer and its search leader registration.
 pub(crate) struct Running {
-    _closer: Arc<tokio::sync::Mutex<Closer>>,
+    leader: Arc<SearchLeader>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    pub(super) async fn stop(mut self) {
+        self.cancel();
+        let _ = (&mut self.task).await;
+    }
+
+    fn cancel(&self) {
+        self.leader.uninstall();
+        self.task.abort();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// Installs the search leader and starts the closer while the caller keeps
@@ -111,7 +127,7 @@ pub(super) fn spawn(services: &DirectLeaderServices, ports: Option<LeaderPorts>)
         LeaderStatus::Local(status) => Arc::new(status),
         LeaderStatus::Remote(topology) => Arc::new(ParticipantStatus {
             topology,
-            shared: services.shared.clone(),
+            shared: Arc::downgrade(&services.shared),
             transport: services.transport.clone(),
             control,
         }),
@@ -134,26 +150,18 @@ pub(crate) fn start(
 ) -> Result<Running, ProtocolError> {
     let leader = SearchLeader::install(resources, services)?;
     let clock: Clock = Arc::new(nabedra_rt::time::unix_ms);
-    let closer = Arc::new(tokio::sync::Mutex::new(Closer::new(
-        resources, leader, timestamps, clock,
-    )));
-    let weak = Arc::downgrade(&closer);
-    nabedra_rt::task::spawn(async move {
+    let mut closer = Closer::new(resources, leader.clone(), timestamps, clock);
+    let task = nabedra_rt::task::spawn(async move {
         let mut tick = nabedra_rt::time::interval(TICK);
         tick.set_missed_tick_behavior(nabedra_rt::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            // Held only for one tick: between ticks the task holds nothing.
-            let Some(closer) = weak.upgrade() else {
-                return;
-            };
-            let ticked = closer.lock().await.tick().await;
-            if ticked.is_none() {
+            if closer.tick().await.is_none() {
                 return;
             }
         }
     });
-    Ok(Running { _closer: closer })
+    Ok(Running { leader, task })
 }
 
 /// The timestamps this closer fetched, oldest first, each with the wall time
@@ -211,6 +219,7 @@ impl Closer {
     }
     /// One tick: the ranges it closed, or `None` once the worker is gone.
     pub(crate) async fn tick(&mut self) -> Option<usize> {
+        let deadline = nabedra_rt::time::now() + TICK;
         let resources = self.resources.upgrade()?;
         let wanted = self.leader.wanted((self.clock)());
         // A range closes only while it has interest; otherwise nothing is
@@ -218,9 +227,13 @@ impl Closer {
         if wanted.is_empty() {
             return Some(0);
         }
-        match self.timestamps.allocate_direct(1).await {
-            Ok(range) => self.stamps.fetched(range.first(), (self.clock)()),
-            Err(error) => tracing::debug!(code = ?error.code, "closer timestamp fetch failed"),
+        match nabedra_rt::time::timeout_at(deadline, self.timestamps.allocate_direct(1)).await {
+            Ok(Ok(range)) => self.stamps.fetched(range.first(), (self.clock)()),
+            Ok(Err(error)) => tracing::debug!(code = ?error.code, "closer timestamp fetch failed"),
+            Err(_) => {
+                tracing::debug!("closer timestamp fetch timed out");
+                return Some(0);
+            }
         }
         let Some((ts, unix_ms)) = self.stamps.ripe((self.clock)()) else {
             return Some(0);
@@ -230,7 +243,7 @@ impl Closer {
             .filter(|handle| wanted.contains(&handle.identity().group_id));
         let leader = &self.leader;
         let closed = futures_util::future::join_all(
-            ranges.map(|handle| async move { close(leader, &handle, ts, unix_ms).await }),
+            ranges.map(|handle| async move { close(leader, &handle, ts, unix_ms, deadline).await }),
         )
         .await;
         Some(closed.into_iter().filter(|closed| *closed).count())
@@ -244,6 +257,7 @@ async fn close(
     handle: &ParticipantHandle,
     ts: CommitTs,
     unix_ms: u64,
+    deadline: tokio::time::Instant,
 ) -> bool {
     let group = handle.identity().group_id;
     if leader.floor(group).is_some_and(|(floor, _)| floor >= ts) {
@@ -256,7 +270,9 @@ async fn close(
         return false;
     }
     let proposed = async {
-        let epochs = handle.direct_epochs().await?;
+        let epochs = nabedra_rt::time::timeout_at(deadline, handle.direct_epochs())
+            .await
+            .map_err(|_| unknown("closed epoch read timed out"))??;
         let command = OwnedCommand::new_owned(
             ParticipantCommand::Closed(Closed {
                 authority: epochs.authority,
@@ -327,7 +343,7 @@ impl Decisions for Arc<dyn StatusService> {
 /// Status over the service lane, as a replica member of the range.
 pub(crate) struct ParticipantStatus {
     pub(crate) topology: StatusTopology,
-    pub(crate) shared: Arc<WorkerSharedResources>,
+    pub(crate) shared: Weak<WorkerSharedResources>,
     pub(crate) transport: WorkerClient,
     pub(crate) control: Arc<ControlClient>,
 }
@@ -359,9 +375,10 @@ impl Decisions for ParticipantStatus {
     ) -> ConsensusFuture<'a, Option<VerifiedStatusDecision>> {
         Box::pin(async move {
             let (home, action) = decision_route(&self.topology, source, txn, manifest)?;
+            let shared = self.shared.upgrade().ok_or_else(|| unknown("worker stopped"))?;
             StatusProofClient::new(
                 home,
-                self.shared.clone(),
+                shared,
                 self.transport.clone(),
                 self.control.clone(),
                 action,

@@ -20,6 +20,7 @@ use crate::{
                 lineage::SplitBinding,
                 page_root,
                 search::SearchFence,
+                search_image::ImageCursors,
             },
             vector::{SearchColumn, VectorKind},
         },
@@ -224,12 +225,11 @@ struct Voter {
     consensus: Arc<RaftConsensus<DataConfig, ParticipantMachine>>,
     handle: Arc<ParticipantHandle>,
     shared: Arc<WorkerSharedResources>,
+    client: WorkerClient,
     leader: Arc<SearchLeader>,
     /// This voter's SearchFeed endpoint, as the hosted manager binds it.
     endpoint: Arc<crate::oltp_replication::search_rpc::SearchRpcEndpoint>,
     local: Arc<Local>,
-    /// This voter's worker transport; its SearchFeed lane serves `endpoint` (INT2).
-    transport: Arc<WorkerTransport>,
     pool: OltpPool,
     _resident: ResidentGroup,
     stop: Option<oneshot::Sender<()>>,
@@ -281,8 +281,34 @@ fn full() -> KeySpan {
     }
 }
 
+async fn publish_search_column(pool: &OltpPool, group: Uuid) {
+    let pool = pool.clone();
+    nabedra_rt::task::spawn_blocking(move || {
+        let store = pool.kv_store();
+        let snapshot = store.snapshot();
+        let scope = [&[0x40][..], group.as_bytes()].concat();
+        let generation = snapshot
+            .get(&[&scope[..], b"a"].concat())
+            .unwrap()
+            .unwrap();
+        let key = [&scope[..], b"s", &generation, b"mvcc/config/v1"].concat();
+        let raw = snapshot.get(&key).unwrap().unwrap();
+        let mut config: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        config["search"]["serving"] = serde_json::json!([1]);
+        let mut batch = nabedra_kv::WriteBatch::new();
+        batch.put(&key, &serde_json::to_vec(&config).unwrap());
+        store
+            .submit(batch, nabedra_kv::Durability::Sync, Box::new(()))
+            .unwrap()
+            .wait()
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 impl Cluster {
-    /// A fenced search range on three voters, every one an elector.
+    /// A serving search range on three voters, every one an elector.
     async fn new() -> Self {
         let dir =
             Dir(std::env::temp_dir().join(format!("f-search-{}", nabedra_rt::ids::uuid_v4())));
@@ -424,7 +450,8 @@ impl Cluster {
                 resident.bind(purpose, endpoint.clone()).unwrap();
             }
             let (stop, stopped) = oneshot::channel();
-            let task = nabedra_rt::task::spawn(transport.clone().run(listener, async {
+            let client = transport.client();
+            let task = nabedra_rt::task::spawn(transport.run(listener, async {
                 let _ = stopped.await;
             }));
             let dyn_consensus: Arc<dyn Consensus<ParticipantCommand, ParticipantReply>> =
@@ -442,7 +469,12 @@ impl Cluster {
                 hosted: AtomicBool::new(true),
             });
             // As the hosted manager binds it: the SearchFeed lane of the group's replica.
-            let endpoint = feed_endpoint(group.clone(), Arc::new(AnyRole), local.clone());
+            let endpoint = feed_endpoint(
+                group.clone(),
+                Arc::new(AnyRole),
+                local.clone(),
+                ImageCursors::default(),
+            );
             resident.bind(Purpose::SearchFeed, endpoint.clone()).unwrap();
             voters.push(Voter {
                 node,
@@ -450,10 +482,10 @@ impl Cluster {
                 consensus,
                 handle,
                 shared,
+                client,
                 leader,
                 endpoint,
                 local,
-                transport,
                 pool,
                 _resident: resident,
                 stop: Some(stop),
@@ -502,7 +534,7 @@ impl Cluster {
                 },
             ))
             .await;
-        let (_, fenced) = cluster
+        let (position, fenced) = cluster
             .until(ParticipantCommand::SearchFence(SearchFence {
                 authority: cluster.authority,
                 table_id: table,
@@ -527,6 +559,18 @@ impl Cluster {
             panic!("{fenced:?}")
         };
         cluster.direct_epoch = direct.epoch;
+        // J owns publication of the fence's serving columns. Seed the same
+        // published schema on every replica after the Raft fence applies.
+        for voter in &cluster.voters {
+            voter
+                .consensus
+                .raft
+                .wait(Some(Duration::from_secs(10)))
+                .applied_index_at_least(Some(position.index), "search fence applied")
+                .await
+                .unwrap();
+            publish_search_column(&voter.pool, cluster.group.group_id).await;
+        }
         cluster
     }
 
@@ -605,6 +649,14 @@ impl Cluster {
         voter: usize,
         method: SearchMethod,
     ) -> Result<(SearchAnswer, Vec<u8>), ProtocolError> {
+        self.call_with_deadline(voter, method, 5_000).await
+    }
+    async fn call_with_deadline(
+        &self,
+        voter: usize,
+        method: SearchMethod,
+        deadline_ms: u32,
+    ) -> Result<(SearchAnswer, Vec<u8>), ProtocolError> {
         let shared = &self.voters[voter].shared;
         let call = CallId {
             process: Uuid::from_u128(7),
@@ -613,7 +665,7 @@ impl Cluster {
         let header = SearchHeader {
             version: SEARCH_VERSION,
             call,
-            deadline_ms: 5_000,
+            deadline_ms,
             method,
         };
         let body = serde_json::to_vec(&header).unwrap();
@@ -657,7 +709,7 @@ impl Cluster {
         BarrierRange {
             group: self.group.clone(),
             routing_epoch: 1,
-            columns: Vec::new(),
+            columns: vec![1],
         }
     }
     async fn barrier(&self, voter: usize) -> BarrierAnswer {
@@ -927,6 +979,74 @@ async fn vs01_a_barrier_after_an_ack_covers_it_across_a_leader_change() {
     cluster.shutdown().await;
 }
 
+/// A quorum can commit while the leader's state machine is paused. The
+/// barrier must wait before reading Status and include any resolution in
+/// its final position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs01_vs03_a_lagging_leader_waits_then_resolves_open_intents() {
+    let cluster = Cluster::new().await;
+    let committed = cluster.prepare(1).await;
+    cluster.prepare(2).await;
+    cluster.decide(committed, Some(30));
+    let leader = cluster.leader().await;
+    let voter = &cluster.voters[leader];
+    let applied = voter
+        .consensus
+        .ensure_linearizable()
+        .await
+        .unwrap()
+        .applied
+        .index;
+    let resume = voter.consensus.state.pause_apply_for_test();
+    let mut write = Box::pin(cluster.write());
+    // Drive the proposal until another voter has durably applied it.
+    let committed_index = tokio::select! {
+        index = watchdog(|| async {
+            cluster.voters[(leader + 1) % 3]
+                .consensus.applied_index().filter(|index| *index > applied)
+        }) => index,
+        _ = &mut write => panic!("the paused leader applied the proposal"),
+    };
+    assert!(voter.consensus.applied_index().unwrap() < committed_index);
+    assert_eq!(cluster.row(leader, 1).await, None);
+    let request = SearchMethod::Barrier(BarrierRequest {
+        table_id: cluster.table,
+        ranges: vec![cluster.range()],
+    });
+
+    // A Status lookup while apply is paused is observable and cannot block.
+    cluster.status.down.store(true, Ordering::SeqCst);
+    let (SearchAnswer::Barrier(reply), _) =
+        cluster
+            .call_with_deadline(leader, request.clone(), 500)
+            .await
+            .unwrap()
+    else {
+        panic!("expected a barrier reply");
+    };
+    assert_eq!(reply.ranges, vec![BarrierAnswer::Unavailable]);
+    assert!(
+        cluster.status.sources.lock().unwrap().is_empty(),
+        "settled before apply"
+    );
+    assert!(voter.consensus.applied_index().unwrap() < committed_index);
+
+    resume.send(()).unwrap();
+    assert_eq!(write.await.index, committed_index);
+    cluster.status.down.store(false, Ordering::SeqCst);
+    let SearchAnswer::Barrier(reply) = cluster.call(leader, request).await.unwrap() else {
+        panic!("expected a barrier reply");
+    };
+    let answer = at(&reply.ranges[0]);
+    assert!(
+        answer.index > committed_index,
+        "the answer must include the resolution"
+    );
+    assert_eq!(cluster.row(leader, 1).await.as_deref(), Some(r#"{"id":1}"#));
+    assert_eq!(cluster.row(leader, 2).await, None);
+    cluster.shutdown().await;
+}
+
 /// VS03: an `insert_many` batch whose coordinator died after Status decided
 /// it: the leader resolves it before it answers, so a worker that reaches the
 /// answer sees the row. An undecided batch is not waited for, and Status
@@ -985,7 +1105,7 @@ async fn vs11_barrier_requests_are_checked_before_any_read() {
     let mut stranger = cluster.range();
     stranger.group.group_id = nabedra_rt::ids::uuid_v4();
     let mut columns = cluster.range();
-    columns.columns = vec![1];
+    columns.columns = vec![2];
     let ask = |ranges| {
         SearchMethod::Barrier(BarrierRequest {
             table_id: cluster.table,
@@ -1003,6 +1123,12 @@ async fn vs11_barrier_requests_are_checked_before_any_read() {
     );
     assert_eq!(
         code(cluster.call(leader, ask(Vec::new())).await),
+        Some(ErrorCode::ValidationError)
+    );
+    let mut empty = cluster.range();
+    empty.columns.clear();
+    assert_eq!(
+        code(cluster.call(leader, ask(vec![empty])).await),
         Some(ErrorCode::ValidationError)
     );
     // `barrier::MAX_RANGES` is 256.
@@ -1216,6 +1342,90 @@ impl Cluster {
             }
         })
     }
+}
+
+#[derive(Default)]
+struct StuckTimestamps(tokio::sync::Notify);
+
+impl DirectTimestampSource for StuckTimestamps {
+    fn allocate_direct(&self, _: u64) -> ConsensusFuture<'_, DirectTimestampRange> {
+        self.0.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs04_a_stuck_timestamp_allocation_obeys_the_tick_deadline() {
+    let cluster = Cluster::new().await;
+    let leader = cluster.leader().await;
+    let mut closer = cluster.closer(leader);
+    let stamps = Arc::new(StuckTimestamps::default());
+    closer.timestamps = stamps.clone();
+    cluster.interest(leader, cluster.now() + 5_000).await;
+
+    let before = nabedra_rt::time::now();
+    let ticked = nabedra_rt::time::timeout(TICK * 3, closer.tick())
+        .await
+        .expect("closer stayed blocked after its tick deadline");
+    assert_eq!(ticked, Some(0));
+    assert!(nabedra_rt::time::now() >= before + TICK);
+    nabedra_rt::time::timeout(TICK, stamps.0.notified())
+        .await
+        .expect("closer requested a timestamp");
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs04_direct_switch_stop_ends_the_closer_and_refuses_barriers() {
+    use crate::oltp_replication::authority::control::PublishedControlRoutes;
+    use crate::oltp_runtime::{search::LeaderTasks, worker_runtime::direct_capability::DirectSwitch};
+
+    let cluster = Cluster::new().await;
+    let leader = cluster.leader().await;
+    let voter = &cluster.voters[leader];
+    let control = ControlClient::new(
+        voter.client.clone(),
+        voter.shared.clone(),
+        GroupIdentity {
+            kind: GroupKind::Control,
+            group_id: nabedra_rt::ids::uuid_v4(),
+            ..cluster.group.clone()
+        },
+        PublishedControlRoutes::new(vec![voter.identity.worker_id]).unwrap(),
+    )
+    .unwrap();
+    let switch = DirectSwitch::new(control, voter.identity, true);
+    let stamps = Arc::new(StuckTimestamps::default());
+    let running = start(
+        &voter.shared,
+        Arc::new(LeaderServices {
+            status: cluster.status.clone(),
+            catalog: None,
+        }),
+        stamps.clone(),
+    )
+    .unwrap();
+    switch.install_leader_tasks_for_test(LeaderTasks { _closer: Some(running) });
+    at(&cluster.barrier(leader).await);
+    cluster.interest(leader, nabedra_rt::time::unix_ms() + 5_000).await;
+    nabedra_rt::time::timeout(TICK * 3, stamps.0.notified())
+        .await
+        .unwrap();
+    let weak_stamps = Arc::downgrade(&stamps);
+    drop(stamps);
+    switch.stop().await;
+
+    let request = SearchMethod::Barrier(BarrierRequest {
+        table_id: cluster.table,
+        ranges: vec![cluster.range()],
+    });
+    let error = cluster.call(leader, request).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageUnavailable);
+    assert!(
+        weak_stamps.upgrade().is_none(),
+        "the closer must join before stop returns"
+    );
+    cluster.shutdown().await;
 }
 
 /// The closer ends with its owner. Its clients hold the worker's shared

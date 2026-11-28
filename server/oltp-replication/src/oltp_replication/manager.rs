@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     oltp::{
-        mvcc::store::ParticipantMachine,
+        mvcc::store::{ParticipantMachine, search_image::ImageCursors},
         pool::{ActivationMembershipProof, GroupStore, WorkerSharedResources},
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
@@ -204,6 +204,8 @@ pub struct HostedGroupManager {
     damage_sink: Arc<Mutex<Option<Arc<dyn DamageSink>>>>,
     /// Retry, restart and stop counters of every core (`/v1/runtime/stats`).
     health: Arc<super::hosted::transient::RaftHealthStats>,
+    /// One snapshot cursor budget across every Data group this voter hosts.
+    search_images: ImageCursors,
     /// CAP1: the cluster features this worker observed enabled, shared with
     /// every hosted core (gated proposals).
     features: Arc<crate::oltp_replication::authority::control::EnabledFeatures>,
@@ -273,6 +275,7 @@ impl HostedGroupManager {
             starts: tokio::sync::Mutex::new(()),
             damage_sink: Arc::new(Mutex::new(None)),
             health: Arc::default(),
+            search_images: Default::default(),
             features: Arc::default(),
         });
         #[cfg(feature = "sim")]
@@ -555,11 +558,7 @@ impl HostedGroupManager {
                         if matches!(identity.kind, GroupKind::Data { .. }) {
                             group.bind(
                                 Purpose::SearchFeed,
-                                super::search_rpc::feed_endpoint(
-                                    identity.clone(),
-                                    roles.clone(),
-                                    search_replicas::HostedReplicas::new(self),
-                                ),
+                                self.search_feed_endpoint(identity.clone(), roles.clone()),
                             )?;
                             group.bind(
                                 Purpose::SearchEmbed,

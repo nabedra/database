@@ -1,0 +1,14 @@
+id = "VEC-BUG-barrier-without-columns"
+title = "A search barrier with no requested columns can succeed"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G08", "VEC-G11"]
+scenarios = ["VS11", "VS14"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/handle/search/tests.rs::vs14_serves_only_published_incarnations"
+seed = "unknown"
+why_not_caught = "The storage property accepted vacuous truth and the server fixture depended on it."
+invariant_added = "A barrier requires at least one column and every requested column must be served."
+fix_commits = ["e95ccf9ab84c9ed786b60310f7f9cdcb6dc729e6"]
+revert_patch_ok = false

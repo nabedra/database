@@ -156,6 +156,7 @@ impl DirectSwitch {
                 {
                     // The executor also holds its gate (this switch). Normal
                     // drain breaks the cycle after joining; SIGKILL cannot drain.
+                    drop(switch.take_leader_tasks());
                     let executor = switch.executor.lock().unwrap().take();
                     drop(executor);
                 }
@@ -422,7 +423,22 @@ impl DirectSwitch {
         self.disabled_for_test.store(true, Ordering::Release);
     }
 
-    /// Stops the watcher and waits for it.
+    #[cfg(test)]
+    pub(crate) fn install_leader_tasks_for_test(
+        &self,
+        tasks: crate::oltp_runtime::search::LeaderTasks,
+    ) {
+        *self.leader_tasks.lock().unwrap_or_else(|e| e.into_inner()) = Some(tasks);
+    }
+
+    fn take_leader_tasks(&self) -> Option<crate::oltp_runtime::search::LeaderTasks> {
+        self.leader_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Joins the watcher and the leader tasks.
     pub(crate) async fn stop(&self) {
         let _ = self.stop.send(true);
         let task = self
@@ -432,6 +448,9 @@ impl DirectSwitch {
             .take();
         if let Some(task) = task {
             let _ = task.await;
+        }
+        if let Some(tasks) = self.take_leader_tasks() {
+            tasks.stop().await;
         }
         let executor = self
             .executor
