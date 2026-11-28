@@ -1903,7 +1903,10 @@ impl OwnedPayload for ParticipantCommand {
     fn binary_decode_budget(input: &[u8]) -> Result<usize, ProtocolError> {
         direct_entry::decode_budget(input)
     }
-    fn decode_binary(input: &[u8], owner: &Arc<crate::oltp::pool::ScratchLease>) -> Result<Self, ProtocolError> {
+    fn decode_binary(
+        input: &[u8],
+        owner: Arc<crate::oltp::pool::ScratchLease>,
+    ) -> Result<OwnedCommand<Self>, ProtocolError> {
         direct_entry::decode(input, owner)
     }
 

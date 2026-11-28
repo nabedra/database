@@ -31,7 +31,10 @@ pub trait OwnedPayload: Serialize + DeserializeOwned + Send + Sync + 'static {
     fn binary_decode_budget(_input: &[u8]) -> Result<usize, ProtocolError> {
         Err(invalid())
     }
-    fn decode_binary(_input: &[u8], _owner: &Arc<ScratchLease>) -> Result<Self, ProtocolError> {
+    fn decode_binary(
+        _input: &[u8],
+        _owner: Arc<ScratchLease>,
+    ) -> Result<OwnedCommand<Self>, ProtocolError> {
         Err(invalid())
     }
 

@@ -83,8 +83,7 @@ impl<D: CommandData> OwnedRaftEntry<D> {
         if owner.bytes() < Self::wire_decode_budget(input.as_slice())? {
             return Err(invalid("Raft entry does not fit its decode budget"));
         }
-        let command = D::decode_binary(body, &owner)?;
-        let command = OwnedCommand::new_with_owner(command, owner.clone())?;
+        let command = D::decode_binary(body, owner.clone())?;
         let entry = Self::new(id, Payload::Normal(command));
         OwnedCommand::new_with_owner(entry, owner)
     }

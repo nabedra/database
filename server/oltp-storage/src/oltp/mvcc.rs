@@ -191,16 +191,20 @@ impl<'de> Deserialize<'de> for CanonicalJson {
 
 fn validate_canonical(bytes: &[u8]) -> Result<(), ProtocolError> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid_json())?;
-    let mut comparison = ComparisonWriter {
-        expected: bytes,
-        offset: 0,
-    };
-    serde_json::to_writer(&mut comparison, &value).map_err(|_| invalid_json())?;
-    if comparison.offset != bytes.len() {
+    if !matches_json_encoding(&value, bytes) {
         return Err(invalid_json());
     }
     Ok(())
 }
+
+fn matches_json_encoding(value: &impl Serialize, bytes: &[u8]) -> bool {
+    let mut comparison = ComparisonWriter {
+        expected: bytes,
+        offset: 0,
+    };
+    serde_json::to_writer(&mut comparison, value).is_ok() && comparison.offset == bytes.len()
+}
+
 struct ComparisonWriter<'a> {
     expected: &'a [u8],
     offset: usize,

@@ -226,8 +226,6 @@ fn rv_x2_direct_entry_decoder_survives_random_frames() {
             OwnedRaftEntry::<ParticipantCommand>::decode(&input, &shared, ByteClass::Data, usize::MAX)
         }))
         .unwrap_or_else(|_| panic!("decoder panicked on {bytes:?}"));
-        // JSON leniency in the header (an upper-case UUID) may be accepted,
-        // but what was accepted re-encodes to a fixed point with one digest.
         if let Ok(entry) = decoded
             && entry.binary_payload().unwrap().is_some()
         {
@@ -236,6 +234,7 @@ fn rv_x2_direct_entry_decoder_survives_random_frames() {
                 _ => panic!("expected normal command"),
             };
             let again = entry.encode_wire(&shared, ByteClass::Data).unwrap();
+            assert_eq!(again.as_slice(), bytes);
             let second = OwnedRaftEntry::<ParticipantCommand>::decode(
                 &again,
                 &shared,
@@ -276,13 +275,14 @@ fn rv_x2_direct_entry_decoder_survives_random_frames() {
     }
 }
 
-/// rv-x2: the header length delimits the JSON metadata, so whitespace inside
-/// it is trailing data that the decoder must refuse like any other.
+/// The header accepts only the encoder's JSON spelling.
 #[test]
-#[ignore = "rv-x2 LOW: serde_json accepts whitespace inside the delimited header"]
 fn rv_x2_direct_entry_rejects_padding_inside_the_header() {
     let shared = shared();
-    let command = ParticipantCommand::Direct(commit(&shared, 1, Some(search(&shared, &[1; 8]))));
+    let mut command = commit(&shared, 1, Some(search(&shared, &[1; 8])));
+    command.authority.run_id = Uuid::from_u128(0xabcd);
+    let uuid = command.authority.run_id.to_string();
+    let command = ParticipantCommand::Direct(command);
     let wire = entry(&shared, command)
         .encode_wire(&shared, ByteClass::Data)
         .unwrap();
@@ -293,9 +293,18 @@ fn rv_x2_direct_entry_rejects_padding_inside_the_header() {
     padded.extend_from_slice(&good[PREFIX + 4..PREFIX + 4 + header_len]);
     padded.push(b' ');
     padded.extend_from_slice(&good[PREFIX + 4 + header_len..]);
-    let input = shared.copy_bytes(&padded).unwrap();
-    assert!(
-        OwnedRaftEntry::<ParticipantCommand>::decode(&input, &shared, ByteClass::Data, usize::MAX)
-            .is_err()
-    );
+    let mut uppercase = good.to_vec();
+    let uuid_at = good
+        .windows(uuid.len())
+        .position(|part| part == uuid.as_bytes())
+        .unwrap();
+    uppercase[uuid_at..uuid_at + uuid.len()].make_ascii_uppercase();
+    for (mutation, bytes) in [("padded", padded), ("upper-case UUID", uppercase)] {
+        let input = shared.copy_bytes(&bytes).unwrap();
+        assert!(
+            OwnedRaftEntry::<ParticipantCommand>::decode(&input, &shared, ByteClass::Data, usize::MAX)
+                .is_err(),
+            "{mutation}"
+        );
+    }
 }

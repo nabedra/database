@@ -13,7 +13,7 @@ use super::{
 };
 use crate::oltp::{
     mvcc::{
-        MAX_FIXED_COMMAND_BYTES, json_decode_budget,
+        MAX_FIXED_COMMAND_BYTES, json_decode_budget, matches_json_encoding,
         vector::{
             MAX_SEARCH_COLUMNS, MAX_VECTOR_BYTES, RowSearch, VectorChange, VectorKind, VectorValue,
         },
@@ -21,6 +21,7 @@ use crate::oltp::{
     pool::ScratchLease,
 };
 use crate::protocol::ProtocolError;
+use nabedra_oltp_types::owned::OwnedCommand;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeSeq};
 use std::{io::Write, sync::Arc};
 
@@ -279,8 +280,8 @@ enum Input {
 
 pub(super) fn decode(
     input: &[u8],
-    owner: &Arc<ScratchLease>,
-) -> Result<ParticipantCommand, ProtocolError> {
+    owner: Arc<ScratchLease>,
+) -> Result<OwnedCommand<ParticipantCommand>, ProtocolError> {
     let (metadata, mut section) = split(input)?;
     let mut command = match serde_json::from_slice::<Input>(metadata).map_err(|_| invalid())? {
         Input::Direct(commit) => ParticipantCommand::Direct(commit.0),
@@ -295,9 +296,16 @@ pub(super) fn decode(
     };
     check_members(commits)?;
     for write in commits.iter_mut().flat_map(|member| &mut member.writes) {
-        write.search = decode_search(&mut section, owner)?.map(Box::new);
+        write.search = decode_search(&mut section, &owner)?.map(Box::new);
     }
     if !section.is_empty() || !has_search(commits) {
+        return Err(invalid());
+    }
+    // Attach and validate the canonical row and result JSON before serializing
+    // the header for comparison. The vector section is already canonical.
+    let command = OwnedCommand::new_with_owner(command, owner)?;
+    let (commits, batch) = members(command.payload()?).ok_or_else(invalid)?;
+    if !matches_json_encoding(&header(commits, batch), metadata) {
         return Err(invalid());
     }
     Ok(command)
