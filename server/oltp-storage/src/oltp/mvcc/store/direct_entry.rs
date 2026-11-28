@@ -259,9 +259,10 @@ fn split(input: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError> {
 
 pub(super) fn decode_budget(input: &[u8]) -> Result<usize, ProtocolError> {
     let (metadata, section) = split(input)?;
-    // Covers transient JSON and the owned binary values, including their metadata.
+    // The lexical budget and fixed overhead cover metadata. The decode lease
+    // keeps one owned copy of the vector bytes.
     json_decode_budget(metadata)?
-        .checked_add(section.len().checked_mul(4).ok_or_else(invalid)?)
+        .checked_add(section.len())
         .and_then(|n| n.checked_add(4096))
         .ok_or_else(invalid)
 }

@@ -144,6 +144,33 @@ fn vs17_direct_entry_writes_raw_vectors_and_round_trips_members() {
 }
 
 #[test]
+fn vs17_direct_entry_reserves_one_copy_of_the_vector_bytes() {
+    let shared = shared();
+    let reserved = |len| {
+        let vectors = search(&shared, &vec![1; len]);
+        let command = ParticipantCommand::Direct(commit(&shared, 1, Some(vectors)));
+        let wire = entry(&shared, command)
+            .encode_wire(&shared, ByteClass::Data)
+            .unwrap();
+        let before = shared.working_decode_bytes();
+        let decoded = OwnedRaftEntry::<ParticipantCommand>::decode(
+            &wire,
+            &shared,
+            ByteClass::Data,
+            usize::MAX,
+        )
+        .unwrap();
+        let bytes = shared.working_decode_bytes() - before;
+        drop(decoded);
+        assert_eq!(shared.working_decode_bytes(), before);
+        bytes
+    };
+    let overhead = reserved(0);
+    assert!(overhead < 64 * 1024);
+    assert_eq!(reserved(MAX_VECTOR_BYTES), overhead + MAX_VECTOR_BYTES);
+}
+
+#[test]
 fn vs17_direct_entry_rejects_unbounded_or_incomplete_binary_sections() {
     let shared = shared();
     let command = ParticipantCommand::Direct(commit(&shared, 1, Some(search(&shared, &[1; 8]))));
