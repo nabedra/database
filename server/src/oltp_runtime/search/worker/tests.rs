@@ -1,0 +1,960 @@
+//! The search worker process against `testkit::FakeFeed`, `FakeLeader` and `FakeControl`
+//! (contract-w2 1.1 W): the barrier client's coalescing and correlation, the feed's voter choice,
+//! installs after a purge, serving rules per range and column, drops by epoch, and reports. Each
+//! process-level mutant of the specs breaks the scenario named after its rule.
+use super::{assign::Enrollment, *};
+use crate::{
+    oltp::mvcc::{
+        catalog::{CatalogSearchColumn, CatalogSearchKind, ColumnLife, ShardRoute},
+        vector::{SearchColumn, VectorKind},
+    },
+    oltp_replication::{
+        search_rpc::*,
+        types::{AppliedPosition, CommitTs, Digest, GroupKind, Text, WorkerEnrollment},
+    },
+    oltp_runtime::search::testkit::{
+        FAKE_DENSE, FakeChange, FakeControl, FakeFeed, FakeLeader, HeldCall,
+    },
+    protocol::{
+        ColumnType as WireType, ErrorCode, Key, ProtocolError, RankOp, SearchOptions, TableFormat,
+    },
+};
+use bytes::Bytes;
+use std::{sync::atomic::Ordering, time::Duration};
+
+const TABLE: Uuid = Uuid::from_u128(0x7a);
+const ME: Uuid = Uuid::from_u128(0x5e);
+const G: u128 = 0x91;
+
+fn group(id: u128) -> GroupIdentity {
+    GroupIdentity {
+        cluster_id: Uuid::from_u128(1),
+        database: Text::new("db".into()).unwrap(),
+        group_id: Uuid::from_u128(id),
+        kind: GroupKind::Data {
+            table_id: TABLE,
+            shard_id: Uuid::from_u128(id),
+        },
+        group_format_version: 1,
+    }
+}
+
+fn voter(g: u128, node: u64) -> VoterAddr {
+    let worker = WorkerEnrollment {
+        worker_id: Uuid::from_u128(1000 + u128::from(node)),
+        incarnation: Uuid::from_u128(1),
+        certificate_sha256: Digest::from_bytes([0; 32]),
+        endpoint: Text::new("127.0.0.1:1".into()).unwrap(),
+        server_name: Text::new("n".into()).unwrap(),
+        enrollment_revision: 1,
+    };
+    VoterAddr {
+        group: group(g),
+        node_id: node,
+        worker,
+    }
+}
+
+fn all() -> KeySpan {
+    KeySpan {
+        start: None,
+        end: None,
+    }
+}
+
+#[derive(Default)]
+struct FakeDirectory {
+    voters: Mutex<BTreeMap<Uuid, Vec<Voter>>>,
+    enrolled: Mutex<Vec<Enrollment>>,
+}
+
+fn descriptor() -> TableDescriptor {
+    let schema = [
+        ("id", WireType::Int64),
+        ("tag", WireType::Utf8),
+        ("emb", WireType::Vector(2)),
+    ];
+    TableDescriptor {
+        id: TABLE,
+        name: "t".into(),
+        schema: schema.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(),
+        key: "id".into(),
+        format: TableFormat::Parquet,
+        search: SearchOptions::default(),
+    }
+}
+
+impl Directory for FakeDirectory {
+    fn enroll<'a>(&'a self, member: Enrollment) -> SearchFuture<'a, ()> {
+        Box::pin(async move {
+            self.enrolled.lock().unwrap().push(member);
+            Ok(())
+        })
+    }
+    fn voters<'a>(&'a self, group: &'a GroupIdentity) -> SearchFuture<'a, Vec<Voter>> {
+        Box::pin(async move {
+            Ok(self
+                .voters
+                .lock()
+                .unwrap()
+                .get(&group.group_id)
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+    fn descriptor<'a>(&'a self, _table_id: Uuid) -> SearchFuture<'a, TableDescriptor> {
+        Box::pin(async move { Ok(descriptor()) })
+    }
+}
+
+struct Fx {
+    worker: Arc<Worker>,
+    feed: Arc<FakeFeed>,
+    leader: Arc<FakeLeader>,
+    control: Arc<FakeControl>,
+}
+
+fn assignment(epoch: u64, since: u64, draining: Option<Draining>) -> SearchAssignment {
+    let replica = SearchReplica {
+        worker_id: ME,
+        since_epoch: since,
+        draining,
+    };
+    SearchAssignment {
+        table_id: TABLE,
+        epoch,
+        shards: vec![SearchShard {
+            spans: vec![all()],
+            replicas: vec![replica],
+        }],
+        next: None,
+    }
+}
+
+fn routes(columns: &[(u16, &str)]) -> RoutesReply {
+    let column = |(id, name): &(u16, &str)| CatalogSearchColumn {
+        id: *id,
+        name: Text::new((*name).into()).unwrap(),
+        kind: CatalogSearchKind::Vector(SearchColumn {
+            id: *id,
+            kind: VectorKind::Dense,
+            dim: 2,
+            source: None,
+        }),
+        state: ColumnLife::Ready,
+    };
+    let shard = ShardRoute {
+        group: group(G),
+        span: all(),
+        schema_epoch: 1,
+        routing_epoch: 1,
+    };
+    RoutesReply {
+        schema_epoch: 1,
+        routing_epoch: 1,
+        shards: vec![shard],
+        next: None,
+        columns: columns.iter().map(column).collect(),
+    }
+}
+
+fn fx(mutant: &'static str) -> Fx {
+    let (feed, leader, control) = (
+        Arc::new(FakeFeed::default()),
+        Arc::new(FakeLeader::default()),
+        Arc::new(FakeControl::default()),
+    );
+    let directory = Arc::new(FakeDirectory::default());
+    feed.group(Uuid::from_u128(G), |g| {
+        g.table = TABLE;
+        g.dim = 2;
+    });
+    control
+        .assignments
+        .lock()
+        .unwrap()
+        .insert(TABLE, assignment(1, 1, None));
+    control
+        .table_routes
+        .lock()
+        .unwrap()
+        .insert(TABLE, routes(&[(FAKE_DENSE, "emb")]));
+    // Node 2 is in this worker's zone, so the feed reads it first.
+    let voters = vec![
+        Voter {
+            addr: voter(G, 1),
+            zone: "b".into(),
+        },
+        Voter {
+            addr: voter(G, 2),
+            zone: "a".into(),
+        },
+    ];
+    directory
+        .voters
+        .lock()
+        .unwrap()
+        .insert(Uuid::from_u128(G), voters);
+    let config = Config {
+        worker_id: ME,
+        database: "db".into(),
+        zone: "a".into(),
+        tables: vec![TABLE],
+        poll: Duration::from_millis(100),
+        barrier_retry: Duration::from_millis(40),
+        lag_entries: 2,
+        ..Config::default()
+    };
+    let ports = Ports {
+        feed: feed.clone(),
+        leader: leader.clone(),
+        control: control.clone(),
+        directory,
+    };
+    let worker = Worker::start(config, ports, Mutants(mutant)).unwrap();
+    Fx {
+        worker,
+        feed,
+        leader,
+        control,
+    }
+}
+
+impl Fx {
+    fn push(&self, changes: Vec<FakeChange>) {
+        self.feed
+            .group(Uuid::from_u128(G), |g| g.log.push((1, changes)));
+        self.commit();
+    }
+    fn put(&self, key: i64, ts: u64, v: [f32; 2]) {
+        let json = format!("{{\"id\":{key},\"tag\":\"t{ts}\"}}");
+        self.push(vec![FakeChange::Row {
+            key,
+            ts,
+            row: Some((json, Some(v.to_vec()))),
+        }]);
+    }
+    fn delete(&self, key: i64, ts: u64) {
+        self.push(vec![FakeChange::Row { key, ts, row: None }]);
+    }
+    /// The leader's committed position is the end of the log.
+    fn commit(&self) {
+        let len = self.feed.groups.lock().unwrap()[&Uuid::from_u128(G)]
+            .log
+            .len() as u64;
+        let at = AppliedPosition {
+            term: 1,
+            node_id: 0,
+            index: len,
+        };
+        self.leader
+            .committed
+            .lock()
+            .unwrap()
+            .insert(Uuid::from_u128(G), at);
+    }
+    fn phase(&self) -> Option<Phase> {
+        self.worker
+            .range(TABLE, convert::range_id(&group(G)))
+            .map(|r| r.phase)
+    }
+    async fn until(&self, phase: Phase) {
+        for _ in 0..500 {
+            self.worker.poll().await;
+            if self.phase() == Some(phase) {
+                return;
+            }
+            nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the range never reached {phase:?}: {:?}", self.phase());
+    }
+    async fn query(&self, read: ReadMode, ranges: Vec<QueryRange>, column: u16) -> QueryReply {
+        let mut section = VectorSection::new(1 << 20);
+        let probe = Probe::Dense(section.push_f32(&[1.0, 0.0]).unwrap());
+        let req = QueryRequest {
+            table_id: TABLE,
+            assignment_epoch: 1,
+            ranges,
+            read,
+            rankings: vec![WorkerRanking {
+                column,
+                op: RankOp::Dot,
+                probe,
+            }],
+            fused: true,
+            filter: None,
+            limit: 100,
+            candidates: 100,
+            recall: 1.0,
+            exact: true,
+            rerank: None,
+            rerank_candidates: 0,
+            select: vec![Text::new("tag".into()).unwrap()],
+            stats: Vec::new(),
+            budget: QueryBudget {
+                cpu_us: 1 << 40,
+                io_bytes: u64::MAX,
+                memory_bytes: u64::MAX,
+                deadline_ms: 300,
+            },
+            class: QueryClass::Interactive,
+        };
+        self.worker
+            .query(req, Bytes::from(section.into_bytes()))
+            .await
+            .unwrap()
+            .0
+    }
+    async fn latest(&self) -> QueryReply {
+        self.query(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE)
+            .await
+    }
+}
+
+fn whole(g: u128, routing_epoch: u64) -> QueryRange {
+    QueryRange {
+        group: group(g),
+        routing_epoch,
+        span: all(),
+    }
+}
+
+/// The keys and commit timestamps of a reply's first list.
+fn keys(reply: &QueryReply) -> Option<BTreeMap<i64, u64>> {
+    let QueryReply::Done { lists, rows, .. } = reply else {
+        return None;
+    };
+    let key = |c: &Candidate| match &rows[c.row as usize].key {
+        Key::Int64(k) => (*k, rows[c.row as usize].commit_ts.get()),
+        Key::Utf8(_) => (-1, 0),
+    };
+    Some(lists[0].iter().map(key).collect())
+}
+
+fn refusals(reply: &QueryReply) -> Vec<Refusal> {
+    match reply {
+        QueryReply::Refused { refusals, .. } => refusals.iter().map(|(_, r)| r.clone()).collect(),
+        QueryReply::Done { .. } => Vec::new(),
+    }
+}
+
+// ----- Barriers (SearchLatest JoinBarrier .. RecvReply).
+
+fn barriers(mutant: &'static str) -> (Arc<Barriers>, Arc<FakeLeader>) {
+    let leader = Arc::new(FakeLeader::default());
+    leader.hold.store(true, Ordering::SeqCst);
+    (
+        Barriers::new(
+            leader.clone(),
+            Uuid::from_u128(9),
+            Duration::from_millis(40),
+            Mutants(mutant),
+        ),
+        leader,
+    )
+}
+
+fn ask(g: u128) -> (VoterAddr, BarrierRange) {
+    (
+        voter(g, 1),
+        BarrierRange {
+            group: group(g),
+            routing_epoch: 1,
+            columns: vec![1],
+        },
+    )
+}
+
+fn at(index: u64) -> BarrierReply {
+    BarrierReply {
+        ranges: vec![BarrierAnswer::At(AppliedPosition {
+            term: 1,
+            node_id: 1,
+            index,
+        })],
+    }
+}
+
+async fn held(leader: &FakeLeader, n: usize) -> Vec<HeldCall> {
+    for _ in 0..400 {
+        if leader.held.lock().unwrap().len() >= n {
+            return leader.take_held();
+        }
+        nabedra_rt::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("{n} barrier calls never came");
+}
+
+fn answer(h: HeldCall, reply: BarrierReply) {
+    let _ = h.reply.send(Ok(reply));
+}
+
+async fn answered(rx: &mut tokio::task::JoinHandle<Vec<Option<BarrierAnswer>>>) -> Option<u64> {
+    match nabedra_rt::time::timeout(Duration::from_millis(150), rx).await {
+        Ok(Ok(a)) => match a.into_iter().next().flatten() {
+            Some(BarrierAnswer::At(p)) => Some(p.index),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn join_after_send(mutant: &'static str) -> (Option<u64>, Option<u64>) {
+    let (b, leader) = barriers(mutant);
+    let (b1, b2) = (b.clone(), b.clone());
+    let mut q1 = nabedra_rt::task::spawn(async move { b1.wait(TABLE, vec![ask(G)]).await });
+    let first = held(&leader, 1).await.pop().unwrap();
+    // A write is acknowledged now; then a second query starts and must not take the first reply.
+    let mut q2 = nabedra_rt::task::spawn(async move { b2.wait(TABLE, vec![ask(G)]).await });
+    nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+    answer(first, at(5));
+    let a1 = answered(&mut q1).await;
+    // A query that joined the sent barrier needs no second one: only the correct worker sends it.
+    nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+    for second in leader.take_held() {
+        answer(second, at(9));
+    }
+    (a1, answered(&mut q2).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs01_a_query_joins_only_a_barrier_that_is_not_sent_yet() {
+    assert_eq!(join_after_send("none").await, (Some(5), Some(9)));
+    let (_, a2) = join_after_send("join_inflight_barrier").await;
+    assert_eq!(
+        a2,
+        Some(5),
+        "the mutant answers the late query with the earlier barrier"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs01_queries_waiting_together_share_one_barrier_rpc() {
+    let (b, leader) = barriers("none");
+    let (b1, b2) = (b.clone(), b.clone());
+    let mut q1 = nabedra_rt::task::spawn(async move { b1.wait(TABLE, vec![ask(G)]).await });
+    let first = held(&leader, 1).await.pop().unwrap();
+    let mut q2 = nabedra_rt::task::spawn(async move { b2.wait(TABLE, vec![ask(G)]).await });
+    let b3 = b.clone();
+    let mut q3 = nabedra_rt::task::spawn(async move { b3.wait(TABLE, vec![ask(G)]).await });
+    nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+    answer(first, at(3));
+    assert_eq!(answered(&mut q1).await, Some(3));
+    let mut next = held(&leader, 1).await;
+    nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        leader.held.lock().unwrap().is_empty(),
+        "two waiting queries share one RPC"
+    );
+    answer(next.pop().unwrap(), at(4));
+    assert_eq!(
+        (answered(&mut q2).await, answered(&mut q3).await),
+        (Some(4), Some(4))
+    );
+}
+
+async fn late_reply(mutant: &'static str) -> Option<u64> {
+    let (b, leader) = barriers(mutant);
+    let mut q = nabedra_rt::task::spawn(async move { b.wait(TABLE, vec![ask(G)]).await });
+    let first = held(&leader, 1).await.pop().unwrap();
+    // The deadline passes: the barrier is sent again under a new identity.
+    let retry = held(&leader, 1).await.pop().unwrap();
+    assert_ne!(first.call, retry.call);
+    assert_eq!(first.call.process, retry.call.process);
+    answer(first, at(3));
+    nabedra_rt::time::sleep(Duration::from_millis(10)).await;
+    answer(retry, at(7));
+    answered(&mut q).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_a_late_reply_to_an_earlier_try_answers_nothing() {
+    assert_eq!(late_reply("none").await, Some(7));
+    assert_eq!(late_reply("uncorrelated_reply").await, Some(3));
+}
+
+async fn lost_reply(mutant: &'static str) -> Option<u64> {
+    let (b, leader) = barriers(mutant);
+    let mut q = nabedra_rt::task::spawn(async move { b.wait(TABLE, vec![ask(G)]).await });
+    let first = held(&leader, 1).await.pop().unwrap();
+    drop(first); // The reply is lost.
+    nabedra_rt::time::sleep(Duration::from_millis(80)).await;
+    for h in leader.take_held() {
+        let _ = h.reply.send(Ok(at(6)));
+    }
+    answered(&mut q).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_a_lost_barrier_is_sent_again() {
+    assert_eq!(lost_reply("none").await, Some(6));
+    assert_eq!(lost_reply("no_barrier_retry").await, None);
+}
+
+// ----- Feed, install and serving.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_the_feed_reads_its_own_zone_first_and_leaves_a_voter_that_lags() {
+    let f = fx("none");
+    for k in 1..=3 {
+        f.put(k, 10 + k as u64, [1.0, 0.0]);
+    }
+    f.until(Phase::Ready).await;
+    assert_eq!(
+        f.feed.opens.lock().unwrap()[0],
+        2,
+        "the own-zone voter first"
+    );
+    // The own-zone voter stops at 3; the other one applies on.
+    f.feed.group(Uuid::from_u128(G), |g| {
+        g.applied.insert(2, 3);
+    });
+    for k in 4..=8 {
+        f.put(k, 20 + k as u64, [1.0, 0.0]);
+    }
+    let reply = f.query(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    let reply = nabedra_rt::time::timeout(Duration::from_secs(5), async {
+        let mut reply = reply.await;
+        for _ in 0..20 {
+            if keys(&reply).is_some_and(|k| k.len() == 8) {
+                break;
+            }
+            reply = f.latest().await;
+        }
+        reply
+    })
+    .await
+    .unwrap();
+    assert_eq!(keys(&reply).map(|k| k.len()), Some(8), "{reply:?}");
+    assert!(
+        f.feed.tails.lock().unwrap().iter().any(|(n, _)| *n == 1),
+        "it moved to the other voter"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_a_purged_log_installs_a_snapshot_and_serves_after_a_fresh_barrier() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // The voters purge their log behind the worker while it is stopped from reading.
+    f.feed.down.lock().unwrap().extend([1, 2]);
+    nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+    f.put(2, 12, [0.5, 0.0]);
+    f.put(3, 13, [0.25, 0.0]);
+    f.feed.group(Uuid::from_u128(G), |g| g.purged = 3);
+    f.feed.down.lock().unwrap().clear();
+    let mut reply = f.latest().await;
+    for _ in 0..50 {
+        if keys(&reply).is_some_and(|k| k.len() == 3) {
+            break;
+        }
+        f.worker.poll().await;
+        reply = f.latest().await;
+    }
+    assert_eq!(
+        keys(&reply),
+        Some(BTreeMap::from([(1, 11), (2, 12), (3, 13)]))
+    );
+    assert!(f.feed.opens.lock().unwrap().len() >= 2, "a second install");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs05_updates_and_deletes_show_at_the_next_barrier() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.put(2, 12, [0.5, 0.0]);
+    f.until(Phase::Ready).await;
+    assert_eq!(
+        keys(&f.latest().await),
+        Some(BTreeMap::from([(1, 11), (2, 12)]))
+    );
+    f.put(1, 21, [0.25, 0.0]);
+    f.delete(2, 22);
+    assert_eq!(keys(&f.latest().await), Some(BTreeMap::from([(1, 21)])));
+    let QueryReply::Done { rows, .. } = f.latest().await else {
+        panic!()
+    };
+    assert_eq!(
+        rows[0].columns.0.get(),
+        r#"{"tag":"t21"}"#,
+        "selected columns of the pinned row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs06_covered_is_the_workers_own_view_and_other_ranges_are_refused() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    let stale_span = QueryRange {
+        span: KeySpan {
+            start: Some(Key::Int64(5)),
+            end: None,
+        },
+        ..whole(G, 1)
+    };
+    let QueryReply::Done { covered, .. } = f
+        .query(ReadMode::Latest, vec![stale_span], FAKE_DENSE)
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(covered.len(), 1);
+    assert_eq!(
+        (covered[0].span.clone(), covered[0].at.index),
+        (all(), 1),
+        "not an echo of the request"
+    );
+    assert_eq!(
+        refusals(
+            &f.query(ReadMode::Latest, vec![whole(0x92, 1)], FAKE_DENSE)
+                .await
+        ),
+        vec![Refusal::NotHosted]
+    );
+    assert_eq!(
+        refusals(
+            &f.query(ReadMode::Latest, vec![whole(G, 2)], FAKE_DENSE)
+                .await
+        ),
+        vec![Refusal::StaleRoute]
+    );
+}
+
+async fn behind_barrier(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // Acknowledged at the leader; no voter applied it yet.
+    f.feed.group(Uuid::from_u128(G), |g| {
+        g.applied.extend([(1, 1), (2, 1)]);
+    });
+    f.put(2, 12, [1.0, 0.0]);
+    f.latest().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs01_a_range_serves_latest_only_once_it_applied_the_barrier() {
+    assert_eq!(
+        refusals(&behind_barrier("none").await),
+        vec![Refusal::Behind]
+    );
+    // Served behind its barrier, the acknowledged write at 2 is missing.
+    assert_eq!(
+        keys(&behind_barrier("serve_behind_barrier").await),
+        Some(BTreeMap::from([(1, 11)]))
+    );
+}
+
+async fn after_drop(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    f.worker
+        .recv_drop(TABLE, convert::range_id(&group(G)), 1)
+        .await;
+    f.latest().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs06_a_replica_that_dropped_its_range_never_answers_for_it() {
+    assert_eq!(
+        refusals(&after_drop("none").await),
+        vec![Refusal::NotHosted]
+    );
+    assert_eq!(
+        keys(&after_drop("old_replica_serves_empty").await),
+        Some(BTreeMap::new())
+    );
+}
+
+async fn while_syncing(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.feed.down.lock().unwrap().extend([1, 2]);
+    f.worker.poll().await;
+    nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(f.phase(), Some(Phase::Install));
+    f.latest().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs06_a_range_being_synced_is_not_served() {
+    assert_eq!(
+        refusals(&while_syncing("none").await),
+        vec![Refusal::Behind]
+    );
+    assert_eq!(
+        keys(&while_syncing("serve_before_whole").await),
+        Some(BTreeMap::new())
+    );
+}
+
+async fn late_drop(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // Moved away and back: the worker holds the range under epoch 3 now.
+    f.control
+        .assignments
+        .lock()
+        .unwrap()
+        .insert(TABLE, assignment(3, 3, None));
+    f.worker.poll().await;
+    // The drop of the assignment that epoch 2 ended arrives late.
+    f.worker
+        .recv_drop(TABLE, convert::range_id(&group(G)), 2)
+        .await;
+    f.latest().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs06_a_late_drop_of_an_earlier_epoch_keeps_the_later_assignment() {
+    assert_eq!(
+        keys(&late_drop("none").await),
+        Some(BTreeMap::from([(1, 11)]))
+    );
+    assert_eq!(
+        refusals(&late_drop("drop_without_epoch").await),
+        vec![Refusal::NotHosted]
+    );
+}
+
+async fn re_added(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // The column was dropped and added again: same name, incarnation 2, not synced here yet.
+    f.control
+        .table_routes
+        .lock()
+        .unwrap()
+        .insert(TABLE, routes(&[(FAKE_DENSE, "emb"), (2, "emb")]));
+    f.worker.poll().await;
+    f.query(ReadMode::Latest, vec![whole(G, 1)], 2).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs14_a_column_is_served_by_its_incarnation_never_by_its_name() {
+    assert_eq!(
+        refusals(&re_added("none").await),
+        vec![Refusal::SchemaChanged]
+    );
+    assert!(keys(&re_added("serve_by_name").await).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs14_reports_name_each_column_syncing_until_the_range_is_ready() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.feed.down.lock().unwrap().extend([1, 2]);
+    f.worker.poll().await;
+    let first = f.control.reports.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        first
+            .ranges
+            .iter()
+            .all(|r| r.columns.iter().all(|(_, s)| *s != ColumnState::Ready)),
+        "{first:?}"
+    );
+    f.feed.down.lock().unwrap().clear();
+    f.until(Phase::Ready).await;
+    f.worker.poll().await;
+    let last = f.control.reports.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        last.ranges[0].columns,
+        vec![(FAKE_DENSE, ColumnState::Ready)]
+    );
+    assert_eq!(
+        (last.worker_id, last.process, last.ranges[0].applied.index),
+        (ME, f.worker.process, 1)
+    );
+    // The heartbeat repeats it every poll.
+    let n = f.control.reports.lock().unwrap().len();
+    f.worker.poll().await;
+    assert_eq!(f.control.reports.lock().unwrap().len(), n + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs09_snapshot_reads_use_the_floor_and_ask_the_leader_to_keep_closing() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // An installed range has no floor until its feed brings a `Closed`.
+    f.push(vec![FakeChange::Closed { ts: 50, unix_ms: 1 }]);
+    f.put(2, 60, [1.0, 0.0]);
+    let mut floor = None;
+    for _ in 0..200 {
+        let floors = f
+            .worker
+            .floors(FloorsRequest {
+                table_id: TABLE,
+                ranges: vec![whole(G, 1)],
+            })
+            .await
+            .unwrap();
+        floor = floors.floors[0].1.map(|(ts, _)| ts.get());
+        if floor.is_some() {
+            break;
+        }
+        nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(floor, Some(50));
+    let cut = |c: u64| ReadMode::Snapshot {
+        cut: CommitTs::new(c).unwrap(),
+    };
+    assert_eq!(
+        keys(&f.query(cut(50), vec![whole(G, 1)], FAKE_DENSE).await),
+        Some(BTreeMap::from([(1, 11)]))
+    );
+    assert!(matches!(
+        refusals(&f.query(cut(70), vec![whole(G, 1)], FAKE_DENSE).await)[..],
+        [Refusal::CutTooNew { .. }]
+    ));
+    f.worker.poll().await;
+    let asked = f.leader.interest.lock().unwrap().clone();
+    assert!(
+        asked
+            .iter()
+            .any(|i| i.table_id == TABLE && i.until_unix_ms > nabedra_rt::time::unix_ms()),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn vs17_the_configuration_is_bounded_and_strict() {
+    let text = "worker_id = \"00000000-0000-0000-0000-00000000005e\"\ndatabase = \"db\" # comment\ntables = [\"00000000-0000-0000-0000-00000000007a\"]\ncores = 2\n";
+    let c = Config::parse(text).unwrap();
+    assert_eq!(
+        (c.worker_id, c.tables.clone(), c.cores),
+        (ME, vec![TABLE], 2)
+    );
+    assert!(Config::parse(&format!("{text}unknown = 1\n")).is_err());
+    assert!(Config::parse("database = \"db\"\n").is_err());
+    assert!(Config::parse(&"#".repeat(70_000)).is_err());
+}
+
+#[test]
+fn vs06_key_bytes_sort_like_primary_keys() {
+    use crate::oltp::mvcc::store::compare_primary;
+    let keys = [
+        Key::Int64(i64::MIN),
+        Key::Int64(-1),
+        Key::Int64(0),
+        Key::Int64(7),
+        Key::Int64(i64::MAX),
+        Key::Utf8(String::new()),
+        Key::Utf8("a".into()),
+        Key::Utf8("ab".into()),
+        Key::Utf8("b".into()),
+    ];
+    for a in &keys {
+        assert_eq!(
+            convert::decode_key(&convert::encode_key(a)).as_ref(),
+            Some(a)
+        );
+        for b in &keys {
+            assert_eq!(
+                convert::encode_key(a).cmp(&convert::encode_key(b)),
+                compare_primary(a, b),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+}
+
+async fn slow_peer(
+    mutant: &'static str,
+) -> (Result<(), ProtocolError>, Option<Result<(), ProtocolError>>) {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    let request = || {
+        let mut section = VectorSection::new(1 << 20);
+        let probe = Probe::Dense(section.push_f32(&[1.0, 0.0]).unwrap());
+        let req = QueryRequest {
+            table_id: TABLE,
+            assignment_epoch: 1,
+            ranges: vec![whole(G, 1)],
+            read: ReadMode::Latest,
+            rankings: vec![WorkerRanking {
+                column: FAKE_DENSE,
+                op: RankOp::Dot,
+                probe,
+            }],
+            fused: true,
+            filter: None,
+            limit: 10,
+            candidates: 10,
+            recall: 1.0,
+            exact: true,
+            rerank: None,
+            rerank_candidates: 0,
+            select: Vec::new(),
+            stats: Vec::new(),
+            budget: QueryBudget {
+                cpu_us: 1 << 40,
+                io_bytes: u64::MAX,
+                memory_bytes: u64::MAX,
+                deadline_ms: 300,
+            },
+            class: QueryClass::Interactive,
+        };
+        (req, Bytes::from(section.into_bytes()))
+    };
+    let call = |seq| CallId {
+        process: f.worker.process,
+        seq,
+    };
+    // A peer that never takes its reply.
+    let (req, vectors) = request();
+    let w = f.worker.clone();
+    let slow = nabedra_rt::task::spawn(async move {
+        w.respond(
+            CallId {
+                process: w.process,
+                seq: 1,
+            },
+            req,
+            vectors,
+            Duration::from_millis(600),
+            |_, _| std::future::pending(),
+        )
+        .await
+    });
+    nabedra_rt::time::sleep(Duration::from_millis(100)).await;
+    let (req, vectors) = request();
+    let fast = f.worker.respond(
+        call(2),
+        req,
+        vectors,
+        Duration::from_millis(1_000),
+        |header, _| async move {
+            assert!(header.len() < 4096);
+            Ok(())
+        },
+    );
+    let fast = nabedra_rt::time::timeout(Duration::from_millis(250), fast)
+        .await
+        .ok();
+    (slow.await.unwrap(), fast)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs11_a_slow_peer_holding_one_reply_does_not_block_another_query() {
+    let (slow, fast) = slow_peer("none").await;
+    assert_eq!(
+        fast.map(|r| r.is_ok()),
+        Some(true),
+        "the second reply went out at once"
+    );
+    assert_eq!(
+        slow.unwrap_err().code,
+        ErrorCode::Overloaded,
+        "the held reply ends at its deadline"
+    );
+    // A reply that reserves the whole arena blocks every later one until the slow peer's deadline.
+    let (_, fast) = slow_peer("reply_takes_the_arena").await;
+    assert!(fast.is_none());
+}
