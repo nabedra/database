@@ -66,12 +66,13 @@ pub trait SearchServices: Send + Sync {
     ) -> ParticipantFuture<'a, Option<u64>>;
 }
 
-/// DB-9: the barrier serves only published column incarnations. An empty
-/// `serving` and `text` serve nothing.
+/// DB-9: the barrier requires at least one column and serves only published
+/// column incarnations.
 pub fn serves(schema: &SearchSchema, columns: &[ColumnId]) -> bool {
-    columns.iter().all(|id| {
-        schema.serving.contains(id) || schema.text.iter().any(|t| t.id == *id && t.serving)
-    })
+    !columns.is_empty()
+        && columns.iter().all(|id| {
+            schema.serving.contains(id) || schema.text.iter().any(|t| t.id == *id && t.serving)
+        })
 }
 
 /// Intents read per page of the barrier's scan.

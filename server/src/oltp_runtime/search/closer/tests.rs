@@ -672,7 +672,7 @@ impl Cluster {
         BarrierRange {
             group: self.group.clone(),
             routing_epoch: 1,
-            columns: Vec::new(),
+            columns: vec![1],
         }
     }
     async fn barrier(&self, voter: usize) -> BarrierAnswer {
@@ -972,11 +972,9 @@ async fn vs01_vs03_a_lagging_leader_waits_then_resolves_open_intents() {
     };
     assert!(voter.consensus.applied_index().unwrap() < committed_index);
     assert_eq!(cluster.row(leader, 1).await, None);
-    let mut range = cluster.range();
-    range.columns = vec![1];
     let request = SearchMethod::Barrier(BarrierRequest {
         table_id: cluster.table,
-        ranges: vec![range],
+        ranges: vec![cluster.range()],
     });
 
     // A Status lookup while apply is paused is observable and cannot block.
@@ -1088,6 +1086,12 @@ async fn vs11_barrier_requests_are_checked_before_any_read() {
     );
     assert_eq!(
         code(cluster.call(leader, ask(Vec::new())).await),
+        Some(ErrorCode::ValidationError)
+    );
+    let mut empty = cluster.range();
+    empty.columns.clear();
+    assert_eq!(
+        code(cluster.call(leader, ask(vec![empty])).await),
         Some(ErrorCode::ValidationError)
     );
     // `barrier::MAX_RANGES` is 256.

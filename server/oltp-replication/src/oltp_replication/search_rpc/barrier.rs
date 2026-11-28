@@ -89,7 +89,7 @@ pub(crate) async fn barrier(
     if request
         .ranges
         .iter()
-        .any(|range| range.columns.len() > MAX_COLUMNS)
+        .any(|range| range.columns.is_empty() || range.columns.len() > MAX_COLUMNS)
     {
         return Err(invalid());
     }

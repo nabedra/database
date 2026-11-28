@@ -331,6 +331,11 @@ impl Range {
             matches!(fenced, ParticipantReply::Search(SearchReply::Fenced { .. })),
             "{fenced:?}"
         );
+        // The fixture publishes column 1 while SearchFence publication is owned by J.
+        range
+            .model
+            .tamper(|config| config.search.as_mut().unwrap().serving = vec![1])
+            .await;
         range.clock().lead(1);
         assert!(range.clock().leader_token().is_some());
         range
@@ -514,7 +519,7 @@ async fn vs01_the_barrier_waits_for_the_committed_index() {
         nabedra_rt::time::sleep(Duration::from_millis(50)).await;
         model.catch_up().await;
     });
-    assert_eq!(at(range.barrier(1, &[]).await), committed);
+    assert_eq!(at(range.barrier(1, &[1]).await), committed);
     late.await.unwrap();
 }
 
@@ -526,12 +531,12 @@ async fn vs01_a_new_leader_answers_after_an_entry_of_its_term() {
     let range = Range::new().await;
     range.clock().lead(2);
     assert_eq!(
-        range.barrier(1, &[]).await,
+        range.barrier(1, &[1]).await,
         SearchBarrier::NotLeader { hint: None }
     );
     range.model.term.store(2, Ordering::SeqCst);
     range.model.apply(range.closed(5)).await;
-    assert_eq!(at(range.barrier(1, &[]).await), range.model.applied());
+    assert_eq!(at(range.barrier(1, &[1]).await), range.model.applied());
 }
 
 /// Mutant `barrier_without_lease`: a deposed leader whose confirmation fails
@@ -542,12 +547,12 @@ async fn vs01_an_isolated_old_leader_refuses() {
     let range = Range::new().await;
     range.model.deposed.store(true, Ordering::SeqCst);
     assert_eq!(
-        range.barrier(1, &[]).await,
+        range.barrier(1, &[1]).await,
         SearchBarrier::NotLeader { hint: Some(2) }
     );
     // The same replica, once its confirmation passes again, answers.
     range.model.deposed.store(false, Ordering::SeqCst);
-    assert_eq!(at(range.barrier(1, &[]).await), range.model.applied());
+    assert_eq!(at(range.barrier(1, &[1]).await), range.model.applied());
 }
 
 /// Mutant `skip_intents`: a committed batch whose resolution this leader has
@@ -559,7 +564,7 @@ async fn vs03_a_committed_intent_is_resolved_before_the_answer() {
     let txn = range.prepare(1).await;
     range.decide(&txn, Some(30));
     assert_eq!(range.intents().await, 1);
-    range.barrier(1, &[]).await;
+    range.barrier(1, &[1]).await;
     assert_eq!(*range.services.asked.lock().unwrap(), vec![txn.txn]);
     assert_eq!(range.intents().await, 0);
 }
@@ -572,7 +577,7 @@ async fn vs03_the_answer_includes_the_resolution() {
     let txn = range.prepare(1).await;
     range.decide(&txn, Some(30));
     let captured = range.model.committed();
-    let answer = at(range.barrier(1, &[]).await);
+    let answer = at(range.barrier(1, &[1]).await);
     assert_eq!(answer, captured + 1, "the resolve entry is in the answer");
 }
 
@@ -585,7 +590,7 @@ async fn vs03_undecided_and_aborted_intents_need_no_wait() {
     let aborted = range.prepare(2).await;
     range.decide(&aborted, None);
     let captured = range.model.committed();
-    assert_eq!(at(range.barrier(1, &[]).await), captured);
+    assert_eq!(at(range.barrier(1, &[1]).await), captured);
     let mut asked = range.services.asked.lock().unwrap().clone();
     asked.sort_by_key(|txn| txn.request_id);
     let mut want = vec![undecided.txn, aborted.txn];
@@ -593,7 +598,7 @@ async fn vs03_undecided_and_aborted_intents_need_no_wait() {
     assert_eq!(asked, want);
     assert_eq!(range.intents().await, 2);
     range.services.status_down.store(true, Ordering::SeqCst);
-    assert_eq!(range.barrier(1, &[]).await, SearchBarrier::Unavailable);
+    assert_eq!(range.barrier(1, &[1]).await, SearchBarrier::Unavailable);
 }
 
 /// Random mixes of committed, aborted and undecided transactions, more than
@@ -623,7 +628,7 @@ async fn vs03_random_intents_are_settled_across_pages() {
                 _ => open += 1,
             }
         }
-        range.barrier(1, &[]).await;
+        range.barrier(1, &[1]).await;
         let asked = range.services.asked.lock().unwrap().clone();
         assert_eq!(asked.len() as u64, count, "round {round}");
         let mut unique = asked.clone();
@@ -660,9 +665,10 @@ fn vs14_serves_only_published_incarnations() {
             text: texts.clone(),
         };
         let asked: Vec<ColumnId> = (1..=9).filter(|id| bits >> (id + 10) & 1 == 1).collect();
-        let want = asked
-            .iter()
-            .all(|id| serving.contains(id) || texts.iter().any(|t| t.id == *id && t.serving));
+        let want = !asked.is_empty()
+            && asked
+                .iter()
+                .all(|id| serving.contains(id) || texts.iter().any(|t| t.id == *id && t.serving));
         assert_eq!(serves(&schema, &asked), want, "{schema:?} {asked:?}");
     }
     let empty = SearchSchema {
@@ -672,17 +678,20 @@ fn vs14_serves_only_published_incarnations() {
         serving: Vec::new(),
         text: Vec::new(),
     };
-    assert!(serves(&empty, &[]));
+    assert!(!serves(&empty, &[]));
     assert!(!serves(&empty, &[1]));
 }
 
 /// Mutant `prefix_barrier_without_schema`: the leader answers only for
 /// column incarnations its `SearchSchema` serves, read in the same snapshot
-/// as the answer. Today's fence stores none (J fills them), so the test
-/// writes the schema by hand.
+/// as the answer.
 #[tokio::test]
 async fn vs14_the_barrier_refuses_a_column_the_range_does_not_serve() {
     let range = Range::new().await;
+    range
+        .model
+        .tamper(|config| config.search.as_mut().unwrap().serving.clear())
+        .await;
     assert_eq!(
         range.barrier(1, &[1]).await,
         SearchBarrier::SchemaChanged { epoch: 1 }
@@ -712,7 +721,7 @@ async fn vs14_the_barrier_refuses_a_column_the_range_does_not_serve() {
         .tamper(|config| config.search.as_mut().unwrap().epoch = 0)
         .await;
     assert_eq!(
-        range.barrier(1, &[]).await,
+        range.barrier(1, &[1]).await,
         SearchBarrier::SchemaChanged { epoch: 0 }
     );
 }
@@ -722,7 +731,7 @@ async fn vs14_the_barrier_refuses_a_column_the_range_does_not_serve() {
 async fn vs08_another_routing_epoch_is_a_stale_route() {
     let range = Range::new().await;
     assert_eq!(
-        range.barrier(2, &[]).await,
+        range.barrier(2, &[1]).await,
         SearchBarrier::StaleRoute { routing_epoch: 1 }
     );
 }
@@ -742,18 +751,18 @@ async fn vs08_a_frozen_source_answers_while_its_split_is_unpublished() {
         matches!(frozen, ParticipantReply::SplitSourceFrozen(_)),
         "{frozen:?}"
     );
-    assert_eq!(at(range.barrier(1, &[]).await), range.model.applied());
+    assert_eq!(at(range.barrier(1, &[1]).await), range.model.applied());
     *range.services.moved.lock().unwrap() = Some(Ok(2));
     assert_eq!(
-        range.barrier(1, &[]).await,
+        range.barrier(1, &[1]).await,
         SearchBarrier::StaleRoute { routing_epoch: 2 }
     );
     *range.services.moved.lock().unwrap() = Some(Err(()));
-    assert_eq!(range.barrier(1, &[]).await, SearchBarrier::Unavailable);
+    assert_eq!(range.barrier(1, &[1]).await, SearchBarrier::Unavailable);
     // An unfrozen range never asks the Catalog.
     let plain = Range::new().await;
     *plain.services.moved.lock().unwrap() = Some(Ok(2));
-    assert_eq!(at(plain.barrier(1, &[]).await), plain.model.applied());
+    assert_eq!(at(plain.barrier(1, &[1]).await), plain.model.applied());
 }
 
 impl Range {
