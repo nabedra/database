@@ -4,6 +4,7 @@ use crate::oltp::mvcc::{
         CatalogHandle, CatalogSearch, CatalogSearchColumn, CatalogSearchKind, ColumnLife,
         RoutingPage, RoutingRoot, ShardRoute, TableRecord,
     },
+    index::{IndexDefinition, IndexPage, IndexPhase, IndexRecord, IndexRoot},
     planner::{NativePlanner, ParticipantResolver, PlannedOperation, ResolveFuture},
     store::{
         ParticipantFuture, ParticipantHandle,
@@ -57,7 +58,7 @@ impl Consensus<ParticipantCommand, ParticipantReply> for ReadOnly {
     }
 }
 
-async fn planner(s: &S) -> (CatalogHandle, NativePlanner) {
+async fn planner(s: &S, index: Option<IndexRecord>) -> (CatalogHandle, NativePlanner) {
     let table_id = s.f.table;
     let group = GroupIdentity {
         group_id: s.f.catalog_group_id,
@@ -123,7 +124,7 @@ async fn planner(s: &S) -> (CatalogHandle, NativePlanner) {
         next_page: None,
     };
     // Seed the pinned catalog metadata the DDL coordinator will publish.
-    let values = [
+    let mut values = vec![
         (
             MvccKey::CatalogTable { table_id },
             serde_json::value::to_raw_value(&record).unwrap(),
@@ -137,6 +138,33 @@ async fn planner(s: &S) -> (CatalogHandle, NativePlanner) {
             serde_json::value::to_raw_value(&page).unwrap(),
         ),
     ];
+    if let Some(index) = index {
+        let index_id = index.definition.index_id;
+        let page_id = nabedra_rt::ids::uuid_v4();
+        let root = IndexRoot {
+            first_page: Some(page_id),
+            last_page: Some(page_id),
+            epoch: 1,
+        };
+        let page = IndexPage {
+            indexes: Page::new(vec![index_id]).unwrap(),
+            next_page: None,
+        };
+        values.extend([
+            (
+                MvccKey::CatalogIndexesRoot { table_id },
+                serde_json::value::to_raw_value(&root).unwrap(),
+            ),
+            (
+                MvccKey::CatalogIndexesPage { table_id, page_id },
+                serde_json::value::to_raw_value(&page).unwrap(),
+            ),
+            (
+                MvccKey::CatalogIndex { table_id, index_id },
+                serde_json::value::to_raw_value(&index).unwrap(),
+            ),
+        ]);
+    }
     machine
         .store()
         .transaction(
@@ -215,7 +243,7 @@ async fn vs18_queued_get_point_query_and_scan_read_the_pinned_vectors() {
     };
     assert_eq!(s.embed(set).await, SearchReply::Set { commit_ts: ts(12) });
 
-    let (catalog, planner) = planner(&s).await;
+    let (catalog, planner) = planner(&s, None).await;
     let get = Operation::Get(KeyPayload {
         table_id: s.f.table,
         key: Key::Int64(1),
@@ -315,7 +343,7 @@ async fn rv_x2_a_changed_source_drops_the_embedding_only_from_the_new_version() 
     assert_eq!(s.direct(13, write).await, applied(13));
     assert!(!s.at(1, 13).await.vectors.contains_key(&EMBEDDED));
 
-    let (catalog, planner) = planner(&s).await;
+    let (catalog, planner) = planner(&s, None).await;
     let get = Operation::Get(KeyPayload {
         table_id: s.f.table,
         key: Key::Int64(1),
@@ -374,4 +402,100 @@ async fn rv_x2_a_changed_source_drops_the_embedding_only_from_the_new_version() 
             );
         }
     }
+}
+
+#[tokio::test]
+async fn vs18_secondary_index_base_lookup_reads_the_pinned_vectors() {
+    let mut s = S::new().await;
+    let table_id = s.f.table;
+    let index_id = Uuid::from_u128(7);
+    let index = IndexRecord {
+        definition: IndexDefinition {
+            index_id,
+            table_id,
+            name: Text::try_from("by_tag").unwrap(),
+            columns: Page::new(vec![Text::try_from("tag").unwrap()]).unwrap(),
+            covering: Page::new(Vec::new()).unwrap(),
+        },
+        phase: IndexPhase::Ready {
+            build_id: Uuid::from_u128(8),
+            attempt: 1,
+            pin: nabedra_oltp_types::types::StoragePin {
+                pin_id: Uuid::from_u128(9),
+                read_ts: ts(2),
+                allocator_epoch: 1,
+            },
+        },
+        schema_epoch: 1,
+        routing_epoch: 1,
+    };
+    let index_key = MvccKey::IndexEntry {
+        table_id,
+        index_id,
+        values: Page::new(vec![IndexValue::Utf8("match".into())]).unwrap(),
+        primary_key: Key::Int64(1),
+    };
+    let row = json!({"id": 1, "body": "same text", "tag": "match"});
+    let versions = [(10, None, [1.0f32, 2.0]), (11, Some(10), [3.0, 4.0])];
+    for (at, expected, vector) in versions {
+        let bytes: Vec<_> = vector.into_iter().flat_map(f32::to_le_bytes).collect();
+        let change = s.set(PLAIN, s.value(VectorKind::Dense, &bytes));
+        let mut write = s.write(1, expected, Some(row.clone()), vec![change]);
+        write.index.push(IndexChange {
+            key: index_key.clone(),
+            expected_version: expected.map(ts),
+            value: Some(s.f.json(json!({
+                "base_version": null,
+                "cover": {"id": 1, "tag": "match"}
+            }))),
+        });
+        assert_eq!(s.direct(at, write).await, applied(at));
+    }
+
+    let (catalog, planner) = planner(&s, Some(index)).await;
+    for (at, _, vector) in versions {
+        let pin = catalog.snapshot(ts(at), s.f.authority).unwrap();
+        let operation = Operation::Collect(QueryPayload {
+            table_id,
+            query: Query {
+                select: Some(vec!["v".to_owned()]),
+                filter: Some(Predicate::Comparison(Comparison {
+                    op: ComparisonOp::Eq,
+                    column: "tag".to_owned(),
+                    value: Scalar::Utf8("match".into()),
+                })),
+                order_by: None,
+                limit: None,
+            },
+        });
+        let request = RequestBinding {
+            run_id: s.f.authority.run_id,
+            request_id: nabedra_rt::ids::uuid_v4(),
+            digest: digest(1),
+            accepted_context: digest(2),
+        };
+        let txn = TxnId {
+            request_id: request.request_id,
+            attempt: 0,
+        };
+        let owner = Arc::new(
+            s.f.shared()
+                .reserve_scratch(ByteClass::Data, 1 << 20)
+                .unwrap(),
+        );
+        let PlannedOperation::Read(result) = planner
+            .plan(operation, &pin, txn, request, owner, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a planned read");
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(result.as_slice()).unwrap(),
+            json!([{"v": Vector::Dense(vector.to_vec())}]),
+            "cut {at}"
+        );
+    }
+    let stats = serde_json::to_value(planner.query_statistics()).unwrap();
+    assert_eq!(stats["shapes"][0]["plans"]["secondary_index"], 2);
 }
