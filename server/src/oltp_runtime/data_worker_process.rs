@@ -630,6 +630,11 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
                 catalog: direct_catalog,
                 timestamps: direct_timestamps,
                 local_timestamps: None,
+                // Its Status clients use `QueueRetirement`, which reads no
+                // decision; the barrier reads as a member of each range.
+                status: Some(crate::oltp_runtime::search::LeaderStatus::Remote(
+                    status.topology().clone(),
+                )),
             },
         );
         // CAP1: this worker's hosted leaders gate `ReclaimIndex` on it.

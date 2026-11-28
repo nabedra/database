@@ -49,7 +49,7 @@ use crate::{
             ParticipantPlan, ReplicaMember, RequestBinding, Text, WorkerEnrollment, WorkerIdentity,
         },
     },
-    oltp_runtime::direct::{DirectConfig, DirectGate, DirectTable, StaticSchema},
+    oltp_runtime::direct::{DirectConfig, DirectExecutor, DirectGate, DirectTable, StaticSchema},
     protocol::{ColumnType, Key, TableDescriptor, TableFormat},
 };
 use openraft::type_config::async_runtime::watch::WatchReceiver;
@@ -142,14 +142,35 @@ impl DirectTimestampSource for Stamped {
 struct Decided {
     decisions: Mutex<HashMap<TxnId, DecisionStatement>>,
     down: AtomicBool,
+    /// The range of every lookup, in order.
+    sources: Mutex<Vec<Uuid>>,
+}
+
+/// The replica one voter's search endpoints serve from (the hosted manager's
+/// `HostedReplicas` in production). `hosted` false: the replica is gone.
+struct Local {
+    handle: Arc<ParticipantHandle>,
+    shared: Arc<WorkerSharedResources>,
+    hosted: AtomicBool,
+}
+impl crate::oltp_replication::search_rpc::LocalReplicas for Local {
+    fn participant(&self, group: &GroupIdentity) -> Option<Arc<ParticipantHandle>> {
+        (self.hosted.load(Ordering::SeqCst) && self.handle.identity() == group)
+            .then(|| self.handle.clone())
+    }
+    fn resources(&self) -> &Arc<WorkerSharedResources> {
+        &self.shared
+    }
 }
 impl Decisions for Decided {
     fn decision<'a>(
         &'a self,
+        source: &'a GroupIdentity,
         txn: TxnId,
         _manifest: ManifestRef,
     ) -> ConsensusFuture<'a, Option<VerifiedStatusDecision>> {
         Box::pin(async move {
+            self.sources.lock().unwrap().push(source.group_id);
             if self.down.load(Ordering::SeqCst) {
                 return Err(unknown("status down"));
             }
@@ -200,7 +221,10 @@ struct Voter {
     handle: Arc<ParticipantHandle>,
     shared: Arc<WorkerSharedResources>,
     leader: Arc<SearchLeader>,
-    _pool: OltpPool,
+    /// This voter's SearchFeed endpoint, as the hosted manager binds it.
+    endpoint: Arc<crate::oltp_replication::search_rpc::SearchRpcEndpoint>,
+    local: Arc<Local>,
+    pool: OltpPool,
     _resident: ResidentGroup,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<Result<(), ProtocolError>>>,
@@ -216,7 +240,8 @@ struct Cluster {
     status: Arc<Decided>,
     clock: Arc<AtomicU64>,
     stamps: Arc<Stamped>,
-    endpoint: Arc<crate::oltp_replication::search_rpc::SearchRpcEndpoint>,
+    /// The direct schema epoch after the search fence.
+    direct_epoch: u64,
     seq: AtomicU64,
     _dir: Dir,
 }
@@ -382,6 +407,11 @@ impl Cluster {
                 catalog: None,
             });
             let leader = SearchLeader::install(&shared, services).unwrap();
+            let local = Arc::new(Local {
+                handle: handle.clone(),
+                shared: shared.clone(),
+                hosted: AtomicBool::new(true),
+            });
             voters.push(Voter {
                 node,
                 identity: WorkerIdentity::from(worker),
@@ -389,7 +419,9 @@ impl Cluster {
                 handle,
                 shared,
                 leader,
-                _pool: pool,
+                endpoint: feed_endpoint(group.clone(), Arc::new(AnyRole), local.clone()),
+                local,
+                pool,
                 _resident: resident,
                 stop: Some(stop),
                 task: Some(task),
@@ -397,9 +429,9 @@ impl Cluster {
             });
         }
         voters[0].consensus.raft.initialize(members).await.unwrap();
-        let cluster = Self {
+        let mut cluster = Self {
             voters,
-            endpoint: feed_endpoint(group.clone(), Arc::new(AnyRole)),
+            direct_epoch: 0,
             group,
             table,
             authority: Authority {
@@ -435,7 +467,7 @@ impl Cluster {
                 },
             ))
             .await;
-        cluster
+        let (_, fenced) = cluster
             .until(ParticipantCommand::SearchFence(SearchFence {
                 authority: cluster.authority,
                 table_id: table,
@@ -451,6 +483,14 @@ impl Cluster {
                 text: Vec::new(),
             }))
             .await;
+        let ParticipantReply::Search(SearchReply::Fenced {
+            direct: Some(direct),
+            ..
+        }) = fenced
+        else {
+            panic!("{fenced:?}")
+        };
+        cluster.direct_epoch = direct.epoch;
         cluster
     }
 
@@ -519,6 +559,16 @@ impl Cluster {
         voter: usize,
         method: SearchMethod,
     ) -> Result<SearchAnswer, ProtocolError> {
+        self.call_with_vectors(voter, method)
+            .await
+            .map(|(answer, _)| answer)
+    }
+    /// `call`, with the reply's section 1 (the vector bytes, empty if none).
+    async fn call_with_vectors(
+        &self,
+        voter: usize,
+        method: SearchMethod,
+    ) -> Result<(SearchAnswer, Vec<u8>), ProtocolError> {
         let shared = &self.voters[voter].shared;
         let call = CallId {
             process: Uuid::from_u128(7),
@@ -539,7 +589,8 @@ impl Cluster {
         })
         .unwrap();
         let session = self.session(voter);
-        let plan = self.endpoint.preflight(&session, &prologue).await?;
+        let endpoint = &self.voters[voter].endpoint;
+        let plan = endpoint.preflight(&session, &prologue).await?;
         let sections = ChargedSections::for_test(
             shared,
             ByteClass::Data,
@@ -547,12 +598,15 @@ impl Cluster {
             plan.decode_budget_bytes.max(body.len() * 4),
         )
         .unwrap();
-        let reply = self
-            .endpoint
+        let reply = endpoint
             .handle(session, shared.copy_bytes(&prologue).unwrap(), sections)
             .await?;
         let frame: SearchReplyFrame =
             serde_json::from_slice(reply.sections[0].as_ref().unwrap().as_slice()).unwrap();
+        let vectors = reply.sections[1]
+            .as_ref()
+            .map(|bytes| bytes.as_slice().to_vec())
+            .unwrap_or_default();
         let echoed: SearchPrologue = serde_json::from_slice(reply.header.as_slice()).unwrap();
         assert_eq!(frame.call, call);
         assert_eq!(echoed.method, header.method.name());
@@ -560,7 +614,8 @@ impl Cluster {
             echoed.body_bytes as usize,
             reply.sections[0].as_ref().unwrap().len()
         );
-        Ok(frame.answer)
+        assert_eq!(echoed.vector_bytes as usize, vectors.len());
+        Ok((frame.answer, vectors))
     }
     fn range(&self) -> BarrierRange {
         BarrierRange {
@@ -867,6 +922,10 @@ async fn vs03_a_decided_batch_whose_coordinator_died_is_resolved_by_the_barrier(
         "the undecided batch stays open"
     );
     let _ = undecided;
+    // Every Status lookup was made as a member of this range.
+    let sources = cluster.status.sources.lock().unwrap().clone();
+    assert!(!sources.is_empty());
+    assert!(sources.iter().all(|group| *group == cluster.group.group_id));
     cluster.status.down.store(true, Ordering::SeqCst);
     assert_eq!(cluster.barrier(leader).await, BarrierAnswer::Unavailable);
     cluster.shutdown().await;
@@ -1120,6 +1179,65 @@ impl Cluster {
                 guard: guard.clone(),
             }
         })
+    }
+}
+
+/// A data leader reads a decision from the partition its manifest names, as
+/// `ParticipantProof` of its own range; a manifest that names another
+/// partition, or a source that is not a Data group, reads nothing.
+#[test]
+fn vs03_a_leader_reads_status_as_a_member_of_its_range() {
+    let cluster_id = Uuid::from_u128(1);
+    let partitions: Vec<GroupIdentity> = (0..4)
+        .map(|bucket| GroupIdentity {
+            cluster_id,
+            database: Text::try_from("t5").unwrap(),
+            group_id: Uuid::from_u128(100 + bucket as u128),
+            kind: GroupKind::Status { bucket },
+            group_format_version: 1,
+        })
+        .collect();
+    let topology = StatusTopology::new(partitions.clone()).unwrap();
+    let range = GroupIdentity {
+        cluster_id,
+        database: Text::try_from("t5").unwrap(),
+        group_id: Uuid::from_u128(7),
+        kind: GroupKind::Data {
+            table_id: Uuid::from_u128(8),
+            shard_id: Uuid::from_u128(9),
+        },
+        group_format_version: 1,
+    };
+    for n in 0..64u128 {
+        let txn = TxnId {
+            request_id: Uuid::from_u128(1_000 + n),
+            attempt: 0,
+        };
+        let home = topology.request(txn.request_id).clone();
+        let manifest = ManifestRef {
+            status_group_id: home.group_id,
+            digest: digest(3),
+            participant_count: 1,
+        };
+        assert_eq!(
+            decision_route(&topology, &range, txn, manifest).unwrap(),
+            (
+                home.clone(),
+                ServiceAction::ParticipantProof {
+                    source_group: range.group_id
+                }
+            )
+        );
+        let elsewhere = partitions
+            .iter()
+            .find(|group| group.group_id != home.group_id)
+            .unwrap();
+        let foreign = ManifestRef {
+            status_group_id: elsewhere.group_id,
+            ..manifest
+        };
+        assert!(decision_route(&topology, &range, txn, foreign).is_err());
+        assert!(decision_route(&topology, &home, txn, manifest).is_err());
     }
 }
 

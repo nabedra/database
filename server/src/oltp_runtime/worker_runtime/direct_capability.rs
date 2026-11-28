@@ -523,6 +523,9 @@ pub(crate) struct DirectLeaderServices {
     /// This worker's own Timestamp replica, if it hosts one.
     pub local_timestamps:
         Option<Arc<dyn crate::oltp_replication::authority::timestamp::DirectTimestampSource>>,
+    /// Where the search barrier reads Status decisions (F); `None` leaves the
+    /// barrier and the closer off on this worker.
+    pub status: Option<crate::oltp_runtime::search::LeaderStatus>,
 }
 
 impl DirectSwitch {
@@ -578,6 +581,15 @@ impl DirectSwitch {
                 self.control.clone(),
                 ServiceAction::DirectLeader,
             )?;
+        let ports = services
+            .status
+            .clone()
+            .map(|status| crate::oltp_runtime::search::LeaderPorts {
+                timestamps: remote.clone(),
+                catalog: catalog.clone(),
+                status,
+                control: self.control.clone(),
+            });
         let timestamps = crate::oltp_replication::authority::timestamp::DirectTimestampClient::new(
             services.local_timestamps.clone(),
             remote,
@@ -607,7 +619,7 @@ impl DirectSwitch {
         );
         executor.install();
         // Vector search leader tasks (contract-w2 4.2; F and K fill them in).
-        crate::oltp_runtime::search::spawn_leader_tasks(services, &executor);
+        crate::oltp_runtime::search::spawn_leader_tasks(services, &executor, ports);
         let expiry = executor.spawn_expiry();
         *self.executor.lock().unwrap_or_else(|e| e.into_inner()) = Some((executor, expiry));
         Ok(())

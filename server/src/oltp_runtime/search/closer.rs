@@ -15,11 +15,12 @@
 //! The closer also installs the worker's `SearchLeader`, the leader memory the
 //! barrier endpoint reads, with the Status and Catalog reads of
 //! `LeaderServices`.
-// S's leader hook passes no Timestamp, Status or Catalog client yet (F's
-// report has the hook diff); until it does, nothing calls `start` or
-// `spawn_with` (tests drive `Closer`).
-#![allow(dead_code)]
-use super::{DirectExecutor, DirectLeaderServices};
+//!
+//! A data leader reads Status decisions as `ParticipantProof { source_group:
+//! <its range> }`: Control grants that action to a replica member of the
+//! range, and Status answers `StatusDecision` under it (the split endpoint's
+//! settlement reads use the same grant). A single worker reads its own Status.
+use super::DirectLeaderServices;
 use crate::{
     oltp::{
         mvcc::{
@@ -35,12 +36,16 @@ use crate::{
     oltp_replication::{
         authority::{
             consensus::ConsensusFuture,
-            status::{StatusService, VerifiedStatusDecision},
+            control::{ControlClient, ServiceAction},
+            status::{StatusService, StatusTopology, VerifiedStatusDecision},
             timestamp::DirectTimestampSource,
         },
+        multiplex::WorkerClient,
         owned::OwnedCommand,
-        service_rpc::direct::registered_replicas,
-        types::{Authority, CommitTs, GroupIdentity, ManifestRef, ReadTs, TxnDecision, TxnId},
+        service_rpc::{StatusProofClient, direct::registered_replicas},
+        types::{
+            Authority, CommitTs, GroupIdentity, GroupKind, ManifestRef, ReadTs, TxnDecision, TxnId,
+        },
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
@@ -62,34 +67,54 @@ const RESOLVE_PAGES: usize = 1 << 14;
 /// Routing pages a frozen source reads to find itself.
 const ROUTE_PAGES: usize = 1 << 12;
 
-/// S's hook passes no Timestamp, Status or Catalog client yet, so the closer
-/// cannot start from here (contract-w2 4.2; the hook diff is in F's report).
-/// `start` is the entry point once the hook passes them.
-pub(super) fn spawn(_services: &DirectLeaderServices, _executor: &Arc<DirectExecutor>) {
-    tracing::debug!("search closer not started: the leader hook passes no clients yet");
+/// Where a data leader reads Status decisions.
+#[derive(Clone)]
+pub(crate) enum LeaderStatus {
+    /// This process's own Status service (a single worker).
+    Local(Arc<dyn StatusService>),
+    /// The Status partitions over the service lane (`ParticipantStatus`).
+    Remote(StatusTopology),
 }
 
-/// The clients the leader hook would pass (`w3/f/hook.diff`): the Timestamp
-/// client and the Catalog the executor uses, and a Status reader.
+/// What the leader hook passes once the direct executor runs: the Timestamp
+/// client and the Catalog the executor uses, and the Status reads.
 pub(crate) struct LeaderPorts {
     pub(crate) timestamps: Arc<dyn DirectTimestampSource>,
     pub(crate) catalog: CatalogHandle,
-    pub(crate) status: Arc<dyn StatusService>,
+    pub(crate) status: LeaderStatus,
+    pub(crate) control: Arc<ControlClient>,
 }
 
-/// `spawn` once the hook passes `ports`: the task runs for the worker's life.
-pub(super) fn spawn_with(services: &DirectLeaderServices, ports: LeaderPorts) {
-    let LeaderPorts {
+/// Installs the search leader and starts the closer for the worker's life. A
+/// worker without Status reads (`None`) serves no barrier and closes nothing.
+pub(super) fn spawn(services: &DirectLeaderServices, ports: Option<LeaderPorts>) {
+    let Some(LeaderPorts {
         timestamps,
         catalog,
         status,
-    } = ports;
+        control,
+    }) = ports
+    else {
+        tracing::debug!("search closer not started: this worker passes no Status reads");
+        return;
+    };
+    let status: Arc<dyn Decisions> = match status {
+        LeaderStatus::Local(status) => Arc::new(status),
+        LeaderStatus::Remote(topology) => Arc::new(ParticipantStatus {
+            topology,
+            shared: services.shared.clone(),
+            transport: services.transport.clone(),
+            control,
+        }),
+    };
     let leader_services = Arc::new(LeaderServices {
-        status: Arc::new(status),
+        status,
         catalog: Some(catalog),
     });
-    if let Err(error) = start(&services.shared, leader_services, timestamps) {
-        tracing::warn!(code = ?error.code, "search closer not started");
+    match start(&services.shared, leader_services, timestamps) {
+        // The task holds the leader memory and ends with the worker.
+        Ok((_leader, _task)) => {}
+        Err(error) => tracing::warn!(code = ?error.code, "search closer not started"),
     }
 }
 
@@ -263,10 +288,12 @@ async fn close(
     }
 }
 
-/// Status as the barrier reads it: the decision of one transaction.
+/// Status as the barrier reads it: the decision of one transaction with an
+/// intent on the range `source`.
 pub(crate) trait Decisions: Send + Sync {
     fn decision<'a>(
         &'a self,
+        source: &'a GroupIdentity,
         txn: TxnId,
         manifest: ManifestRef,
     ) -> ConsensusFuture<'a, Option<VerifiedStatusDecision>>;
@@ -274,10 +301,59 @@ pub(crate) trait Decisions: Send + Sync {
 impl Decisions for Arc<dyn StatusService> {
     fn decision<'a>(
         &'a self,
+        _source: &'a GroupIdentity,
         txn: TxnId,
         manifest: ManifestRef,
     ) -> ConsensusFuture<'a, Option<VerifiedStatusDecision>> {
         self.lookup_decision(txn, manifest)
+    }
+}
+
+/// Status over the service lane, as a replica member of the range.
+pub(crate) struct ParticipantStatus {
+    pub(crate) topology: StatusTopology,
+    pub(crate) shared: Arc<WorkerSharedResources>,
+    pub(crate) transport: WorkerClient,
+    pub(crate) control: Arc<ControlClient>,
+}
+/// The Status partition that decides `txn` and the action a leader of
+/// `source` reads it under. A manifest naming another partition is refused.
+pub(crate) fn decision_route(
+    topology: &StatusTopology,
+    source: &GroupIdentity,
+    txn: TxnId,
+    manifest: ManifestRef,
+) -> Result<(GroupIdentity, ServiceAction), ProtocolError> {
+    if !matches!(source.kind, GroupKind::Data { .. }) {
+        return Err(unknown("not a Data group"));
+    }
+    let home = topology.manifest(txn, manifest)?.clone();
+    Ok((
+        home,
+        ServiceAction::ParticipantProof {
+            source_group: source.group_id,
+        },
+    ))
+}
+impl Decisions for ParticipantStatus {
+    fn decision<'a>(
+        &'a self,
+        source: &'a GroupIdentity,
+        txn: TxnId,
+        manifest: ManifestRef,
+    ) -> ConsensusFuture<'a, Option<VerifiedStatusDecision>> {
+        Box::pin(async move {
+            let (home, action) = decision_route(&self.topology, source, txn, manifest)?;
+            StatusProofClient::new(
+                home,
+                self.shared.clone(),
+                self.transport.clone(),
+                self.control.clone(),
+                action,
+            )?
+            .decision(txn, manifest)
+            .await
+        })
     }
 }
 
@@ -296,7 +372,11 @@ impl SearchServices for LeaderServices {
         manifest: ManifestRef,
     ) -> ParticipantFuture<'a, ()> {
         Box::pin(async move {
-            let Some(decision) = self.status.decision(txn, manifest).await? else {
+            let Some(decision) = self
+                .status
+                .decision(handle.identity(), txn, manifest)
+                .await?
+            else {
                 return Ok(());
             };
             if !matches!(decision.statement().decision, TxnDecision::Commit { .. }) {
