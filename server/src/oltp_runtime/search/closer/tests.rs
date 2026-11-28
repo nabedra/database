@@ -68,6 +68,8 @@ use uuid::Uuid;
 
 #[path = "../../../../tests/support/tls.rs"]
 mod tls;
+/// INT1: the real feed and the barrier together (contract-w2 section 3, E+F).
+mod feed;
 
 struct Dir(PathBuf);
 impl Drop for Dir {
