@@ -111,6 +111,9 @@ pub(crate) struct DirectSwitch {
             JoinHandle<()>,
         )>,
     >,
+    /// The search leader tasks (closer, barrier memory), which live as long
+    /// as the executor.
+    leader_tasks: Mutex<Option<crate::oltp_runtime::search::LeaderTasks>>,
     /// The Catalog under the `DirectLeader` role, once active: the
     /// executor's schema reads and a worker gateway's topology fills use it,
     /// so neither needs the queue owner's role (T6 concern 3).
@@ -139,6 +142,7 @@ impl DirectSwitch {
             stop: watch::channel(false).0,
             watcher: Mutex::new(None),
             executor: Mutex::new(None),
+            leader_tasks: Mutex::new(None),
             catalog: Mutex::new(None),
         });
         #[cfg(feature = "sim")]
@@ -619,7 +623,9 @@ impl DirectSwitch {
         );
         executor.install();
         // Vector search leader tasks (contract-w2 4.2; F and K fill them in).
-        crate::oltp_runtime::search::spawn_leader_tasks(services, &executor, ports);
+        let leader_tasks =
+            crate::oltp_runtime::search::spawn_leader_tasks(services, &executor, ports);
+        *self.leader_tasks.lock().unwrap_or_else(|e| e.into_inner()) = Some(leader_tasks);
         let expiry = executor.spawn_expiry();
         *self.executor.lock().unwrap_or_else(|e| e.into_inner()) = Some((executor, expiry));
         Ok(())

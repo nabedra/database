@@ -39,12 +39,19 @@ pub async fn run(command: SearchCommand) -> Result<(), &'static str> {
 /// `data.direct.v1` is active): starts the search tasks of a range leader, the
 /// closer (F) and the embedding lease state (K). Each task checks
 /// `data.vector.v1` and leadership itself. `ports` carries the clients the
-/// barrier and the closer read; `None` leaves both off on this worker.
+/// barrier and the closer read; `None` leaves both off on this worker. The
+/// tasks run while the caller keeps the result, next to the executor.
 pub(crate) fn spawn_leader_tasks(
     services: &DirectLeaderServices,
     executor: &Arc<DirectExecutor>,
     ports: Option<LeaderPorts>,
-) {
-    closer::spawn(services, ports);
+) -> LeaderTasks {
+    let closer = closer::spawn(services, ports);
     embed_leader::spawn(services, executor);
+    LeaderTasks { _closer: closer }
+}
+
+/// The running search leader tasks of one data worker.
+pub(crate) struct LeaderTasks {
+    _closer: Option<closer::Running>,
 }

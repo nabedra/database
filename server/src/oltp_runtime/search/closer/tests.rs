@@ -1184,6 +1184,51 @@ impl Cluster {
     }
 }
 
+/// The closer ends with its owner. Its clients hold the worker's shared
+/// resources (as the production Timestamp, Catalog and Status clients do), so
+/// a task that outlived the worker would keep its pool directory owned: a
+/// restore or a restart in the same process could not open it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs04_the_closer_ends_with_its_owner_and_holds_nothing_after() {
+    struct Holding(Arc<WorkerSharedResources>, Arc<Stamped>);
+    impl DirectTimestampSource for Holding {
+        fn allocate_direct(&self, count: u64) -> ConsensusFuture<'_, DirectTimestampRange> {
+            self.1.allocate_direct(count)
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("f-closer-{}", nabedra_rt::ids::uuid_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let shared = shared();
+    let pool = OltpPool::open_development(
+        dir.0.join("pool"),
+        PoolIdentity {
+            engine: "oltp".into(),
+            pool_format_version: 2,
+            cluster_id: nabedra_rt::ids::uuid_v4(),
+            worker_id: nabedra_rt::ids::uuid_v4(),
+            pool_id: nabedra_rt::ids::uuid_v4(),
+        },
+        shared.clone(),
+    )
+    .unwrap();
+    let worker = shared.worker_id().unwrap();
+    let services = Arc::new(LeaderServices {
+        status: Arc::new(Decided::default()),
+        catalog: None,
+    });
+    let stamps = Stamped::new(&Arc::new(AtomicU64::new(0)));
+    let running = start(&shared, services, Arc::new(Holding(shared.clone(), stamps))).unwrap();
+    assert!(SearchLeader::of(worker).is_some());
+    drop(pool);
+    let weak = Arc::downgrade(&shared);
+    drop(shared);
+    nabedra_rt::time::sleep(TICK * 2).await;
+    assert!(weak.upgrade().is_some(), "alive while its owner keeps it");
+    drop(running);
+    watchdog(|| async { weak.upgrade().is_none().then_some(()) }).await;
+    assert!(SearchLeader::of(worker).is_none());
+}
+
 /// A data leader reads a decision from the partition its manifest names, as
 /// `ParticipantProof` of its own range; a manifest that names another
 /// partition, or a source that is not a Data group, reads nothing.

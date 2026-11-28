@@ -85,9 +85,18 @@ pub(crate) struct LeaderPorts {
     pub(crate) control: Arc<ControlClient>,
 }
 
-/// Installs the search leader and starts the closer for the worker's life. A
-/// worker without Status reads (`None`) serves no barrier and closes nothing.
-pub(super) fn spawn(services: &DirectLeaderServices, ports: Option<LeaderPorts>) {
+/// A running closer and the search leader memory it holds. Its task holds it
+/// weakly, so the closer, the leader memory and their clients (each of which
+/// holds the worker's shared resources) end when the owner drops this, as the
+/// executor's expiry task ends with the executor.
+pub(crate) struct Running {
+    _closer: Arc<tokio::sync::Mutex<Closer>>,
+}
+
+/// Installs the search leader and starts the closer while the caller keeps
+/// the returned `Running`. A worker without Status reads (`None`) serves no
+/// barrier and closes nothing.
+pub(super) fn spawn(services: &DirectLeaderServices, ports: Option<LeaderPorts>) -> Option<Running> {
     let Some(LeaderPorts {
         timestamps,
         catalog,
@@ -96,7 +105,7 @@ pub(super) fn spawn(services: &DirectLeaderServices, ports: Option<LeaderPorts>)
     }) = ports
     else {
         tracing::debug!("search closer not started: this worker passes no Status reads");
-        return;
+        return None;
     };
     let status: Arc<dyn Decisions> = match status {
         LeaderStatus::Local(status) => Arc::new(status),
@@ -111,34 +120,40 @@ pub(super) fn spawn(services: &DirectLeaderServices, ports: Option<LeaderPorts>)
         status,
         catalog: Some(catalog),
     });
-    match start(&services.shared, leader_services, timestamps) {
-        // The task holds the leader memory and ends with the worker.
-        Ok((_leader, _task)) => {}
-        Err(error) => tracing::warn!(code = ?error.code, "search closer not started"),
-    }
+    start(&services.shared, leader_services, timestamps)
+        .inspect_err(|error| tracing::warn!(code = ?error.code, "search closer not started"))
+        .ok()
 }
 
 /// Installs the search leader memory of the worker that owns `resources` and
-/// starts its closer. Both live while the task runs and the worker exists.
+/// starts its closer, both alive while the caller keeps the result.
 pub(crate) fn start(
     resources: &Arc<WorkerSharedResources>,
     services: Arc<dyn SearchServices>,
     timestamps: Arc<dyn DirectTimestampSource>,
-) -> Result<(Arc<SearchLeader>, tokio::task::JoinHandle<()>), ProtocolError> {
+) -> Result<Running, ProtocolError> {
     let leader = SearchLeader::install(resources, services)?;
     let clock: Clock = Arc::new(nabedra_rt::time::unix_ms);
-    let mut closer = Closer::new(resources, leader.clone(), timestamps, clock);
-    let task = nabedra_rt::task::spawn(async move {
+    let closer = Arc::new(tokio::sync::Mutex::new(Closer::new(
+        resources, leader, timestamps, clock,
+    )));
+    let weak = Arc::downgrade(&closer);
+    nabedra_rt::task::spawn(async move {
         let mut tick = nabedra_rt::time::interval(TICK);
         tick.set_missed_tick_behavior(nabedra_rt::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if closer.tick().await.is_none() {
+            // Held only for one tick: between ticks the task holds nothing.
+            let Some(closer) = weak.upgrade() else {
+                return;
+            };
+            let ticked = closer.lock().await.tick().await;
+            if ticked.is_none() {
                 return;
             }
         }
     });
-    Ok((leader, task))
+    Ok(Running { _closer: closer })
 }
 
 /// The timestamps this closer fetched, oldest first, each with the wall time
