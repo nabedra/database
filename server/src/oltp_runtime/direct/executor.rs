@@ -747,6 +747,7 @@ impl DirectExecutor {
                             request.table_id,
                             payload.key.clone(),
                             request.request_id,
+                            true,
                         ),
                     ),
                 )
@@ -773,7 +774,7 @@ impl DirectExecutor {
                 )
                 .await?;
                 self.learn_epochs(handle, epochs);
-                timed(
+                let table = timed(
                     perf_stage!("leader.get.table"),
                     self.table(request, &epochs, Some(&parsed.operation), deadline),
                 )
@@ -803,10 +804,14 @@ impl DirectExecutor {
                             }
                             Err(error) => return Err(failed(error)),
                             Ok(Some(found)) => return self.settled(found, request.digest),
-                            Ok(None) => return self.get_result(read, &epochs),
+                            Ok(None) => {
+                                return self.get_result(read, &epochs, &table, &snapshot.vectors);
+                            }
                         }
                     }
-                    Ok(read) => return self.get_result(read, &epochs),
+                    Ok(read) => {
+                        return self.get_result(read, &epochs, &table, &snapshot.vectors);
+                    }
                 }
             }
         }
@@ -818,6 +823,8 @@ impl DirectExecutor {
         &self,
         read: LatestRead,
         epochs: &ParticipantEpochs,
+        table: &DirectTable,
+        vectors: &[crate::oltp::mvcc::store::row::VectorImage],
     ) -> Result<DirectResponse, DirectResponse> {
         match read {
             LatestRead::Blocked => Err(DirectResponse::Fallback {
@@ -834,7 +841,14 @@ impl DirectExecutor {
                 value: Some(raw), ..
             } => {
                 // Re-encode the decoded row exactly as the queued path does.
-                let row = protocol::decode_row(raw.get()).map_err(|_| failed(corrupt()))?;
+                let mut row = protocol::decode_row(raw.get()).map_err(|_| failed(corrupt()))?;
+                crate::oltp::mvcc::planner::search_read::reattach(
+                    &mut row,
+                    &table.descriptor,
+                    table.search.as_ref(),
+                    vectors,
+                )
+                .map_err(failed)?;
                 let encoded = serde_json::to_string(&row).map_err(|_| failed(corrupt()))?;
                 Ok(DirectResponse::Done(
                     DirectData::from_json(&encoded).map_err(failed)?,
@@ -1175,12 +1189,11 @@ impl DirectExecutor {
             result: result.clone(),
             applied_unix_ms: unix_ms(),
         };
-        let bytes = encoded_len(&commit);
-        if bytes > MAX_DIRECT_ENTRY_BYTES {
+        let Ok(bytes) = commit.entry_bytes(MAX_DIRECT_ENTRY_BYTES) else {
             return Err(DirectResponse::Fallback {
                 reason: FallbackReason::ResourceLimit,
             });
-        }
+        };
         let rows = commit.writes.len();
         let index_changes = commit.writes.iter().map(|w| w.index.len()).sum();
         match clock.register_pending(token, commit_ts, commit.keys()) {
@@ -1376,6 +1389,7 @@ impl DirectExecutor {
                         request.table_id,
                         anchor.clone(),
                         request.request_id,
+                        false,
                     ),
                 ),
             )
@@ -2079,22 +2093,4 @@ fn unix_ms() -> u64 {
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(1)
         .max(1)
-}
-/// The JSON length of `commit` without allocating it.
-fn encoded_len(commit: &DirectCommit) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len();
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    match serde_json::to_writer(&mut count, commit) {
-        Ok(()) => count.0,
-        Err(_) => usize::MAX,
-    }
 }
