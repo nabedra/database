@@ -13,6 +13,9 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+mod binary;
+use binary::Data;
+
 /// Assigned per table and never reused, so it names one incarnation.
 pub type ColumnId = u16;
 /// Search columns per table (contract, "Limits").
@@ -50,13 +53,13 @@ impl VectorKind {
     }
 }
 
-/// One vector in a command, an image or a reply: base64 in a JSON string, so it
-/// is charged and attached like every other fixed JSON value.
+/// One vector in a command, an image or a reply. JSON uses a base64 string;
+/// a binary Raft command retains its bytes directly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VectorValue {
     pub kind: VectorKind,
-    data: CanonicalJson,
+    data: Data,
 }
 impl VectorValue {
     pub fn new(
@@ -70,7 +73,7 @@ impl VectorValue {
         let data = shared.encode(&Base64(bytes), base64_len(bytes.len()) + 2)?;
         Ok(Self {
             kind,
-            data: CanonicalJson(Arc::new(JsonStorage::Owned(data))),
+            data: Data::Json(CanonicalJson(Arc::new(JsonStorage::Owned(data)))),
         })
     }
     /// A value read from the store. `owner` already covers its encoding.
@@ -87,38 +90,42 @@ impl VectorValue {
         let _ = cell.set(owner);
         Ok(Self {
             kind,
-            data: CanonicalJson(Arc::new(JsonStorage::Unattached {
+            data: Data::Json(CanonicalJson(Arc::new(JsonStorage::Unattached {
                 raw: Arc::from(raw),
                 owner: cell,
-            })),
+            }))),
         })
     }
     /// Memory that `from_stored` retains for `bytes` value bytes.
     pub(crate) fn retained_bytes(bytes: usize) -> usize {
         base64_len(bytes).saturating_add(384)
     }
-    fn text(&self) -> &[u8] {
-        self.data
-            .as_str()
-            .as_bytes()
-            .get(1..self.data.as_str().len().saturating_sub(1))
-            .unwrap_or_default()
+    pub(crate) fn from_binary(
+        kind: VectorKind,
+        bytes: &[u8],
+        owner: Arc<ScratchLease>,
+    ) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            kind,
+            data: Data::from_bytes(bytes, owner)?,
+        })
     }
-    /// The value bytes' length, or `None` for anything that is not a JSON string
-    /// of the length and padding of base64.
+    /// The value bytes' length, or `None` for an invalid base64 length.
     pub fn byte_len(&self) -> Option<usize> {
-        let json = self.data.as_str().as_bytes();
-        if json.len() < 2 || json[0] != b'"' || json[json.len() - 1] != b'"' {
-            return None;
+        match self.data.bytes() {
+            Some(bytes) => Some(bytes.len()),
+            None => decoded_len(self.data.text()?).filter(|len| *len <= MAX_VECTOR_BYTES),
         }
-        decoded_len(self.text()).filter(|len| *len <= MAX_VECTOR_BYTES)
     }
     /// `byte_len` of a value whose every character was checked, so that storing
     /// it cannot fail.
     pub(crate) fn checked_len(&self) -> Option<usize> {
+        if let Some(bytes) = self.data.bytes() {
+            return Some(bytes.len());
+        }
         let len = self.byte_len()?;
         let mut left = len;
-        for group in self.text().chunks_exact(4) {
+        for group in self.data.text()?.chunks_exact(4) {
             let n = left.min(3);
             decode(group, &mut [0; 3][..n])?;
             left -= n;
@@ -126,22 +133,29 @@ impl VectorValue {
         Some(len)
     }
     /// Writes the stored record into `out`, which holds `FRAME_BYTES` plus the
-    /// value bytes. `None` for anything that is not base64.
+    /// value bytes. `None` if the stored value cannot fill the frame.
     pub(crate) fn frame(&self, out: &mut [u8]) -> Option<()> {
         let (head, bytes) = out.split_at_mut_checked(FRAME_BYTES)?;
-        decode(self.text(), bytes)?;
+        self.decode_into(bytes)?;
         let kind = self.kind.code();
         head[0] = kind;
         head[1..].copy_from_slice(&checksum(kind, bytes).to_le_bytes());
         Some(())
     }
     pub(crate) fn decode_into(&self, out: &mut [u8]) -> Option<()> {
-        decode(self.text(), out)
+        if let Some(bytes) = self.data.bytes() {
+            if bytes.len() != out.len() {
+                return None;
+            }
+            out.copy_from_slice(bytes);
+            return Some(());
+        }
+        decode(self.data.text()?, out)
     }
     /// The value bytes, for tests and readers that own their memory.
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
         let mut out = vec![0; self.byte_len()?];
-        decode(self.text(), &mut out)?;
+        self.decode_into(&mut out)?;
         Some(out)
     }
     pub(crate) fn heap_bytes(&self) -> Result<usize, ProtocolError> {

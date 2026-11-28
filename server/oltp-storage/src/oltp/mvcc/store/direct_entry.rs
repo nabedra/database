@@ -258,7 +258,7 @@ fn split(input: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError> {
 
 pub(super) fn decode_budget(input: &[u8]) -> Result<usize, ProtocolError> {
     let (metadata, section) = split(input)?;
-    // Covers transient JSON plus the retained base64 values in the in-memory DTO.
+    // Covers transient JSON and the owned binary values, including their metadata.
     json_decode_budget(metadata)?
         .checked_add(section.len().checked_mul(4).ok_or_else(invalid)?)
         .and_then(|n| n.checked_add(4096))
@@ -331,7 +331,7 @@ fn decode_search(
                 return Err(invalid());
             }
             let bytes = input.split_off(..len).ok_or_else(invalid)?;
-            Some(VectorValue::from_stored(kind, bytes, owner.clone())?)
+            Some(VectorValue::from_binary(kind, bytes, owner.clone())?)
         };
         search.vectors.push(VectorChange { column, value });
     }
