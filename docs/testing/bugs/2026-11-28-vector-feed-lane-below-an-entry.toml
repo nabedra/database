@@ -1,0 +1,14 @@
+id = "VEC-BUG-feed-lane-below-an-entry"
+title = "The SearchFeed lane's 256 KiB bound is below one log entry's changes, so a search worker stalls on it"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G11"]
+scenarios = ["VS01", "VS02"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/src/oltp_runtime/search/closer/tests/worker.rs::vs01_vs10_a_search_worker_on_the_real_feed_answers_every_acknowledged_write"
+seed = "unknown"
+why_not_caught = "E's and INT1's tests called the feed endpoint in process, never through the transport, whose reply bound is checked only on the wire."
+invariant_added = "A feed reply of one page of whole entries fits the lane (a fixed command plus 1 MiB), and a page refused as too small is asked again at the largest page a voter serves."
+fix_commits = ["332e8223600118479c7b1854c8e35116e1e744e8", "cf60d45f34bd5f400f42e64e9a5a81cd2431bb59"]
+revert_patch_ok = false

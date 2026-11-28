@@ -1,0 +1,14 @@
+id = "VEC-BUG-barrier-to-a-stopped-leader"
+title = "A search worker keeps sending barriers to a stopped leader and answers Unavailable for good"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G01"]
+scenarios = ["VS01"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/src/oltp_runtime/search/closer/tests/worker.rs::vs01_vs10_a_search_worker_on_the_real_feed_answers_every_acknowledged_write"
+seed = "unknown"
+why_not_caught = "The FakeLeader answers NotLeader for a deposed leader; a stopped node answers nothing, which only a real cluster shows."
+invariant_added = "A barrier with no answer by its deadline moves the range's leader guess to the next voter."
+fix_commits = ["2dce029904579db9ac34a97cb26acb2bae690dac"]
+revert_patch_ok = false

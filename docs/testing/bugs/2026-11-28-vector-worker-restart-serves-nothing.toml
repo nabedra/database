@@ -1,0 +1,14 @@
+id = "VEC-BUG-worker-restart-serves-nothing"
+title = "A search worker restarted from its checkpoint recovers its ranges without their columns and refuses every query"
+class = "fence-lifecycle-order"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G08"]
+scenarios = ["VS10"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/src/oltp_runtime/search/closer/tests/worker.rs::vs01_vs10_a_search_worker_on_the_real_feed_answers_every_acknowledged_write"
+seed = "unknown"
+why_not_caught = "TableIndex::recover restores only the columns its caller names, the process named none, and no test restarted the process from disk."
+invariant_added = "open_table names the Catalog's columns to recover, so a checkpointed range catches up and serves without an install."
+fix_commits = ["cf60d45f34bd5f400f42e64e9a5a81cd2431bb59"]
+revert_patch_ok = false
