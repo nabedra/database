@@ -16,7 +16,8 @@ use crate::{
         search_rpc::{
             CallId, CallerRole, RoleCheck, SEARCH_VERSION, SearchAnswer, SearchHeader,
             SearchMethod, SearchPrologue, SearchReplyFrame, SearchRpcEndpoint, SnapshotClose,
-            SnapshotOpen, SnapshotOpenReply, SnapshotPageReply, SnapshotPageRequest,
+            SnapshotOpen, SnapshotOpenReply, SnapshotPageReply, SnapshotPageRequest, TailFrom,
+            TailReply, TailRequest,
         },
     },
 };
@@ -318,5 +319,49 @@ async fn vs06_snapshot_cursors_are_capped_across_hosted_groups_and_workers() {
         .await;
     cursor(voter.open(&b, worker_b).await);
     assert_eq!(voter.open(&a, worker_a).await, SnapshotOpenReply::Busy);
+    voter.manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vs02_feed_reports_not_hosted_after_the_replica_is_removed() {
+    let voter = Voter::new().await;
+    let (endpoint, running) = voter.host().await;
+    let (other, _) = voter.host().await;
+    let worker = nabedra_rt::ids::uuid_v4();
+    let group = endpoint.group();
+    let after = running.ensure_linearizable().await.unwrap().applied;
+    let tail = SearchMethod::Tail(TailRequest {
+        group: group.clone(),
+        routing_epoch: 1,
+        assignment_epoch: 1,
+        from: TailFrom::After(after),
+        max_entries: 8,
+        max_bytes: 64 << 10,
+    });
+    assert!(matches!(
+        voter.call(&endpoint, worker, tail.clone()).await,
+        SearchAnswer::Tail(TailReply::Changes { .. })
+    ));
+
+    // Use the host supervisor's removal path, which removes this route and
+    // joins the real core while the worker and the other group stay up.
+    let removed = super::super::supervision::retire(
+        &Arc::downgrade(&voter.manager.routes),
+        group,
+        running.state.resident().node_id(),
+        &running,
+    )
+    .await;
+    assert!(removed.is_some());
+    assert!(running.is_closed());
+    assert_eq!(
+        voter.call(&endpoint, worker, tail).await,
+        SearchAnswer::Tail(TailReply::NotHosted)
+    );
+    assert_eq!(
+        voter.open(&endpoint, worker).await,
+        SnapshotOpenReply::NotHosted
+    );
+    cursor(voter.open(&other, worker).await);
     voter.manager.shutdown().await.unwrap();
 }
