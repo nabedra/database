@@ -840,6 +840,26 @@ impl DirectExecutor {
             LatestRead::Value {
                 value: Some(raw), ..
             } => {
+                let vector_bytes = vectors.iter().try_fold(0usize, |total, image| {
+                    // Cover the decoded vector, temporary base64, and the
+                    // overlap of growing JSON buffers and the response copy.
+                    image
+                        .value
+                        .byte_len()
+                        .and_then(|len| len.checked_mul(7))
+                        .and_then(|len| len.checked_add(512))
+                        .and_then(|len| total.checked_add(len))
+                        .ok_or_else(|| failed(corrupt()))
+                })?;
+                let _vector_memory = if vector_bytes == 0 {
+                    None
+                } else {
+                    Some(
+                        self.resources
+                            .reserve_scratch(ByteClass::Data, vector_bytes)
+                            .map_err(|_| DirectResponse::overloaded("worker memory budget is full"))?,
+                    )
+                };
                 // Re-encode the decoded row exactly as the queued path does.
                 let mut row = protocol::decode_row(raw.get()).map_err(|_| failed(corrupt()))?;
                 crate::oltp::mvcc::planner::search_read::reattach(
