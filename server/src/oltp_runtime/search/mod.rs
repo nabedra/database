@@ -55,3 +55,11 @@ pub(crate) fn spawn_leader_tasks(
 pub(crate) struct LeaderTasks {
     _closer: Option<closer::Running>,
 }
+
+impl LeaderTasks {
+    pub(crate) async fn stop(self) {
+        if let Some(closer) = self._closer {
+            closer.stop().await;
+        }
+    }
+}

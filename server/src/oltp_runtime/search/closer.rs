@@ -85,12 +85,28 @@ pub(crate) struct LeaderPorts {
     pub(crate) control: Arc<ControlClient>,
 }
 
-/// A running closer and the search leader memory it holds. Its task holds it
-/// weakly, so the closer, the leader memory and their clients (each of which
-/// holds the worker's shared resources) end when the owner drops this, as the
-/// executor's expiry task ends with the executor.
+/// Owns the closer and its search leader registration.
 pub(crate) struct Running {
-    _closer: Arc<tokio::sync::Mutex<Closer>>,
+    leader: Arc<SearchLeader>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    pub(super) async fn stop(mut self) {
+        self.cancel();
+        let _ = (&mut self.task).await;
+    }
+
+    fn cancel(&self) {
+        self.leader.uninstall();
+        self.task.abort();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// Installs the search leader and starts the closer while the caller keeps
@@ -111,7 +127,7 @@ pub(super) fn spawn(services: &DirectLeaderServices, ports: Option<LeaderPorts>)
         LeaderStatus::Local(status) => Arc::new(status),
         LeaderStatus::Remote(topology) => Arc::new(ParticipantStatus {
             topology,
-            shared: services.shared.clone(),
+            shared: Arc::downgrade(&services.shared),
             transport: services.transport.clone(),
             control,
         }),
@@ -134,26 +150,18 @@ pub(crate) fn start(
 ) -> Result<Running, ProtocolError> {
     let leader = SearchLeader::install(resources, services)?;
     let clock: Clock = Arc::new(nabedra_rt::time::unix_ms);
-    let closer = Arc::new(tokio::sync::Mutex::new(Closer::new(
-        resources, leader, timestamps, clock,
-    )));
-    let weak = Arc::downgrade(&closer);
-    nabedra_rt::task::spawn(async move {
+    let mut closer = Closer::new(resources, leader.clone(), timestamps, clock);
+    let task = nabedra_rt::task::spawn(async move {
         let mut tick = nabedra_rt::time::interval(TICK);
         tick.set_missed_tick_behavior(nabedra_rt::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            // Held only for one tick: between ticks the task holds nothing.
-            let Some(closer) = weak.upgrade() else {
-                return;
-            };
-            let ticked = closer.lock().await.tick().await;
-            if ticked.is_none() {
+            if closer.tick().await.is_none() {
                 return;
             }
         }
     });
-    Ok(Running { _closer: closer })
+    Ok(Running { leader, task })
 }
 
 /// The timestamps this closer fetched, oldest first, each with the wall time
@@ -327,7 +335,7 @@ impl Decisions for Arc<dyn StatusService> {
 /// Status over the service lane, as a replica member of the range.
 pub(crate) struct ParticipantStatus {
     pub(crate) topology: StatusTopology,
-    pub(crate) shared: Arc<WorkerSharedResources>,
+    pub(crate) shared: Weak<WorkerSharedResources>,
     pub(crate) transport: WorkerClient,
     pub(crate) control: Arc<ControlClient>,
 }
@@ -359,9 +367,10 @@ impl Decisions for ParticipantStatus {
     ) -> ConsensusFuture<'a, Option<VerifiedStatusDecision>> {
         Box::pin(async move {
             let (home, action) = decision_route(&self.topology, source, txn, manifest)?;
+            let shared = self.shared.upgrade().ok_or_else(|| unknown("worker stopped"))?;
             StatusProofClient::new(
                 home,
-                self.shared.clone(),
+                shared,
                 self.transport.clone(),
                 self.control.clone(),
                 action,

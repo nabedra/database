@@ -337,6 +337,14 @@ impl SearchLeader {
         all.push(Arc::downgrade(&leader));
         Ok(leader)
     }
+    /// Withdraws this leader's registration if it is still current.
+    pub fn uninstall(&self) {
+        leaders()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|leader| !std::ptr::eq(leader.as_ptr(), self));
+    }
+
     /// The search leader installed for `worker_id`, if any.
     pub fn of(worker_id: Uuid) -> Option<Arc<Self>> {
         leaders()

@@ -222,6 +222,7 @@ struct Voter {
     consensus: Arc<RaftConsensus<DataConfig, ParticipantMachine>>,
     handle: Arc<ParticipantHandle>,
     shared: Arc<WorkerSharedResources>,
+    client: WorkerClient,
     leader: Arc<SearchLeader>,
     /// This voter's SearchFeed endpoint, as the hosted manager binds it.
     endpoint: Arc<crate::oltp_replication::search_rpc::SearchRpcEndpoint>,
@@ -423,6 +424,7 @@ impl Cluster {
                 resident.bind(purpose, endpoint.clone()).unwrap();
             }
             let (stop, stopped) = oneshot::channel();
+            let client = transport.client();
             let task = nabedra_rt::task::spawn(transport.run(listener, async {
                 let _ = stopped.await;
             }));
@@ -446,6 +448,7 @@ impl Cluster {
                 consensus,
                 handle,
                 shared,
+                client,
                 leader,
                 endpoint: feed_endpoint(group.clone(), Arc::new(AnyRole), local.clone()),
                 local,
@@ -1298,6 +1301,69 @@ impl Cluster {
             }
         })
     }
+}
+
+#[derive(Default)]
+struct StuckTimestamps(tokio::sync::Notify);
+
+impl DirectTimestampSource for StuckTimestamps {
+    fn allocate_direct(&self, _: u64) -> ConsensusFuture<'_, DirectTimestampRange> {
+        self.0.notify_one();
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs04_direct_switch_stop_ends_the_closer_and_refuses_barriers() {
+    use crate::oltp_replication::authority::control::PublishedControlRoutes;
+    use crate::oltp_runtime::{search::LeaderTasks, worker_runtime::direct_capability::DirectSwitch};
+
+    let cluster = Cluster::new().await;
+    let leader = cluster.leader().await;
+    let voter = &cluster.voters[leader];
+    let control = ControlClient::new(
+        voter.client.clone(),
+        voter.shared.clone(),
+        GroupIdentity {
+            kind: GroupKind::Control,
+            group_id: nabedra_rt::ids::uuid_v4(),
+            ..cluster.group.clone()
+        },
+        PublishedControlRoutes::new(vec![voter.identity.worker_id]).unwrap(),
+    )
+    .unwrap();
+    let switch = DirectSwitch::new(control, voter.identity, true);
+    let stamps = Arc::new(StuckTimestamps::default());
+    let running = start(
+        &voter.shared,
+        Arc::new(LeaderServices {
+            status: cluster.status.clone(),
+            catalog: None,
+        }),
+        stamps.clone(),
+    )
+    .unwrap();
+    switch.install_leader_tasks_for_test(LeaderTasks { _closer: Some(running) });
+    at(&cluster.barrier(leader).await);
+    cluster.interest(leader, nabedra_rt::time::unix_ms() + 5_000).await;
+    nabedra_rt::time::timeout(TICK * 3, stamps.0.notified())
+        .await
+        .unwrap();
+    let weak_stamps = Arc::downgrade(&stamps);
+    drop(stamps);
+    switch.stop().await;
+
+    let request = SearchMethod::Barrier(BarrierRequest {
+        table_id: cluster.table,
+        ranges: vec![cluster.range()],
+    });
+    let error = cluster.call(leader, request).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageUnavailable);
+    assert!(
+        weak_stamps.upgrade().is_none(),
+        "the closer must join before stop returns"
+    );
+    cluster.shutdown().await;
 }
 
 /// The closer ends with its owner. Its clients hold the worker's shared
