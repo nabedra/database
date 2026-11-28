@@ -45,3 +45,21 @@ impl LocalReplicas for HostedReplicas {
         &self.shared
     }
 }
+
+impl HostedGroupManager {
+    pub(super) fn search_feed_endpoint(
+        &self,
+        group: GroupIdentity,
+        roles: Arc<dyn crate::oltp_replication::search_rpc::RoleCheck>,
+    ) -> Arc<crate::oltp_replication::search_rpc::SearchRpcEndpoint> {
+        crate::oltp_replication::search_rpc::feed_endpoint(
+            group,
+            roles,
+            HostedReplicas::new(self),
+            self.search_images.clone(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;

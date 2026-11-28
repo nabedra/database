@@ -121,21 +121,22 @@ impl ImagePage {
 }
 
 /// The search image cursors of one voter.
+#[derive(Clone)]
 pub struct ImageCursors {
     registry: Arc<Mutex<Registry>>,
+    slots: Arc<tokio::sync::Semaphore>,
     limits: CursorLimits,
 }
 #[derive(Default)]
 struct Registry {
     cursors: BTreeMap<Uuid, Cursor>,
-    /// Opens under way, counted against the limit.
-    opening: usize,
 }
 struct Cursor {
     group: GroupIdentity,
     view: Arc<PinnedView>,
     opened: Instant,
     used: Instant,
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 impl Cursor {
     fn deadline(&self, limits: &CursorLimits) -> Instant {
@@ -151,6 +152,9 @@ impl ImageCursors {
     pub fn new(limits: CursorLimits) -> Self {
         Self {
             registry: Arc::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(
+                limits.max.min(tokio::sync::Semaphore::MAX_PERMITS),
+            )),
             limits,
         }
     }
@@ -195,17 +199,13 @@ impl ImageCursors {
         if quarantined(store) {
             return Ok(ImageOpen::Quarantined);
         }
-        {
-            let mut registry = self.lock();
-            sweep(&mut registry, &self.limits);
-            if registry.cursors.len() + registry.opening >= self.limits.max {
-                return Ok(ImageOpen::Busy);
-            }
-            registry.opening += 1;
-        }
+        sweep(&mut self.lock(), &self.limits);
+        // An open owns its slot even while describing the view. Cancellation
+        // drops the slot with the future.
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return Ok(ImageOpen::Busy);
+        };
         let opened = describe(store, routing_epoch).await;
-        let mut registry = self.lock();
-        registry.opening -= 1;
         let (mut head, view) = match opened {
             Ok(Ok(opened)) => opened,
             Ok(Err(refused)) => return Ok(refused),
@@ -216,16 +216,16 @@ impl ImageCursors {
         let now = nabedra_rt::time::now();
         head.cursor = id;
         head.idle_ms = u32::try_from(self.limits.idle.as_millis()).unwrap_or(u32::MAX);
-        registry.cursors.insert(
+        self.lock().cursors.insert(
             id,
             Cursor {
                 group: store.identity().clone(),
                 view: Arc::new(view),
                 opened: now,
                 used: now,
+                _slot: slot,
             },
         );
-        drop(registry);
         self.expire_later(id);
         Ok(ImageOpen::Opened(Box::new(head)))
     }
