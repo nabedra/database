@@ -1,0 +1,14 @@
+id = "VEC-BUG-direct-entry-noncanonical-header"
+title = "A binary direct entry accepts alternate JSON header encodings"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G11"]
+scenarios = ["VS17", "U02"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/oltp-replication/src/oltp_replication/entry/wire/tests.rs::rv_x2_direct_entry_rejects_padding_inside_the_header"
+seed = "unknown"
+why_not_caught = "Existing bounds checks covered truncated frames and trailing binary bytes. They did not check whether the header itself had an alternate spelling."
+invariant_added = "A decoded binary entry must reproduce the input exactly. Header padding and an upper-case UUID both fail decoding."
+fix_commits = ["c1e16d4fe8313b8e9b691dbec5a0988bdc1c4ecc"]
+revert_patch_ok = false
