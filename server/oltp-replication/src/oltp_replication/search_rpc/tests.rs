@@ -963,12 +963,14 @@ async fn vs11_bound_endpoints_check_lane_and_role_then_answer_unsupported() {
                 .await
                 .err()
                 .map(|error| error.code);
-            let want = if listed(name, method) {
-                ErrorCode::UnsupportedOperation
-            } else {
-                ErrorCode::Unauthorized
+            // F serves `Barrier` and `Close`: preflight plans them.
+            let served = matches!(method, MethodName::Barrier | MethodName::Close);
+            let want = match (listed(name, method), served) {
+                (true, true) => None,
+                (true, false) => Some(ErrorCode::UnsupportedOperation),
+                (false, _) => Some(ErrorCode::Unauthorized),
             };
-            assert_eq!(got, Some(want), "{name} {method:?}");
+            assert_eq!(got, want, "{name} {method:?}");
             let version = endpoint
                 .preflight(&session(&group, purpose), &prologue(method, 2))
                 .await
