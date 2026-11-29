@@ -1454,3 +1454,70 @@ fn vs06_key_bytes_keep_the_key_order() {
         if merge::same_order(&a, &b) { Ok(()) } else { Err(format!("{a:?} {b:?}")) }
     });
 }
+
+// ---- rv-mi3 proof tests (review of 32c74384). Each asserts the correct
+// behaviour, so each fails on 32c74384. ----
+
+/// A vector column added after the gateway cached the route: the request is
+/// checked against the cached descriptor and refused as invalid, and the route
+/// is never read again (rank.rs:239, route.rs:152).
+#[tokio::test]
+async fn rv_mi3_a_column_added_after_the_route_was_cached_is_not_invalid() {
+    let mut g = Gen::from_seed(40);
+    let world = World::docs(versions(&mut g, 20), &["k100"], &[vec![0], vec![1]]);
+    world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 5)).await.unwrap();
+    let mut docs: Value = serde_json::from_str(DOCS).unwrap();
+    docs["schema"]["w"] = json!({"type": "vector", "dim": 4});
+    *world.catalog.0.lock().unwrap() = Some(serde_json::from_value(docs).unwrap());
+    let result = world.call("query.rank", simple("w", "dot", dense(&[1.0; 4]), 5)).await;
+    let reads = *world.control.reads.lock().unwrap();
+    assert!(
+        !matches!(&result, Err(e) if e.code == ErrorCode::ValidationError),
+        "{result:?} after {reads} route reads"
+    );
+}
+
+/// A rerank pool above the worker's 1,000-row list cap: the gateway's pool
+/// is each shard's top 1,000, not the global top `rerank.candidates`
+/// (merge.rs:44, rank.rs:182).
+#[tokio::test]
+async fn rv_mi3_a_rerank_pool_above_the_worker_cap_equals_brute_force() {
+    let rows: Versions = (0..1200u32)
+        .map(|i| {
+            let id = format!("k{i:04}");
+            let mut row = Row::new();
+            row.insert("id".into(), Scalar::Utf8(id.clone()));
+            let x = 1.0 - i as f32 / 2000.0;
+            row.insert("v".into(), Scalar::Vector(Box::new(Vector::Dense(vec![x, 0.0, 0.0, 0.0]))));
+            (key(&id), 1, Some(row))
+        })
+        .collect();
+    let world = World::docs(rows, &[], &[vec![0]]);
+    let payload = rank(
+        &["id"],
+        Value::Null,
+        10,
+        json!({"rankings": [ranking("v", "dot", dense(&[1.0, 0.0, 0.0, 0.0]))],
+               "rerank": {"ranking": ranking("v", "l2", dense(&[0.0; 4])), "candidates": 1200}}),
+    );
+    world.compare("query.rank", payload, None).await.unwrap();
+}
+
+/// A selected embedded column that a row does not hold yet (its embedding is
+/// pending): the whole query fails as "a malformed row" (rank.rs:866).
+#[tokio::test]
+async fn rv_mi3_a_pending_embedded_column_does_not_fail_the_query() {
+    let rows: Versions = (0..4u32)
+        .map(|i| {
+            let id = format!("k{i:02}");
+            let mut row = Row::new();
+            row.insert("id".into(), Scalar::Utf8(id.clone()));
+            row.insert("v".into(), Scalar::Vector(Box::new(Vector::Dense(vec![1.0, i as f32, 0.0, 0.0]))));
+            (key(&id), 1, Some(row))
+        })
+        .collect();
+    let world = World::docs(rows, &[], &[vec![0]]);
+    let payload = rank(&["id", "e"], Value::Null, 4, json!({"rankings": [ranking("v", "dot", dense(&[1.0; 4]))]}));
+    let result = world.call("query.rank", payload).await;
+    assert!(result.is_ok(), "{result:?}");
+}
