@@ -11,8 +11,11 @@ use crate::{
 };
 
 fn vectors() -> Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../orm/contract/vector/vectors.json");
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../orm/contract/vector/vectors.json"
+    )))
+    .unwrap()
 }
 
 /// Four rows of every column of `table`, keyed `a`..`d` or 1..4.
@@ -98,7 +101,6 @@ fn check_rows(name: &str, rows: &Value, select: &[String], limit: u64) -> Vec<St
 }
 
 #[tokio::test]
-#[ignore = "WIP-sdk-vectors: serde_json refuses the lone surrogate escapes in vectors.json (line 34); load it leniently first"]
 async fn vs18_every_sdk_ranked_request_parses_and_answers_its_documented_shape() {
     let vectors = vectors();
     let tables = vectors["tables"].as_object().unwrap();
@@ -153,7 +155,6 @@ async fn vs18_every_sdk_ranked_request_parses_and_answers_its_documented_shape()
 /// The documented errors: every replica down is `search_unavailable` (503),
 /// every replica overloaded is `overloaded` (429), both `not_applied`.
 #[tokio::test]
-#[ignore = "WIP-sdk-vectors: serde_json refuses the lone surrogate escapes in vectors.json (line 34); load it leniently first"]
 async fn vs18_sdk_documented_ranked_errors_match_the_gateway() {
     let vectors = vectors();
     let tables = vectors["tables"].as_object().unwrap();

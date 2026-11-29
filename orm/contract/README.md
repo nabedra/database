@@ -32,3 +32,5 @@ Expected results use decimal strings for wide integers after asserting the nativ
 `vector/vectors.json` holds one case per type, value, operation, filter, option and error of vector search and batch writes. `create` cases build a table, `describe` cases decode a descriptor, and `calls` cases run one table method or query. A case has the exact `operation` and `payload` of its only request, or neither when the client must reject it first. `response` is a raw `data` string, an error, `drop` for a lost reply or `raw` for a body that is not JSON. Where the languages word an existing message differently, `message` has one text for each.
 
 Values that JSON cannot express are tagged: `$int` is an exact integer, `$float` a float, `$list` a list of floats, `$float32` an `array("f")` or `Float32Array`, and `$sparse` a mapping from index to weight. The base64 values were computed from packed bytes, not by an SDK.
+
+`{"$utf16": [55296]}` constructs a string from UTF-16 code units in the SDK fixtures. This encodes malformed string inputs while keeping the fixture valid Unicode JSON.

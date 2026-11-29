@@ -89,7 +89,9 @@ def value_of(item):
         case "$sparse" | "$object":
             return {index: value_of(weight) for index, weight in content}
         case "$set":
-            return set(content)
+            return set(map(value_of, content))
+        case "$utf16":
+            return "".join(map(chr, content))
         case "$repeat":
             return [value_of(content[0])] * content[1]
         case "$text":
