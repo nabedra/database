@@ -626,6 +626,7 @@ impl LocalServices {
             });
             let control_client =
                 ControlClient::new(manager.client(), shared.clone(), group.clone(), routes)?;
+            control.use_registered_directory(directory.clone())?;
             directory.refresh(&control_client).await?;
             directory_refresh = Some(nabedra_rt::task::spawn(
                 directory
@@ -661,6 +662,7 @@ impl LocalServices {
             resolver.bind_retained_data().await?;
             let catalog =
                 CatalogHandle::new(resolver.participant(catalog_participant.identity()).await?)?;
+            manager.install_search_catalog(catalog.clone())?;
             timestamps.install_release_reader(control_client.clone(), peer.clone())?;
             // T3's ReserveWindow predicate (T7): data.direct.v1 is active.
             timestamps.install_direct_gate(

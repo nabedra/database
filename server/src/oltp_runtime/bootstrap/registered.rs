@@ -578,6 +578,9 @@ impl LocalServices {
             });
             let catalog =
                 CatalogHandle::new(startup_read(deadline, &error_trace, "Catalog participant", || resolver.participant(&placements.catalog.identity)).await?)?;
+            if let Some(participant) = &native_catalog {
+                manager.install_search_catalog(CatalogHandle::new(participant.clone())?)?;
+            }
             if replacing {
                 use crate::oltp_replication::authority::control::{DIRECT_VERSION, DirectCapabilityOperation};
                 startup_read(deadline, &error_trace, "replacement direct capability", || async {
