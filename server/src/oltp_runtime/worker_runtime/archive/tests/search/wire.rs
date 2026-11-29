@@ -830,19 +830,23 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
         .await
         .unwrap();
     assert_eq!(failed.requests.len(), 2);
-    let role_client = serde_json::from_slice::<Bootstrap>(&std::fs::read(&embedder_bootstrap).unwrap())
-        .unwrap()
-        .connect(&embed_root)
-        .unwrap();
-    role_client.directory.refresh(&role_client.control).await.unwrap();
-    let embed_client = SearchClient::new(
-        role_client.transport.client(),
-        role_client.shared,
-        nabedra_rt::ids::uuid_v4(),
-    );
-    assert!(embed_client.embed_leader(&data, routing_epoch).await.unwrap());
-    let denied = embed_client.requeue(&data, failed.requests[0].clone()).await.unwrap_err();
+    let denied = {
+        let bootstrap = std::fs::read(&embedder_bootstrap).unwrap();
+        let role_client = serde_json::from_slice::<Bootstrap>(&bootstrap)
+            .unwrap()
+            .connect(&embed_root)
+            .unwrap();
+        role_client.directory.refresh(&role_client.control).await.unwrap();
+        let embed_client = SearchClient::new(
+            role_client.transport.client(),
+            role_client.shared,
+            nabedra_rt::ids::uuid_v4(),
+        );
+        assert!(embed_client.embed_leader(&data, routing_epoch).await.unwrap());
+        embed_client.requeue(&data, failed.requests[0].clone()).await.unwrap_err()
+    };
     assert_eq!(denied.code, ErrorCode::Unauthorized);
+    assert_eq!(denied.message, "search caller or lane not authorized");
     assert_eq!(search_status(api, table).await["columns"]["e"]["failed_embeddings"], 2);
 
     let retry_args = |bootstrap| {
@@ -999,7 +1003,8 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
         verify_rankings(api, table, attempt).await;
         if attempt == 0 {
             refuse_wrong_http_role(api, table).await;
-            verify_remote_gateway(api, &root.join("api"), &ca, &control, &voter.worker, table).await;
+            verify_remote_gateway(api, &root.join("api"), &ca, &control, &voter.worker, table)
+                .await;
         }
         let status = search_status(api, table).await;
         for column in ["body", "v", "e"] {
