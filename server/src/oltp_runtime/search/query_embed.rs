@@ -28,9 +28,18 @@ impl<T> RegistryCache<T> {
         &self,
         read: impl Future<Output = Result<Vec<T>, ProtocolError>>,
     ) -> Result<Arc<[T]>, ProtocolError> {
+        self.get_if(read, |_| true).await
+    }
+
+    async fn get_if(
+        &self,
+        read: impl Future<Output = Result<Vec<T>, ProtocolError>>,
+        accepts: impl FnOnce(&[T]) -> bool,
+    ) -> Result<Arc<[T]>, ProtocolError> {
         let mut cached = self.0.lock().await;
         if let Some((expires, values)) = cached.as_ref()
             && time::now() < *expires
+            && accepts(values)
         {
             return Ok(values.clone());
         }
@@ -55,6 +64,14 @@ impl ModelRegistry {
 
     pub(super) async fn models(&self) -> Result<Arc<[EmbedModel]>, ProtocolError> {
         self.cache.get(self.control.models()).await
+    }
+
+    pub(super) async fn refresh_missing(&self, name: &str) -> Result<Arc<[EmbedModel]>, ProtocolError> {
+        self.cache
+            .get_if(self.control.models(), |models| {
+                models.iter().any(|model| model.name.as_str() == name)
+            })
+            .await
     }
 }
 

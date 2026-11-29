@@ -200,7 +200,7 @@ async fn process_column(
     parallel_calls: usize,
 ) {
     // Reserve a model slot before claiming anything on the leader.
-    let (mut slot, max_items) = if let Some(model) = model {
+    let (slot, max_items) = if let Some(model) = model {
         let max = usize::from(model.max_batch).min(SET_CONCURRENCY);
         if max == 0 || model.max_rps == 0 || !(1..=4096).contains(&model.dim) {
             return;
@@ -213,7 +213,8 @@ async fn process_column(
         };
         (Some(slot), max)
     } else {
-        (None, SET_CONCURRENCY)
+        // A model registered since the sweep's read may have any batch size.
+        (None, 1)
     };
     // The leader cannot start its lease before this request starts.
     let expires = time::now() + LEASE;
@@ -256,6 +257,20 @@ async fn process_column(
     {
         return;
     }
+    // A cached miss cannot make a newly registered model fail a requeued row.
+    // Confirm the miss only when a lease actually found work.
+    let refreshed;
+    let model = match model {
+        Some(model) => Some(model),
+        None => {
+            let Ok(Ok(models)) = time::timeout(RPC_DEADLINE, ports.models.refresh_missing(name)).await
+            else {
+                return;
+            };
+            refreshed = models;
+            refreshed.iter().find(|model| model.name.as_str() == name)
+        }
+    };
     let Some(model) = model else {
         let reason = format!("embedding model {name} is missing from the registry");
         let _ = time::timeout_at(
@@ -268,7 +283,15 @@ async fn process_column(
         .await;
         return;
     };
-    let Some(slot) = slot.take() else { return };
+    if model.max_batch == 0 || model.max_rps == 0 || !(1..=4096).contains(&model.dim) {
+        return;
+    }
+    let Some(slot) = (match slot {
+        Some(slot) => Some(slot),
+        None => scheduler.reserve(name, parallel_calls, expires - 2 * RPC_DEADLINE).await,
+    }) else {
+        return;
+    };
     process_batch(ports, scheduler, slot, range, model, &items, expires).await;
 }
 

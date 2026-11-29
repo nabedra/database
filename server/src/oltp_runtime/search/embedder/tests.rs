@@ -366,7 +366,9 @@ async fn vs13_invalid_set_records_terminal_failure() {
 async fn vs13_missing_model_is_reported_without_calling_the_provider() {
     let leaders = Arc::new(FakeEmbedLeader::default());
     let provider = Arc::new(FakeProvider::default());
-    let ports = ports(&leaders, &provider);
+    let control = Arc::new(FakeControl::default());
+    control.models.push(Ok(Vec::new()));
+    let ports = Ports::new(Arc::new(NoRanges), control, leaders.clone(), provider.clone());
     leaders.lease.push(Ok(LeaseReply::Items {
         items: vec![leased(1)],
         more: false,
@@ -381,6 +383,32 @@ async fn vs13_missing_model_is_reported_without_calling_the_provider() {
         calls[0].1.reason.as_str(),
         "embedding model m is missing from the registry"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs13_requeued_rows_see_a_model_registered_during_the_cache_window() {
+    let leaders = Arc::new(FakeEmbedLeader::default());
+    let provider = Arc::new(FakeProvider::default());
+    let control = Arc::new(FakeControl::default());
+    control.models.push(Ok(Vec::new()));
+    let ports = Ports::new(
+        Arc::new(NoRanges),
+        control.clone(),
+        leaders.clone(),
+        provider.clone(),
+    );
+    assert!(ports.models.models().await.unwrap().is_empty());
+    control.models.push(Ok(vec![model("m")]));
+    leaders.lease.push(Ok(LeaseReply::Items {
+        items: vec![leased(1)],
+        more: false,
+    }));
+    provider.embed.push(Ok(vec![vec![1.0, 0.0]]));
+    leaders.set.push(Ok(SetReply::AlreadySet));
+    process_range(&ports, &ports.scheduler, &BTreeMap::new(), range()).await;
+    assert_eq!(leaders.set.calls().len(), 1);
+    assert!(leaders.fail.calls().is_empty());
+    assert_eq!(control.models.calls().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
