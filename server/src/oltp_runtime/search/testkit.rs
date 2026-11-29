@@ -98,6 +98,8 @@ pub(crate) struct FakeGroup {
     pub purged: u64,
     pub quarantined: BTreeSet<u64>,
     pub not_hosted: BTreeSet<u64>,
+    /// RV-INT2: the schema a snapshot carries instead of the one dense column.
+    pub schema: Option<SearchSchema>,
 }
 impl FakeGroup {
     fn applied(&self, node: u64) -> u64 {
@@ -116,6 +118,9 @@ impl FakeGroup {
         }
     }
     fn schema(&self) -> SearchSchema {
+        if let Some(s) = &self.schema {
+            return s.clone();
+        }
         let column = SearchColumn {
             id: FAKE_DENSE,
             kind: VectorKind::Dense,

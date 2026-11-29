@@ -1173,3 +1173,135 @@ async fn vs11_the_query_lane_checks_lane_role_and_database_before_the_payload() 
         Err(ErrorCode::ValidationError)
     );
 }
+
+fn rv_text<const N: usize>(s: &str) -> Text<N> {
+    Text::new(s.into()).unwrap()
+}
+
+/// RV-INT2 proof: a range whose published search columns are all full-text must catch up and
+/// serve (F's `serves` accepts a serving text column). The catch-up barrier names only
+/// `TableIndex::serving` (vector columns), so it is never sent and the range stays CatchingUp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv_int2_a_range_serving_only_full_text_catches_up() {
+    use crate::oltp::mvcc::store::search::{SearchSchema, TextColumn};
+    let f = fx("none");
+    f.feed.group(Uuid::from_u128(G), |g| {
+        g.schema = Some(SearchSchema {
+            epoch: 1,
+            columns: Vec::new(),
+            high: 2,
+            serving: Vec::new(),
+            text: vec![TextColumn {
+                id: 2,
+                column: rv_text("tag"),
+                language: rv_text("simple"),
+                serving: true,
+            }],
+        });
+    });
+    let mut r = routes(&[]);
+    r.columns = vec![CatalogSearchColumn {
+        id: 2,
+        name: rv_text("tag_text"),
+        kind: CatalogSearchKind::FullText {
+            column: rv_text("tag"),
+            language: rv_text("simple"),
+        },
+        state: ColumnLife::Ready,
+    }];
+    f.control.table_routes.lock().unwrap().insert(TABLE, r);
+    f.push(vec![FakeChange::Row {
+        key: 1,
+        ts: 11,
+        row: Some((r#"{"id":1,"tag":"hello"}"#.into(), None)),
+    }]);
+    f.until(Phase::Ready).await;
+}
+
+/// RV-INT2 proof: a routing change that lands while an install of the old routing epoch is in
+/// flight must not be overwritten by that install's `CatchingUp` (feed.rs `install` ends with an
+/// unconditional phase update). Otherwise the range turns Ready under the new routing epoch from
+/// the snapshot of the old one, and no install of the new epoch runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv_int2_a_routing_change_during_an_install_installs_again() {
+    struct Gated {
+        inner: Arc<dyn FeedClient>,
+        gate: Arc<tokio::sync::Semaphore>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+    impl FeedClient for Gated {
+        fn tail<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: TailRequest,
+        ) -> SearchFuture<'a, (TailReply, Bytes)> {
+            self.inner.tail(voter, req)
+        }
+        fn snapshot_open<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotOpen,
+        ) -> SearchFuture<'a, SnapshotOpenReply> {
+            self.inner.snapshot_open(voter, req)
+        }
+        fn snapshot_page<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotPageRequest,
+        ) -> SearchFuture<'a, (SnapshotPageReply, Bytes)> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                let _permit = self.gate.acquire().await;
+                self.inner.snapshot_page(voter, req).await
+            })
+        }
+        fn snapshot_close<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotClose,
+        ) -> SearchFuture<'a, ()> {
+            self.inner.snapshot_close(voter, req)
+        }
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (g, e) = (gate.clone(), entered.clone());
+    let f = fx_with("none", move |inner| {
+        Arc::new(Gated {
+            inner,
+            gate: g,
+            entered: e,
+        })
+    });
+    f.put(1, 11, [1.0, 0.0]);
+    f.worker.poll().await;
+    nabedra_rt::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the install reads its first page");
+    let mut moved = routes(&[(FAKE_DENSE, "emb")]);
+    moved.routing_epoch = 2;
+    moved.shards[0].routing_epoch = 2;
+    f.control.table_routes.lock().unwrap().insert(TABLE, moved);
+    f.worker.poll().await;
+    let id = convert::range_id(&group(G));
+    assert_eq!(
+        f.worker.range(TABLE, id).map(|r| (r.routing_epoch, r.phase)),
+        Some((2, Phase::Install))
+    );
+    gate.add_permits(1 << 20);
+    f.until(Phase::Ready).await;
+    let tag = f
+        .worker
+        .on_core(TABLE, Class::Maintenance, move |t| {
+            t.status(id).map(|s| s.tag.routing_epoch)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tag,
+        2,
+        "Ready under routing epoch 2 from a snapshot of epoch 1 ({} snapshot opens)",
+        f.feed.opens.lock().unwrap().len()
+    );
+}
