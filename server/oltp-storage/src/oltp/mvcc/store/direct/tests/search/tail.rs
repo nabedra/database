@@ -370,17 +370,26 @@ async fn vs14_a_fence_reaches_the_feed_as_a_schema_change() {
     let indices: Vec<u64> = all.iter().map(|entry| entry.at.index).collect();
     assert_eq!(indices, vec![3, 4, 5]);
     for (entry, epoch) in all[1..].iter().zip([2, 3]) {
+        let expected = columns()
+            .into_iter()
+            .take(6 - epoch as usize)
+            .map(|c| c.id)
+            .collect::<Vec<_>>();
         let [
             RowChange::Schema {
                 epoch: got,
                 serving,
                 text,
+                fenced,
             },
         ] = &entry.changes[..]
         else {
             panic!("{entry:?}")
         };
-        assert_eq!((*got, serving.len(), text.len()), (epoch, 0, 0));
+        assert_eq!(
+            (*got, serving.len(), text.len(), fenced),
+            (epoch, 0, 0, &expected)
+        );
     }
 }
 

@@ -198,10 +198,12 @@ fn wire_change(
             epoch,
             serving,
             text,
+            fenced,
         } => WireChange::Schema {
             epoch: *epoch,
             serving: serving.clone(),
             text: text.clone(),
+            fenced: fenced.clone(),
         },
     })
 }

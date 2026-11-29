@@ -232,8 +232,14 @@ fn query(t: &mut TableIndex, read: ReadAt, q: &TableQuery) -> Result<TableResult
 }
 
 fn schema(t: &mut TableIndex, id: RangeId) {
-    t.set_schema(id, 1, vec![DENSE, SPARSE, MULTI], vec![TEXT])
-        .unwrap();
+    t.set_schema(
+        id,
+        1,
+        vec![DENSE, SPARSE, MULTI],
+        vec![TEXT],
+        vec![DENSE, SPARSE, MULTI, TEXT],
+    )
+    .unwrap();
 }
 
 /// A range installed from a snapshot of the log at `at`, and caught up.
@@ -706,6 +712,7 @@ fn vs14_a_column_the_range_schema_does_not_serve_is_refused() {
             epoch: 2,
             serving: vec![],
             text: vec![],
+            fenced: vec![],
         }],
     };
     t.apply(R, 1, 2, &[drop], 0).unwrap();

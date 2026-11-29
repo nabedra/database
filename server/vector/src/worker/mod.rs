@@ -119,6 +119,7 @@ pub enum FeedChange {
         epoch: u64,
         serving: Vec<u16>,
         text: Vec<u16>,
+        fenced: Vec<u16>,
     },
 }
 
@@ -310,6 +311,14 @@ struct Point {
     cut: CommitTs,
 }
 
+#[derive(Clone, Debug, Default)]
+struct RangeSchema {
+    epoch: u64,
+    serving: Vec<u16>,
+    text: Vec<u16>,
+    fenced: Vec<u16>,
+}
+
 #[derive(Clone, Debug)]
 struct Range {
     generation: u64,
@@ -323,7 +332,7 @@ struct Range {
     /// Versions that superseded another one, in log order.
     touches: VecDeque<(Pos, CommitTs, Key)>,
     closed: Option<(CommitTs, u64)>,
-    schema: (u64, Vec<u16>, Vec<u16>),
+    schema: RangeSchema,
     syncing: BTreeSet<u16>,
     /// `(now_ms, pos)` of applies, for retention by time.
     history: VecDeque<(u64, Pos)>,
@@ -344,7 +353,7 @@ impl Range {
             keys: BTreeMap::new(),
             touches: VecDeque::new(),
             closed: None,
-            schema: (0, Vec::new(), Vec::new()),
+            schema: RangeSchema::default(),
             syncing: BTreeSet::new(),
             history: VecDeque::new(),
             tag: RangeTag::default(),
@@ -663,14 +672,14 @@ impl TableIndex {
 
     /// The published columns of the range's applied search schema.
     pub fn serving(&self, id: RangeId) -> &[u16] {
-        self.ranges.get(&id).map_or(&[], |r| &r.schema.1)
+        self.ranges.get(&id).map_or(&[], |r| &r.schema.serving)
     }
 
     /// The columns named by a catch-up barrier for this range, from its applied search schema.
     pub fn catch_up_columns(&self, id: RangeId) -> Vec<u16> {
         self.ranges
             .get(&id)
-            .map(|r| r.schema.1.iter().chain(&r.schema.2).copied().collect())
+            .map(|r| r.schema.fenced.clone())
             .unwrap_or_default()
     }
 
@@ -689,7 +698,7 @@ impl TableIndex {
             bound: self.bound(id),
             floor: self.floor(id),
             generation: r.generation,
-            schema_epoch: r.schema.0,
+            schema_epoch: r.schema.epoch,
             syncing: r.syncing.iter().copied().collect(),
             tag: r.tag.clone(),
             from_start: r.from_start,
@@ -716,10 +725,16 @@ impl TableIndex {
         epoch: u64,
         serving: Vec<u16>,
         text: Vec<u16>,
+        fenced: Vec<u16>,
     ) -> Result<()> {
         let r = self.range_mut(id)?;
-        if epoch >= r.schema.0 {
-            r.schema = (epoch, serving, text);
+        if epoch >= r.schema.epoch {
+            r.schema = RangeSchema {
+                epoch,
+                serving,
+                text,
+                fenced,
+            };
         }
         Ok(())
     }
@@ -958,9 +973,15 @@ impl TableIndex {
                         epoch,
                         serving,
                         text,
+                        fenced,
                     } => {
-                        if *epoch >= r.schema.0 {
-                            r.schema = (*epoch, serving.clone(), text.clone());
+                        if *epoch >= r.schema.epoch {
+                            r.schema = RangeSchema {
+                                epoch: *epoch,
+                                serving: serving.clone(),
+                                text: text.clone(),
+                                fenced: fenced.clone(),
+                            };
                         }
                         Ok(())
                     }
@@ -1210,7 +1231,7 @@ impl TableIndex {
                 if r.syncing.contains(c) && !mutant("serve_while_syncing") {
                     return Err(Error::Behind { range: id, applied });
                 }
-                if !r.schema.1.contains(c) && !r.schema.2.contains(c) {
+                if !r.schema.serving.contains(c) && !r.schema.text.contains(c) {
                     return Err(Error::InvalidQuery(NOT_SERVED));
                 }
             }

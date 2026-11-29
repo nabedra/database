@@ -640,10 +640,9 @@ async fn vs03_random_intents_are_settled_across_pages() {
     }
 }
 
-/// DB-9 over hand-built schemas: a column is served only when it is a
-/// published vector incarnation or a published full-text incarnation.
+/// DB-9 over hand-built schemas with vector and full-text incarnations in the fence.
 #[test]
-fn vs14_serves_only_published_incarnations() {
+fn vs14_serves_the_installed_fence_incarnations() {
     let text = |id, serving| TextColumn {
         id,
         column: Text::try_from("body").unwrap(),
@@ -656,13 +655,29 @@ fn vs14_serves_only_published_incarnations() {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let bits = seed >> 33;
-        let serving: Vec<ColumnId> = (1..=4).filter(|id| bits >> id & 1 == 1).collect();
-        let texts: Vec<TextColumn> = (5..=8).map(|id| text(id, bits >> id & 1 == 1)).collect();
+        let vectors: Vec<_> = (1..=4)
+            .filter(|id| bits >> id & 1 == 1)
+            .map(|id| SearchColumn {
+                id,
+                kind: VectorKind::Dense,
+                dim: 2,
+                source: None,
+            })
+            .collect();
+        let serving = vectors
+            .iter()
+            .filter(|v| bits >> (v.id + 20) & 1 == 1)
+            .map(|v| v.id)
+            .collect();
+        let texts: Vec<_> = (5..=8)
+            .filter(|id| bits >> id & 1 == 1)
+            .map(|id| text(id, bits >> (id + 20) & 1 == 1))
+            .collect();
         let schema = SearchSchema {
             epoch: 3,
-            columns: Vec::new(),
+            columns: vectors.clone(),
             high: 8,
-            serving: serving.clone(),
+            serving,
             text: texts.clone(),
             names: Vec::new(),
         };
@@ -670,7 +685,7 @@ fn vs14_serves_only_published_incarnations() {
         let want = !asked.is_empty()
             && asked
                 .iter()
-                .all(|id| serving.contains(id) || texts.iter().any(|t| t.id == *id && t.serving));
+                .all(|id| vectors.iter().any(|v| v.id == *id) || texts.iter().any(|t| t.id == *id));
         assert_eq!(serves(&schema, &asked), want, "{schema:?} {asked:?}");
     }
     let empty = SearchSchema {
@@ -695,8 +710,9 @@ async fn vs14_the_barrier_refuses_a_column_the_range_does_not_serve() {
         .model
         .tamper(|config| config.search.as_mut().unwrap().serving.clear())
         .await;
+    assert_eq!(at(range.barrier(1, &[1]).await), range.model.applied());
     assert_eq!(
-        range.barrier(1, &[1]).await,
+        range.barrier(1, &[2]).await,
         SearchBarrier::SchemaChanged { epoch: 1 }
     );
     range
@@ -714,10 +730,7 @@ async fn vs14_the_barrier_refuses_a_column_the_range_does_not_serve() {
         })
         .await;
     assert_eq!(at(range.barrier(1, &[1]).await), range.model.applied());
-    assert_eq!(
-        range.barrier(1, &[1, 2]).await,
-        SearchBarrier::SchemaChanged { epoch: 1 }
-    );
+    assert_eq!(at(range.barrier(1, &[1, 2]).await), range.model.applied());
     // A restored range (epoch 0) serves nothing until its first fence.
     range
         .model

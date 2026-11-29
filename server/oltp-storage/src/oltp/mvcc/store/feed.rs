@@ -58,8 +58,7 @@ impl Changes {
     pub(super) fn closed(&mut self, ts: CommitTs, unix_ms: u64) -> Result<(), ProtocolError> {
         self.push(CLOSED, ts.get(), &unix_ms.to_be_bytes())
     }
-    /// The columns a fence left served, so a worker learns them in log order
-    /// (contract-w2 2.7). Only published full-text columns are named.
+    /// The fence's installed and published columns, in log order.
     pub(super) fn schema(&mut self, schema: &SearchSchema) -> Result<(), ProtocolError> {
         let text: Vec<ColumnId> = schema
             .text
@@ -67,12 +66,13 @@ impl Changes {
             .filter(|column| column.serving)
             .map(|column| column.id)
             .collect();
+        let fenced = schema.fenced_columns();
         let mut bytes = Vec::new();
         bytes
-            .try_reserve(12 + 2 * (schema.serving.len() + text.len()))
+            .try_reserve(14 + 2 * (schema.serving.len() + text.len() + fenced.len()))
             .map_err(|_| invalid())?;
         bytes.extend_from_slice(&schema.epoch.to_be_bytes());
-        for ids in [&schema.serving, &text] {
+        for ids in [&schema.serving, &text, &fenced] {
             let count = u16::try_from(ids.len()).map_err(|_| invalid())?;
             bytes.extend_from_slice(&count.to_be_bytes());
             ids.iter()
@@ -138,11 +138,12 @@ pub enum RowChange {
         ts: CommitTs,
         unix_ms: u64,
     },
-    /// A search fence: the published vector and full-text columns.
+    /// A search fence: the published vector and full-text columns and the installed template.
     Schema {
         epoch: u64,
         serving: Vec<ColumnId>,
         text: Vec<ColumnId>,
+        fenced: Vec<ColumnId>,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,8 +211,13 @@ impl OwnedPayload for ChangePage {
             for change in &entry.changes {
                 let (key, row) = match change {
                     RowChange::Row { key, row, .. } => (key, row),
-                    RowChange::Schema { serving, text, .. } => {
-                        bytes += 2 * (serving.capacity() + text.capacity());
+                    RowChange::Schema {
+                        serving,
+                        text,
+                        fenced,
+                        ..
+                    } => {
+                        bytes += 2 * (serving.capacity() + text.capacity() + fenced.capacity());
                         continue;
                     }
                     RowChange::Closed { .. } => continue,
@@ -690,6 +696,7 @@ fn decode_schema(bytes: &[u8]) -> Result<RowChange, ProtocolError> {
     };
     let serving = ids()?;
     let text = ids()?;
+    let fenced = ids()?;
     if !rest.is_empty() {
         return Err(recovery_unknown());
     }
@@ -697,6 +704,7 @@ fn decode_schema(bytes: &[u8]) -> Result<RowChange, ProtocolError> {
         epoch: u64::from_be_bytes(*epoch),
         serving,
         text,
+        fenced,
     })
 }
 
@@ -731,11 +739,23 @@ mod tests {
         changes.schema(&schema).unwrap();
         let (head, bytes) = changes.items.split_first_chunk::<13>().unwrap();
         assert_eq!(head[0], SCHEMA);
-        assert_eq!(u32::from_be_bytes(head[9..].try_into().unwrap()) as usize, bytes.len());
-        let RowChange::Schema { epoch, serving, text } = decode_schema(bytes).unwrap() else {
+        assert_eq!(
+            u32::from_be_bytes(head[9..].try_into().unwrap()) as usize,
+            bytes.len()
+        );
+        let RowChange::Schema {
+            epoch,
+            serving,
+            text,
+            fenced,
+        } = decode_schema(bytes).unwrap()
+        else {
             panic!()
         };
-        assert_eq!((epoch, serving, text), (7, vec![1, 4], vec![5, 9]));
+        assert_eq!(
+            (epoch, serving, text, fenced),
+            (7, vec![1, 4], vec![5, 9], vec![5, 6, 9])
+        );
         assert!(decode_schema(&bytes[..bytes.len() - 1]).is_err());
         assert!(decode_schema(&[bytes, &[0]].concat()).is_err());
         let mut off = Changes {

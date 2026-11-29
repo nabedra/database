@@ -54,7 +54,7 @@ mod tests;
 pub use crate::oltp_replication::authority::control::search::MAX_REPORT_RANGES;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use crate::oltp_replication::authority::control::search::move_ready;
+pub use crate::oltp_replication::authority::control::search::{move_ready, range_status};
 
 pub const SEARCH_PROTOCOL: &str = "nabedra-search/1";
 pub const SEARCH_VERSION: u16 = 1;
@@ -408,6 +408,7 @@ pub enum WireChange {
         epoch: u64,
         serving: Vec<ColumnId>,
         text: Vec<ColumnId>,
+        fenced: Vec<ColumnId>,
     },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -512,7 +513,7 @@ pub enum BarrierAnswer {
     NotLeader { hint: Option<u64> },
     /// Routing epoch differs, or frozen source whose split is published.
     StaleRoute { routing_epoch: u64 },
-    /// A requested column is not in `SearchSchema.serving` ∪ `text` (DB-9).
+    /// A requested column is absent from the installed search fence (DB-9).
     SchemaChanged { epoch: u64 },
     /// Status group unavailable while resolving intents.
     Unavailable,

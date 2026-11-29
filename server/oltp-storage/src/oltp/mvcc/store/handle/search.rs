@@ -66,12 +66,13 @@ pub trait SearchServices: Send + Sync {
     ) -> ParticipantFuture<'a, Option<u64>>;
 }
 
-/// DB-9: the barrier requires at least one column and serves only published
-/// column incarnations.
+/// DB-9: the barrier requires at least one column from the installed fence.
+/// Catch-up can name building columns before Catalog publication.
 pub fn serves(schema: &SearchSchema, columns: &[ColumnId]) -> bool {
     !columns.is_empty()
         && columns.iter().all(|id| {
-            schema.serving.contains(id) || schema.text.iter().any(|t| t.id == *id && t.serving)
+            schema.columns.iter().any(|column| column.id == *id)
+                || schema.text.iter().any(|column| column.id == *id)
         })
 }
 

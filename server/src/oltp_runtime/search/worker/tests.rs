@@ -920,6 +920,7 @@ async fn vs14_move_ready_needs_every_page_of_the_workers_shard_snapshot() {
             worker
                 .on_core(TABLE, Class::Apply, move |t| {
                     t.begin_install(id, 1, 1)?;
+                    t.set_schema(id, 1, vec![FAKE_DENSE], Vec::new(), vec![FAKE_DENSE])?;
                     t.set_tag(
                         id,
                         nabedra_vector::worker::RangeTag {
@@ -1436,6 +1437,119 @@ async fn vs11_the_query_lane_checks_lane_role_and_database_before_the_payload() 
 
 fn rv_text<const N: usize>(s: &str) -> Text<N> {
     Text::new(s.into()).unwrap()
+}
+
+/// The first search column must reach FinishSync while Catalog routes still have no columns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs14_the_first_search_column_publishes_after_a_fenced_catch_up_barrier() {
+    use crate::oltp::mvcc::{
+        planner::{
+            ResolveFuture,
+            search_ddl::{BuildingTable, PublishPort, RangeReadiness, publish_tick},
+        },
+        store::{search::SearchSchema, search_leader::serves},
+    };
+    use crate::oltp_replication::search_rpc::range_status;
+
+    struct Publish {
+        control: Arc<FakeControl>,
+    }
+
+    impl PublishPort for Publish {
+        fn building(&self) -> ResolveFuture<'_, Vec<BuildingTable>> {
+            Box::pin(async {
+                Ok(vec![BuildingTable {
+                    table_id: TABLE,
+                    groups: vec![Uuid::from_u128(G)],
+                    building: vec![FAKE_DENSE],
+                }])
+            })
+        }
+
+        fn readiness(&self, _: Uuid) -> ResolveFuture<'_, Vec<RangeReadiness>> {
+            Box::pin(async {
+                Ok(range_status(&self.control.reports.lock().unwrap())
+                    .into_iter()
+                    .map(|status| RangeReadiness {
+                        group_id: status.group_id,
+                        ready: status.ready,
+                        ..RangeReadiness::default()
+                    })
+                    .collect())
+            })
+        }
+
+        fn publish(&self, table: Uuid, column: u16) -> ResolveFuture<'_, ()> {
+            Box::pin(async move {
+                assert_eq!((table, column), (TABLE, FAKE_DENSE));
+                self.control
+                    .table_routes
+                    .lock()
+                    .unwrap()
+                    .insert(table, routes(&[(column, "emb")]));
+                Ok(())
+            })
+        }
+    }
+
+    let f = fx("none");
+    f.control
+        .table_routes
+        .lock()
+        .unwrap()
+        .insert(TABLE, routes(&[]));
+    let publish = Publish {
+        control: f.control.clone(),
+    };
+    assert_eq!(publish_tick(&publish).await.unwrap(), 0);
+
+    let fenced = SearchSchema {
+        epoch: 1,
+        high: FAKE_DENSE,
+        columns: vec![SearchColumn {
+            id: FAKE_DENSE,
+            kind: VectorKind::Dense,
+            dim: 2,
+            source: None,
+        }],
+        serving: Vec::new(),
+        text: Vec::new(),
+        names: Vec::new(),
+    };
+    f.feed
+        .group(Uuid::from_u128(G), |g| g.schema = Some(fenced.clone()));
+    f.put(1, 11, [1.0, 0.0]);
+    f.leader.hold.store(true, Ordering::SeqCst);
+    f.worker.poll().await;
+    let mut calls = held(&f.leader, 1).await;
+    let call = calls.pop().unwrap();
+    let requested = &call.req.ranges[0].columns;
+    assert_eq!(requested, &[FAKE_DENSE]);
+    assert!(serves(&fenced, requested));
+    assert!(!serves(&fenced, &[]));
+    assert!(!serves(&fenced, &[FAKE_DENSE + 1]));
+    assert_eq!(f.phase(), Some(Phase::CatchingUp));
+    f.worker.report(TABLE).await;
+    assert_eq!(
+        f.control.reports.lock().unwrap().last().unwrap().ranges[0].columns,
+        vec![(FAKE_DENSE, ColumnState::Syncing)]
+    );
+    assert_eq!(publish_tick(&publish).await.unwrap(), 0);
+    assert!(
+        f.control.table_routes.lock().unwrap()[&TABLE]
+            .columns
+            .is_empty()
+    );
+
+    f.leader.hold.store(false, Ordering::SeqCst);
+    answer(call, at(1));
+    f.until(Phase::Ready).await;
+    f.worker.report(TABLE).await;
+    assert_eq!(publish_tick(&publish).await.unwrap(), 1);
+    assert_eq!(
+        f.control.table_routes.lock().unwrap()[&TABLE].columns[0].id,
+        FAKE_DENSE
+    );
 }
 
 /// RV-INT2 proof: a range whose published search columns are all full-text must catch up and

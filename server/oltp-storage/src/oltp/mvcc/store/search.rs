@@ -20,8 +20,7 @@ pub struct SearchSchema {
     pub columns: Vec<SearchColumn>,
     /// The highest id this group ever had.
     pub high: ColumnId,
-    /// The published vector columns, a subset of `columns` (DB-9: a barrier
-    /// serves only these).
+    /// The published vector columns, a subset of `columns`.
     pub serving: Vec<ColumnId>,
     /// The full-text columns, ids from the same never-reused space (`high`).
     pub text: Vec<TextColumn>,
@@ -53,10 +52,22 @@ pub struct TextColumn {
     pub column: Text<128>,
     /// One of `nabedra_vector::text::LANGUAGES` (L9).
     pub language: Text<32>,
-    /// Published: a barrier serves it (DB-9).
+    /// Published in the Catalog.
     pub serving: bool,
 }
 impl SearchSchema {
+    /// IDs installed by the fence, including columns still building in the Catalog.
+    pub fn fenced_columns(&self) -> Vec<ColumnId> {
+        let mut ids: Vec<_> = self
+            .columns
+            .iter()
+            .map(|c| c.id)
+            .chain(self.text.iter().map(|c| c.id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.epoch != 0
             && self.columns.len() <= MAX_SEARCH_COLUMNS

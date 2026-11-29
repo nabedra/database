@@ -19,13 +19,15 @@ use crc_fast::CrcAlgorithm;
 use nabedra_rt::fs::{Fs, OpenMode};
 
 use super::mutant::mutant;
-use super::{Column, FeedRow, Range, Service, TableIndex, TableSpec, Version, WorkerConfig};
+use super::{
+    Column, FeedRow, Range, RangeSchema, Service, TableIndex, TableSpec, Version, WorkerConfig,
+};
 use crate::index::Damage;
 use crate::types::{Error, Key, RangeId, Result, Value};
 
 const MANIFEST: &str = "worker.manifest";
 const MANIFEST_TMP: &str = "worker.manifest.tmp";
-const MAGIC: &[u8; 8] = b"NBWMAN01";
+const MAGIC: &[u8; 8] = b"NBWMAN02";
 const ROWS_MAGIC: &[u8; 8] = b"NBWROW01";
 
 /// What the process layer knows of a range's group: a recovered range whose tag differs from the
@@ -286,7 +288,7 @@ struct Head {
     low: u64,
     bound: u64,
     closed: Option<(u64, u64)>,
-    schema: (u64, Vec<u16>, Vec<u16>),
+    schema: RangeSchema,
     syncing: Vec<u16>,
     from_start: bool,
 }
@@ -320,9 +322,10 @@ impl Manifest {
             let (ts, ms) = h.closed.unwrap_or_default();
             o.u64(ts);
             o.u64(ms);
-            o.u64(h.schema.0);
-            o.u16s(&h.schema.1);
-            o.u16s(&h.schema.2);
+            o.u64(h.schema.epoch);
+            o.u16s(&h.schema.serving);
+            o.u16s(&h.schema.text);
+            o.u16s(&h.schema.fenced);
             o.u16s(&h.syncing);
             o.u8(u8::from(h.from_start));
         }
@@ -349,7 +352,12 @@ impl Manifest {
             let (term, pos, low, bound) = (i.u64()?, i.u64()?, i.u64()?, i.u64()?);
             let has = i.u8()? != 0;
             let (ts, ms) = (i.u64()?, i.u64()?);
-            let schema = (i.u64()?, i.u16s()?, i.u16s()?);
+            let schema = RangeSchema {
+                epoch: i.u64()?,
+                serving: i.u16s()?,
+                text: i.u16s()?,
+                fenced: i.u16s()?,
+            };
             let syncing = i.u16s()?;
             let from_start = i.u8()? != 0;
             ranges.push(Head {

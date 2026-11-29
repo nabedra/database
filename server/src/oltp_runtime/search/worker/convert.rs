@@ -241,10 +241,12 @@ impl Layout {
                         epoch,
                         serving,
                         text,
+                        fenced,
                     } => FeedChange::Schema {
                         epoch: *epoch,
                         serving: serving.clone(),
                         text: text.clone(),
+                        fenced: fenced.clone(),
                     },
                 });
             }

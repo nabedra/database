@@ -18,7 +18,7 @@ use nabedra_resources::decode_budget::MAX_FIXED_COMMAND_BYTES;
 use nabedra_vector::{
     runtime::Class,
     types::{Error as IndexError, RangeId},
-    worker::{ColumnSpec, RangeTag},
+    worker::{ColumnSpec, FeedChange, RangeTag},
 };
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -207,6 +207,21 @@ impl Worker {
                 let now = nabedra_rt::time::unix_ms();
                 let applied = self
                     .on_core(table, Class::Apply, move |t| {
+                        let fenced = t.catch_up_columns(range);
+                        // A newly fenced column needs the image's definition and existing rows.
+                        if entries
+                            .iter()
+                            .filter(|entry| entry.at > after)
+                            .flat_map(|entry| &entry.changes)
+                            .any(|change| {
+                                matches!(change, FeedChange::Schema { fenced: next, .. }
+                                if next.iter().any(|id| !fenced.contains(id)))
+                            })
+                        {
+                            return Err(IndexError::InvalidFeed(
+                                "a new search column needs a snapshot",
+                            ));
+                        }
                         t.apply(range, after, through, &entries, now)
                     })
                     .await;
@@ -328,6 +343,7 @@ impl Worker {
             return Err(IndexError::Busy);
         };
         self.columns(table, &schema).await?;
+        let fenced = schema.fenced_columns();
         let serving = schema.serving.clone();
         let text: Vec<u16> = schema
             .text
@@ -342,7 +358,7 @@ impl Worker {
         let (index, bound) = (at.index, bound.get());
         self.on_core(table, Class::Apply, move |t| {
             t.begin_install(range, index, bound)?;
-            t.set_schema(range, schema.epoch, serving, text)?;
+            t.set_schema(range, schema.epoch, serving, text, fenced)?;
             t.set_tag(range, tag)
         })
         .await??;
@@ -448,8 +464,7 @@ impl Worker {
             let Some(leader) = self.leader(info) else {
                 return;
             };
-            // A barrier names the columns it reads (F refuses none, DB-9): the ones this range
-            // serves. With none served yet there is nothing to serve, and the range waits.
+            // FinishSync uses the installed fence, including columns pending publication.
             let columns = self
                 .on_core(table, Class::Apply, move |t| t.catch_up_columns(range))
                 .await

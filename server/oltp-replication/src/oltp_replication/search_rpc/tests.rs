@@ -457,6 +457,7 @@ fn vs00_feed_types_round_trip_and_refuse_unknown_fields() {
                         epoch: 2,
                         serving: vec![1],
                         text: vec![2],
+                        fenced: vec![1, 2, 3],
                     },
                 ],
             }],

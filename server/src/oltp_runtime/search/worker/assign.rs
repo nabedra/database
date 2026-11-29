@@ -13,7 +13,7 @@ use crate::oltp_replication::{
     },
     types::{AppliedPosition, Text},
 };
-use nabedra_vector::{runtime::Class, types::RangeId, worker::ColumnSpec};
+use nabedra_vector::{runtime::Class, types::RangeId};
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::Ordering},
@@ -269,6 +269,9 @@ impl Worker {
                     t.status(id).map(|s| {
                         (s.tag.group_format_version, s.tag.routing_epoch) == tag
                             && s.damage.is_none()
+                            && t.catch_up_columns(id)
+                                .iter()
+                                .all(|id| t.spec().columns.iter().any(|column| column.id() == *id))
                     })
                 })
                 .await;
@@ -374,15 +377,17 @@ impl Worker {
             None => return,
         };
         let got = self.on_core(table, Class::Maintenance, move |t| {
-            let mut columns: Vec<u16> = t.spec().columns.iter().map(ColumnSpec::id).collect();
-            columns.sort_unstable();
             let status: BTreeMap<_, _> = ids
                 .into_iter()
-                .filter_map(|id| t.status(id).ok().map(|status| (id, status)))
+                .filter_map(|id| {
+                    t.status(id)
+                        .ok()
+                        .map(|status| (id, (status, t.catch_up_columns(id))))
+                })
                 .collect();
-            (columns, status, t.memory_used())
+            (status, t.memory_used())
         });
-        let Ok((columns, status, memory_used)) = got.await else {
+        let Ok((status, memory_used)) = got.await else {
             return;
         };
         let (queue, mut pending, snapshots) = {
@@ -394,11 +399,11 @@ impl Worker {
             for (id, info) in &t.ranges {
                 let range = status
                     .get(id)
-                    .filter(|s| {
+                    .filter(|(s, _)| {
                         (s.tag.group_format_version, s.tag.routing_epoch)
                             == (info.group.group_format_version, info.routing_epoch)
                     })
-                    .map(|s| {
+                    .map(|(s, columns)| {
                         // Keep the repeated diagnostic short even when every column failed.
                         let damage = s
                             .damage
