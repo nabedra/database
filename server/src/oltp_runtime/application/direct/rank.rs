@@ -110,6 +110,7 @@ pub(crate) fn mutant(_name: &str) -> bool {
 /// is the answer.
 pub(crate) enum Fail {
     Stale(&'static str),
+    InvalidRoute(ProtocolError),
     Final(ProtocolError),
 }
 impl From<ProtocolError> for Fail {
@@ -236,22 +237,23 @@ impl Ranker {
         let mut embedded = Embedded::new();
         let mut refreshed = false;
         loop {
-            request.operation.validate_for_table(&route.table)?;
-            if plan.limit() == 0 {
-                return Ok(response::encode_success(request.request_id, &plan.empty(), false));
-            }
-            match self.attempt(&plan, &route, &mut embedded, deadline).await {
+            let result = match request.operation.validate_for_table(&route.table) {
+                Err(error) => Err(Fail::InvalidRoute(error)),
+                Ok(()) if plan.limit() == 0 => Ok(plan.empty()),
+                Ok(()) => self.attempt(&plan, &route, &mut embedded, deadline).await,
+            };
+            match result {
                 Ok(data) => {
                     return Ok(response::encode_success(request.request_id, &data, false));
                 }
-                Err(Fail::Final(error)) => return Err(error),
-                Err(Fail::Stale(_)) if !refreshed => {
+                Err(Fail::Stale(_) | Fail::InvalidRoute(_)) if !refreshed => {
                     refreshed = true;
                     if !mutant("no_refresh") {
                         route = self.table(plan.table_id, Some(&route)).await?;
                     }
                 }
                 Err(Fail::Stale(why)) => return Err(unavailable(why)),
+                Err(Fail::Final(error) | Fail::InvalidRoute(error)) => return Err(error),
             }
         }
     }
@@ -429,7 +431,9 @@ impl Ranker {
                     .search
                     .embed
                     .get(&ranking.column)
-                    .ok_or_else(|| invalid("the column has no embedding model for a text query"))?
+                    .ok_or_else(|| {
+                        Fail::InvalidRoute(invalid("the column has no embedding model for a text query"))
+                    })?
                     .model;
                 let cache = (ranking.column.clone(), model.clone(), text.clone());
                 let vector = match embedded.get(&cache) {
@@ -442,7 +446,11 @@ impl Ranker {
                                 .embed_query(plan.table_id, column.id, model, text),
                         )
                         .await
-                        .map_err(|_| unavailable("the query embedding did not answer in time"))??;
+                        .map_err(|_| unavailable("the query embedding did not answer in time"))?
+                        .map_err(|error| match error.code {
+                            ErrorCode::ValidationError => Fail::InvalidRoute(error),
+                            _ => Fail::Final(error),
+                        })?;
                         embedded.insert(cache, vector.clone());
                         vector
                     }
@@ -451,7 +459,12 @@ impl Ranker {
                     Some(ColumnType::Vector(dim)) => usize::from(*dim),
                     _ => 0,
                 };
-                if vector.len() != dim || !vector.iter().all(|v| v.is_finite()) {
+                if vector.len() != dim {
+                    return Err(Fail::InvalidRoute(unavailable(
+                        "the embedding model returned a vector with the wrong dimension",
+                    )));
+                }
+                if !vector.iter().all(|v| v.is_finite()) {
                     return Err(Fail::Final(unavailable(
                         "the embedding model answered an invalid vector",
                     )));

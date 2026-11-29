@@ -1458,9 +1458,7 @@ fn vs06_key_bytes_keep_the_key_order() {
 // ---- rv-mi3 proof tests (review of 32c74384). Each asserts the correct
 // behaviour, so each fails on 32c74384. ----
 
-/// A vector column added after the gateway cached the route: the request is
-/// checked against the cached descriptor and refused as invalid, and the route
-/// is never read again (rank.rs:239, route.rs:152).
+/// A descriptor change invalidates stale validation before the gateway calls a worker.
 #[tokio::test]
 async fn rv_mi3_a_column_added_after_the_route_was_cached_is_not_invalid() {
     let mut g = Gen::from_seed(40);
@@ -1468,13 +1466,65 @@ async fn rv_mi3_a_column_added_after_the_route_was_cached_is_not_invalid() {
     world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 5)).await.unwrap();
     let mut docs: Value = serde_json::from_str(DOCS).unwrap();
     docs["schema"]["w"] = json!({"type": "vector", "dim": 4});
-    *world.catalog.0.lock().unwrap() = Some(serde_json::from_value(docs).unwrap());
-    let result = world.call("query.rank", simple("w", "dot", dense(&[1.0; 4]), 5)).await;
-    let reads = *world.control.reads.lock().unwrap();
-    assert!(
-        !matches!(&result, Err(e) if e.code == ErrorCode::ValidationError),
-        "{result:?} after {reads} route reads"
-    );
+    let descriptor: TableDescriptor = serde_json::from_value(docs).unwrap();
+    *world.catalog.0.lock().unwrap() = Some(descriptor.clone());
+    let ids = ids_of(&descriptor);
+    world.control.state.lock().unwrap().columns = columns(&descriptor, &ids);
+    {
+        let mut workers = world.workers.brute.lock().unwrap();
+        let table = Arc::get_mut(&mut workers.as_mut().unwrap().table).unwrap();
+        table.columns = brute_columns(&descriptor, &ids);
+        table.descriptor = descriptor;
+    }
+    world.call("query.rank", simple("w", "dot", dense(&[1.0; 4]), 5)).await.unwrap();
+    assert_eq!(*world.control.reads.lock().unwrap(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs06_cached_routes_expire_five_seconds_after_insertion() {
+    let world = World::docs(Vec::new(), &[], &[vec![0]]);
+    let payload = simple("v", "dot", dense(&[1.0; 4]), 5);
+    world.call("query.rank", payload.clone()).await.unwrap();
+    tokio::time::advance(Duration::from_millis(4999)).await;
+    world.call("query.rank", payload.clone()).await.unwrap();
+    assert_eq!(*world.control.reads.lock().unwrap(), 1);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    world.call("query.rank", payload).await.unwrap();
+    assert_eq!(*world.control.reads.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn vs06_embedder_model_mismatch_refreshes_the_descriptor_once() {
+    use crate::oltp_runtime::search::{
+        query_embed::CachedQueryEmbedder,
+        testkit::{FakeControl, FakeProvider},
+    };
+
+    let mut world = World::docs(Vec::new(), &[], &[vec![0]]);
+    let registry = Arc::new(FakeControl::default());
+    let provider = Arc::new(FakeProvider::default());
+    let model = EmbedModel {
+        name: Text::try_from("m2").unwrap(),
+        endpoint: Text::try_from("https://example.test").unwrap(),
+        model: Text::try_from("model").unwrap(),
+        dim: 3,
+        credential_ref: Text::try_from("local").unwrap(),
+        max_batch: 1,
+        max_rps: 1,
+        allow_hosts: Vec::new(),
+    };
+    registry.models.push(Ok(vec![model.clone()]));
+    registry.models.push(Ok(vec![model]));
+    provider.embed.push(Ok(vec![vec![1.0; 3]]));
+    Arc::get_mut(&mut world.ranker).unwrap().ports.embedder =
+        Arc::new(CachedQueryEmbedder::new(registry.clone(), provider.clone(), 1024));
+    world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 5)).await.unwrap();
+    world.catalog.0.lock().unwrap().as_mut().unwrap().search.embed.get_mut("e").unwrap().model =
+        "m2".to_owned();
+    world.call("query.rank", simple("e", "dot", json!("question"), 5)).await.unwrap();
+    assert_eq!(*world.control.reads.lock().unwrap(), 2);
+    assert_eq!(registry.models.calls().len(), 2);
+    assert_eq!(provider.embed.calls().len(), 1);
 }
 
 /// A rerank pool above the worker's 1,000-row list cap: the gateway's pool

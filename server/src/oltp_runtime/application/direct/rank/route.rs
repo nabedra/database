@@ -19,12 +19,14 @@ use super::coverage::{Interval, interval, intersect, normalize};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
 
 /// Tables whose route the gateway keeps.
 const CACHE_TABLES: usize = 256;
+const ROUTE_TTL: Duration = Duration::from_secs(5);
 /// Catalog ranges read per `Routes` page, and pages per table.
 const ROUTE_PAGE: u16 = 256;
 const MAX_ROUTE_PAGES: usize = 64;
@@ -125,7 +127,10 @@ pub(crate) struct RouteCache {
 impl RouteCache {
     pub(crate) fn cached(&self, table_id: Uuid) -> Option<Arc<SearchRoute>> {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.get(&table_id).map(|(route, _)| route.clone())
+        inner
+            .get(&table_id)
+            .filter(|(_, at)| nabedra_rt::time::elapsed(*at) < ROUTE_TTL)
+            .map(|(route, _)| route.clone())
     }
     pub(crate) fn forget(&self, table_id: Uuid) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());

@@ -58,12 +58,16 @@ impl QueryEmbedder for CachedQueryEmbedder {
                 return Ok(value);
             }
             let value = time::timeout(DEADLINE, async {
-                let models = self.control.models().await?;
+                let models = self.control.models().await.map_err(|_| unavailable())?;
                 let model = models
                     .iter()
                     .find(|item| item.name.as_str() == model)
-                    .ok_or_else(unavailable)?;
-                let mut vectors = self.provider.embed(model, &[text]).await?;
+                    .ok_or_else(|| ProtocolError::new(
+                        ErrorCode::ValidationError,
+                        "the column's embedding model is not registered",
+                        Outcome::NotApplied,
+                    ))?;
+                let mut vectors = self.provider.embed(model, &[text]).await.map_err(|_| unavailable())?;
                 if !super::embedder::valid_vectors(model, 1, &vectors)
                     || !(1..=4096).contains(&model.dim)
                 {
@@ -75,8 +79,7 @@ impl QueryEmbedder for CachedQueryEmbedder {
                     .ok_or_else(unavailable)
             })
             .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
+            .map_err(|_| unavailable())??;
             self.cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
