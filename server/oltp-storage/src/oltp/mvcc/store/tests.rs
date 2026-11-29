@@ -14,8 +14,8 @@ impl Drop for Dir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-struct Fixture {
-    machine: ParticipantMachine,
+pub(super) struct Fixture {
+    pub(super) machine: ParticipantMachine,
     shared: Arc<WorkerSharedResources>,
     authority: Authority,
     index: u64,
@@ -29,7 +29,7 @@ impl Fixture {
         Self::open(None).await
     }
 
-    async fn open(fs: Option<&nabedra_kv::fs::FaultFs>) -> Self {
+    pub(super) async fn open(fs: Option<&nabedra_kv::fs::FaultFs>) -> Self {
         let shared = WorkerSharedResources::new(
             1,
             WorkerResources::default(),

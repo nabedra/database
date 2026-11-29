@@ -14,6 +14,8 @@ use crate::oltp::{
 use std::collections::{BTreeMap, BTreeSet};
 
 mod read_vectors;
+#[cfg(test)]
+mod tests;
 pub(super) use read_vectors::ReadVectors;
 
 pub(super) const VECTOR: u8 = b'x';

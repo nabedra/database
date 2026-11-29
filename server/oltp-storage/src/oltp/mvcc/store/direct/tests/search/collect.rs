@@ -1,7 +1,7 @@
 use super::*;
 use crate::oltp::mvcc::store::{
-    row::{self, STAGED, VECTOR},
-    search::CollectVersions,
+    row::{self, STAGED, VECTOR, Version},
+    search::{CollectVersions, CollectionVectorCursor},
 };
 
 impl S {
@@ -500,6 +500,8 @@ async fn vs16_collection_lowers_a_cut_when_the_feed_changed_after_the_log_read()
     s.collect(10, None, 1).await;
     let mut command = s.collection(20, None, 1);
     command.through = s.last();
+    command.after = Some(Key::Int64(1));
+    command.vector_after = Some(CollectionVectorCursor { column: PLAIN, at: u64::MAX });
     put(&mut s, 1, 12, Some(10), Some(2)).await;
     put(&mut s, 1, 15, Some(12), Some(3)).await;
     // A later marker must not hide the minimum of the intervening writes.
@@ -518,6 +520,87 @@ async fn vs16_collection_lowers_a_cut_when_the_feed_changed_after_the_log_read()
     // A fresh bound can move past the old minimum after the records are purged.
     assert_eq!(s.collect(20, None, 1).await, collected(1, 1, 1, None));
     assert_eq!(s.count(VECTOR).await, 1);
+}
+
+#[tokio::test]
+async fn vs16_collection_reserves_the_last_read_for_the_next_head() {
+    let mut s = S::new().await;
+    let anchor = row::COLLECT_READS as u64;
+    put(&mut s, 1, anchor, None, None).await;
+    let writes = vec![s.f.queued_put(2, None, serde_json::json!({"id": 2}))];
+    let plan = s.f.queued_plan(anchor + 1, &writes);
+    assert!(matches!(
+        s.f.prepare(&plan, writes).await,
+        ParticipantReply::PreparedPage { .. }
+    ));
+    let logical = row::logical_key(&s.f.key(1)).unwrap();
+    let add_version = |tx: &mut GroupTransaction<'_>, logical: &[u8], at: u64| {
+        let mut key = row::tagged(VALUE, logical, 8)?;
+        key.extend_from_slice(&(!at).to_be_bytes());
+        tx.put_serialized(&key, &Version::plain(None))
+    };
+    let seed = logical.clone();
+    s.tamper(move |tx| {
+        for at in 5..anchor {
+            add_version(tx, &seed, at)?;
+        }
+        Ok(())
+    })
+    .await;
+    // The first row uses every read except the seek that names the intent's head.
+    let probe = |s: &S, next| {
+        let store = s.f.machine().store().clone();
+        let command = s.collection(anchor, None, 2);
+        async move {
+            store
+                .read(BUDGET, move |view| {
+                    let page = row::scan_collection(view, &command)?;
+                    assert_eq!(page.next, Some(Key::Int64(next)));
+                    assert!(page.has_deletes());
+                    view.copy_output(b"")
+                })
+                .await
+                .unwrap();
+        }
+    };
+    probe(&s, 2).await;
+    // One more old version leaves too few reads to finish the first row.
+    s.tamper(move |tx| add_version(tx, &logical, 4)).await;
+    probe(&s, 1).await;
+}
+
+#[tokio::test]
+async fn vs16_collection_resumes_vectors_on_the_exact_head_only() {
+    let mut s = S::new().await;
+    put(&mut s, 2, 10, None, Some(1)).await;
+    put(&mut s, 2, 11, Some(10), Some(2)).await;
+    let vector_after = Some(CollectionVectorCursor { column: PLAIN, at: u64::MAX });
+    for (key, expected) in [(2, collected(1, 0, 0, None)), (1, collected(1, 1, 1, None))] {
+        let mut command = s.collection(11, Some(Key::Int64(key)), 1);
+        command.vector_after = vector_after;
+        assert_eq!(
+            s.f.submit(ParticipantCommand::CollectVersions(command)).await,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn vs16_collection_wide_bookmark_excludes_reclaimed_heads() {
+    let mut s = S::new().await;
+    put(&mut s, 1, 10, None, None).await;
+    let delete = s.write(1, Some(10), None, Vec::new());
+    assert_eq!(s.direct(11, delete).await, applied(11));
+    let mut write = s.write(2, None, Some(serde_json::json!({"id": 2})), Vec::new());
+    write.key = MvccKey::Row {
+        table_id: s.f.table,
+        primary_key: Key::Utf8("z".repeat(61 << 10)),
+    };
+    assert_eq!(s.direct(12, write).await, applied(12));
+    assert!(matches!(
+        s.collect(12, None, 1).await,
+        ParticipantReply::VersionsCollectedWide { rows: 1, advance: 0, versions: 2, .. }
+    ));
 }
 
 #[tokio::test]
