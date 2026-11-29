@@ -26,11 +26,16 @@ pub struct RetryOptions {
 
 mod process;
 pub(super) mod relay;
+#[cfg(test)]
+pub(crate) use process::CatalogRanges;
 pub use process::{retry_command, run_command};
 
 pub(crate) mod provider;
 
-use super::ports::{EmbedLeaderClient, EmbeddingProvider, SearchControl, SearchFuture, VoterAddr};
+use super::ports::{
+    EmbedCall, EmbedLeaderClient, EmbeddingProvider, SearchControl, SearchFuture, VoterAddr,
+};
+use super::query_embed::ModelRegistry;
 use crate::{
     oltp::mvcc::{MvccKey, store::compare_keys},
     oltp_replication::{
@@ -77,7 +82,9 @@ impl Default for Config {
 
 /// WIRE supplies range discovery from current Catalog routes and Control placement.
 pub(crate) trait RangeSource: Send + Sync {
-    fn ranges(&self) -> SearchFuture<'_, Vec<Range>>;
+    fn ranges(&self) -> SearchFuture<'_, Arc<[Range]>>;
+
+    fn placement_changed(&self) {}
 }
 
 pub(crate) struct Range {
@@ -88,7 +95,7 @@ pub(crate) struct Range {
 
 pub(crate) struct Ports {
     pub ranges: Arc<dyn RangeSource>,
-    pub control: Arc<dyn SearchControl>,
+    models: Arc<ModelRegistry>,
     pub leaders: Arc<dyn EmbedLeaderClient>,
     pub provider: Arc<dyn EmbeddingProvider>,
     scheduler: Arc<Scheduler>,
@@ -103,7 +110,7 @@ impl Ports {
     ) -> Self {
         Self {
             ranges,
-            control,
+            models: Arc::new(ModelRegistry::new(control)),
             leaders,
             provider,
             scheduler: Arc::new(Scheduler::default()),
@@ -135,7 +142,13 @@ pub(crate) async fn run(config: Config, ports: Ports) -> Result<(), ProtocolErro
 }
 
 async fn sweep(config: &Config, ports: &Ports, scheduler: &Scheduler) -> Result<(), ProtocolError> {
-    let models = time::timeout(RPC_DEADLINE, ports.control.models())
+    let ranges = time::timeout(RPC_DEADLINE, ports.ranges.ranges())
+        .await
+        .map_err(|_| unavailable())??;
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let models = time::timeout(RPC_DEADLINE, ports.models.models())
         .await
         .map_err(|_| unavailable())??;
     let models: BTreeMap<_, _> = models
@@ -146,11 +159,11 @@ async fn sweep(config: &Config, ports: &Ports, scheduler: &Scheduler) -> Result<
         .models
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|model, pace| pace.in_flight != 0 || models.contains_key(model.as_str()));
-    let ranges = time::timeout(RPC_DEADLINE, ports.ranges.ranges())
-        .await
-        .map_err(|_| unavailable())??;
-    let jobs = (0..config.parallel_calls_per_model).flat_map(|lane| {
+        .retain(|model, pace| pace.busy() || models.contains_key(model.as_str()));
+    // Keep one slot for query text. A one-slot configuration can still
+    // make progress on one row call and one query.
+    let row_slots = config.parallel_calls_per_model.saturating_sub(1).max(1);
+    let jobs = (0..row_slots).flat_map(|lane| {
         let models = &models;
         ranges.iter().flat_map(move |range| {
             range.columns.iter().filter_map(move |(column, name)| {
@@ -168,7 +181,7 @@ async fn sweep(config: &Config, ports: &Ports, scheduler: &Scheduler) -> Result<
                 column,
                 name,
                 model,
-                config.parallel_calls_per_model,
+                row_slots,
             )
         })
         .buffer_unordered(config.parallel_ranges)
@@ -211,10 +224,28 @@ async fn process_column(
         max_items: max_items as u16,
         lease_ms: LEASE.as_millis() as u32,
     };
-    let Ok(Ok(LeaseReply::Items { mut items, .. })) =
-        time::timeout(RPC_DEADLINE, ports.leaders.lease(&range.leader, request)).await
-    else {
-        return;
+    let mut items = match time::timeout(
+        RPC_DEADLINE,
+        ports.leaders.lease(&range.leader, request),
+    )
+    .await
+    {
+        Ok(Ok(LeaseReply::Items { items, .. })) => items,
+        Ok(Ok(LeaseReply::NotLeader { .. } | LeaseReply::StaleRoute { .. })) => {
+            ports.ranges.placement_changed();
+            return;
+        }
+        Ok(Err(error))
+            if matches!(error.code, ErrorCode::SearchUnavailable | ErrorCode::StorageUnavailable) =>
+        {
+            ports.ranges.placement_changed();
+            return;
+        }
+        Err(_) => {
+            ports.ranges.placement_changed();
+            return;
+        }
+        _ => return,
     };
     if items.len() > max_items {
         return;
@@ -268,7 +299,7 @@ async fn process_batch(
         let text: Vec<_> = batch.iter().map(|item| item.text.as_str()).collect();
         let result = time::timeout_at(
             deadline.min(started + PROVIDER_DEADLINE),
-            ports.provider.embed(model, &text),
+            ports.provider.embed(model, &text, EmbedCall::Rows),
         )
         .await;
         match result {
@@ -434,28 +465,69 @@ impl Scheduler {
         limit: usize,
         deadline: Instant,
     ) -> Option<CallSlot<'a>> {
+        self.admit(name, CallKind::Row, limit, deadline).await
+    }
+
+    async fn reserve_query<'a>(
+        &'a self,
+        name: &'a str,
+        deadline: Instant,
+    ) -> Option<CallSlot<'a>> {
+        self.admit(name, CallKind::Query, 1, deadline).await
+    }
+
+    async fn admit<'a>(
+        &'a self,
+        name: &'a str,
+        kind: CallKind,
+        limit: usize,
+        deadline: Instant,
+    ) -> Option<CallSlot<'a>> {
+        let mut waiter = Admission {
+            scheduler: self,
+            name,
+            kind,
+            id: Arc::new(()),
+            queued: true,
+        };
+        {
+            let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+            models
+                .entry(name.to_owned())
+                .or_insert_with(|| Pace::new(time::now()))
+                .lane(kind)
+                .waiting
+                .push_back(waiter.id.clone());
+        }
         loop {
             let wake = self.wake.notified();
             let until = {
                 let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
                 let now = time::now();
-                let pace = models
-                    .entry(name.to_owned())
-                    .or_insert_with(|| Pace::new(now));
+                let pace = models.get_mut(name)?;
                 if now >= deadline || now < pace.reopen {
                     return None;
                 }
-                if pace.leasing || pace.in_flight >= limit {
+                let next = pace.next;
+                let lane = pace.lane(kind);
+                let first = lane
+                    .waiting
+                    .front()
+                    .is_some_and(|first| Arc::ptr_eq(first, &waiter.id));
+                if !first || lane.starting || lane.in_flight >= limit {
                     deadline
-                } else if pace.next > now {
-                    pace.next.min(deadline)
+                } else if kind == CallKind::Row && next > now {
+                    next.min(deadline)
                 } else {
-                    pace.leasing = true;
-                    pace.in_flight += 1;
+                    lane.waiting.pop_front();
+                    waiter.queued = false;
+                    lane.starting = true;
+                    lane.in_flight += 1;
                     return Some(CallSlot {
                         scheduler: self,
                         name,
-                        leasing: true,
+                        kind,
+                        starting: true,
                     });
                 }
             };
@@ -464,12 +536,44 @@ impl Scheduler {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Row,
+    Query,
+}
+
+struct Admission<'a> {
+    scheduler: &'a Scheduler,
+    name: &'a str,
+    kind: CallKind,
+    id: Arc<()>,
+    queued: bool,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if self.queued {
+            let mut models = self.scheduler.models.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pace) = models.get_mut(self.name) {
+                pace.lane(self.kind).waiting.retain(|other| !Arc::ptr_eq(other, &self.id));
+            }
+            self.scheduler.wake.notify_waiters();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lane {
+    waiting: VecDeque<Arc<()>>,
+    in_flight: usize,
+    starting: bool,
+}
+
 struct Pace {
     next: Instant,
     reopen: Instant,
     failures: u32,
-    in_flight: usize,
-    leasing: bool,
+    lanes: [Lane; 2],
 }
 
 impl Pace {
@@ -478,16 +582,24 @@ impl Pace {
             next: now,
             reopen: now,
             failures: 0,
-            in_flight: 0,
-            leasing: false,
+            lanes: Default::default(),
         }
+    }
+
+    fn lane(&mut self, kind: CallKind) -> &mut Lane {
+        &mut self.lanes[kind as usize]
+    }
+
+    fn busy(&self) -> bool {
+        self.lanes.iter().any(|lane| lane.in_flight != 0 || !lane.waiting.is_empty())
     }
 }
 
 struct CallSlot<'a> {
     scheduler: &'a Scheduler,
     name: &'a str,
-    leasing: bool,
+    kind: CallKind,
+    starting: bool,
 }
 
 impl CallSlot<'_> {
@@ -505,15 +617,20 @@ impl CallSlot<'_> {
                 if now >= deadline || now < pace.reopen {
                     return None;
                 }
-                if pace.leasing && !self.leasing {
+                // A query can take the next rate-limited start while a row
+                // slot is waiting on a lease or waiting to send another batch.
+                if self.kind == CallKind::Row
+                    && (pace.lane(CallKind::Query).starting
+                        || (pace.lane(CallKind::Row).starting && !self.starting))
+                {
                     deadline
                 } else if pace.next > now {
                     pace.next.min(deadline)
                 } else {
                     pace.next =
                         now + Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(max_rps)));
-                    pace.leasing = false;
-                    self.leasing = false;
+                    pace.lane(self.kind).starting = false;
+                    self.starting = false;
                     self.scheduler.wake.notify_waiters();
                     return Some(now);
                 }
@@ -551,9 +668,10 @@ impl Drop for CallSlot<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(pace) = models.get_mut(self.name) {
-            pace.in_flight -= 1;
-            if self.leasing {
-                pace.leasing = false;
+            let lane = pace.lane(self.kind);
+            lane.in_flight -= 1;
+            if self.starting {
+                lane.starting = false;
             }
             self.scheduler.wake.notify_waiters();
         }

@@ -89,19 +89,18 @@ async fn process_range(
 
 struct NoRanges;
 impl RangeSource for NoRanges {
-    fn ranges(&self) -> SearchFuture<'_, Vec<Range>> {
-        Box::pin(async { Ok(Vec::new()) })
+    fn ranges(&self) -> SearchFuture<'_, Arc<[Range]>> {
+        Box::pin(async { Ok(Arc::from([])) })
     }
 }
 
 fn ports(leaders: &Arc<FakeEmbedLeader>, provider: &Arc<FakeProvider>) -> Ports {
-    Ports {
-        scheduler: Arc::new(Scheduler::default()),
-        control: Arc::new(FakeControl::default()),
-        ranges: Arc::new(NoRanges),
-        leaders: leaders.clone(),
-        provider: provider.clone(),
-    }
+    Ports::new(
+        Arc::new(NoRanges),
+        Arc::new(FakeControl::default()),
+        leaders.clone(),
+        provider.clone(),
+    )
 }
 
 #[tokio::test]
@@ -469,6 +468,7 @@ impl EmbeddingProvider for GatedProvider {
         &'a self,
         _model: &'a EmbedModel,
         texts: &'a [&'a str],
+        _call: EmbedCall,
     ) -> SearchFuture<'a, Vec<Vec<f32>>> {
         Box::pin(async move {
             self.starts.lock().unwrap().push(time::now());
@@ -634,4 +634,24 @@ async fn vs13_breaker_expands_until_a_new_probe_succeeds() {
     drop(retry);
     time::sleep(Duration::from_secs(2)).await;
     assert!(scheduler.reserve("m", 2, deadline).await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs12_model_admission_is_fifo_and_cancelled_waiters_leave_the_queue() {
+    let scheduler = Scheduler::default();
+    let deadline = time::now() + Duration::from_secs(5);
+    let holder = scheduler.reserve("m", 1, deadline).await.unwrap();
+    let mut cancelled = Box::pin(scheduler.reserve("m", 1, deadline));
+    let mut first = Box::pin(scheduler.reserve("m", 1, deadline));
+    let mut last = Box::pin(scheduler.reserve("m", 1, deadline));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut last).is_pending());
+    drop(cancelled);
+    drop(holder);
+    assert!(futures_util::poll!(&mut last).is_pending());
+    let admitted = first.await.unwrap();
+    assert!(futures_util::poll!(&mut last).is_pending());
+    drop(admitted);
+    assert!(last.await.is_some());
 }

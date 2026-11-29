@@ -9,6 +9,7 @@ use crate::{
     },
     oltp_runtime::search::ports::{SearchEndpoint, WorkerClient},
 };
+use nabedra_rt::time::{self, Instant};
 
 /// Calls search workers through their endpoint on the Control group.
 pub(crate) struct SearchQueryClient {
@@ -28,12 +29,37 @@ impl SearchQueryClient {
         vectors: Bytes,
         max_reply_bytes: usize,
     ) -> Result<(SearchAnswer, Bytes), ProtocolError> {
-        let name = method.name();
+        let request = request_header(self.client.next_call(), method);
+        self.send(receiver, request, vectors, max_reply_bytes).await
+    }
+
+    pub(in crate::oltp_runtime) async fn request_until(
+        &self,
+        receiver: WorkerIdentity,
+        method: SearchMethod,
+        vectors: Bytes,
+        max_reply_bytes: usize,
+        deadline: Instant,
+    ) -> Result<(SearchAnswer, Bytes), ProtocolError> {
+        let mut request = request_header(self.client.next_call(), method);
+        request.deadline_ms = remaining_ms(deadline).ok_or_else(deadline_elapsed)?;
+        time::timeout_at(deadline, self.send(receiver, request, vectors, max_reply_bytes))
+            .await
+            .map_err(|_| deadline_elapsed())?
+    }
+
+    async fn send(
+        &self,
+        receiver: WorkerIdentity,
+        request: SearchHeader,
+        vectors: Bytes,
+        max_reply_bytes: usize,
+    ) -> Result<(SearchAnswer, Bytes), ProtocolError> {
+        let name = request.method.name();
         let client = &self.client;
         round_trip(
             &client.shared,
-            client.next_call(),
-            method,
+            request,
             vectors,
             async |purpose, header, sections| {
                 let reply = client
@@ -50,10 +76,9 @@ impl SearchQueryClient {
                     .await
                     .map_err(|error| match error {
                         RequestError::Protocol(refusal)
-                            if matches!(
-                                refusal.code,
-                                ErrorCode::ValidationError | ErrorCode::Unauthorized
-                            ) =>
+                            if refusal.code == ErrorCode::Unauthorized
+                                || (refusal.code == ErrorCode::ValidationError
+                                    && name != MethodName::QueryEmbed) =>
                         {
                             stale_receiver()
                         }
@@ -78,6 +103,30 @@ impl SearchQueryClient {
         }
         Ok(WorkerIdentity::from(&worker.enrollment))
     }
+}
+
+fn remaining_ms(deadline: Instant) -> Option<u32> {
+    let remaining = deadline.saturating_duration_since(time::now()).as_millis();
+    (remaining != 0).then(|| u32::try_from(remaining).unwrap_or(u32::MAX))
+}
+
+fn deadline_elapsed() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::SearchUnavailable,
+        "query embedding deadline elapsed",
+        Outcome::NotApplied,
+    )
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn vs12_query_embed_uses_the_time_left_on_the_query() {
+    use time::Duration;
+    let deadline = time::now() + Duration::from_millis(2000);
+    time::sleep(Duration::from_millis(1750)).await;
+    assert_eq!(remaining_ms(deadline), Some(250));
+    time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(remaining_ms(deadline), None);
 }
 
 fn stale_receiver() -> ProtocolError {

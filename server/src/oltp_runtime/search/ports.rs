@@ -25,6 +25,7 @@ use crate::{
     protocol::{Key, ProtocolError},
 };
 use bytes::Bytes;
+use nabedra_rt::time::Instant;
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
@@ -143,17 +144,25 @@ pub(crate) struct SetVectorCall {
     pub source_version: CommitTs,
     pub value: VectorValue,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum EmbedCall {
+    Rows,
+    Query { deadline: Instant },
+}
+
 /// Provider errors use ValidationError for explicitly refused input and
-/// LimitExceeded for a request refusal that may be input-dependent. Other
+/// LimitExceeded for a batch refusal that may be input-dependent. Other
 /// errors indicate a provider or configuration problem.
 pub(crate) trait EmbeddingProvider: Send + Sync {
     fn embed<'a>(
         &'a self,
         model: &'a EmbedModel,
         texts: &'a [&'a str],
+        call: EmbedCall,
     ) -> SearchFuture<'a, Vec<Vec<f32>>>;
 }
-/// I uses; K implements (`query_embed.rs`); `testkit::FakeQueryEmbedder`.
+/// A missing model returns NotFound so the ranker can refresh the descriptor.
+/// Refused text returns ValidationError.
 pub(crate) trait QueryEmbedder: Send + Sync {
     fn embed_query<'a>(
         &'a self,
@@ -161,5 +170,6 @@ pub(crate) trait QueryEmbedder: Send + Sync {
         column: ColumnId,
         model: &'a str,
         text: &'a str,
+        deadline: Instant,
     ) -> SearchFuture<'a, Arc<[f32]>>;
 }

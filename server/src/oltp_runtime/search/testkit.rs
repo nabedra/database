@@ -1163,6 +1163,7 @@ impl EmbeddingProvider for FakeProvider {
         &'a self,
         model: &'a EmbedModel,
         texts: &'a [&'a str],
+        _call: EmbedCall,
     ) -> SearchFuture<'a, Vec<Vec<f32>>> {
         Box::pin(async move {
             let texts = texts.iter().map(|text| text.to_string()).collect();
@@ -1183,6 +1184,7 @@ impl QueryEmbedder for FakeQueryEmbedder {
         column: ColumnId,
         model: &'a str,
         text: &'a str,
+        _deadline: nabedra_rt::time::Instant,
     ) -> SearchFuture<'a, Arc<[f32]>> {
         Box::pin(async move {
             self.embed
@@ -1204,7 +1206,10 @@ async fn vs00_fakes_answer_their_script_then_unsupported() {
     assert_eq!(control.assignment.calls(), vec![table, table]);
     let embedder = FakeQueryEmbedder::default();
     embedder.embed.push(Ok(Arc::from(vec![1.0f32, 0.0])));
-    let vector = embedder.embed_query(table, 1, "m", "hello").await.unwrap();
+    let vector = embedder
+        .embed_query(table, 1, "m", "hello", nabedra_rt::time::now())
+        .await
+        .unwrap();
     assert_eq!(&vector[..], &[1.0, 0.0]);
     assert_eq!(
         embedder.embed.calls(),

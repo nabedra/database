@@ -1,7 +1,7 @@
 //! OpenAI-compatible embedding egress. Resolve once, authorize every address,
 //! and dial those addresses with the original host as the HTTP and TLS name.
 
-use super::super::ports::{EmbeddingProvider, SearchFuture};
+use super::super::ports::{EmbedCall, EmbeddingProvider, SearchFuture};
 use crate::{
     oltp_replication::search_rpc::EmbedModel,
     protocol::{ErrorCode, Outcome, ProtocolError},
@@ -96,6 +96,7 @@ impl HttpProvider {
         &self,
         model: &EmbedModel,
         texts: &[&str],
+        query: bool,
     ) -> Result<Vec<Vec<f32>>, ProtocolError> {
         let (items, dimension) = input_size(model, texts)?;
         let url = model.endpoint.as_str();
@@ -164,9 +165,9 @@ impl HttpProvider {
                 .connect(server_name, stream)
                 .await
                 .map_err(|_| unavailable("embedding provider TLS failed"))?;
-            exchange(stream, request, max_reply).await?
+            exchange(stream, request, max_reply, query).await?
         } else {
-            exchange(stream, request, max_reply).await?
+            exchange(stream, request, max_reply, query).await?
         };
         decode_reply(&body, items, dimension)
     }
@@ -177,9 +178,18 @@ impl EmbeddingProvider for HttpProvider {
         &'a self,
         model: &'a EmbedModel,
         texts: &'a [&'a str],
+        call: EmbedCall,
     ) -> SearchFuture<'a, Vec<Vec<f32>>> {
         Box::pin(async move {
-            time::timeout(self.config.timeout, self.attempt(model, texts))
+            let provider_deadline = time::now() + self.config.timeout;
+            let deadline = match call {
+                EmbedCall::Rows => provider_deadline,
+                EmbedCall::Query { deadline } => provider_deadline.min(deadline),
+            };
+            time::timeout_at(
+                deadline,
+                self.attempt(model, texts, matches!(call, EmbedCall::Query { .. })),
+            )
                 .await
                 .map_err(|_| unavailable("embedding provider deadline exceeded"))?
         })
@@ -277,6 +287,7 @@ async fn exchange(
     stream: impl Stream,
     request: Request<Full<Bytes>>,
     max_reply: usize,
+    query: bool,
 ) -> Result<Bytes, ProtocolError> {
     let (mut sender, connection) = http1::Builder::new()
         .max_buf_size(MAX_HTTP_HEADERS)
@@ -295,6 +306,16 @@ async fn exchange(
             }
             StatusCode::TOO_MANY_REQUESTS => {
                 return Err(unavailable("embedding provider rate limited the request"));
+            }
+            status if query
+                && status.is_client_error()
+                && !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::ValidationError,
+                    "embedding provider refused the query text",
+                    Outcome::NotApplied,
+                ));
             }
             StatusCode::BAD_REQUEST
             | StatusCode::UNPROCESSABLE_ENTITY

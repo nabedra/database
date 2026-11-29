@@ -1555,7 +1555,6 @@ async fn vs06_embedder_model_mismatch_refreshes_the_descriptor_once() {
         max_rps: 1,
         allow_hosts: Vec::new(),
     };
-    registry.models.push(Ok(vec![model.clone()]));
     registry.models.push(Ok(vec![model]));
     provider.embed.push(Ok(vec![vec![1.0; 3]]));
     Arc::get_mut(&mut world.ranker).unwrap().ports.embedder =
@@ -1565,7 +1564,7 @@ async fn vs06_embedder_model_mismatch_refreshes_the_descriptor_once() {
         "m2".to_owned();
     world.call("query.rank", simple("e", "dot", json!("question"), 5)).await.unwrap();
     assert_eq!(*world.control.reads.lock().unwrap(), 2);
-    assert_eq!(registry.models.calls().len(), 2);
+    assert_eq!(registry.models.calls().len(), 1);
     assert_eq!(provider.embed.calls().len(), 1);
 }
 

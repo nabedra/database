@@ -1,5 +1,5 @@
 //! The gateway's single-vector provider call terminates in the Embedder.
-use super::{Scheduler, unavailable, valid_vectors};
+use super::{ModelRegistry, Scheduler, unavailable, valid_vectors};
 use crate::{
     oltp::pool::{ByteClass, ChargedBytes, WorkerSharedResources},
     oltp_replication::{
@@ -13,7 +13,7 @@ use crate::{
         },
         types::GroupIdentity,
     },
-    oltp_runtime::search::ports::{EmbeddingProvider, SearchControl},
+    oltp_runtime::search::ports::{EmbedCall, EmbeddingProvider},
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
 use nabedra_rt::time::{self, Duration};
@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 pub(in crate::oltp_runtime::search) const MAX_REPLY_BYTES: usize = 32 << 10;
 const MAX_BODY_BYTES: u32 = 1 << 20;
+#[cfg(test)]
 const MAX_WAIT: Duration = Duration::from_secs(10);
 
 fn invalid() -> ProtocolError {
@@ -42,32 +43,28 @@ fn unauthorized() -> ProtocolError {
 pub(super) struct Endpoint {
     group: GroupIdentity,
     roles: Arc<dyn RoleCheck>,
-    control: Arc<dyn SearchControl>,
+    models: Arc<ModelRegistry>,
     provider: Arc<dyn EmbeddingProvider>,
     shared: Arc<WorkerSharedResources>,
     scheduler: Arc<Scheduler>,
-    calls_per_model: usize,
 }
 
 impl Endpoint {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         group: GroupIdentity,
         roles: Arc<dyn RoleCheck>,
-        control: Arc<dyn SearchControl>,
+        models: Arc<ModelRegistry>,
         provider: Arc<dyn EmbeddingProvider>,
         shared: Arc<WorkerSharedResources>,
         scheduler: Arc<Scheduler>,
-        calls_per_model: usize,
     ) -> Self {
         Self {
             group,
             roles,
-            control,
+            models,
             provider,
             shared,
             scheduler,
-            calls_per_model,
         }
     }
 
@@ -106,7 +103,7 @@ impl Endpoint {
         query: QueryEmbedRequest,
         deadline: time::Instant,
     ) -> Result<Vec<f32>, ProtocolError> {
-        let models = self.control.models().await?;
+        let models = self.models.models().await?;
         let model = models
             .iter()
             .find(|model| model.name == query.model)
@@ -117,21 +114,32 @@ impl Endpoint {
         }
         let mut slot = self
             .scheduler
-            .reserve(name, self.calls_per_model, deadline)
+            .reserve_query(name, deadline)
             .await
             .ok_or_else(unavailable)?;
         let started = slot
             .start(model.max_rps, deadline)
             .await
             .ok_or_else(unavailable)?;
-        match time::timeout_at(deadline, self.provider.embed(model, &[&query.text])).await {
-            Ok(Ok(mut vectors)) if valid_vectors(model, 1, &vectors) => {
+        match self
+            .provider
+            .embed(model, &[&query.text], EmbedCall::Query { deadline })
+            .await
+        {
+            Ok(mut vectors) if valid_vectors(model, 1, &vectors) => {
                 slot.record(started, true);
                 vectors.pop().ok_or_else(unavailable)
             }
-            Ok(Err(error)) if error.code == ErrorCode::ValidationError => Err(error),
+            Err(mut error)
+                if matches!(error.code, ErrorCode::ValidationError | ErrorCode::LimitExceeded) =>
+            {
+                error.code = ErrorCode::ValidationError;
+                Err(error)
+            }
             _ => {
-                slot.record(started, false);
+                if time::now() < deadline {
+                    slot.record(started, false);
+                }
                 Err(unavailable())
             }
         }
@@ -170,8 +178,11 @@ impl nabedra_transport::Endpoint for Endpoint {
             if sections.section(1).is_some() || sections.section(2).is_some() {
                 return Err(invalid());
             }
+            if request.deadline_ms == 0 {
+                return Err(unavailable());
+            }
             let deadline =
-                time::now() + MAX_WAIT.min(Duration::from_millis(request.deadline_ms.into()));
+                time::now() + Duration::from_millis(u64::from(request.deadline_ms.min(60_000)));
             // A slot enforces the model's rate and concurrency across both
             // query requests and the asynchronous row embedding sweep.
             let values = time::timeout_at(deadline, self.embed(query, deadline))
@@ -266,11 +277,10 @@ mod tests {
             let endpoint = Endpoint::new(
                 group.clone(),
                 Arc::new(FixedRole(role)),
-                Arc::new(FakeControl::default()),
+                Arc::new(ModelRegistry::new(Arc::new(FakeControl::default()))),
                 Arc::new(FakeProvider::default()),
                 shared.clone(),
                 Arc::new(Scheduler::default()),
-                1,
             );
             async move {
                 let bytes = serde_json::to_vec(&header).unwrap();
@@ -370,11 +380,10 @@ mod tests {
         let endpoint = Endpoint::new(
             group,
             Arc::new(FixedRole(Some(CallerRole::Api(Text::try_from("db").unwrap())))),
-            control.clone(),
+            Arc::new(ModelRegistry::new(control.clone())),
             provider.clone(),
             shared,
             scheduler.clone(),
-            1,
         );
         let model = super::super::tests::model("m");
         let name = model.name.clone();
@@ -389,7 +398,10 @@ mod tests {
             model: name,
             text: "x".repeat(1 << 20),
         };
-        assert!(endpoint.embed(query, deadline).await.is_err());
+        assert_eq!(
+            endpoint.embed(query, deadline).await.unwrap_err().code,
+            ErrorCode::ValidationError
+        );
         assert!(
             scheduler.reserve("m", 1, deadline).await.is_some(),
             "one caller's refused query text stopped the row sweep for this model"
@@ -417,11 +429,10 @@ mod tests {
         let endpoint = Endpoint::new(
             group,
             Arc::new(FixedRole(Some(CallerRole::Worker))),
-            control.clone(),
+            Arc::new(ModelRegistry::new(control.clone())),
             provider.clone(),
             shared,
             scheduler.clone(),
-            1,
         );
         let model = super::super::tests::model("m");
         let query = QueryEmbedRequest {
@@ -441,20 +452,88 @@ mod tests {
         assert!(provider.embed.calls().is_empty());
 
         control.models.push(Ok(vec![model]));
+        time::sleep(Duration::from_secs(5)).await;
+        let deadline = time::now() + MAX_WAIT;
         provider.embed.push(Ok(vec![vec![1.0, 0.0]]));
-        let admitted_row = scheduler.reserve("m", 1, deadline).await.unwrap();
+        let admitted_query = scheduler.reserve_query("m", deadline).await.unwrap();
         let waiting = endpoint.embed(query, deadline);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         assert!(
             provider.embed.calls().is_empty(),
-            "the row occupies the model's only slot"
+            "the first query occupies the model's dedicated query slot"
         );
-        drop(admitted_row);
+        drop(admitted_query);
         assert_eq!(waiting.await.unwrap(), vec![1.0, 0.0]);
         assert_eq!(
             provider.embed.calls(),
             vec![("m".to_owned(), vec!["question".to_owned()])]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vs12_query_finishes_during_a_rate_limited_backfill() {
+        use crate::oltp_runtime::search::ports::SearchFuture;
+
+        struct BackfillProvider;
+        impl EmbeddingProvider for BackfillProvider {
+            fn embed<'a>(
+                &'a self,
+                _: &'a crate::oltp_replication::search_rpc::EmbedModel,
+                _: &'a [&'a str],
+                call: EmbedCall,
+            ) -> SearchFuture<'a, Vec<Vec<f32>>> {
+                match call {
+                    EmbedCall::Rows => Box::pin(std::future::pending()),
+                    EmbedCall::Query { .. } => Box::pin(async { Ok(vec![vec![1.0, 0.0]]) }),
+                }
+            }
+        }
+
+        let control = Arc::new(FakeControl::default());
+        let mut model = super::super::tests::model("m");
+        model.max_rps = 1;
+        control.models.push(Ok(vec![model.clone()]));
+        let provider = Arc::new(BackfillProvider);
+        let scheduler = Arc::new(Scheduler::default());
+        let endpoint = Endpoint::new(
+            GroupIdentity {
+                cluster_id: Uuid::from_u128(1),
+                database: Text::try_from("db").unwrap(),
+                group_id: Uuid::from_u128(2),
+                kind: GroupKind::Control,
+                group_format_version: 1,
+            },
+            Arc::new(FixedRole(Some(CallerRole::Worker))),
+            Arc::new(ModelRegistry::new(control)),
+            provider.clone(),
+            WorkerSharedResources::new(
+                1,
+                WorkerResources::default(),
+                SharedResourceConfig::default(),
+            )
+            .unwrap(),
+            scheduler.clone(),
+        );
+        let now = time::now();
+        let row_deadline = now + MAX_WAIT;
+        let mut row = scheduler.reserve("m", 1, row_deadline).await.unwrap();
+        row.start(model.max_rps, row_deadline).await.unwrap();
+        let batch = provider.embed(&model, &["backfill text"], EmbedCall::Rows);
+        tokio::pin!(batch);
+        assert!(futures_util::poll!(&mut batch).is_pending());
+        let mut queued = Box::pin(scheduler.reserve("m", 1, row_deadline));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+
+        let deadline = now + Duration::from_millis(1500);
+        let query = QueryEmbedRequest { model: model.name.clone(), text: "question".into() };
+        assert_eq!(
+            time::timeout_at(deadline, endpoint.embed(query, deadline)).await.unwrap().unwrap(),
+            [1.0, 0.0]
+        );
+        assert_eq!(time::now() - now, Duration::from_secs(1));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        drop(row);
+        assert!(queued.await.is_some());
     }
 }

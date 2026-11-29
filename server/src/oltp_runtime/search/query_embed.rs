@@ -1,10 +1,10 @@
 //! Query embedding through the embedder, with a byte-bounded LRU.
-use super::ports::{EmbeddingProvider, QueryEmbedder, SearchControl, SearchFuture};
+use super::ports::{EmbedCall, EmbeddingProvider, QueryEmbedder, SearchControl, SearchFuture};
 use crate::{
-    oltp_replication::types::ColumnId,
+    oltp_replication::{search_rpc::EmbedModel, types::ColumnId},
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
-use nabedra_rt::time::{self, Duration};
+use nabedra_rt::time::{self, Duration, Instant};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -12,11 +12,54 @@ use std::{
 };
 use uuid::Uuid;
 
-const DEADLINE: Duration = Duration::from_secs(10);
+const REGISTRY_TTL: Duration = Duration::from_secs(5);
 type Key = (String, [u8; 32]);
 
-pub(crate) struct CachedQueryEmbedder {
+pub(super) struct RegistryCache<T>(tokio::sync::Mutex<Option<(Instant, Arc<[T]>)>>);
+
+impl<T> Default for RegistryCache<T> {
+    fn default() -> Self {
+        Self(tokio::sync::Mutex::new(None))
+    }
+}
+
+impl<T> RegistryCache<T> {
+    pub(super) async fn get(
+        &self,
+        read: impl Future<Output = Result<Vec<T>, ProtocolError>>,
+    ) -> Result<Arc<[T]>, ProtocolError> {
+        let mut cached = self.0.lock().await;
+        if let Some((expires, values)) = cached.as_ref()
+            && time::now() < *expires
+        {
+            return Ok(values.clone());
+        }
+        let values: Arc<[_]> = read.await?.into();
+        *cached = Some((time::now() + REGISTRY_TTL, values.clone()));
+        Ok(values)
+    }
+}
+
+pub(super) struct ModelRegistry {
     control: Arc<dyn SearchControl>,
+    cache: RegistryCache<EmbedModel>,
+}
+
+impl ModelRegistry {
+    pub(super) fn new(control: Arc<dyn SearchControl>) -> Self {
+        Self {
+            control,
+            cache: RegistryCache::default(),
+        }
+    }
+
+    pub(super) async fn models(&self) -> Result<Arc<[EmbedModel]>, ProtocolError> {
+        self.cache.get(self.control.models()).await
+    }
+}
+
+pub(crate) struct CachedQueryEmbedder {
+    registry: ModelRegistry,
     provider: Arc<dyn EmbeddingProvider>,
     cache: Mutex<Cache>,
 }
@@ -29,7 +72,7 @@ impl CachedQueryEmbedder {
         bytes: usize,
     ) -> Self {
         Self {
-            control,
+            registry: ModelRegistry::new(control),
             provider,
             cache: Mutex::new(Cache::new(bytes)),
         }
@@ -43,9 +86,13 @@ impl QueryEmbedder for CachedQueryEmbedder {
         _column: ColumnId,
         model: &'a str,
         text: &'a str,
+        deadline: Instant,
     ) -> SearchFuture<'a, Arc<[f32]>> {
         Box::pin(async move {
-            if model.len() > 128 || text.len() > super::embedder::provider::MAX_TEXT_BYTES {
+            if time::now() >= deadline
+                || model.len() > 128
+                || text.len() > super::embedder::provider::MAX_TEXT_BYTES
+            {
                 return Err(unavailable());
             }
             let key = (model.to_owned(), Sha256::digest(text.as_bytes()).into());
@@ -57,17 +104,24 @@ impl QueryEmbedder for CachedQueryEmbedder {
             {
                 return Ok(value);
             }
-            let value = time::timeout(DEADLINE, async {
-                let models = self.control.models().await.map_err(|_| unavailable())?;
+            let value = time::timeout_at(deadline, async {
+                let models = self.registry.models().await.map_err(|_| unavailable())?;
                 let model = models
                     .iter()
                     .find(|item| item.name.as_str() == model)
                     .ok_or_else(|| ProtocolError::new(
-                        ErrorCode::ValidationError,
+                        ErrorCode::NotFound,
                         "the column's embedding model is not registered",
                         Outcome::NotApplied,
                     ))?;
-                let mut vectors = self.provider.embed(model, &[text]).await.map_err(|_| unavailable())?;
+                let mut vectors = self
+                    .provider
+                    .embed(model, &[text], EmbedCall::Query { deadline })
+                    .await
+                    .map_err(|error| match error.code {
+                        ErrorCode::ValidationError => error,
+                        _ => unavailable(),
+                    })?;
                 if !super::embedder::valid_vectors(model, 1, &vectors)
                     || !(1..=4096).contains(&model.dim)
                 {
@@ -199,7 +253,7 @@ fn unavailable() -> ProtocolError {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn vs12_query_cache_keys_model_and_text_and_recovers_from_provider_errors() {
         use crate::oltp_replication::{search_rpc::EmbedModel, types::Text};
         use crate::oltp_runtime::search::testkit::{FakeControl, FakeProvider};
@@ -214,12 +268,14 @@ mod tests {
             allow_hosts: Vec::new(),
         };
         let control = Arc::new(FakeControl::default());
-        for _ in 0..4 {
+        for _ in 0..2 {
             control.models.push(Ok(vec![model("a"), model("b")]));
         }
         let provider = Arc::new(FakeProvider::default());
-        let service = CachedQueryEmbedder::new(control, provider.clone(), 1024);
-        let query = |model, text| service.embed_query(Uuid::nil(), 1, model, text);
+        let service = CachedQueryEmbedder::new(control.clone(), provider.clone(), 1024);
+        let query = |model, text| {
+            service.embed_query(Uuid::nil(), 1, model, text, time::now() + REGISTRY_TTL)
+        };
         provider.embed.push(Err(unavailable()));
         assert_eq!(
             query("a", "first").await.unwrap_err().code,
@@ -230,9 +286,15 @@ mod tests {
         assert_eq!(&*query("a", "first").await.unwrap(), &[1.0]);
         provider.embed.push(Ok(vec![vec![2.0]]));
         assert_eq!(&*query("b", "first").await.unwrap(), &[2.0]);
+        time::sleep(REGISTRY_TTL - Duration::from_millis(1)).await;
         provider.embed.push(Ok(vec![vec![3.0]]));
         assert_eq!(&*query("a", "second").await.unwrap(), &[3.0]);
         assert_eq!(provider.embed.calls().len(), 4);
+        assert_eq!(control.models.calls().len(), 1);
+        time::sleep(Duration::from_millis(1)).await;
+        provider.embed.push(Ok(vec![vec![4.0]]));
+        assert_eq!(&*query("a", "third").await.unwrap(), &[4.0]);
+        assert_eq!(control.models.calls().len(), 2);
     }
 
     #[test]

@@ -446,12 +446,15 @@ impl Ranker {
                             deadline,
                             self.ports
                                 .embedder
-                                .embed_query(plan.table_id, column.id, model, text),
+                                .embed_query(plan.table_id, column.id, model, text, deadline),
                         )
                         .await
                         .map_err(|_| unavailable("the query embedding did not answer in time"))?
-                        .map_err(|error| match error.code {
-                            ErrorCode::ValidationError => Fail::InvalidRoute(error),
+                        .map_err(|mut error| match error.code {
+                            ErrorCode::NotFound => {
+                                error.code = ErrorCode::ValidationError;
+                                Fail::InvalidRoute(error)
+                            }
                             _ => Fail::Final(error),
                         })?;
                         embedded.insert(cache, vector.clone());

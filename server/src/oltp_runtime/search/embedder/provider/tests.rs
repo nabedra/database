@@ -127,7 +127,7 @@ async fn vs12_provider_answers_batch_in_input_order() {
     let mut fake = FakeProvider::start(StatusCode::OK, valid_reply(), Duration::ZERO).await;
     let provider = HttpProvider::new(fake.config(), RootCertStore::empty()).unwrap();
     let result = provider
-        .embed(&fake.model(), &["one", "two"])
+        .embed(&fake.model(), &["one", "two"], EmbedCall::Rows)
         .await
         .unwrap();
     assert_eq!(result, [vec![1.0, 3.0], vec![2.0, 4.0]]);
@@ -156,9 +156,37 @@ async fn vs13_provider_failures_never_expose_provider_content() {
     ] {
         let mut fake = FakeProvider::start(status, "sensitive body".into(), Duration::ZERO).await;
         let provider = HttpProvider::new(fake.config(), RootCertStore::empty()).unwrap();
-        let error = provider.embed(&fake.model(), &["one"]).await.unwrap_err();
+        let error = provider.embed(&fake.model(), &["one"], EmbedCall::Rows).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::SearchUnavailable);
         assert_eq!(error.message, expected);
+        (&mut fake.observed).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn vs12_a_provider_4xx_refuses_only_the_query_text_except_provider_auth_and_throttling() {
+    for (status, code) in [
+        (400, ErrorCode::ValidationError),
+        (404, ErrorCode::ValidationError),
+        (408, ErrorCode::ValidationError),
+        (413, ErrorCode::ValidationError),
+        (422, ErrorCode::ValidationError),
+        (499, ErrorCode::ValidationError),
+        (401, ErrorCode::SearchUnavailable),
+        (403, ErrorCode::SearchUnavailable),
+        (429, ErrorCode::SearchUnavailable),
+        (500, ErrorCode::SearchUnavailable),
+    ] {
+        let status = StatusCode::from_u16(status).unwrap();
+        let mut fake = FakeProvider::start(status, "sensitive body".into(), Duration::ZERO).await;
+        let provider = HttpProvider::new(fake.config(), RootCertStore::empty()).unwrap();
+        let deadline = time::now() + Duration::from_secs(5);
+        let error = provider
+            .embed(&fake.model(), &["question"], EmbedCall::Query { deadline })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code, "{status}");
+        assert!(!error.message.contains("sensitive body"));
         (&mut fake.observed).await.unwrap();
     }
 }
@@ -172,7 +200,7 @@ async fn vs13_provider_times_out_on_late_and_missing_answers() {
         let provider = HttpProvider::new(config, RootCertStore::empty()).unwrap();
         let error = time::timeout(
             Duration::from_secs(1),
-            provider.embed(&fake.model(), &["one", "two"]),
+            provider.embed(&fake.model(), &["one", "two"], EmbedCall::Rows),
         )
         .await
         .expect("the provider must enforce its deadline")
@@ -191,7 +219,7 @@ async fn vs17_provider_refuses_oversize_reply() {
     .await;
     let provider = HttpProvider::new(fake.config(), RootCertStore::empty()).unwrap();
     let error = provider
-        .embed(&fake.model(), &["one", "two"])
+        .embed(&fake.model(), &["one", "two"], EmbedCall::Rows)
         .await
         .unwrap_err();
     assert_eq!(
@@ -246,19 +274,19 @@ async fn vs17_provider_checks_every_dns_answer_and_dials_the_checked_address() {
     config.credentials.get_mut("test").unwrap().allow_hosts = vec!["TRUSTED.invalid".into()];
     let mut provider = HttpProvider::new(config, RootCertStore::empty()).unwrap();
     provider.resolve = resolve_test;
-    let error = provider.embed(&model, &["one", "two"]).await.unwrap_err();
+    let error = provider.embed(&model, &["one", "two"], EmbedCall::Rows).await.unwrap_err();
     assert_eq!(error.message, "embedding provider host is not allowed");
     model.allow_hosts = vec![Text::try_from("trusted.invalid").unwrap()];
     for resolve in [resolve_mixed as Resolve, resolve_excess] {
         provider.resolve = resolve;
-        let error = provider.embed(&model, &["one", "two"]).await.unwrap_err();
+        let error = provider.embed(&model, &["one", "two"], EmbedCall::Rows).await.unwrap_err();
         assert_eq!(
             error.message,
             "embedding provider resolved to a disallowed address"
         );
     }
     provider.resolve = resolve_test;
-    assert!(provider.embed(&model, &["one", "two"]).await.is_ok());
+    assert!(provider.embed(&model, &["one", "two"], EmbedCall::Rows).await.is_ok());
     let (_, _, host, _) = (&mut fake.observed).await.unwrap();
     assert_eq!(host, format!("trusted.invalid:{}", fake.addr.port()));
 }
@@ -310,7 +338,7 @@ async fn vs17_provider_local_key_rejects_a_control_allowed_host() {
     );
     let mut provider = HttpProvider::new(config, RootCertStore::empty()).unwrap();
     provider.resolve = resolve_redirected;
-    let error = provider.embed(&model, &["a", "b"]).await.unwrap_err();
+    let error = provider.embed(&model, &["a", "b"], EmbedCall::Rows).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::SearchUnavailable);
     assert_eq!(
         error.message,
@@ -347,7 +375,7 @@ async fn vs17_provider_requires_https_for_public_dns_answers() {
     let mut provider = HttpProvider::new(config, RootCertStore::empty()).unwrap();
     provider.resolve = resolve_public;
     let mut model = fake.model();
-    let error = provider.embed(&model, &["a"]).await.unwrap_err();
+    let error = provider.embed(&model, &["a"], EmbedCall::Rows).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::SearchUnavailable);
     assert_eq!(
         error.message,
@@ -355,7 +383,7 @@ async fn vs17_provider_requires_https_for_public_dns_answers() {
     );
 
     model.endpoint = Text::new(format!("https://{}", fake.addr)).unwrap();
-    let error = provider.embed(&model, &["a"]).await.unwrap_err();
+    let error = provider.embed(&model, &["a"], EmbedCall::Rows).await.unwrap_err();
     assert_eq!(
         error.message,
         "embedding provider credentials are unavailable"
@@ -374,14 +402,14 @@ async fn vs17_provider_bounds_text_and_requires_local_credentials() {
     let oversize = "x".repeat(MAX_TEXT_BYTES + 1);
     for input in [&[][..], &["a", "b", "c"][..], &[oversize.as_str()][..]] {
         assert_eq!(
-            provider.embed(&model, input).await.unwrap_err().message,
+            provider.embed(&model, input, EmbedCall::Rows).await.unwrap_err().message,
             "embedding input exceeds its bound"
         );
     }
     for dim in [0, 4097] {
         model.dim = dim;
         assert_eq!(
-            provider.embed(&model, &["a"]).await.unwrap_err().message,
+            provider.embed(&model, &["a"], EmbedCall::Rows).await.unwrap_err().message,
             "embedding input exceeds its bound"
         );
     }
@@ -389,7 +417,7 @@ async fn vs17_provider_bounds_text_and_requires_local_credentials() {
     model.max_batch = 2048;
     assert_eq!(
         provider
-            .embed(&model, &["a"; MAX_BATCH + 1])
+            .embed(&model, &["a"; MAX_BATCH + 1], EmbedCall::Rows)
             .await
             .unwrap_err()
             .message,
@@ -397,7 +425,7 @@ async fn vs17_provider_bounds_text_and_requires_local_credentials() {
     );
     model.credential_ref = Text::try_from("file:/etc/passwd").unwrap();
     assert_eq!(
-        provider.embed(&model, &["a"]).await.unwrap_err().message,
+        provider.embed(&model, &["a"], EmbedCall::Rows).await.unwrap_err().message,
         "embedding provider credentials are unavailable"
     );
 }
@@ -416,7 +444,7 @@ async fn vs17_provider_rejects_endpoints_with_extra_authority_or_uri_data() {
     ] {
         model.endpoint = Text::new(url).unwrap();
         assert_eq!(
-            provider.embed(&model, &["a"]).await.unwrap_err().message,
+            provider.embed(&model, &["a"], EmbedCall::Rows).await.unwrap_err().message,
             "invalid embedding provider endpoint"
         );
     }
