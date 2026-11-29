@@ -247,6 +247,156 @@ async fn vs16_a_search_table_survives_a_native_backup_and_restore_with_its_colum
     target.drain().await.unwrap();
 }
 
+/// Review-C2 (3), C2 follow-up: the group's root binds its `GroupSearch`
+/// frame, so an archive whose frame names other columns than the ones its
+/// group was exported with is refused, though every frame is well formed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs16_the_group_root_binds_the_search_columns() {
+    let path = std::env::temp_dir().join(format!("nabedra-search-root-{}", nabedra_rt::ids::uuid_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let _cleanup = Cleanup(path.clone());
+    let (source, table, group) = search_table(&path).await;
+    assert_eq!(schema(&source, &group).await.columns, vec![dense(2)]);
+    let backup = path.join("search");
+    source.backup_native(&backup, owner(), None).await.unwrap();
+    let shared = source.services.shared.clone();
+    // Writes the archive again, the frame altered or not, and reads it back.
+    let rewrite = |altered: bool| -> Result<(), ProtocolError> {
+        let file = File::open(history_path(&backup)).unwrap();
+        let mut reader = HistoryReader::new(identity_metadata_step, file)?;
+        let mut writer = HistoryWriter::new(identity_metadata_step, Vec::new())?;
+        let mut searched = 0;
+        while let Some(frame) = reader.next(&shared)? {
+            let mut frame = frame.payload()?.clone();
+            if matches!(frame, HistoryFrame::EndArchive { .. }) {
+                break;
+            }
+            if let HistoryFrame::GroupSearch(schema) = &mut frame {
+                searched += 1;
+                if altered {
+                    schema.high += 1;
+                }
+            }
+            writer.write(&frame, &shared)?;
+        }
+        assert_eq!(searched, 1);
+        let (bytes, _) = writer.finish(&shared)?;
+        let mut check = HistoryReader::new(identity_metadata_step, std::io::Cursor::new(bytes))?;
+        while check.next(&shared)?.is_some() {}
+        check.verified().map(|_| ())
+    };
+    rewrite(false).unwrap();
+    assert!(rewrite(true).is_err());
+    source.drain().await.unwrap();
+}
+
+/// L21: a replica of a registered Data range can read a real Status decision
+/// under the same proof action used by the search barrier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs03_a_search_range_replica_can_read_its_status_decision() {
+    use crate::{
+        oltp::mvcc::CanonicalJson,
+        oltp_replication::{
+            authority::{control::ServiceAction, status::RequestKind},
+            service_rpc::StatusProofClient,
+            types::{AbortReason, Digest, Page, ParticipantPlan, ReadTs, RequestBinding, TxnId},
+        },
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "nabedra-search-status-{}",
+        nabedra_rt::ids::uuid_v4()
+    ));
+    let _cleanup = Cleanup(path.clone());
+    let (source, _, group) = search_table(&path).await;
+    let services = &source.services;
+    let status = &services.status;
+    let authority = source
+        .services
+        .resolver
+        .participant(&group)
+        .await
+        .unwrap()
+        .epochs()
+        .await
+        .unwrap()
+        .authority;
+    let request_id = nabedra_rt::ids::uuid_v4();
+    let txn = TxnId {
+        request_id,
+        attempt: 1,
+    };
+    let request = RequestBinding {
+        run_id: authority.run_id,
+        request_id,
+        digest: Digest::from_bytes([3; 32]),
+        accepted_context: Digest::from_bytes([4; 32]),
+    };
+    status
+        .reserve_identity(authority, request_id, request.digest, RequestKind::Mutation)
+        .await
+        .unwrap();
+    let read_ts = ReadTs::new(1).unwrap();
+    let result = CanonicalJson::from_serializable(&services.shared, &(), 1024).unwrap();
+    let draft = status
+        .begin_manifest(authority, txn, request, read_ts, 1, result)
+        .await
+        .unwrap();
+    let plan = ParticipantPlan {
+        group: group.clone(),
+        schema_epoch: 1,
+        routing_epoch: 1,
+        read_ts,
+        write_root: Digest::from_bytes([5; 32]),
+        write_count: 1,
+        page_count: 1,
+    };
+    status
+        .append_manifest_page(
+            authority,
+            txn,
+            0,
+            draft.initial_root,
+            Page::new(vec![plan]).unwrap(),
+        )
+        .await
+        .unwrap();
+    let manifest = status.seal_manifest(authority, txn).await.unwrap();
+    let decision = status
+        .abort(
+            authority,
+            txn,
+            AbortReason::Conflict,
+            ProtocolError::new(ErrorCode::Conflict, "test abort", Outcome::NotApplied),
+        )
+        .await
+        .unwrap();
+
+    let reader = |source_group| {
+        StatusProofClient::new(
+            status.identity().clone(),
+            services.shared.clone(),
+            services.manager.client(),
+            services.control_client.clone(),
+            ServiceAction::ParticipantProof { source_group },
+        )
+        .unwrap()
+    };
+    let read = reader(group.group_id)
+        .decision(txn, manifest)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.statement(), decision.statement());
+    assert!(
+        reader(nabedra_rt::ids::uuid_v4())
+            .decision(txn, manifest)
+            .await
+            .is_err()
+    );
+    source.drain().await.unwrap();
+}
+
 /// C1 duty (review-C2 (5)): queued writes use `PutRow` once table creation
 /// installs and publishes the search fence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

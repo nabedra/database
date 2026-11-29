@@ -1,0 +1,14 @@
+id = "VEC-BUG-barrier-dependency-deadline"
+title = "The search barrier and closer can wait past their deadlines for a dependency"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G02", "VEC-G11"]
+scenarios = ["VS03", "VS04", "VS08"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/handle/search/tests.rs::vs03_vs08_a_stuck_status_or_catalog_read_obeys_the_barrier_deadline"
+seed = "unknown"
+why_not_caught = "Dependency fakes returned success or an error without staying pending."
+invariant_added = "A pending Status or Catalog operation expires at the barrier deadline and closer dependencies share the tick deadline."
+fix_commits = ["03654c5b995c20ddbf362d6b16a9413d9a053cb9"]
+revert_patch_ok = true

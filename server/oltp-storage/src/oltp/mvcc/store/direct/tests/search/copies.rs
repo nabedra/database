@@ -17,7 +17,7 @@ fn row(key: i64, body: &str) -> serde_json::Value {
     serde_json::json!({"id": key, "body": body})
 }
 /// Six rows: plain, updated, deleted, waiting, failed and embedded.
-async fn fill(s: &mut S) {
+pub(super) async fn fill(s: &mut S) {
     let vectors = vec![s.set(PLAIN, s.dense(1)), s.set(MULTI, s.value(VectorKind::Multi, &[2; 8]))];
     let write = s.write(1, None, Some(serde_json::json!({"id": 1})), vectors);
     s.direct(10, write).await;
@@ -80,11 +80,11 @@ async fn images(s: &S, cut: u64) -> Vec<CommittedImage> {
     }
 }
 
-struct Split {
-    bindings: [SplitBinding; 2],
-    children: Vec<Replica>,
+pub(super) struct Split {
+    pub(super) bindings: [SplitBinding; 2],
+    pub(super) children: Vec<Replica>,
 }
-async fn freeze(s: &mut S, cut: u64) -> Split {
+pub(super) async fn freeze(s: &mut S, cut: u64) -> Split {
     let bindings = split_bindings(&s.f, nabedra_rt::ids::uuid_v4(), cut);
     let frozen = s
         .f
@@ -126,7 +126,7 @@ fn logged(s: &S, command: &OwnedCommand<ParticipantCommand>) -> OwnedCommand<Par
     decoded
 }
 /// Copies everything, in pages of `max_bytes`.
-async fn import(s: &S, split: &mut Split, max_bytes: usize) {
+pub(super) async fn import(s: &S, split: &mut Split, max_bytes: usize) {
     let mut root = lineage::initial_root(&split.bindings[0]).unwrap();
     let (mut after, mut digest) = (None, None);
     for page_index in 0.. {

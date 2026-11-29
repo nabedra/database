@@ -61,6 +61,8 @@ pub mod scoped_queue;
 #[doc(hidden)]
 pub mod search;
 #[doc(hidden)]
+pub mod search_image;
+#[doc(hidden)]
 pub mod split_closure;
 #[doc(hidden)]
 pub mod split_usage;
@@ -74,6 +76,8 @@ pub use handle::{
     ParticipantReplyProof, RemoteParticipant, ScheduledReadFuture, VerifiedParticipantResolution,
     VerifiedParticipantSeal,
 };
+#[doc(hidden)]
+pub use handle::search as search_leader;
 const CONFIG: &[u8] = b"mvcc/config/v1";
 const HEAD: u8 = b'h';
 const VALUE: u8 = b'v';

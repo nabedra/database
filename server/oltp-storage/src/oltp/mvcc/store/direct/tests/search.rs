@@ -21,7 +21,9 @@ mod crash;
 mod embed;
 mod feed;
 mod fence;
+mod image;
 mod read_paths;
+mod tail;
 mod write_path;
 
 /// A dense vector, an embedded dense vector, a sparse and a multi-vector column.
@@ -517,6 +519,7 @@ fn seen(entries: &[EntryChanges]) -> Vec<Seen> {
                     all.push((entry.at.index, *key, commit_ts.get(), row));
                 }
                 RowChange::Closed { ts, .. } => all.push((entry.at.index, i64::MIN, ts.get(), None)),
+                RowChange::Schema { epoch, .. } => all.push((entry.at.index, i64::MAX, *epoch, None)),
                 other => panic!("{other:?}"),
             }
         }

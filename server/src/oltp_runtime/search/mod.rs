@@ -7,6 +7,7 @@
 //! The `nabedra-db search ...` commands dispatch through [`run`].
 pub mod admin;
 mod closer;
+pub(crate) use closer::{LeaderPorts, LeaderStatus};
 mod embed_leader;
 pub mod embedder;
 pub(crate) mod ports;
@@ -37,8 +38,28 @@ pub async fn run(command: SearchCommand) -> Result<(), &'static str> {
 /// Called once a data worker's direct executor is installed (after
 /// `data.direct.v1` is active): starts the search tasks of a range leader, the
 /// closer (F) and the embedding lease state (K). Each task checks
-/// `data.vector.v1` and leadership itself.
-pub(crate) fn spawn_leader_tasks(services: &DirectLeaderServices, executor: &Arc<DirectExecutor>) {
-    closer::spawn(services, executor);
+/// `data.vector.v1` and leadership itself. `ports` carries the clients the
+/// barrier and the closer read; `None` leaves both off on this worker. The
+/// tasks run while the caller keeps the result, next to the executor.
+pub(crate) fn spawn_leader_tasks(
+    services: &DirectLeaderServices,
+    executor: &Arc<DirectExecutor>,
+    ports: Option<LeaderPorts>,
+) -> LeaderTasks {
+    let closer = closer::spawn(services, ports);
     embed_leader::spawn(services, executor);
+    LeaderTasks { _closer: closer }
+}
+
+/// The running search leader tasks of one data worker.
+pub(crate) struct LeaderTasks {
+    _closer: Option<closer::Running>,
+}
+
+impl LeaderTasks {
+    pub(crate) async fn stop(self) {
+        if let Some(closer) = self._closer {
+            closer.stop().await;
+        }
+    }
 }

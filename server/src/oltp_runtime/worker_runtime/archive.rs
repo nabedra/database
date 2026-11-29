@@ -689,10 +689,17 @@ impl WorkerRuntime {
                     // The restore checks every vector against these columns (L7).
                     if let Some(search) = search.as_ref().filter(|_| !searched) {
                         let schema = Box::new(search.schema.clone());
-                        let frame = if root.is_some() {
-                            HistoryFrame::GroupSearch(schema)
-                        } else {
-                            HistoryFrame::SplitSearch(schema)
+                        let frame = match root {
+                            Some(prior) => {
+                                // The group's root binds its columns too.
+                                root = Some(serialized_digest(&(
+                                    b"nabedra/history-search/v1",
+                                    prior,
+                                    &schema,
+                                ))?);
+                                HistoryFrame::GroupSearch(schema)
+                            }
+                            None => HistoryFrame::SplitSearch(schema),
                         };
                         export.frame(frame).await?;
                     }

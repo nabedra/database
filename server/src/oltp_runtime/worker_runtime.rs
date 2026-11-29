@@ -322,6 +322,27 @@ impl WorkerRuntime {
                     runtime.set_direct_commits_active(true);
                 }
             });
+            // The search barrier reads Status as this worker's other services
+            // do: its own Status alone, else the partitions over the lane.
+            let status = if runtime.services.remote_status.is_empty() {
+                crate::oltp_runtime::search::LeaderStatus::Local(runtime.services.status.clone())
+            } else {
+                crate::oltp_runtime::search::LeaderStatus::Remote(
+                    crate::oltp_replication::authority::status::StatusTopology::new(
+                        runtime
+                            .services
+                            .remote_status
+                            .iter()
+                            .map(|client| {
+                                crate::oltp_replication::authority::status::StatusService::identity(
+                                    client.as_ref(),
+                                )
+                                .clone()
+                            })
+                            .collect(),
+                    )?,
+                )
+            };
             // T5's executor serves `Method::Direct` once active (T7).
             direct.serve_direct_when_active(direct_capability::DirectLeaderServices {
                 shared: runtime.services.shared.clone(),
@@ -329,6 +350,7 @@ impl WorkerRuntime {
                 catalog: runtime.services.catalog.participant().identity().clone(),
                 timestamps: runtime.services.timestamps.identity().clone(),
                 local_timestamps: runtime.services.direct_timestamps.clone(),
+                status: Some(status),
             });
             // CAP1: watch the cluster features this worker's own tasks and
             // hosted leaders gate on, from activation on (no feature is

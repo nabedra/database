@@ -764,6 +764,80 @@ async fn vs16_concurrent_value_damage_reports_survive_restart() {
     }
 }
 
+/// E follow-up 2 (INT1, the accepted window): a value-damage quarantine whose
+/// record cannot be synced latches the pool, so nothing of it is written again
+/// in this run. After a power loss nothing records the damage, which is the
+/// state of damage no read has found yet: the next read of the value finds it
+/// again, quarantines the range and records it.
+#[tokio::test]
+async fn vs16_an_unsynced_quarantine_latches_the_pool_and_the_next_read_finds_it_again() {
+    use nabedra_kv::fs::{Fault, FsOp};
+    let fs = FaultFs::new();
+    let mut s = S::on(Some(&fs)).await;
+    let write = s.write(1, None, Some(row(1, "a")), vec![s.set(PLAIN, s.dense(1))]);
+    s.direct(10, write).await;
+    let after = s.last() - 1;
+    let (key, _) = s.records(VECTOR).await.remove(0);
+    s.tamper(move |tx| tx.delete(&key)).await;
+    // The damage itself is on disk; only the record of it will fail to sync.
+    let pool = s.f.pool.clone();
+    nabedra_rt::task::spawn_blocking(move || pool.kv_store().sync().unwrap().wait().unwrap())
+        .await
+        .unwrap();
+    let group = s.f.group.clone();
+    for op in [FsOp::SyncData, FsOp::SyncAll, FsOp::SyncDir] {
+        fs.inject(Fault::on(op).repeat());
+    }
+    assert!(s.f.machine().change_page(after, 10, 1 << 20).await.is_err());
+    assert!(s.f.pool.is_group_quarantined(group.group_id), "in memory");
+    assert!(s.f.pool.requires_recovery(), "the failed record latches the pool");
+    let Fixture {
+        replica,
+        pool,
+        pool_identity,
+        dir,
+        ..
+    } = s.f;
+    let shared = replica.shared.clone();
+    drop((replica, pool));
+    let restarted = fs.crash();
+    let pool = open_on(&dir, &restarted, &pool_identity, &shared);
+    assert!(!pool.is_group_quarantined(group.group_id), "nothing recorded it");
+    let machine = ParticipantMachine::new(pool.group(group.clone()).await.unwrap()).unwrap();
+    assert!(machine.change_page(after, 10, 1 << 20).await.is_err());
+    assert!(pool.is_group_quarantined(group.group_id), "found again");
+    drop((machine, pool));
+    let pool = open_on(&dir, &restarted.crash(), &pool_identity, &shared);
+    assert!(pool.is_group_quarantined(group.group_id), "and now recorded");
+}
+
+/// E follow-up 3 (INT1, no new rule): value damage is found only at run time,
+/// and R6 accepts run-time damage as it is found (RV-NS6 F2), so a reopen with
+/// more value-damaged groups than R6's limit of 8 opens and keeps every one
+/// quarantined.
+#[tokio::test]
+async fn vs16_run_time_value_damage_never_counts_toward_r6_at_the_next_open() {
+    let fs = FaultFs::new();
+    let S { f, .. } = S::on(Some(&fs)).await;
+    let Fixture {
+        replica,
+        pool,
+        pool_identity,
+        dir,
+        ..
+    } = f;
+    let shared = replica.shared.clone();
+    let groups: Vec<_> = (1..=12).map(uuid::Uuid::from_u128).collect();
+    for group in &groups {
+        pool.report_value_damage(*group).await;
+    }
+    drop((replica, pool));
+    let reopened = open_on(&dir, &fs.crash(), &pool_identity, &shared);
+    for group in groups {
+        assert!(reopened.is_group_quarantined(group), "lost quarantine for {group}");
+    }
+}
+
 #[tokio::test]
 async fn vs14_a_search_range_refuses_a_plain_schema_fence() {
     let mut s = S::new().await;

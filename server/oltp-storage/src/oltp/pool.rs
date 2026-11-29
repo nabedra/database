@@ -20,6 +20,8 @@ pub use disk::{DiskReservation, is_disk_reservation_refusal};
 pub mod mount;
 #[doc(hidden)]
 pub use closed::{PoolCloseOutcome, PoolClosedStatement, VerifiedPoolClosed};
+mod pinned;
+pub use pinned::PinnedView;
 mod placement;
 mod resources;
 pub(crate) mod restore;

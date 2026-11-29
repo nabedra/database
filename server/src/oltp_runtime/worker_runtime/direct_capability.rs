@@ -111,6 +111,9 @@ pub(crate) struct DirectSwitch {
             JoinHandle<()>,
         )>,
     >,
+    /// The search leader tasks (closer, barrier memory), which live as long
+    /// as the executor.
+    leader_tasks: Mutex<Option<crate::oltp_runtime::search::LeaderTasks>>,
     /// The Catalog under the `DirectLeader` role, once active: the
     /// executor's schema reads and a worker gateway's topology fills use it,
     /// so neither needs the queue owner's role (T6 concern 3).
@@ -139,6 +142,7 @@ impl DirectSwitch {
             stop: watch::channel(false).0,
             watcher: Mutex::new(None),
             executor: Mutex::new(None),
+            leader_tasks: Mutex::new(None),
             catalog: Mutex::new(None),
         });
         #[cfg(feature = "sim")]
@@ -152,6 +156,7 @@ impl DirectSwitch {
                 {
                     // The executor also holds its gate (this switch). Normal
                     // drain breaks the cycle after joining; SIGKILL cannot drain.
+                    drop(switch.take_leader_tasks());
                     let executor = switch.executor.lock().unwrap().take();
                     drop(executor);
                 }
@@ -418,7 +423,22 @@ impl DirectSwitch {
         self.disabled_for_test.store(true, Ordering::Release);
     }
 
-    /// Stops the watcher and waits for it.
+    #[cfg(test)]
+    pub(crate) fn install_leader_tasks_for_test(
+        &self,
+        tasks: crate::oltp_runtime::search::LeaderTasks,
+    ) {
+        *self.leader_tasks.lock().unwrap_or_else(|e| e.into_inner()) = Some(tasks);
+    }
+
+    fn take_leader_tasks(&self) -> Option<crate::oltp_runtime::search::LeaderTasks> {
+        self.leader_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Joins the watcher and the leader tasks.
     pub(crate) async fn stop(&self) {
         let _ = self.stop.send(true);
         let task = self
@@ -428,6 +448,9 @@ impl DirectSwitch {
             .take();
         if let Some(task) = task {
             let _ = task.await;
+        }
+        if let Some(tasks) = self.take_leader_tasks() {
+            tasks.stop().await;
         }
         let executor = self
             .executor
@@ -523,6 +546,9 @@ pub(crate) struct DirectLeaderServices {
     /// This worker's own Timestamp replica, if it hosts one.
     pub local_timestamps:
         Option<Arc<dyn crate::oltp_replication::authority::timestamp::DirectTimestampSource>>,
+    /// Where the search barrier reads Status decisions (F); `None` leaves the
+    /// barrier and the closer off on this worker.
+    pub status: Option<crate::oltp_runtime::search::LeaderStatus>,
 }
 
 impl DirectSwitch {
@@ -578,6 +604,15 @@ impl DirectSwitch {
                 self.control.clone(),
                 ServiceAction::DirectLeader,
             )?;
+        let ports = services
+            .status
+            .clone()
+            .map(|status| crate::oltp_runtime::search::LeaderPorts {
+                timestamps: remote.clone(),
+                catalog: catalog.clone(),
+                status,
+                control: self.control.clone(),
+            });
         let timestamps = crate::oltp_replication::authority::timestamp::DirectTimestampClient::new(
             services.local_timestamps.clone(),
             remote,
@@ -607,7 +642,9 @@ impl DirectSwitch {
         );
         executor.install();
         // Vector search leader tasks (contract-w2 4.2; F and K fill them in).
-        crate::oltp_runtime::search::spawn_leader_tasks(services, &executor);
+        let leader_tasks =
+            crate::oltp_runtime::search::spawn_leader_tasks(services, &executor, ports);
+        *self.leader_tasks.lock().unwrap_or_else(|e| e.into_inner()) = Some(leader_tasks);
         let expiry = executor.spawn_expiry();
         *self.executor.lock().unwrap_or_else(|e| e.into_inner()) = Some((executor, expiry));
         Ok(())

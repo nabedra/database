@@ -106,6 +106,9 @@ impl TypedMachine<super::authority::config::CatalogConfig>
         self.apply(meta, command).await
     }
 }
+#[cfg(any(test, feature = "test-hooks"))]
+type ApplyPause = Arc<std::sync::Mutex<Option<tokio::sync::watch::Receiver<()>>>>;
+
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct HostedState<C: TypedConfig, M: TypedMachine<C>> {
@@ -114,6 +117,8 @@ pub struct HostedState<C: TypedConfig, M: TypedMachine<C>> {
     /// Shared with the host's log store (RV-APPLY F1).
     retry: Arc<HostRetry>,
     _config: std::marker::PhantomData<C>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    apply_pause: ApplyPause,
 }
 impl<C: TypedConfig, M: TypedMachine<C>> HostedState<C, M> {
     #[doc(hidden)]
@@ -130,6 +135,8 @@ impl<C: TypedConfig, M: TypedMachine<C>> HostedState<C, M> {
             _resident: resident,
             retry: Arc::default(),
             _config: std::marker::PhantomData,
+            #[cfg(any(test, feature = "test-hooks"))]
+            apply_pause: Arc::default(),
         })
     }
     #[doc(hidden)]
@@ -140,6 +147,27 @@ impl<C: TypedConfig, M: TypedMachine<C>> HostedState<C, M> {
     pub fn resident(&self) -> ReplicaLease {
         self._resident.clone()
     }
+    /// Pauses local application until the returned sender sends or drops.
+    /// During the pause, quorum ReadIndex exposes its captured position
+    /// before waiting for apply, so the caller's apply check is observable.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn pause_apply_for_test(&self) -> tokio::sync::watch::Sender<()> {
+        let (resume, paused) = tokio::sync::watch::channel(());
+        *self.apply_pause.lock().unwrap() = Some(paused);
+        resume
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn apply_paused(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.apply_pause
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|paused| matches!(paused.has_changed(), Ok(false)))
+            .cloned()
+    }
+
     /// A received or installed snapshot file, checked against its header.
     pub(crate) async fn snapshot(
         &self,
@@ -296,6 +324,10 @@ where
     {
         while let Some(item) = entries.next().await {
             let (entry, responder) = item?;
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(mut paused) = self.apply_paused() {
+                let _ = paused.changed().await;
+            }
             if responder.is_some() && matches!(self.store().identity().kind, GroupKind::Data { .. })
             {
                 proposal_clock::applying();
@@ -1196,6 +1228,17 @@ where
         }
     }
     async fn read_barrier(&self, policy: ReadPolicy) -> Result<ReadBarrier, ProtocolError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if matches!(policy, ReadPolicy::ReadIndex) && self.state.apply_paused().is_some() {
+            let read = self
+                .raft
+                .get_read_linearizer(policy)
+                .await
+                .map_err(|_| unavailable())?;
+            return Ok(ReadBarrier {
+                applied: position(*read.read_log_id().log_id()),
+            });
+        }
         {
             let _timer = self.read_timer(
                 &policy,

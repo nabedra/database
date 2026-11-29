@@ -15,11 +15,19 @@
 //! [`SearchReplyFrame`] (the reply); section 1 carries vector bytes, referenced
 //! by [`VecRef`] (Q9).
 use crate::{
-    oltp::mvcc::{
-        MvccKey,
-        catalog::{CatalogSearchColumn, ShardRoute},
-        store::{KeySpan, row::Columns, search::SearchSchema},
-        vector::VectorKind,
+    oltp::{
+        mvcc::{
+            MvccKey,
+            catalog::{CatalogSearchColumn, ShardRoute},
+            store::{
+                KeySpan, ParticipantHandle,
+                row::Columns,
+                search::SearchSchema,
+                search_image::ImageCursors,
+            },
+            vector::VectorKind,
+        },
+        pool::WorkerSharedResources,
     },
     oltp_replication::multiplex::{
         AuthenticatedSession, ChargedReply, ChargedSections, Endpoint, EndpointFuture, Purpose,
@@ -229,9 +237,10 @@ pub enum SearchAnswer {
 
 // ---- wire vectors (2.7) and row images ----
 
-/// Bytes `[offset, offset + len)` of section 1. Dense `dim × f32 LE`, sparse
-/// indices `n × u32 LE` and weights `n × f32 LE` as two refs, multi
-/// `n × dim × f32 LE`; values as written, never normalized.
+/// Bytes `[offset, offset + len)` of section 1. A feed vector uses one ref:
+/// dense `dim × f32 LE`, sparse `n × u32 LE` indices followed by
+/// `n × f32 LE` weights, or multi `n × dim × f32 LE`. The values are as
+/// written, without normalization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VecRef {
@@ -993,6 +1002,14 @@ impl RoleCheck for NoSearchRoles {
         None
     }
 }
+/// The replicas this worker hosts, as the handlers of an endpoint find them
+/// (E, F, K). The manager implements it over its routes; tests use fakes.
+pub trait LocalReplicas: Send + Sync + 'static {
+    /// A local, running replica of `group`, if this worker hosts one.
+    fn participant(&self, group: &GroupIdentity) -> Option<Arc<ParticipantHandle>>;
+    /// The worker's memory, which replies are charged to.
+    fn resources(&self) -> &Arc<WorkerSharedResources>;
+}
 
 // ---- endpoints ----
 
@@ -1004,13 +1021,37 @@ pub struct SearchRpcEndpoint {
     purpose: Purpose,
     group: GroupIdentity,
     roles: Arc<dyn RoleCheck>,
+    feed: Option<FeedState>,
 }
+
+struct FeedState {
+    local: Arc<dyn LocalReplicas>,
+    /// The shared registry for this voter.
+    images: ImageCursors,
+}
+
 impl SearchRpcEndpoint {
     pub fn new(purpose: Purpose, group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<Self> {
         Arc::new(Self {
             purpose,
             group,
             roles,
+            feed: None,
+        })
+    }
+    /// An endpoint whose handlers serve from this worker's replicas.
+    pub fn serving(
+        purpose: Purpose,
+        group: GroupIdentity,
+        roles: Arc<dyn RoleCheck>,
+        local: Arc<dyn LocalReplicas>,
+        images: ImageCursors,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            purpose,
+            group,
+            roles,
+            feed: Some(FeedState { local, images }),
         })
     }
     pub fn group(&self) -> &GroupIdentity {
@@ -1118,8 +1159,13 @@ impl Endpoint for SearchRpcEndpoint {
     }
 }
 /// The SearchFeed endpoint of a Data group (E, F).
-pub fn feed_endpoint(group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<SearchRpcEndpoint> {
-    SearchRpcEndpoint::new(Purpose::SearchFeed, group, roles)
+pub fn feed_endpoint(
+    group: GroupIdentity,
+    roles: Arc<dyn RoleCheck>,
+    local: Arc<dyn LocalReplicas>,
+    images: ImageCursors,
+) -> Arc<SearchRpcEndpoint> {
+    SearchRpcEndpoint::serving(Purpose::SearchFeed, group, roles, local, images)
 }
 /// The SearchFeed endpoint of a Catalog group (J: `Routes`).
 pub fn routes_endpoint(group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<SearchRpcEndpoint> {

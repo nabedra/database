@@ -1,0 +1,14 @@
+id = "VEC-BUG-snapshot-cursors-per-group"
+title = "A voter can open more than four search snapshot cursors across its groups"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G06", "VEC-G11"]
+scenarios = ["VS06", "VS11"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/oltp-replication/src/oltp_replication/manager/search_replicas/tests.rs::vs06_snapshot_cursors_are_capped_across_hosted_groups_and_workers"
+seed = "unknown"
+why_not_caught = "The cursor limit was exercised through one endpoint at a time."
+invariant_added = "A fifth open is Busy across any combination of groups and workers until one slot is released."
+fix_commits = ["648ba105275ccbde5e0f15771e6639f212b7147c"]
+revert_patch_ok = false
