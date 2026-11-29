@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-pending-embedding-projection"
+title = "Selecting a pending embedding fails a ranked query"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G07"]
+scenarios = ["VS12"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/application/direct/rank/tests.rs::rv_mi3_a_pending_embedded_column_does_not_fail_the_query"
+seed = "unknown"
+evidence = "w4/mi3b/regressions-red.log and server-rank.log, run with run-red.sh and run-final.sh."
+why_not_caught = "The selection tests did not request an embedded column missing from the pinned row."
+invariant_added = "A pending selected embedding becomes null and the ranked row remains visible."
+fix_commits = ["6888bfbb0f6afabae84eea9fafd9f05ad0753dc2"]
+revert_patch_ok = true

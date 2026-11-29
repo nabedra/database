@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-fake-reply-bound"
+title = "The ranking FakeWorker ignores the encoded reply bound"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G11"]
+scenarios = ["VS17"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/application/direct/rank/tests.rs::vs17_fake_worker_enforces_the_encoded_reply_bound"
+seed = "unknown"
+evidence = "w4/mi3b/regressions-red.log and server-rank.log, run with run-red.sh and run-final.sh."
+why_not_caught = "Gateway tests checked the requested size and logical row bounds only."
+invariant_added = "The fake refuses an encoded frame and vector section that exceed the caller's limit."
+fix_commits = ["3d2d3442da7f743186610e6ff722afe6056962e7"]
+revert_patch_ok = true

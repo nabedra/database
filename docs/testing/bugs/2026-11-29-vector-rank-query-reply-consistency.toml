@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-query-reply-consistency"
+title = "Ranked queries can accept incomplete or incompatible coverage"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G02", "VEC-G04"]
+scenarios = ["VS04", "VS06", "VS08"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/application/direct/rank/tests.rs::vs06_catalog_ranges_must_tile_the_entire_key_space"
+seed = "unknown"
+evidence = "w4/mi3b/regressions-red.log and server-rank.log, run with run-red.sh and run-final.sh."
+why_not_caught = "The existing bad-coverage tests changed worker spans while leaving Catalog ranges and reply metadata valid."
+invariant_added = "Catalog ranges tile the key space, coverage names an expected epoch and a positive applied index, and snapshot rows do not exceed the cut."
+fix_commits = ["a76c22cb0fad4d17b287c99796856e20fd01e596"]
+revert_patch_ok = true

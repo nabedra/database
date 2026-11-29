@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-unrated-rerank-rows"
+title = "Rows without a rerank value disappear"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G05"]
+scenarios = ["VS07"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/application/direct/rank/tests.rs::vs06_unrated_rows_fill_the_limit_in_first_stage_order"
+seed = "unknown"
+evidence = "w4/mi3b/regressions-red.log and server-rank.log, run with run-red.sh and run-final.sh."
+why_not_caught = "The brute-force reference also discarded rows without a rerank score."
+invariant_added = "Unrated rows keep their first-stage order after rated rows and count toward the result limit."
+fix_commits = ["c0bb3850b92b78deb75548544ac6b02d3f775dcb"]
+revert_patch_ok = true

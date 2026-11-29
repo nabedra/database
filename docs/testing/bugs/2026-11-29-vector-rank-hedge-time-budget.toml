@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-hedge-time-budget"
+title = "The ranked query hedge reuses the original time budget"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G11"]
+scenarios = ["VS17"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/application/direct/rank/tests.rs::vs06_hedge_spends_only_the_time_remaining_when_sent"
+seed = "unknown"
+evidence = "w4/mi3b/regressions-red.log and server-rank.log, run with run-red.sh and run-final.sh."
+why_not_caught = "The earlier hedge test counted replica calls without inspecting the worker budgets."
+invariant_added = "Each replica deadline and CPU budget are based on the time remaining at dispatch."
+fix_commits = ["ded540b308a7acf1d7044e1c987aebac8ffe9ad5"]
+revert_patch_ok = true

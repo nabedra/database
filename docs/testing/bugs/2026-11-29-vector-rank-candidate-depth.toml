@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-candidate-depth"
+title = "Ranking accepts a pool deeper than the worker list"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G05", "VEC-G11", "VEC-G12"]
+scenarios = ["VS07", "VS17", "VS18"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/application/direct/rank/tests.rs::rv_mi3_a_rerank_pool_at_the_worker_cap_equals_brute_force"
+seed = "unknown"
+evidence = "w4/mi3b/regressions-red.log and server-rank.log, run with run-red.sh and run-final.sh."
+why_not_caught = "Previous tests covered small pools that fit in every worker reply."
+invariant_added = "Both candidate depths are bounded at 1,000 and the boundary agrees with brute force."
+fix_commits = ["06132fec11a84a6eee49586d9d9de9287269d96e"]
+revert_patch_ok = true

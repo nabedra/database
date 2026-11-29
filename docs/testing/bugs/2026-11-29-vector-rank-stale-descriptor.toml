@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-stale-descriptor"
+title = "Cached ranking descriptors outlive schema changes"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G04", "VEC-G08"]
+scenarios = ["VS06", "VS14"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/application/direct/rank/tests.rs::rv_mi3_a_column_added_after_the_route_was_cached_is_not_invalid"
+seed = 40
+evidence = "w4/mi3b/regressions-red.log and server-rank.log, run with run-red.sh and run-final.sh."
+why_not_caught = "Earlier tests triggered refresh through a worker refusal after validation."
+invariant_added = "Cached descriptors expire after five seconds and descriptor failures trigger one refresh."
+fix_commits = ["b54d8f89665ffac000a81ae7d322b2e0c11cfadd"]
+revert_patch_ok = true

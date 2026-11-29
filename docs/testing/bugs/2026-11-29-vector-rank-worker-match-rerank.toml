@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-worker-match-rerank"
+title = "The worker rejects global statistics for a match rerank"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G05", "VEC-G12"]
+scenarios = ["VS07", "VS18"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::vs07_rank_match_rerank_uses_global_stats_on_a_real_worker"
+seed = "unknown"
+evidence = "w4/mi3b/regressions-red.log and server-rank.log, run with run-red.sh and run-final.sh."
+why_not_caught = "The gateway text rerank cases used a fake worker that already supported the extra statistics slot."
+invariant_added = "A real worker scores the pinned text row with counts from every range even when the query prunes one."
+fix_commits = ["affd5848a9fb612065a39e81e7afeabcd6c09b3e"]
+revert_patch_ok = true
