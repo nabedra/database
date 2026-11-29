@@ -34,8 +34,7 @@ impl ControlHandle {
     }
 
     /// `ReadRequest::Search`. The 2.1 matrix for Control: a search worker
-    /// reads everything, enrolls itself again and reports; an embedder reads
-    /// models and enrolls itself again; an API reads assignments, members and
+    /// reads everything, enrolls itself again and reports; an embedder reads models and refreshes enrollment; an API reads assignments, members and
     /// models; a data worker reads everything, and an operator also commands.
     pub(crate) async fn search_rpc(
         &self,
@@ -65,7 +64,7 @@ impl ControlHandle {
                     && matches!(command, SearchCommand::Enroll(member)
                         if WorkerIdentity::from(&member.enrollment) == remote)
             }
-            (CallerRole::Embed(db), SearchRequest::Read(SearchRead::Models)) => own(db),
+            (CallerRole::Embed(db), SearchRequest::Read(SearchRead::Models | SearchRead::Members { .. })) => own(db),
             (
                 CallerRole::Api(db),
                 SearchRequest::Read(
