@@ -19,7 +19,9 @@ use crate::{
         search_rpc::SearchRead,
     },
 };
-use std::time::Duration;
+use std::{future::Future, time::Duration};
+
+const PUBLISH_TICK_TIMEOUT: Duration = Duration::from_secs(30);
 
 const TABLES_PER_TICK: u16 = 16;
 
@@ -71,24 +73,43 @@ impl PublishPort for Publisher {
     }
 }
 
+/// Include the cadence in the deadline so shutdown can wait for at most one
+/// bounded cycle, even if it starts while the publication task is idle.
+async fn run_tick(tick: impl Future<Output = ()>) -> Result<(), nabedra_rt::time::Elapsed> {
+    nabedra_rt::time::timeout(PUBLISH_TICK_TIMEOUT, async {
+        nabedra_rt::time::sleep(Duration::from_secs(1)).await;
+        tick.await;
+    })
+    .await
+}
+
 pub(super) async fn run(runtime: Weak<WorkerRuntime>) {
     let mut after = None;
-    loop {
-        nabedra_rt::time::sleep(Duration::from_secs(1)).await;
-        let Some(runtime) = runtime.upgrade() else {
-            break;
-        };
+    while let Some(runtime) = runtime.upgrade() {
         if !runtime.accepting.load(Ordering::Acquire) {
             break;
         }
-        // Assignment work belongs to the Control leader, even when it is
-        // distinct from the worker that owns Catalog mutation authority.
-        let _ = runtime.services.control.search_reconcile_tick().await;
-        let Ok(authority) = runtime.index_authority(None).await else {
-            continue;
-        };
-        if let Err(error) = tick(&runtime, authority, &mut after, TABLES_PER_TICK).await {
-            tracing::debug!(code=?error.code, message=%error.message, "search publication interrupted");
+        let result = run_tick(async {
+            if !runtime.accepting.load(Ordering::Acquire) {
+                return;
+            }
+            // The Control leader owns assignment work. A delayed reconciliation
+            // cannot take the queue owner's opportunity to publish.
+            let reconcile = runtime.services.control.search_reconcile_tick();
+            let publish = async {
+                let Ok(authority) = runtime.index_authority(None).await else {
+                    return;
+                };
+                if let Err(error) = tick(&runtime, authority, &mut after, TABLES_PER_TICK).await {
+                    tracing::debug!(code=?error.code, message=%error.message,
+                        "search publication interrupted");
+                }
+            };
+            let _ = tokio::join!(reconcile, publish);
+        })
+        .await;
+        if result.is_err() {
+            tracing::debug!("search publication tick timed out");
         }
     }
 }
@@ -159,4 +180,28 @@ pub(super) async fn tick(
         *after = None;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::pending};
+
+    #[tokio::test(start_paused = true)]
+    async fn vs14_a_stalled_publication_tick_releases_its_shutdown_join() {
+        let started = Cell::new(false);
+        let start = nabedra_rt::time::now();
+        let joined = nabedra_rt::time::timeout(
+            PUBLISH_TICK_TIMEOUT + Duration::from_secs(1),
+            run_tick(async {
+                started.set(true);
+                pending::<()>().await;
+            }),
+        )
+        .await
+        .expect("a stalled tick must release the join within its deadline");
+        assert!(started.get());
+        assert!(joined.is_err());
+        assert_eq!(nabedra_rt::time::elapsed(start), PUBLISH_TICK_TIMEOUT);
+    }
 }
