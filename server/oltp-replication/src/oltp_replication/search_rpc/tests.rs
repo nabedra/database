@@ -1039,3 +1039,29 @@ fn vs00_header_decode_checks_version_method_and_length() {
     .unwrap();
     assert!(SearchHeader::decode(&prologue(MethodName::Ping, old.len() as u32), &old).is_err());
 }
+
+#[tokio::test]
+async fn vs11_barrier_and_close_preflight_enforce_the_16_kib_request_bound() {
+    let group = data();
+    let roles = Arc::new(FixedRole(Some(CallerRole::Search(text("db")))));
+    let endpoint = SearchRpcEndpoint::new(Purpose::SearchFeed, group.clone(), roles);
+    let session = session(&group, Purpose::SearchFeed);
+    for method in [MethodName::Barrier, MethodName::Close] {
+        let header = |body_bytes| {
+            serde_json::to_vec(&SearchPrologue {
+                version: SEARCH_VERSION,
+                method,
+                body_bytes,
+                vector_bytes: 0,
+            })
+            .unwrap()
+        };
+        let accepted = endpoint
+            .preflight(&session, &header(16 << 10))
+            .await
+            .unwrap();
+        assert_eq!(accepted.section_lengths, [16 << 10, 0, 0]);
+        let rejected = endpoint.preflight(&session, &header((16 << 10) + 1)).await;
+        assert!(matches!(rejected, Err(error) if error.code == ErrorCode::ValidationError));
+    }
+}
