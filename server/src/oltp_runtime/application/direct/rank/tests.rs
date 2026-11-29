@@ -1606,8 +1606,7 @@ async fn rv_mi3_a_rerank_pool_at_the_worker_cap_equals_brute_force() {
     world.compare("query.rank", at_cap, None).await.unwrap();
 }
 
-/// A selected embedded column that a row does not hold yet (its embedding is
-/// pending): the whole query fails as "a malformed row" (rank.rs:866).
+/// A selected pending embedding is null, and the ranked row remains visible.
 #[tokio::test]
 async fn rv_mi3_a_pending_embedded_column_does_not_fail_the_query() {
     let rows: Versions = (0..4u32)
@@ -1621,8 +1620,10 @@ async fn rv_mi3_a_pending_embedded_column_does_not_fail_the_query() {
         .collect();
     let world = World::docs(rows, &[], &[vec![0]]);
     let payload = rank(&["id", "e"], Value::Null, 4, json!({"rankings": [ranking("v", "dot", dense(&[1.0; 4]))]}));
-    let result = world.call("query.rank", payload).await;
-    assert!(result.is_ok(), "{result:?}");
+    let result = world.call("query.rank", payload).await.unwrap();
+    let rows = result.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row.get("e") == Some(&Value::Null)));
 }
 
 #[tokio::test(start_paused = true)]

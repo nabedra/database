@@ -393,7 +393,7 @@ impl Ranker {
         let lists = merge::merge(&answers, &shape)?;
         let mut rows = lists
             .iter()
-            .map(|list| list.iter().map(|r| row_json(r, &names)).collect())
+            .map(|list| list.iter().map(|r| row_json(r, &names, &route.table)).collect())
             .collect::<Result<Vec<Vec<_>>, Fail>>()?;
         Ok(if plan.many {
             Data::Many(rows)
@@ -888,16 +888,24 @@ fn select(query: &RankQuery, table: &crate::protocol::TableDescriptor) -> Result
 
 /// A result row: the selected columns of the worker's row image, in the
 /// order asked, then `_score`.
-fn row_json(ranked: &Ranked<'_>, names: &[String]) -> Result<Box<RawValue>, Fail> {
+fn row_json(
+    ranked: &Ranked<'_>,
+    names: &[String],
+    table: &crate::protocol::TableDescriptor,
+) -> Result<Box<RawValue>, Fail> {
     let malformed = || Fail::Final(unavailable("a search worker sent a malformed row"));
     let columns: HashMap<String, Box<RawValue>> =
         serde_json::from_str(ranked.row.columns.0.get()).map_err(|_| malformed())?;
     let mut out = String::from("{");
     for name in names {
-        let value = columns.get(name).ok_or_else(malformed)?;
+        let value = columns
+            .get(name)
+            .map(|value| value.get())
+            .or_else(|| table.search.embed.contains_key(name).then_some("null"))
+            .ok_or_else(malformed)?;
         out.push_str(&serde_json::to_string(name).map_err(|_| malformed())?);
         out.push(':');
-        out.push_str(value.get());
+        out.push_str(value);
         out.push(',');
     }
     out.push_str("\"_score\":");
