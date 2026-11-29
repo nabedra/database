@@ -1364,6 +1364,49 @@ async fn d10_cancelled_stream_skips_its_reply_and_keeps_the_session() {
     fixture.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs12_abandoning_a_search_query_releases_its_running_handler() {
+    for release in [Release::Current, Release::OneShotOnly] {
+        let (fixture, _) = Fixture::start(
+            release,
+            Release::Current,
+            TransportConfig::default(),
+            TransportConfig::default(),
+            false,
+        )
+        .await;
+        let group = GroupIdentity {
+            kind: GroupKind::Control,
+            group_id: nabedra_rt::ids::uuid_v4(),
+            ..fixture.group.clone()
+        };
+        fixture
+            .receiver
+            .registry
+            .reserve(group.clone())
+            .unwrap()
+            .bind(Purpose::SearchQuery, fixture.endpoint.clone())
+            .unwrap();
+        let handlers = fixture.receiver.common.handler_pool(TrafficClass::SearchQuery, &group);
+        let free = handlers.available_permits();
+        timeout(Duration::from_secs(5), async {
+            fixture.endpoint.hold.store(true, Ordering::Release);
+            let abandoned = nabedra_rt::task::spawn(fixture.call(&group, Purpose::SearchQuery, "hold"));
+            fixture.endpoint.entered.acquire().await.unwrap().forget();
+            assert_eq!(handlers.available_permits(), free - 1);
+            abandoned.abort();
+            let _ = abandoned.await;
+            eventually(|| handlers.available_permits() == free, "cancel releases handler").await;
+            assert_eq!(fixture.endpoint.handled.load(Ordering::Acquire), 0);
+            fixture.endpoint.hold.store(false, Ordering::Release);
+            echoed(fixture.call(&group, Purpose::SearchQuery, "after").await, "after");
+        })
+        .await
+        .unwrap();
+        fixture.stop().await;
+    }
+}
+
 /// D10 (missing coverage): frames still queued when their session closes are
 /// sent once more on a fresh connection, and each runs exactly once. A frame
 /// that already reached the socket is never retried: its caller gets an

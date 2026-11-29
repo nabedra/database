@@ -35,7 +35,7 @@ use std::{
 };
 use tokio::{
     io::{ReadBuf, ReadHalf},
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::AbortHandle,
 };
 
@@ -876,7 +876,8 @@ impl ClientSession {
 }
 
 /// A dropped or expired caller withdraws its waiter. Once its frame was
-/// queued, the peer is asked to discard the reply; the handler still runs.
+/// queued, the peer is asked to discard the reply. SearchQuery handlers
+/// also stop when the caller cancels.
 /// The `CANCEL` follows the request on the same ordered queue, so it never
 /// overtakes it; if the request is never sent, neither is the `CANCEL`.
 ///
@@ -920,11 +921,13 @@ impl Drop for StreamGuard<'_> {
             return;
         }
         let pending = self.session.waiter(self.stream_id).is_some();
-        if pending && self.queued {
-            let _ = self
-                .session
-                .outgoing
-                .try_send(Outbound::cancel(self.stream_id));
+        if pending
+            && self.queued
+            && self.session.outgoing.try_send(Outbound::cancel(self.stream_id)).is_err()
+            && self.session.class == TrafficClass::SearchQuery
+        {
+            // A closing session also cancels the receiver's read-only handlers.
+            self.session.close();
         }
         if self.outcome.is_none()
             && let Some((written, _)) = self.written.as_mut()
@@ -1441,6 +1444,7 @@ struct ServerSession {
     bound: Mutex<Option<WorkerIdentity>>,
     /// Streams in flight; `true` once the caller cancelled the reply.
     active: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    cancelled: Notify,
     /// The handshake's pending slot, held until the first verified request
     /// moves the session into its lane's pool.
     pending: Mutex<Option<OwnedSemaphorePermit>>,
@@ -1460,6 +1464,7 @@ impl ServerSession {
         Self {
             bound: Mutex::new(None),
             active: Mutex::new(HashMap::new()),
+            cancelled: Notify::new(),
             pending: Mutex::new(Some(pending)),
             lane: Mutex::new(None),
             closing: AtomicBool::new(false),
@@ -1484,6 +1489,25 @@ impl ServerSession {
                 }
                 Err(_) => Lane::Full,
             },
+        }
+    }
+
+    fn cancel_queries(&self) {
+        if lock(&self.lane).as_ref().is_some_and(|(class, _)| *class == TrafficClass::SearchQuery) {
+            for stream in lock(&self.active).values() {
+                stream.store(true, Ordering::Release);
+            }
+            self.cancelled.notify_waiters();
+        }
+    }
+
+    async fn wait_for_cancel(&self, stream: &AtomicBool) {
+        loop {
+            let changed = self.cancelled.notified();
+            if stream.load(Ordering::Acquire) {
+                return;
+            }
+            changed.await;
         }
     }
 }
@@ -1616,6 +1640,7 @@ pub(super) async fn serve(
         reader.abort();
         let _ = reader.await;
     }
+    state.cancel_queries();
     // No request is read any more. Give the slots back before the writer
     // closes the socket: a peer that sees the close and reconnects must find
     // them free, not wait for this task to be scheduled again (D10/C07,
@@ -1695,6 +1720,7 @@ async fn serve_frames(
             CANCEL if frame.len == 0 => {
                 if let Some(cancelled) = lock(&state.active).get(&frame.stream_id) {
                     cancelled.store(true, Ordering::Release);
+                    state.cancelled.notify_waiters();
                 }
             }
             PING if frame.len == 0 => {
@@ -1835,11 +1861,20 @@ async fn run_stream(
             .record(nabedra_rt::time::elapsed(handle_started));
         validate_reply(&common.config, class, &reply)?;
         Ok((reply, handler))
-    })
-    .await;
+    });
+    // SearchQuery handlers are read-only and can release their provider call
+    // and admission slot as soon as the caller cancels the stream.
+    let handled = if class == TrafficClass::SearchQuery {
+        tokio::select! {
+            result = handled => Some(result),
+            () = state.wait_for_cancel(&cancelled) => None,
+        }
+    } else {
+        Some(handled.await)
+    };
     let (frame, mut handler) = match handled {
-        Ok(Ok((reply, handler))) => (Some(reply_frame(stream_id, nonce, 0, reply)), Some(handler)),
-        Ok(Err(error)) => {
+        Some(Ok(Ok((reply, handler)))) => (Some(reply_frame(stream_id, nonce, 0, reply)), Some(handler)),
+        Some(Ok(Err(error))) => {
             if matches!(purpose, Purpose::Raft | Purpose::RaftProgress) {
                 tracing::debug!(target: TRACE_TARGET, group=%group_id, ?purpose, phase=?trace.phase,
                     code=?error.code, "Raft transport rejected request");
@@ -1850,7 +1885,7 @@ async fn run_stream(
                 None,
             )
         }
-        Err(_) => (None, None),
+        Some(Err(_)) | None => (None, None),
     };
     trace.phase = RaftTransportPhase::SendReply;
     #[cfg(test)]

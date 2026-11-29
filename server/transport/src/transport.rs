@@ -1225,7 +1225,16 @@ impl WorkerTransport {
             if self.common.directory.revoked(hello.from) {
                 return Err(revoked_peer());
             }
-            let reply = endpoint.handle(session, header, sections).await?;
+            let handled = endpoint.handle(session, header, sections);
+            let reply = if class == TrafficClass::SearchQuery {
+                let mut unexpected = [0];
+                tokio::select! {
+                    reply = handled => reply?,
+                    _ = stream.read(&mut unexpected) => return Ok(()),
+                }
+            } else {
+                handled.await?
+            };
             validate_reply(&self.common.config, class, &reply)?;
             // Free the lane before the reply can reach the peer, as on a
             // session: its next request must not find this call's slot held.
