@@ -33,18 +33,21 @@ pub(super) fn role_bytes(role: &Role) -> usize {
 
 /// The 2.1 lanes of a search worker and an embedder; `None` for other roles.
 /// A search worker reads its database's Data and Catalog groups and talks to
-/// Control; an embedder talks to its Data leaders and Control. Neither may
-/// open a Raft, queue or application lane, so neither can propose.
+/// Control. An embedder reads Catalog routes and talks to its Data leaders
+/// and Control. Raft, queue and application lanes stay restricted.
 pub(super) fn verify(role: &Role, group: &GroupIdentity, purpose: Purpose) -> Option<bool> {
     let (database, data_lane, catalog) = match role {
         Role::Search(database) => (database, Purpose::SearchFeed, true),
-        Role::Embed(database) => (database, Purpose::SearchEmbed, false),
-        // A gateway queries search workers, which bind their query endpoint
-        // under the Control identity.
+        Role::Embed(database) => (database, Purpose::SearchEmbed, true),
+        // A gateway reads Catalog routes and queries search workers under
+        // the Control identity.
         Role::Api(database) => {
-            return (group.kind == GroupKind::Control
-                && group.database == *database
-                && purpose == Purpose::SearchQuery)
+            return (group.database == *database
+                && matches!(
+                    (&group.kind, purpose),
+                    (GroupKind::Control, Purpose::SearchQuery)
+                        | (GroupKind::Catalog, Purpose::SearchFeed)
+                ))
                 .then_some(true);
         }
         _ => return None,

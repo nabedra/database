@@ -66,9 +66,9 @@ fn enrollment(revision: u64) -> WorkerEnrollment {
 
 /// VS11 (2.1 matrix, lanes): a search worker opens only SearchFeed to the
 /// Data and Catalog groups of its database and Authority to Control; an
-/// embedder only SearchEmbed to Data and Authority to Control; a gateway only
-/// SearchQuery under Control. No search role reaches Raft, queues, storage
-/// or application lanes, or another database.
+/// embedder uses SearchEmbed to Data, SearchFeed to Catalog and Authority to
+/// Control. A gateway uses SearchQuery under Control and SearchFeed to Catalog.
+/// No search role reaches Raft, queues, storage, application lanes or another database.
 #[test]
 fn vs11_search_roles_open_only_their_lanes() {
     for kind in kinds() {
@@ -88,13 +88,21 @@ fn vs11_search_roles_open_only_their_lanes() {
                 let want_embed = own
                     && matches!(
                         (&kind, purpose),
-                        (GroupKind::Control, Purpose::Authority) | (GroupKind::Data { .. }, Purpose::SearchEmbed)
+                        (GroupKind::Control, Purpose::Authority)
+                            | (GroupKind::Data { .. }, Purpose::SearchEmbed)
+                            | (GroupKind::Catalog, Purpose::SearchFeed)
                     );
                 assert_eq!(search, Some(want_search), "search {kind:?} {purpose:?} {database}");
                 assert_eq!(embed, Some(want_embed), "embed {kind:?} {purpose:?} {database}");
                 // A gateway's search lane is the only one this hook answers;
                 // every other lane of an API keeps the existing rules.
-                let want_api = (own && kind == GroupKind::Control && purpose == Purpose::SearchQuery).then_some(true);
+                let want_api = (own
+                    && matches!(
+                        (&kind, purpose),
+                        (GroupKind::Control, Purpose::SearchQuery)
+                            | (GroupKind::Catalog, Purpose::SearchFeed)
+                    ))
+                .then_some(true);
                 assert_eq!(api, want_api, "api {kind:?} {purpose:?} {database}");
             }
         }
@@ -169,8 +177,18 @@ fn vs11_search_query_receiver_requires_a_live_search_enrollment_for_its_control(
     foreign.database = text("other");
     assert!(directory.verify_target(from, &foreign, lane).is_err());
     assert!(directory.verify_target(WorkerIdentity::from(&bootstrap), &control, lane).is_err());
-    directory.install_revocations(vec![from]);
+    let embedder = WorkerEnrollment {
+        worker_id: Uuid::from_u128(50),
+        ..enrollment(1)
+    };
+    directory.install(embedder.clone(), Role::Embed(text("db")), 1).unwrap();
+    let embedder = WorkerIdentity::from(&embedder);
+    assert!(directory.verify_target(embedder, &control, lane).is_ok());
+    assert!(directory.verify_target(embedder, &foreign, lane).is_err());
+    assert!(directory.verify(embedder, &control, lane).is_err());
+    directory.install_revocations(vec![from, embedder]);
     assert!(directory.verify_target(from, &control, lane).is_err());
+    assert!(directory.verify_target(embedder, &control, lane).is_err());
 }
 
 #[test]
@@ -212,6 +230,8 @@ fn vs11_feed_and_embed_receivers_require_a_live_worker_enrollment() {
     for (group, lane, caller) in [
         (&data, Purpose::SearchFeed, search),
         (&catalog, Purpose::SearchFeed, search),
+        (&catalog, Purpose::SearchFeed, embed),
+        (&catalog, Purpose::SearchFeed, api),
         (&data, Purpose::SearchEmbed, embed),
     ] {
         assert_eq!(

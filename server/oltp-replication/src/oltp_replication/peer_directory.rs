@@ -716,7 +716,7 @@ impl PeerDirectory for AppliedPeerDirectory {
         match (purpose, &group.kind) {
             (Purpose::SearchQuery, _)
                 if group == &self.control
-                    && matches!(self.role(&peer), Some(CallerRole::Search(database)) if database == group.database) =>
+                    && matches!(self.role(&peer), Some(CallerRole::Search(database) | CallerRole::Embed(database)) if database == group.database) =>
             {
                 Ok(TransportTrust::AppliedEnrollment)
             }
