@@ -51,6 +51,11 @@ mod routes;
 #[cfg(test)]
 mod tests;
 
+pub use crate::oltp_replication::authority::control::search::MAX_REPORT_RANGES;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::oltp_replication::authority::control::search::move_ready;
+
 pub const SEARCH_PROTOCOL: &str = "nabedra-search/1";
 pub const SEARCH_VERSION: u16 = 1;
 /// Bound of the JSON transport header ([`SearchPrologue`]).

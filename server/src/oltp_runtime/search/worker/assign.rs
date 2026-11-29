@@ -5,9 +5,12 @@
 //! then drops it only if the drop names the epoch it holds: a late drop of an earlier assignment
 //! never deletes a later one. An assignment at or below the largest epoch it dropped is ignored.
 //! The report is a heartbeat: it repeats every poll until Control has it.
-use super::{Phase, RangeInfo, TableState, Voter, Worker, convert};
+use super::{Phase, RangeInfo, Voter, Worker, convert, refused};
 use crate::oltp_replication::{
-    search_rpc::{CloseInterest, ColumnState, RangeReport, RoutesRequest, SearchReport},
+    search_rpc::{
+        CloseInterest, ColumnState, MAX_REPORT_RANGES, RangeReport, RoutesReply, RoutesRequest,
+        SearchReport,
+    },
     types::{AppliedPosition, Text},
 };
 use nabedra_vector::{runtime::Class, types::RangeId, worker::ColumnSpec};
@@ -32,6 +35,7 @@ struct Wanted {
     group: crate::oltp_replication::types::GroupIdentity,
     span: crate::oltp::mvcc::store::KeySpan,
     routing_epoch: u64,
+    shard: u32,
     epoch: u64,
     draining: Option<crate::oltp_replication::search_rpc::Draining>,
 }
@@ -95,8 +99,11 @@ impl Worker {
 
     /// One round: assignments, close interest, background work, reports.
     pub(crate) async fn poll(self: &Arc<Self>) {
-        for table in self.config.tables.clone() {
-            let _ = self.poll_table(table).await;
+        let mut reconciled = Vec::new();
+        for &table in &self.config.tables {
+            if self.poll_table(table).await.is_ok() {
+                reconciled.push(table);
+            }
         }
         self.send_interest().await;
         let now = nabedra_rt::time::unix_ms();
@@ -107,7 +114,9 @@ impl Worker {
                     t.maintain(8)
                 })
                 .await;
-            self.report(table).await;
+            if reconciled.contains(&table) {
+                self.report(table).await;
+            }
         }
     }
 
@@ -128,19 +137,48 @@ impl Worker {
         voters
     }
 
+    async fn table_routes(
+        &self,
+        table: Uuid,
+    ) -> Result<RoutesReply, crate::protocol::ProtocolError> {
+        let mut request = RoutesRequest {
+            table_id: table,
+            after: None,
+            max: 1024,
+        };
+        let mut routes = self.ports.control.routes(request.clone()).await?;
+        while let Some(next) = routes.next.take() {
+            let changed = || {
+                refused(
+                    crate::protocol::ErrorCode::StorageUnavailable,
+                    "search routes changed while paging",
+                )
+            };
+            if request
+                .after
+                .as_ref()
+                .is_some_and(|after| convert::encode_key(&next) <= convert::encode_key(after))
+            {
+                return Err(changed());
+            }
+            request.after = Some(next);
+            let page = self.ports.control.routes(request.clone()).await?;
+            if (page.schema_epoch, page.routing_epoch)
+                != (routes.schema_epoch, routes.routing_epoch)
+            {
+                return Err(changed());
+            }
+            routes.shards.extend(page.shards);
+            routes.next = page.next;
+        }
+        Ok(routes)
+    }
+
     async fn poll_table(
         self: &Arc<Self>,
         table: Uuid,
     ) -> Result<(), crate::protocol::ProtocolError> {
-        let routes = self
-            .ports
-            .control
-            .routes(RoutesRequest {
-                table_id: table,
-                after: None,
-                max: 1024,
-            })
-            .await?;
+        let routes = self.table_routes(table).await?;
         if !self.tables().contains_key(&table) {
             let descriptor = self.ports.directory.descriptor(table).await?;
             self.open_table(&descriptor, &routes.columns).await?;
@@ -159,6 +197,7 @@ impl Worker {
                     (None, Some(m)) => (m.epoch, None),
                     (None, None) => continue,
                 };
+                let shard_index = i as u32; // Control bounds an assignment to 1024 shards.
                 for route in &routes.shards {
                     if shard.spans.iter().any(|s| inside(s, &route.span)) {
                         let id = convert::range_id(&route.group);
@@ -168,6 +207,7 @@ impl Worker {
                                 group: route.group.clone(),
                                 span: route.span.clone(),
                                 routing_epoch: route.routing_epoch,
+                                shard: shard_index,
                                 epoch,
                                 draining,
                             },
@@ -198,6 +238,7 @@ impl Worker {
                         .map(|d| d.ended_epoch);
                     self.update(table, id, |r| {
                         r.draining = w.draining;
+                        r.shard = w.shard;
                         if w.draining.is_none() {
                             r.epoch = r.epoch.max(w.epoch);
                         }
@@ -244,6 +285,7 @@ impl Worker {
                 voter: 0,
                 leader: None,
                 phase,
+                shard: w.shard,
                 epoch: w.epoch,
                 draining: None,
                 interest_until: 0,
@@ -327,61 +369,220 @@ impl Worker {
 
     /// The ready report and heartbeat of a table (IndexLifecycle `FinishSync`, `ReportAgain`).
     pub(crate) async fn report(&self, table: Uuid) {
-        let ranges: Vec<(RangeId, RangeInfo)> = match self.tables().get(&table) {
-            Some(TableState { ranges, .. }) => {
-                ranges.iter().map(|(id, r)| (*id, r.clone())).collect()
-            }
+        let ids = match self.tables().get(&table) {
+            Some(t) => t.ranges.keys().copied().collect::<Vec<_>>(),
             None => return,
         };
-        let ids: Vec<RangeId> = ranges.iter().map(|(id, _)| *id).collect();
         let got = self.on_core(table, Class::Maintenance, move |t| {
-            let columns: Vec<u16> = t.spec().columns.iter().map(ColumnSpec::id).collect();
-            let status: Vec<_> = ids.iter().map(|r| t.status(*r).ok()).collect();
+            let mut columns: Vec<u16> = t.spec().columns.iter().map(ColumnSpec::id).collect();
+            columns.sort_unstable();
+            let status: BTreeMap<_, _> = ids
+                .into_iter()
+                .filter_map(|id| t.status(id).ok().map(|status| (id, status)))
+                .collect();
             (columns, status, t.memory_used())
         });
         let Ok((columns, status, memory_used)) = got.await else {
             return;
         };
-        let mut reports = Vec::new();
-        let mut epoch = 0;
-        for ((id, info), s) in ranges.into_iter().zip(status) {
-            epoch = epoch.max(info.epoch);
-            let Some(s) = s else { continue };
-            let state = |c: &u16| match (&s.damage, info.phase) {
-                (Some(why), _) => Text::new(why.chars().take(200).collect())
-                    .map_or(ColumnState::Syncing, ColumnState::Failed),
-                (None, Phase::Ready) if !s.syncing.contains(c) => ColumnState::Ready,
-                _ => ColumnState::Syncing,
+        let (queue, mut pending, snapshots) = {
+            let mut tables = self.tables();
+            let Some(t) = tables.get_mut(&table) else {
+                return;
             };
-            reports.push(RangeReport {
-                group_id: Uuid::from_u128(id.0),
-                routing_epoch: info.routing_epoch,
-                applied: AppliedPosition {
-                    term: s.term,
-                    node_id: 0,
-                    index: s.applied,
-                },
-                lag_ms: info.lag_ms,
-                columns: columns.iter().map(|c| (*c, state(c))).collect(),
-            });
-        }
-        let queue = self
-            .tables()
-            .get(&table)
-            .map_or(0, |t| self.cores.queued(t.core) as u32);
-        let report = SearchReport {
-            worker_id: self.config.worker_id,
-            process: self.process,
-            table_id: table,
-            assignment_epoch: epoch,
-            shard: 0,
-            report_id: self.report_id.fetch_add(1, Ordering::Relaxed) + 1,
-            page: 0,
-            pages: 1,
-            ranges: reports,
-            queue,
-            memory_used,
+            let mut snapshots = BTreeMap::<_, Vec<_>>::new();
+            for (id, info) in &t.ranges {
+                let range = status
+                    .get(id)
+                    .filter(|s| {
+                        (s.tag.group_format_version, s.tag.routing_epoch)
+                            == (info.group.group_format_version, info.routing_epoch)
+                    })
+                    .map(|s| {
+                        // Keep the repeated diagnostic short even when every column failed.
+                        let damage = s
+                            .damage
+                            .as_ref()
+                            .and_then(|why| Text::new(why.chars().take(30).collect()).ok());
+                        let state = |c: &u16| match &damage {
+                            Some(why) => ColumnState::Failed(why.clone()),
+                            None if info.phase == Phase::Ready
+                                && s.serving
+                                && !s.syncing.contains(c) =>
+                            {
+                                ColumnState::Ready
+                            }
+                            None => ColumnState::Syncing,
+                        };
+                        RangeReport {
+                            group_id: Uuid::from_u128(id.0),
+                            routing_epoch: info.routing_epoch,
+                            applied: AppliedPosition {
+                                term: s.term,
+                                node_id: 0,
+                                index: s.applied,
+                            },
+                            lag_ms: info.lag_ms,
+                            columns: columns.iter().map(|c| (*c, state(c))).collect(),
+                        }
+                    });
+                snapshots
+                    .entry((info.shard, info.epoch))
+                    .or_default()
+                    .push(range);
+            }
+            (
+                self.cores.queued(t.core) as u32,
+                std::mem::take(&mut t.pending_reports),
+                snapshots,
+            )
         };
-        let _ = self.ports.control.report(report).await;
+
+        let mut failed = BTreeMap::new();
+        for ((shard, epoch), snapshot) in snapshots {
+            let Some(ranges) = snapshot.into_iter().collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            let pages = if let Some(pages) = pending.remove(&(shard, epoch)).filter(|pages| {
+                // Applied positions and lag can advance while a page is retried.
+                let previous = pages.iter().flat_map(|page| &page.ranges);
+                previous
+                    .map(report_readiness)
+                    .eq(ranges.iter().map(report_readiness))
+            }) {
+                pages
+            } else {
+                let Ok(previous) =
+                    self.report_id
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                else {
+                    return;
+                };
+                let report = SearchReport {
+                    worker_id: self.config.worker_id,
+                    process: self.process,
+                    table_id: table,
+                    assignment_epoch: epoch,
+                    shard,
+                    report_id: previous + 1,
+                    page: u16::MAX,
+                    pages: u16::MAX,
+                    ranges: Vec::new(),
+                    queue,
+                    memory_used,
+                };
+                let Some(pages) = report_pages(report, ranges) else {
+                    continue;
+                };
+                pages
+            };
+
+            let mut retry = false;
+            for page in &pages {
+                retry |= self.ports.control.report(page.clone()).await.is_err();
+            }
+            if retry {
+                failed.insert((shard, epoch), pages);
+            }
+        }
+        if let Some(t) = self.tables().get_mut(&table) {
+            t.pending_reports = failed;
+        }
+    }
+}
+
+fn report_readiness(range: &RangeReport) -> (Uuid, u64, &[(u16, ColumnState)]) {
+    (range.group_id, range.routing_epoch, &range.columns)
+}
+
+fn report_pages(mut report: SearchReport, ranges: Vec<RangeReport>) -> Option<Vec<SearchReport>> {
+    const MAX_HEADER_BYTES: usize = 4 * 1024;
+    // Control encodes ReadRequest::Search(SearchRequest::Report(..)) in its header.
+    const CONTROL_WRAPPER_BYTES: usize = r#"{"search":{"report":}}"#.len();
+    // Size using the widest page and page count, then fill in both for each page.
+    let base = serde_json::to_vec(&report).ok()?.len() + CONTROL_WRAPPER_BYTES;
+    let mut bytes = base;
+    let mut pages = Vec::new();
+    for range in ranges {
+        let size = serde_json::to_vec(&range).ok()?.len();
+        if base + size > MAX_HEADER_BYTES {
+            return None;
+        }
+        if report.ranges.len() == MAX_REPORT_RANGES
+            || bytes + usize::from(!report.ranges.is_empty()) + size > MAX_HEADER_BYTES
+        {
+            pages.push(std::mem::take(&mut report.ranges));
+            bytes = base;
+        }
+        bytes += usize::from(!report.ranges.is_empty()) + size;
+        report.ranges.push(range);
+    }
+    if !report.ranges.is_empty() {
+        pages.push(std::mem::take(&mut report.ranges));
+    }
+    let total = u16::try_from(pages.len()).ok()?;
+    Some(
+        pages
+            .into_iter()
+            .enumerate()
+            .map(|(page, ranges)| SearchReport {
+                page: page as u16,
+                pages: total,
+                ranges,
+                ..report.clone()
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn vs14_report_pages_fit_the_encoded_control_header() {
+    let report = SearchReport {
+        worker_id: Uuid::from_u128(1),
+        process: Uuid::from_u128(2),
+        table_id: Uuid::from_u128(3),
+        assignment_epoch: u64::MAX,
+        shard: 0,
+        report_id: u64::MAX,
+        page: u16::MAX,
+        pages: u16::MAX,
+        ranges: Vec::new(),
+        queue: u32::MAX,
+        memory_used: u64::MAX,
+    };
+    let ranges = (1..=MAX_REPORT_RANGES)
+        .map(|id| RangeReport {
+            group_id: Uuid::from_u128(id as u128),
+            routing_epoch: u64::MAX,
+            applied: AppliedPosition {
+                term: u64::MAX,
+                node_id: u64::MAX,
+                index: u64::MAX,
+            },
+            lag_ms: u32::MAX,
+            columns: (1..=8)
+                .map(|id| {
+                    (
+                        id,
+                        ColumnState::Failed(Text::new("\\estimation".repeat(3)).unwrap()),
+                    )
+                })
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    let pages = report_pages(report, ranges.clone()).unwrap();
+    assert!(pages.len() > 1);
+    assert_eq!(
+        pages
+            .iter()
+            .flat_map(|page| &page.ranges)
+            .cloned()
+            .collect::<Vec<_>>(),
+        ranges
+    );
+    for page in pages {
+        let header = serde_json::json!({"search": {"report": page}});
+        assert!(serde_json::to_vec(&header).unwrap().len() <= 4 * 1024);
     }
 }

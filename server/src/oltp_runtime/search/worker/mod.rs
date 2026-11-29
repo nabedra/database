@@ -43,7 +43,7 @@ use crate::{
     },
     oltp_replication::{
         multiplex::{Purpose, ResidentGroup, WorkerClient},
-        search_rpc::{Draining, RoleCheck},
+        search_rpc::{Draining, RoleCheck, SearchReport},
         types::{ColumnId, GroupIdentity},
     },
     protocol::{ErrorCode, Outcome, ProtocolError, TableDescriptor},
@@ -190,6 +190,7 @@ pub(crate) struct RangeInfo {
     /// The node a leader hint named.
     pub leader: Option<u64>,
     pub phase: Phase,
+    pub shard: u32,
     /// The assignment epoch it syncs or serves under.
     pub epoch: u64,
     pub draining: Option<Draining>,
@@ -209,6 +210,7 @@ pub(crate) struct TableState {
     /// Column names from the Catalog's published columns, for `select` and the incarnation check.
     pub names: BTreeMap<ColumnId, String>,
     pub ranges: BTreeMap<RangeId, RangeInfo>,
+    pending_reports: BTreeMap<(u32, u64), Vec<SearchReport>>,
     /// The largest epoch whose assignment this worker dropped (kept with its checkpoints).
     pub dropped: u64,
     pub core: usize,
@@ -386,6 +388,7 @@ impl Worker {
                     layout: layout.clone(),
                     names: BTreeMap::new(),
                     ranges: BTreeMap::new(),
+                    pending_reports: BTreeMap::new(),
                     dropped: 0,
                     core,
                 },

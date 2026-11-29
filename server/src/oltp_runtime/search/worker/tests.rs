@@ -849,14 +849,7 @@ async fn vs14_reports_name_each_column_syncing_until_the_range_is_ready() {
     f.put(1, 11, [1.0, 0.0]);
     f.feed.down.lock().unwrap().extend([1, 2]);
     f.worker.poll().await;
-    let first = f.control.reports.lock().unwrap().last().cloned().unwrap();
-    assert!(
-        first
-            .ranges
-            .iter()
-            .all(|r| r.columns.iter().all(|(_, s)| *s != ColumnState::Ready)),
-        "{first:?}"
-    );
+    assert!(f.control.reports.lock().unwrap().is_empty());
     f.feed.down.lock().unwrap().clear();
     f.until(Phase::Ready).await;
     f.worker.poll().await;
@@ -873,6 +866,118 @@ async fn vs14_reports_name_each_column_syncing_until_the_range_is_ready() {
     let n = f.control.reports.lock().unwrap().len();
     f.worker.poll().await;
     assert_eq!(f.control.reports.lock().unwrap().len(), n + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs14_move_ready_needs_every_page_of_the_workers_shard_snapshot() {
+    use crate::oltp_replication::search_rpc::move_ready;
+
+    let f = fx("none");
+    let span = |start, end| KeySpan {
+        start: Some(Key::Int64(start)),
+        end: Some(Key::Int64(end)),
+    };
+    let mut a = assignment(1, 1, None);
+    a.shards[0].spans = vec![span(0, 1)];
+    a.shards.push(SearchShard {
+        spans: vec![span(1, 14)],
+        replicas: Vec::new(),
+    });
+    a.next = Some(SearchMove {
+        shard: 1,
+        add: ME,
+        remove: None,
+        epoch: 2,
+    });
+    f.control
+        .assignments
+        .lock()
+        .unwrap()
+        .insert(TABLE, a.clone());
+
+    let mut r = routes(&[(FAKE_DENSE, "emb")]);
+    r.shards = (0..14)
+        .map(|n| ShardRoute {
+            group: group(1000 + n as u128),
+            span: span(n, n + 1),
+            schema_epoch: 1,
+            routing_epoch: 1,
+        })
+        .collect();
+    let mut second = r.clone();
+    second.shards = r.shards.split_off(13);
+    r.next = Some(Key::Int64(13));
+    f.control.routes.push(Ok(r));
+    f.control.routes.push(Ok(second));
+    f.worker.poll().await;
+    assert!(f.control.reports.lock().unwrap().is_empty());
+    assert_eq!(f.control.routes.calls()[1].after, Some(Key::Int64(13)));
+
+    let ready = |n: u128| {
+        let worker = &f.worker;
+        async move {
+            let id = RangeId(1000 + n);
+            worker
+                .on_core(TABLE, Class::Apply, move |t| {
+                    t.begin_install(id, 1, 1)?;
+                    t.set_tag(
+                        id,
+                        nabedra_vector::worker::RangeTag {
+                            group_format_version: 1,
+                            routing_epoch: 1,
+                        },
+                    )?;
+                    t.finish_install(id)?;
+                    t.caught_up(id, 1)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            worker.update(TABLE, id, |r| r.phase = Phase::Ready);
+        }
+    };
+    for n in 0..13 {
+        ready(n).await;
+    }
+    f.worker.report(TABLE).await;
+    let stable = std::mem::take(&mut *f.control.reports.lock().unwrap());
+    assert_eq!(stable.len(), 1);
+    assert_eq!((stable[0].shard, stable[0].assignment_epoch), (0, 1));
+    assert!(!move_ready(&a, &stable));
+
+    ready(13).await;
+    // Page 1 fails after page 0 reaches Control. The replay is the same snapshot.
+    f.control.report.push(Ok(()));
+    f.control.report.push(Ok(()));
+    f.control
+        .report
+        .push(Err(super::super::testkit::unscripted()));
+    f.worker.report(TABLE).await;
+    let sent = std::mem::take(&mut *f.control.reports.lock().unwrap());
+    assert_eq!(sent.len(), 3);
+    assert_eq!(
+        (
+            sent[1].shard,
+            sent[1].assignment_epoch,
+            sent[1].page,
+            sent[1].pages
+        ),
+        (1, 2, 0, 2)
+    );
+    assert_eq!((sent[2].page, sent[2].pages), (1, 2));
+    assert_eq!(sent[1].ranges.len(), 12);
+    assert_eq!(sent[2].ranges.len(), 1);
+    assert!(!move_ready(&a, &sent[..2]));
+    assert!(!move_ready(&a, &sent[2..]));
+    assert!(move_ready(&a, &sent));
+
+    f.worker.report(TABLE).await;
+    let retried = std::mem::take(&mut *f.control.reports.lock().unwrap());
+    assert_eq!(retried[1..], sent[1..]);
+    f.worker.report(TABLE).await;
+    let heartbeat = f.control.reports.lock().unwrap();
+    assert!(heartbeat[1].report_id > retried[1].report_id);
+    assert!(move_ready(&a, &heartbeat));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
