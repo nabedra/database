@@ -283,6 +283,16 @@ impl Cluster {
     /// tombstone (also of a key that never existed, as OD-2 writes for a miss).
     async fn commit(&self, model: &mut Model, key: i64, row: Option<(serde_json::Value, Vec<u8>)>) {
         let at = self.stamps.next.fetch_add(1, Ordering::SeqCst);
+        self.commit_at(model, key, row, at).await;
+    }
+
+    async fn commit_at(
+        &self,
+        model: &mut Model,
+        key: i64,
+        row: Option<(serde_json::Value, Vec<u8>)>,
+        at: u64,
+    ) {
         let shared = &self.voters[0].shared;
         let json = |value: &serde_json::Value| {
             CanonicalJson::from_serializable(shared, value, crate::protocol::MAX_BODY_BYTES)
@@ -1074,6 +1084,87 @@ async fn vs16_collection_preserves_a_worker_one_update_behind_a_sweep() {
     let dump = collection_dump(&cluster.voters[leader], cluster.group.group_id).await;
     assert_eq!(dump.iter().filter(|(key, _)| key[0] == b'v').count(), 1);
     cluster.commit(&mut model, 2, None).await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs16_collection_bounds_vector_bytes_during_concurrent_writes_on_all_voters() {
+    use crate::oltp_runtime::search::collector::{Sweep, TICK_PAGES, visit};
+
+    let cluster = Cluster::new().await;
+    let mut model = Model::default();
+    let leader = cluster.leader().await;
+    let handle = &cluster.voters[leader].handle;
+    let mut sweep = Sweep::default();
+    let row = |at| {
+        let bytes = (at as f32).to_le_bytes().repeat(2);
+        Some((serde_json::json!({"id": 1, "value": at}), bytes))
+    };
+
+    for round in 0..4 {
+        let oldest_pending = cluster.stamps.next.load(Ordering::SeqCst);
+        for key in 0..16 {
+            cluster.commit(&mut model, 1, row(key + 16 * round)).await;
+        }
+        let through = cluster.barrier_index().await;
+        for voter in 0..cluster.voters.len() {
+            cluster.purge(voter, through).await;
+        }
+
+        let raced = cluster.stamps.next.fetch_add(1, Ordering::SeqCst);
+        let (sampled, snapshot_read) = oneshot::channel();
+        let (written, wait_for_write) = oneshot::channel();
+        let gate = Mutex::new(Some((sampled, wait_for_write)));
+        let reader = handle.clone();
+        let gated = (**handle).clone().with_collection_log(move || {
+            let (sampled, wait_for_write) = gate.lock().unwrap().take().unwrap();
+            let reader = reader.clone();
+            Box::pin(async move {
+                let bound = reader.collection_log().await?;
+                sampled.send(()).unwrap();
+                wait_for_write.await.unwrap();
+                Ok(bound)
+            })
+        });
+        let mut remaining = TICK_PAGES;
+        let mut cut = None;
+        let (result, ()) = tokio::join!(
+            visit(
+                &gated,
+                &*cluster.stamps,
+                |_| Box::pin(async { Ok(u64::MAX) }),
+                &mut cut,
+                &mut sweep,
+                &mut remaining,
+            ),
+            async {
+                snapshot_read.await.unwrap();
+                cluster.commit_at(&mut model, 1, row(raced), raced).await;
+                written.send(()).unwrap();
+            }
+        );
+        result.unwrap();
+        assert_eq!(remaining, TICK_PAGES - 1);
+        let barrier = cluster.barrier_index().await;
+        for voter in &cluster.voters {
+            watchdog(|| async { voter.consensus.applied_index().filter(|at| *at >= barrier) })
+                .await;
+        }
+        let expected = collection_dump(&cluster.voters[leader], cluster.group.group_id).await;
+        for voter in &cluster.voters {
+            let dump = collection_dump(voter, cluster.group.group_id).await;
+            assert_eq!(dump, expected);
+            let vector_bytes: usize = dump.iter()
+                .filter(|(key, _)| key[0] == b'x')
+                .map(|(_, value)| value.len())
+                .sum();
+            // One batch and the raced write are retained; preceding batches are reclaimed.
+            assert_eq!(vector_bytes, 17 * 13);
+            let config = dump.iter().find(|(key, _)| key == b"mvcc/config/v1").unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&config.1).unwrap();
+            assert_eq!(config["gc_floor"], oldest_pending);
+        }
+    }
     cluster.shutdown().await;
 }
 

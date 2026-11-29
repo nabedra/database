@@ -37,7 +37,7 @@ STORAGE_TESTS = {
     "wide_digest": "recovers_a_wide_continuation",
     "delete_anchor": "keeps_vectors_named",
     "skip_anchor_refs": "keeps_vectors_named",
-    "feed_raced": "refuses_a_cut_when_the_feed_changed",
+    "feed_raced": "lowers_a_cut_when_the_feed_changed",
     "keep_tombstone": "removes_a_deleted_row_only",
     "stop_wide_mismatch": "resumes_a_shifted_wide_bookmark",
 }
@@ -71,12 +71,14 @@ def storage_sources():
                      '        || config.split_child.is_some_and(|child| !child.complete && !collection_mutant("copying_child"))')
     search = replace(search, "if !has_search_columns(&config) {",
                      'if !has_search_columns(&config) && !collection_mutant("search_columns") {')
-    search = replace(search, "if feed::changed_after(tx, command.through)? {",
-                     'if feed::changed_after(tx, command.through)? && !collection_mutant("feed_raced") {')
     search = replace(search, "if command.safe_ts.get() > config.gc_floor {",
                      'if (command.safe_ts.get() > config.gc_floor && !collection_mutant("floor")) || collection_mutant("lower_floor") {')
     search = replace(search, "if encoded_length(&config, METADATA_BYTES).is_err() {\n            return reject(tx, Fault::ResourceLimit);",
                      'if encoded_length(&config, METADATA_BYTES).is_err() && !collection_mutant("metadata") {\n            return reject(tx, Fault::ResourceLimit);')
+
+    feed = (STORE / "feed.rs").read_text()
+    feed = replace(feed, "cut = cut.min(oldest);",
+                   'if !collection_mutant("feed_raced") { cut = cut.min(oldest); }')
 
     row = (STORE / "row.rs").read_text()
     row = replace(row, "let cost = view.delete_cost(key.len());\n        if self.bytes != 0 && self.bytes + cost > COLLECT_BYTES {",
@@ -106,6 +108,7 @@ def storage_sources():
                   "self.reads + 1 < collection_read_limit() && self.record_read()")
     return {
         STORE / "search.rs": search + GUARD,
+        STORE / "feed.rs": feed + GUARD,
         STORE / "row.rs": row + GUARD + """
 fn collection_read_limit() -> usize {
     if collection_mutant("read_budget") { 16_384 } else { COLLECT_READS }

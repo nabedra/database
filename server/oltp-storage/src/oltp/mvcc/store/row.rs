@@ -734,7 +734,7 @@ impl CollectionPage {
         !self.deletes.is_empty()
     }
 
-    fn reply(self) -> Result<ParticipantReply, ProtocolError> {
+    fn reply(self, lowered_to: Option<ReadTs>) -> Result<ParticipantReply, ProtocolError> {
         let Self {
             rows,
             removed_heads,
@@ -750,6 +750,7 @@ impl CollectionPage {
         {
             let digest = cursor_digest(key)?;
             return Ok(ParticipantReply::VersionsCollectedWide {
+                lowered_to,
                 rows,
                 advance: rows - removed_heads,
                 versions,
@@ -759,6 +760,7 @@ impl CollectionPage {
             });
         }
         Ok(ParticipantReply::VersionsCollected {
+            lowered_to,
             rows,
             versions,
             vectors,
@@ -828,12 +830,13 @@ pub(super) fn wide_cursor(
 pub(super) fn collect_page(
     tx: &mut GroupTransaction<'_>,
     command: &search::CollectVersions,
+    lowered_to: Option<ReadTs>,
 ) -> Result<ParticipantReply, ProtocolError> {
     let mut page = scan_collection(tx.read_view(), command)?;
     for key in std::mem::take(&mut page.deletes) {
         tx.delete(&key)?;
     }
-    page.reply()
+    page.reply(lowered_to)
 }
 
 pub(super) fn scan_collection(

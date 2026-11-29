@@ -285,6 +285,7 @@ pub enum ParticipantReply {
         complete: bool,
     },
     VersionsCollected {
+        lowered_to: Option<ReadTs>,
         rows: u16,
         versions: u64,
         vectors: u64,
@@ -292,6 +293,7 @@ pub enum ParticipantReply {
         vector_after: Option<search::CollectionVectorCursor>,
     },
     VersionsCollectedWide {
+        lowered_to: Option<ReadTs>,
         rows: u16,
         advance: u16,
         versions: u64,
@@ -729,7 +731,7 @@ fn apply(
             return index_reclaim::apply(tx, group, config, *reclaim);
         }
         ParticipantCommand::CollectVersions(collect) => {
-            return search::collect_versions(tx, group, config, collect);
+            return search::collect_versions(tx, group, config, position, collect);
         }
         ParticipantCommand::SearchFence(fence) => {
             return search::fence(tx, group, config, position, fence);

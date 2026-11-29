@@ -38,6 +38,7 @@ impl S {
 
 fn collected(rows: u16, versions: u64, vectors: u64, next: Option<i64>) -> ParticipantReply {
     ParticipantReply::VersionsCollected {
+        lowered_to: None,
         rows,
         versions,
         vectors,
@@ -336,6 +337,7 @@ async fn vs16_collection_parts_a_long_row_when_its_deletes_fill_the_byte_budget(
             vectors: x,
             next,
             vector_after,
+            ..
         } = reply
         else {
             panic!("{reply:?}");
@@ -418,6 +420,7 @@ async fn vs16_collection_recovers_a_wide_continuation_and_checks_its_digest() {
         vectors: 0,
         digest,
         vector_after: None,
+        ..
     } = reply
     else {
         panic!("{reply:?}");
@@ -491,19 +494,67 @@ async fn vs16_collection_refuses_uninitialized_ranges_and_fences_empty_search_ra
 
 
 #[tokio::test]
-async fn vs16_collection_refuses_a_cut_when_the_feed_changed_after_the_log_read() {
+async fn vs16_collection_lowers_a_cut_when_the_feed_changed_after_the_log_read() {
     let mut s = S::new().await;
     put(&mut s, 1, 10, None, Some(1)).await;
+    s.collect(10, None, 1).await;
     let mut command = s.collection(20, None, 1);
     command.through = s.last();
     put(&mut s, 1, 12, Some(10), Some(2)).await;
-    assert_eq!(
-        s.f.submit(ParticipantCommand::CollectVersions(command))
-            .await,
-        ParticipantReply::Rejected(Fault::Conflict),
-    );
-    assert_eq!(s.count(VALUE).await, 2);
-    assert_eq!(s.count(VECTOR).await, 2);
+    put(&mut s, 1, 15, Some(12), Some(3)).await;
+    // A later marker must not hide the minimum of the intervening writes.
+    assert_eq!(s.close(18).await, SearchReply::Closed { floor: ts(18) });
+
+    for obsolete in [1, 0] {
+        assert!(matches!(
+            s.f.submit(ParticipantCommand::CollectVersions(command.clone())).await,
+            ParticipantReply::VersionsCollected { lowered_to: Some(cut), versions, vectors, .. }
+                if cut == ts(12) && versions == obsolete && vectors == obsolete
+        ));
+        assert!(s.f.machine().read_at(ts(11), s.f.key(1)).await.is_err());
+        assert_eq!(s.at(1, 12).await.vectors[&PLAIN], (12, vec![2; 8]));
+        assert_eq!(s.count(VECTOR).await, 2);
+    }
+    // A fresh bound can move past the old minimum after the records are purged.
+    assert_eq!(s.collect(20, None, 1).await, collected(1, 1, 1, None));
+    assert_eq!(s.count(VECTOR).await, 1);
+}
+
+#[tokio::test]
+async fn vs16_collection_recovers_a_raced_cut_after_restart_and_snapshot_install() {
+    let fs = FaultFs::new();
+    let mut s = S::on(Some(&fs)).await;
+    put(&mut s, 1, 10, None, Some(1)).await;
+    s.collect(10, None, 1).await;
+    let mut command = s.collection(20, None, 1);
+    command.through = s.last();
+    put(&mut s, 1, 12, Some(10), Some(2)).await;
+    put(&mut s, 1, 15, Some(12), Some(3)).await;
+    let command = ParticipantCommand::CollectVersions(command);
+
+    let mut copy = s.f.replica_of_inactive().await;
+    let snapshot = s.f.machine().store().export_snapshot(BUDGET).await.unwrap();
+    copy.machine.store().install_snapshot(snapshot, BUDGET).await.unwrap();
+    copy.index = s.f.replica.index;
+
+    let Fixture { replica, pool, pool_identity, group, dir, .. } = s.f;
+    let index = replica.index;
+    drop((replica, pool));
+    let shared = shared();
+    let pool = open_on(&dir, &fs.crash(), &pool_identity, &shared);
+    let mut restarted = Replica {
+        machine: ParticipantMachine::new(pool.group(group).await.unwrap()).unwrap(),
+        shared,
+        index,
+    };
+    let reply = restarted.submit(command.clone()).await;
+    assert!(matches!(
+        reply,
+        ParticipantReply::VersionsCollected { lowered_to: Some(cut), versions: 1, .. }
+            if cut == ts(12)
+    ));
+    assert_eq!(copy.submit(command).await, reply);
+    assert_eq!(copy.dump().await, restarted.dump().await);
 }
 
 /// Review proof (rv-gc H2): when a pin holds the first version, all

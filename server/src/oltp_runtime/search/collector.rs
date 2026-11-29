@@ -274,6 +274,7 @@ pub(super) async fn collect_range(
         };
         let (rows, versions, vectors, next) = match reply {
             ParticipantReply::VersionsCollected {
+                lowered_to,
                 rows,
                 versions,
                 vectors,
@@ -283,6 +284,7 @@ pub(super) async fn collect_range(
                 let next = next
                     .map(|after| {
                         let next = CollectVersions {
+                            safe_ts: lowered_to.unwrap_or(collect.safe_ts),
                             after: Some(after),
                             vector_after,
                             ..collect.clone()
@@ -297,6 +299,7 @@ pub(super) async fn collect_range(
                 (rows, versions, vectors, next)
             }
             ParticipantReply::VersionsCollectedWide {
+                lowered_to,
                 rows,
                 advance,
                 versions,
@@ -305,6 +308,7 @@ pub(super) async fn collect_range(
                 vector_after,
             } => {
                 let mut collect = collect.clone();
+                collect.safe_ts = lowered_to.unwrap_or(collect.safe_ts);
                 collect.vector_after = vector_after;
                 let next = nabedra_rt::time::timeout(
                     TIMEOUT,
@@ -317,7 +321,9 @@ pub(super) async fn collect_range(
             ParticipantReply::Rejected(fault) => {
                 REFUSED.fetch_add(1, Relaxed);
                 stats.refused = Some(fault);
-                break;
+                // Defer this range so it can start again with fresh bounds.
+                sweep.next = None;
+                return Ok(stats);
             }
             _ => return Err(unavailable("unexpected version collection reply")),
         };
