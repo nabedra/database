@@ -1,0 +1,15 @@
+id = "VEC-BUG-idle-embedding-placement-reads"
+title = "Idle embedders repeatedly rediscover the full placement"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G07", "VEC-G13"]
+scenarios = ["VS12", "VS19"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/worker_runtime/archive/tests/search/publication/backfill.rs::verify_idle_placement_cost"
+seed = 0
+evidence = "w4/rv-kw.md finding 3 and w4/kw2/server-search.log"
+why_not_caught = "The production test observed embedding results and recovery without counting placement reads."
+invariant_added = "With one stable table and range, 240 idle sweeps make 12 placement reads each from Control and Catalog. The EmbedLeader barrier is sent once after locating the Data leader and again after invalidation."
+fix_commits = ["2328f98ea118890be40729aef7cd74a015160957"]
+revert_patch_ok = false
