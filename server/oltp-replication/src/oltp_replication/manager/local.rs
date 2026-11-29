@@ -164,6 +164,7 @@ impl LocalWorker {
             damage_sink: Arc::new(Mutex::new(None)),
             health: Arc::default(),
             search_images: Default::default(),
+            search_roles: directory.clone(),
             features: Arc::default(),
         });
         let operator = LocalOperatorPermit::from_local_bootstrap(

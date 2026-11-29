@@ -599,6 +599,7 @@ impl RegisteredWorker {
             damage_sink: Arc::new(Mutex::new(None)),
             health: Arc::default(),
             search_images: Default::default(),
+            search_roles: directory.clone(),
             features: Arc::default(),
         });
         #[cfg(feature = "sim")]
