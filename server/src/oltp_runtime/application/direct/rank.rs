@@ -343,7 +343,6 @@ impl Ranker {
         };
         let names = select(plan.query, &route.table)?;
         let bound = reply_bound(&route.table, &names, plan.rankings.len(), shape.worker_depth());
-        let remaining = deadline.saturating_duration_since(nabedra_rt::time::now());
         let base = QueryRequest {
             table_id: plan.table_id,
             assignment_epoch: route.assignment_epoch,
@@ -364,10 +363,11 @@ impl Ranker {
                 .collect::<Result<_, _>>()?,
             stats,
             budget: QueryBudget {
-                cpu_us: u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX),
+                // The two time budgets are set when each replica call starts.
+                cpu_us: 0,
                 io_bytes: QUERY_IO_BYTES,
                 memory_bytes: QUERY_MEMORY_BYTES,
-                deadline_ms: u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX),
+                deadline_ms: 0,
             },
             class: if plan.options.exact {
                 QueryClass::Exact
@@ -651,11 +651,15 @@ impl Ranker {
         let max_reply_bytes = bound.wire_bytes(&request);
         let request = &request;
         self.ask_one(&shard.replicas, deadline, |worker| async move {
+            let mut request = request.clone();
             let start = nabedra_rt::time::now();
+            let remaining = deadline.saturating_duration_since(start);
+            request.budget.cpu_us = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
+            request.budget.deadline_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
             let (reply, _) = self
                 .ports
                 .workers
-                .query(&worker, request.clone(), vectors.clone(), max_reply_bytes)
+                .query(&worker, request, vectors.clone(), max_reply_bytes)
                 .await?;
             Ok(match reply {
                 QueryReply::Done {
@@ -708,12 +712,12 @@ impl Ranker {
         }
         let remaining = deadline.saturating_duration_since(nabedra_rt::time::now());
         hedge::ask(&order, self.observed.hedge_after(remaining), |worker| {
-            let call = send(worker.clone());
+            let send = &send;
             async move {
                 if nabedra_rt::time::now() >= deadline {
                     return Err(ReplicaError::Deadline);
                 }
-                nabedra_rt::time::timeout_at(deadline, call)
+                nabedra_rt::time::timeout_at(deadline, send(worker.clone()))
                     .await
                     .map_err(|_| ReplicaError::Deadline)?
                     .map_err(ReplicaError::Remote)

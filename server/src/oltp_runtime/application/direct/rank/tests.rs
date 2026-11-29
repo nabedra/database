@@ -1727,3 +1727,24 @@ async fn vs06_bm25_counts_must_tile_the_entire_table() {
     assert_eq!(world.workers.calls("stats"), 2);
     assert_eq!(world.workers.calls("query"), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn vs06_hedge_spends_only_the_time_remaining_when_sent() {
+    let world = World::docs(Vec::new(), &[], &[vec![0]]);
+    world.workers.replica(worker(0), |r| r.delay = super::GATEWAY_DEADLINE);
+    world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 5)).await.unwrap();
+    let queries = world.workers.queries.lock().unwrap();
+    let [(first, primary, _), (second, hedge, _)] = queries.as_slice() else {
+        panic!("expected one primary and one hedge");
+    };
+    assert_eq!((*first, *second), (worker(0), worker(1)));
+    let hedge_delay = super::GATEWAY_DEADLINE / 5;
+    assert_eq!(
+        u128::from(primary.budget.deadline_ms - hedge.budget.deadline_ms),
+        hedge_delay.as_millis(),
+    );
+    assert_eq!(
+        u128::from(primary.budget.cpu_us - hedge.budget.cpu_us),
+        hedge_delay.as_micros(),
+    );
+}
