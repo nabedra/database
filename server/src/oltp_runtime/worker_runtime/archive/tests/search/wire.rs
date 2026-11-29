@@ -2,18 +2,25 @@ use super::*;
 use crate::{
     oltp_replication::{
         TlsMaterial,
-        authority::control::search::{SearchRequest, SearchStatus},
+        authority::control::{
+            ApiEnrollment,
+            search::{SearchRequest, SearchStatus},
+        },
         multiplex::PeerDirectory,
         search_rpc::{
             RoutesRequest, SearchCommand, SearchMember, SearchMethod, SearchMove, SearchRead,
             SearchRole,
         },
     },
-    oltp_runtime::search::{
-        connection::Bootstrap,
-        embedder::provider::tests::FakeProvider,
-        ports::VoterAddr,
-        worker::{SearchClient, SearchQueryClient},
+    oltp_runtime::{
+        http_runtime::HttpRuntime,
+        remote_api::{PrivateTls, RemoteConfig, RemoteRuntime},
+        search::{
+            connection::Bootstrap,
+            embedder::provider::tests::FakeProvider,
+            ports::VoterAddr,
+            worker::{SearchClient, SearchQueryClient},
+        },
     },
 };
 use bytes::Bytes;
@@ -29,6 +36,7 @@ use std::{
 
 const LIMIT: Duration = Duration::from_secs(35);
 const TOKEN: &str = "wired-search";
+const ADMIN: &str = "wired-search-admin";
 
 fn cert(root: &Path, ca: &Path) -> Digest {
     fn openssl(root: &Path, args: &[&str]) {
@@ -201,8 +209,18 @@ async fn operation(
     name: &str,
     payload: Value,
 ) -> Result<Value, Value> {
+    post(api, "/v1/operations", token, name, payload).await
+}
+
+async fn post(
+    api: SocketAddr,
+    path: &str,
+    token: &str,
+    name: &str,
+    payload: Value,
+) -> Result<Value, Value> {
     let body = serde_json::to_vec(&request(name, payload)).unwrap();
-    let request = Request::post("/v1/operations")
+    let request = Request::post(path)
         .header("host", api.to_string())
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
@@ -288,18 +306,7 @@ fn enroll_process(
     database: &Text<128>,
     role: SearchRole,
 ) -> (WorkerEnrollment, PathBuf, TcpListener) {
-    std::fs::create_dir(root).unwrap();
-    let certificate_sha256 = cert(root, ca);
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = Text::new(socket.local_addr().unwrap().to_string()).unwrap();
-    let enrollment = WorkerEnrollment {
-        worker_id: nabedra_rt::ids::uuid_v4(),
-        incarnation: nabedra_rt::ids::uuid_v4(),
-        enrollment_revision: 1,
-        endpoint,
-        server_name: "localhost".try_into().unwrap(),
-        certificate_sha256,
-    };
+    let (enrollment, socket) = new_enrollment(root, ca);
     let member = root.join("enrollment.json");
     std::fs::write(
         &member,
@@ -327,6 +334,22 @@ fn enroll_process(
     let path = root.join("bootstrap.json");
     write_protected(&path, &bootstrap);
     (enrollment, path, socket)
+}
+
+fn new_enrollment(root: &Path, ca: &Path) -> (WorkerEnrollment, TcpListener) {
+    std::fs::create_dir(root).unwrap();
+    let certificate_sha256 = cert(root, ca);
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Text::new(socket.local_addr().unwrap().to_string()).unwrap();
+    let enrollment = WorkerEnrollment {
+        worker_id: nabedra_rt::ids::uuid_v4(),
+        incarnation: nabedra_rt::ids::uuid_v4(),
+        enrollment_revision: 1,
+        endpoint,
+        server_name: "localhost".try_into().unwrap(),
+        certificate_sha256,
+    };
+    (enrollment, socket)
 }
 
 fn ranking(column: &str, op: &str, value: Value) -> Value {
@@ -401,6 +424,107 @@ async fn verify_rankings(api: SocketAddr, table: Uuid, attempt: usize) {
     assert_eq!(lists.len(), 2, "{results}");
     assert_rows(&lists[0], ["a", "b"], blue_body, blue_vector);
     assert_rows(&lists[1], ["b", "a"], blue_body, blue_vector);
+}
+
+async fn refuse_wrong_http_role(api: SocketAddr, table: Uuid) {
+    let mut batch = rank_query(table, json!({"rankings": []}));
+    batch["batch"] = json!([ranking("e", "dot", json!("query blue wrong role"))]);
+    for (name, payload) in [
+        ("table.search_status", json!({"table_id": table})),
+        ("query.rank_many", batch),
+        (
+            "query.rank",
+            rank_query(
+                table,
+                json!({"rankings": [ranking("body", "match", json!("blue"))]}),
+            ),
+        ),
+    ] {
+        let error = operation(api, ADMIN, name, payload).await.unwrap_err();
+        assert_eq!(error["error"]["code"], "unauthorized", "{name}: {error}");
+    }
+}
+
+async fn verify_remote_gateway(
+    local_api: SocketAddr,
+    root: &Path,
+    ca: &Path,
+    control: &GroupIdentity,
+    control_peer: &WorkerEnrollment,
+    table: Uuid,
+) {
+    let (enrollment, socket) = new_enrollment(root, ca);
+    let api_enrollment = ApiEnrollment {
+        database: control.database.clone(),
+        enrollment,
+    };
+    let enroll = json!({"expected": null, "next": api_enrollment});
+    let refused = post(
+        local_api,
+        "/v1/cluster/operations",
+        TOKEN,
+        "api.enroll",
+        enroll.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused["error"]["code"], "unauthorized", "{refused}");
+    let applied = post(local_api, "/v1/cluster/operations", ADMIN, "api.enroll", enroll)
+        .await
+        .unwrap();
+    assert_eq!(applied["service_role"], "api_ingress", "{applied}");
+
+    drop(socket);
+    let remote = RemoteRuntime::open(
+        RemoteConfig {
+            cluster_id: control.cluster_id,
+            control_group_id: control.group_id,
+            enrollment: api_enrollment,
+            worker_tls: PrivateTls {
+                cert_file: "search.pem".into(),
+                key_file: "search.key".into(),
+                ca_file: ca.join("ca.pem"),
+            },
+            control_peers: vec![control_peer.clone()],
+            scoped_oltp: false,
+            direct_oltp: true,
+        },
+        root,
+        control.database.as_str(),
+        TOKEN.into(),
+        resources(),
+    )
+    .await
+    .unwrap();
+    let gateway = remote.direct_gateway().unwrap();
+    nabedra_rt::time::timeout(LIMIT, async {
+        let mut tick = nabedra_rt::time::interval(Duration::from_millis(50));
+        while !gateway.vector() {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("remote gateway must observe vector activation in Control");
+
+    let app = remote
+        .application(TOKEN.into(), control.database.as_str().into(), ADMIN.into())
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop_http, stopped) = tokio::sync::oneshot::channel::<()>();
+    let http = nabedra_rt::task::spawn(crate::network::serve_router_keep_alive(
+        listener,
+        app,
+        None,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    verify_rankings(address, table, 0).await;
+    refuse_wrong_http_role(address, table).await;
+    stop_http.send(()).unwrap();
+    http.await.unwrap().unwrap();
+    remote.drain().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -480,7 +604,7 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
 
     // The CLI's HTTP listener and the runtime it serves, with the lone
     // runtime's services retained for the interrupted-fence proof below.
-    let app = runtime.application(TOKEN.into()).unwrap();
+    let app = runtime.application_with_admin(TOKEN.into(), ADMIN.into()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = listener.local_addr().unwrap();
     let (stop_http, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -696,6 +820,31 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
     // K records a missing model as a terminal row failure. Registering
     // the provider and requeuing then exercises the successful Set path.
     wait_for_embeddings(api, table, &mut embedder, 2).await;
+    let data = VoterAddr {
+        group: group.clone(),
+        ..voter.clone()
+    };
+    let routing_epoch = routes.shards[0].routing_epoch;
+    let failed = catalog_client
+        .failed_page(&data, routing_epoch, None)
+        .await
+        .unwrap();
+    assert_eq!(failed.requests.len(), 2);
+    let role_client = serde_json::from_slice::<Bootstrap>(&std::fs::read(&embedder_bootstrap).unwrap())
+        .unwrap()
+        .connect(&embed_root)
+        .unwrap();
+    role_client.directory.refresh(&role_client.control).await.unwrap();
+    let embed_client = SearchClient::new(
+        role_client.transport.client(),
+        role_client.shared,
+        nabedra_rt::ids::uuid_v4(),
+    );
+    assert!(embed_client.embed_leader(&data, routing_epoch).await.unwrap());
+    let denied = embed_client.requeue(&data, failed.requests[0].clone()).await.unwrap_err();
+    assert_eq!(denied.code, ErrorCode::Unauthorized);
+    assert_eq!(search_status(api, table).await["columns"]["e"]["failed_embeddings"], 2);
+
     let retry_args = |bootstrap| {
         [
             "retry-embeddings",
@@ -848,6 +997,10 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
             assert_eq!(refusal.code, ErrorCode::LimitExceeded);
         }
         verify_rankings(api, table, attempt).await;
+        if attempt == 0 {
+            refuse_wrong_http_role(api, table).await;
+            verify_remote_gateway(api, &root.join("api"), &ca, &control, &voter.worker, table).await;
+        }
         let status = search_status(api, table).await;
         for column in ["body", "v", "e"] {
             assert_eq!(status["columns"][column]["state"], "ready", "{status}");
