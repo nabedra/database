@@ -344,4 +344,66 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn vs12_query_embedding_uses_the_registry_and_shares_model_admission() {
+        let group = GroupIdentity {
+            cluster_id: Uuid::from_u128(1),
+            database: Text::try_from("db").unwrap(),
+            group_id: Uuid::from_u128(2),
+            kind: GroupKind::Control,
+            group_format_version: 1,
+        };
+        let shared = WorkerSharedResources::new(
+            1,
+            WorkerResources::default(),
+            SharedResourceConfig::default(),
+        )
+        .unwrap();
+        let control = Arc::new(FakeControl::default());
+        let provider = Arc::new(FakeProvider::default());
+        let scheduler = Arc::new(Scheduler::default());
+        let endpoint = Endpoint::new(
+            group,
+            Arc::new(FixedRole(Some(CallerRole::Worker))),
+            control.clone(),
+            provider.clone(),
+            shared,
+            scheduler.clone(),
+            1,
+        );
+        let model = super::super::tests::model("m");
+        let query = QueryEmbedRequest {
+            model: model.name.clone(),
+            text: "question".into(),
+        };
+        let deadline = time::now() + MAX_WAIT;
+        control.models.push(Ok(vec![]));
+        assert_eq!(
+            endpoint
+                .embed(query.clone(), deadline)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError,
+        );
+        assert!(provider.embed.calls().is_empty());
+
+        control.models.push(Ok(vec![model]));
+        provider.embed.push(Ok(vec![vec![1.0, 0.0]]));
+        let admitted_row = scheduler.reserve("m", 1, deadline).await.unwrap();
+        let waiting = endpoint.embed(query, deadline);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(
+            provider.embed.calls().is_empty(),
+            "the row occupies the model's only slot"
+        );
+        drop(admitted_row);
+        assert_eq!(waiting.await.unwrap(), vec![1.0, 0.0]);
+        assert_eq!(
+            provider.embed.calls(),
+            vec![("m".to_owned(), vec!["question".to_owned()])]
+        );
+    }
 }
