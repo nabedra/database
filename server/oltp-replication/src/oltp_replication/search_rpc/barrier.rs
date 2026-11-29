@@ -26,7 +26,7 @@ pub(crate) const LEASE_WITH_MARGIN: bool = false;
 pub(crate) const MAX_RANGES: usize = 256;
 /// Column incarnations per range.
 pub(crate) const MAX_COLUMNS: usize = 64;
-const MAX_BODY_BYTES: u32 = 256 << 10;
+const MAX_BODY_BYTES: u32 = 16 << 10;
 const MAX_REPLY_BYTES: usize = 64 << 10;
 const MAX_DEADLINE: Duration = Duration::from_secs(30);
 
