@@ -169,9 +169,14 @@ fn estimated_reach(
         return f64::INFINITY;
     }
     let (mean, deviation) = moments(observed);
-    // Dot's approximate promise still spans more lengths than the rows that reach it.
-    // Calibrate a wider residual distribution for dot than for cosine and L2.
-    let deviation = deviation * if op == Op::Dot { 1.10 } else { 0.95 };
+    // Dot's approximate promise spans more lengths than the rows that reach it.
+    // The rare tail also needs more margin than the fitted deviation alone.
+    let margin = match (op, recall >= 0.99) {
+        (Op::Dot, true) => 1.25,
+        (Op::Dot, false) => 1.10,
+        (_, _) => 1.02,
+    };
+    let deviation = deviation * margin;
     if deviation == 0.0 {
         return empirical;
     }
