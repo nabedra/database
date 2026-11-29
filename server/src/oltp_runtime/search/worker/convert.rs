@@ -15,7 +15,7 @@ use crate::{
     },
     protocol::{
         ColumnType as WireType, Comparison, ComparisonOp, Key, LogicalPredicate, Predicate,
-        RankOp as WireOp, Scalar, TableDescriptor, TextPredicate,
+        RankOp as WireOp, Scalar, TableDescriptor, TextPredicate, Vector,
     },
 };
 use nabedra_vector::{
@@ -24,7 +24,7 @@ use nabedra_vector::{
     worker::{FeedChange, FeedEntry, FeedRow, KeySpanBytes, Probe, RankOp},
 };
 use serde_json::{Map, Value as Json, value::RawValue};
-use std::{collections::BTreeMap, ops::Bound, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, ops::Bound, sync::Arc};
 use uuid::Uuid;
 
 /// A feed or query that does not fit the table: the range resyncs, or the query is refused.
@@ -434,21 +434,30 @@ fn scalar(t: ColumnType, v: &Scalar) -> Option<Value> {
 
 /// The selected columns of a row image, as one JSON object. Empty: the key only.
 pub(crate) fn select(
-    image: &[u8],
+    row: &FeedRow,
     columns: &[Text<128>],
+    incarnations: &BTreeMap<String, ColumnId>,
     limit: usize,
 ) -> Result<RowJson, serde_json::Error> {
     let empty = || Ok(RowJson(empty_object()));
     if columns.is_empty() {
         return empty();
     }
-    let Ok(object) = serde_json::from_slice::<BTreeMap<String, &RawValue>>(image) else {
+    let Ok(object) = serde_json::from_slice::<BTreeMap<String, &RawValue>>(&row.image) else {
         return empty();
     };
-    let picked: BTreeMap<_, _> = columns
-        .iter()
-        .filter_map(|c| Some((c.as_str(), *object.get(c.as_str())?)))
-        .collect();
+    let mut picked = BTreeMap::new();
+    for column in columns {
+        let name = column.as_str();
+        // A SetVector installs the value in the pinned row's vector section.
+        // The original row JSON can still omit the embedding or store null.
+        if let Some(values) = incarnations.get(name).and_then(|id| row.dense(*id)) {
+            let raw = serde_json::value::to_raw_value(&Vector::Dense(values.to_vec()))?;
+            picked.insert(name, Cow::Owned(raw));
+        } else if let Some(value) = object.get(name) {
+            picked.insert(name, Cow::Borrowed(*value));
+        }
+    }
     let mut count = nabedra_resources::memory::CountingWriter { bytes: 0, limit };
     serde_json::to_writer(&mut count, &picked)?;
     serde_json::value::to_raw_value(&picked).map(RowJson)
@@ -456,4 +465,24 @@ pub(crate) fn select(
 
 fn empty_object() -> Box<RawValue> {
     serde_json::value::to_raw_value(&Map::new()).unwrap_or_else(|_| RawValue::NULL.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vs12_selected_applied_embedding_comes_from_the_pinned_vector() {
+        let row = FeedRow {
+            image: br#"{"id":1,"e":null}"#.as_slice().into(),
+            dense: vec![(4, Arc::from([1.0, 0.0])), (2, Arc::from([0.0, 2.0]))],
+            ..FeedRow::default()
+        };
+        let names = ["id", "e", "pending"].map(|name| Text::try_from(name).unwrap());
+        let incarnations = BTreeMap::from([("e".to_owned(), 4), ("pending".to_owned(), 5)]);
+        let projection = select(&row, &names, &incarnations, 1024).unwrap();
+        let json: Json = serde_json::from_str(projection.0.get()).unwrap();
+        assert_eq!(json, serde_json::json!({"id": 1, "e": {"f32": "AACAPwAAAAA="}}));
+        assert!(select(&row, &names, &incarnations, projection.0.get().len() - 1).is_err());
+    }
 }

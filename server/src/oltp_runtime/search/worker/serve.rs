@@ -307,9 +307,20 @@ impl Worker {
                 .get(&table)
                 .map_or(0, |t| self.cores.queued(t.core) as u32)
         };
-        let built = {
+        let (built, projected_columns) = {
             let tables = self.tables();
-            tables.get(&table).map(|t| self.build(t, &req, vectors))
+            match tables.get(&table) {
+                Some(t) => {
+                    let projected_columns = t
+                        .names
+                        .iter()
+                        .filter(|(_, name)| req.select.iter().any(|selected| selected.as_str() == name.as_str()))
+                        .map(|(id, name)| (name.clone(), *id))
+                        .collect();
+                    (Some(self.build(t, &req, vectors)), projected_columns)
+                }
+                None => (None, BTreeMap::new()),
+            }
         };
         let (q, columns) = match built {
             Some(Ok(built)) => built,
@@ -522,8 +533,13 @@ impl Worker {
                 if !rows.is_empty() {
                     count.write_all(b",").map_err(|_| oversized_reply())?;
                 }
-                let columns = convert::select(&h.row.image, &req.select, count.limit - count.bytes)
-                    .map_err(|_| oversized_reply())?;
+                let columns = convert::select(
+                    &h.row,
+                    &req.select,
+                    &projected_columns,
+                    count.limit - count.bytes,
+                )
+                .map_err(|_| oversized_reply())?;
                 let row = RowOut { key, commit_ts, columns };
                 serde_json::to_writer(&mut count, &row).map_err(|_| oversized_reply())?;
                 rows.push(row);
