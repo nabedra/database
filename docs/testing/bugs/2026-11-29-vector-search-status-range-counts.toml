@@ -1,0 +1,15 @@
+id = "VEC-BUG-search-status-range-counts"
+title = "Search status scans embedding records and fails when one range is unavailable"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G07"]
+scenarios = ["VS13"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/embed.rs::vs13_search_embedding_counts_do_not_read_row_records"
+seed = 0
+evidence = "w4/rv-kw.md finding 5 and w4/kw2/storage-lib.log"
+why_not_caught = "The count tests verified the totals with every range available. They did not exercise a failed range or require count reads to avoid inspecting the row records."
+invariant_added = "The applied batch maintains one counter per live incarnation. A bounded point read returns the counter independently of row records, and search status names the unavailable ranges alongside the available totals."
+fix_commits = ["bbfaf5c8877f932f3625a4394c838502748b8c95"]
+revert_patch_ok = false
