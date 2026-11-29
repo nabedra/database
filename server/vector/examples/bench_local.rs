@@ -1,7 +1,8 @@
 //! Local benchmark of one index (contract-w2 6.3), std and the crate only. It reads a set that
 //! `scripts/bench/vector/convert.py` wrote and the ground truth of `gt.py` (float64 numpy, never
 //! our own `exact`), builds the index through the feed (`apply`, `run`, `maintain`), and prints one
-//! JSON line per measured point: recall@10, latency percentiles and QPS per operation, filter case
+//! JSON line per measured point: recall@10 and its standard error across queries, latency
+//! percentiles and QPS per operation, filter case
 //! and stop setting, plus build rate, resident memory and checkpoint write and recover times.
 //!
 //! cargo run --release -p nabedra-vector --example bench_local -- --data DIR --gt DIR [options]
@@ -512,13 +513,14 @@ fn build(
     let (rss, peak) = memory();
     let s = ix.stats();
     let stats = format!(
-        "\"partitions\":[{},{},{}],\"entries\":{},\"code_bytes\":{},\"ext_ram_bytes\":{},\
+        "\"partitions\":[{},{},{}],\"entries\":{},\"code_bytes\":{},\"rotation_cache_bytes\":{},\"ext_ram_bytes\":{},\
          \"ext_nvme_bytes\":{},\"raw_ram_bytes\":{},\"raw_nvme_bytes\":{},\"column_bytes\":{}",
         s.ready,
         s.draining,
         s.retired,
         s.entries,
         s.code_bytes,
+        s.rotation_cache_bytes,
         s.ext_ram_bytes,
         s.ext_nvme_bytes,
         s.raw_ram_bytes,
@@ -683,6 +685,7 @@ fn measure(
     // One thread: recall and latency.
     let (mut lat, mut tied, mut strict, mut want, mut visited, mut worst) =
         (Vec::new(), 0, 0, 0, 0, 1.0f64);
+    let (mut recall_mean, mut recall_m2) = (0.0, 0.0);
     for i in 0..queries.n {
         let (q, stop) = p.setting.query(p.op, vec(i), p.limit, p.filter);
         let t = time::now_std();
@@ -690,8 +693,17 @@ fn measure(
         lat.push(time::elapsed(t).as_secs_f64() * 1e3);
         let (f, s, w) = found(p.op, &hits, truth, i);
         (tied, strict, want, visited) = (tied + f, strict + s, want + w, visited + v);
-        worst = worst.min(f as f64 / w.max(1) as f64);
+        let recall = f as f64 / w.max(1) as f64;
+        let delta = recall - recall_mean;
+        recall_mean += delta / (i + 1) as f64;
+        recall_m2 += delta * (recall - recall_mean);
+        worst = worst.min(recall);
     }
+    let recall_se = if queries.n > 1 {
+        format!("{:.6}", (recall_m2 / (queries.n - 1) as f64 / queries.n as f64).sqrt())
+    } else {
+        "null".into()
+    };
     lat.sort_by(f64::total_cmp);
     let mean = lat.iter().sum::<f64>() / lat.len().max(1) as f64;
     // QPS per thread count, over the same queries, for a fixed time.
@@ -735,7 +747,7 @@ fn measure(
         "point",
         &format!(
             "\"op\":\"{}\",\"case\":{},{},\"limit\":{},\"queries\":{},\"recall\":{:.4},\
-             \"recall_ids\":{:.4},\"worst_query_recall\":{:.2},\"mean_units\":{:.1},\
+             \"recall_se\":{recall_se},\"recall_ids\":{:.4},\"worst_query_recall\":{:.2},\"mean_units\":{:.1},\
              \"mean_ms\":{mean:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"qps\":{{{qps}}}",
             op_name(p.op),
             json_str(p.case),

@@ -98,13 +98,13 @@ fn held(ix: &Index<DirectionCodec>) -> Held {
     h
 }
 
-/// The code memory is charged exactly what the blocks and the extensions in RAM hold, and the store
-/// holds an extension for every coded entry and nothing else.
+/// The code memory covers the blocks, cached rotations and extensions in RAM. The store holds one
+/// extension for each coded entry.
 fn charges(ix: &Index<DirectionCodec>) -> std::result::Result<(), String> {
     let store = ix.shared.codes.as_ref().unwrap();
     let h = held(ix);
     let used = store.memory().used();
-    let want = (h.codes, (h.ram * store.bytes()) as u64);
+    let want = (h.codes + ix.stats().rotation_cache_bytes, (h.ram * store.bytes()) as u64);
     if used != want || store.counts() != (h.ram, h.nvme) || h.missing > 0 {
         let counts = store.counts();
         return Err(format!("charged {used:?}, store {counts:?}, held {h:?}"));
@@ -741,7 +741,57 @@ fn vs17_code_charges_are_the_sizes_of_the_codes() {
     feed(&mut ix, RANGE, &upserts(0, &rows_of(&mut Gen::from_seed(45), n, dim)));
     settle(&mut ix);
     assert_eq!(ix.stats().entries, n);
-    assert_eq!(store.memory().used(), ((n * (8 + 4 + 4 + 12)) as u64, (n * 32) as u64));
+    assert_eq!(
+        store.memory().used(),
+        ((n * (8 + 4 + 4 + 12)) as u64 + ix.stats().rotation_cache_bytes, (n * 32) as u64)
+    );
+}
+
+#[test]
+fn vs17_rotation_cache_releases_deleted_payloads_and_the_table_on_drop() {
+    let dim = 64;
+    let codec = DirectionCodec::new(dim, 9).unwrap();
+    let v = vec![1.0; dim];
+    let payload = (codec.rotate(&v).capacity() * size_of::<f32>()) as u64;
+    let (_d, store) = codes("cached-rotations", &codec, 3, 4 << 20);
+    let mut ix = serving(whole(dim, store.clone()), codec, None);
+    let table = ix.stats().rotation_cache_bytes;
+    assert!(table > 0);
+    assert_eq!(store.memory().used(), (table, 0));
+
+    feed(&mut ix, RANGE, &upserts(0, &[(0, v.clone()), (1, v.clone())]));
+    let pin = latest(&mut ix, None);
+    let stats = ix.stats();
+    assert_eq!(stats.rotation_cache_bytes, table + 2 * payload);
+    charges(&ix).unwrap();
+
+    feed(&mut ix, RANGE, &page(2, vec![(0, None)]));
+    assert_eq!(ix.stats().rotation_cache_bytes, table + payload);
+    charges(&ix).unwrap();
+    assert_eq!(images(&ix.search(&pin, &query(Op::Dot, &v, 2)).unwrap()), [0, 1]);
+
+    drop(pin);
+    ix.drop_range(RANGE).unwrap();
+    assert_eq!(store.memory().used(), (table, 0));
+    drop(ix);
+    assert_eq!(store.memory().used(), (0, 0));
+}
+
+#[test]
+fn vs17_rotation_cache_yields_to_code_growth_when_memory_is_tight() {
+    let dim = 64;
+    let codec = DirectionCodec::new(dim, 9).unwrap();
+    let probe = Index::new(config(dim, None), codec.clone(), None).unwrap();
+    let table = probe.stats().rotation_cache_bytes;
+    drop(probe);
+    let (_d, store) = codes("rotation-pressure", &codec, 3, table);
+    let mut ix = serving(whole(dim, store.clone()), codec, None);
+    assert_eq!(ix.stats().rotation_cache_bytes, table);
+
+    feed(&mut ix, RANGE, &upserts(0, &[(0, vec![1.0; dim])]));
+    assert_eq!(ix.stats().rotation_cache_bytes, 0);
+    assert_eq!(held(&ix).ram, 1);
+    charges(&ix).unwrap();
 }
 
 /// Maintenance brings at most `copies` extensions of a partition back to RAM per call, and the

@@ -1,0 +1,17 @@
+id = "VECTOR-ranked-scan-hidden-row"
+title = "The 0.99 ranked scan can miss the best row in a far partition"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G13"]
+scenarios = ["VS19"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/vector/src/index/tests/perf2.rs::rvperf_strict_dot_stops_before_a_unit_whose_row_beats_the_result"
+seed = "unknown"
+why_not_caught = "Workload averages do not exercise a deliberately misplaced best row whose centroid points away from the query."
+invariant_added = "The ignored reproducer gets row 101 from exact search and row 0 from the 0.99 scan. Decision L27 accepts this individual miss under the mean recall contract and retains exact search for per-query exactness."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "Vector lead (accepted by L27)"
+expires = "2026-12-29"

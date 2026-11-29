@@ -46,6 +46,9 @@ pub struct Band<B> {
     pub exp: i32,
     pub entries: Vec<Entry>,
     pub lens: Vec<f64>,
+    /// Extrema of lengths added to this band, retained until the band empties.
+    pub lo: f64,
+    pub hi: f64,
     pub cols: Vec<Column>,
     pub codes: B,
 }
@@ -53,7 +56,7 @@ pub struct Band<B> {
 #[derive(Clone)]
 pub struct Partition<B> {
     /// Rotated, or `None` in the list of vectors without a direction.
-    pub centroid: Option<Vec<f32>>,
+    pub centroid: Option<Arc<[f32]>>,
     pub bands: Vec<Band<B>>,
     /// Entries that moved away: instance, and the pins to wait for once the copy landed.
     removals: BTreeMap<u64, Option<u64>>,
@@ -130,7 +133,7 @@ impl<C: Codec> Shard<C> {
             return;
         };
         let p = self.parts.entry(part).or_insert_with(|| Partition {
-            centroid: (!meta.undirected).then(|| codec.rotate(&meta.centroid)),
+            centroid: meta.rotated(codec).cloned(),
             bands: Vec::new(),
             removals: BTreeMap::new(),
         });
@@ -144,6 +147,8 @@ impl<C: Codec> Shard<C> {
                     exp,
                     entries: Vec::new(),
                     lens: Vec::new(),
+                    lo: len,
+                    hi: len,
                     cols: vec![Vec::new(); row.cols.len()],
                     codes: codec.block(),
                 });
@@ -151,7 +156,7 @@ impl<C: Codec> Shard<C> {
             });
         let band = &mut p.bands[i];
         if let Some(centroid) = &p.centroid {
-            let rotated = codec.rotate(&dir);
+            let rotated = sh.rotations.direction(codec, (e.generation, e.slot, e.at), &dir);
             let before = codec.held(&band.codes);
             let detached = sh.codes.is_some() && codec.ext_bytes() > 0;
             let ext = if detached {
@@ -164,6 +169,7 @@ impl<C: Codec> Shard<C> {
                 // 1-bit codes first: the extension takes what they leave.
                 let grown = codec.held(&band.codes).saturating_sub(before);
                 store.memory().charge_codes(grown);
+                sh.rotations.clear_if_over_limit();
                 // Codes that grew take their room back from extensions in RAM. A store that cannot
                 // take one fails the range of this entry after this step.
                 let demoted = store.demote();
@@ -175,6 +181,8 @@ impl<C: Codec> Shard<C> {
         }
         band.entries.push(e);
         band.lens.push(len);
+        band.lo = band.lo.min(len);
+        band.hi = band.hi.max(len);
         for (col, v) in band.cols.iter_mut().zip(&row.cols) {
             col.push(v.clone());
         }
@@ -561,8 +569,8 @@ impl<C: Codec> Shard<C> {
         let queries: Vec<(PartId, C::Query)> = near
             .iter()
             .filter_map(|(t, _)| {
-                let centroid = &sh.dir.get(t)?.centroid;
-                Some((*t, codec.query(&codec.rotate(centroid), own)))
+                let centroid = sh.dir.get(t)?.rotated(codec)?;
+                Some((*t, codec.query(centroid, own)))
             })
             .collect();
         if queries.is_empty() {

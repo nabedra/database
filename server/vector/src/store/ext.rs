@@ -71,7 +71,7 @@ impl Extensions {
         self.bytes
     }
 
-    /// The code memory that extensions in RAM, and the 1-bit codes, are charged to.
+    /// The memory shared by resident extensions, 1-bit codes and cached rotations.
     pub fn memory(&self) -> &Arc<Memory> {
         &self.memory
     }

@@ -76,13 +76,19 @@ pub struct Progress<'a> {
     /// The goodness of the `limit`-th row.
     pub floor: f64,
     /// What the best row of an unread unit is expected to reach, at the scan's recall: see
-    /// [`RecallEstimate`]. Minus infinity once every unit was read.
+    /// [`RecallEstimate`]. The ranked plan tests this against `floor` directly.
+    /// Minus infinity once every unit was read.
     pub reach: f64,
 }
 
 /// Decides when an approximate scan has read enough. It is asked only while `limit` rows are there.
 pub trait StopRule: Send {
     fn enough(&mut self, progress: &Progress<'_>) -> bool;
+
+    /// Decides when enough units were read from an explicitly ranked list of unseen units.
+    fn enough_ranked(&mut self, progress: &Progress<'_>) -> bool {
+        self.enough(progress)
+    }
 }
 
 /// Units read before an approximate scan may stop, and the least window of recent units.
@@ -93,17 +99,26 @@ const WINDOW: usize = 16;
 /// of its band. Every unit read tells how far the goodness of its best matching row, by the codes and
 /// its own length, lies above that promise. Over the recent window of units (the larger of 16 and
 /// half of what was read), that excess has a mean `m` and a deviation `s`. The next unit of every
-/// length band would reach its promise plus `m + z s`, with `z` the normal quantile of the recall
-/// asked, so a higher recall reads on.
-/// The scan stops when none of them reaches the `limit`-th row, and none of that row came
-/// from the window either (`1 - hits(window) / limit >= recall`). It is a heuristic without a
-/// guarantee: the recall gates measure it.
+/// length band would reach its promise plus `m + z s`, with `z` the normal quantile at the
+/// per-unit confidence. Ranked scans budget the risk of a late hit over the promises of
+/// populated units individually, using a shorter window for checking recently found results.
+/// The scan stops when the estimated reach stays below the `limit`-th row and
+/// `1 - hits(window) / limit >= recall`. The recall gates measure the heuristic.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RecallEstimate;
 
 impl StopRule for RecallEstimate {
     fn enough(&mut self, p: &Progress<'_>) -> bool {
-        let window = (p.units / 2).max(WINDOW);
+        Self::enough_with_window(p, (p.units / 2).max(WINDOW))
+    }
+
+    fn enough_ranked(&mut self, p: &Progress<'_>) -> bool {
+        p.units >= WINDOW && Self::enough_with_window(p, (p.units / 4).max(WINDOW / 4))
+    }
+}
+
+impl RecallEstimate {
+    fn enough_with_window(p: &Progress<'_>, window: usize) -> bool {
         let Some(before) = p.units.checked_sub(window) else {
             return false;
         };
@@ -129,28 +144,91 @@ pub(super) fn normal_quantile(p: f64) -> f64 {
     if p < 0.5 { -tail(p) } else { tail(1.0 - p) }
 }
 
-/// What the best row of a unit adds to its promise, at `recall`: the larger of `m + z s` and the
-/// `recall` quantile of the recent excesses themselves, whose tail is longer than a normal one.
-pub(super) fn excess_bound(excess: &[f32], units: usize, recall: f64) -> f64 {
+/// Limit the old streaming heuristic to queries that don't budget individual unseen units.
+fn rank_unseen(op: Op, recall: f64) -> bool {
+    recall >= 0.99 || (op == Op::Dot && recall >= 0.95)
+}
+
+/// Use each unseen unit's own promise to estimate its chance of beating the floor.
+fn estimated_reach(
+    unseen: &[Unit],
+    recent: &[f64],
+    observed: &[f64],
+    op: Op,
+    recall: f64,
+    floor: f64,
+) -> f64 {
+    let Some(next) = unseen.last() else {
+        return f64::NEG_INFINITY;
+    };
+    let Some(maximum) = recent.iter().copied().reduce(f64::max) else {
+        return f64::INFINITY;
+    };
+    let empirical = next.promise + maximum;
+    if empirical >= floor || recall == 1.0 {
+        return f64::INFINITY;
+    }
+    let (mean, deviation) = moments(observed);
+    // Dot's approximate promise spans more lengths than the rows that reach it.
+    // The rare tail also needs more margin than the fitted deviation alone.
+    let margin = match (op, recall >= 0.99) {
+        (Op::Dot, true) => 1.25,
+        (Op::Dot, false) => 1.10,
+        (_, _) => 1.02,
+    };
+    let deviation = deviation * margin;
+    if deviation == 0.0 {
+        return empirical;
+    }
+    let mut remaining = 1.0 - recall;
+    for (i, unit) in unseen.iter().rev().enumerate() {
+        let z = (floor - unit.promise - mean) / deviation;
+        if z <= 0.0 {
+            return f64::INFINITY;
+        }
+        // For z > 0 the normal upper tail is at most its density divided by z.
+        let tail = 0.398_942_280_401_432_7 * (-0.5 * z * z).exp() / z;
+        // Later promises are no larger, so this also bounds their combined tail.
+        if tail * ((unseen.len() - i) as f64) < remaining {
+            break;
+        }
+        remaining -= tail;
+        if remaining <= 0.0 {
+            return f64::INFINITY;
+        }
+    }
+    floor.next_down()
+}
+
+fn recent_excess(excess: &[f64], units: usize) -> &[f64] {
     let window = (units / 2).max(WINDOW);
-    let recent = &excess[excess.len().saturating_sub(window)..];
+    &excess[excess.len().saturating_sub(window)..]
+}
+
+fn moments(recent: &[f64]) -> (f64, f64) {
+    let n = recent.len() as f64;
+    let mean = recent.iter().sum::<f64>() / n;
+    let variance = recent.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / n;
+    (mean, variance.sqrt())
+}
+
+/// What the best row of a unit adds to its promise: the larger of `m + z s` and the
+/// quantile of the recent excesses at the same confidence, to account for a heavier tail.
+pub(super) fn excess_bound(excess: &[f64], units: usize, tail: f64) -> f64 {
+    let recent = recent_excess(excess, units);
     if recent.is_empty() {
         return f64::INFINITY;
     }
     let n = recent.len() as f64;
-    let mean = recent.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
-    let var = recent.iter().map(|&x| (f64::from(x) - mean).powi(2)).sum::<f64>() / n;
-    // Units still to read add their chances of a miss, so each one must miss less often than
-    // the scan may: a quarter of `1 - recall`, which the benchmark sets reach (perf1).
-    let tail = 1.0 - (1.0 - recall) / 4.0;
+    let (mean, deviation) = moments(recent);
     let z = normal_quantile(tail);
     if !z.is_finite() {
         return z;
     }
     let mut sorted = recent.to_vec();
     let rank = ((tail * n).ceil() as usize).clamp(1, recent.len()) - 1;
-    let (_, &mut quantile, _) = sorted.select_nth_unstable_by(rank, f32::total_cmp);
-    (mean + z * var.sqrt()).max(f64::from(quantile))
+    let (_, &mut quantile, _) = sorted.select_nth_unstable_by(rank, f64::total_cmp);
+    (mean + z * deviation).max(quantile)
 }
 
 struct Ranked {
@@ -185,6 +263,8 @@ impl Eq for Ranked {}
 /// Units in the order of what a row in them is expected to reach.
 struct Stream {
     walk: Walk,
+    /// Confidence used to estimate how far the best row can exceed its unit's promise.
+    confidence: f64,
     /// Partitions met so far, and the cosine of their centroid.
     met: Vec<(PartId, f32)>,
     /// Per length band, its span and how far down `met` it was read. One for a cosine, which does
@@ -192,7 +272,14 @@ struct Stream {
     bands: Vec<(Option<i32>, f64, f64, usize)>,
 }
 
+struct Unit {
+    part: PartId,
+    band: Option<i32>,
+    promise: f64,
+}
+
 enum Plan {
+    Ranked(Vec<Unit>),
     /// Every one of these, with exact scores.
     All(VecDeque<PartId>),
     Stream(Stream),
@@ -223,7 +310,7 @@ pub struct Scan {
     units: usize,
     /// Per unit read through codes: the goodness of its best matching row by the codes, above
     /// its promise.
-    excess: Vec<f32>,
+    excess: Vec<f64>,
     /// The best goodness by the codes of a matching row of the unit being read.
     unit_best: f64,
     /// Units read so far, or skipped because nothing in them could enter the result.
@@ -372,15 +459,15 @@ impl Stream {
         next.fold(f64::NEG_INFINITY, f64::max) + excess
     }
 
-    /// The next unit, the band that it is limited to, and the cosine of its centroid.
-    fn next(&mut self, op: Op, len: f64) -> Option<(PartId, Option<i32>, f32)> {
+    /// The next unit and its promise.
+    fn next(&mut self, op: Op, len: f64) -> Option<Unit> {
         self.meet()?;
         let met = &self.met;
         let promise = |b: &(Option<i32>, f64, f64, usize)| {
             met.get(b.3)
                 .map(|(_, cos)| best(op, f64::from(*cos), b.1, b.2, len))
         };
-        let (_, i) = self
+        let (promise, i) = self
             .bands
             .iter()
             .enumerate()
@@ -388,8 +475,8 @@ impl Stream {
             .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)))?;
         let band = &mut self.bands[i];
         band.3 += 1;
-        let (part, cos) = met[band.3 - 1];
-        Some((part, band.0, cos))
+        let (part, _) = met[band.3 - 1];
+        Some(Unit { part, band: band.0, promise })
     }
 }
 
@@ -450,7 +537,7 @@ impl<C: Codec> Index<C> {
             // Charge the summary estimate and cloning the validated filter before either runs.
             meter.cpu(estimate_work.saturating_add(filter_work))?;
         }
-        let plan = self.plan(pin, query, &dir, len);
+        let plan = self.plan(pin, query, &dir, len, &mut meter)?;
         Ok(Scan {
             plan,
             pin: pin.clone(),
@@ -503,7 +590,14 @@ impl<C: Codec> Index<C> {
         }
     }
 
-    fn plan(&self, pin: &Pin, query: &Query, dir: &[f32], len: f64) -> Plan {
+    fn plan(
+        &self,
+        pin: &Pin,
+        query: &Query,
+        dir: &[f32],
+        len: f64,
+        meter: &mut Option<Meter>,
+    ) -> Result<Plan> {
         let summary = &self.shared.summary;
         let entries: usize = pin.0.roots.iter().map(|r| r.entries).sum();
         let few = query
@@ -511,7 +605,10 @@ impl<C: Codec> Index<C> {
             .as_ref()
             .is_some_and(|f| summary.estimate(f) <= self.cfg.flat as f64);
         if query.exact || entries < self.cfg.flat || few || len == 0.0 {
-            return Plan::All(parts_of(pin.0.roots.iter()).into_iter().collect());
+            return Ok(Plan::All(parts_of(pin.0.roots.iter()).into_iter().collect()));
+        }
+        if rank_unseen(query.op, query.recall) {
+            return self.ranked_units(pin, query.op, dir, len, meter).map(Plan::Ranked);
         }
         let mut walk = Walk::new(dir.to_vec(), SCAN_BEAM);
         let mut exps: Vec<i32> = Vec::new();
@@ -531,11 +628,73 @@ impl<C: Codec> Index<C> {
                 })
                 .collect(),
         };
-        Plan::Stream(Stream {
+        Ok(Plan::Stream(Stream {
             walk,
+            confidence: 1.0 - (1.0 - query.recall) / 4.0,
             met: Vec::new(),
             bands,
-        })
+        }))
+    }
+
+    fn ranked_units(
+        &self,
+        pin: &Pin,
+        op: Op,
+        dir: &[f32],
+        len: f64,
+        meter: &mut Option<Meter>,
+    ) -> Result<Vec<Unit>> {
+        let mut units = Vec::new();
+        for root in &pin.0.roots {
+            for part in root.tree.parts() {
+                let Some(meta) = self.shared.dir.get(&part) else {
+                    if pin.0.failed.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(Error::PinFailed);
+                    }
+                    return Err(GONE);
+                };
+                let Some(p) = self.shards[meta.owner].parts.get(&part) else {
+                    continue;
+                };
+                if let Some(m) = meter {
+                    m.cpu(dir.len() as u64)?;
+                }
+                let cos = f64::from(dot(dir, &meta.centroid));
+                let mut push = |band: Option<i32>, lo, hi| -> Result<()> {
+                    if let Some(m) = meter {
+                        m.cpu(1)?;
+                        m.grow(2 * size_of::<Unit>() as u64)?;
+                    }
+                    let mut promise = best(op, cos, lo, hi, len);
+                    if let (Op::Dot, Some(exp)) = (op, band) {
+                        // The longest row may be an outlier. Blend its length estimate with
+                        // the shared band span so centroid similarity still leads the order.
+                        let (lo, hi) = band_span(exp);
+                        promise = promise.midpoint(best(op, cos, lo, hi, len));
+                    }
+                    units.push(Unit { part, band, promise });
+                    Ok(())
+                };
+                if op == Op::Cosine {
+                    push(None, 0.0, 0.0)?;
+                } else {
+                    for band in &p.bands {
+                        push(Some(band.exp), band.lo, band.hi)?;
+                    }
+                }
+            }
+        }
+        if let Some(m) = meter {
+            let levels = u64::from(units.len().checked_ilog2().unwrap_or(0));
+            m.cpu((units.len() as u64).saturating_mul(levels))?;
+        }
+        units.sort_unstable_by(|a, b| {
+            a.promise
+                .total_cmp(&b.promise)
+                .then(b.part.cmp(&a.part))
+                .then(b.band.cmp(&a.band))
+        });
+        Ok(units)
     }
 
     /// `Visit`: reads one partition. Returns whether there is more to do.
@@ -563,26 +722,46 @@ impl<C: Codec> Index<C> {
             }
         }
         scan.visited += 1;
-        let Plan::Stream(stream) = &mut scan.plan else {
-            return Ok(false);
+        let next = match &mut scan.plan {
+            Plan::All(_) => None,
+            Plan::Stream(stream) => stream.next(scan.op, scan.len),
+            Plan::Ranked(units) => units.pop(),
         };
-        let Some((part, band, cos)) = stream.next(scan.op, scan.len) else {
+        let Some(unit) = next else {
             return Ok(false);
         };
         scan.unit_best = f64::NEG_INFINITY;
-        if self.visit_part(scan, part, band, true)? {
+        if self.visit_part(scan, unit.part, unit.band, true)? {
             scan.units += 1;
             if scan.unit_best.is_finite() {
-                let (lo, hi) = band.map_or((0.0, 0.0), band_span);
-                let promise = best(scan.op, f64::from(cos), lo, hi, scan.len);
-                scan.excess.push((scan.unit_best - promise) as f32);
+                scan.excess.push(scan.unit_best - unit.promise);
             }
             if let Some(floor) = scan.floor() {
-                let excess = excess_bound(&scan.excess, scan.units, scan.recall);
-                let Plan::Stream(stream) = &mut scan.plan else {
-                    return Ok(false);
+                let ranked = matches!(&scan.plan, Plan::Ranked(_));
+                let reach = match &mut scan.plan {
+                    Plan::All(_) => return Ok(false),
+                    Plan::Stream(stream) => {
+                        let excess = excess_bound(&scan.excess, scan.units, stream.confidence);
+                        stream.reach(scan.op, scan.len, excess)
+                    }
+                    Plan::Ranked(units) => {
+                        let recent = recent_excess(&scan.excess, scan.units);
+                        let (recent, observed) = if scan.recall >= 0.99 {
+                            // Keep earlier excesses for the rare tail. Use current excesses
+                            // to check whether recent maxima exceed the fitted tail.
+                            (recent_excess(&scan.excess, scan.units / 2), scan.excess.as_slice())
+                        } else {
+                            (recent, recent)
+                        };
+                        if let Some(m) = &mut scan.meter {
+                            let work = units.len().saturating_add(observed.len());
+                            m.cpu(work as u64)?;
+                        }
+                        estimated_reach(
+                            units, recent, observed, scan.op, scan.recall, f64::from(floor),
+                        )
+                    }
                 };
-                let reach = stream.reach(scan.op, scan.len, excess);
                 let origins: Vec<usize> = scan.top.iter().map(|r| r.unit).collect();
                 let progress = Progress {
                     limit: scan.limit,
@@ -592,7 +771,11 @@ impl<C: Codec> Index<C> {
                     floor: f64::from(floor),
                     reach,
                 };
-                return Ok(!scan.stop.enough(&progress));
+                return Ok(if ranked {
+                    !scan.stop.enough_ranked(&progress)
+                } else {
+                    !scan.stop.enough(&progress)
+                });
             }
         }
         Ok(true)
@@ -677,11 +860,7 @@ impl<C: Codec> Index<C> {
     ) -> Vec<(usize, &'a Entry)> {
         // Entries of a band mostly share a generation: its read point is looked up once.
         let mut last: Option<(Gen, Option<(Point, Pos)>)> = None;
-        let mut out = Vec::new();
-        for (i, e) in b.entries.iter().enumerate() {
-            if bits.as_ref().is_some_and(|bits| !bits.get(i)) {
-                continue;
-            }
+        let mut shown = |i, e: &'a Entry| {
             let at = match last {
                 Some((generation, at)) if generation == e.generation => at,
                 _ => {
@@ -692,11 +871,13 @@ impl<C: Codec> Index<C> {
                     at
                 }
             };
-            if at.is_some_and(|(p, applied)| self.shared.rows.shows(e.slot, e.at, p, applied)) {
-                out.push((i, e));
-            }
+            at.filter(|&(p, applied)| self.shared.rows.shows(e.slot, e.at, p, applied))
+                .map(|_| (i, e))
+        };
+        match bits {
+            Some(bits) => bits.ones().filter_map(|i| shown(i, &b.entries[i])).collect(),
+            None => b.entries.iter().enumerate().filter_map(|(i, e)| shown(i, e)).collect(),
         }
-        out
     }
 
     fn live(&self, e: &Entry) -> Result<(&Key, Arc<[f32]>)> {
@@ -880,5 +1061,55 @@ impl<C: Codec> Index<C> {
         let mut scan = self.scan(pin, query, Box::new(RecallEstimate))?;
         while self.visit(&mut scan)? {}
         self.finish(scan)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    pub(in crate::index) fn reaches_floor(
+        promises: impl IntoIterator<Item = f64>,
+        op: Op,
+        recall: f64,
+        floor: f64,
+    ) -> bool {
+        let units: Vec<_> = promises
+            .into_iter()
+            .map(|promise| Unit { part: PartId(0), band: None, promise })
+            .collect();
+        let excess = [-0.1, 0.1].repeat(16);
+        estimated_reach(&units, &excess, &excess, op, recall, floor) >= floor
+    }
+
+    #[test]
+    fn vs07_ranked_scan_checks_recent_hits_after_checking_unseen_units() {
+        let mut p = Progress {
+            limit: 1,
+            recall: 0.99,
+            units: 32,
+            origins: &[20],
+            floor: 1.0,
+            reach: 0.9,
+        };
+        assert!(!RecallEstimate.enough(&p));
+        assert!(RecallEstimate.enough_ranked(&p));
+        p.origins = &[25];
+        assert!(!RecallEstimate.enough_ranked(&p));
+        p.units = 15;
+        p.origins = &[0];
+        assert!(!RecallEstimate.enough_ranked(&p));
+    }
+
+    /// Removing `if z <= 0.0 { return f64::INFINITY; }` survives every other test. At 0.99 the
+    /// fitted mean comes from every unit and the maximum from the recent ones, so the mean can
+    /// reach the floor while the recent maximum does not; the negative "tail" then stops the scan.
+    #[test]
+    fn rvperf_strict_tail_reads_on_when_the_fitted_mean_reaches_the_floor() {
+        let unseen = [Unit { part: PartId(0), band: None, promise: 0.0 }];
+        let recent = [-0.5; 16];
+        let observed: Vec<f64> = [1.0; 16].into_iter().chain([-0.5; 16]).collect();
+        let reach = estimated_reach(&unseen, &recent, &observed, Op::Cosine, 0.99, 0.0);
+        assert!(reach >= 0.0, "{reach}");
     }
 }

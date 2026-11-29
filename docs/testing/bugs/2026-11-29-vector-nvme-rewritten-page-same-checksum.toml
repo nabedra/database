@@ -1,0 +1,22 @@
+id = "VECTOR-nvme-rewritten-page-same-checksum"
+title = "A stable NVMe record can report checksum damage after a neighbour is rewritten and restored"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G10"]
+scenarios = ["VS10"]
+found_by = "campaign"
+found_date = "2026-11-29"
+lowest_regression = "server/vector/src/store/tests.rs::vs10_a_stable_record_reads_back_when_its_page_returns_to_the_same_checksum"
+seed = "unknown"
+evidence = """
+The 200-run nt27 campaigns on 58c59624 and 5ee7bf66 both reproduced
+"stable record 62 read as an error: vector store: raw-0: page 31: checksum".
+See w4/perf3/nt27.58c59624.log and nt27.5ee7bf66.log in the vector round logs.
+The deterministic regression reads an intermediate page version between two
+successful flushes that restore the planned CRC. It reproduced "page 0:
+checksum" on positioned I/O and io_uring (w4/perf3/test-aba-red.log).
+"""
+why_not_caught = "Previous tests forced changed checksums or genuine corruption. nt27 only exposes the same-checksum rewrite when the reader plans before the first flush, reads in between, and validates after the second."
+invariant_added = "An unlocked read can validate disk bytes only against the same write stamp it planned. A rewrite changes the stamp even if it restores the same CRC, so the read retries."
+fix_commits = ["7e7db1602d0bd38df1d4d93fa651efd8edd62e08"]
+revert_patch_ok = true

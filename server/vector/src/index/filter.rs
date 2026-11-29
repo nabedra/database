@@ -169,16 +169,43 @@ fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 pub struct Bits(Vec<u64>);
 
 impl Bits {
-    fn collect(n: usize, f: impl Fn(usize) -> bool) -> Bits {
-        let mut words = vec![0u64; n.div_ceil(64)];
-        for i in 0..n {
-            words[i / 64] |= u64::from(f(i)) << (i % 64);
+    fn filled(n: usize, value: bool) -> Self {
+        let mut words = vec![if value { u64::MAX } else { 0 }; n.div_ceil(64)];
+        if value && !n.is_multiple_of(64) {
+            words[n / 64] = (1 << (n % 64)) - 1;
         }
-        Bits(words)
+        Self(words)
     }
 
+    /// Packs complete words while evaluating the predicate on one column.
+    fn from_column(cols: &[Column], c: usize, n: usize, matches: impl Fn(&Value) -> bool) -> Self {
+        let mut bits = Self::filled(n, false);
+        if let Some(col) = cols.get(c) {
+            for (word, values) in bits.0.iter_mut().zip(col[..col.len().min(n)].chunks(64)) {
+                *word = values.iter().enumerate().fold(0, |word, (i, value)| {
+                    word | (u64::from(matches(value)) << i)
+                });
+            }
+        }
+        bits
+    }
+
+    #[cfg(test)]
     pub fn get(&self, i: usize) -> bool {
         self.0.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+    }
+
+    pub fn ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().copied().enumerate().flat_map(|(base, mut word)| {
+            std::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let i = word.trailing_zeros() as usize;
+                word &= word - 1;
+                Some(base * 64 + i)
+            })
+        })
     }
 
     fn join(mut self, other: &Bits, f: impl Fn(u64, u64) -> u64) -> Bits {
@@ -195,23 +222,46 @@ pub type Column = Vec<Value>;
 /// The rows of a block that match. `n` is the block's number of entries.
 pub fn evaluate(filter: &Filter, cols: &[Column], n: usize) -> Bits {
     let fold = |all: &[Filter], start: bool, f: fn(u64, u64) -> u64| {
-        let start = Bits::collect(n, |_| start);
+        let start = Bits::filled(n, start);
         all.iter()
             .fold(start, |acc, x| acc.join(&evaluate(x, cols, n), f))
     };
     match filter {
         Filter::And(all) => fold(all, true, |a, b| a & b),
         Filter::Or(all) => fold(all, false, |a, b| a | b),
-        Filter::Not(f) => Bits::collect(n, |_| true).join(&evaluate(f, cols, n), |a, b| a & !b),
-        Filter::Eq(c, _)
-        | Filter::Range(c, ..)
-        | Filter::StartsWith(c, _)
-        | Filter::Contains(c, _)
-        | Filter::ContainsAny(c, _) => {
-            let column = cols.get(*c).map_or(&[][..], |c| c);
-            Bits::collect(n, |i| column.get(i).is_some_and(|v| filter.accepts(v)))
+        Filter::Not(f) => Bits::filled(n, true).join(&evaluate(f, cols, n), |a, b| a & !b),
+        Filter::Eq(c, want) => Bits::from_column(cols, *c, n, |v| v == want),
+        Filter::Range(c, lo, hi) => {
+            if let Some((lo, hi)) = int_range(lo, hi) {
+                if lo > hi {
+                    return Bits::filled(n, false);
+                }
+                let (lo, hi) = (lo as i64, hi as i64);
+                return Bits::from_column(cols, *c, n, |v| {
+                    matches!(v, Value::Int(x) if (lo..=hi).contains(x))
+                });
+            }
+            Bits::from_column(cols, *c, n, |v| within(v, lo, hi))
+        }
+        Filter::StartsWith(c, _) | Filter::Contains(c, _) | Filter::ContainsAny(c, _) => {
+            Bits::from_column(cols, *c, n, |v| filter.accepts(v))
         }
     }
+}
+
+/// Convert integer predicates to inclusive comparisons once per block. A wider bound can
+/// represent an empty range caused by excluding either end of the integer domain.
+fn int_range(lo: &Bound<Value>, hi: &Bound<Value>) -> Option<(i128, i128)> {
+    if matches!((lo, hi), (Bound::Unbounded, Bound::Unbounded)) {
+        return None;
+    }
+    let inclusive = |b: &Bound<Value>, edge, step| match b {
+        Bound::Unbounded => Some(i128::from(edge)),
+        Bound::Included(Value::Int(i)) => Some(i128::from(*i)),
+        Bound::Excluded(Value::Int(i)) => Some(i128::from(*i) + step),
+        _ => None,
+    };
+    Some((inclusive(lo, i64::MIN, 1)?, inclusive(hi, i64::MAX, -1)?))
 }
 
 /// A value that a summary counts and that names a tree.
