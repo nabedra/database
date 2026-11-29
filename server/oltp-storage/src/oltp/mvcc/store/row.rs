@@ -331,7 +331,7 @@ pub(super) fn put_version(
     )
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 /// Seed committed metadata for Catalog reader fixtures.
 pub async fn seed_catalog_records_for_test(

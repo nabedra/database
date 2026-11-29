@@ -9,7 +9,7 @@ use crate::oltp::mvcc::{
     store::{
         ParticipantFuture, ParticipantHandle,
         consensus::{Applied, Consensus, ReadBarrier},
-        row::{self, Version},
+        row,
     },
 };
 use crate::protocol::{
@@ -17,6 +17,47 @@ use crate::protocol::{
     TableDescriptor, Vector,
 };
 use serde_json::{Value, json};
+
+#[tokio::test]
+async fn vs17_search_row_reads_admit_the_exact_row_and_request_budgets() {
+    let mut s = S::new().await;
+    let raw = json!({"id": 1});
+    let write = s.write(1, None, Some(raw.clone()), Vec::new());
+    assert_eq!(s.direct(10, write).await, applied(10));
+    let machine = s.f.machine();
+    let budget = 2048 + crate::oltp::mvcc::vector::MAX_SEARCH_COLUMNS * 768 + raw.to_string().len() + 256;
+    let latest = machine.clock.max_read_ts();
+    let row = machine.read_search_row(ts(u64::MAX), s.f.key(1), budget).await.unwrap();
+    assert!(matches!(row.payload().unwrap(), SearchRow::Row { version: Some(at), .. } if *at == ts(10)));
+    assert_eq!(machine.clock.max_read_ts(), latest);
+    assert_eq!(row.decode_owner().unwrap().bytes(), 2 * budget + (64 << 10));
+    assert_eq!(
+        machine.read_search_row(ts(12), s.f.key(1), budget - 1).await.unwrap_err().code,
+        ErrorCode::LimitExceeded
+    );
+    assert_eq!(machine.clock.max_read_ts(), Some(ts(12)));
+
+    let limit = crate::oltp::mvcc::MAX_FIXED_COMMAND_BYTES;
+    assert!(machine.read_search_row(ts(20), s.f.key(2), limit).await.is_ok());
+    assert!(machine.read_search_row(ts(21), s.f.key(2), limit + 1).await.is_err());
+    assert_eq!(machine.clock.max_read_ts(), Some(ts(20)));
+    assert!(machine.read_search_row(ts(22), s.f.key(2), 0).await.is_ok());
+}
+
+#[tokio::test]
+async fn vs17_search_row_reads_validate_config_at_the_metadata_limit() {
+    let mut s = S::new().await;
+    for len in [METADATA_BYTES, METADATA_BYTES + 1] {
+        s.tamper(move |tx| {
+            let mut raw = tx.pinned(CONFIG)?.unwrap().to_vec();
+            raw.resize(len, b' ');
+            tx.put(CONFIG, &raw)
+        })
+        .await;
+        let row = s.f.machine().read_search_row(ts(10), s.f.key(1), 0).await;
+        assert_eq!(row.is_ok(), len == METADATA_BYTES);
+    }
+}
 
 struct Local(Arc<ParticipantHandle>);
 
@@ -40,7 +81,7 @@ impl ParticipantResolver for Local {
     }
 }
 
-struct ReadOnly;
+pub(super) struct ReadOnly;
 impl Consensus<ParticipantCommand, ParticipantReply> for ReadOnly {
     fn propose(
         &self,
@@ -165,27 +206,7 @@ async fn planner(s: &S, index: Option<IndexRecord>) -> (CatalogHandle, NativePla
             ),
         ]);
     }
-    machine
-        .store()
-        .transaction(
-            ApplyMeta {
-                position: position(1),
-                command_digest: digest(1),
-                membership: None,
-            },
-            BUDGET,
-            move |tx| {
-                for (key, value) in values {
-                    row::put_version(
-                        tx,
-                        &row::logical_key(&key)?,
-                        ts(2),
-                        &Version::plain(Some(&value)),
-                    )?;
-                }
-                Ok(Transition::Commit(tx.copy_output(b"")?))
-            },
-        )
+    row::seed_catalog_records_for_test(machine.store(), position(1), ts(2), values)
         .await
         .unwrap();
     let catalog = CatalogHandle::new(Arc::new(ParticipantHandle::new(

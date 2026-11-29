@@ -596,6 +596,23 @@ pub struct EmbedItem {
 #[derive(Serialize, Deserialize)]
 struct EmbedItems(Vec<EmbedItem>);
 
+#[cfg(test)]
+#[test]
+fn vs17_embedding_page_charges_spare_entries_and_owned_keys() {
+    let at = CommitTs::new(10).unwrap();
+    let mut key = String::with_capacity(128);
+    key.push_str("legacy");
+    let bytes = key.capacity();
+    let mut items = Vec::with_capacity(3);
+    items.push(EmbedItem {
+        key: MvccKey::Row { table_id: Uuid::nil(), primary_key: Key::Utf8(key) },
+        column: 1,
+        record: EmbedRecord::fresh(at),
+    });
+    let expected = items.capacity() * (size_of::<EmbedItem>() + 256) + bytes;
+    assert_eq!(EmbedItems(items).heap_bytes().unwrap(), expected);
+}
+
 impl OwnedPayload for EmbedItems {
     fn heap_bytes(&self) -> Result<usize, ProtocolError> {
         Ok(self.0.capacity() * (std::mem::size_of::<EmbedItem>() + 256)

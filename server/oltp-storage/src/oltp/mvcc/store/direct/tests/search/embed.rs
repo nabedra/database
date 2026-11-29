@@ -1,6 +1,201 @@
 //! VEC-G07: background embedding at apply (`specs/vector/embed`).
 use super::*;
-use crate::oltp::mvcc::store::embed::EMBED_ATTEMPTS;
+use crate::oltp::mvcc::store::{
+    embed::{self, BACKFILL_APPLY_LIMIT_REASON, EMBED, EMBED_ATTEMPTS, EmbedCounts, LEASE_READ_LIMIT_REASON},
+    row,
+};
+
+#[tokio::test]
+async fn vs13_local_embedding_reads_return_live_records_and_bound_requests() {
+    let mut s = S::new().await;
+    put(&mut s, 1, None, 10, "text").await;
+    let handle = ParticipantHandle::new(s.f.machine().clone(), Arc::new(read_paths::ReadOnly));
+    let columns = vec![EMBEDDED; crate::oltp::mvcc::vector::MAX_SEARCH_COLUMNS];
+    assert_eq!(
+        handle.embed_counts_local(Some(columns.clone())).await.unwrap(),
+        BTreeMap::from([(EMBEDDED, EmbedCounts { pending: 1, failed: 0 })])
+    );
+    let mut too_many = columns;
+    too_many.push(EMBEDDED);
+    assert!(handle.embed_counts_local(Some(too_many)).await.is_err());
+    for invalid in [0, 129] {
+        assert!(handle.embed_records_local(None, invalid).await.is_err());
+    }
+    let page = handle.embed_records_local(None, 1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].key, s.f.key(1));
+    assert_eq!(page[0].record, record(10, 10, 0, EMBED_ATTEMPTS));
+}
+
+#[tokio::test]
+async fn vs13_embedding_pages_stop_at_the_exact_key_and_item_budgets() {
+    let mut s = S::new().await;
+    let table_id = s.f.table;
+    let key = |primary_key| MvccKey::Row { table_id, primary_key: Key::Utf8(primary_key) };
+    let fixed = row::logical_key(&key(String::new())).unwrap().len() + 3;
+    let first = key("a".repeat((512 << 10) - fixed));
+    let last = key("b".to_owned());
+    let seeds = [first.clone(), last.clone()];
+    s.tamper(move |tx| {
+        for key in seeds {
+            embed::put(tx, &row::logical_key(&key)?, EMBEDDED, &EmbedRecord::fresh(ts(10)))?;
+        }
+        Ok(())
+    })
+    .await;
+    let page = s.f.machine().embed_records(None, 128).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].key, first);
+    let page = s.f.machine().embed_records(Some((first, EMBEDDED)), 1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].key, last);
+    put(&mut s, 1, None, 11, "text").await;
+    assert_eq!(s.f.machine().embed_records(None, 1).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn vs13_embedding_pages_can_return_one_oversized_legacy_key() {
+    let mut s = S::on(None).await;
+    let table_id = s.f.table;
+    let width = 2 * crate::protocol::MAX_BODY_BYTES;
+    s.tamper(move |tx| {
+        let key = MvccKey::Row { table_id, primary_key: Key::Utf8("a".repeat(width)) };
+        embed::put(tx, &row::logical_key(&key)?, EMBEDDED, &EmbedRecord::fresh(ts(10)))
+    })
+    .await;
+    let page = s.f.machine().embed_records(None, 1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(matches!(&page[0].key, MvccKey::Row { primary_key: Key::Utf8(key), .. } if key.len() == width));
+}
+
+#[tokio::test]
+async fn vs13_embedding_decode_accepts_exactly_the_metadata_limit() {
+    let mut s = S::new().await;
+    put(&mut s, 1, None, 10, "text").await;
+    let (key, value) = s.records(EMBED).await.remove(0);
+    for len in [METADATA_BYTES, METADATA_BYTES + 1] {
+        let (key, mut value) = (key.clone(), value.clone());
+        value.resize(len, b' ');
+        s.tamper(move |tx| tx.put(&key, &value)).await;
+        let page = s.f.machine().embed_records(None, 1).await;
+        if len == METADATA_BYTES {
+            assert_eq!(page.unwrap()[0].record, record(10, 10, 0, EMBED_ATTEMPTS));
+        } else {
+            assert!(page.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn vs12_an_embedding_can_fill_a_matching_source_without_a_pending_record() {
+    let mut s = S::new().await;
+    put(&mut s, 1, None, 10, "text").await;
+    let logical = row::logical_key(&s.f.key(1)).unwrap();
+    s.tamper(move |tx| embed::delete(tx, &logical, EMBEDDED)).await;
+    let command = s.set_vector(1, 10, 10, 11);
+    assert_eq!(s.embed(command.clone()).await, SearchReply::Set { commit_ts: ts(11) });
+    assert_eq!(s.embed(command).await, SearchReply::AlreadySet);
+}
+
+#[tokio::test]
+async fn vs13_a_lease_cannot_terminally_fail_a_row_that_fits() {
+    let mut s = S::new().await;
+    put(&mut s, 1, None, 10, "text").await;
+    let failed = EmbedFailed {
+        authority: s.f.authority,
+        table_id: s.f.table,
+        primary_key: Key::Int64(1),
+        column: EMBEDDED,
+        source_version: ts(10),
+        id: ts(10),
+        attempt: 0,
+        generation: 0,
+        terminal: true,
+        reason: Text::try_from(LEASE_READ_LIMIT_REASON).unwrap(),
+    };
+    assert_eq!(
+        search_reply(s.f.submit(ParticipantCommand::EmbedFailed(failed)).await),
+        SearchReply::Unmatched
+    );
+    assert_eq!(s.get(1).await.records[&EMBEDDED], record(10, 10, 0, EMBED_ATTEMPTS));
+}
+
+#[tokio::test]
+async fn vs13_a_backfill_rewrite_failure_counts_without_a_pending_attempt() {
+    // A row written before this embedded incarnation has no source version.
+    let mut s = S::plain(Some(&FaultFs::new())).await;
+    let write = s.write(1, None, Some(row(1, "preexisting")), Vec::new());
+    assert_eq!(s.direct(10, write).await, applied(10));
+    assert!(matches!(s.fence(columns()).await, SearchReply::Fenced { .. }));
+    let logical = row::logical_key(&s.f.key(1)).unwrap();
+    s.tamper(move |tx| {
+        let terminal = EmbedRecord::terminal(ts(10), BACKFILL_APPLY_LIMIT_REASON)?;
+        embed::put(tx, &logical, EMBEDDED, &terminal)
+    })
+    .await;
+    assert_eq!(
+        s.f.machine().embed_counts(None).await.unwrap(),
+        BTreeMap::from([(EMBEDDED, EmbedCounts { pending: 0, failed: 1 })])
+    );
+    assert_eq!(
+        s.get(1).await.records[&EMBEDDED].failed.as_deref(),
+        Some(BACKFILL_APPLY_LIMIT_REASON)
+    );
+    let retry = RequeueEmbedding {
+        authority: s.f.authority,
+        table_id: s.f.table,
+        primary_key: Key::Int64(1),
+        column: EMBEDDED,
+        source_version: ts(10),
+        id: ts(10),
+        generation: 0,
+    };
+    assert_eq!(
+        search_reply(s.f.submit(ParticipantCommand::RequeueEmbedding(retry)).await),
+        SearchReply::Unmatched
+    );
+    let delete = s.write(1, Some(10), None, Vec::new());
+    assert_eq!(s.direct(11, delete).await, applied(11));
+    assert_eq!(s.count(EMBED).await, 0);
+    assert!(s.f.machine().embed_counts(None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn vs17_embedding_commands_charge_utf8_keys_and_payloads() {
+    let s = S::new().await;
+    let mut key = String::with_capacity(96);
+    key.push_str("déjà");
+    let key_bytes = key.capacity();
+    let mut set = s.set_vector(1, 10, 10, 11);
+    set.value = serde_json::from_value(serde_json::to_value(&set.value).unwrap()).unwrap();
+    let vector_bytes = set.value.heap_bytes().unwrap();
+    assert!(vector_bytes > 0);
+    set.primary_key = Key::Utf8(key);
+    assert_eq!(set.heap_bytes().unwrap(), key_bytes + vector_bytes);
+    let failed = EmbedFailed {
+        authority: set.authority,
+        table_id: set.table_id,
+        primary_key: set.primary_key,
+        column: set.column,
+        source_version: set.source_version,
+        id: set.source_version,
+        attempt: 0,
+        generation: 0,
+        terminal: false,
+        reason: Text::try_from("refused by provider").unwrap(),
+    };
+    assert_eq!(failed.heap_bytes(), key_bytes + failed.reason.capacity_bytes());
+    let requeue = RequeueEmbedding {
+        authority: failed.authority,
+        table_id: failed.table_id,
+        primary_key: failed.primary_key,
+        column: failed.column,
+        source_version: failed.source_version,
+        id: failed.id,
+        generation: 0,
+    };
+    assert_eq!(requeue.heap_bytes(), key_bytes);
+}
 
 #[tokio::test]
 async fn vs13_search_embedding_counts_track_batched_apply_failure_retry_and_delete() {
