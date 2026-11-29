@@ -943,7 +943,7 @@ pub(crate) mod brute {
                 .collect();
             scored.sort_by(|a, b| best(ranking.op, (a.0, a.1), (b.0, b.1)));
             let depth = req.candidates.max(req.rerank_candidates).max(req.limit);
-            scored.truncate(depth as usize);
+            scored.truncate((depth as usize).min(nabedra_vector::types::MAX_LIMIT));
             let mut list = Vec::new();
             for (key, s, row, ts) in scored {
                 let at = match index.get(key) {

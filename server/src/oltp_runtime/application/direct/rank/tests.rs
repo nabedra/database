@@ -203,7 +203,7 @@ impl SearchControl for TestControl {
         let next = from + shards.len();
         let next = (next < state.ranges.len()).then(|| RoutesCursor {
             page_id: Uuid::from_u128(next as u128),
-            table_version: crate::oltp::mvcc::CommitTs::new(1).unwrap(),
+            table_version: crate::oltp_replication::types::CommitTs::new(1).unwrap(),
             shard_offset: 0,
         });
         let reply = RoutesReply {

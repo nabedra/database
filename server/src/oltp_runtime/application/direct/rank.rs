@@ -57,8 +57,7 @@ mod tests;
 
 pub(crate) use route::{SearchCatalog, SearchRoute};
 
-/// The deepest list a worker returns and the gateway merges, whatever
-/// `candidates` asks: bounds every allocation the client controls.
+/// The deepest list the gateway merges, whatever `candidates` asks.
 const MAX_DEPTH: usize = 10_000;
 /// The snapshot rules of plan section 4.
 const FLOOR_MAX_AGE_MS: u64 = 2_000;
@@ -343,10 +342,7 @@ impl Ranker {
             limit: plan.limit(),
         };
         let names = select(plan.query, &route.table)?;
-        // Workers can return enough candidates to satisfy the limit or rerank
-        // pool. The merge still truncates each fused list at shape.depth.
-        let worker_depth = shape.depth.max(shape.limit).max(plan.pool().unwrap_or(0));
-        let bound = reply_bound(&route.table, &names, plan.rankings.len(), worker_depth);
+        let bound = reply_bound(&route.table, &names, plan.rankings.len(), shape.worker_depth());
         let remaining = deadline.saturating_duration_since(nabedra_rt::time::now());
         let base = QueryRequest {
             table_id: plan.table_id,

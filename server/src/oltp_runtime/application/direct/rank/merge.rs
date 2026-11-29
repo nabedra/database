@@ -33,6 +33,15 @@ pub(crate) struct Shape {
     pub limit: usize,
 }
 
+impl Shape {
+    pub(super) fn worker_depth(&self) -> usize {
+        // The worker may return enough candidates for the final limit or
+        // rerank pool. The gateway still merges each list at self.depth.
+        let pool = self.rerank.map_or(0, |(_, pool)| pool);
+        self.depth.max(self.limit).max(pool).min(nabedra_vector::types::MAX_LIMIT)
+    }
+}
+
 pub(crate) fn order(op: RankOp) -> Order {
     match op {
         RankOp::L2 => Order::LowerFirst,
@@ -78,7 +87,7 @@ fn rows<'a>(
     let mut rows = HashMap::new();
     for answer in answers {
         if answer.lists.len() != shape.orders.len()
-            || answer.lists.iter().any(|l| l.len() > shape.depth)
+            || answer.lists.iter().any(|l| l.len() > shape.worker_depth())
         {
             return Err(malformed());
         }
