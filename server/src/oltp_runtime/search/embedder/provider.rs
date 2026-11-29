@@ -484,4 +484,4 @@ fn unavailable(message: &'static str) -> ProtocolError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

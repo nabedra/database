@@ -3,20 +3,30 @@ use crate::{
     oltp_replication::{
         TlsMaterial,
         authority::control::search::{SearchRequest, SearchStatus},
-        multiplex::{PeerDirectory, Purpose, RequestTarget},
+        multiplex::PeerDirectory,
         search_rpc::{
-            CallId, MethodName, Probe, QueryBudget, QueryClass, QueryRange, QueryReply,
-            QueryRequest, ReadMode, RoutesRequest, SEARCH_VERSION, SearchAnswer, SearchCommand,
-            SearchHeader, SearchMember, SearchMethod, SearchMove, SearchPrologue, SearchRead,
-            SearchReplyFrame, SearchRole, VectorSection, WorkerRanking,
+            RoutesRequest, SearchCommand, SearchMember, SearchMove, SearchRead, SearchRole,
         },
     },
-    oltp_runtime::search::{connection::Bootstrap, worker::SearchClient},
-    protocol::{Key, RankOp},
+    oltp_runtime::search::{
+        connection::Bootstrap, embedder::provider::tests::FakeProvider, ports::VoterAddr,
+        worker::SearchClient,
+    },
 };
-use std::{process::Command, time::Duration};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, StatusCode, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use std::{
+    io::Read,
+    net::{SocketAddr, TcpListener},
+    process::{Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 const LIMIT: Duration = Duration::from_secs(35);
+const TOKEN: &str = "wired-search";
 
 fn cert(root: &Path, ca: &Path) -> Digest {
     fn openssl(root: &Path, args: &[&str]) {
@@ -126,13 +136,34 @@ fn cli(args: &[&str]) {
 struct SearchProcess(std::process::Child);
 
 impl SearchProcess {
+    fn start(name: &str, config: &Path) -> Self {
+        Self(
+            cli_command(&[name, "--config", config.to_str().unwrap()])
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn assert_running(&mut self) {
+        assert_eq!(
+            self.0.try_wait().unwrap(),
+            None,
+            "search process stopped early"
+        );
+    }
+
     async fn stop(&mut self) {
         let stopped = Command::new("kill")
             .args(["-TERM", &self.0.id().to_string()])
             .status()
             .unwrap();
         assert!(stopped.success());
-        let status = nabedra_rt::time::timeout(LIMIT, async {
+        let status = self.wait(LIMIT).await;
+        assert!(status.success(), "{status}");
+    }
+
+    async fn wait(&mut self, limit: Duration) -> ExitStatus {
+        nabedra_rt::time::timeout(limit, async {
             let mut tick = nabedra_rt::time::interval(Duration::from_millis(20));
             loop {
                 tick.tick().await;
@@ -142,8 +173,7 @@ impl SearchProcess {
             }
         })
         .await
-        .expect("search worker must stop");
-        assert!(status.success(), "{status}");
+        .expect("search process must stop")
     }
 }
 
@@ -163,107 +193,218 @@ fn write_protected(path: &Path, value: &Value) {
     }
 }
 
-async fn latest(
-    runtime: &WorkerRuntime,
-    member: Uuid,
-    group: &GroupIdentity,
+async fn operation(
+    api: SocketAddr,
+    token: &str,
+    name: &str,
+    payload: Value,
+) -> Result<Value, Value> {
+    let body = serde_json::to_vec(&request(name, payload)).unwrap();
+    let request = Request::post("/v1/operations")
+        .header("host", api.to_string())
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("content-length", body.len())
+        .header("connection", "close")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap();
+    let socket = tokio::net::TcpStream::connect(api).await.unwrap();
+    let (mut sender, connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
+    let connection = nabedra_rt::task::spawn(connection);
+    let response = sender.send_request(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    connection.await.unwrap().unwrap();
+    let mut value: Value = serde_json::from_slice(&body).unwrap();
+    if status.is_success() {
+        assert!(value.get("data").is_some(), "{name}: {value}");
+        Ok(value["data"].take())
+    } else {
+        Err(value)
+    }
+}
+
+async fn search_status(api: SocketAddr, table: Uuid) -> Value {
+    operation(
+        api,
+        TOKEN,
+        "table.search_status",
+        json!({"table_id": table}),
+    )
+    .await
+    .unwrap()
+}
+
+async fn wait_for_embeddings(
+    api: SocketAddr,
     table: Uuid,
-    column: ColumnId,
-) -> Result<Vec<Key>, String> {
-    let shared = &runtime.services.shared;
-    let mut section = VectorSection::new(8);
-    let probe = Probe::Dense(section.push_f32(&[1.0, 0.0]).unwrap());
-    let call = CallId {
-        process: nabedra_rt::ids::uuid_v4(),
-        seq: 1,
+    embedder: &mut SearchProcess,
+    failed: u64,
+) {
+    let mut last = Value::Null;
+    let result = nabedra_rt::time::timeout(LIMIT, async {
+        let mut interval = nabedra_rt::time::interval(Duration::from_millis(100));
+        loop {
+            interval.tick().await;
+            embedder.assert_running();
+            last = search_status(api, table).await;
+            let column = &last["columns"]["e"];
+            if column["pending_embeddings"] == 0 && column["failed_embeddings"] == failed {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(result.is_ok(), "embedding count failed to settle: {last}");
+}
+
+fn provider_reply(request: &Value, accept_blue: bool) -> (StatusCode, String) {
+    assert_eq!(request["model"], "example");
+    let inputs = request["input"].as_array().unwrap();
+    if !accept_blue && inputs.iter().any(|input| input == "atlas blue") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": {"param": "input"}}).to_string(),
+        );
+    }
+    let mut data = Vec::with_capacity(inputs.len());
+    for (index, input) in inputs.iter().enumerate() {
+        let embedding = match input.as_str().unwrap() {
+            "atlas red" => [1.0, 0.0],
+            "atlas blue" | "query blue initial" | "query blue restarted" => [0.0, 1.0],
+            "atlas blue revised" => [0.0, 2.0],
+            other => panic!("unexpected embedding input {other:?}"),
+        };
+        data.push(json!({"object": "embedding", "embedding": embedding, "index": index}));
+    }
+    data.reverse();
+    (
+        StatusCode::OK,
+        json!({"object": "list", "data": data}).to_string(),
+    )
+}
+
+fn enroll_process(
+    root: &Path,
+    ca: &Path,
+    operator: &Path,
+    template: &Value,
+    database: &Text<128>,
+    role: SearchRole,
+) -> (WorkerEnrollment, PathBuf, TcpListener) {
+    std::fs::create_dir(root).unwrap();
+    let certificate_sha256 = cert(root, ca);
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Text::new(socket.local_addr().unwrap().to_string()).unwrap();
+    let enrollment = WorkerEnrollment {
+        worker_id: nabedra_rt::ids::uuid_v4(),
+        incarnation: nabedra_rt::ids::uuid_v4(),
+        enrollment_revision: 1,
+        endpoint,
+        server_name: "localhost".try_into().unwrap(),
+        certificate_sha256,
     };
-    let body = shared
-        .encode_in(
-            ByteClass::Data,
-            &SearchHeader {
-                version: SEARCH_VERSION,
-                call,
-                deadline_ms: 5_000,
-                method: SearchMethod::Query(QueryRequest {
-                    table_id: table,
-                    assignment_epoch: 1,
-                    ranges: vec![QueryRange {
-                        group: group.clone(),
-                        routing_epoch: 1,
-                        span: crate::oltp::mvcc::store::KeySpan {
-                            start: None,
-                            end: None,
-                        },
-                    }],
-                    read: ReadMode::Latest,
-                    rankings: vec![WorkerRanking {
-                        column,
-                        op: RankOp::Dot,
-                        probe,
-                    }],
-                    fused: true,
-                    filter: None,
-                    limit: 2,
-                    candidates: 2,
-                    recall: 1.0,
-                    exact: true,
-                    rerank: None,
-                    rerank_candidates: 0,
-                    select: vec![],
-                    stats: vec![],
-                    budget: QueryBudget {
-                        cpu_us: 1 << 30,
-                        io_bytes: u64::MAX,
-                        memory_bytes: u64::MAX,
-                        deadline_ms: 2_000,
-                    },
-                    class: QueryClass::Interactive,
-                }),
-            },
-            16 << 10,
-        )
-        .unwrap();
-    let vectors = shared.copy_bytes(&section.into_bytes()).unwrap();
-    let header = shared
-        .encode_in(
-            ByteClass::Progress,
-            &SearchPrologue {
-                version: SEARCH_VERSION,
-                method: MethodName::Query,
-                body_bytes: body.len() as u32,
-                vector_bytes: vectors.len() as u32,
-            },
-            1024,
-        )
-        .unwrap();
-    let reply = runtime
-        .services
-        .manager
-        .client()
-        .request_classified(
-            runtime.services.control.identity(),
-            RequestTarget::WorkerId(member),
-            Purpose::SearchQuery,
-            header,
-            [Some(body), Some(vectors), None],
-            64 << 10,
-        )
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    let budget = nabedra_resources::decode_budget::json_decode_budget(
-        reply.sections[0].as_ref().unwrap().as_slice(),
+    let member = root.join("enrollment.json");
+    std::fs::write(
+        &member,
+        serde_json::to_vec(&SearchMember {
+            database: database.clone(),
+            role,
+            enrollment: enrollment.clone(),
+            zone: "test".try_into().unwrap(),
+            budget_bytes: 1 << 30,
+        })
+        .unwrap(),
     )
     .unwrap();
-    let reply = reply.reserve_decode(shared, budget).unwrap();
-    let frame = reply.decode_section::<SearchReplyFrame>(0).unwrap();
-    assert_eq!(frame.call, call);
-    match &frame.answer {
-        SearchAnswer::Query(QueryReply::Done { rows, covered, .. }) => {
-            assert_eq!(covered.len(), 1);
-            Ok(rows.iter().map(|row| row.key.clone()).collect())
-        }
-        other => Err(format!("{other:?}")),
+    cli(&[
+        "enroll",
+        "--bootstrap",
+        operator.to_str().unwrap(),
+        "--member",
+        member.to_str().unwrap(),
+    ]);
+    let mut bootstrap = template.clone();
+    bootstrap["enrollment"] = json!(enrollment);
+    bootstrap["certificate"] = json!("search.pem");
+    bootstrap["private_key"] = json!("search.key");
+    let path = root.join("bootstrap.json");
+    write_protected(&path, &bootstrap);
+    (enrollment, path, socket)
+}
+
+fn ranking(column: &str, op: &str, value: Value) -> Value {
+    json!({"column": column, "op": op, "value": value})
+}
+
+fn rank_query(table: Uuid, mut rank: Value) -> Value {
+    rank["candidates"] = json!(2);
+    rank["exact"] = json!(true);
+    json!({
+        "table_id": table,
+        "query": {"select": ["id", "body", "e"], "filter": null, "limit": 2},
+        "rank": rank
+    })
+}
+
+fn assert_rows(rows: &Value, expected: [&str; 2], blue_body: &str, blue_vector: &str) {
+    let rows = rows
+        .as_array()
+        .unwrap_or_else(|| panic!("expected rank rows: {rows}"));
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (row, id) in rows.iter().zip(expected) {
+        assert_eq!(row["id"], id, "{rows:?}");
+        assert!(row["_score"].is_number(), "{row}");
+        let (body, vector) = if id == "a" {
+            ("atlas red", "AACAPwAAAAA=")
+        } else {
+            (blue_body, blue_vector)
+        };
+        assert_eq!(row["body"], body, "{row}");
+        assert_eq!(row["e"], json!({"f32": vector}), "{row}");
     }
+}
+
+async fn verify_rankings(api: SocketAddr, table: Uuid, attempt: usize) {
+    let (blue_body, blue_vector, query) = if attempt == 0 {
+        ("atlas blue", "AAAAAAAAgD8=", "query blue initial")
+    } else {
+        ("atlas blue revised", "AAAAAAAAAEA=", "query blue restarted")
+    };
+    let dense = ranking("v", "dot", json!({"f32": "AACAPwAAAAA="}));
+    let text = ranking("e", "dot", json!(query));
+    let lexical = ranking("body", "match", json!("blue"));
+    for (rank, expected) in [
+        (json!({"rankings": [text]}), ["b", "a"]),
+        (
+            json!({"rankings": [ranking("body", "match", json!("atlas"))]}),
+            ["a", "b"],
+        ),
+        (json!({"rankings": [dense]}), ["a", "b"]),
+        (
+            json!({"rankings": [dense, text], "fusion": [0.25, 0.75]}),
+            ["b", "a"],
+        ),
+        (
+            json!({"rankings": [dense], "rerank": {"ranking": lexical, "candidates": 2}}),
+            ["b", "a"],
+        ),
+    ] {
+        let payload = rank_query(table, rank);
+        let rows = operation(api, TOKEN, "query.rank", payload.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{payload}: {error}"));
+        assert_rows(&rows, expected, blue_body, blue_vector);
+    }
+    let mut payload = rank_query(table, json!({"rankings": []}));
+    payload["batch"] = json!([dense, text]);
+    let results = operation(api, TOKEN, "query.rank_many", payload)
+        .await
+        .unwrap();
+    let lists = results.as_array().unwrap();
+    assert_eq!(lists.len(), 2, "{results}");
+    assert_rows(&lists[0], ["a", "b"], blue_body, blue_vector);
+    assert_rows(&lists[1], ["b", "a"], blue_body, blue_vector);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -296,7 +437,7 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
     std::fs::create_dir(&root).unwrap();
     let _cleanup = Cleanup(root.clone());
     let server = root.join("server");
-    let runtime = WorkerRuntime::open(&server, "test", "wired-search", execution(), resources())
+    let runtime = WorkerRuntime::open(&server, "test", TOKEN, execution(), resources())
         .await
         .unwrap();
     runtime
@@ -304,48 +445,6 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
         .manager
         .cluster_features()
         .enable(VECTOR_FEATURE);
-    let (_, created) = run(
-        &runtime,
-        request(
-            "table.create",
-            json!({
-                "name":"docs","schema":{"id":"utf8","v":{"type":"vector","dim":2}},
-                "key":"id","format":"parquet"
-            }),
-        ),
-    )
-    .await;
-    let table = created.result.unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
-    let (_, added) = run(
-        &runtime,
-        request(
-            "table.add_column",
-            json!({
-                "table_id":table,"name":"w","type":{"type":"vector","dim":2}
-            }),
-        ),
-    )
-    .await;
-    assert!(added.result.is_some(), "{added:?}");
-    let (_, inserted) = run(
-        &runtime,
-        request(
-            "table.insert_many",
-            json!({
-                "table_id":table,"rows":[
-                    {"id":"a","v":null,"w":{"f32":"AACAPwAAAEA="}},
-                    {"id":"b","v":null,"w":{"f32":"AAAAQAAAgD8="}}
-                ]
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(inserted.result, Some(json!(2)));
-
     let control = runtime.services.control.identity().clone();
     let catalog = runtime.services.catalog.participant().identity().clone();
     let leader = runtime
@@ -353,15 +452,134 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
         .directory
         .resolve(runtime.services.local.worker_id)
         .unwrap();
+    let controls = runtime
+        .services
+        .control_client
+        .replica_routes(&control)
+        .await
+        .unwrap();
+    let ca = server
+        .join("internal-tls")
+        .join(runtime.services.local.incarnation.to_string());
+    let operator = root.join("operator.json");
+    let template = json!({
+        "enrollment":leader, "control":{"identity":control,"voters":controls.members},
+        "control_enrollments":[leader], "certificate":ca.join("worker.pem"),
+        "private_key":ca.join("worker.key"), "authority_ca":ca.join("ca.pem")
+    });
+    write_protected(&operator, &template);
+
+    let accept_blue = Arc::new(AtomicBool::new(false));
+    let accept = accept_blue.clone();
+    let provider = FakeProvider::serve(
+        move |request| provider_reply(request, accept.load(Ordering::Acquire)),
+        Some(Duration::ZERO),
+    )
+    .await;
+    let model = provider.model();
+    let model_config = root.join("model.toml");
+    std::fs::write(
+        &model_config,
+        format!(
+            "name = {:?}\nendpoint = {:?}\nmodel = {:?}\ndim = {}\ncredential_ref = {:?}\nmax_batch = {}\nmax_rps = {}\nallow_hosts = [\"127.0.0.1\"]\n",
+            model.name.as_str(), model.endpoint.as_str(), model.model.as_str(),
+            model.dim, model.credential_ref.as_str(), model.max_batch, model.max_rps,
+        ),
+    )
+    .unwrap();
+    cli(&[
+        "model",
+        "--bootstrap",
+        operator.to_str().unwrap(),
+        "--set",
+        model_config.to_str().unwrap(),
+    ]);
+
+    // The CLI's HTTP listener and the runtime it serves, with the lone
+    // runtime's services retained for the interrupted-fence proof below.
+    let app = runtime.application(TOKEN.into()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = listener.local_addr().unwrap();
+    let (stop_http, stopped) = tokio::sync::oneshot::channel::<()>();
+    let http = nabedra_rt::task::spawn(crate::network::serve_router_keep_alive(
+        listener,
+        app,
+        None,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    nabedra_rt::time::timeout(LIMIT, async {
+        let mut interval = nabedra_rt::time::interval(Duration::from_millis(50));
+        loop {
+            interval.tick().await;
+            let gateway = runtime.direct_gateway_handle().unwrap();
+            if gateway.mode() != crate::oltp_runtime::application::direct::DirectMode::Off
+                && gateway.vector()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("standalone direct vector gateway must activate");
+
+    let created = operation(
+        api,
+        TOKEN,
+        "table.create",
+        json!({
+            "name": "docs",
+            "schema": {"id": "utf8", "body": "utf8", "v": {"type": "vector", "dim": 2}},
+            "key": "id",
+            "format": "parquet",
+            "full_text": {"body": "english"}
+        }),
+    )
+    .await
+    .unwrap();
+    let table = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    operation(
+        api,
+        TOKEN,
+        "table.add_column",
+        json!({
+            "table_id": table,
+            "name": "e",
+            "type": {"type": "vector", "dim": 2},
+            "embed": {"source": "body", "model": model.name}
+        }),
+    )
+    .await
+    .unwrap();
+    let accepted = operation(
+        api,
+        TOKEN,
+        "table.insert_many",
+        json!({
+            "table_id": table,
+            "rows": [
+                {"id": "a", "body": "atlas red", "v": {"f32": "AAAAQAAAgD8="}},
+                {"id": "b", "body": "atlas blue", "v": {"f32": "AACAPwAAAEA="}}
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted, 2);
+    let status = search_status(api, table).await;
+    assert_eq!(status["columns"]["e"]["state"], "building", "{status}");
+    assert_eq!(status["columns"]["e"]["pending_embeddings"], 2, "{status}");
+
     let catalog_client = SearchClient::new(
         runtime.services.manager.client(),
         runtime.services.shared.clone(),
         nabedra_rt::ids::uuid_v4(),
     );
-    let voter = crate::oltp_runtime::search::ports::VoterAddr {
+    let voter = VoterAddr {
         group: catalog.clone(),
         node_id: 1,
-        worker: leader.clone(),
+        worker: leader,
     };
     let routes_request = RoutesRequest {
         table_id: table,
@@ -378,12 +596,148 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
             .iter()
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>(),
-        ["v"]
+        ["v", "body"]
     );
     let group = routes.shards[0].group.clone();
 
-    // Advance the range fence without committing its Catalog update, as a
-    // queue owner that stopped after fencing would leave it (L24).
+    let worker_root = root.join("worker");
+    let (member, worker_bootstrap, worker_socket) = enroll_process(
+        &worker_root,
+        &ca,
+        &operator,
+        &template,
+        &control.database,
+        SearchRole::Worker,
+    );
+    let embed_root = root.join("embedder");
+    let (_, embedder_bootstrap, embedder_socket) = enroll_process(
+        &embed_root,
+        &ca,
+        &operator,
+        &template,
+        &control.database,
+        SearchRole::Embedder,
+    );
+    cli(&[
+        "assign",
+        "--bootstrap",
+        operator.to_str().unwrap(),
+        "--table",
+        &table.to_string(),
+        "--shard",
+        "0",
+        "--add",
+        &member.worker_id.to_string(),
+    ]);
+    runtime
+        .services
+        .directory
+        .refresh(&runtime.services.control_client)
+        .await
+        .unwrap();
+
+    // An enrolled search worker can read Control, but cannot issue an
+    // operator command.
+    let worker_bootstrap_data = std::fs::read(&worker_bootstrap).unwrap();
+    let client = serde_json::from_slice::<Bootstrap>(&worker_bootstrap_data)
+        .unwrap()
+        .connect(&worker_root)
+        .unwrap();
+    let reply = client
+        .control
+        .search(SearchRequest::Command {
+            operation_id: nabedra_rt::ids::uuid_v4(),
+            command: SearchCommand::BeginMove {
+                table_id: table,
+                expected_epoch: 0,
+                mv: SearchMove {
+                    shard: 0,
+                    add: member.worker_id,
+                    remove: None,
+                    epoch: 1,
+                },
+            },
+        })
+        .await;
+    assert_eq!(reply.err().unwrap().code, ErrorCode::Unauthorized);
+    drop(client);
+
+    let worker_config = worker_root.join("search.toml");
+    std::fs::write(
+        &worker_config,
+        format!(
+            "bootstrap = \"bootstrap.json\"\ncatalog = \"{}\"\nworker_id = \"{}\"\ndatabase = \"test\"\nzone = \"test\"\ntables = [\"{table}\"]\ndata_dir = {:?}\npoll_ms = 50\n",
+            catalog.group_id, member.worker_id, root.join("checkpoint"),
+        ),
+    )
+    .unwrap();
+    let embed_config = embed_root.join("embed.toml");
+    std::fs::write(
+        &embed_config,
+        format!(
+            "bootstrap = \"bootstrap.json\"\ncatalog = \"{}\"\ntables = [\"{table}\"]\npoll_ms = 50\nprivate_ips = [\"127.0.0.1\"]\n[credentials.test]\nsource = {{file = {:?}}}\nallow_hosts = [\"127.0.0.1\"]\n",
+            catalog.group_id, provider.credential,
+        ),
+    )
+    .unwrap();
+
+    let wrong_role_config = embed_root.join("wrong-role.toml");
+    let wrong_role = std::fs::read_to_string(&embed_config).unwrap().replacen(
+        "bootstrap.json",
+        "../worker/bootstrap.json",
+        1,
+    );
+    std::fs::write(&wrong_role_config, wrong_role).unwrap();
+    let mut wrong_role_embedder = SearchProcess(
+        cli_command(&["embedder", "--config", wrong_role_config.to_str().unwrap()])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let denied = wrong_role_embedder.wait(Duration::from_secs(5)).await;
+    let mut stderr = String::new();
+    wrong_role_embedder
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !denied.success() && stderr.contains("Unauthorized"),
+        "expected embedder startup to refuse the SearchWorker role: {stderr}"
+    );
+
+    drop(embedder_socket);
+    let mut embedder = SearchProcess::start("embedder", &embed_config);
+    wait_for_embeddings(api, table, &mut embedder, 1).await;
+    let retry_args = |bootstrap| {
+        [
+            "retry-embeddings",
+            "--bootstrap",
+            bootstrap,
+            "--table",
+            "docs",
+            "--column",
+            "e",
+        ]
+    };
+    let refused = cli_command(&retry_args(embedder_bootstrap.to_str().unwrap()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && stderr.contains("Unauthorized"),
+        "{stderr}"
+    );
+    accept_blue.store(true, Ordering::Release);
+    cli(&retry_args(operator.to_str().unwrap()));
+    wait_for_embeddings(api, table, &mut embedder, 0).await;
+    let status = search_status(api, table).await;
+    assert_eq!(status["columns"]["e"]["state"], "building", "{status}");
+
+    // Advance the range fence without its Catalog update, as a queue owner
+    // that stopped after fencing would leave it (L24).
     let current = schema(&runtime, &group).await;
     let interrupted = current.epoch + 1;
     let handle = runtime.services.resolver.participant(&group).await.unwrap();
@@ -405,124 +759,41 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
     .unwrap();
     assert!(fenced(&handle.propose(command).await.unwrap().reply));
 
-    let ca = server
-        .join("internal-tls")
-        .join(runtime.services.local.incarnation.to_string());
-    let certificate = cert(&root, &ca);
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = socket.local_addr().unwrap().to_string();
-    drop(socket);
-    let member = WorkerEnrollment {
-        worker_id: nabedra_rt::ids::uuid_v4(),
-        incarnation: nabedra_rt::ids::uuid_v4(),
-        enrollment_revision: 1,
-        endpoint: Text::new(endpoint).unwrap(),
-        server_name: "localhost".try_into().unwrap(),
-        certificate_sha256: certificate,
-    };
-    let controls = runtime
-        .services
-        .control_client
-        .replica_routes(&control)
-        .await
-        .unwrap();
-    let admin_path = root.join("operator.json");
-    let mut template = json!({
-        "enrollment":leader, "control":{"identity":control,"voters":controls.members},
-        "control_enrollments":[leader], "certificate":ca.join("worker.pem"),
-        "private_key":ca.join("worker.key"), "authority_ca":ca.join("ca.pem")
-    });
-    write_protected(&admin_path, &template);
-    let enrollment = root.join("enrollment.json");
-    std::fs::write(
-        &enrollment,
-        serde_json::to_vec(&SearchMember {
-            database: control.database.clone(),
-            role: SearchRole::Worker,
-            enrollment: member.clone(),
-            zone: "test".try_into().unwrap(),
-            budget_bytes: 1 << 30,
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    let operator = admin_path.to_str().unwrap();
-    cli(&[
-        "enroll",
-        "--bootstrap",
-        operator,
-        "--member",
-        enrollment.to_str().unwrap(),
-    ]);
-    cli(&[
-        "assign",
-        "--bootstrap",
-        operator,
-        "--table",
-        &table.to_string(),
-        "--shard",
-        "0",
-        "--add",
-        &member.worker_id.to_string(),
-    ]);
-    runtime
-        .services
-        .directory
-        .refresh(&runtime.services.control_client)
-        .await
-        .unwrap();
-
-    let bootstrap = root.join("worker.json");
-    template["enrollment"] = json!(member);
-    template["certificate"] = json!("search.pem");
-    template["private_key"] = json!("search.key");
-    write_protected(&bootstrap, &template);
-    // The same enrolled search certificate can read Control, but cannot
-    // issue an operator command outside its role.
-    let client = serde_json::from_value::<Bootstrap>(template)
-        .unwrap()
-        .connect(&root)
-        .unwrap();
-    let reply = client
-        .control
-        .search(SearchRequest::Command {
-            operation_id: nabedra_rt::ids::uuid_v4(),
-            command: SearchCommand::BeginMove {
-                table_id: table,
-                expected_epoch: 0,
-                mv: SearchMove {
-                    shard: 0,
-                    add: member.worker_id,
-                    remove: None,
-                    epoch: 1,
-                },
-            },
-        })
-        .await;
-    assert_eq!(reply.err().unwrap().code, ErrorCode::Unauthorized);
-    drop(client);
-
-    let config = root.join("search.toml");
-    std::fs::write(&config, format!(
-        "bootstrap = \"worker.json\"\ncatalog = \"{}\"\nworker_id = \"{}\"\ndatabase = \"test\"\nzone = \"test\"\ntables = [\"{table}\"]\ndata_dir = {:?}\npoll_ms = 50\n",
-        catalog.group_id, member.worker_id, root.join("checkpoint"),
-    )).unwrap();
-
+    drop(worker_socket);
     for attempt in 0..2 {
-        let mut worker = SearchProcess(
-            cli_command(&["worker", "--config", config.to_str().unwrap()])
-                .spawn()
-                .unwrap(),
-        );
+        let expected_blue_body = if attempt == 0 {
+            "atlas blue"
+        } else {
+            "atlas blue revised"
+        };
+        if attempt != 0 {
+            operation(
+                api,
+                TOKEN,
+                "table.update",
+                json!({"table_id": table, "key": "b", "values": {"body": expected_blue_body}}),
+            )
+            .await
+            .unwrap();
+            let status = search_status(api, table).await;
+            assert_eq!(status["columns"]["e"]["pending_embeddings"], 1, "{status}");
+            embedder = SearchProcess::start("embedder", &embed_config);
+            wait_for_embeddings(api, table, &mut embedder, 0).await;
+        }
+        let mut worker = SearchProcess::start("worker", &worker_config);
         let mut pending = String::new();
         let verify = async {
+            let probe = rank_query(
+                table,
+                json!({
+                    "rankings": [ranking("v", "dot", json!({"f32": "AACAPwAAAAA="}))]
+                }),
+            );
             let mut interval = nabedra_rt::time::interval(Duration::from_millis(100));
             loop {
                 interval.tick().await;
-                assert!(
-                    worker.0.try_wait().unwrap().is_none(),
-                    "search worker stopped early"
-                );
+                worker.assert_running();
+                embedder.assert_running();
                 let routes = match catalog_client.routes(&voter, routes_request.clone()).await {
                     Ok(routes) => routes,
                     Err(error) if error.code == ErrorCode::StorageUnavailable => {
@@ -538,7 +809,7 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
                     .await
                     .unwrap();
                 let status = status.decode_section::<SearchStatus>(0).unwrap();
-                let Some(column) = routes.columns.iter().find(|c| c.name.as_str() == "w") else {
+                let Some(column) = routes.columns.iter().find(|c| c.name.as_str() == "e") else {
                     pending = format!("Catalog column unpublished, Control status {:?}", &*status);
                     continue;
                 };
@@ -553,13 +824,17 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
                     );
                     continue;
                 }
-                match latest(&runtime, member.worker_id, &group, table, column.id).await {
-                    Ok(mut keys) => {
-                        keys.sort_by_key(|key| serde_json::to_string(key).unwrap());
-                        assert_eq!(keys, [Key::Utf8("a".into()), Key::Utf8("b".into())]);
+                match operation(api, TOKEN, "query.rank", probe.clone()).await {
+                    Ok(rows)
+                        if rows[1]["body"] == expected_blue_body && rows[1]["e"].is_object() =>
+                    {
                         break;
                     }
-                    Err(error) => pending = error,
+                    Ok(rows) => pending = rows.to_string(),
+                    Err(error) if error["error"]["code"] == "search_unavailable" => {
+                        pending = error.to_string();
+                    }
+                    Err(error) => panic!("HTTP rank failed: {error}"),
                 }
             }
         };
@@ -568,8 +843,22 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
             result.is_ok(),
             "search failed on start {attempt}, last observation: {pending}"
         );
+        verify_rankings(api, table, attempt).await;
+        let status = search_status(api, table).await;
+        for column in ["body", "v", "e"] {
+            assert_eq!(status["columns"][column]["state"], "ready", "{status}");
+        }
+        embedder.stop().await;
         worker.stop().await;
     }
+    for operation_name in ["table.search_status", "query.rank", "query.rank_many"] {
+        let error = operation(api, "no-role", operation_name, json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error["error"]["code"], "unauthorized", "{error}");
+    }
     assert!(schema(&runtime, &group).await.epoch > interrupted);
+    let _ = stop_http.send(());
+    http.await.unwrap().unwrap();
     runtime.drain().await.unwrap();
 }

@@ -6,16 +6,22 @@ use serde_json::{Value, json};
 use std::{convert::Infallible, net::Ipv4Addr};
 use tokio::sync::oneshot;
 
-struct FakeProvider {
+pub(crate) struct FakeProvider {
     addr: SocketAddr,
     observed: oneshot::Receiver<(String, String, String, Value)>,
     task: tokio::task::JoinHandle<()>,
-    credential: PathBuf,
+    pub(crate) credential: PathBuf,
 }
 
 impl FakeProvider {
     async fn start(status: StatusCode, reply: String, delay: impl Into<Option<Duration>>) -> Self {
-        let delay = delay.into();
+        Self::serve(move |_| (status, reply.clone()), delay.into()).await
+    }
+
+    pub(crate) async fn serve(
+        reply: impl Fn(&Value) -> (StatusCode, String) + Send + Sync + 'static,
+        delay: Option<Duration>,
+    ) -> Self {
         let listener = AnyListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .unwrap();
@@ -28,35 +34,38 @@ impl FakeProvider {
         let (send, observed) = oneshot::channel();
         let send = std::sync::Mutex::new(Some(send));
         let task = task::spawn(async move {
-            let (conn, _) = listener.accept().await.unwrap();
-            let service = service_fn(|req: Request<Incoming>| {
-                let send = send.lock().unwrap().take();
-                let reply = reply.clone();
-                async move {
-                    let method = req.method().to_string();
-                    let path = req.uri().path().to_string();
-                    let host = req.headers()[header::HOST].to_str().unwrap().to_owned();
-                    assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer fake-key");
-                    let body = req.collect().await.unwrap().to_bytes();
-                    if let Some(send) = send {
-                        send.send((method, path, host, serde_json::from_slice(&body).unwrap()))
-                            .ok();
+            loop {
+                let (conn, _) = listener.accept().await.unwrap();
+                let service = service_fn(|req: Request<Incoming>| {
+                    let send = send.lock().unwrap().take();
+                    let reply = &reply;
+                    async move {
+                        let method = req.method().to_string();
+                        let path = req.uri().path().to_string();
+                        let host = req.headers()[header::HOST].to_str().unwrap().to_owned();
+                        assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer fake-key");
+                        let bytes = req.collect().await.unwrap().to_bytes();
+                        let body = serde_json::from_slice(&bytes).unwrap();
+                        let (status, reply) = reply(&body);
+                        if let Some(send) = send {
+                            let _ = send.send((method, path, host, body));
+                        }
+                        match delay {
+                            Some(delay) => time::sleep(delay).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                        let response = Response::builder()
+                            .status(status)
+                            .header(header::LOCATION, "http://127.0.0.1:9/other")
+                            .body(Full::new(Bytes::from(reply)))
+                            .unwrap();
+                        Ok::<_, Infallible>(response)
                     }
-                    match delay {
-                        Some(delay) => time::sleep(delay).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                    let response = Response::builder()
-                        .status(status)
-                        .header(header::LOCATION, "http://127.0.0.1:9/other")
-                        .body(Full::new(Bytes::from(reply)))
-                        .unwrap();
-                    Ok::<_, Infallible>(response)
-                }
-            });
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo::new(conn.plain()), service)
-                .await;
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(conn.plain()), service)
+                    .await;
+            }
         });
         Self {
             addr,
@@ -66,7 +75,7 @@ impl FakeProvider {
         }
     }
 
-    fn model(&self) -> EmbedModel {
+    pub(crate) fn model(&self) -> EmbedModel {
         EmbedModel {
             name: Text::try_from("docs").unwrap(),
             endpoint: Text::new(format!("http://{}", self.addr)).unwrap(),
