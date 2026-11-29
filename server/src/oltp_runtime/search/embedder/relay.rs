@@ -345,6 +345,57 @@ mod tests {
         }
     }
 
+    /// rv-kw: the provider refusing one query text (a 400 or 413 that is not
+    /// classified as an input refusal) must not open the model breaker that
+    /// the row sweep shares. L31: only outages, 429s, timeouts and missing
+    /// keys open it.
+    #[tokio::test(start_paused = true)]
+    async fn rv_kw_a_refused_query_text_does_not_open_the_shared_breaker() {
+        let group = GroupIdentity {
+            cluster_id: Uuid::from_u128(1),
+            database: Text::try_from("db").unwrap(),
+            group_id: Uuid::from_u128(2),
+            kind: GroupKind::Control,
+            group_format_version: 1,
+        };
+        let shared = WorkerSharedResources::new(
+            1,
+            WorkerResources::default(),
+            SharedResourceConfig::default(),
+        )
+        .unwrap();
+        let control = Arc::new(FakeControl::default());
+        let provider = Arc::new(FakeProvider::default());
+        let scheduler = Arc::new(Scheduler::default());
+        let endpoint = Endpoint::new(
+            group,
+            Arc::new(FixedRole(Some(CallerRole::Api(Text::try_from("db").unwrap())))),
+            control.clone(),
+            provider.clone(),
+            shared,
+            scheduler.clone(),
+            1,
+        );
+        let model = super::super::tests::model("m");
+        let name = model.name.clone();
+        control.models.push(Ok(vec![model]));
+        provider.embed.push(Err(ProtocolError::new(
+            ErrorCode::LimitExceeded,
+            "embedding provider refused the request",
+            Outcome::NotApplied,
+        )));
+        let deadline = time::now() + MAX_WAIT;
+        let query = QueryEmbedRequest {
+            model: name,
+            text: "x".repeat(1 << 20),
+        };
+        assert!(endpoint.embed(query, deadline).await.is_err());
+        assert!(
+            scheduler.reserve("m", 1, deadline).await.is_some(),
+            "one caller's refused query text stopped the row sweep for this model"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn vs12_query_embedding_uses_the_registry_and_shares_model_admission() {
         let group = GroupIdentity {
