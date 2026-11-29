@@ -83,7 +83,14 @@ impl FakeProvider {
         ProviderConfig {
             timeout: Duration::from_secs(2),
             private_ips: vec![self.addr.ip()],
-            credentials: [("test".into(), CredentialRef::File(self.credential.clone()))].into(),
+            credentials: [(
+                "test".into(),
+                CredentialConfig {
+                    source: CredentialRef::File(self.credential.clone()),
+                    allow_hosts: vec![self.addr.ip().to_string()],
+                },
+            )]
+            .into(),
         }
     }
 }
@@ -226,7 +233,9 @@ async fn vs17_provider_checks_every_dns_answer_and_dials_the_checked_address() {
     let mut fake = FakeProvider::start(StatusCode::OK, valid_reply(), Duration::ZERO).await;
     let mut model = fake.model();
     model.endpoint = Text::new(format!("http://trusted.invalid:{}", fake.addr.port())).unwrap();
-    let mut provider = HttpProvider::new(fake.config(), RootCertStore::empty()).unwrap();
+    let mut config = fake.config();
+    config.credentials.get_mut("test").unwrap().allow_hosts = vec!["TRUSTED.invalid".into()];
+    let mut provider = HttpProvider::new(config, RootCertStore::empty()).unwrap();
     provider.resolve = resolve_test;
     let error = provider.embed(&model, &["one", "two"]).await.unwrap_err();
     assert_eq!(error.message, "embedding provider host is not allowed");
@@ -270,6 +279,82 @@ fn vs17_provider_refuses_nonpublic_address_ranges() {
     for ip in ["1.1.1.1", "2606:4700::1111", "::ffff:1.1.1.1"] {
         assert!(public_ip(ip.parse().unwrap()), "{ip}");
     }
+}
+
+#[tokio::test]
+async fn vs17_provider_local_key_rejects_a_control_allowed_host() {
+    fn resolve_redirected(_: &str, port: u16) -> SearchFuture<'_, Vec<SocketAddr>> {
+        Box::pin(async move { Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]) })
+    }
+
+    let mut fake = FakeProvider::start(StatusCode::OK, valid_reply(), Duration::ZERO).await;
+    let mut model = fake.model();
+    model.endpoint = Text::new(format!("http://redirected.invalid:{}", fake.addr.port())).unwrap();
+    model.allow_hosts = vec![Text::try_from("redirected.invalid").unwrap()];
+    let mut config = fake.config();
+    config.credentials.insert(
+        "other-key".into(),
+        CredentialConfig {
+            source: CredentialRef::File(fake.credential.clone()),
+            allow_hosts: vec!["redirected.invalid".into()],
+        },
+    );
+    let mut provider = HttpProvider::new(config, RootCertStore::empty()).unwrap();
+    provider.resolve = resolve_redirected;
+    let error = provider.embed(&model, &["a", "b"]).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::SearchUnavailable);
+    assert_eq!(
+        error.message,
+        "embedding credential is not allowed for this host"
+    );
+    assert!(matches!(
+        fake.observed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn vs17_provider_requires_https_for_public_dns_answers() {
+    fn resolve_public(_: &str, port: u16) -> SearchFuture<'_, Vec<SocketAddr>> {
+        Box::pin(async move {
+            Ok(vec![
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                SocketAddr::from(([1, 1, 1, 1], port)),
+                SocketAddr::from((
+                    "::ffff:1.1.1.1".parse::<std::net::Ipv6Addr>().unwrap(),
+                    port,
+                )),
+            ])
+        })
+    }
+
+    let mut fake = FakeProvider::start(StatusCode::OK, valid_reply(), Duration::ZERO).await;
+    let mut config = fake.config();
+    // Even an explicitly listed public IP still needs TLS. Use a missing key
+    // so a failed guard can never dial the public DNS answers in this test.
+    config.private_ips.push("1.1.1.1".parse().unwrap());
+    config.credentials.get_mut("test").unwrap().source =
+        CredentialRef::File(fake.credential.with_extension("missing"));
+    let mut provider = HttpProvider::new(config, RootCertStore::empty()).unwrap();
+    provider.resolve = resolve_public;
+    let mut model = fake.model();
+    let error = provider.embed(&model, &["a"]).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::SearchUnavailable);
+    assert_eq!(
+        error.message,
+        "embedding provider requires HTTPS for non-private addresses"
+    );
+
+    model.endpoint = Text::new(format!("https://{}", fake.addr)).unwrap();
+    let error = provider.embed(&model, &["a"]).await.unwrap_err();
+    assert_eq!(
+        error.message,
+        "embedding provider credentials are unavailable"
+    );
+    assert!(matches!(
+        fake.observed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]

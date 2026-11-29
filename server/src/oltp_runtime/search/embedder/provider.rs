@@ -41,10 +41,18 @@ pub(crate) enum CredentialRef {
     File(PathBuf),
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CredentialConfig {
+    pub source: CredentialRef,
+    /// Exact hostnames or IP literals. Ports and wildcards are excluded.
+    pub allow_hosts: Vec<String>,
+}
+
 pub(crate) struct ProviderConfig {
     pub timeout: Duration,
     pub private_ips: Vec<IpAddr>,
-    pub credentials: BTreeMap<String, CredentialRef>,
+    pub credentials: BTreeMap<String, CredentialConfig>,
 }
 
 impl Default for ProviderConfig {
@@ -96,6 +104,20 @@ impl HttpProvider {
         }
         let uri = url.parse().map_err(|_| invalid_endpoint())?;
         let endpoint = Endpoint::parse(model, &uri)?;
+        let credential = self
+            .config
+            .credentials
+            .get(model.credential_ref.as_str())
+            .ok_or_else(credentials_unavailable)?;
+        if !credential
+            .allow_hosts
+            .iter()
+            .any(|host| host.eq_ignore_ascii_case(endpoint.host))
+        {
+            return Err(unavailable(
+                "embedding credential is not allowed for this host",
+            ));
+        }
         let addresses = (self.resolve)(endpoint.host, endpoint.port).await?;
         if addresses.is_empty()
             || addresses.len() > MAX_DNS_ADDRESSES
@@ -108,12 +130,12 @@ impl HttpProvider {
                 "embedding provider resolved to a disallowed address",
             ));
         }
-        let credential = self
-            .config
-            .credentials
-            .get(model.credential_ref.as_str())
-            .ok_or_else(credentials_unavailable)?;
-        let token = match credential {
+        if !endpoint.https && addresses.iter().any(|address| !private_ip(address.ip())) {
+            return Err(unavailable(
+                "embedding provider requires HTTPS for non-private addresses",
+            ));
+        }
+        let token = match &credential.source {
             CredentialRef::Env(name) => {
                 let secret = std::env::var(name).map_err(|_| credentials_unavailable())?;
                 authorization(secret.as_bytes())?
@@ -374,6 +396,13 @@ fn resolve(host: &str, port: u16) -> SearchFuture<'_, Vec<SocketAddr>> {
             .await
             .map_err(|_| unavailable("embedding provider DNS lookup failed"))
     })
+}
+
+fn private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+    }
 }
 
 fn public_ip(ip: IpAddr) -> bool {
