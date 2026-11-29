@@ -844,7 +844,9 @@ async fn collection_dump(voter: &Voter, group: Uuid) -> Vec<(Vec<u8>, Vec<u8>)> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barriers() {
-    use crate::oltp_runtime::search::collector::{Collected, Sweep, TICK_PAGES, collect_range, visit};
+    use crate::oltp_runtime::search::collector::{
+        Collected, Sweep, TICK_PAGES, collect_range, visit,
+    };
 
     let mut rng = test_rng(0x6114);
     let cluster = Cluster::new().await;
@@ -881,7 +883,8 @@ async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barrie
             },
             &mut Sweep::default(),
             &mut { TICK_PAGES },
-        ).await
+        )
+        .await
     };
     assert_eq!(collect(follower, safe).await.unwrap(), Collected::default());
     assert_eq!(
@@ -977,7 +980,13 @@ async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barrie
     let leader = cluster.leader().await;
     let stats = collect(leader, wide_safe).await.unwrap();
     assert_eq!(
-        (stats.proposals, stats.pages, stats.rows, stats.versions, stats.vectors),
+        (
+            stats.proposals,
+            stats.pages,
+            stats.rows,
+            stats.versions,
+            stats.vectors
+        ),
         (2, 2, 2, 3, 1)
     );
     let mut cut = None;
@@ -1012,8 +1021,17 @@ async fn vs16_collection_preserves_a_worker_one_update_behind_a_sweep() {
     reader.pos = cluster.barrier_index().await;
     let mut rng = test_rng(0x6129);
     for value in 1..=3 {
-        let bytes = [value as f32, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
-        cluster.commit(&mut model, 1, Some((serde_json::json!({"id": 1, "value": value}), bytes))).await;
+        let bytes = [value as f32, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        cluster
+            .commit(
+                &mut model,
+                1,
+                Some((serde_json::json!({"id": 1, "value": value}), bytes)),
+            )
+            .await;
         if value == 1 {
             cluster.caught_up(&mut reader, &mut model, &mut rng).await;
         }
@@ -1021,19 +1039,28 @@ async fn vs16_collection_preserves_a_worker_one_update_behind_a_sweep() {
     let through = cluster.barrier_index().await;
     cluster.purge(leader, through).await;
     for voter in &cluster.voters {
-        watchdog(|| async {
-            voter.consensus.applied_index().filter(|at| *at >= through)
-        }).await;
+        watchdog(|| async { voter.consensus.applied_index().filter(|at| *at >= through) }).await;
     }
     let sweep = || async {
         let mut cut = None;
-        visit(&cluster.voters[leader].handle, &*cluster.stamps,
-            |_| Box::pin(async { Ok(u64::MAX) }), &mut cut,
-            &mut Sweep::default(), &mut { TICK_PAGES }).await.unwrap();
+        visit(
+            &cluster.voters[leader].handle,
+            &*cluster.stamps,
+            |_| Box::pin(async { Ok(u64::MAX) }),
+            &mut cut,
+            &mut Sweep::default(),
+            &mut { TICK_PAGES },
+        )
+        .await
+        .unwrap();
     };
     sweep().await;
     let sent = cluster.tail(&reader, follower, reader.pos, 8).await;
-    assert!(matches!(sent.reply, TailReply::Changes { .. }), "{:?}", sent.reply);
+    assert!(
+        matches!(sent.reply, TailReply::Changes { .. }),
+        "{:?}",
+        sent.reply
+    );
     cluster.caught_up(&mut reader, &mut model, &mut rng).await;
     assert_eq!(reader.seen.snapshot, 0);
 
@@ -1049,7 +1076,6 @@ async fn vs16_collection_preserves_a_worker_one_update_behind_a_sweep() {
     cluster.commit(&mut model, 2, None).await;
     cluster.shutdown().await;
 }
-
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs16_collection_prescans_clean_ranges_and_caps_proposals_per_tick() {
@@ -1071,31 +1097,57 @@ async fn vs16_collection_prescans_clean_ranges_and_caps_proposals_per_tick() {
     let mut sweep = Sweep::default();
     let mut remaining = TICK_PAGES;
     for key in 1..=i64::from(TICK_PAGES) + 2 {
-        cluster.commit(&mut model, key, Some((serde_json::json!({"id": key}), vec![0; 8]))).await;
+        cluster
+            .commit(
+                &mut model,
+                key,
+                Some((serde_json::json!({"id": key}), vec![0; 8])),
+            )
+            .await;
     }
     let safe = ts(cluster.stamps.next.load(Ordering::SeqCst) - 1);
     let before = cluster.barrier_index().await;
-    let idle = collect_range(handle, collect(safe), &mut sweep, &mut remaining).await.unwrap();
+    let idle = collect_range(handle, collect(safe), &mut sweep, &mut remaining)
+        .await
+        .unwrap();
     assert_eq!(idle.proposals, 0);
     assert!(idle.skipped);
     assert_eq!(remaining, TICK_PAGES);
     assert_eq!(cluster.barrier_index().await, before);
 
     for key in 1..=i64::from(TICK_PAGES) + 2 {
-        cluster.commit(&mut model, key, Some((serde_json::json!({"id": key}), vec![0; 8]))).await;
+        cluster
+            .commit(
+                &mut model,
+                key,
+                Some((serde_json::json!({"id": key}), vec![0; 8])),
+            )
+            .await;
     }
     let safe = ts(cluster.stamps.next.load(Ordering::SeqCst) - 1);
     let before = cluster.barrier_index().await;
-    let first = collect_range(handle, collect(safe), &mut sweep, &mut remaining).await.unwrap();
+    let first = collect_range(handle, collect(safe), &mut sweep, &mut remaining)
+        .await
+        .unwrap();
     assert_eq!(first.proposals, u64::from(TICK_PAGES));
     assert_eq!(first.versions, u64::from(TICK_PAGES));
-    assert_eq!(cluster.barrier_index().await, before + u64::from(TICK_PAGES));
+    assert_eq!(
+        cluster.barrier_index().await,
+        before + u64::from(TICK_PAGES)
+    );
     assert_eq!(remaining, 0);
-    let deferred = collect_range(handle, collect(safe), &mut sweep, &mut remaining).await.unwrap();
+    let deferred = collect_range(handle, collect(safe), &mut sweep, &mut remaining)
+        .await
+        .unwrap();
     assert_eq!(deferred.proposals, 0);
 
     remaining = TICK_PAGES;
-    let resumed = collect_range(handle, collect(safe), &mut sweep, &mut remaining).await.unwrap();
-    assert_eq!((resumed.proposals, resumed.versions, resumed.vectors), (2, 2, 2));
+    let resumed = collect_range(handle, collect(safe), &mut sweep, &mut remaining)
+        .await
+        .unwrap();
+    assert_eq!(
+        (resumed.proposals, resumed.versions, resumed.vectors),
+        (2, 2, 2)
+    );
     cluster.shutdown().await;
 }

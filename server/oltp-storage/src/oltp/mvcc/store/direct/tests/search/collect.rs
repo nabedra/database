@@ -495,10 +495,11 @@ async fn vs16_collection_refuses_a_cut_when_the_feed_changed_after_the_log_read(
     let mut s = S::new().await;
     put(&mut s, 1, 10, None, Some(1)).await;
     let mut command = s.collection(20, None, 1);
-    command.through = s.f.replica.index - 1;
+    command.through = s.last();
     put(&mut s, 1, 12, Some(10), Some(2)).await;
     assert_eq!(
-        s.f.submit(ParticipantCommand::CollectVersions(command)).await,
+        s.f.submit(ParticipantCommand::CollectVersions(command))
+            .await,
         ParticipantReply::Rejected(Fault::Conflict),
     );
     assert_eq!(s.count(VALUE).await, 2);
@@ -519,7 +520,10 @@ async fn vs16_collection_retained_history_timings() {
         }
         let started = nabedra_rt::time::now();
         assert_eq!(s.collect(10, None, 1).await, collected(1, 0, 0, None));
-        eprintln!("retained_versions={n} one_page_apply={:?}", started.elapsed());
+        eprintln!(
+            "retained_versions={n} one_page_apply={:?}",
+            nabedra_rt::time::elapsed(started)
+        );
     }
 }
 
@@ -533,24 +537,42 @@ async fn vs16_collection_caps_reads_even_when_one_row_has_thousands_of_obsolete_
     }
     let mut command = s.collection(3009, None, 1);
     let probe = command.clone();
-    s.f.machine().store().read(BUDGET, move |view| {
-        let page = row::scan_collection(view, &probe)?;
-        assert!(page.has_deletes());
-        assert!(page.reads <= row::COLLECT_READS);
-        assert_eq!(page.next, Some(Key::Int64(1)));
-        view.copy_output(b"")
-    }).await.unwrap();
-    let first = s.f.submit(ParticipantCommand::CollectVersions(command.clone())).await;
-    let ParticipantReply::VersionsCollected { versions, vectors, next, .. } = first else {
+    s.f.machine()
+        .store()
+        .read(BUDGET, move |view| {
+            let page = row::scan_collection(view, &probe)?;
+            assert!(page.has_deletes());
+            assert!(page.reads <= row::COLLECT_READS);
+            assert_eq!(page.next, Some(Key::Int64(1)));
+            view.copy_output(b"")
+        })
+        .await
+        .unwrap();
+    let first =
+        s.f.submit(ParticipantCommand::CollectVersions(command.clone()))
+            .await;
+    let ParticipantReply::VersionsCollected {
+        versions,
+        vectors,
+        next,
+        ..
+    } = first
+    else {
         panic!("{first:?}");
     };
-    assert!(versions + vectors < 2048, "one native read per deleted key: versions={versions}, vectors={vectors}");
+    assert!(
+        versions + vectors < 2048,
+        "one native read per deleted key: versions={versions}, vectors={vectors}"
+    );
     assert_eq!(next, Some(Key::Int64(1)));
     command.after = next;
     let mut finished = false;
     for _ in 0..4 {
-        let ParticipantReply::VersionsCollected { next, vector_after, .. } =
-            s.f.submit(ParticipantCommand::CollectVersions(command.clone())).await
+        let ParticipantReply::VersionsCollected {
+            next, vector_after, ..
+        } =
+            s.f.submit(ParticipantCommand::CollectVersions(command.clone()))
+                .await
         else {
             panic!("unreadable collection continuation");
         };
@@ -579,10 +601,16 @@ async fn vs16_collection_removes_a_deleted_row_only_below_the_cut() {
     assert_eq!(s.at(1, 11).await.version, Some(11));
 
     let stage = vec![s.put_row(
-        1, Some(11), serde_json::json!({"id": 1}), vec![s.set(PLAIN, s.dense(2))],
+        1,
+        Some(11),
+        serde_json::json!({"id": 1}),
+        vec![s.set(PLAIN, s.dense(2))],
     )];
     let plan = s.f.queued_plan(16, &stage);
-    assert!(matches!(s.f.prepare(&plan, stage).await, ParticipantReply::PreparedPage { .. }));
+    assert!(matches!(
+        s.f.prepare(&plan, stage).await,
+        ParticipantReply::PreparedPage { .. }
+    ));
     assert_eq!(s.collect(12, None, 1).await, collected(1, 0, 0, None));
     assert_eq!(s.count(HEAD).await, 1);
     // Abort the only remaining reference to the tombstone.
@@ -603,13 +631,20 @@ async fn vs16_collection_resumes_a_shifted_wide_bookmark() {
     let wide = Key::Utf8("z".repeat(70 << 10));
     for (at, expected) in [(11, None), (12, Some(11))] {
         let mut write = s.write(
-            2, expected, Some(serde_json::json!({"id": 2})), vec![s.set(PLAIN, s.dense(at as u8))],
+            2,
+            expected,
+            Some(serde_json::json!({"id": 2})),
+            vec![s.set(PLAIN, s.dense(at as u8))],
         );
-        write.key = MvccKey::Row { table_id: s.f.table, primary_key: wide.clone() };
+        write.key = MvccKey::Row {
+            table_id: s.f.table,
+            primary_key: wide.clone(),
+        };
         assert_eq!(s.direct(at, write).await, applied(at));
     }
-    let ParticipantReply::VersionsCollectedWide { digest, advance, .. } =
-        s.collect(12, None, 1).await
+    let ParticipantReply::VersionsCollectedWide {
+        digest, advance, ..
+    } = s.collect(12, None, 1).await
     else {
         panic!("expected a wide bookmark");
     };
@@ -617,12 +652,20 @@ async fn vs16_collection_resumes_a_shifted_wide_bookmark() {
     // the conservative key in the new view and reach the wide row this sweep.
     put(&mut s, 0, 13, None, None).await;
     let table = s.f.table;
-    let raw = s.f.machine().store().read(BUDGET, move |view| {
-        let resumed = row::wide_cursor(view, table, None, advance, digest)?;
-        view.encode(&resumed)
-    }).await.unwrap();
+    let raw =
+        s.f.machine()
+            .store()
+            .read(BUDGET, move |view| {
+                let resumed = row::wide_cursor(view, table, None, advance, digest)?;
+                view.encode(&resumed)
+            })
+            .await
+            .unwrap();
     let resumed: Option<(Key, bool)> = serde_json::from_slice(raw.as_slice()).unwrap();
     assert_eq!(resumed, Some((Key::Int64(1), false)));
-    assert!(matches!(s.collect(12, resumed.map(|(key, _)| key), 1).await, ParticipantReply::VersionsCollectedWide { .. }));
+    assert!(matches!(
+        s.collect(12, resumed.map(|(key, _)| key), 1).await,
+        ParticipantReply::VersionsCollectedWide { .. }
+    ));
     assert_eq!(s.collect(12, Some(wide), 1).await, collected(1, 1, 1, None));
 }

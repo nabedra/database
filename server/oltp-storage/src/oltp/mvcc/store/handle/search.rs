@@ -267,7 +267,10 @@ impl ParticipantHandle {
     /// Binds the hosted range's authenticated replica-log reader.
     pub fn with_collection_log(
         mut self,
-        read: impl Fn() -> consensus::ConsensusFuture<'static, feed::CollectionLog> + Send + Sync + 'static,
+        read: impl Fn() -> consensus::ConsensusFuture<'static, feed::CollectionLog>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.collection_log = Some(Arc::new(read));
         self
@@ -321,31 +324,35 @@ impl ParticipantHandle {
                 .reserve_scratch_wait(ByteClass::Data, crate::protocol::MAX_BODY_BYTES + 4096, 0)
                 .await?,
         );
-        let probe = store.read_owned(
-            TransactionBudget {
-                scratch_bytes: APPLY.scratch_bytes,
-                batch_bytes: 0,
-                output_bytes: 0,
-            },
-            owner,
-            move |view, owner| {
-                let page = row::scan_collection(view, &command)?;
-                let eligible = page.has_deletes();
-                let next = if eligible {
-                    None
-                } else {
-                    page.next.map(|key| {
-                        command.after = Some(key);
-                        command.vector_after = page.vector_after;
-                        OwnedCommand::new_with_owner(
-                            ParticipantCommand::CollectVersions(command),
-                            owner.clone(),
-                        )
-                    }).transpose()?
-                };
-                OwnedCommand::new_with_owner(CollectionProbe { eligible, next }, owner)
-            },
-        ).await?;
+        let probe = store
+            .read_owned(
+                TransactionBudget {
+                    scratch_bytes: APPLY.scratch_bytes,
+                    batch_bytes: 0,
+                    output_bytes: 0,
+                },
+                owner,
+                move |view, owner| {
+                    let page = row::scan_collection(view, &command)?;
+                    let eligible = page.has_deletes();
+                    let next = if eligible {
+                        None
+                    } else {
+                        page.next
+                            .map(|key| {
+                                command.after = Some(key);
+                                command.vector_after = page.vector_after;
+                                OwnedCommand::new_with_owner(
+                                    ParticipantCommand::CollectVersions(command),
+                                    owner.clone(),
+                                )
+                            })
+                            .transpose()?
+                    };
+                    OwnedCommand::new_with_owner(CollectionProbe { eligible, next }, owner)
+                },
+            )
+            .await?;
         Ok(probe.payload()?.clone())
     }
 

@@ -1,0 +1,14 @@
+id = "VEC-BUG-gc-can-force-feed-image"
+title = "Collection reclaimed versions named by retained change records"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G03", "VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/closer/tests/feed.rs::vs16_collection_preserves_a_worker_one_update_behind_a_sweep"
+seed = 1795964758922
+why_not_caught = "The original collection regression expected the reader to reinstall after collection."
+invariant_added = "A reader one update behind can tail across collection while any voter retains its change records."
+fix_commits = ["2894ddb99e47d407a87e339d52b2e9552349be28"]
+revert_patch_ok = true

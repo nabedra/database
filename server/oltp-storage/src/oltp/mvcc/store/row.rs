@@ -736,7 +736,13 @@ impl CollectionPage {
 
     fn reply(self) -> Result<ParticipantReply, ProtocolError> {
         let Self {
-            rows, removed_heads, versions, vectors, next, vector_after, ..
+            rows,
+            removed_heads,
+            versions,
+            vectors,
+            next,
+            vector_after,
+            ..
         } = self;
         if let Some(key) = next
             .as_ref()
@@ -744,11 +750,20 @@ impl CollectionPage {
         {
             let digest = cursor_digest(key)?;
             return Ok(ParticipantReply::VersionsCollectedWide {
-                rows, advance: rows - removed_heads, versions, vectors, digest, vector_after,
+                rows,
+                advance: rows - removed_heads,
+                versions,
+                vectors,
+                digest,
+                vector_after,
             });
         }
         Ok(ParticipantReply::VersionsCollected {
-            rows, versions, vectors, next, vector_after,
+            rows,
+            versions,
+            vectors,
+            next,
+            vector_after,
         })
     }
 }
@@ -847,7 +862,14 @@ pub(super) fn scan_collection(
         }
         let state: Head = serde_json::from_slice(head.value()).map_err(|_| recovery_unknown())?;
         if state.intent.is_none()
-            && !collect_row(view, head.key(), state.version, command.safe_ts, resume.take(), &mut page)?
+            && !collect_row(
+                view,
+                head.key(),
+                state.version,
+                command.safe_ts,
+                resume.take(),
+                &mut page,
+            )?
         {
             page.next = Some(primary(head.key())?);
             break;
@@ -900,8 +922,11 @@ fn collect_row(
     // Thus any vector newer than the anchor still has its originating
     // version, and the anchor holds every older reference that can survive.
     let version = Version::decode(anchor.value())?;
-    let forget = at < safe && newest == Some(at) && version.value.is_none()
-        && version.blobs.is_empty() && version.source.is_empty();
+    let forget = at < safe
+        && newest == Some(at)
+        && version.value.is_none()
+        && version.blobs.is_empty()
+        && version.source.is_empty();
     let prefix = tagged(VECTOR, logical, 11)?;
     let mut after = resume;
     cursor = vector_scan_start(logical, &prefix, after)?;
@@ -920,7 +945,10 @@ fn collect_row(
         let (column, stamp) = blob_id(&blob[prefix.len()..])?;
         if stamp > at && !forget {
             // All later vectors of this column are also newer than the anchor.
-            after = Some(search::CollectionVectorCursor { column, at: u64::MAX });
+            after = Some(search::CollectionVectorCursor {
+                column,
+                at: u64::MAX,
+            });
         } else {
             if version.blobs.get(column) != Some(stamp) {
                 if !page.delete(view, blob) {
@@ -929,7 +957,10 @@ fn collect_row(
                 }
                 page.vectors += 1;
             }
-            after = Some(search::CollectionVectorCursor { column, at: stamp.get() });
+            after = Some(search::CollectionVectorCursor {
+                column,
+                at: stamp.get(),
+            });
         }
         cursor = vector_scan_start(logical, &prefix, after)?;
     }

@@ -144,8 +144,8 @@ async fn vs09_q21_prefix_bound_of_dropped_the_bound_covers_every_commit() {
             log.entry(key).or_default().push((at, live));
             retained = at;
         }
-        // The production collector keeps the cut's visible version, including
-        // a tombstone, and every newer version.
+        // A cut keeps its visible version and every newer version. A
+        // terminal tombstone strictly below it can leave with the row head.
         let safe = if rng.one_in(4) {
             1
         } else {
@@ -154,11 +154,12 @@ async fn vs09_q21_prefix_bound_of_dropped_the_bound_covers_every_commit() {
         let doomed: usize = log
             .values()
             .map(|versions| {
+                let removes_head = versions.last().is_some_and(|&(at, live)| at < safe && !live);
                 versions
                     .iter()
                     .filter(|(at, _)| *at <= safe)
                     .count()
-                    .saturating_sub(1)
+                    .saturating_sub(usize::from(!removes_head))
             })
             .sum();
         assert!(matches!(s.collect(safe, None, 128).await,

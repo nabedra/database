@@ -1,0 +1,14 @@
+id = "VEC-BUG-gc-retained-history-seeks"
+title = "One collection page could scan retained history repeatedly"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/collect.rs::vs16_collection_caps_reads_even_when_one_row_has_thousands_of_obsolete_versions"
+seed = 0
+why_not_caught = "The tests bounded deletion bytes without measuring native reads on long rows."
+invariant_added = "Each page caps native seeks and resumes a partially processed row until its obsolete records are gone."
+fix_commits = ["61b1a2dba8a96fac229fdf34de6a157bc74a6d05"]
+revert_patch_ok = true

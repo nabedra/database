@@ -252,6 +252,7 @@ struct Cluster {
     seq: AtomicU64,
     /// The enrollment, certificate and directory of a search worker the voters know (INT2).
     search: (WorkerEnrollment, crate::oltp_replication::TlsMaterial),
+    search_listener: Option<TcpListener>,
     peers: Arc<Peers>,
     _dir: Dir,
 }
@@ -334,12 +335,9 @@ impl Cluster {
                 (node, member)
             })
             .collect();
-        // Its port is taken now and given back: the search worker binds it when it starts.
-        let search_port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // Keep the enrolled port reserved until the search worker starts.
+        let search_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let search_port = search_listener.local_addr().unwrap();
         let search = WorkerEnrollment {
             worker_id: nabedra_rt::ids::uuid_v4(),
             incarnation: nabedra_rt::ids::uuid_v4(),
@@ -496,6 +494,7 @@ impl Cluster {
             stamps,
             seq: AtomicU64::new(0),
             search: (search, search_tls),
+            search_listener: Some(search_listener),
             peers,
             _dir: dir,
         };

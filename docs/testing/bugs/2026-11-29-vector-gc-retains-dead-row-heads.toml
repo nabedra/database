@@ -1,0 +1,14 @@
+id = "VEC-BUG-gc-retains-dead-row-heads"
+title = "Collection left expired tombstones and their heads"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/collect.rs::vs16_collection_removes_a_deleted_row_only_below_the_cut"
+seed = 0
+why_not_caught = "The retention tests exercised live rows and did not check head reclamation after delete."
+invariant_added = "A deleted row below the cut leaves no head, committed versions or vectors after its intent is resolved."
+fix_commits = ["6323bd84915d7ddb83b3b04e2f4b47a50be80924"]
+revert_patch_ok = true

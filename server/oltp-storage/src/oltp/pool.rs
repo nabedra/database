@@ -1825,7 +1825,8 @@ impl<'a> GroupRead<'a> {
         let mut iterator = RawIter::bounded(self.snapshot, &start, &end, true);
         iterator.seek(&start);
         while let Some(key) = iterator.key() {
-            let index = key.get(CHANGE_PREFIX_BYTES..)
+            let index = key
+                .get(CHANGE_PREFIX_BYTES..)
                 .and_then(|suffix| suffix.try_into().ok())
                 .map(u64::from_be_bytes)
                 .ok_or_else(recovery_unknown)?;
