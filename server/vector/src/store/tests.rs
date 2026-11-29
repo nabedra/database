@@ -1084,6 +1084,53 @@ fn vs10_a_stable_record_reads_back_while_its_page_changes_under_every_read() {
     assert!(disk.next.load(Ordering::SeqCst) >= 2, "the page changed under the reads");
 }
 
+/// On its next read, rewrites a neighbouring record before the I/O and restores it after.
+#[derive(Debug)]
+struct RewriteAndRestore {
+    inner: Arc<dyn Disk>,
+    file: Mutex<Option<std::sync::Weak<RecordFile<u32>>>>,
+}
+
+impl Disk for RewriteAndRestore {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    fn read(&self, reqs: &mut [Req]) {
+        let file = self.file.lock().unwrap().take().and_then(|f| f.upgrade());
+        if let Some(file) = &file {
+            assert!(file.release(&1));
+            file.put(2, &[13; PAGE / 2]).unwrap();
+            file.flush().unwrap();
+        }
+        self.inner.read(reqs);
+        if let Some(file) = &file {
+            assert!(file.release(&2));
+            file.put(1, &[9; PAGE / 2]).unwrap();
+            file.flush().unwrap();
+        }
+    }
+
+    fn write(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.inner.write(offset, buf)
+    }
+}
+
+both!(vs10_a_stable_record_reads_back_when_its_page_returns_to_the_same_checksum, |b| {
+    let f = files("restored-page", b, 1);
+    let disk = Arc::new(RewriteAndRestore {
+        inner: f.disks[0].clone(),
+        file: Mutex::new(None),
+    });
+    let file = Arc::new(RecordFile::new("restored-page", disk.clone(), PAGE / 2).unwrap());
+    file.put(0, &[7; PAGE / 2]).unwrap();
+    file.put(1, &[9; PAGE / 2]).unwrap();
+    file.flush().unwrap();
+    *disk.file.lock().unwrap() = Some(Arc::downgrade(&file));
+    assert_eq!(file.get(&0).unwrap(), [7; PAGE / 2]);
+    assert_eq!(file.get(&1).unwrap(), [9; PAGE / 2]);
+});
+
 // ----- Review rv-dense suspicions (task fix-dense, 2026-11-27).
 
 /// Puts of one extension key that race take one place and one charge: exactly one succeeds, the

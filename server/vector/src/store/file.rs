@@ -41,6 +41,13 @@ pub struct FileStats {
     pub page_writes: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageStamp {
+    crc: u32,
+    /// The write that installed this page. Repeated bytes can have the same CRC.
+    written: u64,
+}
+
 struct State<K> {
     map: HashMap<K, u64>,
     /// Released records, reused last in, first out.
@@ -49,8 +56,7 @@ struct State<K> {
     bad: BTreeSet<u64>,
     /// Records ever placed.
     records: u64,
-    /// The checksum of every page on disk.
-    crcs: Vec<u32>,
+    pages: Vec<PageStamp>,
     dirty: BTreeMap<u64, Box<[u8]>>,
     page_reads: u64,
     page_writes: u64,
@@ -101,7 +107,7 @@ impl<K: Copy + Eq + Hash> RecordFile<K> {
                 free: Vec::new(),
                 bad: BTreeSet::new(),
                 records: 0,
-                crcs: Vec::new(),
+                pages: Vec::new(),
                 dirty: BTreeMap::new(),
                 page_reads: 0,
                 page_writes: 0,
@@ -130,14 +136,14 @@ impl<K: Copy + Eq + Hash> RecordFile<K> {
             return Ok(());
         }
         let mut data = vec![0u8; PAGE].into_boxed_slice();
-        if let Some(&crc) = st.crcs.get(page as usize) {
+        if let Some(stamp) = st.pages.get(page as usize) {
             let mut req = [Req::new(page * PAGE64, 1)];
             self.disk.read(&mut req);
             st.page_reads += 1;
             let [req] = req;
             req.result
                 .map_err(|e| damaged(&self.name, page, &e.to_string()))?;
-            if crc32c(req.buf.bytes()) != crc {
+            if crc32c(req.buf.bytes()) != stamp.crc {
                 return Err(damaged(&self.name, page, "checksum"));
             }
             data.copy_from_slice(req.buf.bytes());
@@ -166,12 +172,12 @@ impl<K: Copy + Eq + Hash> RecordFile<K> {
             for (i, p) in run.iter().enumerate() {
                 let crc = crc32c(buf.page(i));
                 let p = *p as usize;
-                if st.crcs.len() <= p {
+                if st.pages.len() <= p {
                     // Pages never written read as zeroes.
-                    let zero = crc32c(&[0u8; PAGE]);
-                    st.crcs.resize(p + 1, zero);
+                    let zero = PageStamp { crc: crc32c(&[0u8; PAGE]), written: 0 };
+                    st.pages.resize(p + 1, zero);
                 }
-                st.crcs[p] = crc;
+                st.pages[p] = PageStamp { crc, written: st.page_writes };
                 st.dirty.remove(&(p as u64));
             }
         }
@@ -291,8 +297,8 @@ impl<K: Copy + Eq + Hash> RecordFile<K> {
             record: u64,
             start: u64,
             buf: Vec<u8>,
-            /// The request, its first page and the checksums it expects (`None`: was dirty).
-            req: Option<(usize, u64, Vec<Option<u32>>)>,
+            /// The request, its first page and the page stamps it expects (`None`: was dirty).
+            req: Option<(usize, u64, Vec<Option<PageStamp>>)>,
         }
         let mut plans = Vec::new();
         let mut reqs = Vec::new();
@@ -312,14 +318,14 @@ impl<K: Copy + Eq + Hash> RecordFile<K> {
                 };
                 let mut buf = vec![0u8; self.rec as usize];
                 let mut expect = Vec::new();
-                let on_disk = st.crcs.len() as u64;
+                let on_disk = st.pages.len() as u64;
                 for p in first..=last {
                     match st.dirty.get(&p) {
                         Some(page) => {
                             overlap(p, page, start, &mut buf);
                             expect.push(None);
                         }
-                        None if p < on_disk => expect.push(Some(st.crcs[p as usize])),
+                        None if p < on_disk => expect.push(Some(st.pages[p as usize])),
                         None => break,
                     }
                 }
@@ -362,19 +368,19 @@ impl<K: Copy + Eq + Hash> RecordFile<K> {
             let req = &reqs[r];
             let mut bad = None;
             let mut changed = false;
-            for (j, crc) in expect.iter().enumerate() {
-                let Some(crc) = crc else {
+            for (j, stamp) in expect.iter().enumerate() {
+                let Some(stamp) = stamp else {
                     continue;
                 };
                 let p = first + j as u64;
-                let now = st.crcs.get(p as usize).filter(|_| !st.dirty.contains_key(&p));
-                if now != Some(crc) {
+                let now = st.pages.get(p as usize).filter(|_| !st.dirty.contains_key(&p));
+                if now != Some(stamp) {
                     changed = true;
                     break;
                 }
                 let why = match &req.result {
                     Err(e) => Some(e.to_string()),
-                    Ok(()) if crc32c(req.buf.page(j)) != *crc => Some("checksum".to_owned()),
+                    Ok(()) if crc32c(req.buf.page(j)) != stamp.crc => Some("checksum".to_owned()),
                     Ok(()) => None,
                 };
                 if let Some(why) = why {
@@ -398,7 +404,7 @@ impl<K: Copy + Eq + Hash> RecordFile<K> {
         FileStats {
             records: st.map.len(),
             free: st.free.len(),
-            pages_on_disk: st.crcs.len() as u64,
+            pages_on_disk: st.pages.len() as u64,
             dirty_pages: st.dirty.len(),
             page_reads: st.page_reads,
             page_writes: st.page_writes,
