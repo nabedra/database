@@ -520,6 +520,32 @@ async fn verify_remote_gateway(
             let _ = stopped.await;
         },
     ));
+    let probe = rank_query(
+        table,
+        json!({"rankings": [ranking("e", "dot", json!("query blue initial"))]}),
+    );
+    let mut unavailable = Value::Null;
+    let ready = nabedra_rt::time::timeout(LIMIT, async {
+        let mut tick = nabedra_rt::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            match operation(address, TOKEN, "query.rank", probe.clone()).await {
+                Ok(rows) => {
+                    assert_rows(&rows, ["b", "a"], "atlas blue", "AAAAAAAAgD8=");
+                    return;
+                }
+                Err(error) if error["error"]["code"] == "search_unavailable" => {
+                    unavailable = error;
+                }
+                Err(error) => panic!("remote gateway refused rank: {error}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        ready.is_ok(),
+        "search peers must observe the gateway enrollment: {unavailable}"
+    );
     verify_rankings(address, table, 0).await;
     refuse_wrong_http_role(address, table).await;
     stop_http.send(()).unwrap();
