@@ -30,6 +30,7 @@ fn requeue(s: &S, key: i64, source: u64, id: u64) -> ParticipantCommand {
         column: EMBEDDED,
         source_version: ts(source),
         id: ts(id),
+        generation: 0,
     })
 }
 async fn seal(s: &mut S, p: &QueuedPlan) {
@@ -1107,6 +1108,8 @@ fn failed_command(s: &S, key: i64, source: u64, attempt: u32) -> ParticipantComm
         source_version: ts(source),
         id: ts(source),
         attempt,
+        generation: 0,
+        terminal: false,
         reason: Text::try_from("no").unwrap(),
     })
 }

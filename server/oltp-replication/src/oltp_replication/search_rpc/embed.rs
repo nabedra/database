@@ -44,6 +44,36 @@ pub trait EmbedExecutor: Send + Sync + 'static {
     ) -> EndpointFuture<'a, SearchReply>;
 }
 
+use crate::oltp::mvcc::planner::{ResolveFuture, search_ddl::EmbedModelDimensions};
+use crate::oltp_replication::authority::control::{ControlClient, ControlHandle, search::SearchRequest};
+use std::collections::BTreeMap;
+
+/// Read the registry through the same Control barrier as the embedder.
+pub struct ModelRegistry {
+    pub local: Option<Arc<ControlHandle>>,
+    pub remote: Arc<ControlClient>,
+    pub resources: Arc<WorkerSharedResources>,
+}
+
+impl EmbedModelDimensions for ModelRegistry {
+    fn dimensions(&self) -> ResolveFuture<'_, BTreeMap<String, u32>> {
+        Box::pin(async move {
+            let models = if let Some(local) = &self.local
+                && let Ok(bytes) = local.search_read(SearchRead::Models).await
+            {
+                serde_json::from_slice::<Vec<EmbedModel>>(bytes.as_slice()).map_err(|_| unavailable())?
+            } else {
+                let reply = self.remote.search(SearchRequest::Read(SearchRead::Models)).await?;
+                let bytes = reply.sections[0].as_ref().ok_or_else(unavailable)?;
+                let budget = crate::oltp::mvcc::json_decode_budget(bytes.as_slice())?;
+                let reply = reply.reserve_reply_decode(&self.resources, budget).await?;
+                (*reply.decode_section::<Vec<EmbedModel>>(0)?).clone()
+            };
+            Ok(models.into_iter().map(|model| (model.name.as_str().to_owned(), model.dim)).collect())
+        })
+    }
+}
+
 pub struct EmbedColumn {
     pub name: Text<128>,
     pub id: ColumnId,
@@ -121,6 +151,7 @@ type Claim = (
     CommitTs,
     CommitTs,
     u32,
+    u32,
 );
 #[derive(Default)]
 struct Leases {
@@ -153,6 +184,7 @@ fn claim(item: &EmbedItem) -> Result<Claim, ProtocolError> {
         item.record.source_version,
         item.record.id,
         item.record.attempts,
+        item.record.generation,
     ))
 }
 
@@ -296,7 +328,10 @@ async fn dispatch(
                 SearchReply::Set { commit_ts } => SetReply::Set { commit_ts },
                 SearchReply::AlreadySet => SetReply::AlreadySet,
                 SearchReply::Obsolete => SetReply::Obsolete,
-                SearchReply::Rejected(Fault::InvalidBinding) => return Err(invalid()),
+                SearchReply::Rejected(Fault::InvalidBinding) => SetReply::InvalidBinding {
+                    reason: Text::try_from("embedding vector does not match the column binding")
+                        .map_err(|_| invalid())?,
+                },
                 SearchReply::Rejected(_) => SetReply::Retry,
                 _ => return Err(unavailable()),
             };
@@ -315,6 +350,8 @@ async fn dispatch(
                 source_version: request.source_version,
                 id: request.id,
                 attempt: request.attempt,
+                generation: request.generation,
+                terminal: request.terminal,
                 reason: request.reason,
             };
             let reply = match propose(handle, ParticipantCommand::EmbedFailed(command)).await? {
@@ -334,6 +371,7 @@ async fn dispatch(
                 column: request.column,
                 source_version: request.source_version,
                 id: request.id,
+                generation: request.generation,
             };
             let reply = match propose(handle, ParticipantCommand::RequeueEmbedding(command)).await?
             {
@@ -491,6 +529,7 @@ async fn lease(
             source_version: item.record.source_version,
             id: item.record.id,
             attempt: item.record.attempts,
+            generation: item.record.generation,
             text,
         };
         let size = serde_json::to_vec(&reply_item)
@@ -669,6 +708,7 @@ pub async fn failed_page(
             column: item.column,
             source_version: item.record.source_version,
             id: item.record.id,
+            generation: item.record.generation,
         })
         .collect();
     Ok((failed, next))

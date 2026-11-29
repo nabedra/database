@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     oltp_replication::{
-        search_rpc::{FailReply, SetReply},
+        search_rpc::FailReply,
         types::{CommitTs, Digest, GroupIdentity, GroupKind, WorkerEnrollment},
     },
     oltp_runtime::search::testkit::{FakeControl, FakeEmbedLeader, FakeProvider},
@@ -62,6 +62,7 @@ fn leased(n: i64) -> LeasedItem {
         source_version: CommitTs::new(1).unwrap(),
         id: CommitTs::new(2).unwrap(),
         attempt: 3,
+        generation: 0,
         text: format!("text {n}"),
     }
 }
@@ -232,6 +233,7 @@ async fn vs13_embedding_operator_requeue_walks_empty_pages_and_filters_columns()
         column: 1,
         source_version: item.source_version,
         id: item.id,
+        generation: 0,
     };
     let ignored = RequeueRequest {
         column: 2,
@@ -308,48 +310,40 @@ async fn vs13_provider_outage_counts_no_attempt_for_any_row() {
     assert!(leaders.fail.calls().is_empty());
 }
 
-/// rv-k F2: a Set the leader refuses as invalid (a model whose dimension differs
-/// from the column's: `column.accepts` -> InvalidBinding -> ValidationError) is
-/// dropped like a lost reply. No failure is recorded, so the row stays pending
-/// and is re-leased and re-embedded (a paid provider call) every lease period.
 #[tokio::test]
-async fn rv_k_an_invalid_set_is_never_recorded_as_a_failure() {
+async fn vs13_invalid_set_records_terminal_failure() {
     let leaders = Arc::new(FakeEmbedLeader::default());
     let provider = Arc::new(FakeProvider::default());
     let ports = ports(&leaders, &provider);
-    let pace = Mutex::default();
+    leaders.lease.push(Ok(LeaseReply::Items { items: vec![leased(1)], more: false }));
+    leaders.set.push(Ok(SetReply::InvalidBinding {
+        reason: Text::try_from("embedding vector does not match the column binding").unwrap(),
+    }));
+    leaders.fail.push(Ok(FailReply::Failed { attempts: 3 }));
+    provider.embed.push(Ok(vec![vec![0.5, 0.5]]));
     let m = model("m");
-    let models = BTreeMap::from([("m", &m)]);
-    for round in 0..2u64 {
-        leaders.lease.push(Ok(LeaseReply::Items {
-            items: vec![leased(1)],
-            more: false,
-        }));
-        leaders.set.push(Err(ProtocolError::new(
-            ErrorCode::ValidationError,
-            "invalid embedding request",
-            Outcome::NotApplied,
-        )));
-        provider.embed.push(Ok(vec![vec![0.5, 0.5]]));
-        let later = time::now() + Duration::from_secs(2 * (round + 1));
-        // Let the per-model pace admit the next call.
-        if round > 0 {
-            assert!(try_call(&pace, &m, later));
-            record_call(&pace, &m, later, true);
-            pace.lock().unwrap().get_mut("m").unwrap().next = time::now();
-        }
-        process_range(&ports, &pace, &models, range()).await;
-    }
-    assert_eq!(
-        provider.embed.calls().len(),
-        2,
-        "the same row was embedded twice"
-    );
-    assert_eq!(leaders.set.calls().len(), 2);
-    assert!(
-        leaders.fail.calls().is_empty(),
-        "no failure is ever recorded"
-    );
+    process_range(&ports, &Mutex::default(), &BTreeMap::from([("m", &m)]), range()).await;
+    assert_eq!(provider.embed.calls().len(), 1);
+    assert_eq!(leaders.set.calls().len(), 1);
+    let calls = leaders.fail.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.terminal);
+    assert_eq!(calls[0].1.reason.as_str(), "embedding vector does not match the column binding");
+}
+
+#[tokio::test]
+async fn vs13_missing_model_is_reported_without_calling_the_provider() {
+    let leaders = Arc::new(FakeEmbedLeader::default());
+    let provider = Arc::new(FakeProvider::default());
+    let ports = ports(&leaders, &provider);
+    leaders.lease.push(Ok(LeaseReply::Items { items: vec![leased(1)], more: false }));
+    leaders.fail.push(Ok(FailReply::Failed { attempts: 3 }));
+    process_range(&ports, &Mutex::default(), &BTreeMap::new(), range()).await;
+    assert!(provider.embed.calls().is_empty());
+    let calls = leaders.fail.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].1.terminal);
+    assert_eq!(calls[0].1.reason.as_str(), "embedding model m is missing from the registry");
 }
 
 #[tokio::test(start_paused = true)]

@@ -254,6 +254,7 @@ fn fresh(at: u64) -> EmbedRecord {
     EmbedRecord {
         source_version: CommitTs::new(at).unwrap(),
         id: CommitTs::new(at).unwrap(),
+        generation: 0,
         attempts: 0,
         limit: EMBED_ATTEMPTS,
         failed: None,

@@ -312,6 +312,8 @@ fn methods() -> Vec<SearchMethod> {
             source_version: ts(4),
             id: ts(5),
             attempt: 2,
+            generation: 0,
+            terminal: false,
             reason: text("429"),
         }),
         SearchMethod::Requeue(RequeueRequest {
@@ -320,6 +322,7 @@ fn methods() -> Vec<SearchMethod> {
             column: 1,
             source_version: ts(4),
             id: ts(5),
+            generation: 0,
         }),
     ]
 }
@@ -634,6 +637,7 @@ fn vs00_embed_types_round_trip_and_refuse_unknown_fields() {
                 model: text("m"),
                 source_version: ts(4),
                 id: ts(5),
+                generation: 0,
                 attempt: 0,
                 text: "hello".into(),
             }],

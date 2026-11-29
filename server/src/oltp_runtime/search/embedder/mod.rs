@@ -40,7 +40,7 @@ use crate::{
     oltp_replication::{
         search_rpc::{
             EmbedModel, FailRequest, LeaseReply, LeaseRequest, LeasedItem, RequeueReply,
-            RequeueRequest, SetRequest, VecRef,
+            RequeueRequest, SetReply, SetRequest, VecRef,
         },
         types::{ColumnId, Text},
     },
@@ -173,6 +173,10 @@ async fn process_range(
     }
     for (name, mut items) in groups {
         let Some(model) = models.get(name).copied() else {
+            let reason = format!("embedding model {name} is missing from the registry");
+            for item in items {
+                fail_row(ports, &range, item, &reason, true).await;
+            }
             continue;
         };
         let max = usize::from(model.max_batch).min(provider::MAX_BATCH);
@@ -240,7 +244,7 @@ async fn process_batch(
         if let Some(code) = refusal {
             if let [item] = batch {
                 if code == ErrorCode::ValidationError {
-                    fail_row(ports, range, item, "embedding provider refused this input").await;
+                    fail_row(ports, range, item, "embedding provider refused this input", false).await;
                 } else {
                     ambiguous.push(*item);
                 }
@@ -264,7 +268,7 @@ async fn process_batch(
     // A successful sibling establishes that the same request works for other text.
     if accepted {
         for item in ambiguous {
-            fail_row(ports, range, item, "embedding provider refused this input").await;
+            fail_row(ports, range, item, "embedding provider refused this input", false).await;
         }
     } else if !ambiguous.is_empty() {
         record_call(pace, model, time::now(), false);
@@ -288,14 +292,14 @@ async fn set_vector(ports: &Ports, range: &Range, item: &LeasedItem, values: Vec
             len: vector.len() as u32,
         },
     };
-    let _ = time::timeout(
-        RPC_DEADLINE,
-        ports.leaders.set(&range.leader, request, vector),
-    )
-    .await;
+    if let Ok(Ok(SetReply::InvalidBinding { reason })) =
+        time::timeout(RPC_DEADLINE, ports.leaders.set(&range.leader, request, vector)).await
+    {
+        fail_row(ports, range, item, reason.as_str(), true).await;
+    }
 }
 
-async fn fail_row(ports: &Ports, range: &Range, item: &LeasedItem, reason: &str) {
+async fn fail_row(ports: &Ports, range: &Range, item: &LeasedItem, reason: &str, terminal: bool) {
     let Ok(reason) = Text::try_from(reason) else {
         return;
     };
@@ -307,6 +311,8 @@ async fn fail_row(ports: &Ports, range: &Range, item: &LeasedItem, reason: &str)
         source_version: item.source_version,
         id: item.id,
         attempt: item.attempt,
+        generation: item.generation,
+        terminal,
         reason,
     };
     let _ = time::timeout(RPC_DEADLINE, ports.leaders.fail(&range.leader, request)).await;

@@ -58,6 +58,8 @@ async fn history(seed: u64, log: &mut Vec<ParticipantCommand>) -> (S, Vec<Partic
                         source_version: record.source_version,
                         id: record.id,
                         attempt: record.attempts,
+                        generation: 0,
+                        terminal: false,
                         reason: Text::try_from("no").unwrap(),
                     }));
                 }

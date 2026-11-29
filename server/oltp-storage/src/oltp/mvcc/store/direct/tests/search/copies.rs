@@ -409,6 +409,8 @@ async fn vs16_a_backup_carries_rows_and_vectors_and_a_restore_derives_its_record
                 source_version: ts(24),
                 id: ts(id),
                 attempt: 0,
+                generation: 0,
+                terminal: false,
                 reason: Text::try_from("no").unwrap(),
             })
         };

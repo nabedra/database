@@ -12,6 +12,7 @@ fn item(attempts: u32) -> EmbedItem {
         record: EmbedRecord {
             source_version,
             id: source_version,
+            generation: 0,
             attempts,
             limit: 10,
             failed: None,

@@ -606,3 +606,45 @@ async fn vs14_an_interrupted_first_column_is_adopted_by_index_and_drop_ddl() {
         runtime.drain().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs17_ddl_refuses_embedding_dimensions_that_disagree_with_control() {
+    use crate::oltp_replication::search_rpc::{EmbedModel, SearchCommand};
+    let path = std::env::temp_dir().join(format!("nabedra-k2-ddl-{}", nabedra_rt::ids::uuid_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let _cleanup = Cleanup(path.clone());
+    let (runtime, table, group) = ddl_table(&path).await;
+    let model = EmbedModel {
+        name: "mismatch".try_into().unwrap(),
+        endpoint: "https://embed.example.test".try_into().unwrap(),
+        model: "test".try_into().unwrap(),
+        dim: 2,
+        credential_ref: "alias".try_into().unwrap(),
+        max_batch: 4,
+        max_rps: 1,
+        allow_hosts: vec!["embed.example.test".try_into().unwrap()],
+    };
+    runtime.services.control.search_command_local(
+        &runtime.services.operator, nabedra_rt::ids::uuid_v4(), SearchCommand::SetModel(model),
+    ).await.unwrap();
+    let before = schema(&runtime, &group).await;
+    for req in [
+        request("table.create", json!({"name":"bad","key":"id","format":"parquet","schema":{"id":"int64","body":"utf8",
+            "emb":{"type":"vector","dim":3}},"embed":{"emb":{"source":"body","model":"mismatch"}}})),
+        request("table.add_column", json!({"table_id":table,"name":"emb","type":{"type":"vector","dim":3},
+            "embed":{"source":"body","model":"mismatch"}})),
+    ] {
+        let body = serde_json::to_vec(&req).unwrap();
+        let record = runtime.admit(body).await.unwrap();
+        let receipt = nabedra_rt::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let receipt = runtime.observe(record.run_id, record.request_id).await.unwrap();
+                if receipt.state.terminal() { break receipt; }
+                nabedra_rt::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(receipt.error.as_ref().unwrap().message, "embedding column dimension differs from the registered model");
+    }
+    assert_eq!(schema(&runtime, &group).await, before);
+    runtime.drain().await.unwrap();
+}
