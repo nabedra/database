@@ -695,3 +695,50 @@ async fn vec_g07_backfill_fails_over_budget_rewrites_and_reaches_later_rows() {
     assert_eq!(records[0].key, later);
     assert_eq!(records[0].record, EmbedRecord::fresh(ts(21)));
 }
+
+#[tokio::test]
+async fn vec_g07_backfill_freeze_must_cover_the_rewrite_timestamp() {
+    let mut s = S::plain(None).await;
+    assert_eq!(s.direct(10, s.write(1, None, Some(row(1, "old")), vec![])).await, applied(10));
+    s.add_embedding().await;
+    assert_eq!(s.backfill(s.page(30)).await, SearchReply::Backfilled { complete: true });
+
+    let freeze = ParticipantCommand::SplitFreeze {
+        authority: s.f.authority,
+        children: Box::new(split_bindings(&s.f, nabedra_rt::ids::uuid_v4(), 29)),
+    };
+    assert_eq!(s.f.submit(freeze).await, ParticipantReply::Rejected(Fault::DirectCommitAboveCut));
+    let mut split = copies::freeze(&mut s, 30).await;
+    copies::import(&s, &mut split, 64 << 10).await;
+    let source = split.children[0].machine.embed_records(None, 8).await.unwrap();
+    assert_eq!(source.len(), 1);
+    assert_eq!(source[0].record, EmbedRecord::fresh(ts(30)));
+}
+
+#[tokio::test]
+async fn vec_g07_backfill_emits_the_feed_row_and_lowers_a_stale_collection_cut() {
+    use crate::oltp::mvcc::store::feed::{ChangePage, RowChange};
+
+    let mut s = S::plain(None).await;
+    assert_eq!(s.direct(10, s.write(1, None, Some(row(1, "old")), vec![])).await, applied(10));
+    s.add_embedding().await;
+    let mut collect = s.collection(50, None, 1);
+    collect.through = s.last();
+
+    assert_eq!(s.backfill(s.page(30)).await, SearchReply::Backfilled { complete: true });
+    let feed = s.f.machine().change_page(collect.through, 8, 64 << 10).await.unwrap();
+    match feed.payload().unwrap() {
+        ChangePage::Changes { entries, .. } => {
+            assert_eq!(entries.len(), 1);
+            assert!(matches!(&entries[0].changes[..], [RowChange::Row {
+                key, commit_ts, row: Some(row),
+            }] if *key == s.f.key(1) && *commit_ts == ts(30)
+                && row.search.as_ref().and_then(|image| image.source.get(EMBEDDED)) == Some(ts(30))));
+        }
+        other => panic!("backfill change missing: {other:?}"),
+    }
+    assert!(matches!(
+        s.f.submit(ParticipantCommand::CollectVersions(collect)).await,
+        ParticipantReply::VersionsCollected { lowered_to: Some(cut), .. } if cut == ts(30)
+    ));
+}
