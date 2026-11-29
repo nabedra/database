@@ -95,6 +95,17 @@ impl WorkerRuntime {
                 crate::oltp_replication::authority::control::ServiceAction::DirectLeader,
             )),
         );
+        let client = super::super::search::worker::SearchClient::new(
+            self.services.manager.client(),
+            self.services.shared.clone(),
+            nabedra_rt::ids::uuid_v4(),
+        );
+        let cluster = super::super::search::cluster::SearchCluster::new(
+            self.services.control_client.clone(),
+            self.services.directory.clone(),
+            client,
+        ).with_catalog(self.services.catalog.participant().identity().clone());
+        super::super::search::gateway::install(&gateway, Arc::new(cluster), self.services.control.identity().clone());
         let _ = self.direct_gateway.set(gateway);
     }
     pub(crate) fn direct_gateway_handle(&self) -> Option<&Arc<DirectGateway>> {

@@ -97,6 +97,33 @@ fn vs17_embedding_request_frame_limits() {
 }
 
 #[test]
+fn vs17_embedding_status_request_frames_are_bounded_before_decode() {
+    for method in [
+        MethodName::EmbedLeader,
+        MethodName::EmbedCounts,
+        MethodName::FailedPage,
+    ] {
+        let max = if method == MethodName::FailedPage {
+            REQUEST_BYTES
+        } else {
+            SMALL_REQUEST_BYTES
+        };
+        let mut req = SearchPrologue {
+            version: SEARCH_VERSION,
+            method,
+            body_bytes: max,
+            vector_bytes: 0,
+        };
+        assert!(bounds(&req).is_ok());
+        req.body_bytes += 1;
+        assert!(bounds(&req).is_err());
+        req.body_bytes = 1;
+        req.vector_bytes = 4;
+        assert!(bounds(&req).is_err());
+    }
+}
+
+#[test]
 fn vs12_embedding_row_binding_refuses_another_table() {
     let key = item(0).key;
     let mut group = GroupIdentity {
@@ -134,10 +161,17 @@ fn vs13_embedding_post_apply_reply_refusal_preserves_unknown() {
     ] {
         assert_eq!(after_reply(method, error.clone()).outcome, Outcome::Unknown);
     }
-    assert_eq!(
-        after_reply(MethodName::EmbedLease, error).outcome,
-        Outcome::NotApplied
-    );
+    for method in [
+        MethodName::EmbedLease,
+        MethodName::EmbedLeader,
+        MethodName::EmbedCounts,
+        MethodName::FailedPage,
+    ] {
+        assert_eq!(
+            after_reply(method, error.clone()).outcome,
+            Outcome::NotApplied
+        );
+    }
 }
 
 #[test]
@@ -496,6 +530,234 @@ impl LeaseFixture {
         assert_eq!(records.len(), 1);
         records.pop().unwrap().record
     }
+}
+
+#[tokio::test]
+async fn vs13_embedding_status_and_failed_page_read_current_leader_records() {
+    let fixture = LeaseFixture::new().await;
+    fixture.write(1, None, 10, "pending").await;
+    fixture.write(2, None, 20, "failed").await;
+    let ts = CommitTs::new(20).unwrap();
+    assert_eq!(
+        fixture
+            .apply(ParticipantCommand::EmbedFailed(EmbedFailed {
+                authority: fixture.authority,
+                table_id: fixture.table,
+                primary_key: Key::Int64(2),
+                column: 1,
+                source_version: ts,
+                id: ts,
+                attempt: 0,
+                generation: 0,
+                terminal: true,
+                reason: "provider refused this row".try_into().unwrap(),
+            }))
+            .await,
+        ParticipantReply::Search(SearchReply::EmbedFailed { attempts: 0 }),
+    );
+    let range = EmbedRangeRequest {
+        group: fixture.handle.identity().clone(),
+        routing_epoch: 1,
+    };
+    assert_eq!(
+        fixture
+            .dispatch(SearchMethod::EmbedLeader(range.clone()))
+            .await,
+        SearchAnswer::EmbedLeader(true),
+    );
+    let counts = |columns| {
+        SearchMethod::EmbedCounts(EmbedCountsRequest {
+            range: range.clone(),
+            columns,
+        })
+    };
+    assert_eq!(
+        fixture.dispatch(counts(vec![1])).await,
+        SearchAnswer::EmbedCounts(BTreeMap::from([(
+            1,
+            EmbedCounts {
+                pending: 1,
+                failed: 1
+            }
+        )])),
+    );
+    assert_eq!(
+        fixture.dispatch(counts(vec![2])).await,
+        SearchAnswer::EmbedCounts(BTreeMap::new()),
+    );
+    let failed = |after| {
+        SearchMethod::FailedPage(FailedPageRequest {
+            range: range.clone(),
+            after,
+        })
+    };
+    let SearchAnswer::FailedPage(page) = fixture.dispatch(failed(Some((fixture.key(1), 1)))).await
+    else {
+        panic!("failed page reply");
+    };
+    assert_eq!(
+        page.requests,
+        vec![RequeueRequest {
+            group: range.group.clone(),
+            key: fixture.key(2),
+            column: 1,
+            source_version: ts,
+            id: ts,
+            generation: 0,
+        }]
+    );
+    let next = page.next.resolve(&page.requests).unwrap();
+    assert_eq!(next, Some((fixture.key(2), 1)));
+    assert_eq!(
+        fixture.dispatch(failed(next)).await,
+        SearchAnswer::FailedPage(FailedPageReply {
+            requests: Vec::new(),
+            next: FailedPageNext::Done,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn vs13_embedding_reads_reject_wrong_group_bad_cursor_and_column_count() {
+    let fixture = LeaseFixture::new().await;
+    let group = fixture.handle.identity();
+    let checked = |method| dispatch(group, &fixture.worker, Some(&fixture.handle), method, &[]);
+    let range = EmbedRangeRequest {
+        group: group.clone(),
+        routing_epoch: 1,
+    };
+    let mut different = range.clone();
+    different.group.group_id = nabedra_rt::ids::uuid_v4();
+    for method in [
+        SearchMethod::EmbedLeader(different.clone()),
+        SearchMethod::EmbedCounts(EmbedCountsRequest {
+            range: different.clone(),
+            columns: vec![1],
+        }),
+        SearchMethod::FailedPage(FailedPageRequest {
+            range: different,
+            after: None,
+        }),
+        SearchMethod::FailedPage(FailedPageRequest {
+            range: range.clone(),
+            after: Some((item(0).key, 1)),
+        }),
+        SearchMethod::EmbedCounts(EmbedCountsRequest {
+            range: range.clone(),
+            columns: Vec::new(),
+        }),
+        SearchMethod::EmbedCounts(EmbedCountsRequest {
+            range,
+            columns: vec![1; MAX_SEARCH_COLUMNS + 1],
+        }),
+    ] {
+        assert_eq!(
+            checked(method).await.unwrap_err().code,
+            ErrorCode::ValidationError
+        );
+    }
+}
+
+#[tokio::test]
+async fn vs13_embedding_reads_recheck_route_and_leader_across_the_barrier() {
+    let fixture = LeaseFixture::new().await;
+    let handle = &fixture.handle;
+    let mut epochs = handle.direct_epochs().await.unwrap();
+    let installed = epochs.routing_epoch;
+    let stale = installed + 1;
+    let read = std::cell::Cell::new(false);
+    assert_eq!(
+        read_current(handle, &epochs, stale, async || {
+            read.set(true);
+            Ok(())
+        })
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::SearchUnavailable,
+    );
+    assert!(!read.get());
+    epochs.routing_epoch = stale;
+    assert_eq!(
+        read_current(handle, &epochs, stale, async || Ok(()))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::SearchUnavailable,
+    );
+    epochs.routing_epoch = installed;
+    assert_eq!(
+        read_current(handle, &epochs, installed, async || {
+            let clock = handle.direct_clock().unwrap();
+            clock.step_down();
+            clock.lead(2);
+            clock.observe_applied(AppliedPosition {
+                index: 5,
+                term: 2,
+                node_id: 1,
+            });
+            Ok(())
+        })
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::SearchUnavailable,
+    );
+}
+
+#[test]
+fn vs17_failed_page_carries_a_bound_and_continues_after_pending_records() {
+    let group = GroupIdentity {
+        cluster_id: Uuid::from_u128(1),
+        group_id: Uuid::from_u128(2),
+        database: "db".try_into().unwrap(),
+        kind: GroupKind::Data {
+            table_id: Uuid::from_u128(123),
+            shard_id: Uuid::from_u128(3),
+        },
+        group_format_version: 1,
+    };
+    let pending = item(0);
+    let page = pack_failed_page(&group, vec![pending.clone()]).unwrap();
+    assert!(page.requests.is_empty());
+    assert_eq!(
+        page.next.resolve(&page.requests).unwrap(),
+        Some((pending.key, pending.column))
+    );
+    assert!(FailedPageNext::LastRequest.resolve(&[]).is_err());
+
+    let large = |prefix, count, failed| {
+        let mut record = item(0);
+        record.key = MvccKey::Row {
+            table_id: Uuid::from_u128(123),
+            primary_key: Key::Utf8(format!("{prefix}{}", "\u{1}".repeat(count))),
+        };
+        if failed {
+            record.record.failed = Some("provider refused this row".try_into().unwrap());
+        }
+        record
+    };
+    let a = large('a', 150 << 10, true);
+    let b = large('b', 150 << 10, true);
+    let c = large('c', 140 << 10, true);
+    let pending_c = large('c', 140 << 10, false);
+    for third in [c, pending_c] {
+        let page = pack_failed_page(&group, vec![a.clone(), b.clone(), third]).unwrap();
+        assert!(encoded_size(&page).unwrap() <= LEASE_REPLY_BYTES);
+        assert_eq!(page.requests.len(), 2);
+        assert_eq!(
+            page.next.resolve(&page.requests).unwrap(),
+            Some((b.key.clone(), b.column))
+        );
+    }
+    // Legacy data can have a key bigger than the frame. Surface the bound
+    // instead of signalling that the scan is done.
+    assert_eq!(
+        pack_failed_page(&group, vec![large('a', 400 << 10, true)])
+            .unwrap_err()
+            .code,
+        ErrorCode::LimitExceeded,
+    );
 }
 
 type PagePause = (oneshot::Sender<()>, oneshot::Receiver<()>);

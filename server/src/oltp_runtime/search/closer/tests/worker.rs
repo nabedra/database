@@ -161,6 +161,7 @@ impl Fx {
                 routing_epoch: 1,
             }],
             next: None,
+            building_embeddings: Vec::new(),
             columns: vec![column],
         };
         control.table_routes.lock().unwrap().insert(table, routes);

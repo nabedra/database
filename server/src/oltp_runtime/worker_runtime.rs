@@ -16,7 +16,7 @@ mod pool_drain;
 mod query_statistics;
 mod queued_attempt;
 mod recovery;
-mod search_publish;
+pub(super) mod search_publish;
 pub(super) mod retirement;
 #[cfg(test)]
 mod shard_route;
@@ -31,6 +31,7 @@ use super::{
     bootstrap::LocalServices,
     http_runtime::{HttpRuntime, OwnedReceipt},
     replica::*,
+    search::{cluster::SearchCluster, worker::SearchClient},
     transaction::{RETRY_PROGRESS_TIMEOUT, TransactionCoordinator},
     worker_endpoint::AuthorityReader,
 };
@@ -179,7 +180,18 @@ impl WorkerRuntime {
             services.resolver.clone(),
             execution.max_workers_per_request,
         )?;
-        planner.set_search_readiness(Arc::new(search_publish::ControlReadiness(services.control_client.clone())))?;
+        let search_client = SearchClient::new(
+            services.manager.client(),
+            services.shared.clone(),
+            nabedra_rt::ids::uuid_v4(),
+        );
+        let search = SearchCluster::new(
+            services.control_client.clone(),
+            services.directory.clone(),
+            search_client,
+        );
+        let search_readiness = Arc::new(search_publish::ControlReadiness(search));
+        planner.set_search_readiness(search_readiness.clone())?;
         planner.set_embed_models(Arc::new(crate::oltp_replication::search_rpc::embed::ModelRegistry {
             local: Some(services.control.clone()),
             remote: services.control_client.clone(),
@@ -211,7 +223,7 @@ impl WorkerRuntime {
             .scoped
             .take()
             .map(|scoped| {
-                super::scoped_worker::ScopedWorker::new(
+                let worker = super::scoped_worker::ScopedWorker::new(
                     scoped,
                     services.control.identity().clone(),
                     token,
@@ -219,7 +231,9 @@ impl WorkerRuntime {
                     execution.result_retention_ms,
                     ingress.clone(),
                     actors.clone(),
-                )
+                )?;
+                worker.set_search_readiness(search_readiness.clone())?;
+                Ok::<_, ProtocolError>(worker)
             })
             .transpose()?;
         let (admission_cleanup, cleanup_queue, cleanup_stop) =

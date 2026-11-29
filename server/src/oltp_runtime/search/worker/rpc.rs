@@ -1,30 +1,44 @@
 //! Shared client of the SearchFeed and SearchEmbed lanes. A call carries a
 //! prologue, a SearchHeader in section 0 and any vector bytes in section 1.
 //! Its reply must match the worker, group, lane, method and CallId.
-use super::super::ports::{EmbedLeaderClient, FeedClient, LeaderClient, SearchFuture, VoterAddr};
+use super::super::{
+    embedder::FailedPage,
+    ports::{EmbedLeaderClient, FeedClient, LeaderClient, SearchFuture, VoterAddr},
+};
 use crate::{
-    oltp::pool::{ByteClass, ChargedBytes, WorkerSharedResources},
+    oltp::{
+        mvcc::MvccKey,
+        pool::{ByteClass, ChargedBytes, WorkerSharedResources},
+    },
     oltp_replication::{
         multiplex::{Purpose, ReceivedReply, RequestTarget, WorkerClient},
         search_rpc::{
-            BarrierReply, BarrierRequest, CallId, CloseInterest, CloseInterestReply, FailReply,
-            FailRequest, LeaseReply, LeaseRequest, MAX_LEADER_RANGES, MAX_PROLOGUE_BYTES,
-            MethodName, RequeueReply, RequeueRequest, SEARCH_VERSION, SearchAnswer, SearchHeader,
-            SearchMethod, SearchPrologue, SearchReplyFrame, SetReply, SetRequest, SnapshotClose,
-            SnapshotOpen, SnapshotOpenReply, SnapshotPageReply, SnapshotPageRequest, TailReply,
-            TailRequest,
+            BarrierReply, BarrierRequest, CallId, CloseInterest, CloseInterestReply,
+            EmbedCountsRequest, EmbedRangeRequest, FailReply, FailRequest, FailedPageRequest,
+            LeaseReply, LeaseRequest, MAX_LEADER_RANGES, MAX_PROLOGUE_BYTES, MethodName,
+            RequeueReply, RequeueRequest, SEARCH_VERSION, SearchAnswer, SearchHeader, SearchMethod,
+            SearchPrologue, SearchReplyFrame, SetReply, SetRequest, SnapshotClose, SnapshotOpen,
+            SnapshotOpenReply, SnapshotPageReply, SnapshotPageRequest, TailReply, TailRequest,
+            embed::EmbedCounts,
         },
+        types::ColumnId,
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
 use bytes::Bytes;
 use nabedra_resources::memory::ScratchLease;
 use serde::Serialize;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use uuid::Uuid;
+
+mod query;
+pub(crate) use query::SearchQueryClient;
 
 /// Section 0 of a SearchFeed request: the header and a small body.
 const MAX_REQUEST_BYTES: usize = 16 << 10;
@@ -166,6 +180,10 @@ impl SearchClient {
         })
     }
 
+    pub(crate) fn resources(&self) -> &Arc<WorkerSharedResources> {
+        &self.shared
+    }
+
     /// Calls of `method` sent so far.
     pub(crate) fn sent(&self, method: MethodName) -> u64 {
         MethodName::ALL
@@ -289,6 +307,65 @@ impl SearchClient {
             _ => Err(unsettled_reply(MethodName::Requeue, mismatch())),
         }
     }
+
+    pub(crate) async fn embed_leader(
+        &self,
+        voter: &VoterAddr,
+        routing_epoch: u64,
+    ) -> Result<bool, ProtocolError> {
+        let request = EmbedRangeRequest {
+            group: voter.group.clone(),
+            routing_epoch,
+        };
+        match self.ask(voter, SearchMethod::EmbedLeader(request)).await? {
+            (SearchAnswer::EmbedLeader(is_leader), _) => Ok(is_leader),
+            _ => Err(mismatch()),
+        }
+    }
+
+    pub(crate) async fn embed_counts(
+        &self,
+        voter: &VoterAddr,
+        routing_epoch: u64,
+        columns: &[ColumnId],
+    ) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
+        let request = EmbedCountsRequest {
+            range: EmbedRangeRequest {
+                group: voter.group.clone(),
+                routing_epoch,
+            },
+            columns: columns.to_vec(),
+        };
+        match self.ask(voter, SearchMethod::EmbedCounts(request)).await? {
+            (SearchAnswer::EmbedCounts(counts), _) => Ok(counts),
+            _ => Err(mismatch()),
+        }
+    }
+
+    pub(crate) async fn failed_page(
+        &self,
+        voter: &VoterAddr,
+        routing_epoch: u64,
+        after: Option<(MvccKey, ColumnId)>,
+    ) -> Result<FailedPage, ProtocolError> {
+        let request = FailedPageRequest {
+            range: EmbedRangeRequest {
+                group: voter.group.clone(),
+                routing_epoch,
+            },
+            after,
+        };
+        let (SearchAnswer::FailedPage(page), _) =
+            self.ask(voter, SearchMethod::FailedPage(request)).await?
+        else {
+            return Err(mismatch());
+        };
+        let next = page.next.resolve(&page.requests)?;
+        Ok(FailedPage {
+            requests: page.requests,
+            next,
+        })
+    }
 }
 
 type RequestSections = [Option<ChargedBytes>; 3];
@@ -306,13 +383,13 @@ async fn round_trip(
 ) -> Result<(SearchAnswer, Bytes), ProtocolError> {
     let name = method.name();
     let purpose = name.purpose();
-    let body_limit = if purpose == Purpose::SearchEmbed {
-        MAX_EMBED_REQUEST_BYTES
-    } else {
-        MAX_REQUEST_BYTES
+    let (body_limit, vector_limit) = match purpose {
+        Purpose::SearchEmbed => (MAX_EMBED_REQUEST_BYTES, MAX_EMBED_VECTOR_BYTES),
+        Purpose::SearchQuery => (super::endpoint::MAX_QUERY_BODY as usize, super::MAX_REPLY_BYTES),
+        _ => (MAX_REQUEST_BYTES, 0),
     };
-    if vector.len() > MAX_EMBED_VECTOR_BYTES {
-        return Err(invalid("embedding vector is too large"));
+    if vector.len() > vector_limit {
+        return Err(range_too_large());
     }
     let vector_bytes = u32::try_from(vector.len()).map_err(|_| invalid("request too large"))?;
     let vector = if vector.is_empty() {

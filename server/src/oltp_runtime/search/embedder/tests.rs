@@ -96,6 +96,7 @@ impl RangeSource for NoRanges {
 
 fn ports(leaders: &Arc<FakeEmbedLeader>, provider: &Arc<FakeProvider>) -> Ports {
     Ports {
+        scheduler: Arc::new(Scheduler::default()),
         control: Arc::new(FakeControl::default()),
         ranges: Arc::new(NoRanges),
         leaders: leaders.clone(),

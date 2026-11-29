@@ -27,10 +27,14 @@
 use super::*;
 use crate::oltp::mvcc::{
     catalog::{CatalogSearch, CatalogSearchColumn, CatalogSearchKind, ColumnLife},
-    store::search::{SearchFence, SearchProbe, SearchReply, SearchSchema, TextColumn, VectorName},
+    store::{
+        embed::EmbedCounts,
+        search::{SearchFence, SearchProbe, SearchReply, SearchSchema, TextColumn, VectorName},
+    },
     vector::{ColumnId, MAX_SEARCH_COLUMNS, SearchColumn, VectorKind},
 };
 use crate::protocol::{ColumnType, Embed};
+use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use nabedra_oltp_types::types::{CommitTs, Text};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -44,6 +48,7 @@ const SPLIT_RETRIES: u32 = 24;
 /// Re-probes of one group after a `Conflict`, and fresh starts of one step
 /// after another DDL overtook it (L19), as DDL-FENCE's three tries.
 pub(crate) const FENCE_TRIES: u32 = 3;
+const MAX_COUNT_READS: usize = 8;
 
 /// What every Data group of a search table holds after one DDL step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,21 +103,25 @@ impl FenceTarget for Arc<ParticipantHandle> {
 }
 
 /// One range's readiness as Control's leader memory holds it (IndexLifecycle
-/// `seen`): the incarnations some replica reported ready, its lag, and the
-/// range's embedding records.
+/// `seen`): the incarnations some replica reported ready, and its lag.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RangeReadiness {
     pub group_id: Uuid,
     pub ready: Vec<ColumnId>,
     /// The smallest lag of a ready replica.
     pub lag_ms: Option<u32>,
-    pub pending_embeddings: u64,
-    pub failed_embeddings: u64,
 }
-/// Reads Control's ready reports of a table (`SearchRead::Status`). They are
-/// leader memory: a Control failover empties them until workers report again.
 pub trait SearchReadiness: Send + Sync {
+    /// Control's ready reports. A Control failover empties them until workers report again.
     fn readiness(&self, table_id: Uuid) -> ResolveFuture<'_, Vec<RangeReadiness>>;
+
+    /// Live pending and failed records for the given Catalog incarnations on a Data leader.
+    fn embedding_counts<'a>(
+        &'a self,
+        group: &'a GroupIdentity,
+        routing_epoch: u64,
+        columns: &'a [ColumnId],
+    ) -> ResolveFuture<'a, BTreeMap<ColumnId, EmbedCounts>>;
 }
 /// Shared by a planner and its scoped clones; set once at startup.
 #[derive(Clone, Default)]
@@ -1052,11 +1061,23 @@ impl NativePlanner {
         let Some(search) = table.search.as_ref() else {
             return Ok(serde_json::json!({ "columns": {} }));
         };
-        let groups = self.route_groups(pin, table.descriptor.id).await?;
+        let routes = self
+            .catalog_routes(pin, table.descriptor.id, |route| {
+                (route.group.clone(), route.routing_epoch)
+            })
+            .await?;
         let readiness = self.readiness(table.descriptor.id).await?;
-        let (pending, failed) = readiness.iter().fold((0u64, 0u64), |(p, f), range| {
-            (p.saturating_add(range.pending_embeddings), f.saturating_add(range.failed_embeddings))
-        });
+        let embedded: Vec<_> = search
+            .columns
+            .iter()
+            .filter(|column| matches!(&column.kind, CatalogSearchKind::Vector(vector) if vector.source.is_some()))
+            .map(|column| column.id)
+            .collect();
+        let counts = if let Some(reader) = self.search.0.get() {
+            embedding_totals(reader.as_ref(), &routes, &embedded).await?
+        } else {
+            BTreeMap::new()
+        };
         let mut columns = serde_json::Map::new();
         for column in &search.columns {
             let state = match &column.state {
@@ -1065,23 +1086,25 @@ impl NativePlanner {
                 ColumnLife::Building | ColumnLife::Dropping => "building",
             };
             // The largest lag over the ranges, each at its best ready replica.
-            let lag = groups
+            let lag = routes
                 .iter()
-                .map(|group| {
+                .map(|(group, _)| {
                     readiness
                         .iter()
-                        .find(|range| range.group_id == *group && range.ready.contains(&column.id))
+                        .find(|range| {
+                            range.group_id == group.group_id && range.ready.contains(&column.id)
+                        })
                         .and_then(|range| range.lag_ms)
                 })
                 .try_fold(0u32, |worst, lag| lag.map(|lag| worst.max(lag)));
-            let embedded = matches!(&column.kind, CatalogSearchKind::Vector(vector) if vector.source.is_some());
+            let count = counts.get(&column.id).copied().unwrap_or_default();
             columns.insert(
                 column.name.as_str().to_owned(),
                 serde_json::json!({
                     "state": state,
-                    "lag_ms": lag.filter(|_| !groups.is_empty()),
-                    "pending_embeddings": if embedded { pending } else { 0 },
-                    "failed_embeddings": if embedded { failed } else { 0 },
+                    "lag_ms": lag.filter(|_| !routes.is_empty()),
+                    "pending_embeddings": count.pending,
+                    "failed_embeddings": count.failed,
                     "recall": null,
                 }),
             );
@@ -1089,8 +1112,22 @@ impl NativePlanner {
         Ok(serde_json::json!({ "columns": columns }))
     }
     /// The group ids the table routes to at `pin`, without probing them.
-    async fn route_groups(&self, pin: &PinnedCatalog, table_id: Uuid) -> Result<Vec<Uuid>, PlanError> {
-        let mut groups = Vec::new();
+    async fn route_groups(
+        &self,
+        pin: &PinnedCatalog,
+        table_id: Uuid,
+    ) -> Result<Vec<Uuid>, PlanError> {
+        self.catalog_routes(pin, table_id, |route| route.group.group_id)
+            .await
+    }
+
+    async fn catalog_routes<T>(
+        &self,
+        pin: &PinnedCatalog,
+        table_id: Uuid,
+        map: impl Fn(&ShardRoute) -> T,
+    ) -> Result<Vec<T>, PlanError> {
+        let mut routes = Vec::new();
         let mut next = match self.catalog.routing_root(pin, table_id).await? {
             CatalogRead::Value { record: Some(root), .. } => root.first_page,
             CatalogRead::Value { record: None, .. } => None,
@@ -1102,14 +1139,41 @@ impl NativePlanner {
                 CatalogRead::Value { record: None, .. } => return Err(not_found().into()),
                 CatalogRead::Blocked(intent) => return Err(PlanError::Blocked(intent)),
             };
-            if groups.len().saturating_add(page.shards.len()) > MAX_SEARCH_GROUPS {
+            if routes.len().saturating_add(page.shards.len()) > MAX_SEARCH_GROUPS {
                 return Err(invalid("too many ranges for one search status").into());
             }
-            groups.extend(page.shards.iter().map(|route| route.group.group_id));
+            routes.extend(page.shards.iter().map(&map));
             next = page.next_page;
         }
-        Ok(groups)
+        Ok(routes)
     }
+}
+
+async fn embedding_totals(
+    reader: &dyn SearchReadiness,
+    routes: &[(GroupIdentity, u64)],
+    columns: &[ColumnId],
+) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
+    let mut totals = BTreeMap::<ColumnId, EmbedCounts>::new();
+    if columns.is_empty() {
+        return Ok(totals);
+    }
+    for batch in routes.chunks(MAX_COUNT_READS) {
+        let mut reads = FuturesUnordered::new();
+        for (group, epoch) in batch {
+            reads.push(reader.embedding_counts(group, *epoch, columns));
+        }
+        while let Some(counts) = reads.try_next().await? {
+            for column in columns {
+                if let Some(count) = counts.get(column) {
+                    let total = totals.entry(*column).or_default();
+                    total.pending = total.pending.saturating_add(count.pending);
+                    total.failed = total.failed.saturating_add(count.failed);
+                }
+            }
+        }
+    }
+    Ok(totals)
 }
 
 /// One search table with columns still to publish, as the publish driver

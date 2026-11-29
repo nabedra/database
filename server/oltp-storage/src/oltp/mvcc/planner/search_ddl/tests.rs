@@ -44,6 +44,92 @@ fn ids(search: &CatalogSearch) -> Vec<(String, ColumnId)> {
         .collect()
 }
 
+#[tokio::test]
+async fn vs14_search_status_sums_current_incarnations_across_ranges_without_ready_reports() {
+    struct Counts;
+    impl SearchReadiness for Counts {
+        fn readiness(&self, _: Uuid) -> ResolveFuture<'_, Vec<RangeReadiness>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn embedding_counts<'a>(
+            &'a self,
+            group: &'a GroupIdentity,
+            routing_epoch: u64,
+            columns: &'a [ColumnId],
+        ) -> ResolveFuture<'a, BTreeMap<ColumnId, EmbedCounts>> {
+            Box::pin(async move {
+                let range = group.group_id.as_u128() as u64;
+                assert_eq!(routing_epoch, range);
+                assert_eq!(columns, [2, 8]);
+                Ok(BTreeMap::from([
+                    (
+                        1,
+                        EmbedCounts {
+                            pending: 123,
+                            failed: 456,
+                        },
+                    ),
+                    (
+                        2,
+                        EmbedCounts {
+                            pending: range,
+                            failed: range + 10,
+                        },
+                    ),
+                    (
+                        8,
+                        EmbedCounts {
+                            pending: 0,
+                            failed: 1,
+                        },
+                    ),
+                ]))
+            })
+        }
+    }
+    let routes = [1u64, 2].map(|epoch| {
+        (
+            GroupIdentity {
+                cluster_id: Uuid::from_u128(9),
+                database: "db".try_into().unwrap(),
+                group_id: Uuid::from_u128(u128::from(epoch)),
+                kind: GroupKind::Data {
+                    table_id: Uuid::from_u128(4),
+                    shard_id: Uuid::from_u128(5 + u128::from(epoch)),
+                },
+                group_format_version: 1,
+            },
+            epoch,
+        )
+    });
+    assert!(
+        embedding_totals(&Counts, &routes, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        embedding_totals(&Counts, &routes, &[2, 8]).await.unwrap(),
+        BTreeMap::from([
+            (
+                2,
+                EmbedCounts {
+                    pending: 3,
+                    failed: 23
+                }
+            ),
+            (
+                8,
+                EmbedCounts {
+                    pending: 0,
+                    failed: 2
+                }
+            ),
+        ]),
+    );
+}
+
 /// `table.create`: ids 1, 2, ... in name order, vector columns first, all
 /// published; the fence serves them all and names the embed source.
 #[test]

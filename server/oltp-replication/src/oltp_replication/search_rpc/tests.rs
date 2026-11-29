@@ -331,6 +331,16 @@ fn methods() -> Vec<SearchMethod> {
             id: ts(5),
             generation: 0,
         }),
+        SearchMethod::EmbedLeader(EmbedRangeRequest { group: data(), routing_epoch: 1 }),
+        SearchMethod::EmbedCounts(EmbedCountsRequest {
+            range: EmbedRangeRequest { group: data(), routing_epoch: 1 },
+            columns: vec![1],
+        }),
+        SearchMethod::FailedPage(FailedPageRequest {
+            range: EmbedRangeRequest { group: data(), routing_epoch: 1 },
+            after: Some((key(), 1)),
+        }),
+        SearchMethod::QueryEmbed(QueryEmbedRequest { model: text("test"), text: "query".into() }),
     ]
 }
 
@@ -359,6 +369,7 @@ fn answers() -> Vec<SearchAnswer> {
                 routing_epoch: 2,
             }],
             next: Some(routes_cursor()),
+            building_embeddings: Vec::new(),
             columns: vec![published()],
         }),
         SearchAnswer::Query(QueryReply::Done {
@@ -387,6 +398,15 @@ fn answers() -> Vec<SearchAnswer> {
         SearchAnswer::EmbedSet(SetReply::Retry),
         SearchAnswer::EmbedFail(FailReply::Unmatched),
         SearchAnswer::Requeue(RequeueReply::Unmatched),
+        SearchAnswer::EmbedLeader(true),
+        SearchAnswer::EmbedCounts(std::collections::BTreeMap::from([(
+            1, embed::EmbedCounts { pending: 2, failed: 1 },
+        )])),
+        SearchAnswer::FailedPage(embed::FailedPageReply {
+            requests: Vec::new(),
+            next: embed::FailedPageNext::After((key(), 1)),
+        }),
+        SearchAnswer::QueryEmbed(vref()),
     ]
 }
 
@@ -883,8 +903,8 @@ fn listed(role: &str, method: MethodName) -> bool {
             method,
             Tail | SnapshotOpen | SnapshotPage | SnapshotClose | Barrier | Close | Routes
         ),
-        "embed" => matches!(method, EmbedLease | EmbedSet | EmbedFail),
-        "api" => matches!(method, Query | Stats | Floors | Ping),
+        "embed" => matches!(method, EmbedLease | EmbedSet | EmbedFail | EmbedLeader | Routes),
+        "api" => matches!(method, Query | Stats | Floors | Ping | Routes | QueryEmbed),
         _ => unreachable!(),
     }
 }
@@ -899,7 +919,7 @@ fn roles(database: &str) -> [(&'static str, CallerRole); 4] {
 fn home(method: MethodName) -> GroupIdentity {
     match method {
         MethodName::Routes => group(GroupKind::Catalog),
-        MethodName::Query | MethodName::Stats | MethodName::Floors | MethodName::Ping => {
+        MethodName::Query | MethodName::Stats | MethodName::Floors | MethodName::Ping | MethodName::QueryEmbed => {
             group(GroupKind::Control)
         }
         _ => data(),
@@ -940,6 +960,7 @@ fn vs11_role_matrix_refuses_every_pair_not_listed() {
         for (name, role) in roles("other") {
             let allowed = role.permits(&home(method), method.purpose(), method);
             let expected = match name {
+                "api" if matches!(method, MethodName::Routes | MethodName::QueryEmbed) => false,
                 "worker" | "api" => listed(name, method),
                 _ => false,
             };
@@ -992,6 +1013,9 @@ async fn vs11_bound_endpoints_check_lane_and_role_before_planning() {
                     | MethodName::EmbedSet
                     | MethodName::EmbedFail
                     | MethodName::Requeue
+                    | MethodName::EmbedLeader
+                    | MethodName::EmbedCounts
+                    | MethodName::FailedPage
             );
             let want = match (listed(name, method), served) {
                 (true, true) => None,

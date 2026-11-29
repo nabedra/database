@@ -1,23 +1,16 @@
 use super::super::{
     admin::command,
+    cluster::SearchCluster,
     connection::{Bootstrap, invalid, unavailable},
 };
 use super::{
-    super::ports::VoterAddr, Config, Directory, Enrollment, SearchClient, SearchControl,
-    SearchFuture, Voter, WorkerOptions, launch,
+    Config, Directory, Enrollment, SearchClient, SearchControl, SearchFuture, Voter, WorkerOptions,
+    launch,
 };
 use crate::{
     oltp_replication::{
-        AppliedPeerDirectory,
-        authority::control::{
-            ControlClient, InventoryPage,
-            search::{MAX_MEMBERS_PAGE, SearchRequest},
-        },
-        multiplex::PeerDirectory,
-        search_rpc::{
-            EmbedModel, RoutesReply, RoutesRequest, SearchAssignment, SearchMember, SearchRead,
-            SearchReport, SearchRole,
-        },
+        authority::control::{InventoryPage, search::SearchRequest},
+        search_rpc::{RoutesRequest, SearchMember, SearchRead, SearchRole},
         types::{GroupIdentity, GroupKind, Text, WorkerEnrollment},
     },
     protocol::{ErrorCode, ProtocolError, TableDescriptor},
@@ -29,81 +22,8 @@ use uuid::Uuid;
 mod tests;
 
 struct Cluster {
-    control: Arc<ControlClient>,
-    peers: Arc<AppliedPeerDirectory>,
-    client: Arc<SearchClient>,
-    catalog: GroupIdentity,
+    cluster: Arc<SearchCluster>,
     enrollment: WorkerEnrollment,
-}
-
-impl SearchControl for Cluster {
-    fn assignment(&self, table_id: Uuid) -> SearchFuture<'_, Option<SearchAssignment>> {
-        Box::pin(async move {
-            let reply = self
-                .control
-                .search(SearchRequest::Read(SearchRead::Assignment { table_id }))
-                .await?;
-            Ok((*reply.decode_section::<Option<SearchAssignment>>(0)?).clone())
-        })
-    }
-
-    fn members(&self) -> SearchFuture<'_, Vec<SearchMember>> {
-        Box::pin(async move {
-            let mut members = Vec::new();
-            let mut after = None;
-            loop {
-                let reply = self
-                    .control
-                    .search(SearchRequest::Read(SearchRead::Members {
-                        after,
-                        max: MAX_MEMBERS_PAGE,
-                    }))
-                    .await?;
-                let page = reply.decode_section::<InventoryPage<SearchMember>>(0)?;
-                if members.len() + page.items.len() > 4096 || (!page.done && page.after <= after) {
-                    return Err(unavailable(
-                        "search member inventory exceeds its bound or did not advance",
-                    ));
-                }
-                members.extend(page.items.iter().cloned());
-                if page.done {
-                    return Ok(members);
-                }
-                after = page.after;
-            }
-        })
-    }
-
-    fn models(&self) -> SearchFuture<'_, Vec<EmbedModel>> {
-        Box::pin(async move {
-            let reply = self
-                .control
-                .search(SearchRequest::Read(SearchRead::Models))
-                .await?;
-            Ok((*reply.decode_section::<Vec<EmbedModel>>(0)?).clone())
-        })
-    }
-
-    fn report(&self, report: SearchReport) -> SearchFuture<'_, ()> {
-        Box::pin(async move {
-            self.control.search(SearchRequest::Report(report)).await?;
-            Ok(())
-        })
-    }
-
-    fn routes(&self, req: RoutesRequest) -> SearchFuture<'_, RoutesReply> {
-        Box::pin(async move {
-            let mut failure = unavailable("search Catalog has no available voter");
-            for voter in self.voters(&self.catalog).await? {
-                match self.client.routes(&voter.addr, req.clone()).await {
-                    Ok(routes) if routes.descriptor.id == req.table_id => return Ok(routes),
-                    Ok(_) => return Err(invalid("search Catalog replied for another table")),
-                    Err(error) => failure = error,
-                }
-            }
-            Err(failure)
-        })
-    }
 }
 
 impl Directory for Cluster {
@@ -126,33 +46,26 @@ impl Directory for Cluster {
                 .checked_sub(1)
                 .map(Uuid::from_u128);
             let reply = self
+                .cluster
                 .control
                 .search(SearchRequest::Read(SearchRead::Members { after, max: 1 }))
                 .await?;
             let page = reply.decode_section::<InventoryPage<SearchMember>>(0)?;
             check_enrollment(&member, page.items.first())?;
-            command(&self.control, SearchCommand::Enroll(member)).await?;
+            command(&self.cluster.control, SearchCommand::Enroll(member)).await?;
             Ok(())
         })
     }
 
     fn voters<'a>(&'a self, group: &'a GroupIdentity) -> SearchFuture<'a, Vec<Voter>> {
         Box::pin(async move {
-            let routes = self.control.replica_routes(group).await?;
-            Ok(routes
-                .members
-                .iter()
-                .filter_map(|member| {
-                    let worker = self.peers.resolve(member.worker_id).ok()?;
-                    Some(Voter {
-                        addr: VoterAddr {
-                            group: group.clone(),
-                            node_id: member.node_id,
-                            worker,
-                        },
-                        // The Control replica record carries no zone for a voter.
-                        zone: String::new(),
-                    })
+            let voters = self.cluster.voters(group).await?;
+            Ok(voters
+                .into_iter()
+                .map(|addr| Voter {
+                    addr,
+                    // Control replica records carry no voter zone.
+                    zone: String::new(),
                 })
                 .collect())
         })
@@ -161,6 +74,7 @@ impl Directory for Cluster {
     fn descriptor(&self, table_id: Uuid) -> SearchFuture<'_, TableDescriptor> {
         Box::pin(async move {
             Ok(self
+                .cluster
                 .routes(RoutesRequest {
                     table_id,
                     after: None,
@@ -197,7 +111,10 @@ fn check_enrollment(
     Err(invalid(message))
 }
 
-pub(super) async fn retry_control<T, F: Future<Output = Result<T, ProtocolError>>>(
+pub(in crate::oltp_runtime::search) async fn retry_control<
+    T,
+    F: Future<Output = Result<T, ProtocolError>>,
+>(
     stage: &'static str,
     mut attempt: impl FnMut() -> F,
 ) -> Result<T, ProtocolError> {
@@ -212,7 +129,7 @@ pub(super) async fn retry_control<T, F: Future<Output = Result<T, ProtocolError>
                         | ErrorCode::Overloaded
                 ) =>
             {
-                tracing::debug!(stage, code=?error.code, message=%error.message, delay_ms=delay.as_millis(), "search worker Control startup retry");
+                tracing::debug!(stage, code=?error.code, message=%error.message, delay_ms=delay.as_millis(), "search Control startup retry");
             }
             result => return result,
         }
@@ -279,11 +196,16 @@ async fn start(
         connection.shared.clone(),
         nabedra_rt::ids::uuid_v4(),
     );
-    let cluster = Arc::new(Cluster {
-        control: connection.control.clone(),
-        peers: connection.directory.clone(),
-        client,
-        catalog,
+    let cluster = Arc::new(
+        SearchCluster::new(
+            connection.control.clone(),
+            connection.directory.clone(),
+            client,
+        )
+        .with_catalog(catalog),
+    );
+    let directory = Arc::new(Cluster {
+        cluster: cluster.clone(),
         enrollment,
     });
     let startup = async {
@@ -306,8 +228,8 @@ async fn start(
             connection.shared,
             query,
             connection.directory.clone(),
-            cluster.clone(),
             cluster,
+            directory,
         )
         .await
     };
@@ -342,7 +264,7 @@ async fn start(
     result
 }
 
-async fn shutdown_signal() {
+pub(in crate::oltp_runtime::search) async fn shutdown_signal() {
     #[cfg(unix)]
     if let (Ok(mut terminate), Ok(mut interrupt)) = (
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()),

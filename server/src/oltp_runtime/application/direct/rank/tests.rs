@@ -225,6 +225,7 @@ impl SearchControl for TestControl {
             routing_epoch: 1,
             shards,
             next,
+            building_embeddings: Vec::new(),
             columns: state.columns.clone(),
         };
         let block = self.catalog.blocked("routes") || (from > 0 && self.catalog.blocked("next page"));

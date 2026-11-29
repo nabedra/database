@@ -8,6 +8,8 @@
 pub mod admin;
 mod closer;
 mod collector;
+pub(super) mod gateway;
+pub(crate) mod cluster;
 pub(super) mod connection;
 pub(crate) use closer::{LeaderPorts, LeaderStatus};
 pub(crate) use collector::stats as collection_stats;
@@ -22,9 +24,6 @@ pub mod worker;
 use super::{direct::DirectExecutor, worker_runtime::direct_capability::DirectLeaderServices};
 use crate::cli::SearchCommand;
 use std::sync::Arc;
-
-/// The answer of a search command that its owner has not built yet.
-pub(crate) const NOT_BUILT: &str = "this search command is not built yet";
 
 /// Runs one `nabedra-db search` command.
 pub async fn run(command: SearchCommand) -> Result<(), &'static str> {

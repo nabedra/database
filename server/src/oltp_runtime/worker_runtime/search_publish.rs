@@ -9,7 +9,10 @@ use crate::{
                 BuildingTable, PublishPort, RangeReadiness, SearchReadiness, publish_tick,
             },
         },
-        store::scan::{ScanDomain, ScanPage, ScanRequest},
+        store::{
+            embed::EmbedCounts,
+            scan::{ScanDomain, ScanPage, ScanRequest},
+        },
     },
     oltp_replication::{
         authority::control::{
@@ -25,28 +28,46 @@ const PUBLISH_TICK_TIMEOUT: Duration = Duration::from_secs(30);
 
 const TABLES_PER_TICK: u16 = 16;
 
-pub(super) struct ControlReadiness(pub Arc<ControlClient>);
+pub(in crate::oltp_runtime) struct ControlReadiness(pub SearchCluster);
 
 impl SearchReadiness for ControlReadiness {
     fn readiness(&self, table_id: Uuid) -> ResolveFuture<'_, Vec<RangeReadiness>> {
+        Box::pin(readiness(&self.0.control, table_id))
+    }
+
+    fn embedding_counts<'a>(
+        &'a self,
+        group: &'a GroupIdentity,
+        routing_epoch: u64,
+        columns: &'a [ColumnId],
+    ) -> ResolveFuture<'a, BTreeMap<ColumnId, EmbedCounts>> {
         Box::pin(async move {
-            let response = self
-                .0
-                .search(SearchRequest::Read(SearchRead::Status { table_id }))
-                .await?;
-            let status = response.decode_section::<SearchStatus>(0)?;
-            Ok(status
-                .ranges
-                .iter()
-                .map(|range| RangeReadiness {
-                    group_id: range.group_id,
-                    ready: range.ready.clone(),
-                    lag_ms: range.lag_ms,
-                    ..Default::default()
-                })
-                .collect())
+            let leader = self.0.leader(group, routing_epoch).await?;
+            self.0
+                .client
+                .embed_counts(&leader, routing_epoch, columns)
+                .await
         })
     }
+}
+
+async fn readiness(
+    control: &ControlClient,
+    table_id: Uuid,
+) -> Result<Vec<RangeReadiness>, ProtocolError> {
+    let response = control
+        .search(SearchRequest::Read(SearchRead::Status { table_id }))
+        .await?;
+    let status = response.decode_section::<SearchStatus>(0)?;
+    Ok(status
+        .ranges
+        .iter()
+        .map(|range| RangeReadiness {
+            group_id: range.group_id,
+            ready: range.ready.clone(),
+            lag_ms: range.lag_ms,
+        })
+        .collect())
 }
 
 struct Publisher {
@@ -61,8 +82,7 @@ impl PublishPort for Publisher {
     }
 
     fn readiness(&self, table_id: Uuid) -> ResolveFuture<'_, Vec<RangeReadiness>> {
-        let control = ControlReadiness(self.runtime.services.control_client.clone());
-        Box::pin(async move { control.readiness(table_id).await })
+        Box::pin(readiness(&self.runtime.services.control_client, table_id))
     }
 
     fn publish(&self, table_id: Uuid, column: ColumnId) -> ResolveFuture<'_, ()> {

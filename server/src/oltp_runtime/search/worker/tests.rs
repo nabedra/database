@@ -156,6 +156,7 @@ fn routes(columns: &[(u16, &str)]) -> RoutesReply {
         routing_epoch: 1,
         shards: vec![shard],
         next: None,
+        building_embeddings: Vec::new(),
         columns: columns.iter().map(column).collect(),
     }
 }
@@ -1441,6 +1442,7 @@ async fn vs11_the_query_lane_checks_lane_role_and_database_before_the_payload() 
         Ok([64, 0, 0])
     );
     let unauthorized = Err(ErrorCode::Unauthorized);
+    assert_eq!(ask(api(), &control, q, MethodName::QueryEmbed, 0).await, unauthorized);
     for role in [
         None,
         Some(CallerRole::Api(text("other"))),

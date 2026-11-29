@@ -19,6 +19,7 @@ mod convert;
 mod endpoint;
 mod feed;
 mod process;
+pub(super) use process::{retry_control, shutdown_signal};
 mod rpc;
 mod serve;
 pub(crate) use serve::MAX_REPLY_BYTES;
@@ -29,7 +30,7 @@ pub(crate) use assign::Enrollment;
 pub(crate) use barrier::Barriers;
 pub(crate) use config::Config;
 pub(crate) use endpoint::QueryEndpoint;
-pub(crate) use rpc::SearchClient;
+pub(crate) use rpc::{SearchClient, SearchQueryClient};
 
 use super::ports::{FeedClient, LeaderClient, SearchControl, SearchFuture, VoterAddr};
 use crate::{

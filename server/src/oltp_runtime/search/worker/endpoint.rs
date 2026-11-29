@@ -81,7 +81,7 @@ impl QueryEndpoint {
             Some(role) => role.permits(&self.control, Purpose::SearchQuery, prologue.method),
             None => false,
         };
-        if !permitted {
+        if !permitted || prologue.method == MethodName::QueryEmbed {
             return Err(unauthorized());
         }
         if prologue.body_bytes > MAX_QUERY_BODY

@@ -6,7 +6,7 @@
 //! contract change through the lead. The handlers live in the owners' files:
 //! [`feed`] (E: `Tail`, `SnapshotOpen/Page/Close`), [`barrier`] (F: `Barrier`,
 //! `Close`), [`routes`] (J: `Routes`), [`embed`] (K: `EmbedLease/Set/Fail`,
-//! `Requeue`). `SearchQuery` is served by the search worker process (W) under
+//! `Requeue` and leader-side status reads). `SearchQuery` is served by the search worker process (W) under
 //! the Control identity and is not bound here.
 //!
 //! Framing: the transport header is a [`SearchPrologue`] (method name and
@@ -128,6 +128,11 @@ pub enum SearchMethod {
     EmbedSet(SetRequest),
     EmbedFail(FailRequest),
     Requeue(RequeueRequest),
+    EmbedLeader(EmbedRangeRequest),
+    EmbedCounts(EmbedCountsRequest),
+    FailedPage(FailedPageRequest),
+    // SearchQuery, enrolled embedder
+    QueryEmbed(QueryEmbedRequest),
 }
 /// The method of a call without its body, for the prologue and the role matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,9 +153,13 @@ pub enum MethodName {
     EmbedSet,
     EmbedFail,
     Requeue,
+    EmbedLeader,
+    EmbedCounts,
+    FailedPage,
+    QueryEmbed,
 }
 impl MethodName {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 19] = [
         Self::Tail,
         Self::SnapshotOpen,
         Self::SnapshotPage,
@@ -166,6 +175,10 @@ impl MethodName {
         Self::EmbedSet,
         Self::EmbedFail,
         Self::Requeue,
+        Self::EmbedLeader,
+        Self::EmbedCounts,
+        Self::FailedPage,
+        Self::QueryEmbed,
     ];
     /// The lane the method travels on.
     pub fn purpose(self) -> Purpose {
@@ -177,17 +190,21 @@ impl MethodName {
             | Self::Barrier
             | Self::Close
             | Self::Routes => Purpose::SearchFeed,
-            Self::Query | Self::Stats | Self::Floors | Self::Ping => Purpose::SearchQuery,
-            Self::EmbedLease | Self::EmbedSet | Self::EmbedFail | Self::Requeue => {
-                Purpose::SearchEmbed
-            }
+            Self::Query | Self::Stats | Self::Floors | Self::Ping | Self::QueryEmbed => Purpose::SearchQuery,
+            Self::EmbedLease
+            | Self::EmbedSet
+            | Self::EmbedFail
+            | Self::Requeue
+            | Self::EmbedLeader
+            | Self::EmbedCounts
+            | Self::FailedPage => Purpose::SearchEmbed,
         }
     }
     /// Whether a group of `kind` serves the method.
     pub fn served_by(self, kind: &GroupKind) -> bool {
         match self {
             Self::Routes => *kind == GroupKind::Catalog,
-            Self::Query | Self::Stats | Self::Floors | Self::Ping => *kind == GroupKind::Control,
+            Self::Query | Self::Stats | Self::Floors | Self::Ping | Self::QueryEmbed => *kind == GroupKind::Control,
             _ => matches!(kind, GroupKind::Data { .. }),
         }
     }
@@ -210,6 +227,10 @@ impl SearchMethod {
             Self::EmbedSet(_) => MethodName::EmbedSet,
             Self::EmbedFail(_) => MethodName::EmbedFail,
             Self::Requeue(_) => MethodName::Requeue,
+            Self::EmbedLeader(_) => MethodName::EmbedLeader,
+            Self::EmbedCounts(_) => MethodName::EmbedCounts,
+            Self::FailedPage(_) => MethodName::FailedPage,
+            Self::QueryEmbed(_) => MethodName::QueryEmbed,
         }
     }
 }
@@ -239,7 +260,21 @@ pub enum SearchAnswer {
     EmbedSet(SetReply),
     EmbedFail(FailReply),
     Requeue(RequeueReply),
+    EmbedLeader(bool),
+    EmbedCounts(std::collections::BTreeMap<ColumnId, embed::EmbedCounts>),
+    FailedPage(embed::FailedPageReply),
+    QueryEmbed(VecRef),
 }
+
+/// The gateway sends just the model name and one query. The Embedder
+/// resolves all provider settings from its own Control client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryEmbedRequest {
+    pub model: Text<128>,
+    pub text: String,
+}
+
 
 // ---- wire vectors (2.7) and row images ----
 
@@ -563,6 +598,8 @@ pub struct RoutesReply {
     pub shards: Vec<ShardRoute>,
     pub next: Option<RoutesCursor>,
     pub columns: Vec<PublishedColumn>,
+    /// Fenced embedding incarnations waiting for publication.
+    pub building_embeddings: Vec<CatalogSearchColumn>,
 }
 
 // ---- 2.4 SearchQuery (W serves, I calls) ----
@@ -822,6 +859,28 @@ pub enum RequeueReply {
     NotLeader { hint: Option<u64> },
 }
 
+/// Identifies a current Catalog route at its Data leader.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbedRangeRequest {
+    pub group: GroupIdentity,
+    pub routing_epoch: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbedCountsRequest {
+    pub range: EmbedRangeRequest,
+    pub columns: Vec<ColumnId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailedPageRequest {
+    pub range: EmbedRangeRequest,
+    pub after: Option<(MvccKey, ColumnId)>,
+}
+
 // ---- 2.6 Control (J): wire types; logic in `authority/control/search.rs` ----
 
 pub const SEARCH_MEMBER_PREFIX: &[u8] = b"ct/search-member/";
@@ -998,16 +1057,27 @@ impl CallerRole {
         if method.purpose() != purpose || !method.served_by(&group.kind) {
             return false;
         }
+        if method == MethodName::QueryEmbed {
+            return matches!(self, Self::Worker)
+                || matches!(self, Self::Api(db) if *db == group.database);
+        }
         match self {
             Self::Worker => true,
             Self::Search(db) => purpose == Purpose::SearchFeed && *db == group.database,
             Self::Embed(db) => {
                 matches!(
                     method,
-                    MethodName::EmbedLease | MethodName::EmbedSet | MethodName::EmbedFail
+                    MethodName::EmbedLease
+                        | MethodName::EmbedSet
+                        | MethodName::EmbedFail
+                        | MethodName::EmbedLeader
+                        | MethodName::Routes
                 ) && *db == group.database
             }
-            Self::Api(_) => purpose == Purpose::SearchQuery,
+            Self::Api(db) => {
+                purpose == Purpose::SearchQuery
+                    || (method == MethodName::Routes && *db == group.database)
+            }
         }
     }
 }
@@ -1144,9 +1214,12 @@ impl Endpoint for SearchRpcEndpoint {
                 MethodName::EmbedLease
                 | MethodName::EmbedSet
                 | MethodName::EmbedFail
-                | MethodName::Requeue => embed::plan(self, session, &prologue, plan),
+                | MethodName::Requeue
+                | MethodName::EmbedLeader
+                | MethodName::EmbedCounts
+                | MethodName::FailedPage => embed::plan(self, session, &prologue, plan),
                 // Served by the search worker process (W), never bound here.
-                MethodName::Query | MethodName::Stats | MethodName::Floors | MethodName::Ping => {
+                MethodName::Query | MethodName::Stats | MethodName::Floors | MethodName::Ping | MethodName::QueryEmbed => {
                     Err(unsupported())
                 }
             }
@@ -1174,8 +1247,11 @@ impl Endpoint for SearchRpcEndpoint {
                 MethodName::EmbedLease
                 | MethodName::EmbedSet
                 | MethodName::EmbedFail
-                | MethodName::Requeue => embed::handle(self, session, prologue, sections).await,
-                MethodName::Query | MethodName::Stats | MethodName::Floors | MethodName::Ping => {
+                | MethodName::Requeue
+                | MethodName::EmbedLeader
+                | MethodName::EmbedCounts
+                | MethodName::FailedPage => embed::handle(self, session, prologue, sections).await,
+                MethodName::Query | MethodName::Stats | MethodName::Floors | MethodName::Ping | MethodName::QueryEmbed => {
                     Err(unsupported())
                 }
             }

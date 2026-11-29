@@ -415,6 +415,14 @@ impl RequeueEmbedding {
     }
 }
 
+/// The live embedding records of one column incarnation on one range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbedCounts {
+    pub pending: u64,
+    pub failed: u64,
+}
+
 /// One waiting or failed embedding, for the leader's lease and for status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

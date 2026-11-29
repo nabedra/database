@@ -195,6 +195,13 @@ impl ScopedWorker {
         }))
     }
 
+    pub(super) fn set_search_readiness(
+        &self,
+        readiness: Arc<dyn crate::oltp::mvcc::planner::search_ddl::SearchReadiness>,
+    ) -> Result<(), ProtocolError> {
+        self.planner.set_search_readiness(readiness)
+    }
+
     pub(super) fn resources(&self) -> &Arc<WorkerSharedResources> {
         self.services.catalog.resources()
     }

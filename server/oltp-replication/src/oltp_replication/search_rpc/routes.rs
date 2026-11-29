@@ -3,7 +3,7 @@ use super::*;
 use crate::oltp::mvcc::{
     MvccKey,
     catalog::{
-        CatalogHandle, CatalogRead, ColumnLife, OwnedRecord, RoutingPage, RoutingRoot, TableRecord,
+        CatalogHandle, CatalogRead, CatalogSearchKind, ColumnLife, OwnedRecord, RoutingPage, RoutingRoot, TableRecord,
     },
 };
 use std::sync::OnceLock;
@@ -163,13 +163,20 @@ async fn read(catalog: &CatalogHandle, req: RoutesRequest) -> Result<RoutesReply
     ) {
         return Err(unavailable());
     }
-    let columns = table
+    let (mut columns, mut building_embeddings) = (Vec::new(), Vec::new());
+    for column in table
         .search
         .iter()
         .flat_map(|search| &search.columns)
-        .filter(|column| column.state == ColumnLife::Ready)
-        .cloned()
-        .collect();
+    {
+        match &column.state {
+            ColumnLife::Ready => columns.push(column.clone()),
+            ColumnLife::Building if matches!(&column.kind, CatalogSearchKind::Vector(vector) if vector.source.is_some()) => {
+                building_embeddings.push(column.clone());
+            }
+            _ => {}
+        }
+    }
     Ok(RoutesReply {
         descriptor: table.descriptor.clone(),
         schema_epoch: table.schema_epoch,
@@ -177,5 +184,6 @@ async fn read(catalog: &CatalogHandle, req: RoutesRequest) -> Result<RoutesReply
         shards,
         next,
         columns,
+        building_embeddings,
     })
 }

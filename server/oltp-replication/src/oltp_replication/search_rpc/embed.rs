@@ -14,13 +14,17 @@ use crate::oltp::{
     pool::{ByteClass, WorkerSharedResources},
 };
 use crate::oltp_replication::owned::OwnedCommand;
+use nabedra_resources::memory::CountingWriter;
 use nabedra_rt::time::{self, Duration, Instant};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Mutex, Weak},
 };
 
+pub use crate::oltp::mvcc::store::embed::EmbedCounts;
+
 const REQUEST_BYTES: u32 = 2 << 20;
+const SMALL_REQUEST_BYTES: u32 = 16 << 10;
 const VECTOR_BYTES: u32 = 4096 * 4;
 /// Allows a full-sized row's source text plus the lease envelope.
 pub const LEASE_REPLY_BYTES: usize = 2 << 20;
@@ -46,7 +50,6 @@ pub trait EmbedExecutor: Send + Sync + 'static {
 
 use crate::oltp::mvcc::planner::{ResolveFuture, search_ddl::EmbedModelDimensions};
 use crate::oltp_replication::authority::control::{ControlClient, ControlHandle, search::SearchRequest};
-use std::collections::BTreeMap;
 
 /// Read the registry through the same Control barrier as the embedder.
 pub struct ModelRegistry {
@@ -200,13 +203,17 @@ pub(super) fn plan(
 }
 
 fn bounds(prologue: &SearchPrologue) -> Result<(), ProtocolError> {
+    let request_bytes = match prologue.method {
+        MethodName::EmbedLeader | MethodName::EmbedCounts => SMALL_REQUEST_BYTES,
+        _ => REQUEST_BYTES,
+    };
     let vector = prologue.vector_bytes;
     let valid_vector = if prologue.method == MethodName::EmbedSet {
         (4..=VECTOR_BYTES).contains(&vector) && vector.is_multiple_of(4)
     } else {
         vector == 0
     };
-    if !(1..=REQUEST_BYTES).contains(&prologue.body_bytes) || !valid_vector {
+    if !(1..=request_bytes).contains(&prologue.body_bytes) || !valid_vector {
         return Err(invalid());
     }
     Ok(())
@@ -243,14 +250,13 @@ pub(super) async fn handle(
     )
     .await
     .map_err(|_| {
-        ProtocolError::new(
-            ErrorCode::SearchUnavailable,
-            "embedding RPC deadline expired",
-            if prologue.method == MethodName::EmbedLease {
-                Outcome::NotApplied
-            } else {
-                Outcome::Unknown
-            },
+        after_reply(
+            prologue.method,
+            ProtocolError::new(
+                ErrorCode::SearchUnavailable,
+                "embedding RPC deadline expired",
+                Outcome::NotApplied,
+            ),
         )
     })??;
     let reply = || {
@@ -277,7 +283,10 @@ pub(super) async fn handle(
 }
 
 fn after_reply(method: MethodName, mut error: ProtocolError) -> ProtocolError {
-    if method != MethodName::EmbedLease {
+    if matches!(
+        method,
+        MethodName::EmbedSet | MethodName::EmbedFail | MethodName::Requeue
+    ) {
         error.outcome = Outcome::Unknown;
     }
     error
@@ -295,6 +304,9 @@ async fn dispatch(
         SearchMethod::EmbedSet(r) => &r.group,
         SearchMethod::EmbedFail(r) => &r.group,
         SearchMethod::Requeue(r) => &r.group,
+        SearchMethod::EmbedLeader(r) => &r.group,
+        SearchMethod::EmbedCounts(r) => &r.range.group,
+        SearchMethod::FailedPage(r) => &r.range.group,
         _ => return Err(invalid()),
     };
     if requested != group {
@@ -310,6 +322,10 @@ async fn dispatch(
             SearchMethod::EmbedSet(_) => SearchAnswer::EmbedSet(SetReply::NotLeader { hint }),
             SearchMethod::EmbedFail(_) => SearchAnswer::EmbedFail(FailReply::NotLeader { hint }),
             SearchMethod::Requeue(_) => SearchAnswer::Requeue(RequeueReply::NotLeader { hint }),
+            SearchMethod::EmbedLeader(_) => SearchAnswer::EmbedLeader(false),
+            SearchMethod::EmbedCounts(_) | SearchMethod::FailedPage(_) => {
+                return Err(unavailable());
+            }
             _ => return Err(invalid()),
         });
     };
@@ -384,8 +400,54 @@ async fn dispatch(
             };
             Ok(SearchAnswer::Requeue(reply))
         }
+        SearchMethod::EmbedLeader(request) => {
+            let accessible = read_current(handle, &epochs, request.routing_epoch, async || {
+                handle.direct_barrier().await
+            })
+            .await
+            .is_ok();
+            Ok(SearchAnswer::EmbedLeader(accessible))
+        }
+        SearchMethod::EmbedCounts(request) => {
+            if !(1..=MAX_SEARCH_COLUMNS).contains(&request.columns.len()) {
+                return Err(invalid());
+            }
+            let counts = read_current(handle, &epochs, request.range.routing_epoch, async || {
+                count_records(handle, |id| request.columns.contains(&id)).await
+            })
+            .await?;
+            Ok(SearchAnswer::EmbedCounts(counts))
+        }
+        SearchMethod::FailedPage(request) => {
+            if let Some((key, _)) = &request.after {
+                let _ = row(group, key)?;
+            }
+            let page = read_current(handle, &epochs, request.range.routing_epoch, async || {
+                failed_page(handle, request.after).await
+            })
+            .await?;
+            Ok(SearchAnswer::FailedPage(page))
+        }
         _ => Err(invalid()),
     }
+}
+
+async fn read_current<T>(
+    handle: &ParticipantHandle,
+    epochs: &ParticipantEpochs,
+    routing_epoch: u64,
+    read: impl AsyncFnOnce() -> Result<T, ProtocolError>,
+) -> Result<T, ProtocolError> {
+    let leader = token(handle).ok_or_else(unavailable)?;
+    if epochs.routing_epoch != routing_epoch {
+        return Err(unavailable());
+    }
+    let result = read().await?;
+    let current = handle.direct_epochs().await?;
+    if token(handle) != Some(leader) || current.routing_epoch != routing_epoch {
+        return Err(unavailable());
+    }
+    Ok(result)
 }
 
 fn token(handle: &ParticipantHandle) -> Option<LeaderToken> {
@@ -601,15 +663,25 @@ async fn lease(
 /// The caller can select the current Catalog incarnations from these counts.
 pub async fn embed_counts(
     range: &ParticipantHandle,
-) -> Result<HashMap<ColumnId, EmbedCounts>, ProtocolError> {
+) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
+    count_records(range, |_| true).await
+}
+
+async fn count_records(
+    range: &ParticipantHandle,
+    include: impl Fn(ColumnId) -> bool,
+) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
     let leader = token(range).ok_or_else(unavailable)?;
     let mut after = None;
-    let mut counts: HashMap<ColumnId, EmbedCounts> = HashMap::new();
+    let mut counts: BTreeMap<ColumnId, EmbedCounts> = BTreeMap::new();
     loop {
         let page = range.embed_records_local(after, PAGE).await?;
         let Some(last) = page.last() else { break };
         after = Some((last.key.clone(), last.column));
         for item in page {
+            if !include(item.column) {
+                continue;
+            }
             let counts = counts.entry(item.column).or_default();
             let count = if item.record.failed.is_some() {
                 &mut counts.failed
@@ -623,12 +695,6 @@ pub async fn embed_counts(
         return Err(unavailable());
     }
     Ok(counts)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EmbedCounts {
-    pub pending: u64,
-    pub failed: u64,
 }
 
 fn unavailable() -> ProtocolError {
@@ -709,27 +775,101 @@ pub async fn key_status(
 /// still have a continuation, since pending records share the same index.
 pub async fn failed_page(
     range: &ParticipantHandle,
-    after: Option<(MvccKey, ColumnId)>,
-) -> Result<(Vec<RequeueRequest>, Option<(MvccKey, ColumnId)>), ProtocolError> {
+    after: Option<Cursor>,
+) -> Result<FailedPageReply, ProtocolError> {
     let leader = token(range).ok_or_else(unavailable)?;
     let page = range.embed_records_local(after, PAGE).await?;
-    let next = page.last().map(|item| (item.key.clone(), item.column));
     if token(range) != Some(leader) {
         return Err(unavailable());
     }
-    let failed = page
-        .into_iter()
-        .filter(|item| item.record.failed.is_some())
-        .map(|item| RequeueRequest {
-            group: range.identity().clone(),
-            key: item.key,
-            column: item.column,
-            source_version: item.record.source_version,
-            id: item.record.id,
-            generation: item.record.generation,
-        })
-        .collect();
-    Ok((failed, next))
+    pack_failed_page(range.identity(), page)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailedPageReply {
+    pub requests: Vec<RequeueRequest>,
+    pub next: FailedPageNext,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FailedPageNext {
+    Done,
+    /// The last physical record is already in the request list.
+    LastRequest,
+    /// The last physical record was pending and has no requeue request.
+    After(Cursor),
+}
+
+impl FailedPageNext {
+    pub fn resolve(self, requests: &[RequeueRequest]) -> Result<Option<Cursor>, ProtocolError> {
+        match self {
+            Self::Done => Ok(None),
+            Self::LastRequest => {
+                let last = requests.last().ok_or_else(invalid)?;
+                Ok(Some((last.key.clone(), last.column)))
+            }
+            Self::After(cursor) => Ok(Some(cursor)),
+        }
+    }
+}
+
+fn pack_failed_page(
+    group: &GroupIdentity,
+    records: Vec<EmbedItem>,
+) -> Result<FailedPageReply, ProtocolError> {
+    let mut page = FailedPageReply {
+        requests: Vec::new(),
+        next: FailedPageNext::Done,
+    };
+    let had_records = !records.is_empty();
+    // Reserve the fixed reply frame, page fields and the unit continuation.
+    let mut bytes = 1024usize;
+    for item in records {
+        if item.record.failed.is_some() {
+            let request = RequeueRequest {
+                group: group.clone(),
+                key: item.key,
+                column: item.column,
+                source_version: item.record.source_version,
+                id: item.record.id,
+                generation: item.record.generation,
+            };
+            let next_bytes = bytes
+                .saturating_add(encoded_size(&request)?)
+                .saturating_add(1);
+            if next_bytes > LEASE_REPLY_BYTES {
+                break;
+            }
+            bytes = next_bytes;
+            page.requests.push(request);
+            page.next = FailedPageNext::LastRequest;
+        } else {
+            let next = FailedPageNext::After((item.key, item.column));
+            if bytes.saturating_add(encoded_size(&next)?) > LEASE_REPLY_BYTES {
+                break;
+            }
+            page.next = next;
+        }
+    }
+    if had_records && page.next == FailedPageNext::Done {
+        return Err(ProtocolError::new(
+            ErrorCode::LimitExceeded,
+            "an embedding record cannot fit in a failed page reply",
+            Outcome::NotApplied,
+        ));
+    }
+    Ok(page)
+}
+
+fn encoded_size(value: &impl Serialize) -> Result<usize, ProtocolError> {
+    let mut size = CountingWriter {
+        bytes: 0,
+        limit: usize::MAX,
+    };
+    serde_json::to_writer(&mut size, value).map_err(|_| invalid())?;
+    Ok(size.bytes)
 }
 
 #[cfg(test)]

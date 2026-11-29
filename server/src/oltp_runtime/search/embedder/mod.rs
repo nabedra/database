@@ -24,13 +24,9 @@ pub struct RetryOptions {
     pub column: Option<String>,
 }
 
-pub async fn run_command(_options: EmbedderOptions) -> Result<(), &'static str> {
-    Err(super::NOT_BUILT)
-}
-
-pub async fn retry_command(_options: RetryOptions) -> Result<(), &'static str> {
-    Err(super::NOT_BUILT)
-}
+mod process;
+pub(super) mod relay;
+pub use process::{retry_command, run_command};
 
 pub(crate) mod provider;
 
@@ -95,6 +91,7 @@ pub(crate) struct Ports {
     pub control: Arc<dyn SearchControl>,
     pub leaders: Arc<dyn EmbedLeaderClient>,
     pub provider: Arc<dyn EmbeddingProvider>,
+    scheduler: Arc<Scheduler>,
 }
 
 pub(crate) async fn run(config: Config, ports: Ports) -> Result<(), ProtocolError> {
@@ -109,10 +106,9 @@ pub(crate) async fn run(config: Config, ports: Ports) -> Result<(), ProtocolErro
             Outcome::NotApplied,
         ));
     }
-    let scheduler = Scheduler::default();
     let mut backoff = config.poll;
     loop {
-        if sweep(&config, &ports, &scheduler).await.is_ok() {
+        if sweep(&config, &ports, &ports.scheduler).await.is_ok() {
             backoff = config.poll;
         } else {
             backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -133,7 +129,7 @@ async fn sweep(config: &Config, ports: &Ports, scheduler: &Scheduler) -> Result<
         .models
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|model, _| models.contains_key(model.as_str()));
+        .retain(|model, pace| pace.in_flight != 0 || models.contains_key(model.as_str()));
     let ranges = time::timeout(RPC_DEADLINE, ports.ranges.ranges())
         .await
         .map_err(|_| unavailable())??;

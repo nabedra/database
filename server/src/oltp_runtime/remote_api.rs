@@ -209,7 +209,7 @@ impl RemoteRuntime {
                 shared.clone(),
                 transport.client(),
                 control.clone(),
-                group,
+                group.clone(),
                 token,
                 config.scoped_oltp,
             )?;
@@ -224,7 +224,7 @@ impl RemoteRuntime {
                 return Err(error);
             }
         };
-        let refresh = nabedra_rt::task::spawn(directory.run_refresh(control.clone(), stop.subscribe()));
+        let refresh = nabedra_rt::task::spawn(directory.clone().run_refresh(control.clone(), stop.subscribe()));
         // Gateways advertise too: one that cannot settle request ids at the
         // anchor before going queued must keep the capability inactive.
         let direct = super::worker_runtime::direct_capability::DirectSwitch::new(
@@ -248,6 +248,11 @@ impl RemoteRuntime {
                 crate::oltp_replication::authority::control::ServiceAction::ApiIngress,
             )),
         );
+        let search_client = super::search::worker::SearchClient::new(
+            transport.client(), shared.clone(), nabedra_rt::ids::uuid_v4(),
+        );
+        let cluster = super::search::cluster::SearchCluster::new(control.clone(), directory, search_client);
+        super::search::gateway::install(&gateway, Arc::new(cluster), group);
         Ok(Arc::new(Self {
             shared,
             control,

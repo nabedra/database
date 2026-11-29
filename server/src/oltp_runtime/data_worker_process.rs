@@ -594,6 +594,15 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
                 Executor::new(2, 16)?,
                 Executor::new(config.execution.max_pending_requests as usize, 0)?,
             )?;
+            let search_client = super::search::worker::SearchClient::new(
+                client.clone(), shared.clone(), nabedra_rt::ids::uuid_v4(),
+            );
+            let search = super::search::cluster::SearchCluster::new(
+                control.clone(), directory.clone(), search_client,
+            );
+            worker.set_search_readiness(Arc::new(
+                super::worker_runtime::search_publish::ControlReadiness(search),
+            ))?;
             let application = super::application::ApplicationEndpoint::scoped(&worker);
             registration.bind(Purpose::ApiIngress, application.clone())?;
             registration.bind(Purpose::ApiObservation, application)?;
