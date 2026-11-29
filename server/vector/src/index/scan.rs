@@ -677,11 +677,7 @@ impl<C: Codec> Index<C> {
     ) -> Vec<(usize, &'a Entry)> {
         // Entries of a band mostly share a generation: its read point is looked up once.
         let mut last: Option<(Gen, Option<(Point, Pos)>)> = None;
-        let mut out = Vec::new();
-        for (i, e) in b.entries.iter().enumerate() {
-            if bits.as_ref().is_some_and(|bits| !bits.get(i)) {
-                continue;
-            }
+        let mut shown = |i, e: &'a Entry| {
             let at = match last {
                 Some((generation, at)) if generation == e.generation => at,
                 _ => {
@@ -692,11 +688,13 @@ impl<C: Codec> Index<C> {
                     at
                 }
             };
-            if at.is_some_and(|(p, applied)| self.shared.rows.shows(e.slot, e.at, p, applied)) {
-                out.push((i, e));
-            }
+            at.filter(|&(p, applied)| self.shared.rows.shows(e.slot, e.at, p, applied))
+                .map(|_| (i, e))
+        };
+        match bits {
+            Some(bits) => bits.ones().filter_map(|i| shown(i, &b.entries[i])).collect(),
+            None => b.entries.iter().enumerate().filter_map(|(i, e)| shown(i, e)).collect(),
         }
-        out
     }
 
     fn live(&self, e: &Entry) -> Result<(&Key, Arc<[f32]>)> {

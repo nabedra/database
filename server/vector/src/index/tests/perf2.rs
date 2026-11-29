@@ -71,3 +71,29 @@ fn vs07_split_reuses_row_rotations_across_shards() {
     let hits = ix.search(&pin, &query(Op::Dot, &[1.0, 0.0], 3)).unwrap();
     assert_eq!(images(&hits), [0, 1, 2]);
 }
+
+#[test]
+fn vs07_filter_bitmap_yields_only_matching_rows_across_word_boundaries() {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+
+    use super::super::filter::evaluate;
+
+    let mut vals = vec![Value::Int(1); 131];
+    for (i, v) in [(0, i64::MIN), (63, -5), (64, -3), (130, i64::MAX)] {
+        vals[i] = Value::Int(v);
+    }
+    let cols = [vals];
+    let below_zero = Filter::Range(0, Unbounded, Excluded(Value::Int(0)));
+    let above_max = Filter::Range(0, Excluded(Value::Int(i64::MAX)), Unbounded);
+    let below_min = Filter::Range(0, Unbounded, Excluded(Value::Int(i64::MIN)));
+    let last = Filter::Range(0, Included(Value::Int(i64::MAX)), Unbounded);
+    let f = Filter::And(vec![
+        Filter::Or(vec![below_zero, above_max, below_min, last]),
+        Filter::Not(Box::new(Filter::Eq(0, Value::Int(-3)))),
+    ]);
+    let matching = |filter: &Filter| evaluate(filter, &cols, 131).ones().collect::<Vec<_>>();
+    assert_eq!(matching(&f), [0, 63, 130]);
+    let inverse = Filter::Not(Box::new(f));
+    let expected: Vec<_> = (0..131).filter(|i| ![0, 63, 130].contains(i)).collect();
+    assert_eq!(matching(&inverse), expected);
+}
