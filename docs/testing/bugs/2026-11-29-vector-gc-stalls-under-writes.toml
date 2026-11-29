@@ -1,0 +1,14 @@
+id = "VEC-BUG-gc-stalls-under-writes"
+title = "A row change after the bounds probe stalls collection"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G03", "VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/collect.rs::vs16_collection_lowers_a_cut_when_the_feed_changed_after_the_log_read"
+seed = "unknown"
+why_not_caught = "Collection tests did not race a replicated row change against the sampled bounds."
+invariant_added = "A raced write lowers the cut and reusing the sample retains that cut."
+fix_commits = ["94f0e7a830be84b6e4e502671bd0ad968b06db59"]
+revert_patch_ok = true

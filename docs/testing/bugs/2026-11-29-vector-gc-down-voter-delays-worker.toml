@@ -1,0 +1,14 @@
+id = "VEC-BUG-gc-down-voter-delays-worker"
+title = "An unreachable voter delays other ranges on its worker"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G03", "VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/closer/tests/feed.rs::vs16_collection_one_voter_down_defers_only_its_range_until_purge"
+seed = "unknown"
+why_not_caught = "The collection tests kept every queried voter reachable."
+invariant_added = "An unreachable bound defers its range within the tick and a voter below purge does not block collection."
+fix_commits = ["b56dab0888136dd38b224b32ab475d70d9a2edd6"]
+revert_patch_ok = true

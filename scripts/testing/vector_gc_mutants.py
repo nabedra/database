@@ -40,6 +40,7 @@ STORAGE_TESTS = {
     "feed_raced": "lowers_a_cut_when_the_feed_changed",
     "keep_tombstone": "removes_a_deleted_row_only",
     "stale_tombstone_cas": "conflicts_with_an_expected_version",
+    "forget_reinserted_row": "keeps_a_head_and_vector_reinserted",
     "stop_wide_mismatch": "resumes_a_shifted_wide_bookmark",
 }
 SERVER_TESTS = {
@@ -102,6 +103,8 @@ def storage_sources():
                   'if stamp > at && !forget && !collection_mutant("vector_cut") && !collection_mutant("gc_ignores_reference") {')
     row = replace(row, "if version.blobs.get(column) != Some(stamp) {",
                   'if version.blobs.get(column) != Some(stamp) || collection_mutant("skip_anchor_refs") || collection_mutant("gc_ignores_reference") {')
+    row = replace(row, "&& newest == Some(at)",
+                  '&& (newest == Some(at) || collection_mutant("forget_reinserted_row"))')
     row = replace(row, "if forget && !page.forget_row(view, head, anchor.key()) {",
                   'if forget && !collection_mutant("keep_tombstone") && !collection_mutant("stale_tombstone_cas") && !page.forget_row(view, head, anchor.key()) {')
     row = replace(row, "if self.reads == COLLECT_READS {", "if self.reads == collection_read_limit() {")

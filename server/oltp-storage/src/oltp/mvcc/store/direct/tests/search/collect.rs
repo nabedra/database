@@ -692,6 +692,23 @@ async fn vs16_collection_conflicts_with_an_expected_version_of_a_reclaimed_delet
 }
 
 #[tokio::test]
+async fn vs16_collection_keeps_a_head_and_vector_reinserted_above_the_cut() {
+    let mut s = S::new().await;
+    put(&mut s, 1, 10, None, Some(1)).await;
+    let delete = s.write(1, Some(10), None, Vec::new());
+    assert_eq!(s.direct(11, delete).await, applied(11));
+    put(&mut s, 1, 13, Some(11), Some(2)).await;
+
+    assert_eq!(s.collect(12, None, 1).await, collected(1, 1, 1, None));
+    assert_eq!(s.count(HEAD).await, 1);
+    assert_eq!(s.count(VECTOR).await, 1);
+    assert_eq!(s.at(1, 12).await.version, Some(11));
+    let newest = s.get(1).await;
+    assert_eq!(newest.version, Some(13));
+    assert_eq!(newest.vectors[&PLAIN], (13, vec![2; 8]));
+}
+
+#[tokio::test]
 async fn vs16_collection_resumes_a_shifted_wide_bookmark() {
     let mut s = S::new().await;
     put(&mut s, 1, 10, None, None).await;
