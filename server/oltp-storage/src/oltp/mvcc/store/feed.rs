@@ -661,6 +661,11 @@ pub struct CollectionLog {
     pub oldest: Option<CommitTs>,
 }
 
+// The usual snapshot cycle retains at most 6,000 entries. Larger scans
+// defer this range instead of returning a minimum for an incomplete suffix.
+pub(super) const COLLECTION_LOG_RECORDS: usize = 8 << 10;
+const COLLECTION_LOG_BYTES: usize = 64 << 20;
+
 pub async fn collection_log(
     store: &crate::oltp::pool::GroupStore,
 ) -> Result<CollectionLog, ProtocolError> {
@@ -677,24 +682,31 @@ pub async fn collection_log(
                     .and_then(|raw| serde_json::from_slice::<u64>(&raw).ok())
                     .ok_or_else(recovery_unknown)?;
                 let mut oldest = None;
-                view.visit_changes(start.saturating_add(1), applied.index, |index, raw| {
-                    let mut items = Entry::decode(index, raw)?.items;
-                    while !items.is_empty() {
-                        let (head, rest) = items
-                            .split_first_chunk::<13>()
-                            .ok_or_else(recovery_unknown)?;
-                        let length = u32::from_be_bytes(head[9..].try_into().expect("fixed item"));
-                        items = rest.get(length as usize..).ok_or_else(recovery_unknown)?;
-                        if matches!(head[0], PUT | DELETE) {
-                            let at = CommitTs::new(u64::from_be_bytes(
-                                head[1..9].try_into().expect("fixed item"),
-                            ))
-                            .map_err(|_| recovery_unknown())?;
-                            oldest = Some(oldest.map_or(at, |old: CommitTs| old.min(at)));
+                view.visit_changes(
+                    start.saturating_add(1),
+                    applied.index,
+                    COLLECTION_LOG_RECORDS,
+                    COLLECTION_LOG_BYTES,
+                    |index, raw| {
+                        let mut items = Entry::decode(index, raw)?.items;
+                        while !items.is_empty() {
+                            let (head, rest) = items
+                                .split_first_chunk::<13>()
+                                .ok_or_else(recovery_unknown)?;
+                            let length =
+                                u32::from_be_bytes(head[9..].try_into().expect("fixed item"));
+                            items = rest.get(length as usize..).ok_or_else(recovery_unknown)?;
+                            if matches!(head[0], PUT | DELETE) {
+                                let at = CommitTs::new(u64::from_be_bytes(
+                                    head[1..9].try_into().expect("fixed item"),
+                                ))
+                                .map_err(|_| recovery_unknown())?;
+                                oldest = Some(oldest.map_or(at, |old: CommitTs| old.min(at)));
+                            }
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    },
+                )?;
                 view.encode(&CollectionLog {
                     through: applied.index,
                     oldest,

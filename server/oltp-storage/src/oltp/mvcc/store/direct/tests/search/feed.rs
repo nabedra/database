@@ -1,6 +1,9 @@
 //! Per-entry change records (DB-5).
 use super::*;
-use crate::oltp::mvcc::store::row::VECTOR;
+use crate::oltp::mvcc::store::{
+    feed::{COLLECTION_LOG_RECORDS, collection_log},
+    row::VECTOR,
+};
 
 fn row(key: i64, v: u64) -> serde_json::Value {
     serde_json::json!({"id": key, "v": v})
@@ -20,6 +23,27 @@ async fn purge(s: &S, from: u64, through: u64) {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn vs16_collection_log_checks_its_budget_before_decoding_the_next_record() {
+    let mut s = S::new().await;
+    purge(&s, 0, START).await;
+    for at in 10..10 + COLLECTION_LOG_RECORDS as u64 {
+        assert_eq!(s.close(at).await, SearchReply::Closed { floor: ts(at) });
+    }
+    let bound = collection_log(s.f.machine().store()).await.unwrap();
+    assert_eq!(bound.through, s.last());
+    assert_eq!(bound.oldest, None);
+
+    let over_budget = s.last() + 1;
+    s.tamper(move |tx| tx.put_change(over_budget, b"malformed"))
+        .await;
+    let error = collection_log(s.f.machine().store())
+        .await
+        .err()
+        .expect("the over-budget suffix must defer the bound query");
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
 }
 
 #[tokio::test]

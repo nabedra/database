@@ -1814,6 +1814,8 @@ impl<'a> GroupRead<'a> {
         &mut self,
         first: u64,
         last: u64,
+        mut records_left: usize,
+        mut bytes_left: usize,
         mut visit: impl FnMut(u64, &[u8]) -> Result<(), ProtocolError>,
     ) -> Result<(), ProtocolError> {
         if first > last {
@@ -1824,13 +1826,17 @@ impl<'a> GroupRead<'a> {
         end.push(0);
         let mut iterator = RawIter::bounded(self.snapshot, &start, &end, true);
         iterator.seek(&start);
+        let over_budget = || failure(ErrorCode::LimitExceeded, "change scan exceeds its budget");
         while let Some(key) = iterator.key() {
+            records_left = records_left.checked_sub(1).ok_or_else(over_budget)?;
             let index = key
                 .get(CHANGE_PREFIX_BYTES..)
                 .and_then(|suffix| suffix.try_into().ok())
                 .map(u64::from_be_bytes)
                 .ok_or_else(recovery_unknown)?;
-            visit(index, &iterator.value()?)?;
+            let raw = iterator.value()?;
+            bytes_left = bytes_left.checked_sub(raw.len()).ok_or_else(over_budget)?;
+            visit(index, &raw)?;
             iterator.next();
         }
         iterator.status()
