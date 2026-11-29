@@ -1,0 +1,14 @@
+id = "VEC-BUG-embed-attempts"
+title = "Availability failures spent every row's provider attempts"
+class = "fence-lifecycle-order"
+module = "vector"
+guarantees = ["VEC-G07"]
+scenarios = ["VS13"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/embedder/tests.rs::vs13_provider_outage_counts_no_attempt_for_any_row"
+seed = "unknown"
+why_not_caught = "A malformed provider result was treated as a counted refusal, and the failure test drove only one row."
+invariant_added = "Only an isolated row refusal spends an attempt. Unavailable providers stop the model before work is leased."
+fix_commits = ["5b8c8f43aa0fcc933e0f0fd928af783228c3dc1b"]
+revert_patch_ok = true

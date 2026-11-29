@@ -1,0 +1,14 @@
+id = "VEC-BUG-embed-query-cache-scan"
+title = "Query embedding cache scanned its entries on every lookup"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G11", "VEC-G13"]
+scenarios = ["VS12"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/query_embed.rs::vs12_query_cache_replaces_promoted_entries_and_evicts_until_the_value_fits"
+seed = "unknown"
+why_not_caught = "Behavioral cache tests used a handful of items and did not measure key comparisons."
+invariant_added = "A hash lookup locates each entry and fixed neighbor updates promote or evict it."
+fix_commits = ["58dc8cc544c25eb4a9326d4e7804f283ac601250"]
+revert_patch_ok = true

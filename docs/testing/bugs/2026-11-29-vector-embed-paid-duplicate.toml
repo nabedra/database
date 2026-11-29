@@ -1,0 +1,14 @@
+id = "VEC-BUG-embed-paid-duplicate"
+title = "A lease could trigger a second paid call before the first settled"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G07", "VEC-G11"]
+scenarios = ["VS12", "VS13"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/embedder/tests.rs::vs13_a_sent_row_is_not_sent_again_before_lease_expiry"
+seed = "unknown"
+why_not_caught = "Ready fake clients completed one range at a time and never offered the same source from a replacement leader."
+invariant_added = "Provider slots are reserved before leasing, successful work is settled within the lease budget, and a running embedder retains sent identities through expiry."
+fix_commits = ["aaa3ddc0aa7ffc9589bb36f38845225a49c96f3f"]
+revert_patch_ok = true
