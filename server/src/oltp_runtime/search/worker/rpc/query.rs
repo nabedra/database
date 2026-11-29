@@ -21,7 +21,7 @@ impl SearchQueryClient {
         Self { client, control }
     }
 
-    pub(in crate::oltp_runtime::search) async fn request(
+    pub(in crate::oltp_runtime) async fn request(
         &self,
         receiver: WorkerIdentity,
         method: SearchMethod,

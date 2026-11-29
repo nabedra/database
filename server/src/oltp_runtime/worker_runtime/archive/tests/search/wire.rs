@@ -5,12 +5,15 @@ use crate::{
         authority::control::search::{SearchRequest, SearchStatus},
         multiplex::PeerDirectory,
         search_rpc::{
-            RoutesRequest, SearchCommand, SearchMember, SearchMove, SearchRead, SearchRole,
+            RoutesRequest, SearchCommand, SearchMember, SearchMethod, SearchMove, SearchRead,
+            SearchRole,
         },
     },
     oltp_runtime::search::{
-        connection::Bootstrap, embedder::provider::tests::FakeProvider, ports::VoterAddr,
-        worker::SearchClient,
+        connection::Bootstrap,
+        embedder::provider::tests::FakeProvider,
+        ports::VoterAddr,
+        worker::{SearchClient, SearchQueryClient},
     },
 };
 use bytes::Bytes;
@@ -831,6 +834,19 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
             result.is_ok(),
             "search failed on start {attempt}, last observation: {pending}"
         );
+        if attempt == 0 {
+            let query = SearchQueryClient::new(catalog_client.clone(), control.clone());
+            let refusal = query
+                .request(
+                    WorkerIdentity::from(&member),
+                    SearchMethod::Ping,
+                    Bytes::new(),
+                    1,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::LimitExceeded);
+        }
         verify_rankings(api, table, attempt).await;
         let status = search_status(api, table).await;
         for column in ["body", "v", "e"] {
