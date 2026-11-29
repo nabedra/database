@@ -257,3 +257,45 @@ async fn vs17_a_row_with_nearly_one_mebibyte_of_vectors_lands_through_the_queued
     assert_eq!(got.vectors, BTreeMap::from([(MULTI, (10, le(&values)))]));
     assert_eq!(got.value, Some(json!({"id": 1})));
 }
+
+#[tokio::test]
+async fn vs14_hot_rows_seed_themselves_and_allow_backfill_publication() {
+    for path in [Path::Direct, Path::Queued] {
+        let mut s = S::plain(None).await;
+        for key in 1..=18 {
+            let write = s.write(key, None, Some(json!({"id": key, "body": "old"})), Vec::new());
+            assert_eq!(s.direct(10, write).await, applied(10));
+        }
+        assert!(matches!(s.fence(columns()).await, SearchReply::Fenced { .. }));
+
+        let mut search = catalog();
+        search.columns.iter_mut().find(|column| column.id == EMBEDDED).unwrap().state =
+            ColumnLife::Building;
+        let table = table();
+        let mut prior = 10;
+        let mut pages = Vec::new();
+        for at in [20, 22, 24] {
+            let page = s.page(at - 1);
+            let updated = update(stored(&s, 1).await, json!({"tag": at.to_string()}));
+            put_in(&mut s, (&search, &table), path, 1, Some(prior), at, Some(updated)).await;
+            pages.push(s.backfill(page).await);
+            prior = at;
+        }
+
+        let ParticipantCommand::SearchFence(mut publish) = s.fence_command(2, columns()) else {
+            unreachable!()
+        };
+        publish.serving = vec![EMBEDDED];
+        let reply = search_reply(s.f.submit(ParticipantCommand::SearchFence(publish)).await);
+        assert!(matches!(reply, SearchReply::Fenced { .. }), "{path:?} {pages:?}: {reply:?}");
+        let hot = s.get(1).await;
+        assert_eq!(hot.version, Some(24));
+        assert_eq!(hot.source[&EMBEDDED], 20);
+        assert_eq!(hot.records[&EMBEDDED], EmbedRecord::fresh(ts(20)));
+        assert_eq!(pages, [
+            SearchReply::Backfilled { complete: false },
+            SearchReply::Backfilled { complete: true },
+            SearchReply::Obsolete,
+        ]);
+    }
+}

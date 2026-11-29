@@ -418,7 +418,7 @@ pub(crate) struct SearchGroups<G = Arc<ParticipantHandle>> {
 impl<G: FenceTarget> SearchGroups<G> {
     pub(crate) async fn probe(targets: Vec<G>) -> Result<Self, ProtocolError> {
         let mut groups = Self {
-            groups: targets.into_iter().map(|target| (target, SearchProbe { schema: None, lifecycle: None })).collect(),
+            groups: targets.into_iter().map(|target| (target, SearchProbe { schema: None, lifecycle: None, unfinished_backfill: Vec::new() })).collect(),
         };
         groups.reprobe().await?;
         Ok(groups)
@@ -432,6 +432,19 @@ impl<G: FenceTarget> SearchGroups<G> {
     pub(crate) fn ids(&self) -> Vec<Uuid> {
         self.groups.iter().map(|(target, _)| target.group_id()).collect()
     }
+    fn require_backfilled(&self, column: ColumnId) -> Result<(), ProtocolError> {
+        for (_, probe) in &self.groups {
+            let installed = probe.schema.as_ref().is_some_and(|schema| {
+                schema.epoch != 0
+                    && schema.columns.iter().any(|entry| entry.id == column && entry.source.is_some())
+            });
+            if !installed || probe.unfinished_backfill.contains(&column) {
+                return Err(conflict("a range is still backfilling the column"));
+            }
+        }
+        Ok(())
+    }
+
     fn schemas(&self) -> impl Iterator<Item = &SearchSchema> {
         self.groups.iter().filter_map(|(_, probe)| probe.schema.as_ref())
     }
@@ -956,6 +969,11 @@ impl NativePlanner {
             }
             let next = self
                 .fence_step(&mut groups, table_id, &current, &table.descriptor, txn, |groups| {
+                    if current.columns.iter().any(|entry| {
+                        entry.id == column && matches!(&entry.kind, CatalogSearchKind::Vector(vector) if vector.source.is_some())
+                    }) {
+                        groups.require_backfilled(column)?;
+                    }
                     groups.raise_high(current.clone()).publish(column)
                 })
                 .await?;
