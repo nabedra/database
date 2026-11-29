@@ -185,7 +185,7 @@ impl RowWrite<'_> {
         tx: &mut GroupTransaction<'_>,
         old: &Version<'_>,
         value: Option<&'v RawValue>,
-        terminal: Option<(ColumnId, &str)>,
+        terminal: Option<&str>,
     ) -> Result<Version<'v>, ProtocolError> {
         let mut next = Version::plain(value);
         for column in &self.schema.columns {
@@ -201,10 +201,8 @@ impl RowWrite<'_> {
                     {
                         next.source.0.insert(id, self.commit_ts);
                         let record = match terminal {
-                            Some((column, reason)) if column == id => {
-                                EmbedRecord::terminal(self.commit_ts, reason)?
-                            }
-                            _ => EmbedRecord::fresh(self.commit_ts),
+                            Some(reason) => EmbedRecord::terminal(self.commit_ts, reason)?,
+                            None => EmbedRecord::fresh(self.commit_ts),
                         };
                         embed::put(tx, self.logical, id, &record)?;
                     }

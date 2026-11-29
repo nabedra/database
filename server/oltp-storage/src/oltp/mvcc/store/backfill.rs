@@ -1,9 +1,6 @@
 //! Range-local progress for the EmbedApply Backfill action.
 use super::{feed::Changes, row::Version, search::SearchReply, *};
-use crate::oltp::{
-    mvcc::vector::{ColumnId, RowSearch},
-    pool::GroupRead,
-};
+use crate::oltp::{mvcc::vector::ColumnId, pool::GroupRead};
 
 const PROGRESS: &[u8] = b"mvcc/embed-backfill/v1/";
 pub(in crate::oltp::mvcc::store) const HEADS_PER_PAGE: usize = 16;
@@ -147,10 +144,6 @@ pub(super) fn apply(
     let mut start = cursor.unwrap_or_else(|| prefix.clone());
     let seek_width = start.len();
     let mut changes = Changes::new(config);
-    let search = RowSearch {
-        backfill: vec![target.column],
-        ..RowSearch::default()
-    };
     let mut bytes = 0usize;
     let mut progressed = false;
     let mut exhausted = false;
@@ -202,14 +195,14 @@ pub(super) fn apply(
                     }
                     let terminal = row::backfill_failure(
                         tx, schema, logical, &version, target.column, commit_ts, text,
-                    )?.map(|reason| (target.column, reason));
+                    )?;
                     let next = row::RowWrite {
                         schema,
                         logical,
                         previous: Some(at),
                         commit_ts,
                         named: &[],
-                        backfill: &search.backfill,
+                        backfill: &[target.column],
                     }
                     .plan_from(tx, &version, version.value, terminal)?;
                     row::put_version(tx, logical, commit_ts, &next)?;
