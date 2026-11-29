@@ -47,6 +47,10 @@ async function setUp(t) {
       data = server.answer(server.chunks.length, items)
     }
     if (data === null) return request.socket.destroy()
+    if (Object.hasOwn(data, "error")) {
+      response.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ request_id: requestId, ...data }))
+      return
+    }
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ request_id: requestId, data }))
   })
   app.listen(0, "127.0.0.1")
@@ -232,12 +236,13 @@ test("VS13 waitForEmbedding polls only this call's keys", async (t) => {
   embedded(server)
   const table = await server.table()
   assert.equal(await table.upsertMany([row(9, "unrelated")]), 1)
-  server.statuses = [status(["vec"]), status([], ["vec"])]
+  const unavailable = { error: { code: "search_unavailable", message: "leader changed", outcome: "not_applied" } }
+  server.statuses = [unavailable, status(["vec"]), status([], ["vec"])]
   assert.equal(await table.upsertMany([row(1, "a")], { waitForEmbedding: true }), 1)
   const expected = [2, { table_id: table.id, keys: [1], columns: ["vec"] }]
-  assert.deepEqual(server.polls, [expected, expected])
+  assert.deepEqual(server.polls, [expected, expected, expected])
   assert.equal(await table.upsertMany([], { waitForEmbedding: true }), 0)
-  assert.equal(server.polls.length, 2)
+  assert.equal(server.polls.length, 3)
 })
 
 test("VS13 waitForEmbedding paginates keys after all write chunks apply", async (t) => {

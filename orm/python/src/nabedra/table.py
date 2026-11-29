@@ -353,6 +353,8 @@ class Table:
                     pending = self._transport.request(
                         'table.embedding_status', {'table_id': self.id, 'keys': page, 'columns': columns},
                         decode=lambda data: _embedding_pending(data, len(page), columns), timeout=remaining)
+                except (SearchUnavailableError, StorageError):
+                    pending = True
                 except NabedraError as error:
                     raise incomplete() from (error if time.monotonic() < deadline else None)
                 remaining = deadline - time.monotonic()

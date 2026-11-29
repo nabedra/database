@@ -173,7 +173,10 @@ async function waitForEmbeddings(
         )
       } catch (error) {
         if (!(error instanceof NabedraError)) throw error
-        throw incomplete(performance.now() / 1000 < deadline ? error : undefined)
+        if (!(error instanceof SearchUnavailableError || error instanceof StorageError)) {
+          throw incomplete(performance.now() / 1000 < deadline ? error : undefined)
+        }
+        pending = true
       }
       const remaining = deadline * 1000 - performance.now()
       if (remaining <= 0) throw incomplete()

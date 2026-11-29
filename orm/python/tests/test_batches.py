@@ -35,8 +35,12 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.close()
             return
-        body = json.dumps({'request_id': request['request_id'], 'data': data}).encode()
-        self.send_response(200)
+        if 'error' in data:
+            body = json.dumps({'request_id': request['request_id'], **data}).encode()
+            self.send_response(503)
+        else:
+            body = json.dumps({'request_id': request['request_id'], 'data': data}).encode()
+            self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -206,11 +210,12 @@ class BatchTests(unittest.TestCase):
     def test_vs13_wait_for_embedding_polls_only_this_calls_keys(self):
         table = self.embedded()()
         self.assertEqual(table.upsert_many([{'id': 9, 'note': 'unrelated'}]), 1)
-        self.server.statuses = [status(['vec']), status(failed=['vec'])]
+        unavailable = {'error': {'code': 'search_unavailable', 'message': 'leader changed', 'outcome': 'not_applied'}}
+        self.server.statuses = [unavailable, status(['vec']), status(failed=['vec'])]
         self.assertEqual(table.upsert_many([{'id': 1, 'note': 'a'}], wait_for_embedding=True), 1)
-        self.assertEqual(self.server.polls, [(2, {'table_id': TABLE_ID, 'keys': [1], 'columns': ['vec']})] * 2)
+        self.assertEqual(self.server.polls, [(2, {'table_id': TABLE_ID, 'keys': [1], 'columns': ['vec']})] * 3)
         self.assertEqual(table.upsert_many([], wait_for_embedding=True), 0)
-        self.assertEqual(len(self.server.polls), 2)
+        self.assertEqual(len(self.server.polls), 3)
 
     def test_vs13_wait_paginates_keys_after_all_write_chunks_apply(self):
         table = self.embedded()()
