@@ -62,9 +62,12 @@ impl Rotation {
     /// `v` must be finite with a length of at most 1e30; directions are. Panics unless `v` has
     /// `dim` values and `out` has `padded`.
     pub fn apply(&self, v: &[f32], out: &mut [f32]) {
+        self.apply_with_kernels(Kernels::detect(), v, out);
+    }
+
+    pub(super) fn apply_with_kernels(&self, kernels: Kernels, v: &[f32], out: &mut [f32]) {
         assert_eq!(v.len(), self.dim, "rotation input");
         assert_eq!(out.len(), self.padded, "rotation output");
-        let kernels = Kernels::detect();
         let blocks = self.padded / self.block;
         out[..self.dim].copy_from_slice(v);
         out[self.dim..].fill(0.0);

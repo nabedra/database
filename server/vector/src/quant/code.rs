@@ -15,7 +15,7 @@ const GOLDEN: u32 = 0x9e37_79b9;
 /// centroid.
 ///
 /// With `r = dir - centroid`, the 1-bit code is `x = sign(r)`, and the 5-bit code is the vector `y`
-/// of odd multiples of 1/2 up to 31/2 that points closest to `r` among the scales in [`CLIPS`]. As
+/// of odd multiples of 1/2 up to 31/2 that points closest to `r` among the scales tried. As
 /// in RaBitQ (arXiv 2405.12497) and its extension (2409.09913), `r . q` is estimated by
 /// `(|r|^2 / (x . r)) * (x . q)`. Under Haar rotations its error has mean 0 and a deviation of at
 /// most `|r| |q| sqrt(1 / a^2 - 1) / sqrt(d - 1)`, where `a` is the cosine between `x` and `r`; for
@@ -159,7 +159,7 @@ impl CodeBlock {
         &self.bits[i * words..][..words]
     }
 
-    fn ext(&self, i: usize) -> &[u8] {
+    pub(super) fn ext(&self, i: usize) -> &[u8] {
         let bytes = self.padded / 2;
         &self.ext[i * bytes..][..bytes]
     }
@@ -230,6 +230,30 @@ pub(super) fn best_scale(residual: &[f32], r2: f64) -> f32 {
     best_fit(residual, r2).0
 }
 
+/// Start at the Gaussian clip and follow the better neighbour while the fit improves.
+pub(super) fn search_clip(mut score: impl FnMut(usize) -> f64) -> (usize, f64) {
+    const START: usize = 7; // CLIPS[7] = 3.0
+    let middle = score(START);
+    let left = score(START - 1);
+    let right = score(START + 1);
+    let (mut i, mut best, step) = if left >= right {
+        (START - 1, left, -1)
+    } else {
+        (START + 1, right, 1)
+    };
+    if best <= middle {
+        return (START, middle);
+    }
+    while let Some(next) = i.checked_add_signed(step).filter(|&i| i < CLIPS.len()) {
+        let fit = score(next);
+        if fit <= best {
+            break;
+        }
+        (i, best) = (next, fit);
+    }
+    (i, best)
+}
+
 /// [`best_scale`] and its [`Fit`]. Scales are compared by [`quick_cosine2`], and only the winner
 /// gets the f64 sums that its codes keep.
 fn best_fit(residual: &[f32], r2: f64) -> (f32, Fit) {
@@ -238,12 +262,10 @@ fn best_fit(residual: &[f32], r2: f64) -> (f32, Fit) {
     let abs: Vec<f32> = residual.iter().map(|r| r.abs()).collect();
     // Scale 0, every level 0: the direction of the 1-bit code, `(sum |r|)^2 / (n r2)`.
     let mut best = (0.0, magnitudes * magnitudes / (residual.len() as f64 * r2));
-    for clip in CLIPS {
-        let scale = (16.0 / (clip * rms)) as f32;
-        let cosine2 = quick_cosine2(&abs, scale, magnitudes, r2);
-        if cosine2 > best.1 {
-            best = (scale, cosine2);
-        }
+    let scale = |i| (16.0 / (CLIPS[i] * rms)) as f32;
+    let (i, cosine2) = search_clip(|i| quick_cosine2(&abs, scale(i), magnitudes, r2));
+    if cosine2 > best.1 {
+        best = (scale(i), cosine2);
     }
     (best.0, Fit::new(residual, best.0))
 }
@@ -385,10 +407,18 @@ impl QueryCode {
     }
 
     pub(crate) fn append_scan(&self, block: &CodeBlock, out: &mut Vec<Estimate>) {
+        self.scan_with_kernels(Kernels::detect(), block, out);
+    }
+
+    pub(super) fn scan_with_kernels(
+        &self,
+        kernels: Kernels,
+        block: &CodeBlock,
+        out: &mut Vec<Estimate>,
+    ) {
         assert_eq!(self.padded, block.padded, "padded dimensions");
         const CHUNK: usize = 64;
         out.reserve(block.len());
-        let kernels = Kernels::detect();
         let d = self.padded as f32;
         let center = 7.5 * d;
         // The variance is `q2 * r2 (1 / a^2 - 1) / (d - 1) + scale1^2 * error4`, and the 1-bit code
@@ -420,10 +450,20 @@ impl QueryCode {
     /// [`QueryCode::refine`] of an entry whose extension [`CodeBlock::push_detached`] returned.
     /// Panics when there is no entry `i`, or on dimensions or an extension of another size.
     pub fn refine_with(&self, block: &CodeBlock, i: usize, ext: &[u8]) -> Estimate {
+        self.refine_with_kernels(Kernels::detect(), block, i, ext)
+    }
+
+    pub(super) fn refine_with_kernels(
+        &self,
+        kernels: Kernels,
+        block: &CodeBlock,
+        i: usize,
+        ext: &[u8],
+    ) -> Estimate {
         assert_eq!(self.padded, block.padded, "padded dimensions");
         assert_eq!(ext.len(), block.ext_bytes(), "extension bytes");
         let (f, r2, d) = (block.factors[i], block.r2[i], self.padded as f32);
-        let dot = Kernels::detect().code_dot(block.bits(i), ext, &self.levels);
+        let dot = kernels.code_dot(block.bits(i), ext, &self.levels);
         let dot = f.scale5 * self.step8 * (f64::from(dot) - self.center8) as f32;
         let var = self.q2 * f.var5 + (r2 + f.var5 * (d - 1.0)) * self.error8 / d;
         self.estimate(r2, dot, var)

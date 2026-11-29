@@ -147,6 +147,18 @@ fn rotation_checks_its_sizes() {
 /// Replicas on different CPUs hold the same codes and give the same estimates.
 #[test]
 fn estimates_are_the_same_bits_on_every_cpu() {
+    for kernels in Level::ALL.into_iter().filter_map(Kernels::at) {
+        let hash = estimate_hash(kernels);
+        assert_eq!(
+            hash,
+            0xb589_70cb_6c84_3dd5,
+            "{:?}: {hash:#x}",
+            kernels.level()
+        );
+    }
+}
+
+fn estimate_hash(kernels: Kernels) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for dim in [1, 64, 100, 768, 1088, 4096] {
         let mut rng = SplitMix64::new(dim as u64);
@@ -154,22 +166,24 @@ fn estimates_are_the_same_bits_on_every_cpu() {
         // Plain arithmetic: `ln` and `cos` are not the same on every platform.
         let mut draw = || -> Vec<f32> {
             let v: Vec<f32> = (0..dim).map(|_| uniform(&mut rng) as f32 - 0.5).collect();
-            rotated(&rotation, &unit(&v))
+            let mut out = vec![0.0; rotation.padded()];
+            rotation.apply_with_kernels(kernels, &unit(&v), &mut out);
+            out
         };
         let (centroid, query) = (draw(), draw());
         let mut block = CodeBlock::new(rotation.padded());
         (0..5).for_each(|_| block.push(&draw(), &centroid, 1.0));
         let code = QueryCode::new(&query, &centroid);
         let mut scanned = Vec::new();
-        code.scan(&block, &mut scanned);
+        code.scan_with_kernels(kernels, &block, &mut scanned);
         for (i, est) in scanned.into_iter().enumerate() {
-            let refined = code.refine(&block, i);
+            let refined = code.refine_with_kernels(kernels, &block, i, block.ext(i));
             for x in [est.cos, est.err, refined.cos, refined.err] {
                 hash = (hash ^ u64::from(x.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
     }
-    assert_eq!(hash, 0x8b53_6273_c5a8_0191, "{hash:#x}");
+    hash
 }
 
 /// Residuals as a rotation gives them, and with the shortest and with long tails: the chosen scale
@@ -192,6 +206,20 @@ fn extension_scale_is_close_to_the_best_one() {
         let best = fine.fold(1.0, f64::min);
         let got = loss(code::best_scale(&residual, r2));
         assert!(got <= 1.15 * best, "{name}: {got}, best {best}");
+    }
+}
+
+#[test]
+fn vs07_scale_search_visits_the_improving_side_once() {
+    for (peak, passes) in [(0, 9), (5, 5), (7, 3), (8, 4), (12, 7)] {
+        let mut visited = Vec::new();
+        let (best, _) = code::search_clip(|i| {
+            assert!(!visited.contains(&i), "clip {i} was already scored");
+            visited.push(i);
+            -(i.abs_diff(peak) as f64)
+        });
+        assert_eq!(best, peak);
+        assert_eq!(visited.len(), passes, "peak {peak}: {visited:?}");
     }
 }
 
