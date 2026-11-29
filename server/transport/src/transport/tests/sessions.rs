@@ -821,8 +821,13 @@ async fn vs11_search_feed_one_shot_preflight_uses_the_request_bound() {
             .await
             .unwrap()
             .unwrap();
-        let prefix =
-            session::parse_reply_prefix(&prefix, TrafficClass::SearchFeed, &common.config).unwrap();
+        let prefix = session::parse_reply_prefix(
+            &prefix,
+            TrafficClass::SearchFeed,
+            &common.config,
+            usize::MAX,
+        )
+        .unwrap();
         assert_eq!(prefix.nonce, *nonce.as_bytes());
         assert_eq!(prefix.status, u8::from(len > limit));
         if len > limit {
@@ -835,6 +840,178 @@ async fn vs11_search_feed_one_shot_preflight_uses_the_request_bound() {
     }
     assert_eq!(fixture.endpoint.handled.load(Ordering::Acquire), 1);
     fixture.stop().await;
+}
+
+struct SearchSections {
+    request_lengths: [u64; MAX_SECTIONS],
+    decode_bytes: usize,
+    reply_sections: Option<[Option<ChargedBytes>; MAX_SECTIONS]>,
+}
+
+impl Endpoint for SearchSections {
+    fn preflight<'a>(
+        &'a self,
+        session: &'a AuthenticatedSession,
+        _header: &'a [u8],
+    ) -> EndpointFuture<'a, ReceivePlan> {
+        Box::pin(async move {
+            Ok(ReceivePlan {
+                class: traffic(session.group(), session.purpose())?,
+                section_lengths: self.request_lengths,
+                decode_budget_bytes: self.decode_bytes,
+            })
+        })
+    }
+
+    fn handle<'a>(
+        &'a self,
+        _session: AuthenticatedSession,
+        header: ChargedBytes,
+        sections: ChargedSections,
+    ) -> EndpointFuture<'a, ChargedReply> {
+        Box::pin(async move {
+            assert_eq!(sections.scratch.bytes(), self.decode_bytes);
+            Ok(ChargedReply {
+                header,
+                sections: self.reply_sections.clone().unwrap_or(sections.sections),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn vs17_search_embed_default_transport_carries_large_sections_and_decode() {
+    for release in [Release::Current, Release::OneShotOnly] {
+        let (fixture, _) = Fixture::start(
+            release,
+            Release::Current,
+            TransportConfig::default(),
+            TransportConfig::default(),
+            false,
+        )
+        .await;
+        let group = &fixture.data_group;
+        let section = 2 << 20;
+        let decode_bytes = 8 << 20;
+        fixture
+            .receiver
+            .registry
+            .reserve(group.clone())
+            .unwrap()
+            .bind(
+                Purpose::SearchEmbed,
+                Arc::new(SearchSections {
+                    request_lengths: [section as u64, section as u64, 0],
+                    decode_bytes,
+                    reply_sections: None,
+                }),
+            )
+            .unwrap();
+        let shared = &fixture.caller_transport.common.shared;
+        let header = shared.copy_bytes_in(ByteClass::Data, b"null").unwrap();
+        let body = shared
+            .allocate_bytes(ByteClass::Data, section)
+            .unwrap()
+            .freeze();
+        let reply = fixture
+            .client
+            .request_classified(
+                group,
+                fixture.target.worker_id,
+                Purpose::SearchEmbed,
+                header,
+                [Some(body.clone()), Some(body), None],
+                decode_bytes,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.decode_reserved_bytes(), decode_bytes);
+        for part in &reply.sections[..2] {
+            assert_eq!(part.as_ref().unwrap().len(), section);
+        }
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn vs17_search_query_reply_bound_precedes_payload_allocation() {
+    for release in [Release::Current, Release::OneShotOnly] {
+        let (fixture, _) = Fixture::start(
+            release,
+            Release::Current,
+            TransportConfig::default(),
+            TransportConfig::default(),
+            false,
+        )
+        .await;
+        let group = GroupIdentity {
+            kind: GroupKind::Control,
+            group_id: nabedra_rt::ids::uuid_v4(),
+            ..fixture.group.clone()
+        };
+        let section = 4 << 10;
+        let remote = fixture
+            .receiver
+            .common
+            .shared
+            .allocate_bytes(ByteClass::Data, section)
+            .unwrap()
+            .freeze();
+        fixture
+            .receiver
+            .registry
+            .reserve(group.clone())
+            .unwrap()
+            .bind(
+                Purpose::SearchQuery,
+                Arc::new(SearchSections {
+                    request_lengths: [0; MAX_SECTIONS],
+                    decode_bytes: 0,
+                    reply_sections: Some([Some(remote.clone()), Some(remote), None]),
+                }),
+            )
+            .unwrap();
+
+        let shared = &fixture.caller_transport.common.shared;
+        let config = SharedResourceConfig::default();
+        let available = config.control_bytes
+            - config.progress_bytes
+            - shared.buffer_bytes_used(ByteClass::Data);
+        let hold = shared
+            .reserve_bytes_in(ByteClass::Data, available - 1024)
+            .unwrap();
+        // The caller can fit the reply prologue but cannot charge either section.
+        assert!(shared.reserve_bytes_in(ByteClass::Data, section).is_err());
+        let send = |limit| {
+            let header = shared.copy_bytes_in(ByteClass::Data, b"null").unwrap();
+            fixture.client.request_bounded(
+                &group,
+                fixture.target.worker_id,
+                Purpose::SearchQuery,
+                header,
+                [None, None, None],
+                0,
+                limit,
+            )
+        };
+        let refused = send(2 * section - 1).await;
+        assert!(matches!(
+            refused,
+            Err(RequestError::Protocol(error))
+                if error.code == ErrorCode::LimitExceeded
+                    && error.outcome == Outcome::Unknown
+                    && error.message == "worker reply exceeds the call's payload limit"
+        ));
+        drop(hold);
+        let reply = send(2 * section).await.unwrap();
+        for part in &reply.sections[..2] {
+            assert_eq!(part.as_ref().unwrap().len(), section);
+        }
+        if release == Release::Current {
+            assert_eq!(fixture.client.connections_for_test(), 1);
+        }
+        fixture.stop().await;
+    }
 }
 
 /// The ALPN that IDXGC1 builds offered for index reclamation frames. CAP1

@@ -284,6 +284,7 @@ pub(super) fn parse_reply_prefix(
     prefix: &[u8; REPLY_PREFIX_BYTES],
     class: TrafficClass,
     config: &TransportConfig,
+    max_reply_bytes: usize,
 ) -> Result<ReplyPrefix, ProtocolError> {
     if &prefix[..8] != MAGIC || prefix[24] > 1 {
         return Err(malformed("invalid worker response context"));
@@ -309,6 +310,14 @@ pub(super) fn parse_reply_prefix(
             decode_budget_bytes: 0,
         },
     )?;
+    // The lane validation has already checked the sum for overflow.
+    if max_reply_bytes != usize::MAX && lengths.iter().sum::<u64>() > max_reply_bytes as u64 {
+        return Err(ProtocolError::new(
+            ErrorCode::LimitExceeded,
+            "worker reply exceeds the call's payload limit",
+            Outcome::Unknown,
+        ));
+    }
     Ok(ReplyPrefix {
         status: prefix[24],
         nonce: prefix[8..24].try_into().expect("fixed nonce"),
@@ -544,7 +553,12 @@ type SessionMap<K, V> = HashMap<K, V>;
 
 struct Waiters {
     closed: bool,
-    streams: SessionMap<u64, oneshot::Sender<Result<RawReply, RequestError>>>,
+    streams: SessionMap<u64, ReplyWaiter>,
+}
+
+struct ReplyWaiter {
+    sender: oneshot::Sender<Result<RawReply, RequestError>>,
+    max_reply_bytes: usize,
 }
 
 struct ClientSession {
@@ -720,14 +734,14 @@ impl ClientSession {
             std::mem::take(&mut waiters.streams)
         };
         for waiter in streams.into_values() {
-            let _ = waiter.send(Err(RequestError::Unreachable));
+            let _ = waiter.sender.send(Err(RequestError::Unreachable));
         }
         self.closed.send_replace(true);
         if let Some(reader) = lock(&self.reader).take() {
             reader.abort();
         }
     }
-    fn waiter(&self, stream_id: u64) -> Option<oneshot::Sender<Result<RawReply, RequestError>>> {
+    fn waiter(&self, stream_id: u64) -> Option<ReplyWaiter> {
         lock(&self.waiters).streams.remove(&stream_id)
     }
     async fn call(
@@ -735,6 +749,7 @@ impl ClientSession {
         hello: &[u8; PROLOGUE_BYTES],
         header: &ChargedBytes,
         sections: &[Option<ChargedBytes>; MAX_SECTIONS],
+        max_reply_bytes: usize,
         deadline: Instant,
         phase: &mut RaftTransportPhase,
     ) -> Result<RawReply, CallError> {
@@ -756,7 +771,13 @@ impl ClientSession {
             if waiters.closed {
                 return Err(CallError::NotSent);
             }
-            waiters.streams.insert(stream_id, reply);
+            waiters.streams.insert(
+                stream_id,
+                ReplyWaiter {
+                    sender: reply,
+                    max_reply_bytes,
+                },
+            );
         }
         let mut guard = StreamGuard {
             session: self,
@@ -940,9 +961,18 @@ async fn read_replies(
         let waiter = session.waiter(frame.stream_id);
         match frame.flags {
             REPLY => {
+                // A canceled or unknown stream has no budget for sections.
+                let max_reply_bytes = waiter.as_ref().map_or(0, |w| w.max_reply_bytes);
                 let read = timeout(
                     config.deadline,
-                    read_reply(&mut stream, frame.len as usize, class, &config, &shared),
+                    read_reply(
+                        &mut stream,
+                        frame.len as usize,
+                        class,
+                        &config,
+                        &shared,
+                        max_reply_bytes,
+                    ),
                 )
                 .await;
                 match read {
@@ -951,12 +981,12 @@ async fn read_replies(
                             reply.received = received;
                         }
                         if let Some(waiter) = waiter {
-                            let _ = waiter.send(result);
+                            let _ = waiter.sender.send(result);
                         }
                     }
                     _ => {
                         if let Some(waiter) = waiter {
-                            let _ = waiter.send(Err(RequestError::Unreachable));
+                            let _ = waiter.sender.send(Err(RequestError::Unreachable));
                         }
                         return;
                     }
@@ -964,14 +994,14 @@ async fn read_replies(
             }
             CANCEL if frame.len == 0 => {
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(Err(RequestError::Unreachable));
+                    let _ = waiter.sender.send(Err(RequestError::Unreachable));
                 }
             }
             // Liveness only: the bytes were already counted.
             PONG if frame.len == 0 && frame.stream_id == 0 => {}
             _ => {
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(Err(RequestError::Unreachable));
+                    let _ = waiter.sender.send(Err(RequestError::Unreachable));
                 }
                 return;
             }
@@ -987,6 +1017,7 @@ async fn read_reply(
     class: TrafficClass,
     config: &TransportConfig,
     shared: &WorkerMemory,
+    max_reply_bytes: usize,
 ) -> io::Result<Result<RawReply, RequestError>> {
     if len < REPLY_PREFIX_BYTES {
         return Err(framing());
@@ -994,7 +1025,7 @@ async fn read_reply(
     let mut prefix = [0; REPLY_PREFIX_BYTES];
     stream.read_exact(&mut prefix).await?;
     let mut rest = len - REPLY_PREFIX_BYTES;
-    let prefix = match parse_reply_prefix(&prefix, class, config) {
+    let prefix = match parse_reply_prefix(&prefix, class, config, max_reply_bytes) {
         Ok(prefix) => prefix,
         Err(error) => {
             drain(stream, rest).await?;
@@ -1226,6 +1257,7 @@ impl PeerSessions {
         hello: &[u8; PROLOGUE_BYTES],
         header: ChargedBytes,
         sections: [Option<ChargedBytes>; MAX_SECTIONS],
+        max_reply_bytes: usize,
         deadline: Instant,
         mut probe_resolving: Option<&mut bool>,
         phase: &mut RaftTransportPhase,
@@ -1244,11 +1276,21 @@ impl PeerSessions {
             {
                 Route::Session(session) => session,
                 Route::OneShot(stream) => {
-                    return one_shot(*stream, hello, header, sections, class, common, phase).await;
+                    return one_shot(
+                        *stream,
+                        hello,
+                        header,
+                        sections,
+                        class,
+                        common,
+                        max_reply_bytes,
+                        phase,
+                    )
+                    .await;
                 }
             };
             match session
-                .call(hello, &header, &sections, deadline, phase)
+                .call(hello, &header, &sections, max_reply_bytes, deadline, phase)
                 .await
             {
                 Ok(reply) => return Ok(reply),
@@ -1319,6 +1361,7 @@ async fn connect(
 }
 
 /// The `NABOTP01` exchange for a peer that negotiated the one-shot protocol.
+#[allow(clippy::too_many_arguments)]
 async fn one_shot(
     mut stream: ClientStream,
     hello: &[u8; PROLOGUE_BYTES],
@@ -1326,6 +1369,7 @@ async fn one_shot(
     sections: [Option<ChargedBytes>; MAX_SECTIONS],
     class: TrafficClass,
     common: &Common,
+    max_reply_bytes: usize,
     phase: &mut RaftTransportPhase,
 ) -> Result<RawReply, RequestError> {
     *phase = RaftTransportPhase::SendRequest;
@@ -1358,7 +1402,7 @@ async fn one_shot(
         .read_exact(&mut prefix)
         .await
         .map_err(|_| RequestError::Unreachable)?;
-    let prefix = parse_reply_prefix(&prefix, class, &common.config)?;
+    let prefix = parse_reply_prefix(&prefix, class, &common.config, max_reply_bytes)?;
     let byte_class = class.byte_class();
     let mut response_header = common
         .shared

@@ -267,7 +267,8 @@ impl Default for TransportConfig {
                 SEARCH_FEED_REQUEST_BYTES,
                 // A query carries its probe vectors in section 1.
                 4 << 20,
-                1 << 20,
+                // Embedding leases and results carry near-limit rows and keys.
+                4 << 20,
             ],
             decode_bytes: [
                 512 << 10,
@@ -287,7 +288,7 @@ impl Default for TransportConfig {
                 RAFT_PROGRESS_DECODE_BYTES,
                 1 << 20,
                 8 << 20,
-                2 << 20,
+                8 << 20,
             ],
             deadline: Duration::from_secs(30),
             session_slots: [256; CLASSES],
@@ -775,6 +776,21 @@ pub struct WorkerTransport {
 #[derive(Clone)]
 pub struct WorkerClient {
     common: Arc<Common>,
+}
+
+#[derive(Clone, Copy)]
+struct ReplyLimits {
+    decode_bytes: usize,
+    payload_bytes: usize,
+}
+
+impl ReplyLimits {
+    fn for_class(decode_bytes: usize) -> Self {
+        Self {
+            decode_bytes,
+            payload_bytes: usize::MAX,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1265,7 +1281,7 @@ impl WorkerClient {
             (purpose, None),
             header,
             sections,
-            response_decode_bytes,
+            ReplyLimits::for_class(response_decode_bytes),
             None,
         )
         .await
@@ -1287,7 +1303,34 @@ impl WorkerClient {
             (purpose, None),
             header,
             sections,
-            response_decode_bytes,
+            ReplyLimits::for_class(response_decode_bytes),
+            None,
+        )
+        .await
+    }
+    /// Cap the sum of the encoded reply sections before allocating their
+    /// buffers. The lane's own transport limits also apply.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_bounded(
+        &self,
+        group: &GroupIdentity,
+        target: impl Into<RequestTarget>,
+        purpose: Purpose,
+        header: ChargedBytes,
+        sections: [Option<ChargedBytes>; MAX_SECTIONS],
+        response_decode_bytes: usize,
+        max_reply_bytes: usize,
+    ) -> Result<ReceivedReply, RequestError> {
+        self.request_with_timeout(
+            group,
+            target.into(),
+            (purpose, None),
+            header,
+            sections,
+            ReplyLimits {
+                decode_bytes: response_decode_bytes,
+                payload_bytes: max_reply_bytes,
+            },
             None,
         )
         .await
@@ -1426,7 +1469,7 @@ impl WorkerClient {
             (purpose, None),
             header,
             sections,
-            response_decode_bytes,
+            ReplyLimits::for_class(response_decode_bytes),
             Some(reservation.slot),
         )
         .await
@@ -1445,7 +1488,7 @@ impl WorkerClient {
             (Purpose::QueueControl, Some(Duration::from_millis(750))),
             header,
             [None, None, None],
-            response_decode_bytes,
+            ReplyLimits::for_class(response_decode_bytes),
             None,
         )
         .await
@@ -1458,7 +1501,7 @@ impl WorkerClient {
         (purpose, probe_timeout): (Purpose, Option<Duration>),
         header: ChargedBytes,
         sections: [Option<ChargedBytes>; MAX_SECTIONS],
-        response_decode_bytes: usize,
+        reply_limits: ReplyLimits,
         reserved: Option<OutgoingSlot>,
     ) -> Result<ReceivedReply, RequestError> {
         group
@@ -1479,7 +1522,7 @@ impl WorkerClient {
                 (purpose, class),
                 header,
                 sections,
-                response_decode_bytes,
+                reply_limits,
                 probe_timeout.map(|_| &mut resolving),
             ),
         )
@@ -1534,7 +1577,7 @@ impl WorkerClient {
                 (purpose, class),
                 header,
                 [None, None, None],
-                response_decode_bytes,
+                ReplyLimits::for_class(response_decode_bytes),
                 None,
             ),
         )
@@ -1609,7 +1652,7 @@ impl WorkerClient {
         (purpose, class): (Purpose, TrafficClass),
         header: ChargedBytes,
         sections: [Option<ChargedBytes>; MAX_SECTIONS],
-        response_decode_bytes: usize,
+        reply_limits: ReplyLimits,
         mut probe_resolving: Option<&mut bool>,
     ) -> Result<ReceivedReply, RequestError> {
         let mut trace = RaftTransportTrace {
@@ -1656,6 +1699,7 @@ impl WorkerClient {
                 &hello.encode(),
                 header,
                 sections,
+                reply_limits.payload_bytes,
                 deadline,
                 probe_resolving.take(),
                 &mut trace.phase,
@@ -1666,7 +1710,7 @@ impl WorkerClient {
                 _ => error,
             })?;
         let reply = self
-            .finish(raw, nonce, class, response_decode_bytes)
+            .finish(raw, nonce, class, reply_limits.decode_bytes)
             .map_err(sent_request_failed)?;
         trace.phase = RaftTransportPhase::Complete;
         match reply {
