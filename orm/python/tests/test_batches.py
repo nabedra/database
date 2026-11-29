@@ -221,6 +221,18 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(str(error), '1 rows were applied and their embeddings can still be pending')
             self.assertEqual(type(error.__cause__), cause or type(None))
 
+    def test_vs60_delete_many_refuses_one_string_key_as_its_iterable(self):
+        # A str is iterable: delete_many('doc7') would delete the keys 'd', 'o', 'c' and '7'.
+        # contains_any refuses a bare string for the same reason.
+        self.server.descriptor = {'id': TABLE_ID, 'name': 'users', 'schema': {'id': 'utf8', 'note': 'utf8'},
+                                  'key': 'id', 'format': 'parquet'}
+        with self.assertRaisesRegex(ValidationError, '^Keys must be an iterable of keys, not one string$'):
+            self.table().delete_many('doc7')
+        self.assertEqual(self.server.chunks, [])
+        # A list of one string is one key.
+        self.assertEqual(self.table().delete_many(['doc7']), 1)
+        self.assertEqual([items for _, items, _ in self.server.chunks], [['doc7']])
+
 
 if __name__ == '__main__':
     unittest.main()

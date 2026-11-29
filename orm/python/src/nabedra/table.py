@@ -216,6 +216,10 @@ class Table:
 
     def delete_many(self, keys: Iterable[Key]) -> int:
         """Delete keys in bounded requests. A missing key counts as applied."""
+        if isinstance(keys, str):
+            # A str is iterable: it would delete one key per character.
+            raise ValidationError('Keys must be an iterable of keys, not one string')
+
         def check(key: Key) -> tuple[Key, object]:
             checked = validate_key(key, self._layout.schema, self.key)
             return checked, checked

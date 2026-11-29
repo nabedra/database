@@ -13,6 +13,9 @@ use crate::oltp::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod read_vectors;
+pub(super) use read_vectors::ReadVectors;
+
 pub(super) const VECTOR: u8 = b'x';
 /// Vectors and search instructions of an open transaction: `'y' ‖ txn ‖
 /// ordinal`, then the column. Nothing but Resolve removes them.

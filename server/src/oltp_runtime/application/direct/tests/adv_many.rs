@@ -226,6 +226,7 @@ async fn adv_vec_g11_a_vector_row_above_the_entry_limit_is_settled_and_queued_al
     }))
     .unwrap();
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: table,
         schema_epoch: 1,
         indexes: Vec::new(),
@@ -304,6 +305,7 @@ async fn adv_oltp_g04_a_queue_that_refuses_a_resent_row_does_not_prove_it_was_no
     let mut wide = descriptor(cluster.table);
     wide.schema.insert("value".to_string(), ColumnType::Utf8);
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: wide,
         schema_epoch: 1,
         indexes: Vec::new(),
@@ -489,6 +491,7 @@ async fn vector_gateway() -> (Cluster, usize, Arc<DirectGateway>, Arc<InProcess>
     }))
     .unwrap();
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: table,
         schema_epoch: 1,
         indexes: Vec::new(),

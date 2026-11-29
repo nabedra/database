@@ -1,0 +1,14 @@
+id = "VEC-BUG-direct-entry-vector-overcharge"
+title = "Decoding a binary direct entry charges the raw vector section four times"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G11", "OLTP-G09"]
+scenarios = ["VS17", "M01"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/oltp-replication/src/oltp_replication/entry/wire/tests.rs::vs17_direct_entry_reserves_one_copy_of_the_vector_bytes"
+seed = "unknown"
+why_not_caught = "The wire round-trip checked large vectors and a small decode limit without measuring the reservation for the retained bytes."
+invariant_added = "Adding a 1 MiB vector increases the working reservation by exactly 1 MiB. Dropping the decoded entry releases the reservation."
+fix_commits = ["206f09121368909611d4ac8c6b4aecf06b7b4820"]
+revert_patch_ok = false

@@ -246,6 +246,7 @@ async fn vs15_a_lost_reply_is_resent_and_never_reported_as_not_applied() {
         let mut changed = descriptor(table);
         changed.schema.insert("value".to_string(), ColumnType::Utf8);
         schema.insert(DirectTable {
+            search: None,
             descriptor: changed,
             schema_epoch: 1,
             indexes: Vec::new(),
@@ -377,6 +378,7 @@ async fn vs15_a_row_that_cannot_run_directly_is_settled_and_queued_alone() {
     let mut wide = descriptor(cluster.table);
     wide.schema.insert("value".to_string(), ColumnType::Utf8);
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: wide,
         schema_epoch: 1,
         indexes: Vec::new(),

@@ -32,6 +32,7 @@ pub mod archive;
 pub mod consensus;
 #[doc(hidden)]
 pub mod direct;
+mod direct_entry;
 #[doc(hidden)]
 pub mod embed;
 #[doc(hidden)]
@@ -368,6 +369,8 @@ enum ReadReply<'a> {
     Value {
         version: Option<CommitTs>,
         value: Option<&'a RawValue>,
+        #[serde(skip_serializing_if = "row::ReadVectors::is_empty")]
+        vectors: row::ReadVectors,
     },
     Blocked {
         txn: TxnId,
@@ -485,7 +488,7 @@ impl ParticipantMachine {
     ) -> Result<ChargedBytes, ProtocolError> {
         self.observe_snapshot(read_ts).await?;
         let group = self.store.identity().clone();
-        self.store
+        let result = self.store
             .read(
                 TransactionBudget {
                     scratch_bytes: 32 << 20,
@@ -536,6 +539,7 @@ impl ParticipantMachine {
                             return view.encode(&ReadReply::Value {
                                 version: None,
                                 value: None,
+                                vectors: row::ReadVectors::default(),
                             });
                         };
                         if record.key().len() != buffer.len() {
@@ -551,14 +555,17 @@ impl ParticipantMachine {
                             return Err(recovery_unknown());
                         }
                         let value = row::Version::decode(record.value())?;
+                        let vectors = row::ReadVectors::load(view, &buffer[1..end], &value)?;
                         view.encode(&ReadReply::Value {
                             version: Some(version),
                             value: value.value,
+                            vectors,
                         })
                     })
                 },
             )
-            .await
+            .await;
+        self.note_damage(result).await
     }
 }
 
@@ -1884,6 +1891,26 @@ impl ParticipantCommand {
 }
 
 impl OwnedPayload for ParticipantCommand {
+    fn has_binary_section(&self) -> bool {
+        direct_entry::required(self)
+    }
+    fn binary_len(&self) -> Result<usize, ProtocolError> {
+        direct_entry::command_len(self)
+    }
+    fn encode_binary(&self, out: &mut [u8]) -> Result<(), ProtocolError> {
+        direct_entry::encode(self, out)
+    }
+    fn binary_decode_budget(input: &[u8]) -> Result<usize, ProtocolError> {
+        direct_entry::decode_budget(input)
+    }
+    fn decode_binary(
+        input: &[u8],
+        owner: Arc<crate::oltp::pool::ScratchLease>,
+    ) -> Result<OwnedCommand<Self>, ProtocolError> {
+        direct_entry::decode(input, owner)
+    }
+
+
     fn heap_bytes(&self) -> Result<usize, ProtocolError> {
         let mut bytes = 0usize;
         let mut add = |n: usize| -> Result<(), ProtocolError> {

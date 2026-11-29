@@ -1,0 +1,14 @@
+id = "sdk-delete-many-string"
+title = "Both SDKs delete each character of a string passed as delete_many's keys"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G09", "VEC-G12"]
+scenarios = ["VS18", "VS17"]
+found_by = "review"
+found_date = "2026-11-27"
+lowest_regression = "orm/python/tests/test_batches.py::BatchTests::test_vs60_delete_many_refuses_one_string_key_as_its_iterable"
+seed = "unknown"
+why_not_caught = "The batch tests pass lists, ranges and generators of keys only, on an int64 key; contains_any refuses a bare string but delete_many does not."
+invariant_added = "delete_many and deleteMany refuse a str or string as their keys with ValidationError before any request. The Python and TypeScript (orm/typescript/tests/batches.test.mjs, VS60) regressions are skipped and fail today."
+fix_commits = ["826dba44804c3b963c7f90e74db4fe082c9ba2ec"]
+revert_patch_ok = true

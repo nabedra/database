@@ -33,6 +33,7 @@ mod batcher;
 mod executor;
 mod latches;
 mod schema;
+mod search_write;
 mod stats;
 #[cfg(test)]
 mod tests;

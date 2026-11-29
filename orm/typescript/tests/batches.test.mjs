@@ -208,6 +208,19 @@ test("VS15 duplicate delete keys stop at the chunk boundary", async (t) => {
   assert.ok(error.cause instanceof ValidationError)
 })
 
+// A string is iterable: deleteMany("doc7") would delete the keys "d", "o", "c" and "7".
+test("VS60 deleteMany refuses one string key as its iterable", async (t) => {
+  const server = await setUp(t)
+  server.descriptor.schema.id = "utf8"
+  const table = await server.table()
+  await assert.rejects(table.deleteMany("doc7"), ValidationError)
+  await assert.rejects(table.deleteMany("doc7"), { message: "Keys must be an iterable of keys, not one string" })
+  assert.deepEqual(server.sizes(), [])
+  // An array of one string is one key.
+  assert.equal(await table.deleteMany(["doc7"]), 1)
+  assert.deepEqual(server.sizes(), [1])
+})
+
 function embedded(server) {
   server.descriptor.schema.vec = { type: "vector", dim: 2 }
   server.descriptor.embed = { vec: { source: "note", model: "m" } }

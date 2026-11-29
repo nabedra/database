@@ -1,0 +1,14 @@
+id = "VEC-BUG-direct-get-vector-unbudgeted"
+title = "Direct get reassembles stored vectors without a working-memory reservation"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G11", "OLTP-G09"]
+scenarios = ["VS17", "M01", "D12"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/src/oltp_runtime/direct/tests/search_range/x2.rs::vs17_direct_get_reserves_memory_for_vector_reassembly"
+seed = "unknown"
+why_not_caught = "The direct get fixture checked the returned vectors on a worker with enough memory. Admission charged the small request body."
+invariant_added = "Direct get reserves vector reassembly and serialization memory before decoding the row. A get outside that budget returns an overload and releases its admission charge."
+fix_commits = ["e3180cbbf89d7e56080a371118ef48c025154148"]
+revert_patch_ok = false

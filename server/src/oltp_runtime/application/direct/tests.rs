@@ -233,6 +233,7 @@ impl Cluster {
         ));
         let schema = Arc::new(StaticSchema::default());
         schema.insert(DirectTable {
+            search: None,
             descriptor: descriptor(table),
             schema_epoch: 1,
             indexes: Vec::new(),
@@ -1393,6 +1394,7 @@ async fn d02_q05_rv_final_l2_uncertain_resend_never_reports_a_definite_failure()
         let mut changed = descriptor(table);
         changed.schema.insert("value".to_string(), ColumnType::Utf8);
         schema.insert(DirectTable {
+            search: None,
             descriptor: changed,
             schema_epoch: 1,
             indexes: Vec::new(),

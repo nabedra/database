@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     oltp::{
-        mvcc::{MAX_FIXED_COMMAND_BYTES, json_decode_budget},
+        mvcc::MAX_FIXED_COMMAND_BYTES,
         pool::{ByteClass, ExecutionClass, GroupStore, TransactionBudget, Transition},
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
@@ -574,9 +574,7 @@ impl<C: TypedConfig> TypedLogStore<C> {
                             Ok(Some(Probe {
                                 id,
                                 wire_bytes: bytes.len(),
-                                decode_bytes: json_decode_budget(bytes)?
-                                    .checked_add(4096)
-                                    .ok_or_else(|| protocol("decode overflow"))?,
+                                decode_bytes: OwnedRaftEntry::<C::Command>::wire_decode_budget(bytes)?,
                                 digest: Digest::from_bytes(Sha256::digest(bytes).into()),
                             }))
                         })?
@@ -619,11 +617,7 @@ impl<C: TypedConfig> TypedLogStore<C> {
                         {
                             return Err(changed());
                         }
-                        OwnedCommand::<OwnedRaftEntry<C::Command>>::decode_with_owner(
-                            &bytes,
-                            owner.clone(),
-                            owner.bytes(),
-                        )
+                        OwnedRaftEntry::<C::Command>::decode_reserved(&bytes, owner)
                     },
                 )
                 .await;
@@ -1182,28 +1176,9 @@ impl<C: TypedConfig> RaftLogStorage<C> for TypedLogStore<C> {
                     request,
                     estimate,
                     move || {
-                        struct Counter(usize);
-                        impl io::Write for Counter {
-                            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                                self.0 = self
-                                    .0
-                                    .checked_add(bytes.len())
-                                    .filter(|n| *n <= MAX_FIXED_COMMAND_BYTES)
-                                    .ok_or_else(|| invalid("oversized Raft append entry"))?;
-                                Ok(bytes.len())
-                            }
-                            fn flush(&mut self) -> io::Result<()> {
-                                Ok(())
-                            }
-                        }
-                        let mut sizes = Vec::with_capacity(batch.len());
-                        for entry in batch.iter() {
-                            let mut counter = Counter(0);
-                            serde_json::to_writer(&mut counter, entry)
-                                .map_err(|_| protocol("oversized or invalid Raft append entry"))?;
-                            sizes.push(counter.0);
-                        }
-                        Ok((batch, sizes))
+                        let sizes = batch.iter().map(OwnedRaftEntry::wire_len)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok((batch, Arc::new(sizes)))
                     },
                 )
                 .await
@@ -1230,6 +1205,7 @@ impl<C: TypedConfig> RaftLogStorage<C> for TypedLogStore<C> {
                     retry
                         .retry(RaftWrite::Append, || {
                             let batch = batch.clone();
+                            let sizes = sizes.clone();
                             let chunk = chunk.clone();
                             #[cfg(test)]
                             let append_hook = append_hook.clone();
@@ -1244,14 +1220,22 @@ impl<C: TypedConfig> RaftLogStorage<C> for TypedLogStore<C> {
                                     if let Some(hook) = append_hook {
                                         hook();
                                     }
-                                    for entry in &batch[chunk] {
+                                    for (entry, size) in batch[chunk.clone()].iter().zip(&sizes[chunk]) {
                                         entry.ensure_charged()?;
                                         let index = entry.index();
-                                        let bytes = tx.encode_value(&entry)?;
-                                        let id = tx.encode_value(&entry.log_id)?;
+                                        let key = index_key(ENTRY, index);
                                         // The entry body lives once, in the journal; the
                                         // LSM keeps a 32-byte locator (NS7).
-                                        tx.put_journal(&index_key(ENTRY, index), bytes.as_slice())?;
+                                        if let Some(command) = entry.binary_payload()? {
+                                            tx.with_scratch_buffer(*size, |tx, bytes| {
+                                                entry.encode_binary_payload(command, bytes)?;
+                                                tx.put_journal(&key, bytes)
+                                            })?;
+                                        } else {
+                                            let bytes = tx.encode_value(entry)?;
+                                            tx.put_journal(&key, bytes.as_slice())?;
+                                        }
+                                        let id = tx.encode_value(&entry.log_id)?;
                                         tx.put(&index_key(ID, index), id.as_slice())?;
                                         tx.put(TAIL, id.as_slice())?;
                                     }

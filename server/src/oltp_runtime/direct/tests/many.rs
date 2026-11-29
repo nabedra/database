@@ -188,6 +188,7 @@ async fn vs20_a_leader_serves_no_vector_table_before_the_feature_is_enabled() {
     let mut table = descriptor(cluster.table);
     table.schema.insert("v".to_string(), ColumnType::Vector(1));
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: table,
         schema_epoch: 1,
         lifecycle_id: cluster.table,

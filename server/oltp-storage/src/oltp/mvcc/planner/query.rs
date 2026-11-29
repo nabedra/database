@@ -328,7 +328,7 @@ impl NativePlanner {
                 let participant = self.resolver.participant(&group).await?;
                 state.visited_shards = 1;
                 let (_, row) = self
-                    .row_on(pin, table.descriptor.id, &key, &participant)
+                    .visible_row_on(pin, table.clone(), &key, &participant)
                     .await?;
                 if let Some(row) = row {
                     state = self
@@ -523,7 +523,12 @@ impl NativePlanner {
                         return Err(not_found().into());
                     };
                     let (version, base) = self
-                        .row_on(&input.pin, input.table_id, primary_key, &page.participant)
+                        .visible_row_on(
+                            &input.pin,
+                            state.order.table.clone(),
+                            primary_key,
+                            &page.participant,
+                        )
                         .await?;
                     if version != payload.base_version.or(record.version) {
                         return Err(failure(
@@ -535,7 +540,13 @@ impl NativePlanner {
                     RowView::Base(base.ok_or_else(not_found)?)
                 }
             } else {
-                RowView::Base(decode_canonical(self.catalog.resources(), value.clone()).await?)
+                RowView::Base(super::search_read::decode_scanned_row(
+                    self.catalog.resources(),
+                    value.clone(),
+                    record.vectors.clone(),
+                    state.order.table.clone(),
+                )
+                .await?)
             };
             state = self.accept_row(state, row, owner.clone()).await?;
             if state.count
@@ -601,7 +612,7 @@ impl NativePlanner {
                     protocol::validate_row(
                         &row,
                         &state.order.table.descriptor,
-                        protocol::RowMode::Complete,
+                        protocol::RowMode::Stored,
                     )?;
                 }
                 if query_semantics::matches_filter(&state.order.query, &row) {

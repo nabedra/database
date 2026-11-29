@@ -1,13 +1,14 @@
 //! C1/C2 integration (review-C2 (3) and (5), test-C1 "C2 integration seams"):
 //! a table with a vector column on a real lone runtime, whose Data group took
 //! its search columns, through the queued path, a native backup and a restore.
-//! Control does not send `SearchFence` yet (task J), so the tests propose it
-//! on the group as the DDL coordinator will.
+//! Table creation fences the source range. The tests also propose fences
+//! to exercise interrupted DDL and the first fence on a restored range.
 use super::*;
 use crate::oltp::{
     mvcc::{
         store::{
             ParticipantCommand, ParticipantReply,
+            row::RowImage,
             search::{SearchFence, SearchReply, SearchSchema, VectorName},
         },
         vector::{SearchColumn, VectorKind},
@@ -54,8 +55,13 @@ fn dense(dim: u32) -> SearchColumn {
 struct Archived {
     group: GroupIdentity,
     search: Option<SearchSchema>,
-    /// Each row image's key and value, in archive order.
-    images: Vec<(String, Option<String>)>,
+    images: Vec<ArchivedImage>,
+}
+#[derive(Debug, PartialEq, Eq)]
+struct ArchivedImage {
+    key: String,
+    value: Option<String>,
+    search: Option<RowImage>,
 }
 fn archived(runtime: &WorkerRuntime, backup: &Path, table: Uuid) -> Archived {
     let mut reader = HistoryReader::new(
@@ -84,10 +90,11 @@ fn archived(runtime: &WorkerRuntime, backup: &Path, table: Uuid) -> Archived {
                 assert!(found.images.is_empty(), "the columns come before the rows");
                 found.search = Some((**schema).clone());
             }
-            HistoryFrame::Image(image) if inside => found.as_mut().unwrap().images.push((
-                serde_json::to_string(&image.key).unwrap(),
-                image.value.as_ref().map(|value| value.as_str().to_owned()),
-            )),
+            HistoryFrame::Image(image) if inside => found.as_mut().unwrap().images.push(ArchivedImage {
+                key: serde_json::to_string(&image.key).unwrap(),
+                value: image.value.as_ref().map(|value| value.as_str().to_owned()),
+                search: image.search.as_deref().cloned(),
+            }),
             _ => {}
         }
     }
@@ -173,11 +180,10 @@ async fn search_table(path: &Path) -> (Arc<WorkerRuntime>, Uuid, GroupIdentity) 
     )
     .await;
     assert_eq!(inserted.result, Some(json!(2)));
-    let plain = path.join("plain");
-    source.backup_native(&plain, owner(), None).await.unwrap();
-    let before = archived(&source, &plain, table);
-    // Before its first fence the range is plain: no search frame (DB-5 bytes).
-    assert!(before.search.is_none());
+    let seeded = path.join("seeded");
+    source.backup_native(&seeded, owner(), None).await.unwrap();
+    let before = archived(&source, &seeded, table);
+    assert_eq!(before.search.as_ref().map(|schema| schema.epoch), Some(1));
     assert_eq!(before.images.len(), 2);
     (source, table, before.group)
 }
@@ -187,25 +193,31 @@ async fn search_table(path: &Path) -> (Arc<WorkerRuntime>, Uuid, GroupIdentity) 
 /// before the rows. A restore installs it: the restored range takes a first
 /// fence only with the backup's columns, and keeps every row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "VEC-BUG-queued-put-row: table.create now fences its range (J), so the seed rows need X PutRow"]
 async fn vs16_a_search_table_survives_a_native_backup_and_restore_with_its_columns() {
     let path = std::env::temp_dir().join(format!("nabedra-search-archive-{}", nabedra_rt::ids::uuid_v4()));
     std::fs::create_dir(&path).unwrap();
     let _cleanup = Cleanup(path.clone());
     let (source, table, group) = search_table(&path).await;
-    assert!(fenced(&fence(&source, &group, table, 1, vec![dense(2)]).await));
     let backup = path.join("search");
     source.backup_native(&backup, owner(), None).await.unwrap();
     let archive = archived(&source, &backup, table);
     assert_eq!(archive.group, group);
-    let schema = archive.search.expect("a GroupSearch frame");
-    assert_eq!((schema.epoch, schema.columns.clone(), schema.high), (1, vec![dense(2)], 1));
+    let archived_schema = archive.search.expect("a GroupSearch frame");
+    assert_eq!((archived_schema.epoch, archived_schema.columns.clone(), archived_schema.high), (1, vec![dense(2)], 1));
     let rows: Vec<Value> = archive
         .images
         .iter()
-        .map(|(_, value)| serde_json::from_str(value.as_deref().unwrap()).unwrap())
+        .map(|image| serde_json::from_str(image.value.as_deref().unwrap()).unwrap())
         .collect();
-    assert_eq!(rows, serde_json::from_str::<Vec<Value>>(ROWS).unwrap());
+    assert_eq!(rows, vec![json!({"id":"a"}), json!({"id":"b"})]);
+    let vectors = &archive.images[0].search.as_ref().unwrap().vectors;
+    assert_eq!(vectors.len(), 1);
+    assert_eq!(vectors[0].column, 1);
+    assert_eq!(
+        vectors[0].value.to_bytes().unwrap(),
+        [1.0f32, 2.0].map(f32::to_le_bytes).concat()
+    );
+    assert!(archive.images[1].search.as_ref().is_none_or(|image| image.vectors.is_empty()));
     source.drain().await.unwrap();
     drop(source);
 
@@ -223,31 +235,27 @@ async fn vs16_a_search_table_survives_a_native_backup_and_restore_with_its_colum
     let none = fence(&target, &group, table, 2, Vec::new()).await;
     assert!(!fenced(&none), "{none:?}");
     assert!(fenced(&fence(&target, &group, table, 2, vec![dense(2)]).await));
-    // The rows, with the columns the restore installed, as a backup of the
-    // restored range shows them.
+    let installed = schema(&target, &group).await;
+    assert_eq!((installed.epoch, installed.columns), (2, vec![dense(2)]));
+    // The backup projects the restored rows through the Catalog at its cut.
     let again = path.join("again");
     target.backup_native(&again, owner(), None).await.unwrap();
     let restored = archived(&target, &again, table);
     assert_eq!(restored.group, group);
-    let schema = restored.search.expect("the restored range keeps its columns");
-    assert_eq!((schema.epoch, schema.columns), (2, vec![dense(2)]));
+    assert_eq!(restored.search, Some(archived_schema));
     assert_eq!(restored.images, archive.images);
     target.drain().await.unwrap();
 }
 
-/// C1 duty (review-C2 (5)): a queued row put of a search range is a `PutRow`.
-/// The planner still builds `Change::Put`, which apply refuses there, so no
-/// queued write of a search table can land once its range has columns. Today
-/// it also waits for the Catalog to publish the fence's epoch (task J), which
-/// this test does not model: both must land before it passes.
+/// C1 duty (review-C2 (5)): queued writes use `PutRow` once table creation
+/// installs and publishes the search fence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "VEC-BUG-queued-put-row"]
 async fn vs15_a_queued_row_write_of_a_fenced_search_range_is_applied() {
     let path = std::env::temp_dir().join(format!("nabedra-search-queued-{}", nabedra_rt::ids::uuid_v4()));
     std::fs::create_dir(&path).unwrap();
     let _cleanup = Cleanup(path.clone());
     let (source, table, group) = search_table(&path).await;
-    assert!(fenced(&fence(&source, &group, table, 1, vec![dense(2)]).await));
+    assert_eq!(schema(&source, &group).await.epoch, 1);
     for (operation, payload) in [
         ("table.insert", json!({"table_id":table,"row":{"id":"c","v":{"f32":"AAAAAAAAgD8="}}})),
         ("table.upsert", json!({"table_id":table,"row":{"id":"a","v":null}})),
@@ -269,12 +277,9 @@ async fn vs15_a_queued_row_write_of_a_fenced_search_range_is_applied() {
     source.drain().await.unwrap();
 }
 
-/// int0 duty (task J). A queued read of a vector table: its stored rows hold
-/// vectors and nulls, which the strict scalar grammar of `Row` refused, so a
-/// queued `get` failed with "invalid pinned catalog or routing lineage",
-/// before the range's fence as after it.
+/// Queued reads reattach a stored vector and preserve a null vector before
+/// and after the range takes a later search fence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "VEC-BUG-queued-put-row: table.create now fences its range (J), so the seed rows need X PutRow"]
 async fn vs15_a_queued_get_of_a_vector_table_is_served_before_and_after_its_fence() {
     let path = std::env::temp_dir().join(format!("nabedra-search-get-{}", nabedra_rt::ids::uuid_v4()));
     std::fs::create_dir(&path).unwrap();
@@ -284,8 +289,10 @@ async fn vs15_a_queued_get_of_a_vector_table_is_served_before_and_after_its_fenc
     let row = json!({"id":"a","v":{"f32":"AACAPwAAAEA="}});
     assert_eq!(run(&source, get("a")).await.1.result, Some(row.clone()));
     assert_eq!(run(&source, get("b")).await.1.result, Some(json!({"id":"b","v":null})));
-    assert!(fenced(&fence(&source, &group, table, 1, vec![dense(2)]).await));
+    assert!(fenced(&fence(&source, &group, table, 2, vec![dense(2)]).await));
+    assert_eq!(schema(&source, &group).await.epoch, 2);
     assert_eq!(run(&source, get("a")).await.1.result, Some(row));
+    assert_eq!(run(&source, get("b")).await.1.result, Some(json!({"id":"b","v":null})));
     source.drain().await.unwrap();
 }
 

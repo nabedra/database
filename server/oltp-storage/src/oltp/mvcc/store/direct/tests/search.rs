@@ -21,6 +21,8 @@ mod crash;
 mod embed;
 mod feed;
 mod fence;
+mod read_paths;
+mod write_path;
 
 /// A dense vector, an embedded dense vector, a sparse and a multi-vector column.
 const PLAIN: ColumnId = 1;

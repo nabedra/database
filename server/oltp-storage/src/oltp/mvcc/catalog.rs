@@ -184,6 +184,8 @@ enum WireRead<'a> {
         version: Option<CommitTs>,
         #[serde(borrow)]
         value: Option<&'a RawValue>,
+        #[serde(borrow)]
+        vectors: Option<&'a RawValue>,
     },
     Blocked {
         txn: TxnId,
@@ -547,6 +549,17 @@ pub(crate) async fn decode_record<T: DeserializeOwned + Send + Sync + 'static>(
     shared: &Arc<WorkerSharedResources>,
     raw: ChargedBytes,
 ) -> Result<CatalogRead<T>, ProtocolError> {
+    decode_record_with(shared, raw, |value, _| {
+        serde_json::from_str(value).map_err(|_| invalid())
+    })
+    .await
+}
+
+pub(crate) async fn decode_record_with<T: Send + Sync + 'static>(
+    shared: &Arc<WorkerSharedResources>,
+    raw: ChargedBytes,
+    decode: impl FnOnce(&str, Option<&RawValue>) -> Result<T, ProtocolError> + Send + 'static,
+) -> Result<CatalogRead<T>, ProtocolError> {
     let owner = Arc::new(
         shared
             .reserve_scratch_wait(
@@ -564,10 +577,8 @@ pub(crate) async fn decode_record<T: DeserializeOwned + Send + Sync + 'static>(
                 WireRead::Blocked { txn, manifest } => {
                     Ok(CatalogRead::Blocked(IntentRef { txn, manifest }))
                 }
-                WireRead::Value { version, value } => {
-                    let record = value
-                        .map(|v| serde_json::from_str(v.get()).map_err(|_| invalid()))
-                        .transpose()?;
+                WireRead::Value { version, value, vectors } => {
+                    let record = value.map(|v| decode(v.get(), vectors)).transpose()?;
                     Ok(CatalogRead::Value {
                         version,
                         record: record.map(|value| OwnedRecord {
@@ -586,18 +597,31 @@ pub async fn decode_canonical<T: DeserializeOwned + Send + Sync + 'static>(
     shared: &Arc<WorkerSharedResources>,
     raw: CanonicalJson,
 ) -> Result<OwnedRecord<T>, ProtocolError> {
+    decode_canonical_with(shared, raw, 0, |raw| serde_json::from_str(raw).map_err(|_| invalid()))
+        .await
+}
+
+pub(crate) async fn decode_canonical_with<T: Send + Sync + 'static>(
+    shared: &Arc<WorkerSharedResources>,
+    raw: CanonicalJson,
+    extra_bytes: usize,
+    decode: impl FnOnce(&str) -> Result<T, ProtocolError> + Send + 'static,
+) -> Result<OwnedRecord<T>, ProtocolError> {
+    let bytes = json_decode_budget(raw.as_str().as_bytes())?
+        .checked_add(extra_bytes)
+        .ok_or_else(invalid)?;
     let owner = Arc::new(
         shared
             .reserve_scratch_wait(
                 crate::oltp::pool::ByteClass::Data,
-                json_decode_budget(raw.as_str().as_bytes())?,
+                bytes,
                 0,
             )
             .await?,
     );
     shared
         .execute(ExecutionClass::Query, 0, 0, move || {
-            let value = serde_json::from_str(raw.as_str()).map_err(|_| invalid())?;
+            let value = decode(raw.as_str())?;
             Ok(OwnedRecord {
                 inner: Arc::new(RecordInner {
                     value,

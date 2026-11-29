@@ -747,6 +747,7 @@ impl DirectExecutor {
                             request.table_id,
                             payload.key.clone(),
                             request.request_id,
+                            true,
                         ),
                     ),
                 )
@@ -773,7 +774,7 @@ impl DirectExecutor {
                 )
                 .await?;
                 self.learn_epochs(handle, epochs);
-                timed(
+                let table = timed(
                     perf_stage!("leader.get.table"),
                     self.table(request, &epochs, Some(&parsed.operation), deadline),
                 )
@@ -803,10 +804,14 @@ impl DirectExecutor {
                             }
                             Err(error) => return Err(failed(error)),
                             Ok(Some(found)) => return self.settled(found, request.digest),
-                            Ok(None) => return self.get_result(read, &epochs),
+                            Ok(None) => {
+                                return self.get_result(read, &epochs, &table, &snapshot.vectors);
+                            }
                         }
                     }
-                    Ok(read) => return self.get_result(read, &epochs),
+                    Ok(read) => {
+                        return self.get_result(read, &epochs, &table, &snapshot.vectors);
+                    }
                 }
             }
         }
@@ -818,6 +823,8 @@ impl DirectExecutor {
         &self,
         read: LatestRead,
         epochs: &ParticipantEpochs,
+        table: &DirectTable,
+        vectors: &[crate::oltp::mvcc::store::row::VectorImage],
     ) -> Result<DirectResponse, DirectResponse> {
         match read {
             LatestRead::Blocked => Err(DirectResponse::Fallback {
@@ -833,8 +840,35 @@ impl DirectExecutor {
             LatestRead::Value {
                 value: Some(raw), ..
             } => {
+                let vector_bytes = vectors.iter().try_fold(0usize, |total, image| {
+                    // Cover the decoded vector, temporary base64, and the
+                    // overlap of growing JSON buffers and the response copy.
+                    image
+                        .value
+                        .byte_len()
+                        .and_then(|len| len.checked_mul(7))
+                        .and_then(|len| len.checked_add(512))
+                        .and_then(|len| total.checked_add(len))
+                        .ok_or_else(|| failed(corrupt()))
+                })?;
+                let _vector_memory = if vector_bytes == 0 {
+                    None
+                } else {
+                    Some(
+                        self.resources
+                            .reserve_scratch(ByteClass::Data, vector_bytes)
+                            .map_err(|_| DirectResponse::overloaded("worker memory budget is full"))?,
+                    )
+                };
                 // Re-encode the decoded row exactly as the queued path does.
-                let row = protocol::decode_row(raw.get()).map_err(|_| failed(corrupt()))?;
+                let mut row = protocol::decode_row(raw.get()).map_err(|_| failed(corrupt()))?;
+                crate::oltp::mvcc::planner::search_read::reattach(
+                    &mut row,
+                    &table.descriptor,
+                    table.search.as_ref(),
+                    vectors,
+                )
+                .map_err(failed)?;
                 let encoded = serde_json::to_string(&row).map_err(|_| failed(corrupt()))?;
                 Ok(DirectResponse::Done(
                     DirectData::from_json(&encoded).map_err(failed)?,
@@ -1175,12 +1209,11 @@ impl DirectExecutor {
             result: result.clone(),
             applied_unix_ms: unix_ms(),
         };
-        let bytes = encoded_len(&commit);
-        if bytes > MAX_DIRECT_ENTRY_BYTES {
+        let Ok(bytes) = commit.entry_bytes(MAX_DIRECT_ENTRY_BYTES) else {
             return Err(DirectResponse::Fallback {
                 reason: FallbackReason::ResourceLimit,
             });
-        }
+        };
         let rows = commit.writes.len();
         let index_changes = commit.writes.iter().map(|w| w.index.len()).sum();
         match clock.register_pending(token, commit_ts, commit.keys()) {
@@ -1376,6 +1409,7 @@ impl DirectExecutor {
                         request.table_id,
                         anchor.clone(),
                         request.request_id,
+                        false,
                     ),
                 ),
             )
@@ -1597,6 +1631,9 @@ impl DirectExecutor {
             let MvccKey::Row { primary_key, .. } = &key else {
                 unreachable!("row keys only");
             };
+            // Vector values leave the row for the write's search part.
+            let (new, search) =
+                super::search_write::build(&self.resources, table, new).map_err(failed)?;
             let value = new
                 .as_ref()
                 .map(|row| {
@@ -1645,9 +1682,7 @@ impl DirectExecutor {
                 expected_version: version,
                 value,
                 index,
-                // C1: `Some` (also with no vector) for every row of a table with
-                // search columns; apply refuses `None` there.
-                search: None,
+                search,
             });
         }
         Ok(Some(Computed { writes, result }))
@@ -2078,22 +2113,4 @@ fn unix_ms() -> u64 {
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(1)
         .max(1)
-}
-/// The JSON length of `commit` without allocating it.
-fn encoded_len(commit: &DirectCommit) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len();
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    match serde_json::to_writer(&mut count, commit) {
-        Ok(()) => count.0,
-        Err(_) => usize::MAX,
-    }
 }

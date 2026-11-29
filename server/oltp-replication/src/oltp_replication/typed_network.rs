@@ -330,11 +330,7 @@ impl<C: TypedConfig> RaftNetworkV2<C> for TypedNetwork<C> {
                     let mut framed = 0usize;
                     for entry in entries {
                         let bytes = entry.charge_resident(&resident).and_then(|entry| {
-                            shared.encode_in(
-                                class.byte_class(),
-                                &entry,
-                                crate::oltp::mvcc::MAX_FIXED_COMMAND_BYTES,
-                            )
+                            entry.encode_wire(&shared, class.byte_class())
                         });
                         let bytes = match bytes {
                             Ok(bytes) => bytes,

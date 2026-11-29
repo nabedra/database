@@ -288,6 +288,7 @@ impl Cluster {
         let schema = Arc::new(StaticSchema::default());
         let index = nabedra_rt::ids::uuid_v4();
         schema.insert(DirectTable {
+            search: None,
             descriptor: descriptor(table),
             schema_epoch: 1,
             // A created table's first lifecycle id is its table id.
@@ -2174,6 +2175,7 @@ async fn o12_d11_ddl_fences_stop_direct_writers_until_the_descriptor_is_publishe
     assert_eq!(cluster.latest(leader, cluster.row_key(2)).await.0, None);
     // The Catalog publishes: the leader's schema now has that lifecycle.
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: descriptor(cluster.table),
         schema_epoch: 1,
         lifecycle_id: published,
@@ -2217,6 +2219,7 @@ async fn o12_d11_t7b_activation_waits_for_a_ddl_that_read_the_capability_inactiv
     let v = &cluster.voters[leader];
     // The pre-DDL table: no index.
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: descriptor(cluster.table),
         schema_epoch: 1,
         lifecycle_id: cluster.table,
@@ -2256,6 +2259,7 @@ async fn o12_d11_t7b_activation_waits_for_a_ddl_that_read_the_capability_inactiv
     // The DDL publishes a new lifecycle with an index, then releases.
     let published = nabedra_rt::ids::uuid_v4();
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: descriptor(cluster.table),
         schema_epoch: 1,
         lifecycle_id: published,
@@ -2780,6 +2784,7 @@ async fn o12_d11_rd1_a_fence_after_the_descriptor_lookup_restarts_the_mutation()
     // The Catalog publishes a descriptor with a second index, on `tag`.
     let by_tag = nabedra_rt::ids::uuid_v4();
     cluster.schema.insert(DirectTable {
+        search: None,
         descriptor: descriptor(cluster.table),
         schema_epoch: 1,
         lifecycle_id: published,
