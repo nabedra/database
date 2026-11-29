@@ -46,7 +46,7 @@ use uuid::Uuid;
 
 mod barrier;
 pub use barrier::MAX_RANGES as MAX_LEADER_RANGES;
-mod embed;
+pub mod embed;
 mod feed;
 mod routes;
 #[cfg(test)]

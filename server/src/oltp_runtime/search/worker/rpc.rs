@@ -1,19 +1,16 @@
-//! The search worker's client of the SearchFeed lane (contract-w2 2.2, 2.3): `Tail` and
-//! `SnapshotOpen/Page/Close` to any voter (E's handlers), `Barrier` and `Close` interest to a leader
-//! (F's handlers), over the worker transport. One call is the prologue in the transport header,
-//! the `SearchHeader` in section 0 and no vectors; the reply must be the prologue of the same
-//! method, the `SearchReplyFrame` of the same `CallId` in section 0 and its vector bytes in
-//! section 1, from the voter's own worker on the asked group's SearchFeed lane. Anything else is
-//! a `ValidationError`, so the feed leaves that voter.
-use super::super::ports::{FeedClient, LeaderClient, SearchFuture, VoterAddr};
+//! Shared client of the SearchFeed and SearchEmbed lanes. A call carries a
+//! prologue, a SearchHeader in section 0 and any vector bytes in section 1.
+//! Its reply must match the worker, group, lane, method and CallId.
+use super::super::ports::{EmbedLeaderClient, FeedClient, LeaderClient, SearchFuture, VoterAddr};
 use crate::{
     oltp::pool::{ByteClass, ChargedBytes, WorkerSharedResources},
     oltp_replication::{
         multiplex::{Purpose, ReceivedReply, RequestTarget, WorkerClient},
         search_rpc::{
-            BarrierReply, BarrierRequest, CallId, CloseInterest, CloseInterestReply,
-            MAX_LEADER_RANGES, MAX_PROLOGUE_BYTES, MethodName, SEARCH_VERSION, SearchAnswer,
-            SearchHeader, SearchMethod, SearchPrologue, SearchReplyFrame, SnapshotClose,
+            BarrierReply, BarrierRequest, CallId, CloseInterest, CloseInterestReply, FailReply,
+            FailRequest, LeaseReply, LeaseRequest, MAX_LEADER_RANGES, MAX_PROLOGUE_BYTES,
+            MethodName, RequeueReply, RequeueRequest, SEARCH_VERSION, SearchAnswer, SearchHeader,
+            SearchMethod, SearchPrologue, SearchReplyFrame, SetReply, SetRequest, SnapshotClose,
             SnapshotOpen, SnapshotOpenReply, SnapshotPageReply, SnapshotPageRequest, TailReply,
             TailRequest,
         },
@@ -29,8 +26,11 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-/// Section 0 of a request: the header and a small body (E's handlers refuse more).
+/// Section 0 of a SearchFeed request: the header and a small body.
 const MAX_REQUEST_BYTES: usize = 16 << 10;
+/// An embedding call can name a key that fills most of a search row.
+const MAX_EMBED_REQUEST_BYTES: usize = 2 << 20;
+const MAX_EMBED_VECTOR_BYTES: usize = (crate::protocol::MAX_VECTOR_DIM as usize) * 4;
 /// What every call tells the voter it waits; the transport's own deadline ends it.
 const DEADLINE_MS: u32 = 10_000;
 /// The decode budget of a reply prologue (`json_decode_budget` of a few fields: 2 per byte, 256
@@ -135,11 +135,13 @@ struct FeedSection {
 
 impl AsRef<[u8]> for FeedSection {
     fn as_ref(&self) -> &[u8] {
-        self.vectors.as_ref().map_or(&[][..], ChargedBytes::as_slice)
+        self.vectors
+            .as_ref()
+            .map_or(&[][..], ChargedBytes::as_slice)
     }
 }
 
-/// E's and F's RPC client, as the worker's [`FeedClient`] and [`LeaderClient`].
+/// The feed, barrier and embedding RPC client.
 pub(crate) struct SearchClient {
     transport: WorkerClient,
     shared: Arc<WorkerSharedResources>,
@@ -185,54 +187,54 @@ impl SearchClient {
         voter: &VoterAddr,
         call: CallId,
         method: SearchMethod,
+        vector: Bytes,
     ) -> Result<(SearchAnswer, Bytes), ProtocolError> {
         let name = method.name();
         if let Some(i) = MethodName::ALL.iter().position(|m| *m == name) {
             self.sent[i].fetch_add(1, Ordering::Relaxed);
         }
-        let header = request_header(call, method);
-        let body = self
-            .shared
-            .encode_in(ByteClass::Data, &header, MAX_REQUEST_BYTES)?;
-        let prologue = SearchPrologue {
-            version: SEARCH_VERSION,
-            method: name,
-            body_bytes: u32::try_from(body.len()).map_err(|_| invalid("request too large"))?,
-            vector_bytes: 0,
-        };
-        let prologue = self
-            .shared
-            .encode_in(ByteClass::Progress, &prologue, MAX_PROLOGUE_BYTES)?;
-        let target = voter.worker.worker_id;
-        let reply = self
-            .transport
-            .request_classified(
-                &voter.group,
-                RequestTarget::WorkerId(target),
-                Purpose::SearchFeed,
-                prologue,
-                [Some(body), None, None],
-                PROLOGUE_DECODE_BYTES,
-            )
-            .await
-            .map_err(ProtocolError::from)?;
-        if reply.remote_identity().worker_id != target
-            || reply.group() != &voter.group
-            || reply.purpose() != Purpose::SearchFeed
-            || reply.sections[2].is_some()
-        {
-            return Err(invalid("a search reply from another lane or worker"));
-        }
-        self.frame(reply, name, call)
+        round_trip(
+            &self.shared,
+            call,
+            method,
+            vector,
+            async |purpose, header, sections| {
+                let target = voter.worker.worker_id;
+                let reply = self
+                    .transport
+                    .request_classified(
+                        &voter.group,
+                        RequestTarget::WorkerId(target),
+                        purpose,
+                        header,
+                        sections,
+                        PROLOGUE_DECODE_BYTES,
+                    )
+                    .await
+                    .map_err(ProtocolError::from)?;
+                if reply.remote_identity().worker_id != target
+                    || reply.group() != &voter.group
+                    || reply.purpose() != purpose
+                    || reply.sections[2].is_some()
+                {
+                    return Err(unmatched_reply(
+                        name,
+                        "a search reply from another lane or worker",
+                    ));
+                }
+                self.frame(reply, name)
+                    .map_err(|error| unsettled_reply(name, error))
+            },
+        )
+        .await
     }
 
-    /// Checks the reply's prologue against its sections and the frame against the call.
+    /// Checks the reply's prologue against its sections and decodes the frame.
     fn frame(
         &self,
         reply: ReceivedReply,
         name: MethodName,
-        call: CallId,
-    ) -> Result<(SearchAnswer, Bytes), ProtocolError> {
+    ) -> Result<(SearchReplyFrame, Bytes), ProtocolError> {
         let prologue = *reply.decode_header::<SearchPrologue>()?;
         let body = reply.sections[0].as_ref().map_or(0, |b| b.len());
         let vectors = reply.sections[1].as_ref().map_or(0, |b| b.len());
@@ -250,14 +252,11 @@ impl SearchClient {
         let reply = reply.reserve_decode(&self.shared, budget)?;
         let frame: SearchReplyFrame = serde_json::from_slice(frame_bytes.as_slice())
             .map_err(|_| invalid("invalid search reply frame"))?;
-        if frame.call != call {
-            return Err(invalid("a search reply to another call"));
-        }
         let section = Bytes::from_owner(FeedSection {
             vectors: reply.sections[1].clone(),
             _frame: reply.scratch_lease(),
         });
-        Ok((frame.answer, section))
+        Ok((frame, section))
     }
 
     async fn ask(
@@ -265,10 +264,89 @@ impl SearchClient {
         voter: &VoterAddr,
         method: SearchMethod,
     ) -> Result<(SearchAnswer, Bytes), ProtocolError> {
-        self.call(voter, self.next_call(), method).await
+        self.call(voter, self.next_call(), method, Bytes::new())
+            .await
+    }
+
+    pub(crate) async fn requeue(
+        &self,
+        voter: &VoterAddr,
+        req: RequeueRequest,
+    ) -> Result<RequeueReply, ProtocolError> {
+        match self.ask(voter, SearchMethod::Requeue(req)).await? {
+            (SearchAnswer::Requeue(reply), _) => Ok(reply),
+            _ => Err(unsettled_reply(MethodName::Requeue, mismatch())),
+        }
     }
 }
 
+type RequestSections = [Option<ChargedBytes>; 3];
+
+async fn round_trip(
+    shared: &WorkerSharedResources,
+    call: CallId,
+    method: SearchMethod,
+    vector: Bytes,
+    send: impl AsyncFnOnce(
+        Purpose,
+        ChargedBytes,
+        RequestSections,
+    ) -> Result<(SearchReplyFrame, Bytes), ProtocolError>,
+) -> Result<(SearchAnswer, Bytes), ProtocolError> {
+    let name = method.name();
+    let purpose = name.purpose();
+    let body_limit = if purpose == Purpose::SearchEmbed {
+        MAX_EMBED_REQUEST_BYTES
+    } else {
+        MAX_REQUEST_BYTES
+    };
+    if vector.len() > MAX_EMBED_VECTOR_BYTES {
+        return Err(invalid("embedding vector is too large"));
+    }
+    let vector_bytes = u32::try_from(vector.len()).map_err(|_| invalid("request too large"))?;
+    let vector = if vector.is_empty() {
+        None
+    } else {
+        Some(shared.copy_bytes_in(ByteClass::Data, &vector)?)
+    };
+    let body = shared.encode_in(ByteClass::Data, &request_header(call, method), body_limit)?;
+    let prologue = shared.encode_in(
+        ByteClass::Progress,
+        &SearchPrologue {
+            version: SEARCH_VERSION,
+            method: name,
+            body_bytes: u32::try_from(body.len()).map_err(|_| invalid("request too large"))?,
+            vector_bytes,
+        },
+        MAX_PROLOGUE_BYTES,
+    )?;
+    let (frame, section) = send(purpose, prologue, [Some(body), vector, None]).await?;
+    if frame.call != call {
+        return Err(unmatched_reply(name, "a search reply to another call"));
+    }
+    if purpose == Purpose::SearchEmbed && !section.is_empty() {
+        return Err(unmatched_reply(
+            name,
+            "unexpected vector bytes in a search embedding reply",
+        ));
+    }
+    Ok((frame.answer, section))
+}
+
+fn unmatched_reply(method: MethodName, message: &'static str) -> ProtocolError {
+    unsettled_reply(method, invalid(message))
+}
+
+fn unsettled_reply(method: MethodName, mut error: ProtocolError) -> ProtocolError {
+    if matches!(
+        method,
+        MethodName::EmbedSet | MethodName::EmbedFail | MethodName::Requeue
+    ) {
+        // A malformed or miscorrelated reply says nothing about the submitted write.
+        error.outcome = Outcome::Unknown;
+    }
+    error
+}
 fn mismatch() -> ProtocolError {
     invalid("a search reply of another method")
 }
@@ -333,7 +411,10 @@ impl LeaderClient for SearchClient {
         req: BarrierRequest,
     ) -> SearchFuture<'a, BarrierReply> {
         Box::pin(async move {
-            match self.call(node, call, SearchMethod::Barrier(req)).await? {
+            match self
+                .call(node, call, SearchMethod::Barrier(req), Bytes::new())
+                .await?
+            {
                 (SearchAnswer::Barrier(reply), _) => Ok(reply),
                 _ => Err(mismatch()),
             }
@@ -350,5 +431,264 @@ impl LeaderClient for SearchClient {
                 _ => Err(mismatch()),
             }
         })
+    }
+}
+
+impl EmbedLeaderClient for SearchClient {
+    fn lease<'a>(
+        &'a self,
+        voter: &'a VoterAddr,
+        req: LeaseRequest,
+    ) -> SearchFuture<'a, LeaseReply> {
+        Box::pin(async move {
+            match self.ask(voter, SearchMethod::EmbedLease(req)).await? {
+                (SearchAnswer::EmbedLease(reply), _) => Ok(reply),
+                _ => Err(mismatch()),
+            }
+        })
+    }
+
+    fn set<'a>(
+        &'a self,
+        voter: &'a VoterAddr,
+        req: SetRequest,
+        vector: Bytes,
+    ) -> SearchFuture<'a, SetReply> {
+        Box::pin(async move {
+            match self
+                .call(voter, self.next_call(), SearchMethod::EmbedSet(req), vector)
+                .await?
+            {
+                (SearchAnswer::EmbedSet(reply), _) => Ok(reply),
+                _ => Err(unsettled_reply(MethodName::EmbedSet, mismatch())),
+            }
+        })
+    }
+
+    fn fail<'a>(&'a self, voter: &'a VoterAddr, req: FailRequest) -> SearchFuture<'a, FailReply> {
+        Box::pin(async move {
+            match self.ask(voter, SearchMethod::EmbedFail(req)).await? {
+                (SearchAnswer::EmbedFail(reply), _) => Ok(reply),
+                _ => Err(unsettled_reply(MethodName::EmbedFail, mismatch())),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        oltp::mvcc::MvccKey,
+        oltp_replication::{
+            search_rpc::VecRef,
+            types::{CommitTs, GroupIdentity, GroupKind, Text},
+        },
+        protocol::Key,
+    };
+
+    const CALL: CallId = CallId {
+        process: Uuid::from_u128(1),
+        seq: 2,
+    };
+
+    fn range() -> GroupIdentity {
+        GroupIdentity {
+            cluster_id: Uuid::from_u128(1),
+            database: Text::new("db".into()).unwrap(),
+            group_id: Uuid::from_u128(2),
+            kind: GroupKind::Data {
+                table_id: Uuid::from_u128(3),
+                shard_id: Uuid::from_u128(4),
+            },
+            group_format_version: 1,
+        }
+    }
+
+    fn lease() -> SearchMethod {
+        SearchMethod::EmbedLease(LeaseRequest {
+            group: range(),
+            routing_epoch: 7,
+            columns: vec![1],
+            max_items: 2,
+            lease_ms: 10_000,
+        })
+    }
+
+    fn set() -> SearchMethod {
+        SearchMethod::EmbedSet(set_request(Key::Int64(1), 4))
+    }
+
+    fn set_request(primary_key: Key, bytes: u32) -> SetRequest {
+        SetRequest {
+            group: range(),
+            routing_epoch: 7,
+            key: MvccKey::Row {
+                table_id: Uuid::from_u128(3),
+                primary_key,
+            },
+            column: 1,
+            source_version: CommitTs::new(1).unwrap(),
+            value: VecRef {
+                offset: 0,
+                len: bytes,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn vs12_embed_transport_rejects_a_late_reply_to_another_call() {
+        let shared = super::super::tests::shared();
+        for call in [
+            CallId { seq: 1, ..CALL },
+            CallId {
+                process: Uuid::nil(),
+                ..CALL
+            },
+            CALL,
+        ] {
+            let answer = SearchAnswer::EmbedLease(LeaseReply::Inactive);
+            let result = round_trip(
+                &shared,
+                CALL,
+                lease(),
+                Bytes::new(),
+                async |purpose, header, sections| {
+                    assert_eq!(purpose, Purpose::SearchEmbed);
+                    let prologue = serde_json::from_slice(header.as_slice()).unwrap();
+                    let body = sections[0].as_ref().unwrap();
+                    let outgoing = SearchHeader::decode(&prologue, body.as_slice()).unwrap();
+                    assert_eq!(outgoing.call, CALL);
+                    assert_eq!(outgoing.method, lease());
+                    assert!(sections[1..].iter().all(Option::is_none));
+                    let frame = SearchReplyFrame {
+                        call,
+                        answer: answer.clone(),
+                    };
+                    // The transport echoes the method and comes from the requested lane, but
+                    // this frame can be an old request's reply from either sequence or process.
+                    let bytes = serde_json::to_vec(&frame).unwrap();
+                    Ok((serde_json::from_slice(&bytes).unwrap(), Bytes::new()))
+                },
+            )
+            .await;
+            if call == CALL {
+                assert_eq!(result.unwrap(), (answer, Bytes::new()));
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, ErrorCode::ValidationError);
+                assert_eq!(error.message, "a search reply to another call");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vs12_embed_transport_preserves_an_uncertain_set_outcome() {
+        let shared = super::super::tests::shared();
+        let vector = Bytes::copy_from_slice(&1_f32.to_le_bytes());
+        let result = round_trip(
+            &shared,
+            CALL,
+            set(),
+            vector.clone(),
+            async |purpose, header, sections| {
+                assert_eq!(purpose, Purpose::SearchEmbed);
+                let prologue: SearchPrologue = serde_json::from_slice(header.as_slice()).unwrap();
+                assert_eq!(prologue.vector_bytes, 4);
+                assert_eq!(sections[1].as_ref().unwrap().as_slice(), vector.as_ref());
+                assert!(sections[2].is_none());
+                Ok((
+                    SearchReplyFrame {
+                        call: CallId { seq: 1, ..CALL },
+                        answer: SearchAnswer::EmbedSet(SetReply::AlreadySet),
+                    },
+                    Bytes::new(),
+                ))
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().outcome, Outcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn vs17_embed_transport_refuses_unexpected_vectors_in_a_reply() {
+        let shared = super::super::tests::shared();
+        let result = round_trip(&shared, CALL, lease(), Bytes::new(), async |_, _, _| {
+            Ok((
+                SearchReplyFrame {
+                    call: CALL,
+                    answer: SearchAnswer::EmbedLease(LeaseReply::Inactive),
+                },
+                Bytes::from_static(&[0; 4]),
+            ))
+        })
+        .await;
+        assert_eq!(
+            result.unwrap_err().message,
+            "unexpected vector bytes in a search embedding reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn vs17_embed_transport_bounds_the_set_vector_before_sending() {
+        let shared = super::super::tests::shared();
+        let oversized = Bytes::from(vec![0; MAX_EMBED_VECTOR_BYTES + 4]);
+        let result = round_trip(&shared, CALL, set(), oversized, async |_, _, _| {
+            panic!("oversized vector reached the transport")
+        })
+        .await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::ValidationError);
+    }
+    #[tokio::test]
+    async fn vs17_embed_transport_carries_large_keys_and_the_maximum_vector() {
+        let shared = super::super::tests::shared();
+        let method = SearchMethod::EmbedSet(set_request(
+            Key::Utf8("x".repeat(crate::protocol::MAX_ROW_BYTES - 100)),
+            u32::try_from(MAX_EMBED_VECTOR_BYTES).unwrap(),
+        ));
+        let vector = Bytes::from(vec![0; MAX_EMBED_VECTOR_BYTES]);
+        let answer = SearchAnswer::EmbedSet(SetReply::AlreadySet);
+        let reply = round_trip(
+            &shared,
+            CALL,
+            method.clone(),
+            vector,
+            async |purpose, header, sections| {
+                assert_eq!(purpose, Purpose::SearchEmbed);
+                let prologue: SearchPrologue = serde_json::from_slice(header.as_slice()).unwrap();
+                let body = sections[0].as_ref().unwrap();
+                let outgoing = SearchHeader::decode(&prologue, body.as_slice()).unwrap();
+                assert_eq!(outgoing.method, method);
+                assert_eq!(sections[1].as_ref().unwrap().len(), MAX_EMBED_VECTOR_BYTES);
+                Ok((
+                    SearchReplyFrame {
+                        call: CALL,
+                        answer: answer.clone(),
+                    },
+                    Bytes::new(),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, (answer, Bytes::new()));
+    }
+
+    #[tokio::test]
+    async fn vs17_embed_transport_bounds_the_request_frame_before_sending() {
+        let shared = super::super::tests::shared();
+        let method = SearchMethod::EmbedSet(set_request(
+            Key::Utf8("x".repeat(MAX_EMBED_REQUEST_BYTES)),
+            4,
+        ));
+        let result = round_trip(
+            &shared,
+            CALL,
+            method,
+            Bytes::from_static(&[0; 4]),
+            async |_, _, _| panic!("oversized request frame reached the transport"),
+        )
+        .await;
+        assert!(result.is_err());
     }
 }

@@ -147,10 +147,10 @@ changes them. Rows after the failed request were not sent. An invalid row throws
 `ValidationError` if nothing was sent yet. After that, it or an error from the
 iterable, whatever it throws, throws `BatchError` with the applied count and no `outcomes`.
 
-`{ waitForEmbedding: true }` polls `searchStatus()` after the last request until no
-embedding of the table is pending, for at most the client's `timeout`. Other writers'
-rows count too. If the wait fails, `BatchError` reports every row as applied. Failed
-embeddings end the wait; see `failedEmbeddings`.
+`{ waitForEmbedding: true }` polls the keys of this call after the last write
+applies. The wait ends once all of their embeddings are ready or failed, or
+the client's `timeout` expires. If the wait fails, `BatchError` reports every
+row as applied. Use `searchStatus()` for table-wide failure counts.
 
 ## Cache
 

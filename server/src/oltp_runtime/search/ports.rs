@@ -133,6 +133,7 @@ pub(crate) trait SetVectorProposer: Send + Sync {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SetVectorCall {
+    pub routing_epoch: u64,
     pub table_id: Uuid,
     pub primary_key: Key,
     pub column: ColumnId,

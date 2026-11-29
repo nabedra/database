@@ -83,7 +83,7 @@ const mutations = new Set([
 ])
 const reads = new Set([
   "table.describe", "table.list", "table.get", "query.collect", "query.count", "query.explain",
-  "table.search_status", "query.rank", "query.rank_many",
+  "table.search_status", "table.embedding_status", "query.rank", "query.rank_many",
 ])
 const strictIntegers = new Set([
   "table.get", "query.collect", "query.count", "table.insert_many", "table.create", "table.describe", "table.list",
@@ -601,10 +601,11 @@ export class Transport {
       requestId: string
       mutation: boolean
       timeout?: number
+      deadline?: number
       integers?: "bigint"
     },
   ): Promise<{ status: number; value: JsonObject }> {
-    const { body, requestId, mutation, timeout, integers } = options
+    const { body, requestId, mutation, timeout, deadline, integers } = options
     const failure = (message: string, statusCode: number | null, network = false): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : (network ? TransportError : ProtocolError)
       return new kind(message, { requestId, statusCode })
@@ -614,7 +615,7 @@ export class Transport {
       response = await this.exchange(method, route, {
         body,
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        timeout,
+        timeout, deadline,
       })
     } catch (error) {
       if (!(error instanceof ProtocolError || error instanceof TransportError)) throw error
@@ -648,6 +649,7 @@ export class Transport {
     payload: JsonObject,
     decode?: (data: unknown) => T,
     requestId: string = randomUUID(),
+    deadline?: number,
   ): Promise<T> {
     const mutation = mutations.has(operation)
     if (!mutation && !reads.has(operation)) throw new ValidationError("Unsupported v0 operation")
@@ -656,7 +658,7 @@ export class Transport {
     }
     const body = operationBody(operation, payload, requestId)
     const { status, value } = await this.#envelope("POST", "/v1/operations", {
-      body, requestId, mutation, integers: strictIntegers.has(operation) ? "bigint" : undefined,
+      body, requestId, mutation, deadline, integers: strictIntegers.has(operation) ? "bigint" : undefined,
     })
     const failure = (message: string): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : ProtocolError

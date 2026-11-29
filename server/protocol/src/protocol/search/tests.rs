@@ -1619,3 +1619,25 @@ fn vs00_check_served_refuses_every_search_operation_until_its_owner_flips_it() {
         }
     }
 }
+
+#[test]
+fn vs13_embedding_status_validates_page_bounds_and_capability() {
+    let parse = |keys: Vec<i32>, columns: Vec<&str>| {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "request_id": "00000000-0000-0000-0000-000000000001",
+            "operation": "table.embedding_status",
+            "payload": {"table_id": "00000000-0000-0000-0000-000000000002", "keys": keys, "columns": columns}
+        })).unwrap();
+        crate::protocol::parse_oltp_request(&bytes)
+    };
+    let request = parse(vec![1; 128], vec!["e"; 8]).unwrap();
+    assert!(!request.operation.is_mutation());
+    assert!(request.operation.check_served(true).is_ok());
+    assert!(request.operation.check_served(false).is_err());
+    assert!(request.operation.check_queued(true).is_err());
+    assert!(parse(vec![1; 129], vec!["e"]).is_err());
+    assert!(parse(vec![], vec!["e"]).is_err());
+    assert!(parse(vec![1], vec!["e"; 9]).is_err());
+    assert!(parse(vec![1], vec![]).is_err());
+    assert!(parse(vec![1], vec!["invalid."]).is_err());
+}

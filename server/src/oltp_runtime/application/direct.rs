@@ -74,7 +74,7 @@ use uuid::Uuid;
 mod many;
 // Vector search operations (contract-w2 4.2): one dispatch in `search_ops`,
 // one module per owner (I `rank`, J `search_ddl`, K `embedding_status`).
-mod embedding_status;
+pub(crate) mod embedding_status;
 mod rank;
 mod search_ddl;
 mod search_ops;

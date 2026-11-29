@@ -948,16 +948,16 @@ fn prologue(method: MethodName, version: u16) -> Vec<u8> {
         version,
         method,
         body_bytes: 2,
-        vector_bytes: 0,
+        vector_bytes: if method == MethodName::EmbedSet { 4 } else { 0 },
     })
     .unwrap()
 }
 
 /// The endpoints S binds refuse a caller the matrix does not list with
 /// `Unauthorized`, a bad version with `ValidationError`, and answer every
-/// permitted call `UnsupportedOperation` until its owner serves it.
+/// permitted call only once its owner serves it.
 #[tokio::test]
-async fn vs11_bound_endpoints_check_lane_and_role_then_answer_unsupported() {
+async fn vs11_bound_endpoints_check_lane_and_role_before_planning() {
     for method in MethodName::ALL {
         let group = home(method);
         let purpose = method.purpose();
@@ -969,8 +969,15 @@ async fn vs11_bound_endpoints_check_lane_and_role_then_answer_unsupported() {
                 .await
                 .err()
                 .map(|error| error.code);
-            // F serves `Barrier` and `Close`: preflight plans them.
-            let served = matches!(method, MethodName::Barrier | MethodName::Close);
+            let served = matches!(
+                method,
+                MethodName::Barrier
+                    | MethodName::Close
+                    | MethodName::EmbedLease
+                    | MethodName::EmbedSet
+                    | MethodName::EmbedFail
+                    | MethodName::Requeue
+            );
             let want = match (listed(name, method), served) {
                 (true, true) => None,
                 (true, false) => Some(ErrorCode::UnsupportedOperation),

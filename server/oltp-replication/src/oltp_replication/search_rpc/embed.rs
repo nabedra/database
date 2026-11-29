@@ -1,26 +1,678 @@
-//! Owner: K. `EmbedLease`, `EmbedSet`, `EmbedFail` and `Requeue` (role `Worker` only)
-//! on Data leaders, contract-w2 2.5.
-//!
-//! Skeleton (S): every method answers `UnsupportedOperation`. `plan` runs in
-//! preflight after the role check and returns the receive plan (the default
-//! is passed in); `handle` decodes section 0 with `SearchHeader::decode` and
-//! answers a `SearchReplyFrame` in section 0, vectors in section 1.
+//! Data-leader embedding RPCs. Leasing is advisory and never changes the log.
 use super::*;
+use crate::oltp::{
+    mvcc::{
+        store::{
+            Fault, ParticipantCommand, ParticipantEpochs, ParticipantHandle, ParticipantReply,
+            direct::LeaderToken,
+            embed::{EmbedFailed, EmbedItem, RequeueEmbedding},
+            row::SearchRow,
+            search::SearchReply,
+        },
+        vector::{MAX_SEARCH_COLUMNS, VectorKind, VectorValue},
+    },
+    pool::{ByteClass, WorkerSharedResources},
+};
+use crate::oltp_replication::owned::OwnedCommand;
+use nabedra_rt::time::{self, Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, Weak},
+};
+
+const REQUEST_BYTES: u32 = 2 << 20;
+const VECTOR_BYTES: u32 = 4096 * 4;
+/// Allows a full-sized row's source text plus the lease envelope.
+pub const LEASE_REPLY_BYTES: usize = 2 << 20;
+const PAGE: u16 = 128;
+const MAX_LEASES: usize = 4096;
+const MAX_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The executor supplies its Catalog schema and conditional SetVector path.
+pub trait EmbedExecutor: Send + Sync + 'static {
+    fn columns<'a>(
+        &'a self,
+        handle: &'a ParticipantHandle,
+        epochs: &'a ParticipantEpochs,
+    ) -> EndpointFuture<'a, Vec<EmbedColumn>>;
+
+    fn set<'a>(
+        &'a self,
+        handle: &'a ParticipantHandle,
+        request: SetRequest,
+        value: VectorValue,
+    ) -> EndpointFuture<'a, SearchReply>;
+}
+
+pub struct EmbedColumn {
+    pub name: Text<128>,
+    pub id: ColumnId,
+    pub source: Text<128>,
+    pub model: Text<128>,
+}
+
+struct Worker {
+    resources: Weak<WorkerSharedResources>,
+    executor: Arc<dyn EmbedExecutor>,
+    ranges: Mutex<HashMap<Uuid, Range>>,
+}
+
+struct Range {
+    replica: Weak<ParticipantHandle>,
+    leases: Arc<tokio::sync::Mutex<Leases>>,
+}
+
+type Registry = Mutex<Option<HashMap<Uuid, Arc<Worker>>>>;
+static WORKERS: Registry = Mutex::new(None);
+
+/// Register the worker's executor after direct capability activation.
+/// The adapter must hold the executor weakly.
+pub fn install(resources: &Arc<WorkerSharedResources>, executor: Arc<dyn EmbedExecutor>) {
+    let Some(id) = resources.worker_id() else {
+        return;
+    };
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let workers = workers.get_or_insert_with(HashMap::new);
+    workers.retain(|_, worker| worker.resources.strong_count() != 0);
+    workers.insert(
+        id,
+        Arc::new(Worker {
+            resources: Arc::downgrade(resources),
+            executor,
+            ranges: Mutex::default(),
+        }),
+    );
+}
+
+fn worker(id: Uuid) -> Option<Arc<Worker>> {
+    WORKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&id)
+        .cloned()
+}
+
+impl Worker {
+    fn leases(&self, handle: &Arc<ParticipantHandle>) -> Arc<tokio::sync::Mutex<Leases>> {
+        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        ranges.retain(|_, range| range.replica.strong_count() != 0);
+        let replica = Arc::downgrade(handle);
+        let range = ranges
+            .entry(handle.identity().group_id)
+            .or_insert_with(|| Range {
+                replica: replica.clone(),
+                leases: Arc::default(),
+            });
+        if !range.replica.ptr_eq(&replica) {
+            *range = Range {
+                replica,
+                leases: Arc::default(),
+            };
+        }
+        range.leases.clone()
+    }
+}
+
+type Cursor = (MvccKey, ColumnId);
+type Claim = (
+    crate::oltp_replication::types::Digest,
+    ColumnId,
+    CommitTs,
+    CommitTs,
+    u32,
+);
+#[derive(Default)]
+struct Leases {
+    leader: Option<LeaderToken>,
+    cursor: Option<Cursor>,
+    until: HashMap<Claim, Instant>,
+}
+
+impl Leases {
+    fn refresh(&mut self, leader: Option<LeaderToken>, now: Instant) {
+        if self.leader != leader {
+            *self = Self {
+                leader,
+                ..Self::default()
+            };
+        }
+        self.until.retain(|_, expires| *expires > now);
+    }
+
+    fn available(&self, claim: &Claim) -> bool {
+        self.until.len() < MAX_LEASES && !self.until.contains_key(claim)
+    }
+}
+
+fn claim(item: &EmbedItem) -> Result<Claim, ProtocolError> {
+    let key = nabedra_oltp_types::owned::serialized_digest(&item.key)?;
+    Ok((
+        key,
+        item.column,
+        item.record.source_version,
+        item.record.id,
+        item.record.attempts,
+    ))
+}
 
 pub(super) fn plan(
     _endpoint: &SearchRpcEndpoint,
     _session: &AuthenticatedSession,
-    _prologue: &SearchPrologue,
-    _default: ReceivePlan,
+    prologue: &SearchPrologue,
+    default: ReceivePlan,
 ) -> Result<ReceivePlan, ProtocolError> {
-    Err(unsupported())
+    bounds(prologue)?;
+    Ok(default)
+}
+
+fn bounds(prologue: &SearchPrologue) -> Result<(), ProtocolError> {
+    let vector = prologue.vector_bytes;
+    let valid_vector = if prologue.method == MethodName::EmbedSet {
+        (4..=VECTOR_BYTES).contains(&vector) && vector.is_multiple_of(4)
+    } else {
+        vector == 0
+    };
+    if !(1..=REQUEST_BYTES).contains(&prologue.body_bytes) || !valid_vector {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(super) async fn handle(
-    _endpoint: &SearchRpcEndpoint,
-    _session: AuthenticatedSession,
-    _prologue: SearchPrologue,
-    _sections: ChargedSections,
+    endpoint: &SearchRpcEndpoint,
+    session: AuthenticatedSession,
+    prologue: SearchPrologue,
+    sections: ChargedSections,
 ) -> Result<ChargedReply, ProtocolError> {
-    Err(unsupported())
+    bounds(&prologue)?;
+    if sections.section(2).is_some() {
+        return Err(invalid());
+    }
+    let body = sections.section(0).ok_or_else(invalid)?;
+    let header = SearchHeader::decode(&prologue, body.as_slice())?;
+    let worker = worker(session.local().worker_id).ok_or_else(unavailable)?;
+    let resources = worker.resources.upgrade().ok_or_else(unavailable)?;
+    let replicas = crate::oltp_replication::service_rpc::direct::registered_replicas(&resources);
+    let handle = replicas
+        .iter()
+        .find(|handle| handle.identity() == endpoint.group());
+    let vector = sections
+        .section(1)
+        .map_or(&[][..], |bytes| bytes.as_slice());
+    if vector.len() != prologue.vector_bytes as usize {
+        return Err(invalid());
+    }
+    let wait = Duration::from_millis(u64::from(header.deadline_ms)).min(MAX_DEADLINE);
+    let answer = time::timeout(
+        wait,
+        dispatch(endpoint.group(), &worker, handle, header.method, vector),
+    )
+    .await
+    .map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::SearchUnavailable,
+            "embedding RPC deadline expired",
+            if prologue.method == MethodName::EmbedLease {
+                Outcome::NotApplied
+            } else {
+                Outcome::Unknown
+            },
+        )
+    })??;
+    let reply = || {
+        let body = resources.encode_in(
+            ByteClass::Data,
+            &SearchReplyFrame {
+                call: header.call,
+                answer,
+            },
+            LEASE_REPLY_BYTES,
+        )?;
+        let prologue = SearchPrologue {
+            version: SEARCH_VERSION,
+            method: prologue.method,
+            body_bytes: u32::try_from(body.len()).map_err(|_| invalid())?,
+            vector_bytes: 0,
+        };
+        Ok(ChargedReply {
+            header: resources.encode_in(ByteClass::Progress, &prologue, MAX_PROLOGUE_BYTES)?,
+            sections: [Some(body), None, None],
+        })
+    };
+    reply().map_err(|error| after_reply(prologue.method, error))
 }
+
+fn after_reply(method: MethodName, mut error: ProtocolError) -> ProtocolError {
+    if method != MethodName::EmbedLease {
+        error.outcome = Outcome::Unknown;
+    }
+    error
+}
+
+async fn dispatch(
+    group: &GroupIdentity,
+    worker: &Worker,
+    handle: Option<&Arc<ParticipantHandle>>,
+    method: SearchMethod,
+    vector: &[u8],
+) -> Result<SearchAnswer, ProtocolError> {
+    let requested = match &method {
+        SearchMethod::EmbedLease(r) => &r.group,
+        SearchMethod::EmbedSet(r) => &r.group,
+        SearchMethod::EmbedFail(r) => &r.group,
+        SearchMethod::Requeue(r) => &r.group,
+        _ => return Err(invalid()),
+    };
+    if requested != group {
+        return Err(invalid());
+    }
+    let hint = handle.and_then(|handle| {
+        let (leader, local) = handle.direct_leadership();
+        leader.filter(|node| Some(*node) != local)
+    });
+    let Some(handle) = handle.filter(|handle| token(handle).is_some()) else {
+        return Ok(match method {
+            SearchMethod::EmbedLease(_) => SearchAnswer::EmbedLease(LeaseReply::NotLeader { hint }),
+            SearchMethod::EmbedSet(_) => SearchAnswer::EmbedSet(SetReply::NotLeader { hint }),
+            SearchMethod::EmbedFail(_) => SearchAnswer::EmbedFail(FailReply::NotLeader { hint }),
+            SearchMethod::Requeue(_) => SearchAnswer::Requeue(RequeueReply::NotLeader { hint }),
+            _ => return Err(invalid()),
+        });
+    };
+    let epochs = handle.direct_epochs().await?;
+    match method {
+        SearchMethod::EmbedLease(request) => {
+            let reply = lease(worker, handle, &epochs, request).await?;
+            Ok(SearchAnswer::EmbedLease(reply))
+        }
+        SearchMethod::EmbedSet(request) => {
+            let _ = row(group, &request.key)?;
+            if request.routing_epoch != epochs.routing_epoch {
+                return Ok(SearchAnswer::EmbedSet(SetReply::Retry));
+            }
+            let value = dense(handle.resources(), request.value, vector)?;
+            let reply = match worker.executor.set(handle, request, value).await? {
+                SearchReply::Set { commit_ts } => SetReply::Set { commit_ts },
+                SearchReply::AlreadySet => SetReply::AlreadySet,
+                SearchReply::Obsolete => SetReply::Obsolete,
+                SearchReply::Rejected(Fault::InvalidBinding) => return Err(invalid()),
+                SearchReply::Rejected(_) => SetReply::Retry,
+                _ => return Err(unavailable()),
+            };
+            Ok(SearchAnswer::EmbedSet(reply))
+        }
+        SearchMethod::EmbedFail(request) => {
+            let (table_id, primary_key) = row(group, &request.key)?;
+            if request.routing_epoch != epochs.routing_epoch {
+                return Err(unavailable());
+            }
+            let command = EmbedFailed {
+                authority: epochs.authority,
+                table_id,
+                primary_key,
+                column: request.column,
+                source_version: request.source_version,
+                id: request.id,
+                attempt: request.attempt,
+                reason: request.reason,
+            };
+            let reply = match propose(handle, ParticipantCommand::EmbedFailed(command)).await? {
+                SearchReply::Counted { attempts } => FailReply::Counted { attempts },
+                SearchReply::EmbedFailed { attempts } => FailReply::Failed { attempts },
+                SearchReply::Unmatched => FailReply::Unmatched,
+                _ => return Err(unavailable()),
+            };
+            Ok(SearchAnswer::EmbedFail(reply))
+        }
+        SearchMethod::Requeue(request) => {
+            let (table_id, primary_key) = row(group, &request.key)?;
+            let command = RequeueEmbedding {
+                authority: epochs.authority,
+                table_id,
+                primary_key,
+                column: request.column,
+                source_version: request.source_version,
+                id: request.id,
+            };
+            let reply = match propose(handle, ParticipantCommand::RequeueEmbedding(command)).await?
+            {
+                SearchReply::Requeued { attempts, limit } => {
+                    RequeueReply::Requeued { attempts, limit }
+                }
+                SearchReply::Unmatched => RequeueReply::Unmatched,
+                _ => return Err(unavailable()),
+            };
+            Ok(SearchAnswer::Requeue(reply))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn token(handle: &ParticipantHandle) -> Option<LeaderToken> {
+    handle.direct_clock().ok()?.leader_token()
+}
+
+fn row(group: &GroupIdentity, key: &MvccKey) -> Result<(Uuid, Key), ProtocolError> {
+    match (&group.kind, key) {
+        (
+            GroupKind::Data { table_id, .. },
+            MvccKey::Row {
+                table_id: table,
+                primary_key,
+            },
+        ) if table_id == table => Ok((*table, primary_key.clone())),
+        _ => Err(invalid()),
+    }
+}
+
+fn dense(
+    resources: &WorkerSharedResources,
+    value: VecRef,
+    vector: &[u8],
+) -> Result<VectorValue, ProtocolError> {
+    let bytes = value.bytes(vector)?;
+    if bytes.is_empty()
+        || bytes.len() != vector.len()
+        || bytes.len() > VECTOR_BYTES as usize
+        || bytes
+            .chunks_exact(4)
+            .any(|b| !f32::from_le_bytes([b[0], b[1], b[2], b[3]]).is_finite())
+    {
+        return Err(invalid());
+    }
+    VectorValue::new(resources, VectorKind::Dense, bytes)
+}
+
+async fn propose(
+    handle: &ParticipantHandle,
+    command: ParticipantCommand,
+) -> Result<SearchReply, ProtocolError> {
+    let command = OwnedCommand::new_owned(command, handle.resources(), ByteClass::Data)?;
+    match handle.propose(command).await?.reply {
+        ParticipantReply::Search(reply) => Ok(reply),
+        _ => Err(unavailable()),
+    }
+}
+
+// u64::MAX reads the latest applied version and its 'e' records in one
+// snapshot. The lease caller has already taken the range's read barrier.
+async fn latest(
+    handle: &ParticipantHandle,
+    key: MvccKey,
+) -> Result<OwnedCommand<SearchRow>, ProtocolError> {
+    let latest = CommitTs::new(u64::MAX).map_err(|_| unavailable())?;
+    handle.search_row_local(latest, key, 4 << 20).await
+}
+
+async fn lease(
+    worker: &Worker,
+    handle: &Arc<ParticipantHandle>,
+    epochs: &ParticipantEpochs,
+    request: LeaseRequest,
+) -> Result<LeaseReply, ProtocolError> {
+    if request.routing_epoch != epochs.routing_epoch {
+        return Ok(LeaseReply::StaleRoute {
+            routing_epoch: epochs.routing_epoch,
+        });
+    }
+    if !(1..=PAGE).contains(&request.max_items)
+        || !(1..=60_000).contains(&request.lease_ms)
+        || request.columns.is_empty()
+        || request.columns.len() > MAX_SEARCH_COLUMNS
+    {
+        return Err(invalid());
+    }
+    let leases = worker.leases(handle);
+    let mut leases = leases.lock().await;
+    let leader = token(handle);
+    leases.refresh(leader, time::now());
+    if leader.is_none() {
+        return Ok(LeaseReply::NotLeader {
+            hint: handle.direct_leadership().0,
+        });
+    }
+    let columns = worker.executor.columns(handle, epochs).await?;
+    if columns.is_empty() {
+        return Ok(LeaseReply::Inactive);
+    }
+    let page = handle
+        .embed_records_local(leases.cursor.clone(), PAGE)
+        .await?;
+    let mut items = Vec::new();
+    let mut bytes = 512;
+    let more = !page.is_empty();
+    let mut claims = Vec::new();
+    let mut cursor = leases.cursor.clone();
+    for item in page {
+        let next = Some((item.key.clone(), item.column));
+        let claim = claim(&item)?;
+        if item.record.failed.is_some()
+            || !request.columns.contains(&item.column)
+            || !leases.available(&claim)
+        {
+            cursor = next;
+            continue;
+        }
+        let Some(column) = columns.iter().find(|col| col.id == item.column) else {
+            cursor = next;
+            continue;
+        };
+        let image = latest(handle, item.key.clone()).await?;
+        let SearchRow::Row {
+            value: Some(row),
+            search: Some(image),
+            ..
+        } = image.payload()?
+        else {
+            cursor = next;
+            continue;
+        };
+        // The page can cross a write. Match against the record in the
+        // same snapshot as the text before returning it to the embedder.
+        if !image
+            .records
+            .iter()
+            .any(|entry| entry.column == item.column && entry.record == item.record)
+        {
+            cursor = next;
+            continue;
+        }
+        let row: HashMap<&str, &serde_json::value::RawValue> =
+            serde_json::from_str(row.as_str()).map_err(|_| unavailable())?;
+        let Some(value) = row.get(column.source.as_str()) else {
+            return Err(unavailable());
+        };
+        let text: String = serde_json::from_str(value.get()).map_err(|_| unavailable())?;
+        let reply_item = LeasedItem {
+            key: item.key.clone(),
+            column: item.column,
+            model: column.model.clone(),
+            source_version: item.record.source_version,
+            id: item.record.id,
+            attempt: item.record.attempts,
+            text,
+        };
+        let size = serde_json::to_vec(&reply_item)
+            .map_err(|_| unavailable())?
+            .len()
+            + 1;
+        if size > LEASE_REPLY_BYTES - bytes {
+            if items.is_empty() {
+                return Err(unavailable());
+            }
+            break;
+        }
+        bytes += size;
+        cursor = next;
+        claims.push(claim);
+        items.push(reply_item);
+        if items.len() == usize::from(request.max_items)
+            || leases.until.len() + claims.len() == MAX_LEASES
+        {
+            break;
+        }
+    }
+    if leader != token(handle) {
+        return Ok(LeaseReply::NotLeader {
+            hint: handle.direct_leadership().0,
+        });
+    }
+    let current = handle.direct_epochs().await?;
+    if current.routing_epoch != epochs.routing_epoch {
+        return Ok(LeaseReply::StaleRoute {
+            routing_epoch: current.routing_epoch,
+        });
+    }
+    if current.direct_schema != epochs.direct_schema || current.schema_epoch != epochs.schema_epoch
+    {
+        return Ok(LeaseReply::Inactive);
+    }
+    if !more {
+        // Start another pass so rows inserted before our cursor get a turn.
+        cursor = None;
+    }
+    let expires = time::now() + Duration::from_millis(u64::from(request.lease_ms));
+    leases
+        .until
+        .extend(claims.into_iter().map(|key| (key, expires)));
+    leases.cursor = cursor;
+    Ok(LeaseReply::Items { items, more })
+}
+
+/// Pending and failed records by column on this range's current leader.
+/// The caller can select the current Catalog incarnations from these counts.
+pub async fn embed_counts(
+    range: &ParticipantHandle,
+) -> Result<HashMap<ColumnId, EmbedCounts>, ProtocolError> {
+    let leader = token(range).ok_or_else(unavailable)?;
+    let mut after = None;
+    let mut counts: HashMap<ColumnId, EmbedCounts> = HashMap::new();
+    loop {
+        let page = range.embed_records_local(after, PAGE).await?;
+        let Some(last) = page.last() else { break };
+        after = Some((last.key.clone(), last.column));
+        for item in page {
+            let counts = counts.entry(item.column).or_default();
+            let count = if item.record.failed.is_some() {
+                &mut counts.failed
+            } else {
+                &mut counts.pending
+            };
+            *count = count.checked_add(1).ok_or_else(unavailable)?;
+        }
+    }
+    if token(range) != Some(leader) {
+        return Err(unavailable());
+    }
+    Ok(counts)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmbedCounts {
+    pub pending: u64,
+    pub failed: u64,
+}
+
+fn unavailable() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::SearchUnavailable,
+        "embedding leader unavailable",
+        Outcome::NotApplied,
+    )
+}
+
+/// One key's current status, in the column order supplied by the SDK.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct KeyStatus {
+    pub pending: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+/// Read a key on its current leader. Only 'e' records for the current Catalog
+/// incarnations can answer the request.
+pub async fn key_status(
+    range: &ParticipantHandle,
+    routing_epoch: u64,
+    key: MvccKey,
+    columns: &[String],
+) -> Result<KeyStatus, ProtocolError> {
+    let leader = token(range).ok_or_else(unavailable)?;
+    let worker = range
+        .resources()
+        .worker_id()
+        .and_then(worker)
+        .ok_or_else(unavailable)?;
+    let epochs = range.direct_epochs().await?;
+    if routing_epoch != epochs.routing_epoch {
+        return Err(unavailable());
+    }
+    let definitions = worker.executor.columns(range, &epochs).await?;
+    let _ = row(range.identity(), &key)?;
+    range.direct_barrier().await?;
+    let image = latest(range, key).await?;
+    let SearchRow::Row { search, .. } = image.payload()? else {
+        return Err(unavailable());
+    };
+    let mut status = KeyStatus::default();
+    for name in columns {
+        let column = definitions
+            .iter()
+            .find(|col| col.name.as_str() == name)
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::ValidationError,
+                    "unknown embedded column",
+                    Outcome::NotApplied,
+                )
+            })?;
+        let record = search
+            .as_ref()
+            .and_then(|image| image.records.iter().find(|item| item.column == column.id));
+        if let Some(item) = record {
+            if item.record.failed.is_some() {
+                status.failed.push(name.clone());
+            } else {
+                status.pending.push(name.clone());
+            }
+        }
+    }
+    let current = range.direct_epochs().await?;
+    if token(range) != Some(leader)
+        || current.schema_epoch != epochs.schema_epoch
+        || current.direct_schema != epochs.direct_schema
+        || current.routing_epoch != routing_epoch
+    {
+        return Err(unavailable());
+    }
+    Ok(status)
+}
+
+/// One physical page for the operator. A page can have no failed records and
+/// still have a continuation, since pending records share the same index.
+pub async fn failed_page(
+    range: &ParticipantHandle,
+    after: Option<(MvccKey, ColumnId)>,
+) -> Result<(Vec<RequeueRequest>, Option<(MvccKey, ColumnId)>), ProtocolError> {
+    let leader = token(range).ok_or_else(unavailable)?;
+    let page = range.embed_records_local(after, PAGE).await?;
+    let next = page.last().map(|item| (item.key.clone(), item.column));
+    if token(range) != Some(leader) {
+        return Err(unavailable());
+    }
+    let failed = page
+        .into_iter()
+        .filter(|item| item.record.failed.is_some())
+        .map(|item| RequeueRequest {
+            group: range.identity().clone(),
+            key: item.key,
+            column: item.column,
+            source_version: item.record.source_version,
+            id: item.record.id,
+        })
+        .collect();
+    Ok((failed, next))
+}
+
+#[cfg(test)]
+mod tests;

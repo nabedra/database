@@ -5,7 +5,7 @@ import threading
 import unittest
 from uuid import UUID
 
-from nabedra import BatchError, Database, LimitExceededError, TransportError, UnknownOutcomeError, ValidationError
+from nabedra import BatchError, Database, LimitExceededError, ProtocolError, TransportError, UnknownOutcomeError, ValidationError
 
 LIMIT = 8 * 1024 * 1024
 TABLE_ID = '12345678-1234-4234-8234-123456789abc'
@@ -24,7 +24,8 @@ class Handler(BaseHTTPRequestHandler):
         payload = request['payload']
         if request['operation'] == 'table.describe':
             data = self.server.descriptor
-        elif request['operation'] == 'table.search_status':
+        elif request['operation'] == 'table.embedding_status':
+            self.server.polls.append((len(self.server.chunks), payload))
             data = self.server.statuses.pop(0) if len(self.server.statuses) > 1 else self.server.statuses[0]
         else:
             items = payload.get('rows', payload.get('keys'))
@@ -46,9 +47,8 @@ def all_applied(_, items):
     return {'outcomes': [APPLIED] * len(items)}
 
 
-def status(pending):
-    return {'columns': {'vec': {'state': 'ready', 'lag_ms': 1, 'pending_embeddings': pending,
-                                'failed_embeddings': 0, 'recall': None}}}
+def status(pending=(), failed=(), count=1):
+    return {'keys': [{'pending': list(pending), 'failed': list(failed)} for _ in range(count)]}
 
 
 class BatchTests(unittest.TestCase):
@@ -57,7 +57,8 @@ class BatchTests(unittest.TestCase):
         self.server.daemon_threads = True
         self.server.descriptor = {'id': TABLE_ID, 'name': 'users', 'schema': {'id': 'int64', 'note': 'utf8'},
                                   'key': 'id', 'format': 'parquet'}
-        self.server.chunks, self.server.answer, self.server.statuses = [], all_applied, [status(0)]
+        self.server.chunks, self.server.polls = [], []
+        self.server.answer, self.server.statuses = all_applied, [status()]
         thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01})
         thread.start()
         self.addCleanup(thread.join)
@@ -202,17 +203,45 @@ class BatchTests(unittest.TestCase):
         self.server.descriptor['embed'] = {'vec': {'source': 'note', 'model': 'm'}}
         return self.table
 
-    def test_wait_for_embedding_polls_until_nothing_is_pending(self):
+    def test_vs13_wait_for_embedding_polls_only_this_calls_keys(self):
         table = self.embedded()()
-        self.server.statuses = [status(2), {'columns': {}}, status(0)]
+        self.assertEqual(table.upsert_many([{'id': 9, 'note': 'unrelated'}]), 1)
+        self.server.statuses = [status(['vec']), status(failed=['vec'])]
         self.assertEqual(table.upsert_many([{'id': 1, 'note': 'a'}], wait_for_embedding=True), 1)
-        self.assertEqual(len(self.server.statuses), 1)
-        self.server.statuses = [status(2)]
+        self.assertEqual(self.server.polls, [(2, {'table_id': TABLE_ID, 'keys': [1], 'columns': ['vec']})] * 2)
         self.assertEqual(table.upsert_many([], wait_for_embedding=True), 0)
+        self.assertEqual(len(self.server.polls), 2)
 
-    def test_wait_for_embedding_reports_applied_rows_when_it_times_out_or_fails(self):
-        table = self.embedded()(0.3)
-        for answers, cause in (([status(1)], None), ([None], TransportError)):
+    def test_vs13_wait_paginates_keys_after_all_write_chunks_apply(self):
+        table = self.embedded()()
+        self.server.statuses = [status(count=128)] * 78 + [status(count=17)]
+        keys = range(20_010, 10_009, -1)
+        self.assertEqual(table.upsert_many(
+            ({'id': key, 'note': 'a'} for key in keys), wait_for_embedding=True), len(keys))
+        self.assertEqual(self.sizes(), [10_000, 1])
+        self.assertEqual([count for count, _ in self.server.polls], [2] * 79)
+        pages = [payload['keys'] for _, payload in self.server.polls]
+        self.assertEqual([len(page) for page in pages], [128] * 78 + [17])
+        self.assertEqual([key for page in pages for key in page], list(keys))
+
+    def test_vs13_wait_paginates_keys_by_encoded_bytes(self):
+        self.server.descriptor['schema']['id'] = 'utf8'
+        table = self.embedded()()
+        self.server.statuses = [status(count=8), status()]
+        self.assertEqual(table.upsert_many(
+            ({'id': str(n) + 'x' * 960_000, 'note': 'a'} for n in range(9)),
+            wait_for_embedding=True), 9)
+        self.assertEqual([len(payload['keys']) for _, payload in self.server.polls], [8, 1])
+
+    def test_vs13_wait_for_embedding_reports_applied_rows_when_it_times_out_or_fails(self):
+        self.embedded()
+        self.server.descriptor['schema']['other_vec'] = {'type': 'vector', 'dim': 2}
+        self.server.descriptor['embed']['other_vec'] = {'source': 'note', 'model': 'm'}
+        table = self.table(0.3)
+        scenarios = (([status(['vec'])], None), ([None], TransportError),
+                     ([status(count=0)], ProtocolError), ([status(['other'])], ProtocolError),
+                     ([status(['vec'], ['vec'])], ProtocolError))
+        for answers, cause in scenarios:
             self.server.statuses = answers
             with self.subTest(cause=cause), self.assertRaises(BatchError) as caught:
                 table.upsert_many([{'id': 1, 'note': 'a'}], wait_for_embedding=True)

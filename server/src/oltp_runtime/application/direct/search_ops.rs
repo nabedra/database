@@ -13,12 +13,13 @@ use super::{DirectGateway, Routed};
 use crate::protocol::{ErrorCode, Operation, Outcome, ProtocolError};
 
 /// The operation names this module routes.
-pub(super) const OPERATIONS: [&str; 7] = [
+pub(super) const OPERATIONS: [&str; 8] = [
     "table.add_column",
     "table.drop_column",
     "table.add_full_text",
     "table.drop_full_text",
     "table.search_status",
+    "table.embedding_status",
     "query.rank",
     "query.rank_many",
 ];
@@ -41,7 +42,9 @@ pub(super) async fn route(gateway: &DirectGateway, body: &[u8]) -> Result<Routed
         | Operation::AddFullText(_)
         | Operation::DropFullText(_)
         | Operation::SearchStatus(_) => super::search_ddl::route(gateway, &request).await,
-        // K: `table.embedding_status` (2.5) gets its arm with its operation.
+        Operation::EmbeddingStatus(payload) => {
+            super::embedding_status::route(gateway, &request, payload).await
+        }
         _ => Ok(Routed::Queued),
     }
 }
