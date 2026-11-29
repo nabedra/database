@@ -48,7 +48,12 @@ pub(crate) struct SearchEndpoint {
 
 /// W uses; E's RPC client implements; `testkit::FakeFeed`.
 pub(crate) trait FeedClient: Send + Sync {
-    fn tail<'a>(&'a self, voter: &'a VoterAddr, req: TailRequest) -> SearchFuture<'a, TailReply>;
+    /// The reply and its vector section (section 1), which the reply's `VecRef`s point into.
+    fn tail<'a>(
+        &'a self,
+        voter: &'a VoterAddr,
+        req: TailRequest,
+    ) -> SearchFuture<'a, (TailReply, Bytes)>;
     fn snapshot_open<'a>(
         &'a self,
         voter: &'a VoterAddr,
@@ -58,7 +63,7 @@ pub(crate) trait FeedClient: Send + Sync {
         &'a self,
         voter: &'a VoterAddr,
         req: SnapshotPageRequest,
-    ) -> SearchFuture<'a, SnapshotPageReply>;
+    ) -> SearchFuture<'a, (SnapshotPageReply, Bytes)>;
     fn snapshot_close<'a>(
         &'a self,
         voter: &'a VoterAddr,

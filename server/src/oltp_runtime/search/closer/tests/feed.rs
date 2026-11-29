@@ -45,7 +45,7 @@ fn live(rows: &BTreeMap<i64, Row>) -> Live {
 
 const SEED_ENV: &str = "NABEDRA_SEARCH_TEST_SEED";
 
-fn test_rng(salt: u64) -> Rng {
+pub(super) fn test_rng(salt: u64) -> Rng {
     let seed = match std::env::var(SEED_ENV) {
         Ok(value) => match value.strip_prefix("0x") {
             Some(hex) => u64::from_str_radix(hex, 16),
@@ -60,16 +60,16 @@ fn test_rng(salt: u64) -> Rng {
 }
 
 /// Seeded and stable: a failure names the seed that repeats its script.
-struct Rng(u64);
+pub(super) struct Rng(u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
@@ -582,7 +582,7 @@ impl Cluster {
         assert!(reader.schema.is_none_or(|epoch| epoch == 1), "{:?}", reader.schema);
     }
     /// Raft snapshot and log purge on `voter` up to what it applied.
-    async fn purge(&self, voter: usize, through: u64) {
+    pub(super) async fn purge(&self, voter: usize, through: u64) {
         let raft = &self.voters[voter].consensus.raft;
         watchdog(|| async {
             let applied = self.voters[voter].consensus.applied_index().unwrap_or(0);
@@ -610,7 +610,7 @@ impl Cluster {
     /// back: every vector record of the range's state is gone from the pool's
     /// store (a missing `'x'` is value damage, C2 and L6). The state keys are
     /// `0x40 ‖ group ‖ 's' ‖ generation ‖ key`, the generation at `'a'`.
-    async fn lose_vectors(&self, voter: usize) -> usize {
+    pub(super) async fn lose_vectors(&self, voter: usize) -> usize {
         let pool = self.voters[voter].pool.clone();
         let group = self.group.group_id;
         nabedra_rt::task::spawn_blocking(move || {
@@ -648,7 +648,7 @@ impl Cluster {
     }
     /// Stops a voter whose replica may already have failed (a quarantined
     /// group refuses its own log writes).
-    async fn halt(&mut self, voter: usize) {
+    pub(super) async fn halt(&mut self, voter: usize) {
         let v = &mut self.voters[voter];
         if !v.running {
             return;

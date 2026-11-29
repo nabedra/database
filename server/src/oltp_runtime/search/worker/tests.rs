@@ -1,0 +1,1475 @@
+//! The search worker process against `testkit::FakeFeed`, `FakeLeader` and `FakeControl`
+//! (contract-w2 1.1 W): the barrier client's coalescing and correlation, the feed's voter choice,
+//! installs after a purge, serving rules per range and column, drops by epoch, and reports. Each
+//! process-level mutant of the specs breaks the scenario named after its rule.
+use super::{assign::Enrollment, *};
+use crate::{
+    oltp::mvcc::{
+        catalog::{CatalogSearchColumn, CatalogSearchKind, ColumnLife, ShardRoute},
+        vector::{SearchColumn, VectorKind},
+    },
+    oltp_replication::{
+        search_rpc::*,
+        types::{AppliedPosition, CommitTs, Digest, GroupKind, Text, WorkerEnrollment},
+    },
+    oltp_runtime::search::testkit::{
+        FAKE_DENSE, FakeChange, FakeControl, FakeFeed, FakeLeader, HeldCall,
+    },
+    protocol::{
+        ColumnType as WireType, ErrorCode, Key, ProtocolError, RankOp, SearchOptions, TableFormat,
+    },
+};
+use bytes::Bytes;
+use std::{sync::atomic::Ordering, time::Duration};
+
+const TABLE: Uuid = Uuid::from_u128(0x7a);
+const ME: Uuid = Uuid::from_u128(0x5e);
+const G: u128 = 0x91;
+
+fn group(id: u128) -> GroupIdentity {
+    GroupIdentity {
+        cluster_id: Uuid::from_u128(1),
+        database: Text::new("db".into()).unwrap(),
+        group_id: Uuid::from_u128(id),
+        kind: GroupKind::Data {
+            table_id: TABLE,
+            shard_id: Uuid::from_u128(id),
+        },
+        group_format_version: 1,
+    }
+}
+
+fn voter(g: u128, node: u64) -> VoterAddr {
+    let worker = WorkerEnrollment {
+        worker_id: Uuid::from_u128(1000 + u128::from(node)),
+        incarnation: Uuid::from_u128(1),
+        certificate_sha256: Digest::from_bytes([0; 32]),
+        endpoint: Text::new("127.0.0.1:1".into()).unwrap(),
+        server_name: Text::new("n".into()).unwrap(),
+        enrollment_revision: 1,
+    };
+    VoterAddr {
+        group: group(g),
+        node_id: node,
+        worker,
+    }
+}
+
+fn all() -> KeySpan {
+    KeySpan {
+        start: None,
+        end: None,
+    }
+}
+
+#[derive(Default)]
+struct FakeDirectory {
+    voters: Mutex<BTreeMap<Uuid, Vec<Voter>>>,
+    enrolled: Mutex<Vec<Enrollment>>,
+}
+
+fn descriptor() -> TableDescriptor {
+    let schema = [
+        ("id", WireType::Int64),
+        ("tag", WireType::Utf8),
+        ("emb", WireType::Vector(2)),
+    ];
+    TableDescriptor {
+        id: TABLE,
+        name: "t".into(),
+        schema: schema.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(),
+        key: "id".into(),
+        format: TableFormat::Parquet,
+        search: SearchOptions::default(),
+    }
+}
+
+impl Directory for FakeDirectory {
+    fn enroll<'a>(&'a self, member: Enrollment) -> SearchFuture<'a, ()> {
+        Box::pin(async move {
+            self.enrolled.lock().unwrap().push(member);
+            Ok(())
+        })
+    }
+    fn voters<'a>(&'a self, group: &'a GroupIdentity) -> SearchFuture<'a, Vec<Voter>> {
+        Box::pin(async move {
+            Ok(self
+                .voters
+                .lock()
+                .unwrap()
+                .get(&group.group_id)
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+    fn descriptor<'a>(&'a self, _table_id: Uuid) -> SearchFuture<'a, TableDescriptor> {
+        Box::pin(async move { Ok(descriptor()) })
+    }
+}
+
+struct Fx {
+    worker: Arc<Worker>,
+    feed: Arc<FakeFeed>,
+    leader: Arc<FakeLeader>,
+    control: Arc<FakeControl>,
+}
+
+fn assignment(epoch: u64, since: u64, draining: Option<Draining>) -> SearchAssignment {
+    let replica = SearchReplica {
+        worker_id: ME,
+        since_epoch: since,
+        draining,
+    };
+    SearchAssignment {
+        table_id: TABLE,
+        epoch,
+        shards: vec![SearchShard {
+            spans: vec![all()],
+            replicas: vec![replica],
+        }],
+        next: None,
+    }
+}
+
+fn routes(columns: &[(u16, &str)]) -> RoutesReply {
+    let column = |(id, name): &(u16, &str)| CatalogSearchColumn {
+        id: *id,
+        name: Text::new((*name).into()).unwrap(),
+        kind: CatalogSearchKind::Vector(SearchColumn {
+            id: *id,
+            kind: VectorKind::Dense,
+            dim: 2,
+            source: None,
+        }),
+        state: ColumnLife::Ready,
+    };
+    let shard = ShardRoute {
+        group: group(G),
+        span: all(),
+        schema_epoch: 1,
+        routing_epoch: 1,
+    };
+    RoutesReply {
+        schema_epoch: 1,
+        routing_epoch: 1,
+        shards: vec![shard],
+        next: None,
+        columns: columns.iter().map(column).collect(),
+    }
+}
+
+fn config() -> Config {
+    Config {
+        worker_id: ME,
+        database: "db".into(),
+        zone: "a".into(),
+        tables: vec![TABLE],
+        poll: Duration::from_millis(100),
+        barrier_retry: Duration::from_millis(40),
+        lag_entries: 2,
+        reply_bytes: 1 << 20,
+        ..Config::default()
+    }
+}
+
+pub(crate) fn shared() -> Arc<crate::oltp::pool::WorkerSharedResources> {
+    crate::oltp::pool::WorkerSharedResources::new(
+        2,
+        crate::config::WorkerResources {
+            max_threads: 4,
+            ..Default::default()
+        },
+        crate::oltp::pool::SharedResourceConfig::default(),
+    )
+    .unwrap()
+}
+
+fn fx(mutant: &'static str) -> Fx {
+    fx_with(mutant, |feed| feed)
+}
+
+/// `fx` with the worker's feed client wrapped.
+fn fx_with(
+    mutant: &'static str,
+    wrap: impl FnOnce(Arc<dyn FeedClient>) -> Arc<dyn FeedClient>,
+) -> Fx {
+    let (feed, leader, control) = (
+        Arc::new(FakeFeed::default()),
+        Arc::new(FakeLeader::default()),
+        Arc::new(FakeControl::default()),
+    );
+    let directory = Arc::new(FakeDirectory::default());
+    feed.group(Uuid::from_u128(G), |g| {
+        g.table = TABLE;
+        g.dim = 2;
+    });
+    control
+        .assignments
+        .lock()
+        .unwrap()
+        .insert(TABLE, assignment(1, 1, None));
+    control
+        .table_routes
+        .lock()
+        .unwrap()
+        .insert(TABLE, routes(&[(FAKE_DENSE, "emb")]));
+    // Node 2 is in this worker's zone, so the feed reads it first.
+    let voters = vec![
+        Voter {
+            addr: voter(G, 1),
+            zone: "b".into(),
+        },
+        Voter {
+            addr: voter(G, 2),
+            zone: "a".into(),
+        },
+    ];
+    directory
+        .voters
+        .lock()
+        .unwrap()
+        .insert(Uuid::from_u128(G), voters);
+    let ports = Ports {
+        feed: wrap(feed.clone()),
+        leader: leader.clone(),
+        control: control.clone(),
+        directory,
+    };
+    let worker = Worker::start(config(), ports, shared(), Mutants(mutant)).unwrap();
+    Fx {
+        worker,
+        feed,
+        leader,
+        control,
+    }
+}
+
+impl Fx {
+    fn push(&self, changes: Vec<FakeChange>) {
+        self.feed
+            .group(Uuid::from_u128(G), |g| g.log.push((1, changes)));
+        self.commit();
+    }
+    fn put(&self, key: i64, ts: u64, v: [f32; 2]) {
+        let json = format!("{{\"id\":{key},\"tag\":\"t{ts}\"}}");
+        self.push(vec![FakeChange::Row {
+            key,
+            ts,
+            row: Some((json, Some(v.to_vec()))),
+        }]);
+    }
+    fn delete(&self, key: i64, ts: u64) {
+        self.push(vec![FakeChange::Row { key, ts, row: None }]);
+    }
+    /// The leader's committed position is the end of the log.
+    fn commit(&self) {
+        let len = self.feed.groups.lock().unwrap()[&Uuid::from_u128(G)]
+            .log
+            .len() as u64;
+        let at = AppliedPosition {
+            term: 1,
+            node_id: 0,
+            index: len,
+        };
+        self.leader
+            .committed
+            .lock()
+            .unwrap()
+            .insert(Uuid::from_u128(G), at);
+    }
+    fn phase(&self) -> Option<Phase> {
+        self.worker
+            .range(TABLE, convert::range_id(&group(G)))
+            .map(|r| r.phase)
+    }
+    async fn until(&self, phase: Phase) {
+        for _ in 0..500 {
+            self.worker.poll().await;
+            if self.phase() == Some(phase) {
+                return;
+            }
+            nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the range never reached {phase:?}: {:?}", self.phase());
+    }
+    async fn query(&self, read: ReadMode, ranges: Vec<QueryRange>, column: u16) -> QueryReply {
+        let (req, vectors) = query_request(read, ranges, column);
+        self.worker
+            .query(req, &vectors)
+            .await
+            .unwrap()
+            .0
+    }
+    async fn latest(&self) -> QueryReply {
+        self.query(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE)
+            .await
+    }
+}
+
+fn query_request(read: ReadMode, ranges: Vec<QueryRange>, column: u16) -> (QueryRequest, Bytes) {
+    let mut section = VectorSection::new(1 << 20);
+    let probe = Probe::Dense(section.push_f32(&[1.0, 0.0]).unwrap());
+    let req = QueryRequest {
+        table_id: TABLE,
+        assignment_epoch: 1,
+        ranges,
+        read,
+        rankings: vec![WorkerRanking {
+            column,
+            op: RankOp::Dot,
+            probe,
+        }],
+        fused: true,
+        filter: None,
+        limit: 100,
+        candidates: 100,
+        recall: 1.0,
+        exact: true,
+        rerank: None,
+        rerank_candidates: 0,
+        select: vec![Text::new("tag".into()).unwrap()],
+        stats: Vec::new(),
+        budget: QueryBudget {
+            cpu_us: 1 << 40,
+            io_bytes: u64::MAX,
+            memory_bytes: u64::MAX,
+            deadline_ms: 300,
+        },
+        class: QueryClass::Interactive,
+    };
+    (req, Bytes::from(section.into_bytes()))
+}
+
+fn whole(g: u128, routing_epoch: u64) -> QueryRange {
+    QueryRange {
+        group: group(g),
+        routing_epoch,
+        span: all(),
+    }
+}
+
+/// The keys and commit timestamps of a reply's first list.
+fn keys(reply: &QueryReply) -> Option<BTreeMap<i64, u64>> {
+    let QueryReply::Done { lists, rows, .. } = reply else {
+        return None;
+    };
+    let key = |c: &Candidate| match &rows[c.row as usize].key {
+        Key::Int64(k) => (*k, rows[c.row as usize].commit_ts.get()),
+        Key::Utf8(_) => (-1, 0),
+    };
+    Some(lists[0].iter().map(key).collect())
+}
+
+fn refusals(reply: &QueryReply) -> Vec<Refusal> {
+    match reply {
+        QueryReply::Refused { refusals, .. } => refusals.iter().map(|(_, r)| r.clone()).collect(),
+        QueryReply::Done { .. } => Vec::new(),
+    }
+}
+
+// ----- Barriers (SearchLatest JoinBarrier .. RecvReply).
+
+fn barriers(mutant: &'static str) -> (Arc<Barriers>, Arc<FakeLeader>) {
+    let leader = Arc::new(FakeLeader::default());
+    leader.hold.store(true, Ordering::SeqCst);
+    (
+        Barriers::new(
+            leader.clone(),
+            Uuid::from_u128(9),
+            Duration::from_millis(40),
+            Mutants(mutant),
+        ),
+        leader,
+    )
+}
+
+fn ask(g: u128) -> (VoterAddr, BarrierRange) {
+    (
+        voter(g, 1),
+        BarrierRange {
+            group: group(g),
+            routing_epoch: 1,
+            columns: vec![1],
+        },
+    )
+}
+
+fn at(index: u64) -> BarrierReply {
+    BarrierReply {
+        ranges: vec![BarrierAnswer::At(AppliedPosition {
+            term: 1,
+            node_id: 1,
+            index,
+        })],
+    }
+}
+
+async fn held(leader: &FakeLeader, n: usize) -> Vec<HeldCall> {
+    for _ in 0..400 {
+        if leader.held.lock().unwrap().len() >= n {
+            return leader.take_held();
+        }
+        nabedra_rt::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("{n} barrier calls never came");
+}
+
+fn answer(h: HeldCall, reply: BarrierReply) {
+    let _ = h.reply.send(Ok(reply));
+}
+
+async fn answered(rx: &mut tokio::task::JoinHandle<Vec<Option<BarrierAnswer>>>) -> Option<u64> {
+    match nabedra_rt::time::timeout(Duration::from_millis(150), rx).await {
+        Ok(Ok(a)) => match a.into_iter().next().flatten() {
+            Some(BarrierAnswer::At(p)) => Some(p.index),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn join_after_send(mutant: &'static str) -> (Option<u64>, Option<u64>) {
+    let (b, leader) = barriers(mutant);
+    let (b1, b2) = (b.clone(), b.clone());
+    let mut q1 = nabedra_rt::task::spawn(async move { b1.wait(TABLE, vec![ask(G)]).await });
+    let first = held(&leader, 1).await.pop().unwrap();
+    // A write is acknowledged now; then a second query starts and must not take the first reply.
+    let mut q2 = nabedra_rt::task::spawn(async move { b2.wait(TABLE, vec![ask(G)]).await });
+    nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+    answer(first, at(5));
+    let a1 = answered(&mut q1).await;
+    // A query that joined the sent barrier needs no second one: only the correct worker sends it.
+    nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+    for second in leader.take_held() {
+        answer(second, at(9));
+    }
+    (a1, answered(&mut q2).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs01_a_query_joins_only_a_barrier_that_is_not_sent_yet() {
+    assert_eq!(join_after_send("none").await, (Some(5), Some(9)));
+    let (_, a2) = join_after_send("join_inflight_barrier").await;
+    assert_eq!(
+        a2,
+        Some(5),
+        "the mutant answers the late query with the earlier barrier"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs01_queries_waiting_together_share_one_barrier_rpc() {
+    let (b, leader) = barriers("none");
+    let (b1, b2) = (b.clone(), b.clone());
+    let mut q1 = nabedra_rt::task::spawn(async move { b1.wait(TABLE, vec![ask(G)]).await });
+    let first = held(&leader, 1).await.pop().unwrap();
+    let mut q2 = nabedra_rt::task::spawn(async move { b2.wait(TABLE, vec![ask(G)]).await });
+    let b3 = b.clone();
+    let mut q3 = nabedra_rt::task::spawn(async move { b3.wait(TABLE, vec![ask(G)]).await });
+    nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+    answer(first, at(3));
+    assert_eq!(answered(&mut q1).await, Some(3));
+    let mut next = held(&leader, 1).await;
+    nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        leader.held.lock().unwrap().is_empty(),
+        "two waiting queries share one RPC"
+    );
+    answer(next.pop().unwrap(), at(4));
+    assert_eq!(
+        (answered(&mut q2).await, answered(&mut q3).await),
+        (Some(4), Some(4))
+    );
+}
+
+async fn late_reply(mutant: &'static str) -> Option<u64> {
+    let (b, leader) = barriers(mutant);
+    let mut q = nabedra_rt::task::spawn(async move { b.wait(TABLE, vec![ask(G)]).await });
+    let first = held(&leader, 1).await.pop().unwrap();
+    // The deadline passes: the barrier is sent again under a new identity.
+    let retry = held(&leader, 1).await.pop().unwrap();
+    assert_ne!(first.call, retry.call);
+    assert_eq!(first.call.process, retry.call.process);
+    answer(first, at(3));
+    nabedra_rt::time::sleep(Duration::from_millis(10)).await;
+    answer(retry, at(7));
+    answered(&mut q).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_a_late_reply_to_an_earlier_try_answers_nothing() {
+    assert_eq!(late_reply("none").await, Some(7));
+    assert_eq!(late_reply("uncorrelated_reply").await, Some(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs03_barrier_retry_shares_the_query_deadline() {
+    delayed_barrier(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs03_reach_shares_the_query_deadline() {
+    delayed_barrier(true).await;
+}
+
+async fn delayed_barrier(retry_answers: bool) {
+    let f = fx("no_barrier_retry");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    f.leader.hold.store(true, Ordering::SeqCst);
+    let (mut req, vectors) = query_request(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    req.budget.deadline_ms = 500;
+    let start = nabedra_rt::time::now();
+    let query = nabedra_rt::time::timeout_at(
+        start + Duration::from_millis(650), f.worker.query(req, &vectors),
+    );
+    let (result, ()) = tokio::join!(query, async {
+        let first = held(&f.leader, 1).await.pop().unwrap();
+        nabedra_rt::time::sleep_until(start + Duration::from_millis(360)).await;
+        answer(first, BarrierReply { ranges: vec![BarrierAnswer::NotLeader { hint: None }] });
+        let retry = held(&f.leader, 1).await.pop().unwrap();
+        if retry_answers {
+            // The follower never reaches this index.
+            answer(retry, at(20));
+        } else {
+            // Keep its reply open until the query deadline has passed.
+            nabedra_rt::time::sleep_until(start + Duration::from_millis(650)).await;
+            drop(retry);
+        }
+    });
+    let (reply, _) = result.expect("barrier retry and reach must share the query deadline").unwrap();
+    let why = if retry_answers { Refusal::Behind } else { Refusal::Unavailable };
+    assert_eq!(refusals(&reply), vec![why]);
+}
+
+async fn lost_reply(mutant: &'static str) -> Option<u64> {
+    let (b, leader) = barriers(mutant);
+    let mut q = nabedra_rt::task::spawn(async move { b.wait(TABLE, vec![ask(G)]).await });
+    let first = held(&leader, 1).await.pop().unwrap();
+    drop(first); // The reply is lost.
+    nabedra_rt::time::sleep(Duration::from_millis(80)).await;
+    for h in leader.take_held() {
+        let _ = h.reply.send(Ok(at(6)));
+    }
+    answered(&mut q).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_a_lost_barrier_is_sent_again() {
+    assert_eq!(lost_reply("none").await, Some(6));
+    assert_eq!(lost_reply("no_barrier_retry").await, None);
+}
+
+// ----- Feed, install and serving.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_the_feed_reads_its_own_zone_first_and_leaves_a_voter_that_lags() {
+    let f = fx("none");
+    for k in 1..=3 {
+        f.put(k, 10 + k as u64, [1.0, 0.0]);
+    }
+    f.until(Phase::Ready).await;
+    assert_eq!(
+        f.feed.opens.lock().unwrap()[0],
+        2,
+        "the own-zone voter first"
+    );
+    // The own-zone voter stops at 3; the other one applies on.
+    f.feed.group(Uuid::from_u128(G), |g| {
+        g.applied.insert(2, 3);
+    });
+    for k in 4..=8 {
+        f.put(k, 20 + k as u64, [1.0, 0.0]);
+    }
+    let reply = f.query(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    let reply = nabedra_rt::time::timeout(Duration::from_secs(5), async {
+        let mut reply = reply.await;
+        for _ in 0..20 {
+            if keys(&reply).is_some_and(|k| k.len() == 8) {
+                break;
+            }
+            reply = f.latest().await;
+        }
+        reply
+    })
+    .await
+    .unwrap();
+    assert_eq!(keys(&reply).map(|k| k.len()), Some(8), "{reply:?}");
+    assert!(
+        f.feed.tails.lock().unwrap().iter().any(|(n, _)| *n == 1),
+        "it moved to the other voter"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_a_purged_log_installs_a_snapshot_and_serves_after_a_fresh_barrier() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // The voters purge their log behind the worker while it is stopped from reading.
+    f.feed.down.lock().unwrap().extend([1, 2]);
+    nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+    f.put(2, 12, [0.5, 0.0]);
+    f.put(3, 13, [0.25, 0.0]);
+    f.feed.group(Uuid::from_u128(G), |g| g.purged = 3);
+    f.feed.down.lock().unwrap().clear();
+    let mut reply = f.latest().await;
+    for _ in 0..50 {
+        if keys(&reply).is_some_and(|k| k.len() == 3) {
+            break;
+        }
+        f.worker.poll().await;
+        reply = f.latest().await;
+    }
+    assert_eq!(
+        keys(&reply),
+        Some(BTreeMap::from([(1, 11), (2, 12), (3, 13)]))
+    );
+    assert!(f.feed.opens.lock().unwrap().len() >= 2, "a second install");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs05_updates_and_deletes_show_at_the_next_barrier() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.put(2, 12, [0.5, 0.0]);
+    f.until(Phase::Ready).await;
+    assert_eq!(
+        keys(&f.latest().await),
+        Some(BTreeMap::from([(1, 11), (2, 12)]))
+    );
+    f.put(1, 21, [0.25, 0.0]);
+    f.delete(2, 22);
+    assert_eq!(keys(&f.latest().await), Some(BTreeMap::from([(1, 21)])));
+    let QueryReply::Done { rows, .. } = f.latest().await else {
+        panic!()
+    };
+    assert_eq!(
+        rows[0].columns.0.get(),
+        r#"{"tag":"t21"}"#,
+        "selected columns of the pinned row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs06_covered_is_the_workers_own_view_and_other_ranges_are_refused() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    let stale_span = QueryRange {
+        span: KeySpan {
+            start: Some(Key::Int64(5)),
+            end: None,
+        },
+        ..whole(G, 1)
+    };
+    let QueryReply::Done { covered, .. } = f
+        .query(ReadMode::Latest, vec![stale_span], FAKE_DENSE)
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(covered.len(), 1);
+    assert_eq!(
+        (covered[0].span.clone(), covered[0].at.index),
+        (all(), 1),
+        "not an echo of the request"
+    );
+    assert_eq!(
+        refusals(
+            &f.query(ReadMode::Latest, vec![whole(0x92, 1)], FAKE_DENSE)
+                .await
+        ),
+        vec![Refusal::NotHosted]
+    );
+    assert_eq!(
+        refusals(
+            &f.query(ReadMode::Latest, vec![whole(G, 2)], FAKE_DENSE)
+                .await
+        ),
+        vec![Refusal::StaleRoute]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs06_a_dropped_range_does_not_take_another_ranges_barrier() {
+    let f = fx("no_barrier_retry");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    let dropped = group(G - 1);
+    let id = convert::range_id(&dropped);
+    let mut info = f.worker.range(TABLE, convert::range_id(&group(G))).unwrap();
+    info.group = dropped;
+    info.stop = Arc::new(watch::channel(false).0);
+    f.worker.tables().get_mut(&TABLE).unwrap().ranges.insert(id, info);
+
+    f.leader.hold.store(true, Ordering::SeqCst);
+    let (reply, ()) = tokio::join!(
+        f.query(ReadMode::Latest, vec![whole(G - 1, 1), whole(G, 1)], FAKE_DENSE),
+        async {
+            let first = held(&f.leader, 1).await.pop().unwrap();
+            assert_eq!(first.req.ranges.len(), 2);
+            f.worker.recv_drop(TABLE, id, 1).await;
+            answer(first, BarrierReply {
+                ranges: vec![BarrierAnswer::NotLeader { hint: None }; 2],
+            });
+            let retry = held(&f.leader, 1).await.pop().unwrap();
+            assert_eq!(retry.req.ranges[0].group, group(G));
+            answer(retry, at(1));
+        },
+    );
+    assert_eq!(keys(&reply), Some(BTreeMap::from([(1, 11)])));
+}
+
+async fn behind_barrier(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // Acknowledged at the leader; no voter applied it yet.
+    f.feed.group(Uuid::from_u128(G), |g| {
+        g.applied.extend([(1, 1), (2, 1)]);
+    });
+    f.put(2, 12, [1.0, 0.0]);
+    f.latest().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs01_a_range_serves_latest_only_once_it_applied_the_barrier() {
+    assert_eq!(
+        refusals(&behind_barrier("none").await),
+        vec![Refusal::Behind]
+    );
+    // Served behind its barrier, the acknowledged write at 2 is missing.
+    assert_eq!(
+        keys(&behind_barrier("serve_behind_barrier").await),
+        Some(BTreeMap::from([(1, 11)]))
+    );
+}
+
+async fn after_drop(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    f.worker
+        .recv_drop(TABLE, convert::range_id(&group(G)), 1)
+        .await;
+    f.latest().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs06_a_replica_that_dropped_its_range_never_answers_for_it() {
+    assert_eq!(
+        refusals(&after_drop("none").await),
+        vec![Refusal::NotHosted]
+    );
+    assert_eq!(
+        keys(&after_drop("old_replica_serves_empty").await),
+        Some(BTreeMap::new())
+    );
+}
+
+async fn while_syncing(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.feed.down.lock().unwrap().extend([1, 2]);
+    f.worker.poll().await;
+    nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(f.phase(), Some(Phase::Install));
+    f.latest().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs06_a_range_being_synced_is_not_served() {
+    assert_eq!(
+        refusals(&while_syncing("none").await),
+        vec![Refusal::Behind]
+    );
+    assert_eq!(
+        keys(&while_syncing("serve_before_whole").await),
+        Some(BTreeMap::new())
+    );
+}
+
+async fn late_drop(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // Moved away and back: the worker holds the range under epoch 3 now.
+    f.control
+        .assignments
+        .lock()
+        .unwrap()
+        .insert(TABLE, assignment(3, 3, None));
+    f.worker.poll().await;
+    // The drop of the assignment that epoch 2 ended arrives late.
+    f.worker
+        .recv_drop(TABLE, convert::range_id(&group(G)), 2)
+        .await;
+    f.latest().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs06_a_late_drop_of_an_earlier_epoch_keeps_the_later_assignment() {
+    assert_eq!(
+        keys(&late_drop("none").await),
+        Some(BTreeMap::from([(1, 11)]))
+    );
+    assert_eq!(
+        refusals(&late_drop("drop_without_epoch").await),
+        vec![Refusal::NotHosted]
+    );
+}
+
+async fn re_added(mutant: &'static str) -> QueryReply {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // The column was dropped and added again: same name, incarnation 2, not synced here yet.
+    f.control
+        .table_routes
+        .lock()
+        .unwrap()
+        .insert(TABLE, routes(&[(FAKE_DENSE, "emb"), (2, "emb")]));
+    f.worker.poll().await;
+    f.query(ReadMode::Latest, vec![whole(G, 1)], 2).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs14_a_column_is_served_by_its_incarnation_never_by_its_name() {
+    assert_eq!(
+        refusals(&re_added("none").await),
+        vec![Refusal::SchemaChanged]
+    );
+    assert!(keys(&re_added("serve_by_name").await).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs14_reports_name_each_column_syncing_until_the_range_is_ready() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.feed.down.lock().unwrap().extend([1, 2]);
+    f.worker.poll().await;
+    let first = f.control.reports.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        first
+            .ranges
+            .iter()
+            .all(|r| r.columns.iter().all(|(_, s)| *s != ColumnState::Ready)),
+        "{first:?}"
+    );
+    f.feed.down.lock().unwrap().clear();
+    f.until(Phase::Ready).await;
+    f.worker.poll().await;
+    let last = f.control.reports.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        last.ranges[0].columns,
+        vec![(FAKE_DENSE, ColumnState::Ready)]
+    );
+    assert_eq!(
+        (last.worker_id, last.process, last.ranges[0].applied.index),
+        (ME, f.worker.process, 1)
+    );
+    // The heartbeat repeats it every poll.
+    let n = f.control.reports.lock().unwrap().len();
+    f.worker.poll().await;
+    assert_eq!(f.control.reports.lock().unwrap().len(), n + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs09_snapshot_reads_use_the_floor_and_ask_the_leader_to_keep_closing() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // An installed range has no floor until its feed brings a `Closed`.
+    f.push(vec![FakeChange::Closed { ts: 50, unix_ms: 1 }]);
+    f.put(2, 60, [1.0, 0.0]);
+    let mut floor = None;
+    for _ in 0..200 {
+        let floors = f
+            .worker
+            .floors(FloorsRequest {
+                table_id: TABLE,
+                ranges: vec![whole(G, 1)],
+            })
+            .await
+            .unwrap();
+        floor = floors.floors[0].1.map(|(ts, _)| ts.get());
+        if floor.is_some() {
+            break;
+        }
+        nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(floor, Some(50));
+    let cut = |c: u64| ReadMode::Snapshot {
+        cut: CommitTs::new(c).unwrap(),
+    };
+    assert_eq!(
+        keys(&f.query(cut(50), vec![whole(G, 1)], FAKE_DENSE).await),
+        Some(BTreeMap::from([(1, 11)]))
+    );
+    assert!(matches!(
+        refusals(&f.query(cut(70), vec![whole(G, 1)], FAKE_DENSE).await)[..],
+        [Refusal::CutTooNew { .. }]
+    ));
+    f.worker.poll().await;
+    let asked = f.leader.interest.lock().unwrap().clone();
+    assert!(
+        asked
+            .iter()
+            .any(|i| i.table_id == TABLE && i.until_unix_ms > nabedra_rt::time::unix_ms()),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn vs17_the_configuration_is_bounded_and_strict() {
+    let text = "worker_id = \"00000000-0000-0000-0000-00000000005e\"\ndatabase = \"db\" # comment\ntables = [\"00000000-0000-0000-0000-00000000007a\"]\ncores = 2\n";
+    let c = Config::parse(text).unwrap();
+    assert_eq!(
+        (c.worker_id, c.tables.clone(), c.cores),
+        (ME, vec![TABLE], 2)
+    );
+    assert!(Config::parse(&format!("{text}unknown = 1\n")).is_err());
+    assert!(Config::parse("database = \"db\"\n").is_err());
+    assert!(Config::parse(&"#".repeat(70_000)).is_err());
+}
+
+#[test]
+fn vs06_key_bytes_sort_like_primary_keys() {
+    use crate::oltp::mvcc::store::compare_primary;
+    let keys = [
+        Key::Int64(i64::MIN),
+        Key::Int64(-1),
+        Key::Int64(0),
+        Key::Int64(7),
+        Key::Int64(i64::MAX),
+        Key::Utf8(String::new()),
+        Key::Utf8("a".into()),
+        Key::Utf8("ab".into()),
+        Key::Utf8("b".into()),
+    ];
+    for a in &keys {
+        assert_eq!(
+            convert::decode_key(&convert::encode_key(a)).as_ref(),
+            Some(a)
+        );
+        for b in &keys {
+            assert_eq!(
+                convert::encode_key(a).cmp(&convert::encode_key(b)),
+                compare_primary(a, b),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+}
+
+/// One reply held by a peer that never takes it, then a second query: the arena bytes in use
+/// while the first is held, and the second reply's frame size.
+async fn slow_peer(mutant: &'static str) -> (usize, Result<usize, ProtocolError>) {
+    let f = fx(mutant);
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    let request = || {
+        let mut section = VectorSection::new(1 << 20);
+        let probe = Probe::Dense(section.push_f32(&[1.0, 0.0]).unwrap());
+        let req = QueryRequest {
+            table_id: TABLE,
+            assignment_epoch: 1,
+            ranges: vec![whole(G, 1)],
+            read: ReadMode::Latest,
+            rankings: vec![WorkerRanking {
+                column: FAKE_DENSE,
+                op: RankOp::Dot,
+                probe,
+            }],
+            fused: true,
+            filter: None,
+            limit: 10,
+            candidates: 10,
+            recall: 1.0,
+            exact: true,
+            rerank: None,
+            rerank_candidates: 0,
+            select: Vec::new(),
+            stats: Vec::new(),
+            budget: QueryBudget {
+                cpu_us: 1 << 40,
+                io_bytes: u64::MAX,
+                memory_bytes: u64::MAX,
+                deadline_ms: 300,
+            },
+            class: QueryClass::Interactive,
+        };
+        (req, Bytes::from(section.into_bytes()))
+    };
+    let call = |seq| CallId {
+        process: f.worker.process,
+        seq,
+    };
+    let soon = |ms| nabedra_rt::time::now() + Duration::from_millis(ms);
+    // A peer that never takes its reply: the transport holds it, and its charge, until the
+    // session's write deadline.
+    let (req, vectors) = request();
+    let held = f.worker.respond(call(1), req, vectors, soon(600)).await;
+    assert!(held.is_ok(), "{:?}", held.as_ref().err());
+    let (req, vectors) = request();
+    let fast = f.worker.respond(call(2), req, vectors, soon(300));
+    let fast = nabedra_rt::time::timeout(Duration::from_millis(1_000), fast)
+        .await
+        .expect("a reply wait ends at its deadline")
+        .map(|reply| {
+            let frame: SearchReplyFrame = serde_json::from_slice(reply.frame.as_slice()).unwrap();
+            assert_eq!(frame.call, call(2));
+            let head: SearchPrologue = serde_json::from_slice(reply.header.as_slice()).unwrap();
+            assert_eq!(head.body_bytes as usize, reply.frame.len());
+            reply.frame.len()
+        });
+    let used = f.worker.replies.used();
+    drop(held);
+    (used, fast)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs11_a_slow_peer_holding_one_reply_does_not_block_another_query() {
+    let (used, fast) = slow_peer("none").await;
+    let size = fast.expect("the second reply went out at once");
+    assert!(size < 4096);
+    // Each reply holds only its own bytes of the lane's arena.
+    assert!(used <= 2 * 4096, "{used}");
+    // A reply that reserves the whole arena makes every later one wait for it, so the second
+    // query ends at its own deadline with `Overloaded`, never answered.
+    let (used, fast) = slow_peer("reply_takes_the_arena").await;
+    assert_eq!(fast.unwrap_err().code, ErrorCode::Overloaded);
+    assert_eq!(used, 1 << 20);
+}
+
+/// The wait for reply bytes ends at the call's deadline: a full arena answers `Overloaded`
+/// instead of holding the call (and its handler slot) for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs11_a_reply_behind_a_full_arena_ends_at_its_deadline() {
+    async fn behind_full(mutant: &'static str) -> Option<Result<usize, ProtocolError>> {
+        let f = fx(mutant);
+        let arena = f.worker.replies.clone();
+        let _full = arena.reserve(arena.capacity()).unwrap();
+        let call = CallId {
+            process: f.worker.process,
+            seq: 1,
+        };
+        let deadline = nabedra_rt::time::now() + Duration::from_millis(100);
+        let reply = f
+            .worker
+            .reply(MethodName::Ping, call, SearchAnswer::Ping, Bytes::new(), deadline);
+        nabedra_rt::time::timeout(Duration::from_millis(1_000), reply)
+            .await
+            .ok()
+            .map(|r| r.map(|reply| reply.frame.len()))
+    }
+    let refused = behind_full("none").await.expect("ends at its deadline");
+    assert_eq!(refused.unwrap_err().code, ErrorCode::Overloaded);
+    assert!(behind_full("reply_waits_forever").await.is_none());
+}
+
+/// No reply is built that the SearchQuery lane would refuse to send.
+#[test]
+fn vs11_the_largest_reply_fits_the_query_lane() {
+    use crate::oltp_replication::multiplex::{TrafficClass, TransportConfig};
+    let lane = TransportConfig::default().payload_bytes[TrafficClass::SearchQuery as usize];
+    assert!(serve::MAX_REPLY_BYTES <= lane, "{} > {lane}", serve::MAX_REPLY_BYTES);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs17_query_probes_remain_charged_while_waiting_for_a_barrier() {
+    use crate::{
+        oltp::pool::ByteClass,
+        oltp_replication::multiplex::{AuthenticatedSession, ChargedSections, Endpoint, Purpose},
+    };
+    struct Role;
+    impl RoleCheck for Role {
+        fn role(&self, _: &crate::oltp_replication::types::WorkerIdentity) -> Option<CallerRole> {
+            Some(CallerRole::Worker)
+        }
+    }
+    let f = fx("no_barrier_retry");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    f.leader.hold.store(true, Ordering::SeqCst);
+
+    let (mut req, vectors) = query_request(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    req.budget.deadline_ms = 2_000;
+    let wire = SearchHeader {
+        version: SEARCH_VERSION,
+        call: CallId { process: ME, seq: 1 },
+        deadline_ms: 2_000,
+        method: SearchMethod::Query(req),
+    };
+    let shared = &f.worker.shared;
+    let before = shared.buffer_bytes_used(ByteClass::Data);
+    let body = shared.encode_in(ByteClass::Data, &wire, 1 << 20).unwrap();
+    let body_bytes = body.len();
+    let header = SearchPrologue {
+        version: SEARCH_VERSION,
+        method: MethodName::Query,
+        body_bytes: body.len() as u32,
+        vector_bytes: vectors.len() as u32,
+    };
+    let header = shared.encode_in(ByteClass::Progress, &header, MAX_PROLOGUE_BYTES).unwrap();
+    let sections = ChargedSections::for_test(
+        shared,
+        ByteClass::Data,
+        [Some(body), Some(shared.copy_bytes(&vectors).unwrap()), None],
+        0,
+    ).unwrap();
+    let group = GroupIdentity { kind: GroupKind::Control, ..group(0xc0) };
+    let identity = crate::oltp_replication::types::WorkerIdentity::from(&voter(G, 1).worker);
+    let session = AuthenticatedSession::for_test(
+        identity, identity, group.clone(), Purpose::SearchQuery, Uuid::nil(),
+    );
+    let endpoint = QueryEndpoint::new(f.worker.clone(), group, Arc::new(Role));
+    let handling = endpoint.handle(session, header, sections);
+    let (reply, held_bytes) = tokio::join!(handling, async {
+        let pending = held(&f.leader, 1).await.pop().unwrap();
+        let bytes = shared.buffer_bytes_used(ByteClass::Data);
+        answer(pending, at(1));
+        bytes
+    });
+    drop(reply.unwrap());
+    assert_eq!(
+        held_bytes,
+        before + body_bytes + vectors.len(),
+        "the request body and probe section stay charged during the query",
+    );
+    assert_eq!(shared.buffer_bytes_used(ByteClass::Data), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs17_query_caps_selected_rows_before_building_a_reply() {
+    let f = fx("none");
+    let tag = "a".repeat((serve::MAX_REPLY_BYTES / 3) + 1);
+    f.push((1..=3).map(|key| FakeChange::Row {
+        key,
+        ts: 11,
+        row: Some((format!(r#"{{"id":{key},"tag":"{tag}"}}"#), Some(vec![1.0, 0.0]))),
+    }).collect());
+    f.until(Phase::Ready).await;
+    let (mut req, vectors) = query_request(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    req.budget.deadline_ms = 2_000;
+    let query = f.worker.query(req, &vectors).await;
+    assert_eq!(query.err().map(|e| e.code), Some(ErrorCode::LimitExceeded));
+}
+
+/// A sparse value travels as E writes it (contract-w2 2.7): one buffer of `n` indices then `n`
+/// weights, under one `VecRef`. The worker indexes exactly those pairs.
+#[test]
+fn vs16_a_sparse_value_is_read_as_one_buffer_of_indices_then_weights() {
+    let mut layout = Layout::new(&descriptor());
+    layout.columns.insert(
+        7,
+        convert::Column::Vector {
+            kind: VectorKind::Sparse,
+            dim: 0,
+        },
+    );
+    let (indices, weights) = ([3u32, 9, 70_000], [0.5f32, -1.25, 8.0]);
+    let bytes: Vec<u8> = indices
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .chain(weights.iter().flat_map(|v| v.to_le_bytes()))
+        .collect();
+    let mut section = VectorSection::new(1 << 10);
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let at = section.push_u32(&words).unwrap();
+    let row = WireRow {
+        value: RowJson(
+            serde_json::value::RawValue::from_string(r#"{"id":4,"tag":"x"}"#.into()).unwrap(),
+        ),
+        blobs: Default::default(),
+        source: Default::default(),
+        vectors: vec![(7, VectorKind::Sparse, at)],
+    };
+    let key = crate::oltp::mvcc::MvccKey::Row {
+        table_id: TABLE,
+        primary_key: Key::Int64(4),
+    };
+    let (_, out) = layout.row(&key, &row, &section.into_bytes()).unwrap();
+    let [(7, ref i, ref w)] = out.sparse[..] else {
+        panic!("{:?}", out.sparse)
+    };
+    assert_eq!((&i[..], &w[..]), (&indices[..], &weights[..]));
+    // An odd number of words cannot be n indices and n weights.
+    assert!(convert::sparse(&bytes[..20]).is_err());
+}
+
+/// A voter refuses a page whose first entry does not fit the asked size. The worker asks
+/// again with the largest page a voter serves, so one big entry never stops its range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs02_an_entry_larger_than_a_page_is_asked_again_in_a_larger_page() {
+    /// A feed whose voters hold one entry larger than the worker's usual page.
+    struct Big(Arc<dyn FeedClient>);
+    impl FeedClient for Big {
+        fn tail<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: TailRequest,
+        ) -> SearchFuture<'a, (TailReply, Bytes)> {
+            Box::pin(async move {
+                if req.max_bytes < 8 << 20 {
+                    return Err(ProtocolError::new(
+                        ErrorCode::LimitExceeded,
+                        "one log entry's changes exceed the page budget",
+                        crate::protocol::Outcome::NotApplied,
+                    ));
+                }
+                self.0.tail(voter, req).await
+            })
+        }
+        fn snapshot_open<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotOpen,
+        ) -> SearchFuture<'a, SnapshotOpenReply> {
+            self.0.snapshot_open(voter, req)
+        }
+        fn snapshot_page<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotPageRequest,
+        ) -> SearchFuture<'a, (SnapshotPageReply, Bytes)> {
+            self.0.snapshot_page(voter, req)
+        }
+        fn snapshot_close<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotClose,
+        ) -> SearchFuture<'a, ()> {
+            self.0.snapshot_close(voter, req)
+        }
+    }
+    let f = fx_with("none", |feed| Arc::new(Big(feed)));
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    f.put(2, 12, [0.0, 1.0]);
+    assert_eq!(keys(&f.latest().await), Some([(1, 11), (2, 12)].into()));
+}
+
+/// VS11 on lane 21: the query endpoint checks the session's lane and group and the caller's
+/// role before any payload; an `Api` caller only for this worker's database, never a search or
+/// embedder process, and a call that is not a query carries no vectors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs11_the_query_lane_checks_lane_role_and_database_before_the_payload() {
+    use crate::oltp_replication::multiplex::{AuthenticatedSession, Endpoint, Purpose};
+    struct Role(Option<CallerRole>);
+    impl RoleCheck for Role {
+        fn role(&self, _: &crate::oltp_replication::types::WorkerIdentity) -> Option<CallerRole> {
+            self.0.clone()
+        }
+    }
+    let f = fx("none");
+    let control = GroupIdentity {
+        kind: GroupKind::Control,
+        ..group(0xc0)
+    };
+    let identity = crate::oltp_replication::types::WorkerIdentity::from(&voter(G, 1).worker);
+    let session = |group: &GroupIdentity, purpose| {
+        AuthenticatedSession::for_test(identity, identity, group.clone(), purpose, Uuid::nil())
+    };
+    let prologue = |method, vector_bytes| {
+        serde_json::to_vec(&SearchPrologue {
+            version: SEARCH_VERSION,
+            method,
+            body_bytes: 64,
+            vector_bytes,
+        })
+        .unwrap()
+    };
+    let text = |s: &str| Text::new(s.into()).unwrap();
+    let ask = |role: Option<CallerRole>, group: &GroupIdentity, purpose, method, vectors| {
+        let endpoint = QueryEndpoint::new(f.worker.clone(), control.clone(), Arc::new(Role(role)));
+        let session = session(group, purpose);
+        let header = prologue(method, vectors);
+        async move {
+            endpoint
+                .preflight(&session, &header)
+                .await
+                .map(|plan| plan.section_lengths)
+                .map_err(|e| e.code)
+        }
+    };
+    let api = || Some(CallerRole::Api(text("db")));
+    let q = Purpose::SearchQuery;
+    assert_eq!(
+        ask(api(), &control, q, MethodName::Query, 8).await,
+        Ok([64, 8, 0])
+    );
+    assert_eq!(
+        ask(Some(CallerRole::Worker), &control, q, MethodName::Ping, 0).await,
+        Ok([64, 0, 0])
+    );
+    let unauthorized = Err(ErrorCode::Unauthorized);
+    for role in [
+        None,
+        Some(CallerRole::Api(text("other"))),
+        Some(CallerRole::Search(text("db"))),
+        Some(CallerRole::Embed(text("db"))),
+    ] {
+        assert_eq!(ask(role, &control, q, MethodName::Query, 0).await, unauthorized);
+    }
+    // Another lane, another group, or a feed method on this lane.
+    assert_eq!(
+        ask(api(), &control, Purpose::SearchFeed, MethodName::Query, 0).await,
+        unauthorized
+    );
+    assert_eq!(ask(api(), &group(G), q, MethodName::Query, 0).await, unauthorized);
+    assert_eq!(ask(api(), &control, q, MethodName::Tail, 0).await, unauthorized);
+    assert_eq!(
+        ask(api(), &control, q, MethodName::Stats, 4).await,
+        Err(ErrorCode::ValidationError)
+    );
+}
+
+fn rv_text<const N: usize>(s: &str) -> Text<N> {
+    Text::new(s.into()).unwrap()
+}
+
+/// RV-INT2 proof: a range whose published search columns are all full-text must catch up and
+/// serve (F's `serves` accepts a serving text column). The catch-up barrier names only
+/// `TableIndex::serving` (vector columns), so it is never sent and the range stays CatchingUp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv_int2_a_range_serving_only_full_text_catches_up() {
+    use crate::oltp::mvcc::store::search::{SearchSchema, TextColumn};
+    let f = fx("none");
+    f.feed.group(Uuid::from_u128(G), |g| {
+        g.schema = Some(SearchSchema {
+            epoch: 1,
+            columns: Vec::new(),
+            high: 2,
+            names: Vec::new(),
+            serving: Vec::new(),
+            text: vec![TextColumn {
+                id: 2,
+                column: rv_text("tag"),
+                language: rv_text("simple"),
+                serving: true,
+            }],
+        });
+    });
+    let mut r = routes(&[]);
+    r.columns = vec![CatalogSearchColumn {
+        id: 2,
+        name: rv_text("tag_text"),
+        kind: CatalogSearchKind::FullText {
+            column: rv_text("tag"),
+            language: rv_text("simple"),
+        },
+        state: ColumnLife::Ready,
+    }];
+    f.control.table_routes.lock().unwrap().insert(TABLE, r);
+    f.push(vec![FakeChange::Row {
+        key: 1,
+        ts: 11,
+        row: Some((r#"{"id":1,"tag":"hello"}"#.into(), None)),
+    }]);
+    f.until(Phase::Ready).await;
+    let calls = f.leader.barrier.calls();
+    assert!(calls.iter().any(|(_, _, req)| {
+        req.ranges
+            .iter()
+            .any(|r| r.group == group(G) && r.columns == [2])
+    }));
+}
+
+/// RV-INT2 proof: a routing change that lands while an install of the old routing epoch is in
+/// flight must not be overwritten by that install's `CatchingUp` (feed.rs `install` ends with an
+/// unconditional phase update). Otherwise the range turns Ready under the new routing epoch from
+/// the snapshot of the old one, and no install of the new epoch runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv_int2_a_routing_change_during_an_install_installs_again() {
+    struct Gated {
+        inner: Arc<dyn FeedClient>,
+        gate: Arc<tokio::sync::Semaphore>,
+        entered: Arc<tokio::sync::Notify>,
+    }
+    impl FeedClient for Gated {
+        fn tail<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: TailRequest,
+        ) -> SearchFuture<'a, (TailReply, Bytes)> {
+            self.inner.tail(voter, req)
+        }
+        fn snapshot_open<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotOpen,
+        ) -> SearchFuture<'a, SnapshotOpenReply> {
+            self.inner.snapshot_open(voter, req)
+        }
+        fn snapshot_page<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotPageRequest,
+        ) -> SearchFuture<'a, (SnapshotPageReply, Bytes)> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                let _permit = self.gate.acquire().await;
+                self.inner.snapshot_page(voter, req).await
+            })
+        }
+        fn snapshot_close<'a>(
+            &'a self,
+            voter: &'a VoterAddr,
+            req: SnapshotClose,
+        ) -> SearchFuture<'a, ()> {
+            self.inner.snapshot_close(voter, req)
+        }
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (g, e) = (gate.clone(), entered.clone());
+    let f = fx_with("none", move |inner| {
+        Arc::new(Gated {
+            inner,
+            gate: g,
+            entered: e,
+        })
+    });
+    f.put(1, 11, [1.0, 0.0]);
+    f.worker.poll().await;
+    nabedra_rt::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the install reads its first page");
+    let mut moved = routes(&[(FAKE_DENSE, "emb")]);
+    moved.routing_epoch = 2;
+    moved.shards[0].routing_epoch = 2;
+    let span = KeySpan {
+        start: None,
+        end: Some(Key::Int64(5)),
+    };
+    moved.shards[0].span = span.clone();
+    f.control.table_routes.lock().unwrap().insert(TABLE, moved);
+    f.worker.poll().await;
+    let id = convert::range_id(&group(G));
+    assert_eq!(
+        f.worker.range(TABLE, id).map(|r| (r.routing_epoch, r.phase)),
+        Some((2, Phase::Install))
+    );
+    gate.add_permits(1 << 20);
+    f.until(Phase::Ready).await;
+    let tag = f
+        .worker
+        .on_core(TABLE, Class::Maintenance, move |t| {
+            t.status(id).map(|s| s.tag.routing_epoch)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tag,
+        2,
+        "Ready under routing epoch 2 from a snapshot of epoch 1 ({} snapshot opens)",
+        f.feed.opens.lock().unwrap().len()
+    );
+    assert_eq!(f.worker.range(TABLE, id).unwrap().span, span);
+}

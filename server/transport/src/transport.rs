@@ -5,6 +5,7 @@ use crate::{
 };
 use nabedra_oltp_types::types::{Digest, GroupKind, WorkerEnrollment};
 use nabedra_protocol::protocol::MAX_BODY_BYTES;
+use nabedra_resources::decode_budget::MAX_FIXED_COMMAND_BYTES;
 use nabedra_resources::memory::{GroupCapacityLease, RAFT_REPLICA_BYTES, ReplicaMetadataOwner};
 use nabedra_rt::time::{timeout, timeout_at};
 use rustls::pki_types::ServerName;
@@ -250,8 +251,11 @@ impl Default for TransportConfig {
                 128 << 10,
                 0,
                 // Search lanes: feed and embed requests are small; a query
-                // carries its probe vectors in section 1.
-                256 << 10,
+                // carries its probe vectors in section 1. A feed reply is one
+                // page of whole log entries, so it has to hold the largest
+                // entry's changes: at most a fixed command, and the page's
+                // frame and vector section around them (INT2).
+                MAX_FIXED_COMMAND_BYTES + (1 << 20),
                 4 << 20,
                 1 << 20,
             ],

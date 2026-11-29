@@ -6,6 +6,7 @@
 //! eligible row, bypassing the MUVERA candidate limit.
 
 mod fde;
+pub mod index;
 mod score;
 #[cfg(test)]
 mod tests;

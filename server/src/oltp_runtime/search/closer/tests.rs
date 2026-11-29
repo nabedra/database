@@ -72,6 +72,8 @@ use uuid::Uuid;
 mod tls;
 /// INT1: the real feed and the barrier together (contract-w2 section 3, E+F).
 mod feed;
+/// INT2: W's search worker on the real feed, barrier and query lane (contract-w2 section 3).
+mod worker;
 
 struct Dir(PathBuf);
 impl Drop for Dir {
@@ -248,6 +250,9 @@ struct Cluster {
     /// The direct schema epoch after the search fence.
     direct_epoch: u64,
     seq: AtomicU64,
+    /// The enrollment, certificate and directory of a search worker the voters know (INT2).
+    search: (WorkerEnrollment, crate::oltp_replication::TlsMaterial),
+    peers: Arc<Peers>,
     _dir: Dir,
 }
 
@@ -283,7 +288,9 @@ impl Cluster {
         let dir =
             Dir(std::env::temp_dir().join(format!("f-search-{}", nabedra_rt::ids::uuid_v4())));
         std::fs::create_dir_all(&dir.0).unwrap();
-        let certificates = tls::certificates(&dir.0, 3);
+        // Three voters, and a search worker (INT2) the voters' directory knows.
+        let mut certificates = tls::certificates(&dir.0, 4);
+        let search_tls = certificates.pop().unwrap();
         let cluster_id = nabedra_rt::ids::uuid_v4();
         let table = nabedra_rt::ids::uuid_v4();
         let group = GroupIdentity {
@@ -323,8 +330,26 @@ impl Cluster {
                 (node, member)
             })
             .collect();
+        // Its port is taken now and given back: the search worker binds it when it starts.
+        let search_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let search = WorkerEnrollment {
+            worker_id: nabedra_rt::ids::uuid_v4(),
+            incarnation: nabedra_rt::ids::uuid_v4(),
+            certificate_sha256: Digest::parse(search_tls.certificate_sha256()).unwrap(),
+            enrollment_revision: 1,
+            endpoint: Text::new(search_port.to_string()).unwrap(),
+            server_name: Text::try_from("localhost").unwrap(),
+        };
         let peers = Arc::new(Peers(
-            workers.iter().map(|w| (w.worker_id, w.clone())).collect(),
+            workers
+                .iter()
+                .chain([&search])
+                .map(|w| (w.worker_id, w.clone()))
+                .collect(),
         ));
         let status = Arc::new(Decided::default());
         let clock = Arc::new(AtomicU64::new(1_000_000));
@@ -418,6 +443,14 @@ impl Cluster {
                 shared: shared.clone(),
                 hosted: AtomicBool::new(true),
             });
+            // As the hosted manager binds it: the SearchFeed lane of the group's replica.
+            let endpoint = feed_endpoint(
+                group.clone(),
+                Arc::new(AnyRole),
+                local.clone(),
+                ImageCursors::default(),
+            );
+            resident.bind(Purpose::SearchFeed, endpoint.clone()).unwrap();
             voters.push(Voter {
                 node,
                 identity: WorkerIdentity::from(worker),
@@ -426,12 +459,7 @@ impl Cluster {
                 shared,
                 client,
                 leader,
-                endpoint: feed_endpoint(
-                    group.clone(),
-                    Arc::new(AnyRole),
-                    local.clone(),
-                    ImageCursors::default(),
-                ),
+                endpoint,
                 local,
                 pool,
                 _resident: resident,
@@ -455,6 +483,8 @@ impl Cluster {
             clock,
             stamps,
             seq: AtomicU64::new(0),
+            search: (search, search_tls),
+            peers,
             _dir: dir,
         };
         let (transition, catalog) = (nabedra_rt::ids::uuid_v4(), cluster.catalog_group_id);
@@ -492,6 +522,7 @@ impl Cluster {
                     dim: 2,
                     source: None,
                 }],
+                // Published: the search worker serves it (DB-9, INT2).
                 serving: vec![1],
                 text: Vec::new(),
                 names: vec![VectorName {

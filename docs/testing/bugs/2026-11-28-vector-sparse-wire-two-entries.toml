@@ -1,0 +1,14 @@
+id = "VEC-BUG-sparse-wire-two-entries"
+title = "The search worker read a sparse vector as two feed entries while the feed sends one buffer"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G05"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-28"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::vs16_a_sparse_value_is_read_as_one_buffer_of_indices_then_weights"
+seed = "unknown"
+why_not_caught = "W and E each tested against their own reading of the contract; only dense vectors crossed between them."
+invariant_added = "A sparse value is one VecRef of n indices then n weights (contract-w2 2.7), as written."
+fix_commits = ["cf60d45f34bd5f400f42e64e9a5a81cd2431bb59"]
+revert_patch_ok = false
