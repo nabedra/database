@@ -97,3 +97,24 @@ fn vs07_filter_bitmap_yields_only_matching_rows_across_word_boundaries() {
     let expected: Vec<_> = (0..131).filter(|i| ![0, 63, 130].contains(i)).collect();
     assert_eq!(matching(&inverse), expected);
 }
+
+#[test]
+fn vs07_high_recall_reads_on_when_one_of_many_units_may_reach_the_floor() {
+    use super::super::scan::{excess_bound, unit_confidence};
+
+    let excess = [-0.1, 0.1].repeat(16);
+    let enough = |recall, entries| {
+        RecallEstimate.enough(&Progress {
+            limit: 10,
+            recall,
+            units: 32,
+            origins: &[0; 10],
+            floor: 0.4,
+            reach: excess_bound(&excess, 32, unit_confidence(recall, entries)),
+        })
+    };
+    assert!(enough(0.99, 4));
+    assert!(!enough(0.99, 100_000));
+    assert_eq!(unit_confidence(0.95, 4), unit_confidence(0.95, 100_000));
+    assert!(enough(0.95, 100_000));
+}

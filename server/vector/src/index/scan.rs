@@ -93,8 +93,8 @@ const WINDOW: usize = 16;
 /// of its band. Every unit read tells how far the goodness of its best matching row, by the codes and
 /// its own length, lies above that promise. Over the recent window of units (the larger of 16 and
 /// half of what was read), that excess has a mean `m` and a deviation `s`. The next unit of every
-/// length band would reach its promise plus `m + z s`, with `z` the normal quantile of the recall
-/// asked, so a higher recall reads on.
+/// length band would reach its promise plus `m + z s`, with `z` the normal quantile at the
+/// per-unit confidence, so a higher recall reads on.
 /// The scan stops when none of them reaches the `limit`-th row, and none of that row came
 /// from the window either (`1 - hits(window) / limit >= recall`). It is a heuristic without a
 /// guarantee: the recall gates measure it.
@@ -129,9 +129,18 @@ pub(super) fn normal_quantile(p: f64) -> f64 {
     if p < 0.5 { -tail(p) } else { tail(1.0 - p) }
 }
 
-/// What the best row of a unit adds to its promise, at `recall`: the larger of `m + z s` and the
-/// `recall` quantile of the recent excesses themselves, whose tail is longer than a normal one.
-pub(super) fn excess_bound(excess: &[f32], units: usize, recall: f64) -> f64 {
+/// Allocate the miss probability across the scan. At high recall, four trials understate
+/// the risk of a late hit. The entry count bounds the number of nonempty units, including
+/// length bands whose next partition has yet to be discovered. Lower targets keep the original
+/// four-trial heuristic.
+pub(super) fn unit_confidence(recall: f64, entries: usize) -> f64 {
+    let trials = if recall >= 0.99 { entries.max(4) } else { 4 };
+    1.0 - (1.0 - recall) / trials as f64
+}
+
+/// What the best row of a unit adds to its promise: the larger of `m + z s` and the
+/// quantile of the recent excesses at the same confidence, to account for a heavier tail.
+pub(super) fn excess_bound(excess: &[f32], units: usize, tail: f64) -> f64 {
     let window = (units / 2).max(WINDOW);
     let recent = &excess[excess.len().saturating_sub(window)..];
     if recent.is_empty() {
@@ -140,9 +149,6 @@ pub(super) fn excess_bound(excess: &[f32], units: usize, recall: f64) -> f64 {
     let n = recent.len() as f64;
     let mean = recent.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
     let var = recent.iter().map(|&x| (f64::from(x) - mean).powi(2)).sum::<f64>() / n;
-    // Units still to read add their chances of a miss, so each one must miss less often than
-    // the scan may: a quarter of `1 - recall`, which the benchmark sets reach (perf1).
-    let tail = 1.0 - (1.0 - recall) / 4.0;
     let z = normal_quantile(tail);
     if !z.is_finite() {
         return z;
@@ -185,6 +191,8 @@ impl Eq for Ranked {}
 /// Units in the order of what a row in them is expected to reach.
 struct Stream {
     walk: Walk,
+    /// Confidence used to estimate how far the best row can exceed its unit's promise.
+    confidence: f64,
     /// Partitions met so far, and the cosine of their centroid.
     met: Vec<(PartId, f32)>,
     /// Per length band, its span and how far down `met` it was read. One for a cosine, which does
@@ -533,6 +541,7 @@ impl<C: Codec> Index<C> {
         };
         Plan::Stream(Stream {
             walk,
+            confidence: unit_confidence(query.recall, entries),
             met: Vec::new(),
             bands,
         })
@@ -578,10 +587,10 @@ impl<C: Codec> Index<C> {
                 scan.excess.push((scan.unit_best - promise) as f32);
             }
             if let Some(floor) = scan.floor() {
-                let excess = excess_bound(&scan.excess, scan.units, scan.recall);
                 let Plan::Stream(stream) = &mut scan.plan else {
                     return Ok(false);
                 };
+                let excess = excess_bound(&scan.excess, scan.units, stream.confidence);
                 let reach = stream.reach(scan.op, scan.len, excess);
                 let origins: Vec<usize> = scan.top.iter().map(|r| r.unit).collect();
                 let progress = Progress {
