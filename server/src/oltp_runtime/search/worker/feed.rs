@@ -46,6 +46,13 @@ enum Pass {
     Idle,
 }
 
+impl RangeInfo {
+    fn same_step(&self, started: &Self) -> bool {
+        (self.routing_epoch, self.phase) == (started.routing_epoch, started.phase)
+            && Arc::ptr_eq(&self.stop, &started.stop)
+    }
+}
+
 impl Worker {
     pub(crate) fn range(&self, table: Uuid, range: RangeId) -> Option<RangeInfo> {
         self.tables().get(&table)?.ranges.get(&range).cloned()
@@ -59,6 +66,20 @@ impl Worker {
         {
             f(r);
         }
+    }
+
+    fn update_current(
+        &self,
+        table: Uuid,
+        range: RangeId,
+        started: &RangeInfo,
+        f: impl FnOnce(&mut RangeInfo),
+    ) {
+        self.update(table, range, |r| {
+            if r.same_step(started) {
+                f(r);
+            }
+        });
     }
 
     fn next_voter(&self, table: Uuid, range: RangeId) {
@@ -85,7 +106,7 @@ impl Worker {
                 let pass = match info.phase {
                     Phase::Install => {
                         target = None;
-                        match me.install(table, range).await {
+                        match me.install(table, range, &info).await {
                             Ok(()) => Pass::Progress,
                             Err(_) => {
                                 me.next_voter(table, range);
@@ -96,7 +117,7 @@ impl Worker {
                     Phase::CatchingUp | Phase::Ready => me.tail(table, range, &mut best).await,
                 };
                 if info.phase == Phase::CatchingUp {
-                    me.catch_up(table, range, &mut target).await;
+                    me.catch_up(table, range, &info, &mut target).await;
                 }
                 if pass == Pass::Idle {
                     tokio::select! {
@@ -274,9 +295,13 @@ impl Worker {
 
     /// `StartInstall`/`FinishInstall`: drops the range, loads a snapshot of the voter's applied
     /// state, and leaves the range catching up.
-    async fn install(&self, table: Uuid, range: RangeId) -> Result<(), IndexError> {
+    async fn install(
+        &self,
+        table: Uuid,
+        range: RangeId,
+        info: &RangeInfo,
+    ) -> Result<(), IndexError> {
         let fail = |_| IndexError::Store("snapshot".into());
-        let info = self.range(table, range).ok_or(IndexError::NotHeld(range))?;
         let voter = info
             .voters
             .get(info.voter)
@@ -378,7 +403,7 @@ impl Worker {
         loaded?;
         self.on_core(table, Class::Apply, move |t| t.finish_install(range))
             .await??;
-        self.update(table, range, |r| r.phase = Phase::CatchingUp);
+        self.update_current(table, range, info, |r| r.phase = Phase::CatchingUp);
         Ok(())
     }
 
@@ -409,12 +434,18 @@ impl Worker {
     }
 
     /// Asks a fresh barrier once, then serves the range when it applied it.
-    async fn catch_up(&self, table: Uuid, range: RangeId, target: &mut Option<u64>) {
-        let Some(info) = self.range(table, range) else {
+    async fn catch_up(
+        &self,
+        table: Uuid,
+        range: RangeId,
+        info: &RangeInfo,
+        target: &mut Option<u64>,
+    ) {
+        if !self.range(table, range).is_some_and(|r| r.same_step(info)) {
             return;
-        };
+        }
         if target.is_none() {
-            let Some(leader) = self.leader(&info) else {
+            let Some(leader) = self.leader(info) else {
                 return;
             };
             // A barrier names the columns it reads (F refuses none, DB-9): the ones this range
@@ -436,7 +467,7 @@ impl Worker {
                 Ok(answers) => match answers.into_iter().next().flatten() {
                     Some(BarrierAnswer::At(p)) => {
                         *target = Some(p.index);
-                        self.update(table, range, |r| r.seen = r.seen.max(p.index));
+                        self.update_current(table, range, info, |r| r.seen = r.seen.max(p.index));
                     }
                     Some(BarrierAnswer::NotLeader { hint }) => self.not_leader(table, range, hint),
                     None => self.not_leader(table, range, None),
@@ -447,11 +478,14 @@ impl Worker {
             }
         }
         let Some(barrier) = *target else { return };
+        if !self.range(table, range).is_some_and(|r| r.same_step(info)) {
+            return;
+        }
         if let Ok(Ok(())) = self
             .on_core(table, Class::Apply, move |t| t.caught_up(range, barrier))
             .await
         {
-            self.update(table, range, |r| r.phase = Phase::Ready);
+            self.update_current(table, range, info, |r| r.phase = Phase::Ready);
         }
     }
 }

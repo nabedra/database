@@ -199,6 +199,7 @@ impl Worker {
                             r.epoch = r.epoch.max(w.epoch);
                         }
                         if r.routing_epoch != w.routing_epoch {
+                            r.span = w.span;
                             (r.routing_epoch, r.phase) = (w.routing_epoch, Phase::Install);
                         }
                     });

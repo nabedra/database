@@ -1287,6 +1287,11 @@ async fn rv_int2_a_routing_change_during_an_install_installs_again() {
     let mut moved = routes(&[(FAKE_DENSE, "emb")]);
     moved.routing_epoch = 2;
     moved.shards[0].routing_epoch = 2;
+    let span = KeySpan {
+        start: None,
+        end: Some(Key::Int64(5)),
+    };
+    moved.shards[0].span = span.clone();
     f.control.table_routes.lock().unwrap().insert(TABLE, moved);
     f.worker.poll().await;
     let id = convert::range_id(&group(G));
@@ -1310,4 +1315,5 @@ async fn rv_int2_a_routing_change_during_an_install_installs_again() {
         "Ready under routing epoch 2 from a snapshot of epoch 1 ({} snapshot opens)",
         f.feed.opens.lock().unwrap().len()
     );
+    assert_eq!(f.worker.range(TABLE, id).unwrap().span, span);
 }
