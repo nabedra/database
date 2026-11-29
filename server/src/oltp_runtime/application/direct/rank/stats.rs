@@ -28,8 +28,20 @@ pub(crate) struct StatsCache {
 }
 #[derive(Default)]
 struct StatsLru {
-    entries: HashMap<StatsKey, (TextStats, Instant, usize)>,
+    entries: HashMap<StatsKey, StatsEntry>,
     bytes: usize,
+    sequence: u64,
+}
+struct StatsEntry {
+    stats: TextStats,
+    inserted: Instant,
+    bytes: usize,
+    last_used: u64,
+}
+impl StatsEntry {
+    fn live_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.inserted) < STATS_TTL
+    }
 }
 fn cost(key: &StatsKey, stats: &TextStats) -> usize {
     let terms: usize = key.2.iter().map(|t| t.len() + 24).sum();
@@ -37,38 +49,50 @@ fn cost(key: &StatsKey, stats: &TextStats) -> usize {
 }
 impl StatsCache {
     pub(crate) fn get(&self, key: &StatsKey) -> Option<TextStats> {
-        let now = nabedra_rt::time::now();
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner
-            .entries
-            .get(key)
-            .filter(|(_, at, _)| now.saturating_duration_since(*at) < STATS_TTL)
-            .map(|(stats, _, _)| stats.clone())
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let sequence = inner.sequence.wrapping_add(1);
+        let entry = inner.entries.get_mut(key)?;
+        if !entry.live_at(nabedra_rt::time::now()) {
+            return None;
+        }
+        entry.last_used = sequence;
+        let stats = entry.stats.clone();
+        inner.sequence = sequence;
+        Some(stats)
     }
     pub(crate) fn put(&self, key: StatsKey, stats: TextStats) {
         let bytes = cost(&key, &stats);
         if bytes > STATS_BYTES {
             return;
         }
-        let now = nabedra_rt::time::now();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, _, old)) = inner.entries.remove(&key) {
-            inner.bytes -= old;
+        let now = nabedra_rt::time::now();
+        let sequence = inner.sequence.wrapping_add(1);
+        inner.sequence = sequence;
+        if let Some(old) = inner.entries.remove(&key) {
+            inner.bytes -= old.bytes;
         }
-        // Expired entries go first, then the oldest.
+        // Reclaim expired entries before evicting the least recently used live entry.
         while inner.bytes + bytes > STATS_BYTES {
             let victim = inner
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, at, _))| *at)
+                .min_by_key(|(_, entry)| {
+                    (entry.live_at(now), std::cmp::Reverse(sequence.wrapping_sub(entry.last_used)))
+                })
                 .map(|(k, _)| k.clone());
             let Some(victim) = victim else { break };
-            if let Some((_, _, old)) = inner.entries.remove(&victim) {
-                inner.bytes -= old;
+            if let Some(old) = inner.entries.remove(&victim) {
+                inner.bytes -= old.bytes;
             }
         }
         inner.bytes += bytes;
-        inner.entries.insert(key, (stats, now, bytes));
+        inner.entries.insert(key, StatsEntry {
+            stats,
+            inserted: now,
+            bytes,
+            last_used: sequence,
+        });
     }
 }
 
@@ -98,5 +122,28 @@ impl FloorCache {
             }
         }
         inner.insert((table_id, group_id), (floor, now));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn vs06_stats_eviction_tracks_reads_without_renewing_ttl() {
+        let cache = StatsCache::default();
+        let key = |column| (Uuid::nil(), column, Vec::new());
+        let stats = TextStats { docs: 1, words: 1, df: vec![0; STATS_BYTES / 16 - 16] };
+        cache.put(key(1), stats.clone());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        cache.put(key(2), stats.clone());
+        assert!(cache.get(&key(1)).is_some());
+        cache.put(key(3), stats);
+        assert!(cache.get(&key(2)).is_none());
+        assert!(cache.get(&key(1)).is_some());
+        assert!(cache.get(&key(3)).is_some());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(cache.get(&key(1)).is_none());
+        assert!(cache.get(&key(3)).is_some());
     }
 }
