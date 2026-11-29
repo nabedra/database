@@ -554,3 +554,74 @@ async fn vec_g07_backfill_seeds_a_wide_key_written_before_search() {
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].record, EmbedRecord::fresh(ts(21)));
 }
+
+// rv-eb proof: a committed Backfill page whose single rewrite exceeds
+// APPLY_BUDGET fails at apply on every voter. hosted.rs retries the apply and
+// then fails the group's Raft storage, so the entry halts the range. The
+// queued path accepts the 10 MiB key; the rewrite needs about five copies of
+// it. With keys bounded by the 8 MiB request body (and two dropped columns'
+// records) the same test passes, so this is a missing apply-side bound, not a
+// client-reachable bug today. Fails at the first backfill page.
+#[tokio::test]
+async fn rv_eb_wide_key_rewrite_must_fit_the_apply_budget() {
+    let mut s = S::plain(None).await;
+    let write = PreparedWrite {
+        key: MvccKey::Row {
+            table_id: s.f.table,
+            primary_key: Key::Utf8("k".repeat(10 << 20)),
+        },
+        change: Change::Put(s.f.json(serde_json::json!({"id": 0, "body": "old"}))),
+        ..s.f.queued_put(1, None, serde_json::Value::Null)
+    };
+    let writes = vec![write];
+    let plan = s.f.queued_plan(9, &writes);
+    let prepared = s.f.prepare(&plan, writes).await;
+    assert!(
+        matches!(prepared, ParticipantReply::PreparedPage { .. }),
+        "{prepared:?}"
+    );
+    s.f.seal_and_resolve(&plan, 10).await;
+
+    let (a, b, c) = (EMBEDDED, EMBEDDED + 1, EMBEDDED + 2);
+    assert!(matches!(
+        s.fence(vec![embedded(a), embedded(b)]).await,
+        SearchReply::Fenced { .. }
+    ));
+    for (column, at) in [(a, 20), (b, 21)] {
+        let page = BackfillTarget { column, ..s.page(at).target }.at(ts(at));
+        assert_eq!(s.backfill(page).await, SearchReply::Backfilled { complete: true });
+    }
+    assert!(matches!(s.fence(Vec::new()).await, SearchReply::Fenced { .. }));
+    assert!(matches!(s.fence(vec![embedded(c)]).await, SearchReply::Fenced { .. }));
+
+    let page = BackfillTarget { column: c, ..s.page(30).target }.at(ts(30));
+    let command = OwnedCommand::new_owned(
+        ParticipantCommand::Backfill(page),
+        s.f.shared(),
+        ByteClass::Data,
+    )
+    .unwrap();
+    let index = s.f.replica.index;
+    let digest = nabedra_oltp_types::owned::serialized_digest(&command).unwrap();
+    let result = s
+        .f
+        .machine()
+        .apply(
+            ApplyMeta {
+                position: AppliedPosition {
+                    term: 1,
+                    node_id: 1,
+                    index,
+                },
+                command_digest: digest,
+                membership: None,
+            },
+            command,
+        )
+        .await;
+    assert!(
+        result.is_ok(),
+        "a committed backfill page failed to apply: {:?}",
+        result.err()
+    );
+}
