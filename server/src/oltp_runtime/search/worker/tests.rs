@@ -547,9 +547,13 @@ async fn lost_reply(mutant: &'static str) -> Option<u64> {
     let mut q = nabedra_rt::task::spawn(async move { b.wait(TABLE, vec![ask(G)]).await });
     let first = held(&leader, 1).await.pop().unwrap();
     drop(first); // The reply is lost.
-    nabedra_rt::time::sleep(Duration::from_millis(80)).await;
-    for h in leader.take_held() {
-        let _ = h.reply.send(Ok(at(6)));
+    // Reply as soon as the retry arrives, before its own deadline can expire.
+    let Ok(retries) = nabedra_rt::time::timeout(Duration::from_millis(150), held(&leader, 1)).await
+    else {
+        return None;
+    };
+    for retry in retries {
+        answer(retry, at(6));
     }
     answered(&mut q).await
 }
