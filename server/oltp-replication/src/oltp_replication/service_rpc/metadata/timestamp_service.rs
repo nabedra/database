@@ -404,6 +404,10 @@ impl TimestampEndpoint {
                 mutation: true,
             } => allocate_direct_permitted(&head.action),
             Method::TimestampCall {
+                operation: 42,
+                mutation: true,
+            } => advance_floor_permitted(&head.action),
+            Method::TimestampCall {
                 operation: 3,
                 mutation: true,
             } => matches!(
@@ -2455,6 +2459,11 @@ fn allocate_direct_permitted(action: &ServiceAction) -> bool {
         action,
         ServiceAction::Owner | ServiceAction::ParticipantProof { .. } | ServiceAction::DirectLeader
     )
+}
+
+/// Range collectors use the same enrolled role as direct timestamp allocation.
+fn advance_floor_permitted(action: &ServiceAction) -> bool {
+    matches!(action, ServiceAction::Owner | ServiceAction::DirectLeader)
 }
 
 #[cfg(test)]

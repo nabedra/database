@@ -496,3 +496,64 @@ pub(super) fn closed(
     changes.flush(tx, position)?;
     reply(tx, SearchReply::Closed { floor: command.ts })
 }
+
+/// Collects one bounded page of row versions at an applied Timestamp safe point.
+/// `after` is the first row to visit when resuming, including a partial row.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectVersions {
+    pub authority: Authority,
+    pub table_id: Uuid,
+    pub safe_ts: ReadTs,
+    pub after: Option<Key>,
+    pub max_rows: u16,
+}
+
+pub const COLLECT_ROWS: u16 = 128;
+
+pub(super) fn has_search_columns(config: &Config) -> bool {
+    ready(config).is_some_and(|schema| !schema.columns.is_empty() || !schema.text.is_empty())
+}
+
+pub(super) fn copy_in_progress(config: &Config) -> bool {
+    config.direct_pause.is_some()
+        || config
+            .split_source
+            .as_ref()
+            .is_some_and(|source| source.published_at.is_none())
+        || config.split_child.is_some_and(|child| !child.complete)
+}
+
+pub(super) fn collect_versions(
+    tx: &mut GroupTransaction<'_>,
+    group: &GroupIdentity,
+    config: Option<Config>,
+    command: &CollectVersions,
+) -> Result<Transition, ProtocolError> {
+    let Some(mut config) = config else {
+        return reject(tx, Fault::NotInitialized);
+    };
+    if command.authority != config.authority {
+        return reject(tx, Fault::StaleAuthority);
+    }
+    if !matches!(group.kind, GroupKind::Data { table_id, .. } if table_id == command.table_id)
+        || !(1..=COLLECT_ROWS).contains(&command.max_rows)
+    {
+        return reject(tx, Fault::InvalidBinding);
+    }
+    if copy_in_progress(&config) {
+        return reject(tx, Fault::SplitInProgress);
+    }
+    if !has_search_columns(&config) {
+        return reject(tx, Fault::DirectInactive);
+    }
+    if command.safe_ts.get() > config.gc_floor {
+        config.gc_floor = command.safe_ts.get();
+        if encoded_length(&config, METADATA_BYTES).is_err() {
+            return reject(tx, Fault::ResourceLimit);
+        }
+        tx.put_serialized(CONFIG, &config)?;
+    }
+    let reply = row::collect_page(tx, command)?;
+    commit(tx, &reply)
+}

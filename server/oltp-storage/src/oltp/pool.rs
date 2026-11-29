@@ -1743,6 +1743,30 @@ impl<'a> GroupRead<'a> {
         prefix: &[u8],
         start: &[u8],
     ) -> Result<Option<ScopedRecord<'a>>, ProtocolError> {
+        let Some(iterator) = self.seek_from(prefix, start)? else {
+            return Ok(None);
+        };
+        let value = iterator.value()?;
+        Ok(Some(ScopedRecord {
+            iterator: iterator.into_inner(),
+            value,
+            scope_length: self.prefix.len(),
+            _snapshot: std::marker::PhantomData,
+        }))
+    }
+
+    fn first_key_from(
+        &mut self,
+        prefix: &[u8],
+        start: &[u8],
+    ) -> Result<Option<Vec<u8>>, ProtocolError> {
+        let scope = self.prefix.len();
+        Ok(self
+            .seek_from(prefix, start)?
+            .and_then(|iterator| iterator.key().map(|key| key[scope..].to_vec())))
+    }
+
+    fn seek_from(&mut self, prefix: &[u8], start: &[u8]) -> Result<Option<RawIter>, ProtocolError> {
         if !start.starts_with(prefix) || prefix.len() > MAX_KEY_BYTES {
             return Err(failure(
                 ErrorCode::ValidationError,
@@ -1756,18 +1780,12 @@ impl<'a> GroupRead<'a> {
         let mut iterator = RawIter::bounded(snapshot, start, &upper, true);
         iterator.seek(start);
         iterator.status()?;
-        if iterator.key().is_none_or(|key| {
-            !key.starts_with(&self.prefix) || !key[scope_length..].starts_with(prefix)
-        }) {
-            return Ok(None);
-        }
-        let value = iterator.value()?;
-        Ok(Some(ScopedRecord {
-            iterator: iterator.into_inner(),
-            value,
-            scope_length,
-            _snapshot: std::marker::PhantomData,
-        }))
+        Ok(iterator
+            .key()
+            .is_some_and(|key| {
+                key.starts_with(&self.prefix) && key[scope_length..].starts_with(prefix)
+            })
+            .then_some(iterator))
     }
     /// The first change record at or after log index `index` (`feed`).
     #[doc(hidden)]
@@ -1981,6 +1999,14 @@ impl<'a> GroupTransaction<'a> {
     ) -> Result<Option<ScopedRecord<'a>>, ProtocolError> {
         self.read.first_from(prefix, start)
     }
+    /// Read only the key when its value is irrelevant, as for GC candidates.
+    pub(crate) fn first_key_from(
+        &mut self,
+        prefix: &[u8],
+        start: &[u8],
+    ) -> Result<Option<Vec<u8>>, ProtocolError> {
+        self.read.first_key_from(prefix, start)
+    }
     pub fn encode<T: Serialize>(&mut self, value: &T) -> Result<ChargedBytes, ProtocolError> {
         self.read.encode(value)
     }
@@ -2028,6 +2054,9 @@ impl<'a> GroupTransaction<'a> {
         let key = self.read.key(key)?;
         self.batch.put_journal(key, value);
         Ok(())
+    }
+    pub(crate) fn delete_cost(&self, key_bytes: usize) -> usize {
+        self.read.prefix.len() + key_bytes + BATCH_OVERHEAD
     }
     pub fn delete(&mut self, key: &[u8]) -> Result<(), ProtocolError> {
         if key.len() > MAX_KEY_BYTES {

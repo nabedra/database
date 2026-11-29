@@ -135,17 +135,35 @@ async fn vs02_purged_records_and_collected_values_answer_explicitly() {
         s.direct(10, write).await;
         let write = s.write(1, Some(10), Some(row(1, 2)), vec![s.set(PLAIN, s.dense(2))]);
         s.direct(11, write).await;
-        // Newest first for row versions, oldest first for vectors.
-        let records = s.records(tag).await;
-        let key = records[if tag == VALUE { 1 } else { 0 }].0.clone();
-        s.tamper(move |tx| tx.delete(&key)).await;
         if tag == VECTOR {
-            let error = s.f.machine().change_page(START, 1024, 8 << 20).await.err().unwrap();
-            assert!(error.message.starts_with("storage corrupt"), "{}", error.message);
+            let key = s.records(VECTOR).await[0].0.clone();
+            s.tamper(move |tx| tx.delete(&key)).await;
+            let error =
+                s.f.machine()
+                    .change_page(START, 1024, 8 << 20)
+                    .await
+                    .err()
+                    .unwrap();
+            assert!(
+                error.message.starts_with("storage corrupt"),
+                "{}",
+                error.message
+            );
             assert!(s.f.pool.is_group_quarantined(s.f.group.group_id));
             continue;
         }
-        assert!(matches!(page(&s, START).await.payload().unwrap(), ChangePage::Gone { .. }));
+        assert!(matches!(
+            s.collect(11, None, 8).await,
+            ParticipantReply::VersionsCollected {
+                versions: 1,
+                vectors: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            page(&s, START).await.payload().unwrap(),
+            ChangePage::Gone { .. }
+        ));
         assert_eq!(seen(&s.changes(3, 8).await).len(), 1);
     }
 }

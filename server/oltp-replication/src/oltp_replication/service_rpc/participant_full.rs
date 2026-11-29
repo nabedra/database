@@ -587,7 +587,9 @@ impl ParticipantEndpoint {
                     return Err(invalid());
                 }
             }
-            ParticipantCommand::Fence { .. }
+            // Version collection is proposed locally by the range leader.
+            ParticipantCommand::CollectVersions(_)
+            | ParticipantCommand::Fence { .. }
             | ParticipantCommand::FenceScopedQueue(_)
             | ParticipantCommand::ResolveTimestampPoint { .. }
             | ParticipantCommand::Scoped { .. } => return Err(invalid()),

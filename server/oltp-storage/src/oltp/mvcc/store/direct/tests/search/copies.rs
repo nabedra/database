@@ -364,6 +364,15 @@ async fn vs16_a_backup_carries_rows_and_vectors_and_a_restore_derives_its_record
     s.direct(60, write).await;
     let write = s.write(4, Some(24), Some(row(4, "changed")), Vec::new());
     s.direct(61, write).await;
+    assert!(matches!(
+        s.collect(50, None, 128).await,
+        ParticipantReply::VersionsCollected {
+            versions: 3,
+            vectors: 1,
+            next: None,
+            ..
+        }
+    ));
     let backup = images(&s, 50).await;
     assert!(backup.iter().all(|image| {
         image.search.as_ref().is_none_or(|search| search.records.is_empty())
@@ -548,7 +557,53 @@ async fn vs16_a_copy_below_the_collected_floor_is_refused() {
         })
         .await;
     assert_eq!(frozen, ParticipantReply::Rejected(Fault::InvalidBinding));
-    assert_eq!(images(&s, 45).await.iter().filter(|image| matches!(image.key, MvccKey::Row { .. })).count(), 7);
+    assert_eq!(
+        images(&s, 45)
+            .await
+            .iter()
+            .filter(|image| matches!(image.key, MvccKey::Row { .. }))
+            .count(),
+        7
+    );
+}
+
+#[tokio::test]
+async fn vs16_collection_refuses_lineage_and_images_below_its_floor() {
+    let mut s = S::new().await;
+    fill(&mut s).await;
+    assert!(matches!(
+        s.collect(45, None, 128).await,
+        ParticipantReply::VersionsCollected {
+            versions: 3,
+            vectors: 1,
+            next: None,
+            ..
+        }
+    ));
+    for cut in [10, 44] {
+        assert!(
+            s.f.machine()
+                .committed_image_page(request(&s, cut, 1 << 20, None))
+                .await
+                .is_err()
+        );
+        assert!(got(s.f.machine(), s.f.key(1), cut).await.is_err());
+    }
+    let frozen =
+        s.f.submit(ParticipantCommand::SplitFreeze {
+            authority: s.f.authority,
+            children: Box::new(split_bindings(&s.f, nabedra_rt::ids::uuid_v4(), 44)),
+        })
+        .await;
+    assert_eq!(frozen, ParticipantReply::Rejected(Fault::InvalidBinding));
+    assert_eq!(
+        images(&s, 45)
+            .await
+            .iter()
+            .filter(|image| matches!(image.key, MvccKey::Row { .. }))
+            .count(),
+        6
+    );
 }
 
 /// Split sizing counts vectors, so a range of vectors splits in time and its

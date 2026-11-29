@@ -38,7 +38,7 @@ use crate::{
             consensus::ConsensusFuture,
             control::{ControlClient, ServiceAction},
             status::{StatusService, StatusTopology, VerifiedStatusDecision},
-            timestamp::DirectTimestampSource,
+            timestamp::{DirectTimestampSource, TimestampService},
         },
         multiplex::WorkerClient,
         owned::OwnedCommand,
@@ -80,6 +80,7 @@ pub(crate) enum LeaderStatus {
 /// client and the Catalog the executor uses, and the Status reads.
 pub(crate) struct LeaderPorts {
     pub(crate) timestamps: Arc<dyn DirectTimestampSource>,
+    pub(crate) retention: Arc<dyn TimestampService>,
     pub(crate) catalog: CatalogHandle,
     pub(crate) status: LeaderStatus,
     pub(crate) control: Arc<ControlClient>,
@@ -115,6 +116,7 @@ impl Drop for Running {
 pub(super) fn spawn(services: &DirectLeaderServices, ports: Option<LeaderPorts>) -> Option<Running> {
     let Some(LeaderPorts {
         timestamps,
+        retention: _,
         catalog,
         status,
         control,

@@ -1395,7 +1395,10 @@ async fn vs04_direct_switch_stop_ends_the_closer_and_refuses_barriers() {
         stamps.clone(),
     )
     .unwrap();
-    switch.install_leader_tasks_for_test(LeaderTasks { _closer: Some(running) });
+    switch.install_leader_tasks_for_test(LeaderTasks {
+        _closer: Some(running),
+        _collector: None,
+    });
     at(&cluster.barrier(leader).await);
     cluster.interest(leader, nabedra_rt::time::unix_ms() + 5_000).await;
     nabedra_rt::time::timeout(TICK * 3, stamps.0.notified())

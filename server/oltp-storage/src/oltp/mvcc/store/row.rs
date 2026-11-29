@@ -658,6 +658,215 @@ impl ParticipantMachine {
 // Collection
 // ---------------------------------------------------------------------------
 
+/// Typical pages keep the write batch small. A single wide key can consume
+/// more than this target, up to the fixed batch limit.
+const COLLECT_BYTES: usize = 256 << 10;
+const BLOB_CANDIDATES: usize = 128;
+/// The native apply reply has a fixed 64 KiB budget. Preview the actual JSON
+/// encoding, since a key with control characters can expand when escaped.
+const CURSOR_BYTES: usize = 60 << 10;
+
+#[derive(Default)]
+struct Collected {
+    rows: u16,
+    versions: u64,
+    vectors: u64,
+    bytes: usize,
+}
+
+impl Collected {
+    fn delete(&mut self, tx: &mut GroupTransaction<'_>, key: &[u8]) -> Result<bool, ProtocolError> {
+        let cost = tx.delete_cost(key.len());
+        if self.bytes != 0 && self.bytes + cost > COLLECT_BYTES {
+            return Ok(false);
+        }
+        tx.delete(key)?;
+        self.bytes += cost;
+        Ok(true)
+    }
+
+    fn reply(self, next: Option<Key>) -> Result<ParticipantReply, ProtocolError> {
+        let Self {
+            rows,
+            versions,
+            vectors,
+            ..
+        } = self;
+        if let Some(key) = next
+            .as_ref()
+            .filter(|key| encoded_length(key, CURSOR_BYTES).is_err())
+        {
+            // Keep wide continuations out of the fixed apply reply. The leader
+            // re-reads this bookmark from the heads and checks its digest.
+            let digest = cursor_digest(key)?;
+            return Ok(ParticipantReply::VersionsCollectedWide {
+                rows,
+                versions,
+                vectors,
+                digest,
+            });
+        }
+        Ok(ParticipantReply::VersionsCollected {
+            rows,
+            versions,
+            vectors,
+            next,
+        })
+    }
+}
+
+fn cursor_digest(key: &Key) -> Result<Digest, ProtocolError> {
+    hash(b"nabedra/row-collection-cursor/v1\0", key)
+}
+
+fn row_heads(table_id: Uuid) -> [u8; 34] {
+    let mut prefix = [0; 34];
+    prefix[..2].copy_from_slice(&[HEAD, 1]);
+    prefix[2..18].copy_from_slice(table_id.as_bytes());
+    prefix
+}
+
+fn primary(head: &[u8]) -> Result<Key, ProtocolError> {
+    match scan::decode_key(head.get(1..).ok_or_else(recovery_unknown)?)? {
+        MvccKey::Row { primary_key, .. } => Ok(primary_key),
+        _ => Err(recovery_unknown()),
+    }
+}
+
+fn head_start(table_id: Uuid, after: Option<Key>) -> Result<Vec<u8>, ProtocolError> {
+    after.map_or_else(
+        || Ok(row_heads(table_id).to_vec()),
+        |primary_key| {
+            let logical = logical_key(&MvccKey::Row {
+                table_id,
+                primary_key,
+            })?;
+            tagged(HEAD, &logical, 0)
+        },
+    )
+}
+
+/// A wide continuation needs one local read by the proposing leader. If a
+/// concurrent write moved the bookmark, the leader starts a fresh sweep.
+pub(super) fn wide_cursor(
+    view: &mut GroupRead<'_>,
+    table: Uuid,
+    after: Option<Key>,
+    rows: u16,
+    digest: Digest,
+) -> Result<Option<Key>, ProtocolError> {
+    let prefix = row_heads(table);
+    let mut cursor = head_start(table, after)?;
+    for _ in 0..rows {
+        let Some(head) = view.first_from(&prefix, &cursor)? else {
+            return Ok(None);
+        };
+        cursor = [head.key(), &[0]].concat();
+    }
+    let Some(head) = view.first_from(&prefix, &cursor)? else {
+        return Ok(None);
+    };
+    let key = primary(head.key())?;
+    Ok((cursor_digest(&key)? == digest).then_some(key))
+}
+
+pub(super) fn collect_page(
+    tx: &mut GroupTransaction<'_>,
+    command: &search::CollectVersions,
+) -> Result<ParticipantReply, ProtocolError> {
+    let prefix = row_heads(command.table_id);
+    let mut cursor = head_start(command.table_id, command.after.clone())?;
+    let mut collected = Collected::default();
+    while let Some(head) = tx.first_from(&prefix, &cursor)? {
+        if collected.rows == command.max_rows {
+            return collected.reply(Some(primary(head.key())?));
+        }
+        let state: Head = serde_json::from_slice(head.value()).map_err(|_| recovery_unknown())?;
+        if state.intent.is_none()
+            && !collect_row(tx, &head.key()[1..], command.safe_ts, &mut collected)?
+        {
+            return collected.reply(Some(primary(head.key())?));
+        }
+        collected.rows += 1;
+        cursor = [head.key(), &[0]].concat();
+    }
+    collected.reply(None)
+}
+
+fn collect_row(
+    tx: &mut GroupTransaction<'_>,
+    logical: &[u8],
+    safe: ReadTs,
+    collected: &mut Collected,
+) -> Result<bool, ProtocolError> {
+    // Versions sort newest first. Keep every version newer than the cut and
+    // the first one visible at it, including a tombstone.
+    let prefix = tagged(VALUE, logical, 9)?;
+    let mut cursor = prefix.clone();
+    cursor.extend_from_slice(&(!safe.get()).to_be_bytes());
+    let Some(anchor) = tx.first_key_from(&prefix, &cursor)? else {
+        return Ok(true);
+    };
+    cursor = anchor.clone();
+    cursor.push(0);
+    while let Some(old) = tx.first_key_from(&prefix, &cursor)? {
+        if !collected.delete(tx, &old)? {
+            return Ok(false);
+        }
+        collected.versions += 1;
+        cursor = old;
+        cursor.push(0);
+    }
+
+    // GroupTransaction reads its original snapshot. The anchor bounds the
+    // retained interval even when this batch has just deleted its older tail.
+    let vectors = tagged(VECTOR, logical, 11)?;
+    cursor = vectors.clone();
+    loop {
+        let mut candidates = BTreeSet::new();
+        for _ in 0..BLOB_CANDIDATES {
+            let Some(blob) = tx.first_key_from(&vectors, &cursor)? else {
+                break;
+            };
+            candidates.insert(blob_id(&blob[vectors.len()..])?);
+            cursor = blob;
+            cursor.push(0);
+        }
+        if candidates.is_empty() {
+            return Ok(true);
+        }
+        let mut version = prefix.clone();
+        while let Some(record) = tx.first_from(&prefix, &version)? {
+            drop_referenced(&mut candidates, &Version::decode(record.value())?.blobs);
+            if candidates.is_empty() || record.key() == anchor {
+                break;
+            }
+            version = [record.key(), &[0]].concat();
+        }
+        for (column, at) in candidates {
+            if !collected.delete(tx, &column_key(VECTOR, logical, column, Some(at))?)? {
+                return Ok(false);
+            }
+            collected.vectors += 1;
+        }
+    }
+}
+
+fn drop_referenced(candidates: &mut BTreeSet<(ColumnId, CommitTs)>, blobs: &Columns) {
+    for (&column, &at) in &blobs.0 {
+        candidates.remove(&(column, at));
+    }
+}
+
+fn blob_id(suffix: &[u8]) -> Result<(ColumnId, CommitTs), ProtocolError> {
+    let (column, at) = suffix
+        .split_first_chunk::<2>()
+        .ok_or_else(recovery_unknown)?;
+    let at = at.try_into().map_err(|_| recovery_unknown())?;
+    let at = CommitTs::new(u64::from_be_bytes(at)).map_err(|_| recovery_unknown())?;
+    Ok((u16::from_be_bytes(*column), at))
+}
+
 /// The reference rule for MVCC collection, which any collector must use: of the
 /// stored vector versions of one row, those that no retained version of the row
 /// references. It may remove them later without a second look, because a write
@@ -698,9 +907,7 @@ pub fn unreferenced_in(
             if tag == VALUE {
                 retained.push(Version::decode(record.value())?.blobs);
             } else {
-                let at = rest[2..].try_into().map_err(|_| recovery_unknown())?;
-                let at = CommitTs::new(u64::from_be_bytes(at)).map_err(|_| recovery_unknown())?;
-                vectors.push((u16::from_be_bytes([rest[0], rest[1]]), at));
+                vectors.push(blob_id(rest)?);
             }
             cursor = [record.key(), &[0]].concat();
         }

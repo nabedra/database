@@ -596,23 +596,24 @@ impl DirectSwitch {
                 catalog,
             )?,
         ))?;
-        let remote: Arc<dyn crate::oltp_replication::authority::timestamp::DirectTimestampSource> =
-            TimestampClient::new(
-                services.timestamps.clone(),
-                services.shared.clone(),
-                services.transport.clone(),
-                self.control.clone(),
-                ServiceAction::DirectLeader,
-            )?;
-        let ports = services
-            .status
-            .clone()
-            .map(|status| crate::oltp_runtime::search::LeaderPorts {
-                timestamps: remote.clone(),
-                catalog: catalog.clone(),
-                status,
-                control: self.control.clone(),
-            });
+        let remote = TimestampClient::new(
+            services.timestamps.clone(),
+            services.shared.clone(),
+            services.transport.clone(),
+            self.control.clone(),
+            ServiceAction::DirectLeader,
+        )?;
+        let ports =
+            services
+                .status
+                .clone()
+                .map(|status| crate::oltp_runtime::search::LeaderPorts {
+                    timestamps: remote.clone(),
+                    retention: remote.clone(),
+                    catalog: catalog.clone(),
+                    status,
+                    control: self.control.clone(),
+                });
         let timestamps = crate::oltp_replication::authority::timestamp::DirectTimestampClient::new(
             services.local_timestamps.clone(),
             remote,
