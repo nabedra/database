@@ -646,6 +646,36 @@ async fn vs06_covered_is_the_workers_own_view_and_other_ranges_are_refused() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs06_a_dropped_range_does_not_take_another_ranges_barrier() {
+    let f = fx("no_barrier_retry");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    let dropped = group(G - 1);
+    let id = convert::range_id(&dropped);
+    let mut info = f.worker.range(TABLE, convert::range_id(&group(G))).unwrap();
+    info.group = dropped;
+    info.stop = Arc::new(watch::channel(false).0);
+    f.worker.tables().get_mut(&TABLE).unwrap().ranges.insert(id, info);
+
+    f.leader.hold.store(true, Ordering::SeqCst);
+    let (reply, ()) = tokio::join!(
+        f.query(ReadMode::Latest, vec![whole(G - 1, 1), whole(G, 1)], FAKE_DENSE),
+        async {
+            let first = held(&f.leader, 1).await.pop().unwrap();
+            assert_eq!(first.req.ranges.len(), 2);
+            f.worker.recv_drop(TABLE, id, 1).await;
+            answer(first, BarrierReply {
+                ranges: vec![BarrierAnswer::NotLeader { hint: None }; 2],
+            });
+            let retry = held(&f.leader, 1).await.pop().unwrap();
+            assert_eq!(retry.req.ranges[0].group, group(G));
+            answer(retry, at(1));
+        },
+    );
+    assert_eq!(keys(&reply), Some(BTreeMap::from([(1, 11)])));
+}
+
 async fn behind_barrier(mutant: &'static str) -> QueryReply {
     let f = fx(mutant);
     f.put(1, 11, [1.0, 0.0]);

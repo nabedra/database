@@ -175,26 +175,41 @@ impl Worker {
         let mut refused = Vec::new();
         let mut todo: Vec<Held> = ranges.to_vec();
         for attempt in 0..2 {
-            let asks: Vec<_> = (todo.iter())
-                .filter_map(|h| {
-                    let leader = self.leader(&self.range(table, h.id)?)?;
-                    Some((
-                        leader,
-                        BarrierRange {
-                            group: h.group.clone(),
-                            routing_epoch: h.routing_epoch,
-                            columns: columns.to_vec(),
-                        },
-                    ))
-                })
-                .collect();
+            let (mut asked, mut asks) = (Vec::new(), Vec::new());
+            for h in todo {
+                let Some(info) = self.range(table, h.id) else {
+                    refused.push((h.group, Refusal::NotHosted));
+                    continue;
+                };
+                if info.routing_epoch != h.routing_epoch {
+                    refused.push((h.group, Refusal::StaleRoute));
+                    continue;
+                }
+                if info.phase != Phase::Ready {
+                    refused.push((h.group, Refusal::Behind));
+                    continue;
+                }
+                let Some(leader) = self.leader(&info) else {
+                    refused.push((h.group, Refusal::Unavailable));
+                    continue;
+                };
+                asks.push((
+                    leader,
+                    BarrierRange {
+                        group: h.group.clone(),
+                        routing_epoch: h.routing_epoch,
+                        columns: columns.to_vec(),
+                    },
+                ));
+                asked.push(h);
+            }
             let answers =
                 match nabedra_rt::time::timeout(deadline, self.barriers.wait(table, asks)).await {
                     Ok(a) => a,
-                    Err(_) => vec![None; todo.len()],
+                    Err(_) => vec![None; asked.len()],
                 };
             let mut again = Vec::new();
-            for (h, answer) in todo.into_iter().zip(answers) {
+            for (h, answer) in asked.into_iter().zip(answers) {
                 match answer {
                     Some(BarrierAnswer::At(p)) => {
                         let at = if self.mutants.on("serve_behind_barrier") {
