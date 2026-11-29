@@ -247,6 +247,19 @@ impl ParticipantHandle {
             .map(|machine| machine.store.pool().identity().worker_id)
     }
 
+    /// Binds the hosted range's authenticated replica-log reader.
+    pub fn with_collection_log(
+        mut self,
+        read: impl Fn() -> consensus::ConsensusFuture<'static, feed::CollectionLog> + Send + Sync + 'static,
+    ) -> Self {
+        self.collection_log = Some(Arc::new(read));
+        self
+    }
+
+    pub async fn collection_log(&self) -> Result<feed::CollectionLog, ProtocolError> {
+        self.collection_log.as_ref().ok_or_else(invalid)?().await
+    }
+
     /// The local search range's authority, if it is eligible for collection.
     /// The replicated transition validates it again in log order.
     pub async fn collection_authority(&self) -> Result<Option<Authority>, ProtocolError> {

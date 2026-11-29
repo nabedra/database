@@ -1806,6 +1806,30 @@ impl<'a> GroupRead<'a> {
             .ok_or_else(recovery_unknown)?;
         Ok(Some((index, iterator.value()?)))
     }
+    pub(crate) fn visit_changes(
+        &mut self,
+        first: u64,
+        last: u64,
+        mut visit: impl FnMut(u64, &[u8]) -> Result<(), ProtocolError>,
+    ) -> Result<(), ProtocolError> {
+        if first > last {
+            return Ok(());
+        }
+        let start = change_key(&self.prefix, first);
+        let mut end = change_key(&self.prefix, last);
+        end.push(0);
+        let mut iterator = RawIter::bounded(self.snapshot, &start, &end, true);
+        iterator.seek(&start);
+        while let Some(key) = iterator.key() {
+            let index = key.get(CHANGE_PREFIX_BYTES..)
+                .and_then(|suffix| suffix.try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or_else(recovery_unknown)?;
+            visit(index, &iterator.value()?)?;
+            iterator.next();
+        }
+        iterator.status()
+    }
     /// Snapshot-only. Candidate writes are deliberately not consulted.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<ChargedBytes>, ProtocolError> {
         self.pinned(key)?

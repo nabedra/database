@@ -15,6 +15,7 @@ impl S {
             authority: self.f.authority,
             table_id: self.f.table,
             safe_ts: ts(safe),
+            through: u64::MAX,
             after,
             max_rows,
         }
@@ -476,4 +477,20 @@ async fn vs16_collection_refuses_uninitialized_ranges_and_fences_empty_search_ra
     assert_eq!(s.collect(100, None, 1).await, collected(0, 0, 0, None));
     assert!(s.f.machine().read_at(ts(99), s.f.key(1)).await.is_err());
     assert!(s.f.machine().read_at(ts(100), s.f.key(1)).await.is_ok());
+}
+
+
+#[tokio::test]
+async fn vs16_collection_refuses_a_cut_when_the_feed_changed_after_the_log_read() {
+    let mut s = S::new().await;
+    put(&mut s, 1, 10, None, Some(1)).await;
+    let mut command = s.collection(20, None, 1);
+    command.through = s.f.replica.index;
+    put(&mut s, 1, 12, Some(10), Some(2)).await;
+    assert_eq!(
+        s.f.submit(ParticipantCommand::CollectVersions(command)).await,
+        ParticipantReply::Rejected(Fault::Conflict),
+    );
+    assert_eq!(s.count(VALUE).await, 2);
+    assert_eq!(s.count(VECTOR).await, 2);
 }

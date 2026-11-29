@@ -151,10 +151,13 @@ pub trait RemoteParticipant: Send + Sync {
         transfer: &'a ScopedQueueTransition,
     ) -> ParticipantFuture<'a, ()>;
 }
+type CollectionLogReader = dyn Fn() -> ConsensusFuture<'static, feed::CollectionLog> + Send + Sync;
+
 #[derive(Clone)]
 pub struct ParticipantHandle {
     machine: Option<ParticipantMachine>,
     consensus: Option<Arc<dyn Consensus<ParticipantCommand, ParticipantReply>>>,
+    collection_log: Option<Arc<CollectionLogReader>>,
     identity: GroupIdentity,
     resources: Arc<crate::oltp::pool::WorkerSharedResources>,
     pub(super) remote: Option<Arc<dyn RemoteParticipant>>,
@@ -249,6 +252,7 @@ impl ParticipantHandle {
         Self {
             machine: Some(machine),
             consensus: Some(consensus),
+            collection_log: None,
             identity,
             resources,
             remote: None,
@@ -266,6 +270,7 @@ impl ParticipantHandle {
         Ok(Self {
             machine: None,
             consensus: None,
+            collection_log: None,
             identity,
             resources,
             remote: Some(remote),

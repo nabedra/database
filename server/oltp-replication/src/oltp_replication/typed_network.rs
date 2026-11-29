@@ -33,7 +33,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+mod collection;
 mod snapshot;
+
+pub use collection::collection_log_reader;
 #[cfg(test)]
 #[path = "typed_network/tests.rs"]
 mod tests;
@@ -43,6 +46,7 @@ mod tests;
 enum Method {
     Vote,
     Append,
+    CollectionLog,
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +69,10 @@ struct Header {
 impl Header {
     fn route(self, kind: &GroupKind) -> (Purpose, TrafficClass) {
         let traffic = class(kind);
-        if traffic == TrafficClass::DataConsensus && self.payload_bytes == 0 {
+        if traffic == TrafficClass::DataConsensus
+            && self.payload_bytes == 0
+            && !matches!(self.method, Method::CollectionLog)
+        {
             (Purpose::RaftProgress, TrafficClass::RaftProgress)
         } else {
             (Purpose::Raft, traffic)
@@ -640,12 +647,19 @@ where
             ));
         }
         match head.method {
-            Method::Vote
+            Method::Vote | Method::CollectionLog
                 if head.payload_bytes != 0
                     || head.leader_commit.is_some()
                     || head.entries.is_some() =>
             {
                 return Err(invalid("invalid vote frame fields"));
+            }
+            Method::CollectionLog
+                if !matches!(self.resident.identity().kind, GroupKind::Data { .. })
+                    || head.leadership_transfer_from.is_some()
+                    || head.prev_log_id.is_some() =>
+            {
+                return Err(invalid("invalid collection log query"));
             }
             Method::Append
                 if head.leadership_transfer_from.is_some()
@@ -860,6 +874,10 @@ where
                     };
                     observe("raft_handled", decision);
                     shared.encode_in(traffic.byte_class(), &reply, response_limit)?
+                }
+                Method::CollectionLog => {
+                    let bound = crate::oltp::mvcc::store::feed::collection_log(self.state.store()).await?;
+                    shared.encode_in(traffic.byte_class(), &bound, response_limit)?
                 }
                 Method::Vote => {
                     let reply = self

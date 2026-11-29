@@ -641,6 +641,44 @@ impl<'a> Entry<'a> {
         Ok(Some(Some(changes)))
     }
 }
+/// A replica's retained feed at one applied position. Commit timestamps can
+/// arrive out of order across rows, so every retained row change contributes
+/// to the lower bound.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct CollectionLog {
+    pub through: u64,
+    pub oldest: Option<CommitTs>,
+}
+
+pub async fn collection_log(store: &crate::oltp::pool::GroupStore) -> Result<CollectionLog, ProtocolError> {
+    let raw = store.read_archive(TransactionBudget { scratch_bytes: 4 << 10, batch_bytes: 0, output_bytes: 4 << 10 }, |view, applied| {
+        let start = view.pinned(START)?
+            .and_then(|raw| serde_json::from_slice::<u64>(&raw).ok())
+            .ok_or_else(recovery_unknown)?;
+        let mut oldest = None;
+        view.visit_changes(start.saturating_add(1), applied.index, |index, raw| {
+            let mut items = Entry::decode(index, raw)?.items;
+            while !items.is_empty() {
+                let (head, rest) = items.split_first_chunk::<13>().ok_or_else(recovery_unknown)?;
+                let length = u32::from_be_bytes(head[9..].try_into().expect("fixed item"));
+                items = rest.get(length as usize..).ok_or_else(recovery_unknown)?;
+                if matches!(head[0], PUT | DELETE) {
+                    let at = CommitTs::new(u64::from_be_bytes(head[1..9].try_into().expect("fixed item")))
+                        .map_err(|_| recovery_unknown())?;
+                    oldest = Some(oldest.map_or(at, |old: CommitTs| old.min(at)));
+                }
+            }
+            Ok(())
+        })?;
+        view.encode(&CollectionLog { through: applied.index, oldest })
+    }).await?;
+    serde_json::from_slice(raw.as_slice()).map_err(|_| recovery_unknown())
+}
+
+pub(super) fn changed_after(tx: &mut GroupTransaction<'_>, through: u64) -> Result<bool, ProtocolError> {
+    Ok(load::<u64>(tx, LAST)?.is_some_and(|last| last > through))
+}
+
 /// The wall clock of the `Closed` entry that set floor `ts`, from the newest
 /// records, at most 64 back. 0 when they do not hold it (a split child, an
 /// installed snapshot): a floor of unknown age reads as an old one.

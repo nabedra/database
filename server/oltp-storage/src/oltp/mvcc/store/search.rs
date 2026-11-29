@@ -505,6 +505,8 @@ pub struct CollectVersions {
     pub authority: Authority,
     pub table_id: Uuid,
     pub safe_ts: ReadTs,
+    /// Replica feed bounds include all changes through this log index.
+    pub through: u64,
     pub after: Option<Key>,
     pub max_rows: u16,
 }
@@ -546,6 +548,9 @@ pub(super) fn collect_versions(
     }
     if !has_search_columns(&config) {
         return reject(tx, Fault::DirectInactive);
+    }
+    if feed::changed_after(tx, command.through)? {
+        return reject(tx, Fault::Conflict);
     }
     if command.safe_ts.get() > config.gc_floor {
         config.gc_floor = command.safe_ts.get();

@@ -45,7 +45,7 @@ use crate::{
         },
         service_rpc::direct::{DirectData, DirectRequest, DirectResponse, register_replica},
         typed_log::TypedLogStore,
-        typed_network::{ReplicaEndpoint, TypedNetworkFactory},
+        typed_network::{ReplicaEndpoint, TypedNetworkFactory, collection_log_reader},
         types::{
             AbortReason, AppliedPosition, DecisionStatement, Digest, GroupKind, Page,
             ParticipantPlan, ReplicaMember, RequestBinding, Text, WorkerEnrollment, WorkerIdentity,
@@ -435,7 +435,8 @@ impl Cluster {
             }));
             let dyn_consensus: Arc<dyn Consensus<ParticipantCommand, ParticipantReply>> =
                 consensus.clone();
-            let handle = Arc::new(ParticipantHandle::new(machine, dyn_consensus));
+            let handle = Arc::new(ParticipantHandle::new(machine, dyn_consensus)
+                .with_collection_log(collection_log_reader(consensus.clone(), client.clone())));
             register_replica(&handle);
             let services = Arc::new(LeaderServices {
                 status: status.clone(),

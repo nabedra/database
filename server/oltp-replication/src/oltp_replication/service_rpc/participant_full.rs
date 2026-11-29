@@ -627,6 +627,7 @@ fn vs16_collection_cannot_be_submitted_through_the_generic_proposal_lane() {
         },
         table_id: nabedra_rt::ids::uuid_v4(),
         safe_ts: ReadTs::new(11).unwrap(),
+        through: u64::MAX,
         after: None,
         max_rows: 1,
     });

@@ -108,9 +108,9 @@ pub(super) async fn visit<'a>(
     cut: &mut Option<(Authority, ReadTs)>,
 ) -> Result<(), ProtocolError> {
     let clock = handle.direct_clock()?;
-    if clock.leader_token().is_none() {
+    let Some(token) = clock.leader_token() else {
         return Ok(());
-    }
+    };
     let authority = nabedra_rt::time::timeout(TIMEOUT, handle.collection_authority())
         .await
         .map_err(|_| unavailable("version collection config read timed out"))??;
@@ -132,7 +132,13 @@ pub(super) async fn visit<'a>(
             ts
         }
     };
-    collect_range(handle, authority, safe_ts, COLLECT_ROWS).await?;
+    let log = nabedra_rt::time::timeout(TIMEOUT, handle.collection_log())
+        .await
+        .map_err(|_| unavailable("version collection log read timed out"))??;
+    if clock.leader_token() == Some(token) {
+        let safe_ts = log.oldest.map_or(safe_ts, |at| safe_ts.min(at));
+        collect_range(handle, authority, safe_ts, log.through, COLLECT_ROWS).await?;
+    }
     Ok(())
 }
 
@@ -151,6 +157,7 @@ pub(super) async fn collect_range(
     handle: &ParticipantHandle,
     authority: Authority,
     safe_ts: ReadTs,
+    through: u64,
     max_rows: u16,
 ) -> Result<Collected, ProtocolError> {
     let GroupKind::Data { table_id, .. } = handle.identity().kind else {
@@ -166,6 +173,7 @@ pub(super) async fn collect_range(
         authority,
         table_id,
         safe_ts,
+        through,
         after: None,
         max_rows,
     };
