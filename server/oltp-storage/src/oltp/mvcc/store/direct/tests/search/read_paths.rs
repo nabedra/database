@@ -25,21 +25,41 @@ async fn vs17_search_row_reads_admit_the_exact_row_and_request_budgets() {
     let write = s.write(1, None, Some(raw.clone()), Vec::new());
     assert_eq!(s.direct(10, write).await, applied(10));
     let machine = s.f.machine();
-    let budget = 2048 + crate::oltp::mvcc::vector::MAX_SEARCH_COLUMNS * 768 + raw.to_string().len() + 256;
+    let budget =
+        2048 + crate::oltp::mvcc::vector::MAX_SEARCH_COLUMNS * 768 + raw.to_string().len() + 256;
     let latest = machine.clock.max_read_ts();
-    let row = machine.read_search_row(ts(u64::MAX), s.f.key(1), budget).await.unwrap();
-    assert!(matches!(row.payload().unwrap(), SearchRow::Row { version: Some(at), .. } if *at == ts(10)));
+    let row = machine
+        .read_search_row(ts(u64::MAX), s.f.key(1), budget)
+        .await
+        .unwrap();
+    assert!(
+        matches!(row.payload().unwrap(), SearchRow::Row { version: Some(at), .. } if *at == ts(10))
+    );
     assert_eq!(machine.clock.max_read_ts(), latest);
     assert_eq!(row.decode_owner().unwrap().bytes(), 2 * budget + (64 << 10));
     assert_eq!(
-        machine.read_search_row(ts(12), s.f.key(1), budget - 1).await.unwrap_err().code,
+        machine
+            .read_search_row(ts(12), s.f.key(1), budget - 1)
+            .await
+            .unwrap_err()
+            .code,
         ErrorCode::LimitExceeded
     );
     assert_eq!(machine.clock.max_read_ts(), Some(ts(12)));
 
     let limit = crate::oltp::mvcc::MAX_FIXED_COMMAND_BYTES;
-    assert!(machine.read_search_row(ts(20), s.f.key(2), limit).await.is_ok());
-    assert!(machine.read_search_row(ts(21), s.f.key(2), limit + 1).await.is_err());
+    assert!(
+        machine
+            .read_search_row(ts(20), s.f.key(2), limit)
+            .await
+            .is_ok()
+    );
+    assert!(
+        machine
+            .read_search_row(ts(21), s.f.key(2), limit + 1)
+            .await
+            .is_err()
+    );
     assert_eq!(machine.clock.max_read_ts(), Some(ts(20)));
     assert!(machine.read_search_row(ts(22), s.f.key(2), 0).await.is_ok());
 }

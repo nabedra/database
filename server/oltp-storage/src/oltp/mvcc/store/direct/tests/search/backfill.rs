@@ -1,7 +1,8 @@
 use super::*;
 use crate::oltp::mvcc::store::{
     backfill::{Backfill, BackfillTarget, HEADS_PER_PAGE},
-    embed::EMBED_ATTEMPTS,
+    embed::{EMBED_ATTEMPTS, LEASE_REPLY_BYTES, LEASE_REPLY_ENVELOPE, LEASE_REPLY_LIMIT_REASON},
+    row::{Version, logical_key, put_version, tagged},
 };
 
 fn row(key: i64, body: &str) -> serde_json::Value {
@@ -31,6 +32,250 @@ impl S {
             SearchReply::Fenced { .. }
         ));
     }
+}
+
+#[tokio::test]
+async fn vs14_backfill_probes_report_only_unfinished_embedded_incarnations() {
+    let mut s = S::new().await;
+    let other = EMBEDDED + 3;
+    let mut installed = columns();
+    installed.push(embedded(other));
+    assert!(matches!(
+        s.fence(installed).await,
+        SearchReply::Fenced { .. }
+    ));
+    for (expected, finish) in [
+        (vec![EMBEDDED, other], Some(EMBEDDED)),
+        (vec![other], Some(other)),
+        (vec![], None),
+    ] {
+        let probe = fence::probe(&s);
+        let SearchReply::Schema(probe) = search_reply(s.f.submit(probe).await) else {
+            panic!("expected the installed fence and its backfill state");
+        };
+        assert_eq!(probe.unfinished_backfill, expected);
+        let handle = ParticipantHandle::new(s.f.machine().clone(), Arc::new(read_paths::ReadOnly));
+        let target = handle.backfill_target().await.unwrap();
+        if let Some(finish) = finish {
+            let target = target.unwrap();
+            assert_eq!(target.column, finish);
+            assert_eq!(target.table_id, s.f.table);
+            assert_eq!(target.authority, s.f.authority);
+            assert_eq!(target.schema_epoch, s.epoch);
+            assert_eq!(target.search_epoch, s.search_epoch);
+            assert_eq!(target.routing_epoch, 1);
+            assert_eq!(
+                s.backfill(target.at(ts(10))).await,
+                SearchReply::Backfilled { complete: true }
+            );
+        } else {
+            assert!(target.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn vs14_backfill_scheduling_checks_metadata_and_each_admission_gate() {
+    let mut s = S::new().await;
+    let handle = ParticipantHandle::new(s.f.machine().clone(), Arc::new(read_paths::ReadOnly));
+    let raw =
+        s.f.machine()
+            .store()
+            .read(BUDGET, |view| {
+                let raw = view.pinned(CONFIG)?.unwrap();
+                view.copy_output(&raw)
+            })
+            .await
+            .unwrap();
+    let raw = raw.as_slice().to_vec();
+    let original = serde_json::from_slice::<Config>(&raw).unwrap();
+    for len in [METADATA_BYTES, METADATA_BYTES + 1] {
+        let mut padded = raw.clone();
+        padded.resize(len, b' ');
+        s.tamper(move |tx| tx.put(CONFIG, &padded)).await;
+        let target = handle.backfill_target().await;
+        if len == METADATA_BYTES {
+            assert_eq!(target.unwrap().unwrap().column, EMBEDDED);
+        } else {
+            assert!(target.is_err());
+        }
+    }
+    for pause in [false, true] {
+        let mut config = original.clone();
+        if pause {
+            config.direct_pause = Some(Uuid::nil());
+        } else {
+            config.direct_schema.as_mut().unwrap().lifecycle = None;
+        }
+        s.tamper(move |tx| tx.put_serialized(CONFIG, &config)).await;
+        assert!(handle.backfill_target().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn vs14_backfill_accepts_heads_at_the_metadata_limit() {
+    let mut s = S::plain(Some(&FaultFs::new())).await;
+    assert_eq!(
+        s.direct(10, s.write(1, None, Some(row(1, "old")), Vec::new()))
+            .await,
+        applied(10)
+    );
+    s.add_embedding().await;
+    let logical = logical_key(&s.f.key(1)).unwrap();
+    for len in [METADATA_BYTES + 1, METADATA_BYTES] {
+        let key = tagged(HEAD, &logical, 0).unwrap();
+        s.tamper(move |tx| {
+            let mut raw = tx.pinned(&key)?.unwrap().to_vec();
+            raw.resize(len, b' ');
+            tx.put(&key, &raw)
+        })
+        .await;
+        let command = OwnedCommand::new_owned(
+            ParticipantCommand::Backfill(s.page(20)),
+            s.f.shared(),
+            ByteClass::Data,
+        )
+        .unwrap();
+        let index = s.f.replica.index;
+        let result =
+            s.f.machine()
+                .apply(
+                    ApplyMeta {
+                        position: position(index),
+                        command_digest: digest(0),
+                        membership: None,
+                    },
+                    command,
+                )
+                .await;
+        if len == METADATA_BYTES {
+            let reply = serde_json::from_slice(result.unwrap().as_slice()).unwrap();
+            assert_eq!(
+                search_reply(reply),
+                SearchReply::Backfilled { complete: true }
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+const TARGET_BYTES: usize = 512 << 10;
+
+async fn seed_page_rows(s: &mut S, rows: Vec<(MvccKey, Option<usize>)>) {
+    s.tamper(move |tx| {
+        for (key, cost) in rows {
+            let logical = logical_key(&key)?;
+            let value = match cost {
+                Some(cost) => {
+                    let empty = RawValue::from_string(r#"{"body":""}"#.to_owned()).unwrap();
+                    let base = logical.len()
+                        + serde_json::to_vec(&Version::plain(Some(&empty)))
+                            .unwrap()
+                            .len();
+                    RawValue::from_string(format!(r#"{{"body":"{}"}}"#, "x".repeat(cost - base)))
+                        .unwrap()
+                }
+                None => RawValue::from_string("{}".to_owned()).unwrap(),
+            };
+            put_version(tx, &logical, ts(10), &Version::plain(Some(&value)))?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn vs14_backfill_can_use_the_entire_rewrite_page_budget() {
+    let mut s = S::new().await;
+    let rows = vec![
+        (s.f.key(1), Some(200 << 10)),
+        (s.f.key(2), Some(TARGET_BYTES - (200 << 10))),
+        (s.f.key(3), None),
+    ];
+    seed_page_rows(&mut s, rows).await;
+    assert_eq!(
+        s.backfill(s.page(20)).await,
+        SearchReply::Backfilled { complete: true }
+    );
+    for key in [1, 2] {
+        assert_eq!(s.get(key).await.version, Some(20));
+    }
+    assert_eq!(s.get(3).await.version, Some(10));
+}
+
+#[tokio::test]
+async fn vs14_backfill_isolates_wide_rows_after_the_first_position() {
+    for (first, oversized) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = S::on(None).await;
+        let table_id = s.f.table;
+        let key = |primary_key| MvccKey::Row {
+            table_id,
+            primary_key,
+        };
+        let base = logical_key(&key(Key::Utf8(String::new()))).unwrap().len();
+        let wide = key(Key::Utf8(
+            "a".repeat(TARGET_BYTES - base + usize::from(oversized)),
+        ));
+        let rows = if first {
+            vec![(wide, None), (key(Key::Utf8("z".to_owned())), None)]
+        } else {
+            vec![(key(Key::Int64(1)), None), (wide, None)]
+        };
+        seed_page_rows(&mut s, rows).await;
+        assert_eq!(
+            s.backfill(s.page(20)).await,
+            SearchReply::Backfilled {
+                complete: !oversized
+            },
+            "wide row first={first}, oversized={oversized}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vs14_backfill_isolates_a_large_rewrite_on_a_narrow_key() {
+    let mut s = S::new().await;
+    let rows = vec![(s.f.key(1), Some(TARGET_BYTES + 1)), (s.f.key(2), None)];
+    seed_page_rows(&mut s, rows).await;
+    assert_eq!(
+        s.backfill(s.page(20)).await,
+        SearchReply::Backfilled { complete: false }
+    );
+    assert_eq!(s.get(1).await.version, Some(20));
+    assert_eq!(
+        s.backfill(s.page(21)).await,
+        SearchReply::Backfilled { complete: true }
+    );
+}
+
+#[tokio::test]
+async fn vs14_backfill_terminal_failure_belongs_to_the_target_incarnation() {
+    let mut s = S::on(None).await;
+    let other = EMBEDDED + 3;
+    let mut installed = columns();
+    installed.push(embedded(other));
+    assert!(matches!(
+        s.fence(installed).await,
+        SearchReply::Fenced { .. }
+    ));
+    let logical = logical_key(&s.f.key(1)).unwrap();
+    // The limits include both quotes and one byte beyond the source JSON.
+    let body = "x".repeat(LEASE_REPLY_BYTES - LEASE_REPLY_ENVELOPE - 2);
+    let value = serde_json::value::to_raw_value(&row(1, &body)).unwrap();
+    s.tamper(move |tx| put_version(tx, &logical, ts(10), &Version::plain(Some(&value))))
+        .await;
+    assert_eq!(
+        s.backfill(s.page(20)).await,
+        SearchReply::Backfilled { complete: true }
+    );
+    let row = s.get(1).await;
+    assert_eq!(row.source, BTreeMap::from([(EMBEDDED, 20)]));
+    assert_eq!(row.records.len(), 1);
+    assert_eq!(
+        row.records[&EMBEDDED].failed.as_deref(),
+        Some(LEASE_REPLY_LIMIT_REASON)
+    );
 }
 
 #[tokio::test]

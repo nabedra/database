@@ -27,7 +27,7 @@ fn fence(
     fence.text = text;
     ParticipantCommand::SearchFence(fence)
 }
-fn probe(s: &S) -> ParticipantCommand {
+pub(super) fn probe(s: &S) -> ParticipantCommand {
     let ParticipantCommand::SearchFence(mut probe) = s.fence_from(0, 0, Vec::new()) else { unreachable!() };
     probe.lifecycle = None;
     probe.expected_epoch = None;
@@ -135,7 +135,10 @@ async fn vs14_fences_validate_and_preserve_vector_names_and_models() {
     else {
         unreachable!()
     };
-    first.names = vec![named(PLAIN, "plain", None), named(EMBEDDED, "embedded", Some("model"))];
+    first.names = vec![
+        named(PLAIN, "plain", None),
+        named(EMBEDDED, "embedded", Some("model")),
+    ];
     for (i, invalid) in [
         (0, named(EMBEDDED, "plain", None)),
         (0, named(PLAIN, "bad name", None)),
@@ -149,7 +152,10 @@ async fn vs14_fences_validate_and_preserve_vector_names_and_models() {
         );
     }
     assert!(matches!(
-        search_reply(s.f.submit(ParticipantCommand::SearchFence(first.clone())).await),
+        search_reply(
+            s.f.submit(ParticipantCommand::SearchFence(first.clone()))
+                .await
+        ),
         SearchReply::Fenced { epoch: 1, .. }
     ));
     first.expected_epoch = Some(1);
@@ -210,7 +216,10 @@ async fn vs14_publishing_a_column_clears_its_backfill_marker() {
         }
     };
     assert!(!done(&s).await);
-    assert_eq!(s.backfill(s.page(10)).await, SearchReply::Backfilled { complete: true });
+    assert_eq!(
+        s.backfill(s.page(10)).await,
+        SearchReply::Backfilled { complete: true }
+    );
     assert!(done(&s).await);
     let at = s.search_epoch;
     let command = fence(&s, at, at + 1, columns(), vec![EMBEDDED], Vec::new());
@@ -225,12 +234,25 @@ async fn vs14_publishing_a_column_clears_its_backfill_marker() {
 async fn vs16_backup_cut_checks_each_held_column_definition() {
     let mut s = S::new().await;
     let at = s.search_epoch;
-    let command = fence(&s, at, at + 1, columns(), vec![PLAIN], vec![text(6, "body", false)]);
-    assert!(matches!(search_reply(s.f.submit(command).await), SearchReply::Fenced { .. }));
+    let command = fence(
+        &s,
+        at,
+        at + 1,
+        columns(),
+        vec![PLAIN],
+        vec![text(6, "body", false)],
+    );
+    assert!(matches!(
+        search_reply(s.f.submit(command).await),
+        SearchReply::Fenced { .. }
+    ));
     let cut = schema(&mut s).await.unwrap();
     s.tamper(move |tx| {
         let config = load::<Config>(tx, CONFIG)?.unwrap();
-        assert_eq!(search::at_cut(config.clone(), &cut)?.search.as_ref(), Some(&cut));
+        assert_eq!(
+            search::at_cut(config.clone(), &cut)?.search.as_ref(),
+            Some(&cut)
+        );
         let mut older = cut.clone();
         older.text[0].serving = true;
         assert_eq!(search::at_cut(config.clone(), &older)?.search, Some(older));
@@ -264,7 +286,10 @@ async fn vs17_search_schema_charges_spare_capacity_and_nested_text() {
     fence.text.push(text(6, "body", true));
     fence.text.push(text(7, "title", false));
     fence.names = Vec::with_capacity(7);
-    fence.names.extend([named(PLAIN, "plain", None), named(EMBEDDED, "embedded", Some("model"))]);
+    fence.names.extend([
+        named(PLAIN, "plain", None),
+        named(EMBEDDED, "embedded", Some("model")),
+    ]);
     let bytes = size_of::<SearchColumn>() * fence.columns.capacity()
         + size_of::<ColumnId>() * fence.serving.capacity()
         + size_of::<TextColumn>() * fence.text.capacity()
@@ -287,7 +312,10 @@ async fn vs17_search_schema_charges_spare_capacity_and_nested_text() {
         names: fence.names,
     };
     assert_eq!(schema.heap_bytes(), size_of::<SearchSchema>() + bytes);
-    let split = SplitSearch { schema, closed_floor: Some(ts(17)) };
+    let split = SplitSearch {
+        schema,
+        closed_floor: Some(ts(17)),
+    };
     assert_eq!(split.heap_bytes(), size_of::<SplitSearch>() + bytes);
 }
 

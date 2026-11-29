@@ -501,7 +501,10 @@ async fn vs16_collection_lowers_a_cut_when_the_feed_changed_after_the_log_read()
     let mut command = s.collection(20, None, 1);
     command.through = s.last();
     command.after = Some(Key::Int64(1));
-    command.vector_after = Some(CollectionVectorCursor { column: PLAIN, at: u64::MAX });
+    command.vector_after = Some(CollectionVectorCursor {
+        column: PLAIN,
+        at: u64::MAX,
+    });
     put(&mut s, 1, 12, Some(10), Some(2)).await;
     put(&mut s, 1, 15, Some(12), Some(3)).await;
     // A later marker must not hide the minimum of the intervening writes.
@@ -586,16 +589,31 @@ async fn vs16_collection_counts_each_seek_before_skipping_newer_vectors() {
     })
     .await;
     let mut command = s.collection(anchor, None, 2);
-    let first = s.f.submit(ParticipantCommand::CollectVersions(command.clone())).await;
-    let ParticipantReply::VersionsCollected { rows: 0, next, vector_after, .. } = first else {
+    let first =
+        s.f.submit(ParticipantCommand::CollectVersions(command.clone()))
+            .await;
+    let ParticipantReply::VersionsCollected {
+        rows: 0,
+        next,
+        vector_after,
+        ..
+    } = first
+    else {
         panic!("{first:?}");
     };
     assert_eq!(next, Some(Key::Int64(1)));
-    assert_eq!(vector_after, Some(CollectionVectorCursor { column: PLAIN, at: u64::MAX }));
+    assert_eq!(
+        vector_after,
+        Some(CollectionVectorCursor {
+            column: PLAIN,
+            at: u64::MAX
+        })
+    );
     command.after = next;
     command.vector_after = vector_after;
     assert_eq!(
-        s.f.submit(ParticipantCommand::CollectVersions(command)).await,
+        s.f.submit(ParticipantCommand::CollectVersions(command))
+            .await,
         collected(1, 0, 0, None)
     );
     assert_eq!(s.count(VECTOR).await, 2);
@@ -606,12 +624,16 @@ async fn vs16_collection_resumes_vectors_on_the_exact_head_only() {
     let mut s = S::new().await;
     put(&mut s, 2, 10, None, Some(1)).await;
     put(&mut s, 2, 11, Some(10), Some(2)).await;
-    let vector_after = Some(CollectionVectorCursor { column: PLAIN, at: u64::MAX });
+    let vector_after = Some(CollectionVectorCursor {
+        column: PLAIN,
+        at: u64::MAX,
+    });
     for (key, expected) in [(2, collected(1, 0, 0, None)), (1, collected(1, 1, 1, None))] {
         let mut command = s.collection(11, Some(Key::Int64(key)), 1);
         command.vector_after = vector_after;
         assert_eq!(
-            s.f.submit(ParticipantCommand::CollectVersions(command)).await,
+            s.f.submit(ParticipantCommand::CollectVersions(command))
+                .await,
             expected
         );
     }
@@ -631,7 +653,12 @@ async fn vs16_collection_wide_bookmark_excludes_reclaimed_heads() {
     assert_eq!(s.direct(12, write).await, applied(12));
     assert!(matches!(
         s.collect(12, None, 1).await,
-        ParticipantReply::VersionsCollectedWide { rows: 1, advance: 0, versions: 2, .. }
+        ParticipantReply::VersionsCollectedWide {
+            rows: 1,
+            advance: 0,
+            versions: 2,
+            ..
+        }
     ));
 }
 

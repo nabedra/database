@@ -296,3 +296,31 @@ impl ParticipantHandle {
         serde_json::from_slice(raw.as_slice()).map_err(|_| recovery_unknown())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vs14_backfill_reserves_room_for_wide_keys_and_apply_metadata() {
+        assert_eq!(APPLY_BUDGET.scratch_bytes, (16 << 20) + (128 << 10));
+        assert_eq!(APPLY_BUDGET.batch_bytes, (48 << 20) + (128 << 10));
+        assert!(scratch_fits(5 << 20, 4 << 20, 11 << 20));
+        assert!(!scratch_fits(5 << 20, 4 << 20, (11 << 20) + 1));
+        let schema = search::SearchSchema {
+            epoch: 2,
+            columns: Vec::new(),
+            high: 2,
+            serving: Vec::new(),
+            text: Vec::new(),
+            names: Vec::new(),
+        };
+        let mut row = Version::plain(None);
+        row.source.0.insert(1, CommitTs::new(10).unwrap());
+        assert!(rewrite_fits(&schema, &row, 8 << 20, 0));
+        assert!(!rewrite_fits(&schema, &row, 8 << 20, 1));
+        row.source.0.insert(2, CommitTs::new(10).unwrap());
+        assert!(rewrite_fits(&schema, &row, 6 << 20, 512));
+        assert!(!rewrite_fits(&schema, &row, 7 << 20, 512));
+    }
+}

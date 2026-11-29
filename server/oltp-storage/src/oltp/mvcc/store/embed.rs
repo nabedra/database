@@ -605,7 +605,10 @@ fn vs17_embedding_page_charges_spare_entries_and_owned_keys() {
     let bytes = key.capacity();
     let mut items = Vec::with_capacity(3);
     items.push(EmbedItem {
-        key: MvccKey::Row { table_id: Uuid::nil(), primary_key: Key::Utf8(key) },
+        key: MvccKey::Row {
+            table_id: Uuid::nil(),
+            primary_key: Key::Utf8(key),
+        },
         column: 1,
         record: EmbedRecord::fresh(at),
     });
