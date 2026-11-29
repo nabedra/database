@@ -1095,4 +1095,16 @@ pub(super) mod tests {
         p.origins = &[0];
         assert!(!RecallEstimate.enough_ranked(&p));
     }
+
+    /// Removing `if z <= 0.0 { return f64::INFINITY; }` survives every other test. At 0.99 the
+    /// fitted mean comes from every unit and the maximum from the recent ones, so the mean can
+    /// reach the floor while the recent maximum does not; the negative "tail" then stops the scan.
+    #[test]
+    fn rvperf_strict_tail_reads_on_when_the_fitted_mean_reaches_the_floor() {
+        let unseen = [Unit { part: PartId(0), band: None, promise: 0.0 }];
+        let recent = [-0.5; 16];
+        let observed: Vec<f64> = [1.0; 16].into_iter().chain([-0.5; 16]).collect();
+        let reach = estimated_reach(&unseen, &recent, &observed, Op::Cosine, 0.99, 0.0);
+        assert!(reach >= 0.0, "{reach}");
+    }
 }

@@ -148,3 +148,60 @@ fn vs07_strict_dot_reads_the_more_promising_populated_band_first() {
     assert!(!ix.visit(&mut scan).unwrap());
     assert_eq!(images(&ix.finish(scan).unwrap()), [1]);
 }
+
+// ----- rv-perf (Opus review, 2026-11-29): proof tests.
+
+/// The ranked 0.99 rule is a fitted estimate, not a bound. One partition per group; the
+/// outlier group's centroid points away from the query, yet it holds the best row by far.
+/// Its radius admits that row (`Scan::reach`), but the stop rule never gets that far.
+#[test]
+#[ignore = "L27 accepts a single-query miss under the workload mean recall contract"]
+fn rvperf_strict_dot_stops_before_a_unit_whose_row_beats_the_result() {
+    let mut cfg = Config::new(schema(2, &[ColumnType::Int], Some(0)), 1);
+    cfg.flat = 0;
+    let mut ix = serving(cfg, ExactCodec, None);
+    let mut changes = Vec::new();
+    for g in 0..40u64 {
+        let c = 0.99 - 0.01 * g as f32;
+        let s = (1.0 - c * c).sqrt();
+        changes.push((g, Some(row(&[c, s], vec![Value::Int(g as i64)], g))));
+    }
+    // The outlier: its centroid is made by the first row, which points away.
+    changes.push((100, Some(row(&[-0.6, 0.8], vec![Value::Int(100)], 100))));
+    changes.push((101, Some(row(&[1.393, 0.1397], vec![Value::Int(100)], 101))));
+    feed(&mut ix, RANGE, &page(0, changes));
+    settle(&mut ix);
+    let pin = latest(&mut ix, None);
+    let exact = ix.search(&pin, &query(Op::Dot, &[1.0, 0.0], 1)).unwrap();
+    assert_eq!(images(&exact), [101], "brute force");
+    let q = Query { exact: false, recall: 0.99, ..query(Op::Dot, &[1.0, 0.0], 1) };
+    let approx = ix.search(&pin, &q).unwrap();
+    assert_eq!(images(&approx), [101], "the 0.99 scan stopped before the outlier unit");
+}
+
+/// A band keeps the longest length placed in it, not only its first one: removing
+/// `band.hi = band.hi.max(len)` (shard.rs) survives every other test.
+#[test]
+fn rvperf_a_later_longer_row_raises_its_band_promise() {
+    struct First;
+    impl StopRule for First {
+        fn enough(&mut self, _: &Progress<'_>) -> bool {
+            true
+        }
+    }
+    let mut cfg = Config::new(schema(2, &[ColumnType::Int], Some(0)), 1);
+    cfg.flat = 0;
+    let mut ix = serving(cfg, ExactCodec, None);
+    let changes = vec![
+        (0, Some(row(&[1.0, 0.0], vec![Value::Int(0)], 0))),
+        // Group 1: a short row first, then a longer one in the same nominal band.
+        (1, Some(row(&[0.95, 0.312], vec![Value::Int(1)], 1))),
+        (2, Some(row(&[1.3205, 0.4337], vec![Value::Int(1)], 2))),
+    ];
+    feed(&mut ix, RANGE, &page(0, changes));
+    let pin = latest(&mut ix, None);
+    let q = Query { exact: false, recall: 0.95, ..query(Op::Dot, &[1.0, 0.0], 1) };
+    let mut scan = ix.scan(&pin, &q, Box::new(First)).unwrap();
+    assert!(!ix.visit(&mut scan).unwrap());
+    assert_eq!(images(&ix.finish(scan).unwrap()), [2]);
+}
