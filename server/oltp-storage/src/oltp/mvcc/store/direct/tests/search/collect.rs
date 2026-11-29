@@ -570,6 +570,38 @@ async fn vs16_collection_reserves_the_last_read_for_the_next_head() {
 }
 
 #[tokio::test]
+async fn vs16_collection_counts_each_seek_before_skipping_newer_vectors() {
+    let mut s = S::new().await;
+    let anchor = row::COLLECT_READS as u64;
+    put(&mut s, 1, anchor, None, Some(1)).await;
+    put(&mut s, 1, anchor + 1, Some(anchor), Some(2)).await;
+    let logical = row::logical_key(&s.f.key(1)).unwrap();
+    s.tamper(move |tx| {
+        for at in 6..anchor {
+            let mut key = row::tagged(VALUE, &logical, 8)?;
+            key.extend_from_slice(&(!at).to_be_bytes());
+            tx.put_serialized(&key, &Version::plain(None))?;
+        }
+        Ok(())
+    })
+    .await;
+    let mut command = s.collection(anchor, None, 2);
+    let first = s.f.submit(ParticipantCommand::CollectVersions(command.clone())).await;
+    let ParticipantReply::VersionsCollected { rows: 0, next, vector_after, .. } = first else {
+        panic!("{first:?}");
+    };
+    assert_eq!(next, Some(Key::Int64(1)));
+    assert_eq!(vector_after, Some(CollectionVectorCursor { column: PLAIN, at: u64::MAX }));
+    command.after = next;
+    command.vector_after = vector_after;
+    assert_eq!(
+        s.f.submit(ParticipantCommand::CollectVersions(command)).await,
+        collected(1, 0, 0, None)
+    );
+    assert_eq!(s.count(VECTOR).await, 2);
+}
+
+#[tokio::test]
 async fn vs16_collection_resumes_vectors_on_the_exact_head_only() {
     let mut s = S::new().await;
     put(&mut s, 2, 10, None, Some(1)).await;
