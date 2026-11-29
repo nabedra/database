@@ -676,6 +676,22 @@ async fn vs16_collection_removes_a_deleted_row_only_below_the_cut() {
 }
 
 #[tokio::test]
+async fn vs16_collection_conflicts_with_an_expected_version_of_a_reclaimed_delete() {
+    let mut s = S::new().await;
+    put(&mut s, 1, 10, None, Some(1)).await;
+    let delete = s.write(1, Some(10), None, Vec::new());
+    assert_eq!(s.direct(11, delete).await, applied(11));
+    let tombstone = s.at(1, 11).await.version;
+    assert_eq!(tombstone, Some(11));
+    s.collect(12, None, 1).await;
+
+    let stale = s.write(1, tombstone, Some(serde_json::json!({"id": 1})), Vec::new());
+    assert_eq!(s.direct(13, stale).await, rejected(Fault::Conflict));
+    assert_eq!(s.at(1, 13).await.version, None);
+    put(&mut s, 1, 14, None, Some(2)).await;
+}
+
+#[tokio::test]
 async fn vs16_collection_resumes_a_shifted_wide_bookmark() {
     let mut s = S::new().await;
     put(&mut s, 1, 10, None, None).await;

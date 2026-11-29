@@ -39,6 +39,7 @@ STORAGE_TESTS = {
     "skip_anchor_refs": "keeps_vectors_named",
     "feed_raced": "lowers_a_cut_when_the_feed_changed",
     "keep_tombstone": "removes_a_deleted_row_only",
+    "stale_tombstone_cas": "conflicts_with_an_expected_version",
     "stop_wide_mismatch": "resumes_a_shifted_wide_bookmark",
 }
 SERVER_TESTS = {
@@ -102,7 +103,7 @@ def storage_sources():
     row = replace(row, "if version.blobs.get(column) != Some(stamp) {",
                   'if version.blobs.get(column) != Some(stamp) || collection_mutant("skip_anchor_refs") || collection_mutant("gc_ignores_reference") {')
     row = replace(row, "if forget && !page.forget_row(view, head, anchor.key()) {",
-                  'if forget && !collection_mutant("keep_tombstone") && !page.forget_row(view, head, anchor.key()) {')
+                  'if forget && !collection_mutant("keep_tombstone") && !collection_mutant("stale_tombstone_cas") && !page.forget_row(view, head, anchor.key()) {')
     row = replace(row, "if self.reads == COLLECT_READS {", "if self.reads == collection_read_limit() {")
     row = replace(row, "self.reads + 1 < COLLECT_READS && self.record_read()",
                   "self.reads + 1 < collection_read_limit() && self.record_read()")
