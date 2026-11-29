@@ -734,6 +734,109 @@ async fn d10_old_one_shot_peer_interoperates_in_both_directions() {
     }
 }
 
+async fn search_feed_one_shot_fixture() -> Fixture {
+    let (fixture, _) = Fixture::start(
+        Release::OneShotOnly,
+        Release::OneShotOnly,
+        TransportConfig::default(),
+        TransportConfig::default(),
+        false,
+    )
+    .await;
+    fixture
+        .receiver
+        .registry
+        .reserve(fixture.data_group.clone())
+        .unwrap()
+        .bind(Purpose::SearchFeed, fixture.endpoint.clone())
+        .unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn vs11_search_feed_outgoing_requests_use_the_request_bound() {
+    let fixture = search_feed_one_shot_fixture().await;
+    let caller = fixture.caller();
+    let send = |bytes| {
+        caller.call(
+            &fixture.target,
+            &fixture.data_group,
+            Purpose::SearchFeed,
+            &format!("big:{bytes}"),
+            Some(bytes),
+        )
+    };
+    let limit = 16 << 10;
+    echoed(send(limit).await, &format!("big:{limit}"));
+    let reply = send(limit + 1).await;
+    assert!(matches!(
+        reply,
+        Err(RequestError::Protocol(error))
+            if error.code == ErrorCode::ValidationError
+                && error.message == "worker receive plan exceeds class limits"
+    ));
+    assert_eq!(fixture.endpoint.handled.load(Ordering::Acquire), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn vs11_search_feed_one_shot_preflight_uses_the_request_bound() {
+    let fixture = search_feed_one_shot_fixture().await;
+    let group = &fixture.data_group;
+    let common = &fixture.caller_transport.common;
+    let limit = 16 << 10;
+    for len in [limit, limit + 1] {
+        // Go straight to the one-shot wire so the caller's own request
+        // preflight cannot hide a missing check in the receiving worker.
+        let socket = backend::current()
+            .dial(Target::Addrs(&[fixture.listen]))
+            .await
+            .unwrap();
+        let (mut stream, proof) = common
+            .connector
+            .handshake(ServerName::try_from("localhost").unwrap(), socket)
+            .await
+            .unwrap();
+        assert_eq!(proof.alpn.as_deref(), Some(ONE_SHOT_ALPN));
+        let header = serde_json::to_vec(&format!("big:{len}")).unwrap();
+        let nonce = nabedra_rt::ids::uuid_v4();
+        let hello = Hello {
+            cluster_id: group.cluster_id,
+            group_id: group.group_id,
+            group_digest: identity_digest(group).unwrap(),
+            purpose: Purpose::SearchFeed,
+            from: common.local,
+            to: WorkerIdentity::from(&fixture.target),
+            nonce,
+            header_len: header.len(),
+        };
+        let mut request = hello.encode().to_vec();
+        request.extend_from_slice(&header);
+        request.extend_from_slice(&(len as u64).to_be_bytes());
+        request.resize(request.len() + len + 16, 0);
+        stream.write_all(&request).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut prefix = [0; session::REPLY_PREFIX_BYTES];
+        timeout(WAIT, stream.read_exact(&mut prefix))
+            .await
+            .unwrap()
+            .unwrap();
+        let prefix =
+            session::parse_reply_prefix(&prefix, TrafficClass::SearchFeed, &common.config).unwrap();
+        assert_eq!(prefix.nonce, *nonce.as_bytes());
+        assert_eq!(prefix.status, u8::from(len > limit));
+        if len > limit {
+            let mut body = vec![0; prefix.header_len];
+            stream.read_exact(&mut body).await.unwrap();
+            let error: ProtocolError = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error.code, ErrorCode::ValidationError);
+            assert_eq!(error.message, "worker receive plan exceeds class limits");
+        }
+    }
+    assert_eq!(fixture.endpoint.handled.load(Ordering::Acquire), 1);
+    fixture.stop().await;
+}
+
 /// The ALPN that IDXGC1 builds offered for index reclamation frames. CAP1
 /// retired it: Control's `data.index.reclaim` cluster feature gates them.
 const LEGACY_INDEX_RECLAIM_ALPN: &[u8] = b"nabedra-otp/3";

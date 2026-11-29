@@ -254,8 +254,8 @@ impl Default for TransportConfig {
                 128 << 10,
                 128 << 10,
                 0,
-                // A query carries its probe vectors in section 1.
                 SEARCH_FEED_REQUEST_BYTES,
+                // A query carries its probe vectors in section 1.
                 4 << 20,
                 1 << 20,
             ],
