@@ -267,6 +267,38 @@ pub(super) fn put_version(
         },
     )
 }
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+/// Seed committed metadata for Catalog reader fixtures.
+pub async fn seed_catalog_records_for_test(
+    store: &GroupStore,
+    position: AppliedPosition,
+    version: CommitTs,
+    records: Vec<(MvccKey, Box<RawValue>)>,
+) -> Result<(), ProtocolError> {
+    assert_eq!(store.identity().kind, GroupKind::Catalog);
+    let meta = ApplyMeta {
+        position,
+        command_digest: Digest::from_bytes([0; 32]),
+        membership: None,
+    };
+    store
+        .transaction(meta, APPLY, move |tx| {
+            for (key, value) in records {
+                put_version(
+                    tx,
+                    &logical_key(&key)?,
+                    version,
+                    &Version::plain(Some(&value)),
+                )?;
+            }
+            Ok(Transition::Commit(tx.copy_output(b"")?))
+        })
+        .await?;
+    Ok(())
+}
+
 /// The stored version a head names.
 pub(super) fn stored(
     tx: &mut GroupTransaction<'_>,

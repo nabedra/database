@@ -540,8 +540,16 @@ pub struct CloseInterestReply {
 #[serde(deny_unknown_fields)]
 pub struct RoutesRequest {
     pub table_id: Uuid,
-    pub after: Option<Key>,
+    pub after: Option<RoutesCursor>,
     pub max: u16,
+}
+/// The first unread shard of a committed Catalog routing page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutesCursor {
+    pub page_id: Uuid,
+    pub table_version: CommitTs,
+    pub shard_offset: u8,
 }
 /// A published column as the Catalog holds it (contract change: the Catalog
 /// column record itself; `state` is `Ready` for every column listed).
@@ -553,7 +561,7 @@ pub struct RoutesReply {
     pub schema_epoch: u64,
     pub routing_epoch: u64,
     pub shards: Vec<ShardRoute>,
-    pub next: Option<Key>,
+    pub next: Option<RoutesCursor>,
     pub columns: Vec<PublishedColumn>,
 }
 

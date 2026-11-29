@@ -8,6 +8,9 @@ use crate::oltp::mvcc::{
 };
 use std::sync::OnceLock;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) type CatalogSlot = OnceLock<CatalogHandle>;
 
 pub(super) fn plan(
@@ -82,12 +85,12 @@ async fn read(catalog: &CatalogHandle, req: RoutesRequest) -> Result<RoutesReply
         return Err(invalid());
     }
     // Bound the amount of routing metadata retained for one response. A
-    // caller may ask for more and resume at the returned exclusive span end.
+    // caller may ask for more and resume at the returned routing page.
     let max = usize::from(req.max.min(128));
     let key = MvccKey::CatalogTable { table_id };
     let (version, table) = match catalog.read_latest::<TableRecord>(key.clone()).await? {
         CatalogRead::Value {
-            version,
+            version: Some(version),
             record: Some(table),
         } => (version, table),
         CatalogRead::Value { record: None, .. } => {
@@ -97,22 +100,28 @@ async fn read(catalog: &CatalogHandle, req: RoutesRequest) -> Result<RoutesReply
                 Outcome::NotApplied,
             ));
         }
-        CatalogRead::Blocked(_) => return Err(unavailable()),
+        _ => return Err(unavailable()),
     };
-    let root = record(
-        catalog
-            .read_latest::<RoutingRoot>(MvccKey::CatalogRoutingRoot { table_id })
-            .await?,
-    )?
-    .ok_or_else(unavailable)?;
-    if root.routing_epoch != table.routing_epoch {
-        return Err(unavailable());
-    }
-    let mut page_id = root.first_page;
-    let mut scanning = req.after.is_none();
+    let (mut page_id, mut offset) = if let Some(cursor) = req.after {
+        if cursor.table_version != version || cursor.page_id.is_nil() {
+            return Err(unavailable());
+        }
+        (Some(cursor.page_id), usize::from(cursor.shard_offset))
+    } else {
+        let root = record(
+            catalog
+                .read_latest::<RoutingRoot>(MvccKey::CatalogRoutingRoot { table_id })
+                .await?,
+        )?
+        .ok_or_else(unavailable)?;
+        if root.routing_epoch != table.routing_epoch {
+            return Err(unavailable());
+        }
+        (root.first_page, 0)
+    };
     let mut shards = Vec::new();
     let mut next = None;
-    while let Some(id) = page_id {
+    'pages: while let Some(id) = page_id {
         let page = record(
             catalog
                 .read_latest::<RoutingPage>(MvccKey::CatalogRoutingPage {
@@ -122,30 +131,36 @@ async fn read(catalog: &CatalogHandle, req: RoutesRequest) -> Result<RoutesReply
                 .await?,
         )?
         .ok_or_else(unavailable)?;
-        for shard in page.shards.iter() {
-            // A continuation refers to the start of the next span. If a split
-            // changed the boundary, the caller must restart pagination.
-            scanning |= shard.span.start == req.after;
-            if !scanning {
-                continue;
-            }
-            if shards.len() == max {
-                next = Some(shard.span.start.clone().ok_or_else(unavailable)?);
-                break;
-            }
-            shards.push(shard.clone());
+        let start = std::mem::take(&mut offset);
+        if start >= page.shards.len() {
+            return Err(unavailable());
         }
-        if next.is_some() {
-            break;
+        for (index, shard) in page.shards.iter().enumerate().skip(start) {
+            shards.push(shard.clone());
+            if shards.len() == max {
+                let (page_id, shard_offset) = if index + 1 < page.shards.len() {
+                    (
+                        Some(id),
+                        u8::try_from(index + 1).map_err(|_| unavailable())?,
+                    )
+                } else {
+                    (page.next_page, 0)
+                };
+                next = page_id.map(|page_id| RoutesCursor {
+                    page_id,
+                    table_version: version,
+                    shard_offset,
+                });
+                break 'pages;
+            }
         }
         page_id = page.next_page;
     }
-    if !scanning
-        || !matches!(
-            catalog.read_latest::<TableRecord>(key).await?,
-            CatalogRead::Value { version: current, record: Some(_) } if current == version
-        )
-    {
+    // A split or schema change can commit after the first table read.
+    if !matches!(
+        catalog.read_latest::<TableRecord>(key).await?,
+        CatalogRead::Value { version: Some(current), record: Some(_) } if current == version
+    ) {
         return Err(unavailable());
     }
     let columns = table

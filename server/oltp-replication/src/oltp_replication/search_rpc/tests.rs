@@ -133,6 +133,13 @@ fn published() -> PublishedColumn {
         state: ColumnLife::Ready,
     }
 }
+fn routes_cursor() -> RoutesCursor {
+    RoutesCursor {
+        page_id: uuid(5),
+        table_version: ts(4),
+        shard_offset: 3,
+    }
+}
 fn query_range() -> QueryRange {
     QueryRange {
         group: data(),
@@ -274,7 +281,7 @@ fn methods() -> Vec<SearchMethod> {
         }),
         SearchMethod::Routes(RoutesRequest {
             table_id: uuid(3),
-            after: Some(Key::Int64(4)),
+            after: Some(routes_cursor()),
             max: 10,
         }),
         SearchMethod::Query(query()),
@@ -348,7 +355,7 @@ fn answers() -> Vec<SearchAnswer> {
                 schema_epoch: 1,
                 routing_epoch: 2,
             }],
-            next: None,
+            next: Some(routes_cursor()),
             columns: vec![published()],
         }),
         SearchAnswer::Query(QueryReply::Done {
@@ -559,6 +566,7 @@ fn vs00_feed_types_round_trip_and_refuse_unknown_fields() {
         },
     );
     check(S, published());
+    check(S, routes_cursor());
     check(S, vref());
 }
 

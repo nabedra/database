@@ -922,12 +922,17 @@ async fn vs14_move_ready_needs_every_page_of_the_workers_shard_snapshot() {
     }
     let mut second = r.clone();
     second.shards = r.shards.split_off(13);
-    r.next = Some(Key::Int64(13));
+    let cursor = RoutesCursor {
+        page_id: Uuid::from_u128(13),
+        table_version: CommitTs::new(1).unwrap(),
+        shard_offset: 0,
+    };
+    r.next = Some(cursor.clone());
     f.control.routes.push(Ok(r));
     f.control.routes.push(Ok(second));
     f.worker.poll().await;
     assert!(f.control.reports.lock().unwrap().is_empty());
-    assert_eq!(f.control.routes.calls()[1].after, Some(Key::Int64(13)));
+    assert_eq!(f.control.routes.calls()[1].after, Some(cursor));
 
     let ready = |n: u128| {
         let worker = &f.worker;

@@ -167,19 +167,22 @@ impl Worker {
                     "search routes changed while paging",
                 )
             };
-            if request
-                .after
-                .as_ref()
-                .is_some_and(|after| convert::encode_key(&next) <= convert::encode_key(after))
-            {
+            if request.after.as_ref() == Some(&next) {
                 return Err(changed());
             }
             request.after = Some(next);
             let page = self.ports.control.routes(request.clone()).await?;
+            let next_start = routes
+                .shards
+                .last()
+                .and_then(|shard| shard.span.end.as_ref())
+                .ok_or_else(changed)?;
             if (page.schema_epoch, page.routing_epoch)
                 != (routes.schema_epoch, routes.routing_epoch)
                 || page.columns != routes.columns
                 || page.descriptor != routes.descriptor
+                || page.shards.first().and_then(|shard| shard.span.start.as_ref())
+                    != Some(next_start)
             {
                 return Err(changed());
             }
