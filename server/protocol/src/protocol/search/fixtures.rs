@@ -28,45 +28,38 @@ fn fixtures() -> Value {
         .into()
     });
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    #[derive(Deserialize)]
-    struct FixtureSource<'a> {
-        tables: Value,
-        #[serde(borrow)]
-        create: Vec<&'a RawValue>,
-        #[serde(borrow)]
-        describe: Vec<&'a RawValue>,
-        #[serde(borrow)]
-        calls: Vec<&'a RawValue>,
-    }
-    let source: FixtureSource<'_> = serde_json::from_str(&text).unwrap();
-    // Keep intentionally malformed Unicode as raw JSON. Test the server's
-    // refusal of that encoding separately below.
+    let mut fixtures: Value = serde_json::from_str(&text).unwrap();
+    // The SDKs construct these strings from code units and reject them before
+    // sending a request. Test malformed encodings on the wire separately.
     let mut malformed = BTreeSet::new();
-    let mut decode = |entries: Vec<&RawValue>| -> Vec<Value> {
-        entries
-            .into_iter()
-            .filter_map(|raw| match serde_json::from_str(raw.get()) {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    let fields: BTreeMap<&str, &RawValue> =
-                        serde_json::from_str(raw.get()).unwrap();
-                    let name: String = serde_json::from_str(fields["name"].get()).unwrap();
-                    assert!(SDK_ONLY_UTF16.contains(&name.as_str()), "{name}: {error}");
-                    assert!(fields.contains_key("error") && !fields.contains_key("payload"));
-                    assert!(malformed.insert(name));
-                    None
-                }
-            })
-            .collect()
-    };
-    let fixtures = json!({
-        "tables": source.tables,
-        "create": decode(source.create),
-        "describe": decode(source.describe),
-        "calls": decode(source.calls)
-    });
+    for section in ["create", "describe", "calls"] {
+        fixtures[section].as_array_mut().unwrap().retain(|case| {
+            let name = case["name"].as_str().unwrap();
+            if !SDK_ONLY_UTF16.contains(&name) {
+                return true;
+            }
+            assert!(case.get("error").is_some() && case.get("payload").is_none(), "{name}");
+            assert!(contains_lone_surrogate(case), "{name}");
+            assert!(malformed.insert(name.to_owned()));
+            false
+        });
+    }
     assert_eq!(malformed.len(), SDK_ONLY_UTF16.len());
     fixtures
+}
+
+fn contains_lone_surrogate(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => match fields.get("$utf16") {
+            Some(units) => {
+                let units: Vec<u16> = serde_json::from_value(units.clone()).unwrap();
+                String::from_utf16(&units).is_err()
+            }
+            None => fields.values().any(contains_lone_surrogate),
+        },
+        Value::Array(items) => items.iter().any(contains_lone_surrogate),
+        _ => false,
+    }
 }
 
 const SDK_ONLY_UTF16: [&str; 10] = [
