@@ -388,8 +388,11 @@ impl ParticipantHandle {
                         digest,
                     )?;
                     let next = key
-                        .map(|key| {
+                        .map(|(key, matched)| {
                             command.after = Some(key);
+                            if !matched {
+                                command.vector_after = None;
+                            }
                             OwnedCommand::new_with_owner(
                                 ParticipantCommand::CollectVersions(command),
                                 owner.clone(),

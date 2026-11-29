@@ -432,9 +432,13 @@ async fn vs16_collection_recovers_a_wide_continuation_and_checks_its_digest() {
                     ..BUDGET
                 },
                 move |view| {
-                    assert!(row::wide_cursor(view, table, None, 0, digest)?.is_none());
+                    assert_eq!(
+                        row::wide_cursor(view, table, None, 0, digest)?,
+                        Some((Key::Int64(1), false))
+                    );
                     let cursor = row::wide_cursor(view, table, None, 1, digest)?;
-                    view.encode(&cursor)
+                    assert!(matches!(cursor, Some((_, true))));
+                    view.encode(&cursor.map(|(key, _)| key))
                 },
             )
             .await
@@ -590,4 +594,35 @@ async fn vs16_collection_removes_a_deleted_row_only_below_the_cut() {
     assert_eq!(s.count(VECTOR).await, 0);
     assert_eq!(s.at(1, 12).await.version, None);
     put(&mut s, 1, 17, None, Some(3)).await;
+}
+
+#[tokio::test]
+async fn vs16_collection_resumes_a_shifted_wide_bookmark() {
+    let mut s = S::new().await;
+    put(&mut s, 1, 10, None, None).await;
+    let wide = Key::Utf8("z".repeat(70 << 10));
+    for (at, expected) in [(11, None), (12, Some(11))] {
+        let mut write = s.write(
+            2, expected, Some(serde_json::json!({"id": 2})), vec![s.set(PLAIN, s.dense(at as u8))],
+        );
+        write.key = MvccKey::Row { table_id: s.f.table, primary_key: wide.clone() };
+        assert_eq!(s.direct(at, write).await, applied(at));
+    }
+    let ParticipantReply::VersionsCollectedWide { digest, advance, .. } =
+        s.collect(12, None, 1).await
+    else {
+        panic!("expected a wide bookmark");
+    };
+    // This new head shifts the ordinal before the bookmark. Continue from
+    // the conservative key in the new view and reach the wide row this sweep.
+    put(&mut s, 0, 13, None, None).await;
+    let table = s.f.table;
+    let raw = s.f.machine().store().read(BUDGET, move |view| {
+        let resumed = row::wide_cursor(view, table, None, advance, digest)?;
+        view.encode(&resumed)
+    }).await.unwrap();
+    let resumed: Option<(Key, bool)> = serde_json::from_slice(raw.as_slice()).unwrap();
+    assert_eq!(resumed, Some((Key::Int64(1), false)));
+    assert!(matches!(s.collect(12, resumed.map(|(key, _)| key), 1).await, ParticipantReply::VersionsCollectedWide { .. }));
+    assert_eq!(s.collect(12, Some(wide), 1).await, collected(1, 1, 1, None));
 }

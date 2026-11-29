@@ -784,15 +784,16 @@ fn head_start(table_id: Uuid, after: Option<Key>) -> Result<Vec<u8>, ProtocolErr
     )
 }
 
-/// A wide continuation needs one local read by the proposing leader. If a
-/// concurrent write moved the bookmark, the leader starts a fresh sweep.
+/// Re-read a wide bookmark at its ordinal in the current head scan. On a
+/// digest mismatch the returned key remains a conservative resume point,
+/// but a vector cursor from the original row is no longer applicable.
 pub(super) fn wide_cursor(
     view: &mut GroupRead<'_>,
     table: Uuid,
     after: Option<Key>,
     rows: u16,
     digest: Digest,
-) -> Result<Option<Key>, ProtocolError> {
+) -> Result<Option<(Key, bool)>, ProtocolError> {
     let prefix = row_heads(table);
     let mut cursor = head_start(table, after)?;
     for _ in 0..rows {
@@ -805,7 +806,8 @@ pub(super) fn wide_cursor(
         return Ok(None);
     };
     let key = primary(head.key())?;
-    Ok((cursor_digest(&key)? == digest).then_some(key))
+    let matched = cursor_digest(&key)? == digest;
+    Ok(Some((key, matched)))
 }
 
 pub(super) fn collect_page(
