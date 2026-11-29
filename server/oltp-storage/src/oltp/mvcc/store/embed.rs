@@ -27,6 +27,7 @@ pub const LEASE_REPLY_BYTES: usize = 2 << 20;
 pub const LEASE_REPLY_ENVELOPE: usize = 512;
 pub const LEASE_READ_LIMIT_REASON: &str = "row exceeds its read budget";
 pub const LEASE_REPLY_LIMIT_REASON: &str = "embedding source exceeds the lease reply budget";
+pub(super) const BACKFILL_APPLY_LIMIT_REASON: &str = "embedding backfill rewrite exceeds the apply budget";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +60,9 @@ impl EmbedRecord {
             failed: Some(Text::try_from(reason).map_err(|_| invalid())?),
             ..Self::fresh(commit_ts)
         })
+    }
+    pub(super) fn rewrite_failed(&self) -> bool {
+        self.failed.as_deref() == Some(BACKFILL_APPLY_LIMIT_REASON)
     }
     /// The record of a row that lacks its vector. A restore gives it an identity
     /// of its own.
@@ -353,6 +357,10 @@ pub(super) fn requeue(
     let Some(mut record) = record else {
         return search::reply(tx, SearchReply::Unmatched);
     };
+    // These rows have no source-version reference in their row version.
+    if record.rewrite_failed() {
+        return search::reply(tx, SearchReply::Unmatched);
+    }
     let Some(limit) = record.attempts.checked_add(EMBED_ATTEMPTS) else {
         return search::rejected(tx, Fault::ResourceLimit);
     };
@@ -451,6 +459,21 @@ pub struct EmbedItem {
     pub column: ColumnId,
     pub record: EmbedRecord,
 }
+#[derive(Serialize, Deserialize)]
+struct EmbedItems(Vec<EmbedItem>);
+
+impl OwnedPayload for EmbedItems {
+    fn heap_bytes(&self) -> Result<usize, ProtocolError> {
+        Ok(self.0.capacity() * (std::mem::size_of::<EmbedItem>() + 256)
+            + self.0.iter().map(|item| item.key.heap_bytes()).sum::<usize>())
+    }
+    fn attach_fields(&self, _: Arc<crate::oltp::pool::ScratchLease>) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+    fn fields_attached(&self) -> bool {
+        true
+    }
+}
 impl ParticipantMachine {
     /// Up to `max_items` records of this replica's applied state, in key order
     /// after `after`. The caller took the read barrier.
@@ -463,15 +486,23 @@ impl ParticipantMachine {
         if max_items == 0 || max_items > 128 {
             return Err(invalid());
         }
-        let raw = self
+        // One legacy key can exceed the normal page target. Keep the
+        // bounded typed page instead of enlarging it by JSON-escaping its keys.
+        let owner = Arc::new(self.store.resources().reserve_scratch_wait(
+            crate::oltp::pool::ByteClass::Data,
+            2 * crate::protocol::MAX_BODY_BYTES + (1 << 20),
+            0,
+        ).await?);
+        let page = self
             .store
-            .read(
+            .read_owned(
                 TransactionBudget {
                     scratch_bytes: 32 << 20,
                     batch_bytes: 0,
-                    output_bytes: 8 << 20,
+                    output_bytes: 0,
                 },
-                move |view| {
+                owner,
+                move |view, owner| {
                     let mut cursor = match &after {
                         Some((key, column)) => {
                             let logical = row::logical_key(key)?;
@@ -499,11 +530,11 @@ impl ParticipantMachine {
                         });
                         cursor = [key, &[0]].concat();
                     }
-                    view.encode(&items)
+                    OwnedCommand::new_with_owner(EmbedItems(items), owner)
                 },
             )
             .await?;
-        serde_json::from_slice(raw.as_slice()).map_err(|_| recovery_unknown())
+        Ok(page.payload()?.0.clone())
     }
 }
 impl ParticipantHandle {

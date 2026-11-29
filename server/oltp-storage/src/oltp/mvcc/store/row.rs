@@ -209,7 +209,7 @@ impl RowWrite<'_> {
                 } else if after.is_some() {
                     next.source.0.insert(id, self.commit_ts);
                     embed::put(tx, self.logical, id, &EmbedRecord::fresh(self.commit_ts))?;
-                } else if old.source.get(id).is_some() {
+                } else if before.is_some() || old.source.get(id).is_some() {
                     embed::delete(tx, self.logical, id)?;
                 }
             } else if value.is_some() {
@@ -509,7 +509,10 @@ impl RowImage {
             && self.records.is_sorted_by(|a, b| a.column < b.column)
             && self.records.iter().all(|image| {
                 self.blobs.get(image.column).is_none()
-                    && self.source.get(image.column) == Some(image.record.source_version)
+                    && match self.source.get(image.column) {
+                        Some(at) => at == image.record.source_version,
+                        None => image.record.rewrite_failed() && image.record.source_version <= commit_ts,
+                    }
             })
     }
     pub(crate) fn heap_bytes(&self) -> Result<usize, ProtocolError> {
@@ -549,11 +552,11 @@ pub(super) fn image_cost(
     version: &Version<'_>,
     records: bool,
 ) -> Result<Option<usize>, ProtocolError> {
-    if !version.searched() {
+    let records = records && version.value.is_some();
+    if !version.searched() && !records {
         return Ok(Some(0));
     }
-    let source = if records { 768 } else { 64 };
-    let mut bytes = 2048 + version.source.0.len() * source;
+    let mut bytes = 2048 + if records { MAX_SEARCH_COLUMNS * 768 } else { version.source.0.len() * 64 };
     for (column, at) in &version.blobs.0 {
         let key = column_key(VECTOR, logical, *column, Some(*at))?;
         let Some(raw) = view.pinned(&key)? else {
@@ -577,7 +580,8 @@ pub(super) fn image(
     records: bool,
     owner: &Arc<ScratchLease>,
 ) -> Result<Option<Box<RowImage>>, ProtocolError> {
-    if !version.searched() {
+    let records = records && version.value.is_some();
+    if !version.searched() && (!records || search::ready(config).is_none()) {
         return Ok(None);
     }
     // A restored range learns its columns from its first search fence.
@@ -605,14 +609,16 @@ pub(super) fn image(
     source.0.retain(|column, _| schema.column(*column).is_some());
     let mut found = Vec::new();
     if records {
-        for column in source.0.keys() {
-            if let Some(record) = embed::read(view, logical, *column)? {
-                found.push(RecordImage {
-                    column: *column,
-                    record,
-                });
+        for column in schema.columns.iter().filter(|column| column.source.is_some()) {
+            if let Some(record) = embed::read(view, logical, column.id)?
+                && (source.get(column.id).is_some() || record.rewrite_failed())
+            {
+                found.push(RecordImage { column: column.id, record });
             }
         }
+    }
+    if !version.searched() && found.is_empty() {
+        return Ok(None);
     }
     Ok(Some(Box::new(RowImage {
         blobs,

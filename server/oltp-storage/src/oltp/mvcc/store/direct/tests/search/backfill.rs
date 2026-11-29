@@ -660,3 +660,38 @@ async fn vec_g07_backfill_fails_unleasable_sources_and_reaches_later_rows() {
         SearchReply::Set { commit_ts: ts(23) }
     );
 }
+
+#[tokio::test]
+async fn vec_g07_backfill_fails_over_budget_rewrites_and_reaches_later_rows() {
+    let mut s = S::plain(None).await;
+    let wide = MvccKey::Row {
+        table_id: s.f.table,
+        primary_key: Key::Utf8("k".repeat(10 << 20)),
+    };
+    let later = MvccKey::Row {
+        table_id: s.f.table,
+        primary_key: Key::Utf8("z".to_owned()),
+    };
+    let writes = [&wide, &later].into_iter().map(|key| PreparedWrite {
+        key: key.clone(),
+        ..s.f.queued_put(1, None, serde_json::json!({"body": "small"}))
+    }).collect::<Vec<_>>();
+    let plan = s.f.queued_plan(9, &writes);
+    assert!(matches!(s.f.prepare(&plan, writes).await, ParticipantReply::PreparedPage { .. }));
+    s.f.seal_and_resolve(&plan, 10).await;
+    s.add_embedding().await;
+
+    assert_eq!(s.backfill(s.page(20)).await, SearchReply::Backfilled { complete: false });
+    assert_eq!(s.backfill(s.page(21)).await, SearchReply::Backfilled { complete: true });
+    let records = s.f.machine().embed_records(None, 8).await.unwrap();
+    let failure = &records[0];
+    assert_eq!(failure.key, wide);
+    assert_eq!(failure.record.source_version, ts(10));
+    assert_eq!(
+        failure.record.failed.as_deref(),
+        Some("embedding backfill rewrite exceeds the apply budget")
+    );
+    let records = s.f.machine().embed_records(Some((wide, EMBEDDED)), 8).await.unwrap();
+    assert_eq!(records[0].key, later);
+    assert_eq!(records[0].record, EmbedRecord::fresh(ts(21)));
+}
