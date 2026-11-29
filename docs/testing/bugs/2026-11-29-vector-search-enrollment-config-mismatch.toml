@@ -1,0 +1,15 @@
+# WIRE2 regression results are in /home/dev/logs/oltp-vector/w4/wire2/.
+id = "VEC-BUG-search-enrollment-config-mismatch"
+title = "A mismatched search worker configuration retries without a visible refusal"
+class = "membership-replacement-trust"
+module = "vector"
+guarantees = ["VEC-G06"]
+scenarios = ["VS11"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/process/tests.rs::vs11_startup_refuses_a_zone_or_budget_that_differs_from_enrollment"
+seed = "unknown"
+why_not_caught = "The enrolled worker used matching zone and budget settings."
+invariant_added = "The worker emits a warning naming the mismatched field and returns a terminal error."
+fix_commits = ["d820c7a186297e1e5dcce188580913d4e899b5b7"]
+revert_patch_ok = true

@@ -1,0 +1,15 @@
+# WIRE2 regression results are in /home/dev/logs/oltp-vector/w4/wire2/.
+id = "VEC-BUG-publication-inventory-starvation"
+title = "Changing group inventory can starve search publication"
+class = "fence-lifecycle-order"
+module = "vector"
+guarantees = ["VEC-G08"]
+scenarios = ["VS14"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/worker_runtime/archive/tests/search/publication.rs::vs14_catalog_publication_progresses_while_splits_change_the_inventory"
+seed = "unknown"
+why_not_caught = "Publication was exercised with one range and stable inventory."
+invariant_added = "A Catalog cursor advances across inventory revisions and still reaches a building column."
+fix_commits = ["fdb73ee8afb6b830064880942cd76cb7b5990d59"]
+revert_patch_ok = true
