@@ -135,3 +135,67 @@ async fn vs06_reconcile_reads_past_the_assignment_and_member_page_limits() {
     assert_eq!(next.remove, None);
     assert_eq!(handle.search_reconcile_tick().await.unwrap(), 0);
 }
+
+/// rv-wire proof: an enrolled data worker that is not an operator reads
+/// Control search state but cannot issue a search command.
+#[tokio::test]
+async fn rv_wire_a_data_worker_that_is_not_an_operator_cannot_command_search() {
+    use crate::oltp::pool::{SharedResourceConfig, WorkerSharedResources};
+    use crate::oltp_replication::{
+        multiplex::{AuthenticatedSession, Purpose},
+        AppliedPeerDirectory,
+        search_rpc::SearchCommand,
+        types::WorkerIdentity,
+    };
+    let directory = Directory::new();
+    let (scope, pool) = identities();
+    let mut fixture = Fixture::open(&directory, scope, pool).await;
+    fixture.initialize().await;
+    let control = handle(&fixture);
+    let base = (nabedra_rt::ids::uuid_v4().as_u128() >> 64) << 64;
+    let group = fixture.machine.store().identity().clone();
+    let shared = WorkerSharedResources::new(
+        1,
+        nabedra_resources::config::WorkerResources::default(),
+        SharedResourceConfig::default(),
+    )
+    .unwrap();
+    let peers = AppliedPeerDirectory::from_bootstrap(
+        group.clone(),
+        vec![worker(base + 90)],
+        shared,
+    )
+    .unwrap();
+    let data = worker(base + 91);
+    peers.install_worker_for_test(data.clone()).unwrap();
+    control.use_registered_directory(peers).unwrap();
+    let remote = WorkerIdentity::from(&data);
+    let session = AuthenticatedSession::for_test(
+        remote,
+        remote,
+        group,
+        Purpose::Authority,
+        nabedra_rt::ids::uuid_v4(),
+    );
+    let read = control
+        .search_rpc(&session, SearchRequest::Read(SearchRead::Models), None)
+        .await;
+    assert!(read.is_ok(), "a data worker reads search state: {:?}", read.err());
+    let command = control
+        .search_rpc(
+            &session,
+            SearchRequest::Command {
+                operation_id: nabedra_rt::ids::uuid_v4(),
+                command: SearchCommand::DropModel {
+                    name: Text::try_from("m").unwrap(),
+                },
+            },
+            None,
+        )
+        .await;
+    assert_eq!(
+        command.err().map(|error| error.code),
+        Some(ErrorCode::Unauthorized),
+        "only an operator commands search"
+    );
+}
