@@ -1,0 +1,15 @@
+id = "VEC-BUG-rank-applied-embedding-projection"
+title = "Selecting an applied embedding returns null"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G07"]
+scenarios = ["VS12"]
+found_by = "acceptance"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/convert.rs::tests::vs12_selected_applied_embedding_comes_from_the_pinned_vector"
+seed = "unknown"
+evidence = "w4/kw/e2e-projection-before.log and w4/kw/server-search-head.log"
+why_not_caught = "Gateway fixtures supplied projected row JSON directly. The production worker's projection read only the original row JSON."
+invariant_added = "Projection returns a selected dense embedding from the pinned row and the published incarnation. A pending embedding stays absent for the gateway's null projection."
+fix_commits = ["864db210e62541430d6f453b9839ceceaf8a50ea"]
+revert_patch_ok = true
