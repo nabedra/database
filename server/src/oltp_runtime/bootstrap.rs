@@ -836,10 +836,13 @@ impl LocalParticipants {
             )
             .await?;
         initialize(&running, &self.peers).await?;
-        let participant = Arc::new(ParticipantHandle::new(
-            ParticipantMachine::new(store)?,
-            running,
-        ));
+        let read_log = crate::oltp_replication::typed_network::collection_log_reader(
+            running.clone(), self.manager.client(),
+        );
+        let participant = Arc::new(
+            ParticipantHandle::new(ParticipantMachine::new(store)?, running)
+                .with_collection_log(read_log),
+        );
         self.cache
             .lock()
             .map_err(|_| unavailable())?
