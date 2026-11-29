@@ -212,10 +212,36 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(table.upsert_many([{'id': 9, 'note': 'unrelated'}]), 1)
         unavailable = {'error': {'code': 'search_unavailable', 'message': 'leader changed', 'outcome': 'not_applied'}}
         self.server.statuses = [unavailable, status(['vec']), status(failed=['vec'])]
-        self.assertEqual(table.upsert_many([{'id': 1, 'note': 'a'}], wait_for_embedding=True), 1)
+        with self.assertRaises(BatchError) as caught:
+            table.upsert_many([{'id': 1, 'note': 'a'}], wait_for_embedding=True)
+        self.assertEqual(caught.exception.applied, 1)
+        self.assertEqual(caught.exception.failed_embedding_keys, [1])
+        self.assertEqual(caught.exception.done_embedding_keys, [])
         self.assertEqual(self.server.polls, [(2, {'table_id': TABLE_ID, 'keys': [1], 'columns': ['vec']})] * 3)
         self.assertEqual(table.upsert_many([], wait_for_embedding=True), 0)
         self.assertEqual(len(self.server.polls), 3)
+
+    def test_vs13_wait_reports_failed_keys_separately_from_done_across_pages(self):
+        self.embedded()
+        self.server.descriptor['schema']['other_vec'] = {'type': 'vector', 'dim': 2}
+        self.server.descriptor['embed']['other_vec'] = {'source': 'note', 'model': 'm'}
+        table = self.table()
+        keys = list(range(129, -1, -1))
+        first = status(count=128)
+        first['keys'][2] = {'pending': [], 'failed': ['vec']}
+        self.server.statuses = [first, {'keys': [
+            {'pending': ['other_vec'], 'failed': ['vec']}, {'pending': [], 'failed': []},
+        ]}, {'keys': [
+            {'pending': [], 'failed': ['vec', 'other_vec']}, {'pending': [], 'failed': []},
+        ]}]
+        with self.assertRaises(BatchError) as caught:
+            table.upsert_many([{'id': key, 'note': 'a'} for key in keys], wait_for_embedding=True)
+        error = caught.exception
+        self.assertEqual((error.applied, error.outcomes, error.outcome), (130, [], 'applied'))
+        self.assertEqual(error.failed_embedding_keys, [127, 1])
+        self.assertEqual(error.done_embedding_keys, [key for key in keys if key not in (127, 1)])
+        self.assertEqual([payload['keys'] for _, payload in self.server.polls], [keys[:128], keys[128:], keys[128:]])
+        self.assertEqual(self.sizes(), [130])
 
     def test_vs13_wait_paginates_keys_after_all_write_chunks_apply(self):
         table = self.embedded()()
@@ -254,6 +280,21 @@ class BatchTests(unittest.TestCase):
             self.assertEqual((error.applied, error.outcomes, error.outcome), (1, [], 'applied'))
             self.assertEqual(str(error), '1 rows were applied and their embeddings can still be pending')
             self.assertEqual(type(error.__cause__), cause or type(None))
+
+    def test_vs13_wait_timeout_keeps_observed_failed_and_done_keys(self):
+        table = self.embedded()(0.3)
+        self.server.statuses = [
+            {'keys': [
+                {'pending': [], 'failed': ['vec']}, {'pending': [], 'failed': []},
+                {'pending': ['vec'], 'failed': []},
+            ]},
+            {'error': {'code': 'search_unavailable', 'message': 'leader changed', 'outcome': 'not_applied'}},
+        ]
+        with self.assertRaisesRegex(BatchError, 'can still be pending') as caught:
+            table.upsert_many([{'id': key, 'note': 'a'} for key in [3, 1, 2]], wait_for_embedding=True)
+        self.assertEqual(caught.exception.applied, 3)
+        self.assertEqual(caught.exception.failed_embedding_keys, [3])
+        self.assertEqual(caught.exception.done_embedding_keys, [1])
 
     def test_vs60_delete_many_refuses_one_string_key_as_its_iterable(self):
         # A str is iterable: delete_many('doc7') would delete the keys 'd', 'o', 'c' and '7'.

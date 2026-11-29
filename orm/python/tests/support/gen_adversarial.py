@@ -453,8 +453,10 @@ chunk_row = {"id": "a", "body": "text", "note": "n", "year": I(1), "sp": {"$spar
 waiting = {"method": "upsert_many", "args": [[chunk_row]], "options": {"wait_for_embedding": True}}
 add("wait until nothing is pending", "chunks", waiting, [applied(1), status(["emb"]), status(["emb"]), status()],
     type="ok", requests=4, result_count=1)
-add("wait ends on failed embeddings", "chunks", waiting, [applied(1), status(failed=["emb"])],
-    type="ok", requests=2, result_count=1)
+add("wait ends on failed embeddings", "chunks", {**waiting, "args": [[chunk_row, {**chunk_row, "id": "b"}]]},
+    [applied(2), {"data": '{"keys":[{"pending":[],"failed":["emb"]},{"pending":[],"failed":[]}]}'}],
+    type="BatchError", applied=2, outcome="applied", outcomes=[], requests=2,
+    failed_embedding_keys=["a"], done_embedding_keys=["b"])
 add("wait with a missing key status", "chunks", waiting,
     [applied(1), {"data": '{"keys":[]}'}], type="BatchError", applied=1, outcome="applied", outcomes=[])
 add("wait with an unrelated column", "chunks", waiting, [applied(1), status(["other"])],

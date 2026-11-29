@@ -7,7 +7,7 @@ use crate::{
 use nabedra_rt::time::{self, Duration};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -31,11 +31,7 @@ impl CachedQueryEmbedder {
         Self {
             control,
             provider,
-            cache: Mutex::new(Cache {
-                bytes,
-                used: 0,
-                order: VecDeque::new(),
-            }),
+            cache: Mutex::new(Cache::new(bytes)),
         }
     }
 }
@@ -93,18 +89,36 @@ impl QueryEmbedder for CachedQueryEmbedder {
 struct Cache {
     bytes: usize,
     used: usize,
-    order: VecDeque<(Key, Arc<[f32]>, usize)>,
+    entries: HashMap<Arc<Key>, Entry>,
+    oldest: Option<Arc<Key>>,
+    newest: Option<Arc<Key>>,
+}
+
+struct Entry {
+    value: Arc<[f32]>,
+    charge: usize,
+    older: Option<Arc<Key>>,
+    newer: Option<Arc<Key>>,
 }
 
 impl Cache {
+    fn new(bytes: usize) -> Self {
+        Self {
+            bytes,
+            used: 0,
+            entries: HashMap::new(),
+            oldest: None,
+            newest: None,
+        }
+    }
+
     fn get(&mut self, key: &Key) -> Option<Arc<[f32]>> {
-        let index = self
-            .order
-            .iter()
-            .position(|(candidate, _, _)| candidate == key)?;
-        let entry = self.order.remove(index)?;
-        let value = entry.1.clone();
-        self.order.push_back(entry);
+        if self.newest.as_deref() == Some(key) {
+            return self.entries.get(key).map(|entry| entry.value.clone());
+        }
+        let (key, entry) = self.remove(key)?;
+        let value = entry.value.clone();
+        self.push_newest(key, entry);
         Some(value)
     }
 
@@ -113,22 +127,60 @@ impl Cache {
         if charge > self.bytes {
             return;
         }
-        if let Some(index) = self
-            .order
-            .iter()
-            .position(|(candidate, _, _)| *candidate == key)
-            && let Some((_, _, old)) = self.order.remove(index)
-        {
-            self.used -= old;
-        }
+        self.remove(&key);
         while charge > self.bytes - self.used {
-            let Some((_, _, old)) = self.order.pop_front() else {
+            let Some(oldest) = self.oldest.clone() else {
                 return;
             };
-            self.used -= old;
+            self.remove(&oldest);
         }
-        self.used += charge;
-        self.order.push_back((key, value, charge));
+        self.push_newest(
+            Arc::new(key),
+            Entry {
+                value,
+                charge,
+                older: None,
+                newer: None,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<(Arc<Key>, Entry)> {
+        let (key, mut entry) = self.entries.remove_entry(key)?;
+        let older = entry.older.take();
+        let newer = entry.newer.take();
+        if let Some(older) = older.as_deref() {
+            self.entries
+                .get_mut(older)
+                .expect("linked cache entry")
+                .newer = newer.clone();
+        } else {
+            self.oldest = newer.clone();
+        }
+        if let Some(newer) = newer.as_deref() {
+            self.entries
+                .get_mut(newer)
+                .expect("linked cache entry")
+                .older = older;
+        } else {
+            self.newest = older;
+        }
+        self.used -= entry.charge;
+        Some((key, entry))
+    }
+
+    fn push_newest(&mut self, key: Arc<Key>, mut entry: Entry) {
+        if let Some(newest) = self.newest.as_deref() {
+            self.entries
+                .get_mut(newest)
+                .expect("linked cache entry")
+                .newer = Some(key.clone());
+        } else {
+            self.oldest = Some(key.clone());
+        }
+        entry.older = self.newest.replace(key.clone());
+        self.used += entry.charge;
+        self.entries.insert(key, entry);
     }
 }
 
@@ -182,11 +234,7 @@ mod tests {
 
     #[test]
     fn vs12_query_cache_uses_byte_budget_and_recency() {
-        let mut cache = Cache {
-            bytes: 600,
-            used: 0,
-            order: VecDeque::new(),
-        };
+        let mut cache = Cache::new(600);
         let key = |n| ("m".to_owned(), [n; 32]);
         cache.insert(key(1), Arc::from([1.0; 4]));
         cache.insert(key(2), Arc::from([2.0; 4]));
@@ -197,5 +245,27 @@ mod tests {
         cache.insert(key(4), Arc::from([4.0; 128]));
         assert!(cache.get(&key(4)).is_none());
         assert!(cache.get(&key(3)).is_some());
+    }
+
+    #[test]
+    fn vs12_query_cache_replaces_promoted_entries_and_evicts_until_the_value_fits() {
+        let mut cache = Cache::new(900);
+        let key = |n| ("m".to_owned(), [n; 32]);
+        for n in 1..=3 {
+            cache.insert(key(n), Arc::from([f32::from(n); 4]));
+        }
+        assert_eq!(cache.get(&key(2)).as_deref(), Some(&[2.0; 4][..]));
+        assert_eq!(cache.get(&key(1)).as_deref(), Some(&[1.0; 4][..]));
+        cache.insert(key(3), Arc::from([4.0; 100]));
+        assert_eq!(cache.get(&key(1)).as_deref(), None);
+        assert_eq!(cache.get(&key(2)).as_deref(), None);
+        assert_eq!(cache.get(&key(3)).as_deref(), Some(&[4.0; 100][..]));
+
+        cache.insert(key(3), Arc::from([5.0; 4]));
+        cache.insert(key(4), Arc::from([4.0; 4]));
+        cache.insert(key(5), Arc::from([5.0; 4]));
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.get(&key(3)).as_deref(), Some(&[5.0; 4][..]));
+        assert_eq!(cache.used, 3 * (256 + 1 + 4 * size_of::<f32>()));
     }
 }

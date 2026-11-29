@@ -1,3 +1,5 @@
+import type { Key } from "./validation.js"
+
 export interface NabedraErrorOptions {
   code?: string | null
   requestId?: string | null
@@ -84,23 +86,32 @@ export interface RowOutcome {
 }
 
 /**
- * A multi-row write stopped early. `applied` counts the rows known to be applied. `outcomes` lists
- * every row of the chunk that failed, in order. Later rows were not sent.
+ * A multi-row write stopped early or its embedding wait failed. `applied` counts the rows known
+ * to be applied. `outcomes` lists the write results of a failed chunk, in order. During an
+ * embedding wait, `failedEmbeddingKeys` lists keys with any failed column, and `doneEmbeddingKeys`
+ * lists keys whose columns have all settled successfully. Both lists follow input order and contain
+ * statuses observed by the wait.
  */
 export class BatchError extends NabedraError {
   static override readonly code = "batch_error"
 
   readonly applied: number
   readonly outcomes: RowOutcome[]
+  readonly failedEmbeddingKeys: Key[]
+  readonly doneEmbeddingKeys: Key[]
 
   constructor(message: string, options: NabedraErrorOptions & {
     applied: number
     outcomes?: RowOutcome[]
+    failedEmbeddingKeys?: Key[]
+    doneEmbeddingKeys?: Key[]
     cause?: unknown
   }) {
     super(message, options)
     this.applied = options.applied
     this.outcomes = options.outcomes ?? []
+    this.failedEmbeddingKeys = options.failedEmbeddingKeys ?? []
+    this.doneEmbeddingKeys = options.doneEmbeddingKeys ?? []
     if (options.cause !== undefined) this.cause = options.cause
   }
 }

@@ -238,11 +238,36 @@ test("VS13 waitForEmbedding polls only this call's keys", async (t) => {
   assert.equal(await table.upsertMany([row(9, "unrelated")]), 1)
   const unavailable = { error: { code: "search_unavailable", message: "leader changed", outcome: "not_applied" } }
   server.statuses = [unavailable, status(["vec"]), status([], ["vec"])]
-  assert.equal(await table.upsertMany([row(1, "a")], { waitForEmbedding: true }), 1)
+  const error = await batchError(table.upsertMany([row(1, "a")], { waitForEmbedding: true }))
+  assert.equal(error.applied, 1)
+  assert.deepEqual(error.failedEmbeddingKeys, [1n])
+  assert.deepEqual(error.doneEmbeddingKeys, [])
   const expected = [2, { table_id: table.id, keys: [1], columns: ["vec"] }]
   assert.deepEqual(server.polls, [expected, expected, expected])
   assert.equal(await table.upsertMany([], { waitForEmbedding: true }), 0)
   assert.equal(server.polls.length, 3)
+})
+
+test("VS13 waitForEmbedding reports failed keys separately from done across pages", async (t) => {
+  const server = await setUp(t)
+  embedded(server)
+  server.descriptor.schema.other_vec = { type: "vector", dim: 2 }
+  server.descriptor.embed.other_vec = { source: "note", model: "m" }
+  const table = await server.table()
+  const keys = Array.from({ length: 130 }, (_, index) => 129 - index)
+  const first = status([], [], 128)
+  first.keys[2] = { pending: [], failed: ["vec"] }
+  server.statuses = [first, { keys: [
+    { pending: ["other_vec"], failed: ["vec"] }, { pending: [], failed: [] },
+  ] }, { keys: [
+    { pending: [], failed: ["vec", "other_vec"] }, { pending: [], failed: [] },
+  ] }]
+  const error = await batchError(table.upsertMany(keys.map((key) => row(key, "a")), { waitForEmbedding: true }))
+  assert.deepEqual([error.applied, error.outcomes, error.outcome], [130, [], "applied"])
+  assert.deepEqual(error.failedEmbeddingKeys, [127n, 1n])
+  assert.deepEqual(error.doneEmbeddingKeys, keys.filter((key) => key !== 127 && key !== 1).map(BigInt))
+  assert.deepEqual(server.polls.map(([, payload]) => payload.keys), [keys.slice(0, 128), keys.slice(128), keys.slice(128)])
+  assert.deepEqual(server.sizes(), [130])
 })
 
 test("VS13 waitForEmbedding paginates keys after all write chunks apply", async (t) => {
@@ -285,6 +310,23 @@ test("VS13 waitForEmbedding reports applied rows when it times out or fails", as
     assert.equal(error.message, "1 rows were applied and their embeddings can still be pending")
     assert.equal(error.cause?.constructor, cause)
   }
+})
+
+test("VS13 waitForEmbedding timeout keeps observed failed and done keys", async (t) => {
+  const server = await setUp(t)
+  embedded(server)
+  const table = await server.table(0.3)
+  server.statuses = [
+    { keys: [
+      { pending: [], failed: ["vec"] }, { pending: [], failed: [] }, { pending: ["vec"], failed: [] },
+    ] },
+    { error: { code: "search_unavailable", message: "leader changed", outcome: "not_applied" } },
+  ]
+  const error = await batchError(table.upsertMany([3, 1, 2].map((key) => row(key, "a")), { waitForEmbedding: true }))
+  assert.match(error.message, /can still be pending/)
+  assert.equal(error.applied, 3)
+  assert.deepEqual(error.failedEmbeddingKeys, [3n])
+  assert.deepEqual(error.doneEmbeddingKeys, [1n])
 })
 
 test("upsertMany and addColumn refuse unknown option names and null before any request", async (t) => {

@@ -75,11 +75,13 @@ def _status_result(data: object) -> dict[str, SearchStatus]:
     return data['columns']
 
 
-def _embedding_pending(data: object, key_count: int, columns: tuple[str, ...]) -> bool:
-    if type(data) is not dict or set(data) != {'keys'} or type(data['keys']) is not list or len(data['keys']) != key_count:
+def _embedding_status(data: object, keys: list[Key], columns: tuple[str, ...]) -> tuple[bool, list[Key], list[Key]]:
+    if type(data) is not dict or set(data) != {'keys'} or type(data['keys']) is not list or len(data['keys']) != len(keys):
         raise ProtocolError('Expected one embedding status for each key')
     pending = False
-    for status in data['keys']:
+    failed: list[Key] = []
+    done: list[Key] = []
+    for key, status in zip(keys, data['keys']):
         if (type(status) is not dict or set(status) != {'pending', 'failed'}
                 or type(status['pending']) is not list or type(status['failed']) is not list
                 or len(status['pending']) + len(status['failed']) > len(columns)):
@@ -88,7 +90,11 @@ def _embedding_pending(data: object, key_count: int, columns: tuple[str, ...]) -
         if any(type(column) is not str or column not in columns for column in reported) or len(set(reported)) != len(reported):
             raise ProtocolError('Invalid embedding status')
         pending |= bool(status['pending'])
-    return pending
+        if status['failed']:
+            failed.append(key)
+        elif not status['pending']:
+            done.append(key)
+    return pending, failed, done
 
 
 def _embedding_pages(table_id: str, keys: Iterable[Key], columns: tuple[str, ...]) -> Iterator[list[Key]]:
@@ -234,7 +240,8 @@ class Table:
         Each row is atomic and durable. The call is not atomic across rows. A failure
         stops the call with BatchError, and nothing is sent again. With
         wait_for_embedding, poll these keys after all writes apply until their
-        embeddings finish or fail. A wait timeout reports the rows as applied.
+        embeddings finish or fail. A failed or timed-out wait raises BatchError
+        with the applied count and the observed failed and done embedding keys.
         """
         if type(wait_for_embedding) is not bool:
             raise ValidationError('wait_for_embedding must be a bool')
@@ -338,21 +345,27 @@ class Table:
 
     def _wait_for_embedding(self, applied: int, keys: Iterable[Key], columns: tuple[str, ...]) -> None:
         deadline = time.monotonic() + self._transport._timeout
+        failed: list[Key] = []
+        done: list[Key] = []
+        page_failed: list[Key] = []
+        page_done: list[Key] = []
 
         def incomplete() -> BatchError:
             return BatchError(f'{applied} rows were applied and their embeddings can still be pending',
-                              applied=applied, outcome='applied')
+                              applied=applied, outcome='applied', failed_embedding_keys=failed + page_failed,
+                              done_embedding_keys=done + page_done)
 
         for page in _embedding_pages(self.id, keys, columns):
+            page_failed, page_done = [], []
             pause = 0.05
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise incomplete()
                 try:
-                    pending = self._transport.request(
+                    pending, page_failed, page_done = self._transport.request(
                         'table.embedding_status', {'table_id': self.id, 'keys': page, 'columns': columns},
-                        decode=lambda data: _embedding_pending(data, len(page), columns), timeout=remaining)
+                        decode=lambda data: _embedding_status(data, page, columns), timeout=remaining)
                 except (SearchUnavailableError, StorageError):
                     pending = True
                 except NabedraError as error:
@@ -361,11 +374,17 @@ class Table:
                 if remaining <= 0:
                     raise incomplete()
                 if not pending:
+                    failed.extend(page_failed)
+                    done.extend(page_done)
                     break
                 time.sleep(min(pause, remaining))
                 if remaining <= pause:
                     raise incomplete()
                 pause = min(pause * 2, 1.0)
+        if failed:
+            raise BatchError(f'{applied} rows were applied and some embeddings failed',
+                             applied=applied, outcome='applied', failed_embedding_keys=failed,
+                             done_embedding_keys=done)
 
     def add_column(self, name: str, type: Vector | list[Vector], *,
                    embed: Mapping[str, str] | None = None) -> None:

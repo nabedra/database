@@ -113,12 +113,18 @@ function statusResult(data: unknown): Record<string, SearchStatus> {
   }))
 }
 
-function embeddingPending(data: unknown, keyCount: number, columns: string[]): boolean {
-  if (!hasFields(data, "keys") || !Array.isArray(data.keys) || data.keys.length !== keyCount) {
+function embeddingStatus(data: unknown, keys: Key[], columns: string[]): {
+  pending: boolean
+  failed: Key[]
+  done: Key[]
+} {
+  if (!hasFields(data, "keys") || !Array.isArray(data.keys) || data.keys.length !== keys.length) {
     throw new ProtocolError("Expected one embedding status for each key")
   }
   let pending = false
-  for (const status of data.keys) {
+  const failed: Key[] = []
+  const done: Key[] = []
+  for (const [index, status] of data.keys.entries()) {
     if (!hasFields(status, "pending", "failed") || !Array.isArray(status.pending) || !Array.isArray(status.failed)
         || status.pending.length + status.failed.length > columns.length) {
       throw new ProtocolError("Invalid embedding status")
@@ -129,8 +135,10 @@ function embeddingPending(data: unknown, keyCount: number, columns: string[]): b
       throw new ProtocolError("Invalid embedding status")
     }
     pending ||= status.pending.length > 0
+    if (status.failed.length > 0) failed.push(keys[index]!)
+    else if (status.pending.length === 0) done.push(keys[index]!)
   }
-  return pending
+  return { pending, failed, done }
 }
 
 function* embeddingPages(tableId: string, keys: Iterable<Key>, columns: string[]): Generator<Key[]> {
@@ -158,19 +166,29 @@ async function waitForEmbeddings(
 ): Promise<void> {
   const transport = tableTransport(table)
   const deadline = performance.now() / 1000 + transport.timeout
+  const failed: Key[] = []
+  const done: Key[] = []
+  let pageFailed: Key[] = []
+  let pageDone: Key[] = []
   const incomplete = (cause?: NabedraError) => new BatchError(
-    `${applied} rows were applied and their embeddings can still be pending`, { applied, outcome: "applied", cause },
+    `${applied} rows were applied and their embeddings can still be pending`,
+    { applied, outcome: "applied", cause, failedEmbeddingKeys: [...failed, ...pageFailed], doneEmbeddingKeys: [...done, ...pageDone] },
   )
   for (const page of embeddingPages(table.id, keys, columns)) {
+    pageFailed = []
+    pageDone = []
     let pause = 50
     for (;;) {
       if (performance.now() / 1000 >= deadline) throw incomplete()
       let pending: boolean
       try {
-        pending = await transport.request(
+        const status = await transport.request(
           "table.embedding_status", { table_id: table.id, keys: page, columns },
-          (data) => embeddingPending(data, page.length, columns), undefined, deadline,
+          (data) => embeddingStatus(data, page, columns), undefined, deadline,
         )
+        pending = status.pending
+        pageFailed = status.failed
+        pageDone = status.done
       } catch (error) {
         if (!(error instanceof NabedraError)) throw error
         if (!(error instanceof SearchUnavailableError || error instanceof StorageError)) {
@@ -180,11 +198,20 @@ async function waitForEmbeddings(
       }
       const remaining = deadline * 1000 - performance.now()
       if (remaining <= 0) throw incomplete()
-      if (!pending) break
+      if (!pending) {
+        failed.push(...pageFailed)
+        done.push(...pageDone)
+        break
+      }
       await delay(Math.min(pause, remaining))
       if (remaining <= pause) throw incomplete()
       pause = Math.min(pause * 2, 1000)
     }
+  }
+  if (failed.length > 0) {
+    throw new BatchError(`${applied} rows were applied and some embeddings failed`, {
+      applied, outcome: "applied", failedEmbeddingKeys: failed, doneEmbeddingKeys: done,
+    })
   }
 }
 
@@ -397,7 +424,8 @@ export class Table<
    * Write rows in bounded requests and return how many were applied. Each row is atomic and durable.
    * The call is not atomic across rows. A failure stops the call with BatchError, and nothing is sent again.
    * With waitForEmbedding, poll these keys after all writes apply until their embeddings finish or fail.
-   * A wait timeout reports the rows as applied.
+   * A failed or timed-out wait raises BatchError with the applied count and the observed failed
+   * and done embedding keys.
    */
   async upsertMany(
     rows: Iterable<RowInput<S, E>> | AsyncIterable<RowInput<S, E>>,
