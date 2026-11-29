@@ -116,6 +116,16 @@ pub trait PeerDirectory: Send + Sync + 'static {
         group: &GroupIdentity,
         purpose: Purpose,
     ) -> Result<TransportTrust, ProtocolError>;
+    /// Authenticate a receiver. Most lanes use the same membership on both
+    /// sides; a SearchQuery receiver has a different role from its caller.
+    fn verify_target(
+        &self,
+        peer: WorkerIdentity,
+        group: &GroupIdentity,
+        purpose: Purpose,
+    ) -> Result<TransportTrust, ProtocolError> {
+        self.verify(peer, group, purpose)
+    }
     fn resolve(&self, worker: Uuid) -> Result<WorkerEnrollment, ProtocolError>;
     /// The locally applied Control enrollment revision, when this directory
     /// follows Control. Receivers drop cached service grants when it changes.
@@ -1618,7 +1628,7 @@ impl WorkerClient {
         if expected.is_some_and(|expected| expected != identity) {
             return Err(malformed("target incarnation differs from cached enrollment").into());
         }
-        let trust = self.common.directory.verify(identity, group, purpose)?;
+        let trust = self.common.directory.verify_target(identity, group, purpose)?;
         admit_trust(trust, group, purpose)?;
         if header.len() > header_limit(class) {
             return Err(malformed("worker header exceeds limit").into());
