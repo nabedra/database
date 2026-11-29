@@ -12,6 +12,7 @@ pub const MAX_SEARCH_COLUMNS: usize = 8;
 /// One row of a table with search columns, its vectors counted as raw bytes.
 pub const MAX_ROW_BYTES: usize = 1 << 20;
 pub const MAX_RANK_LIMIT: u64 = 1000;
+pub const MAX_RANK_CANDIDATES: u32 = 1000;
 pub const MAX_RANKINGS: usize = 256;
 /// The result column of a ranked query.
 pub const SCORE_COLUMN: &str = "_score";
@@ -1334,12 +1335,16 @@ impl<'de> Deserialize<'de> for RankOptions {
 fn rankings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Ranking>, D::Error> {
     bounded_list(d, MAX_RANKINGS + 1, true)
 }
+fn validate_candidates(candidates: u32) -> Result<(), ProtocolError> {
+    if !(1..=MAX_RANK_CANDIDATES).contains(&candidates) {
+        return Err(invalid("candidates must be an integer between 1 and 1000"));
+    }
+    Ok(())
+}
 impl RankOptions {
     /// `fused` rankings share the fusion weights.
     fn validate_structure(&self, fused: usize) -> Result<(), ProtocolError> {
-        if self.candidates == 0 {
-            return Err(invalid("candidates must be positive"));
-        }
+        validate_candidates(self.candidates)?;
         if !(self.recall > 0.0 && self.recall <= 1.0) {
             return Err(invalid("recall must be above 0 and at most 1"));
         }
@@ -1354,9 +1359,7 @@ impl RankOptions {
             ));
         }
         if let Some(rerank) = &self.rerank {
-            if rerank.candidates == 0 {
-                return Err(invalid("candidates must be positive"));
-            }
+            validate_candidates(rerank.candidates)?;
             rerank.ranking.validate_structure()?;
         }
         self.rankings

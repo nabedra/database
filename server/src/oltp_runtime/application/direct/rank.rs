@@ -60,8 +60,6 @@ mod tests;
 
 pub(crate) use route::{SearchCatalog, SearchRoute};
 
-/// The deepest list the gateway merges, whatever `candidates` asks.
-const MAX_DEPTH: usize = 10_000;
 /// The snapshot rules of plan section 4.
 const FLOOR_MAX_AGE_MS: u64 = 2_000;
 const FLOOR_WAIT: Duration = Duration::from_secs(1);
@@ -174,19 +172,19 @@ impl<'a> Plan<'a> {
         }
     }
     fn limit(&self) -> usize {
-        usize::try_from(self.query.limit).unwrap_or(MAX_DEPTH).min(MAX_DEPTH)
+        self.query.limit as usize
     }
     fn pool(&self) -> Option<usize> {
         self.options
             .rerank
             .as_ref()
-            .map(|r| (r.candidates as usize).min(MAX_DEPTH))
+            .map(|r| r.candidates as usize)
     }
     /// Lists that are fused are truncated at `candidates`; a list that is
     /// its own result needs `limit` rows, or the rerank pool.
     fn depth(&self) -> usize {
         if !self.many && self.rankings.len() > 1 {
-            (self.options.candidates as usize).clamp(1, MAX_DEPTH)
+            self.options.candidates as usize
         } else {
             self.limit().max(self.pool().unwrap_or(0)).max(1)
         }

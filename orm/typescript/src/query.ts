@@ -41,7 +41,7 @@ const states = new WeakMap<object, QueryState>()
 const maxResultRows = 10_000
 const maxRankedRows = 1_000
 const maxRankings = 256
-const maxCandidates = 2 ** 32 - 1
+const maxCandidates = 1_000
 
 function stateOf(query: object): QueryState {
   const state = states.get(query)

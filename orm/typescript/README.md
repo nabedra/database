@@ -105,9 +105,11 @@ vectors as raw float32 bytes.
 | `table.addFullText(column, language)`, `table.dropFullText(column)` | Start or stop indexing a `String` column for `match` |
 | `table.searchStatus()` | Per search column: `state` (`"building"`, `"ready"` or `"failed"`), `lagMs`, `pendingEmbeddings`, `failedEmbeddings` and `recall`. `lagMs` and `recall` can be `null`. |
 
-A ranked query needs a `limit` of at most 1,000 and supports only `collect`. Its rows
-gain `_score` and omit vector columns unless selected. `l2` sorts ascending, the
-others descending, then by key. `orderBy` cannot be combined with `rank`. `recall`
+A ranked query needs a `limit` of at most 1,000 and supports only `collect`.
+The `candidates` option accepts integers from 1 through 1,000 for
+`rank`, `rankMany`, and `rerank`. Ranked rows gain `_score` and omit vector
+columns unless selected. `l2` sorts ascending, the others descending, then by key.
+`orderBy` cannot be combined with `rank`. `recall`
 is a target, not a guarantee; `exact: true` is exact. `"latest"` shows every write
 acknowledged before the query, and `"snapshot"` reads one cut across ranges.
 

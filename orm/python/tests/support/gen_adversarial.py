@@ -672,6 +672,11 @@ misuse("rank twice replaces", expect={"type": "ok", "request_contains": ['"op":"
 misuse("rerank without rank", reranks=[[["emb", "cosine", V(1, 0, 0)]]])
 misuse("rerank twice", expect={"type": "ok"}, rank=[["emb", "cosine", V(1, 0, 0)]],
        reranks=[[["mu", "dot", [V(1, 0)]]], [["mu", "cosine", [V(1, 0)]]]])
+for depth, expected in (
+        (1000, {"type": "ok", "request_contains": ['"candidates":1000']}),
+        (1001, {"type": "ValidationError", "requests": 0})):
+    misuse(f"rerank candidates {depth}", expect=expected, rank=[["emb", "cosine", V(1, 0, 0)]],
+           reranks=[[["body", "match", "x"], depth]])
 misuse("rerank with l2 on a sparse column", rank=[["emb", "cosine", V(1, 0, 0)]], reranks=[[["sp", "l2", {"$sparse": []}]]])
 misuse("rank with nothing", rank=[])
 misuse("l2 on sparse", rank=[["sp", "l2", {"$sparse": [[1, F(1.0)]]}]])
@@ -724,7 +729,9 @@ for label, option, expect in (
         ("recall 1e-7", {"recall": F(1e-7)}, {"type": "ok"}), ("recall 5e-324", {"recall": F(5e-324)}, {"type": "ok"}),
         ("recall 0.95", {"recall": F(0.95)}, {"type": "ok"}),
         ("recall 0.30000000000000004", {"recall": F(0.30000000000000004)}, {"type": "ok"}),
-        ("candidates 4294967295", {"candidates": 4294967295}, {"type": "ok"}),
+        ("candidates 1000", {"candidates": 1000}, {"type": "ok", "request_contains": ['"candidates":1000']}),
+        ("candidates 1001", {"candidates": 1001}, {"type": "ValidationError", "requests": 0}),
+        ("candidates 4294967295", {"candidates": 4294967295}, {"type": "ValidationError", "requests": 0}),
         ("candidates 1", {"candidates": 1}, {"type": "ok"}),
         ("candidates 2^53 + 1", {"candidates": 9007199254740993}, {"type": "ValidationError", "requests": 0}),
         ("exact", {"exact": True}, {"type": "ok", "request_contains": ['"exact":true']}),
@@ -735,6 +742,8 @@ for label, option, expect in (
 for label, option, expect in (
         ("rank_many with weights for one", {"fusion": {"$list": [F(1)]}}, {"type": ["ok", "ValidationError"]}),
         ("rank_many with weights for two", {"fusion": {"$list": [F(1), F(1)]}}, {"type": ["ok", "ValidationError"]}),
+        ("rank_many candidates 1000", {"candidates": 1000}, {"type": "ok", "request_contains": ['"candidates":1000']}),
+        ("rank_many candidates 1001", {"candidates": 1001}, {"type": "ValidationError", "requests": 0}),
         ("rank_many recall 1", {"recall": 1}, {"type": "ok"}),
         ("rank_many exact", {"exact": True}, {"type": "ok"})):
     add(f"misuse {label}", "chunks", {"method": "query", "options": {**many, "rank_options": option}},

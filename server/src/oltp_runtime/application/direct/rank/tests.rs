@@ -1527,11 +1527,10 @@ async fn vs06_embedder_model_mismatch_refreshes_the_descriptor_once() {
     assert_eq!(provider.embed.calls().len(), 1);
 }
 
-/// A rerank pool above the worker's 1,000-row list cap: the gateway's pool
-/// is each shard's top 1,000, not the global top `rerank.candidates`
-/// (merge.rs:44, rank.rs:182).
+/// Reject a pool above worker depth and verify the largest supported pool
+/// against brute force.
 #[tokio::test]
-async fn rv_mi3_a_rerank_pool_above_the_worker_cap_equals_brute_force() {
+async fn rv_mi3_a_rerank_pool_at_the_worker_cap_equals_brute_force() {
     let rows: Versions = (0..1200u32)
         .map(|i| {
             let id = format!("k{i:04}");
@@ -1550,7 +1549,25 @@ async fn rv_mi3_a_rerank_pool_above_the_worker_cap_equals_brute_force() {
         json!({"rankings": [ranking("v", "dot", dense(&[1.0, 0.0, 0.0, 0.0]))],
                "rerank": {"ranking": ranking("v", "l2", dense(&[0.0; 4])), "candidates": 1200}}),
     );
-    world.compare("query.rank", payload, None).await.unwrap();
+    let mut at_cap = payload;
+    at_cap["rank"]["rerank"]["candidates"] = json!(1000);
+    for (field, operation) in [("rerank", "query.rank"), ("rank", "query.rank"), ("rank", "query.rank_many")] {
+        let mut payload = at_cap.clone();
+        if field == "rerank" {
+            payload["rank"]["rerank"]["candidates"] = json!(1001);
+        } else {
+            payload["rank"]["candidates"] = json!(1001);
+        }
+        if operation == "query.rank_many" {
+            payload["batch"] = payload["rank"]["rankings"].take();
+            payload["rank"]["rankings"] = json!([]);
+        }
+        let body = json!({"request_id": TABLE, "operation": operation, "payload": payload});
+        let error = parse_oltp_request(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+    }
+    at_cap["rank"]["candidates"] = json!(1000);
+    world.compare("query.rank", at_cap, None).await.unwrap();
 }
 
 /// A selected embedded column that a row does not hold yet (its embedding is

@@ -343,9 +343,11 @@ vectors as raw float32 bytes.
 | `rerank(ranking, *, candidates=200)` | New query that scores the best candidates of `rank` again |
 | `rank_many(rankings, *, limit, ...)` | One result list per ranking, up to 256, with the options of `rank` |
 
-A ranked query needs a `limit` of at most 1,000 and supports only `collect`. Its rows
-gain `_score` and omit vector columns unless selected. `l2` sorts ascending, the
-others descending, then by key. `order_by` cannot be combined with `rank`. `recall`
+A ranked query needs a `limit` of at most 1,000 and supports only `collect`.
+The `candidates` option accepts integers from 1 through 1,000 for
+`rank`, `rank_many`, and `rerank`. Ranked rows gain `_score` and omit vector
+columns unless selected. `l2` sorts ascending, the others descending, then by key.
+`order_by` cannot be combined with `rank`. `recall`
 is a target, not a guarantee; `exact=True` is exact. `"latest"` shows every write
 acknowledged before the query, and `"snapshot"` reads one cut across ranges.
 

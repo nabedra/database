@@ -1163,7 +1163,7 @@ fn rule_every_prefix_of_a_valid_request_is_refused_cleanly() {
 /// build decodes but does not serve are refused whether the feature is on or
 /// not, and a group of rows is never queued whole.
 #[test]
-fn rule_the_gate_decides_create_and_the_unserved_operations() {
+fn rule_the_gate_decides_create_and_direct_only_operations() {
     let _g = lock();
     let creates = [
         create(r#"{"id":"utf8","v":{"type":"vector","dim":2}}"#, ""),
@@ -1204,7 +1204,7 @@ fn rule_the_gate_decides_create_and_the_unserved_operations() {
     let many = format!(
         r#"{{{t},"query":{{"select":null,"filter":null,"limit":1}},"rank":{{"rankings":[]}},"batch":[{{"column":"b","op":"match","value":"x"}}]}}"#
     );
-    let unserved = [
+    for (op, payload) in [
         (
             "table.add_column",
             format!(r#"{{{t},"name":"w","type":{{"type":"vector","dim":2}}}}"#),
@@ -1216,25 +1216,23 @@ fn rule_the_gate_decides_create_and_the_unserved_operations() {
         ),
         ("table.drop_full_text", format!(r#"{{{t},"column":"b"}}"#)),
         ("table.search_status", format!("{{{t}}}")),
-        ("query.rank", rank),
-        ("query.rank_many", many),
-    ];
-    for (op, payload) in unserved {
+    ] {
         let operation = parse(op, &payload).unwrap().operation;
         for vector in [false, true] {
-            for check in [Operation::check_served, Operation::check_queued] {
-                // J serves the column operations and `table.search_status`.
-                if op.starts_with("table.") {
-                    assert!(check(&operation, vector).is_ok(), "{op}");
-                    continue;
-                }
-                let error = check(&operation, vector).expect_err(op);
-                assert_eq!(
-                    (error.code, error.outcome),
-                    (ErrorCode::UnsupportedOperation, Outcome::NotApplied),
-                    "{op}"
-                );
-            }
+            assert!(operation.check_served(vector).is_ok(), "{op}");
+            assert!(operation.check_queued(vector).is_ok(), "{op}");
+        }
+    }
+    for (op, payload) in [("query.rank", rank), ("query.rank_many", many)] {
+        let operation = parse(op, &payload).unwrap().operation;
+        for vector in [false, true] {
+            assert!(operation.check_served(vector).is_ok(), "{op}");
+            let error = operation.check_queued(vector).expect_err(op);
+            assert_eq!(
+                (error.code, error.outcome),
+                (ErrorCode::UnsupportedOperation, Outcome::NotApplied),
+                "{op}"
+            );
         }
     }
     let upsert = parse(

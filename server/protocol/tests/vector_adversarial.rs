@@ -433,7 +433,9 @@ fn adv_rank_numbers_at_the_edges() {
     for (extra, ok) in [
         (r#","candidates":1"#, true),
         (r#","candidates":0"#, false),
-        (r#","candidates":4294967295"#, true),
+        (r#","candidates":1000"#, true),
+        (r#","candidates":1001"#, false),
+        (r#","candidates":4294967295"#, false),
         (r#","candidates":4294967296"#, false),
         (r#","candidates":-1"#, false),
         (r#","candidates":1.5"#, false),

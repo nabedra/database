@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 _MAX_RESULTS = 1_000
 _MAX_BATCH = 256
-_MAX_CANDIDATES = 2**32 - 1
+_MAX_CANDIDATES = 1_000
 
 
 def _rank_options(fusion: object, candidates: object, recall: object, exact: object,
