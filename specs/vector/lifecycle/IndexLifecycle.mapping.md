@@ -32,6 +32,11 @@ each group directly (DB-20).
   epoch on a different group. Production walks targets in order. A durable
   tie may refuse indefinitely. Build liveness assumes ties eventually clear
   and a client retries an interrupted table drop.
+- A delayed fence whose target epoch is at or below the installed epoch
+  is processed immediately. It can only be refused or acknowledge an
+  exact replay. Processing that reply first collapses its interleavings
+  with worker and report activity. A fence that can still install
+  remains nondeterministically delayed.
 - Column DDL and table drop use the general retry path. The separate
   ordinary-index lifecycle planner can return Conflict on overtaking because
   it has already fixed the Catalog record. Its declaration, restart,

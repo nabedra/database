@@ -334,7 +334,13 @@ MoveNext ==
     \/ MoveReady
     \/ movePublished # None /\ UNCHANGED vars
 
-Next == Failover \/ IF mode = "ddl" THEN DDLNext ELSE MoveNext
+ObsoleteFence ==
+    delayed # None /\ delayed.target.se <= epoch[delayed.r].se
+
+Next ==
+    IF mode = "ddl" /\ ObsoleteFence
+    THEN DeliverDelayed
+    ELSE Failover \/ (IF mode = "ddl" THEN DDLNext ELSE MoveNext)
 
 \* Worker sync and heartbeat, Control reconcile, and progress of an active
 \* DDL under its guard. Recovery from an interrupted table drop requires a
