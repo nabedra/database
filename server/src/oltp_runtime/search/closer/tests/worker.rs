@@ -74,21 +74,23 @@ impl Directory for Voters {
         })
     }
     fn descriptor<'a>(&'a self, _: Uuid) -> SearchFuture<'a, TableDescriptor> {
-        Box::pin(async move {
-            let schema = [
-                ("id", ColumnType::Int64),
-                ("n", ColumnType::Int64),
-                ("emb", ColumnType::Vector(2)),
-            ];
-            Ok(TableDescriptor {
-                id: self.table,
-                name: "t".into(),
-                schema: schema.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(),
-                key: "id".into(),
-                format: TableFormat::Parquet,
-                search: SearchOptions::default(),
-            })
-        })
+        Box::pin(async move { Ok(descriptor(self.table)) })
+    }
+}
+
+fn descriptor(table: Uuid) -> TableDescriptor {
+    let schema = [
+        ("id", ColumnType::Int64),
+        ("n", ColumnType::Int64),
+        ("emb", ColumnType::Vector(2)),
+    ];
+    TableDescriptor {
+        id: table,
+        name: "t".into(),
+        schema: schema.into_iter().map(|(n, t)| (n.to_owned(), t)).collect(),
+        key: "id".into(),
+        format: TableFormat::Parquet,
+        search: SearchOptions::default(),
     }
 }
 
@@ -149,6 +151,7 @@ impl Fx {
             state: ColumnLife::Ready,
         };
         let routes = RoutesReply {
+            descriptor: descriptor(table),
             schema_epoch: 1,
             routing_epoch: 1,
             shards: vec![ShardRoute {
@@ -242,6 +245,7 @@ impl Fx {
             self.control.clone(),
             self.directory.clone(),
         )
+        .await
         .unwrap();
         self.search = Some(Search {
             running,

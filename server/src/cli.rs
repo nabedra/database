@@ -92,6 +92,8 @@ pub enum SearchCommand {
     RetryEmbeddings(crate::oltp_runtime::search::embedder::RetryOptions),
     /// Show a table's search columns, replicas and embedding backlog.
     Status(crate::oltp_runtime::search::admin::StatusOptions),
+    /// Provision an enrolled search worker or embedder.
+    Enroll(crate::oltp_runtime::search::admin::EnrollOptions),
     /// Move a search shard replica to another search worker.
     Assign(crate::oltp_runtime::search::admin::AssignOptions),
     /// Set or drop an embedding model in the registry.

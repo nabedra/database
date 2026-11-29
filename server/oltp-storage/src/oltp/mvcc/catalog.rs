@@ -236,6 +236,14 @@ impl CatalogHandle {
         )
         .await
     }
+    /// Read committed Catalog metadata at the head, including intent detection.
+    pub async fn read_latest<T: DeserializeOwned + Send + Sync + 'static>(
+        &self,
+        key: MvccKey,
+    ) -> Result<CatalogRead<T>, ProtocolError> {
+        let head = ReadTs::new(u64::MAX).map_err(|_| invalid())?;
+        decode_record(self.resources(), self.participant.read_at(head, key).await?).await
+    }
     pub async fn describe(
         &self,
         snapshot: &PinnedCatalog,

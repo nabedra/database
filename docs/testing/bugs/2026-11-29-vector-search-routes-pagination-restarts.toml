@@ -1,0 +1,15 @@
+# WIRE2 regression results are in /home/dev/logs/oltp-vector/w4/wire2/.
+id = "VEC-BUG-search-routes-pagination-restarts"
+title = "Search Routes restarts at the root for every continuation"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G04"]
+scenarios = ["VS06"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-replication/src/oltp_replication/search_rpc/routes/tests.rs::vs06_routes_resume_at_the_catalog_page"
+seed = "unknown"
+why_not_caught = "Route paging was checked for returned shards without counting Catalog reads."
+invariant_added = "A continuation identifies its Catalog page and TableRecord version, which must remain valid through the reply."
+fix_commits = ["b8701bae100d73fe983e3004a5a44b4ab1b0c272"]
+revert_patch_ok = true

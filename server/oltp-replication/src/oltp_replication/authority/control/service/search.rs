@@ -133,14 +133,18 @@ impl ControlHandle {
     /// The leader's term, or an error on a replica that is not the leader:
     /// reports are leader memory.
     async fn leader_term(&self) -> Result<u64, ProtocolError> {
+        let unavailable = || ProtocolError::new(
+            ErrorCode::StorageUnavailable,
+            "search report and status need the Control leader",
+            Outcome::NotApplied,
+        );
+        let local = self.consensus.local_node().ok_or_else(unavailable)?;
+        if self.consensus.current_leader() != Some(local) {
+            return Err(unavailable());
+        }
         let barrier = self.consensus.ensure_linearizable().await?;
-        let local = self.consensus.local_node();
-        if local.is_none() || self.consensus.current_leader() != local {
-            return Err(ProtocolError::new(
-                ErrorCode::StorageUnavailable,
-                "not the Control leader; send search reports to the leader",
-                Outcome::NotApplied,
-            ));
+        if barrier.applied.node_id != local || self.consensus.current_leader() != Some(local) {
+            return Err(unavailable());
         }
         Ok(barrier.applied.term)
     }
@@ -161,14 +165,6 @@ impl ControlHandle {
             holds_shard(&assignment, worker, shard)
         })
     }
-    /// The reports of `table` this leader holds; none on a follower.
-    pub(crate) async fn search_reports(&self, table: Uuid) -> Result<Vec<SearchReport>, ProtocolError> {
-        match self.leader_term().await {
-            Ok(term) => reports(self.identity().group_id, term, table),
-            Err(_) => Ok(Vec::new()),
-        }
-    }
-
     pub(crate) async fn search_read(&self, read: SearchRead) -> Result<ChargedBytes, ProtocolError> {
         match read {
             SearchRead::Assignment { table_id } => {
@@ -217,7 +213,8 @@ impl ControlHandle {
                 .await
             }
             SearchRead::Status { table_id } => {
-                let reports = self.search_reports(table_id).await?;
+                let term = self.leader_term().await?;
+                let reports = reports(self.identity().group_id, term, table_id)?;
                 let ranges = range_status(&reports);
                 self.read(move |view| {
                     let assignment = load(view, &assignment_key(table_id))?;

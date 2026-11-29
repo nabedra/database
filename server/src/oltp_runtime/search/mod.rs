@@ -8,6 +8,7 @@
 pub mod admin;
 mod closer;
 mod collector;
+pub(super) mod connection;
 pub(crate) use closer::{LeaderPorts, LeaderStatus};
 pub(crate) use collector::stats as collection_stats;
 mod embed_leader;
@@ -32,6 +33,7 @@ pub async fn run(command: SearchCommand) -> Result<(), &'static str> {
         SearchCommand::Embedder(options) => embedder::run(options).await,
         SearchCommand::RetryEmbeddings(options) => embedder::retry(options).await,
         SearchCommand::Status(options) => admin::status(options).await,
+        SearchCommand::Enroll(options) => admin::enroll(options).await,
         SearchCommand::Assign(options) => admin::assign(options).await,
         SearchCommand::Model(options) => admin::model(options).await,
     }

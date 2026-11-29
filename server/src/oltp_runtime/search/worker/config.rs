@@ -2,6 +2,8 @@
 //! comments. The `toml` crate is only in the `cache` feature, so the worker reads this subset itself.
 //!
 //! ```toml
+//! bootstrap = "worker.json" # protected enrollment, Control peers and TLS paths
+//! catalog = "b1bc…"          # Catalog group id
 //! worker_id = "7f0d…"        # this worker's enrollment id
 //! database = "app"
 //! zone = "eu-west-1a"
@@ -15,6 +17,8 @@ use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Config {
+    pub bootstrap: Option<PathBuf>,
+    pub catalog: Option<Uuid>,
     pub worker_id: Uuid,
     pub database: String,
     pub zone: String,
@@ -39,6 +43,8 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            bootstrap: None,
+            catalog: None,
             worker_id: Uuid::nil(),
             database: String::new(),
             zone: String::new(),
@@ -109,6 +115,8 @@ impl Config {
                 .ok_or("a configuration value is not a string, integer, boolean or list")?;
             let uuid = |s: &str| Uuid::parse_str(s).map_err(|_| "a configuration id is not a UUID");
             match (key.trim(), value) {
+                ("bootstrap", Item::Str(s)) => c.bootstrap = Some(PathBuf::from(s)),
+                ("catalog", Item::Str(s)) => c.catalog = Some(uuid(&s)?),
                 ("worker_id", Item::Str(s)) => c.worker_id = uuid(&s)?,
                 ("database", Item::Str(s)) => c.database = s,
                 ("zone", Item::Str(s)) => c.zone = s,

@@ -1,0 +1,15 @@
+# WIRE2 regression results are in /home/dev/logs/oltp-vector/w4/wire2/.
+id = "VEC-BUG-search-startup-control-retry"
+title = "Search worker startup gives up on a transient Control error"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G06"]
+scenarios = ["VS11"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/process/tests.rs::vs11_startup_retries_control_until_it_recovers_with_capped_backoff"
+seed = "unknown"
+why_not_caught = "The worker fixture started with a reachable Control leader."
+invariant_added = "Transient startup failures retry with a capped backoff while shutdown can cancel startup."
+fix_commits = ["d820c7a186297e1e5dcce188580913d4e899b5b7"]
+revert_patch_ok = true

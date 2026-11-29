@@ -16,6 +16,7 @@ mod pool_drain;
 mod query_statistics;
 mod queued_attempt;
 mod recovery;
+mod search_publish;
 pub(super) mod retirement;
 #[cfg(test)]
 mod shard_route;
@@ -178,6 +179,7 @@ impl WorkerRuntime {
             services.resolver.clone(),
             execution.max_workers_per_request,
         )?;
+        planner.set_search_readiness(Arc::new(search_publish::ControlReadiness(services.control_client.clone())))?;
         let transactions = TransactionCoordinator::new(
             services.shared.clone(),
             services.status.clone(),
@@ -256,6 +258,7 @@ impl WorkerRuntime {
         }
         let retirement = nabedra_rt::task::spawn(async move {
             let reclaim = index_reclaim::reclaim_indexes(weak.clone());
+            let publish = search_publish::run(weak.clone());
             let retire = async move {
                 loop {
                     nabedra_rt::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -278,7 +281,7 @@ impl WorkerRuntime {
                     .await;
                 }
             };
-            tokio::join!(retire, reclaim);
+            tokio::join!(retire, reclaim, publish);
         });
         *runtime.retirement.lock().map_err(|_| unknown())? = Some(retirement);
         let endpoint = super::application::ApplicationEndpoint::new(&runtime);

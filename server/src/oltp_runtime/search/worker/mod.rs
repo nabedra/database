@@ -11,8 +11,6 @@
 //! tests fake. This process adds one port of its own, [`Directory`], for what Control does not
 //! offer yet: enrollment, the voters of a group with their zones (Q19) and the table descriptor
 //! (its filter columns).
-// `run` builds the process once J's Control client and directory land; until then only the
-// integration tests start it, through `launch`.
 #![allow(dead_code)]
 mod assign;
 mod barrier;
@@ -20,6 +18,7 @@ mod config;
 mod convert;
 mod endpoint;
 mod feed;
+mod process;
 mod rpc;
 mod serve;
 #[cfg(test)]
@@ -72,12 +71,7 @@ pub struct WorkerOptions {
 }
 
 pub async fn run(options: WorkerOptions) -> Result<(), &'static str> {
-    let text = std::fs::read_to_string(&options.config)
-        .map_err(|_| "cannot read the search worker configuration")?;
-    let _config = Config::parse(&text)?;
-    // The feed, barrier and query lanes are wired (`launch`); the process still needs J's
-    // Control client, its peer directory for the transport and the worker's TLS enrollment.
-    Err("the search worker needs Control's search client (J), which is not built yet")
+    process::run(options).await
 }
 
 /// What a running search worker holds: the worker and the binding of its query lane.
@@ -99,7 +93,7 @@ impl Running {
 /// Starts a search worker on a worker transport: E's and F's RPCs as the feed and barrier
 /// clients, `control` and `directory` for J's parts, and the SearchQuery lane bound under the
 /// cluster's Control identity in `query`, the transport's registry reservation of it (Q4).
-pub(crate) fn launch(
+pub(crate) async fn launch(
     config: Config,
     transport: WorkerClient,
     shared: Arc<WorkerSharedResources>,
@@ -107,7 +101,8 @@ pub(crate) fn launch(
     roles: Arc<dyn RoleCheck>,
     control: Arc<dyn SearchControl>,
     directory: Arc<dyn Directory>,
-) -> Result<Running, &'static str> {
+) -> Result<Running, ProtocolError> {
+    config.enroll(&*directory).await?;
     let client = SearchClient::new(transport, shared.clone(), nabedra_rt::ids::uuid_v4());
     let ports = Ports {
         feed: client.clone(),
@@ -115,14 +110,15 @@ pub(crate) fn launch(
         control,
         directory,
     };
-    let worker = Worker::start(config, ports, shared, Mutants::default())?;
+    let worker = Worker::start(config, ports, shared, Mutants::default())
+        .map_err(super::connection::unavailable)?;
     let identity = query.lease().identity().clone();
     query
         .bind(
             Purpose::SearchQuery,
             QueryEndpoint::new(worker.clone(), identity, roles),
         )
-        .map_err(|_| "cannot bind the search query lane")?;
+        .map_err(|_| super::connection::unavailable("cannot bind the search query lane"))?;
     worker.spawn_loops();
     Ok(Running {
         worker,

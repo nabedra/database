@@ -182,6 +182,7 @@ struct GroupRoutes {
     dispatcher: Arc<ReplicaDispatcher>,
     services: Option<Arc<ReplicaDispatcher>>,
     replicas: BTreeMap<u64, ReplicaRoute>,
+    search_catalog: Option<Arc<super::search_rpc::routes::CatalogSlot>>,
 }
 struct ReplicaRoute {
     member: ReplicaMember,
@@ -206,6 +207,7 @@ pub struct HostedGroupManager {
     health: Arc<super::hosted::transient::RaftHealthStats>,
     /// One snapshot cursor budget across every Data group this voter hosts.
     search_images: ImageCursors,
+    search_roles: Arc<dyn super::search_rpc::RoleCheck>,
     /// CAP1: the cluster features this worker observed enabled, shared with
     /// every hosted core (gated proposals).
     features: Arc<crate::oltp_replication::authority::control::EnabledFeatures>,
@@ -266,6 +268,16 @@ impl HostedGroupManager {
         client: WorkerClient,
         registry: Arc<EndpointRegistry>,
     ) -> Arc<Self> {
+        Self::with_search_roles(shared, client, registry, Arc::new(super::search_rpc::NoSearchRoles))
+    }
+
+    #[doc(hidden)]
+    pub fn with_search_roles(
+        shared: Arc<WorkerSharedResources>,
+        client: WorkerClient,
+        registry: Arc<EndpointRegistry>,
+        search_roles: Arc<dyn super::search_rpc::RoleCheck>,
+    ) -> Arc<Self> {
         let manager = Arc::new(Self {
             shared,
             client,
@@ -276,6 +288,7 @@ impl HostedGroupManager {
             damage_sink: Arc::new(Mutex::new(None)),
             health: Arc::default(),
             search_images: Default::default(),
+            search_roles,
             features: Arc::default(),
         });
         #[cfg(feature = "sim")]
@@ -540,6 +553,8 @@ impl HostedGroupManager {
                     group.bind(Purpose::RaftProgress, dispatcher.clone())?;
                 }
                 group.bind(Purpose::Snapshot, dispatcher.clone())?;
+                let search_catalog = (identity.kind == GroupKind::Catalog)
+                    .then(|| Arc::new(super::search_rpc::routes::CatalogSlot::new()));
                 let services = if identity.kind == GroupKind::Control {
                     None
                 } else {
@@ -554,7 +569,7 @@ impl HostedGroupManager {
                         }
                         // Vector search lanes (contract-w2 4.2). The argument
                         // lists belong to the endpoint owners (E/F, K, J).
-                        let roles = Arc::new(super::search_rpc::NoSearchRoles);
+                        let roles = self.search_roles.clone();
                         if matches!(identity.kind, GroupKind::Data { .. }) {
                             group.bind(
                                 Purpose::SearchFeed,
@@ -564,10 +579,10 @@ impl HostedGroupManager {
                                 Purpose::SearchEmbed,
                                 super::search_rpc::embed_endpoint(identity.clone(), roles),
                             )?;
-                        } else {
+                        } else if let Some(catalog) = &search_catalog {
                             group.bind(
                                 Purpose::SearchFeed,
-                                super::search_rpc::routes_endpoint(identity.clone(), roles),
+                                super::search_rpc::routes_endpoint(identity.clone(), roles, catalog.clone()),
                             )?;
                         }
                     } else {
@@ -581,6 +596,7 @@ impl HostedGroupManager {
                         dispatcher: dispatcher.clone(),
                         services,
                         replicas: BTreeMap::new(),
+                        search_catalog,
                     },
                 );
                 dispatcher
@@ -782,6 +798,21 @@ impl HostedGroupManager {
         super::hosted::direct_leadership::watch(&running);
         Ok(running)
     }
+    /// Attach the Catalog reader after its routed participant is available.
+    #[doc(hidden)]
+    pub fn install_search_catalog(
+        &self,
+        catalog: crate::oltp::mvcc::catalog::CatalogHandle,
+    ) -> Result<(), ProtocolError> {
+        let id = catalog.participant().identity().group_id;
+        let routes = self.routes.lock().map_err(|_| unavailable())?;
+        routes.get(&id)
+            .and_then(|route| route.search_catalog.as_ref())
+            .ok_or_else(unavailable)?
+            .set(catalog)
+            .map_err(|_| invalid())
+    }
+
     #[doc(hidden)]
     pub async fn start_catalog(
         &self,

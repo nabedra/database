@@ -1,0 +1,15 @@
+# WIRE2 regression results are in /home/dev/logs/oltp-vector/w4/wire2/.
+id = "VEC-BUG-publication-drain-timeout"
+title = "Stalled search publication can block worker drain"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G08"]
+scenarios = ["VS14"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/worker_runtime/search_publish.rs::vs14_a_stalled_publication_tick_releases_its_shutdown_join"
+seed = "unknown"
+why_not_caught = "The publish task finished promptly in the single-voter fixture."
+invariant_added = "The publication task limits its full cycle, including reads and the cadence, to one deadline."
+fix_commits = ["162123f96e2a62fbdb6b1d16923f4fc88d10f3e8"]
+revert_patch_ok = true

@@ -108,7 +108,8 @@ impl Worker {
                         target = None;
                         match me.install(table, range, &info).await {
                             Ok(()) => Pass::Progress,
-                            Err(_) => {
+                            Err(error) => {
+                                tracing::debug!(%table, ?range, ?error, "search snapshot install retry");
                                 me.next_voter(table, range);
                                 Pass::Idle
                             }

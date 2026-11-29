@@ -1,0 +1,16 @@
+# The real Control assignment at epoch zero stalled publication in WIRE.
+# See w4/wire/end-to-end-diagnostics.log and end-to-end-process.log.
+id = "VEC-BUG-initial-search-move"
+title = "The first pending assignment never starts a search worker range"
+class = "fence-lifecycle-order"
+module = "vector"
+guarantees = ["VEC-G08"]
+scenarios = ["VS06", "VS14"]
+found_by = "acceptance"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::vs06_the_first_search_move_syncs_before_an_assignment_is_published"
+seed = "unknown"
+why_not_caught = "The worker fixture started with a published assignment at epoch one."
+invariant_added = "The pending move is checked at its own epoch and may start from assignment epoch zero. A dropped move cannot start again."
+fix_commits = ["8dc5f98ea614c7bb75e208f131e9b8c3884ea966"]
+revert_patch_ok = false

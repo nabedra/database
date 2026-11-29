@@ -133,6 +133,13 @@ fn published() -> PublishedColumn {
         state: ColumnLife::Ready,
     }
 }
+fn routes_cursor() -> RoutesCursor {
+    RoutesCursor {
+        page_id: uuid(5),
+        table_version: ts(4),
+        shard_offset: 3,
+    }
+}
 fn query_range() -> QueryRange {
     QueryRange {
         group: data(),
@@ -274,7 +281,7 @@ fn methods() -> Vec<SearchMethod> {
         }),
         SearchMethod::Routes(RoutesRequest {
             table_id: uuid(3),
-            after: Some(Key::Int64(4)),
+            after: Some(routes_cursor()),
             max: 10,
         }),
         SearchMethod::Query(query()),
@@ -337,6 +344,9 @@ fn answers() -> Vec<SearchAnswer> {
             floors: vec![None, Some((ts(3), 4))],
         }),
         SearchAnswer::Routes(RoutesReply {
+            descriptor: serde_json::from_value(serde_json::json!({
+                "id": uuid(4), "name": "table", "key": "id", "schema": {"id":"int64"}, "format": "parquet"
+            })).unwrap(),
             schema_epoch: 1,
             routing_epoch: 2,
             shards: vec![ShardRoute {
@@ -345,7 +355,7 @@ fn answers() -> Vec<SearchAnswer> {
                 schema_epoch: 1,
                 routing_epoch: 2,
             }],
-            next: None,
+            next: Some(routes_cursor()),
             columns: vec![published()],
         }),
         SearchAnswer::Query(QueryReply::Done {
@@ -556,6 +566,7 @@ fn vs00_feed_types_round_trip_and_refuse_unknown_fields() {
         },
     );
     check(S, published());
+    check(S, routes_cursor());
     check(S, vref());
 }
 
@@ -1064,4 +1075,18 @@ async fn vs11_barrier_and_close_preflight_enforce_the_16_kib_request_bound() {
         let rejected = endpoint.preflight(&session, &header((16 << 10) + 1)).await;
         assert!(matches!(rejected, Err(error) if error.code == ErrorCode::ValidationError));
     }
+}
+
+#[tokio::test]
+async fn vs14_routes_refuses_until_the_catalog_reader_is_installed() {
+    let group = home(MethodName::Routes);
+    let endpoint = routes_endpoint(
+        group.clone(),
+        Arc::new(FixedRole(Some(CallerRole::Worker))),
+        Arc::new(routes::CatalogSlot::new()),
+    );
+    let session = session(&group, Purpose::SearchFeed);
+    let prologue = prologue(MethodName::Routes, 1);
+    let error = endpoint.preflight(&session, &prologue).await.err().unwrap();
+    assert_eq!(error.code, ErrorCode::StorageUnavailable);
 }

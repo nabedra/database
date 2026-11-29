@@ -706,6 +706,31 @@ impl AppliedPeerDirectory {
     }
 }
 impl PeerDirectory for AppliedPeerDirectory {
+    fn verify_target(
+        &self,
+        peer: WorkerIdentity,
+        group: &GroupIdentity,
+        purpose: Purpose,
+    ) -> Result<TransportTrust, ProtocolError> {
+        use super::search_rpc::{CallerRole, RoleCheck};
+        match (purpose, &group.kind) {
+            (Purpose::SearchQuery, _)
+                if group == &self.control
+                    && matches!(self.role(&peer), Some(CallerRole::Search(database)) if database == group.database) =>
+            {
+                Ok(TransportTrust::AppliedEnrollment)
+            }
+            (Purpose::SearchFeed, GroupKind::Catalog | GroupKind::Data { .. })
+            | (Purpose::SearchEmbed, GroupKind::Data { .. })
+                if group.database == self.control.database =>
+            {
+                self.verify_peer(peer, group, purpose, true)
+            }
+            (Purpose::SearchQuery | Purpose::SearchFeed | Purpose::SearchEmbed, _) => Err(invalid()),
+            _ => self.verify(peer, group, purpose),
+        }
+    }
+
     fn applied_revision(&self) -> Option<u64> {
         let revision = self
             .system
@@ -780,6 +805,18 @@ impl PeerDirectory for AppliedPeerDirectory {
         peer: WorkerIdentity,
         group: &GroupIdentity,
         purpose: Purpose,
+    ) -> Result<TransportTrust, ProtocolError> {
+        self.verify_peer(peer, group, purpose, false)
+    }
+}
+
+impl AppliedPeerDirectory {
+    fn verify_peer(
+        &self,
+        peer: WorkerIdentity,
+        group: &GroupIdentity,
+        purpose: Purpose,
+        worker_only: bool,
     ) -> Result<TransportTrust, ProtocolError> {
         if group.cluster_id != self.cluster {
             return Err(invalid());
@@ -869,6 +906,11 @@ impl PeerDirectory for AppliedPeerDirectory {
         let entry = entries.get(&peer.worker_id).ok_or_else(unavailable)?;
         if WorkerIdentity::from(&entry.enrollment) != peer {
             return Err(invalid());
+        }
+        if worker_only {
+            return matches!(entry.role, Role::Worker)
+                .then_some(TransportTrust::AppliedEnrollment)
+                .ok_or_else(invalid);
         }
         if let Some(admitted) = search::verify(&entry.role, group, purpose) {
             return admitted.then_some(TransportTrust::AppliedEnrollment).ok_or_else(invalid);

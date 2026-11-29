@@ -425,6 +425,12 @@ impl Consensus<ControlCommand, ControlReply> for ForwardedControl {
             self.read_barrier(deadline).await
         })
     }
+    fn current_leader(&self) -> Option<u64> {
+        Consensus::current_leader(self.local.as_ref())
+    }
+    fn local_node(&self) -> Option<u64> {
+        self.local.local_node()
+    }
     fn applied_index(&self) -> Option<u64> {
         self.local.applied_index()
     }

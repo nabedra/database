@@ -148,3 +148,107 @@ fn vs11_role_check_answers_only_for_the_enrolled_identity() {
     directory.install_revocations(vec![identity]);
     assert_eq!(directory.role(&identity), None, "revoked");
 }
+
+
+#[test]
+fn vs11_search_query_receiver_requires_a_live_search_enrollment_for_its_control() {
+    let shared = WorkerSharedResources::new(
+        1, WorkerResources::default(), SharedResourceConfig::default()
+    ).unwrap();
+    let control = group("db", GroupKind::Control);
+    let mut bootstrap = enrollment(1);
+    bootstrap.worker_id = Uuid::from_u128(99);
+    let directory = AppliedPeerDirectory::from_bootstrap(control.clone(), vec![bootstrap.clone()], shared).unwrap();
+    let member = enrollment(1);
+    directory.install(member.clone(), Role::Search(text("db")), 1).unwrap();
+    let from = WorkerIdentity::from(&member);
+    let lane = Purpose::SearchQuery;
+    assert!(directory.verify_target(from, &control, lane).is_ok());
+    assert_eq!(directory.verify(from, &control, lane).unwrap_err().code, ErrorCode::Unauthorized);
+    let mut foreign = control.clone();
+    foreign.database = text("other");
+    assert!(directory.verify_target(from, &foreign, lane).is_err());
+    assert!(directory.verify_target(WorkerIdentity::from(&bootstrap), &control, lane).is_err());
+    directory.install_revocations(vec![from]);
+    assert!(directory.verify_target(from, &control, lane).is_err());
+}
+
+#[test]
+fn vs11_feed_and_embed_receivers_require_a_live_worker_enrollment() {
+    let shared = WorkerSharedResources::new(
+        1,
+        WorkerResources::default(),
+        SharedResourceConfig::default(),
+    )
+    .unwrap();
+    let control = group("db", GroupKind::Control);
+    let bootstrap = enrollment(1);
+    let directory =
+        AppliedPeerDirectory::from_bootstrap(control.clone(), vec![bootstrap.clone()], shared)
+            .unwrap();
+    let enroll = |id, role| {
+        let member = WorkerEnrollment {
+            worker_id: Uuid::from_u128(u128::from(id)),
+            certificate_sha256: Digest::from_bytes([id; 32]),
+            ..enrollment(1)
+        };
+        let identity = WorkerIdentity::from(&member);
+        directory.install(member, role, 1).unwrap();
+        identity
+    };
+    let worker = enroll(8, Role::Worker);
+    let search = enroll(9, Role::Search(text("db")));
+    let embed = enroll(10, Role::Embed(text("db")));
+    let api = enroll(11, Role::Api(text("db")));
+    let catalog = group("db", GroupKind::Catalog);
+    let data = group(
+        "db",
+        GroupKind::Data {
+            table_id: nabedra_rt::ids::uuid_v4(),
+            shard_id: nabedra_rt::ids::uuid_v4(),
+        },
+    );
+
+    for (group, lane, caller) in [
+        (&data, Purpose::SearchFeed, search),
+        (&catalog, Purpose::SearchFeed, search),
+        (&data, Purpose::SearchEmbed, embed),
+    ] {
+        assert_eq!(
+            directory.verify(caller, group, lane),
+            Ok(TransportTrust::AppliedEnrollment)
+        );
+        assert_eq!(
+            directory.verify_target(worker, group, lane),
+            Ok(TransportTrust::AppliedEnrollment)
+        );
+        for other in [search, embed, api, WorkerIdentity::from(&bootstrap)] {
+            assert_eq!(directory.verify_target(other, group, lane), Err(invalid()));
+        }
+        let mut forged = worker;
+        forged.certificate_sha256 = Digest::from_bytes([12; 32]);
+        assert_eq!(directory.verify_target(forged, group, lane), Err(invalid()));
+        let mut foreign = group.clone();
+        foreign.cluster_id = Uuid::from_u128(2);
+        assert_eq!(directory.verify_target(worker, &foreign, lane), Err(invalid()));
+        foreign.cluster_id = group.cluster_id;
+        foreign.database = text("other");
+        assert_eq!(directory.verify_target(worker, &foreign, lane), Err(invalid()));
+    }
+    for (group, lane) in [
+        (&catalog, Purpose::SearchEmbed),
+        (&control, Purpose::SearchFeed),
+        (&control, Purpose::SearchEmbed),
+    ] {
+        assert_eq!(directory.verify_target(worker, group, lane), Err(invalid()));
+    }
+    directory.install_revocations(vec![worker]);
+    assert_eq!(
+        directory.verify_target(worker, &data, Purpose::SearchFeed),
+        Err(invalid())
+    );
+    assert_eq!(
+        directory.verify_target(worker, &data, Purpose::SearchEmbed),
+        Err(invalid())
+    );
+}

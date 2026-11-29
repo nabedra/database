@@ -1544,7 +1544,7 @@ impl ControlClient {
         let use_route_hint = deadline.is_some()
             || matches!(
                 request,
-                ReadRequest::ChangeScopedQueue { .. } | ReadRequest::GroupDamaged { .. }
+                ReadRequest::ChangeScopedQueue { .. } | ReadRequest::GroupDamaged { .. } | ReadRequest::Search(_)
             );
         let mut last = unavailable();
         loop {
@@ -2235,11 +2235,13 @@ impl ControlClient {
     ) -> Result<ReceivedReply, ProtocolError> {
         self.read(&ReadRequest::Apis { revision, after }).await
     }
-    pub(crate) async fn search(
+    #[doc(hidden)]
+    pub async fn search(
         &self,
         request: super::search::SearchRequest,
     ) -> Result<ReceivedReply, ProtocolError> {
-        self.read(&ReadRequest::Search(request)).await
+        let reply = self.read(&ReadRequest::Search(request)).await?;
+        self.reserve_section_decode(reply).await
     }
     #[doc(hidden)]
     pub async fn replica_routes(

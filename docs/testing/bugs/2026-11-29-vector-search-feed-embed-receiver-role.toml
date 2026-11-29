@@ -1,0 +1,15 @@
+# WIRE2 regression results are in /home/dev/logs/oltp-vector/w4/wire2/.
+id = "VEC-BUG-search-feed-embed-receiver-role"
+title = "Feed and embed caller roles are accepted for receiver authentication"
+class = "membership-replacement-trust"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G06"]
+scenarios = ["VS11"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-replication/src/oltp_replication/peer_directory/search/tests.rs::vs11_feed_and_embed_receivers_require_a_live_worker_enrollment"
+seed = "unknown"
+why_not_caught = "Only SearchQuery exercised the distinction between caller and receiver authorization."
+invariant_added = "Feed and embed validate the live worker identity and service scope independently of inbound callers."
+fix_commits = ["89bb577c42c33d9b9c376cbf5419b9f27c08c42a"]
+revert_patch_ok = true
