@@ -2,7 +2,7 @@
 //! compare-and-set of L19, and the published (`serving`) and full-text
 //! (`text`) columns of DB-9.
 use super::*;
-use crate::oltp::mvcc::store::search::{SearchSchema, TextColumn};
+use crate::oltp::mvcc::store::search::{self, SearchSchema, SplitSearch, TextColumn, VectorName};
 
 fn text(id: ColumnId, column: &str, serving: bool) -> TextColumn {
     TextColumn {
@@ -97,9 +97,11 @@ async fn vs14_a_malformed_fence_is_refused() {
     for (name, serving, texts) in [
         ("serving outside columns", vec![9], Vec::new()),
         ("serving unsorted", vec![SPARSE, PLAIN], Vec::new()),
+        ("serving duplicated", vec![PLAIN, PLAIN], Vec::new()),
         ("text shares a vector id", Vec::new(), vec![text(PLAIN, "body", false)]),
         ("text id zero", Vec::new(), vec![text(0, "body", false)]),
         ("text unsorted", Vec::new(), vec![text(7, "a", false), text(6, "b", false)]),
+        ("text duplicated", Vec::new(), vec![text(6, "a", false), text(6, "b", false)]),
         ("unknown analyzer", Vec::new(), vec![unknown.clone()]),
         ("nine columns", Vec::new(), many.clone()),
     ] {
@@ -116,6 +118,177 @@ async fn vs14_a_malformed_fence_is_refused() {
         assert_eq!(s.f.dump().await, before, "{name}");
     }
     assert!(matches!(s.fence(columns()).await, SearchReply::Fenced { .. }));
+}
+
+fn named(id: ColumnId, name: &str, model: Option<&str>) -> VectorName {
+    VectorName {
+        id,
+        name: Text::try_from(name).unwrap(),
+        model: model.map(|model| Text::try_from(model).unwrap()),
+    }
+}
+
+#[tokio::test]
+async fn vs14_fences_validate_and_preserve_vector_names_and_models() {
+    let mut s = S::plain(Some(&FaultFs::new())).await;
+    let ParticipantCommand::SearchFence(mut first) = s.fence_from(0, 1, columns()[..2].to_vec())
+    else {
+        unreachable!()
+    };
+    first.names = vec![named(PLAIN, "plain", None), named(EMBEDDED, "embedded", Some("model"))];
+    for (i, invalid) in [
+        (0, named(EMBEDDED, "plain", None)),
+        (0, named(PLAIN, "bad name", None)),
+        (1, named(EMBEDDED, "embedded", None)),
+    ] {
+        let mut malformed = first.clone();
+        malformed.names[i] = invalid;
+        assert_eq!(
+            search_reply(s.f.submit(ParticipantCommand::SearchFence(malformed)).await),
+            refused(Fault::InvalidBinding)
+        );
+    }
+    assert!(matches!(
+        search_reply(s.f.submit(ParticipantCommand::SearchFence(first.clone())).await),
+        SearchReply::Fenced { epoch: 1, .. }
+    ));
+    first.expected_epoch = Some(1);
+    first.epoch = 2;
+    let mut renamed = first.clone();
+    renamed.names[1] = named(EMBEDDED, "embedded", Some("other_model"));
+    assert_eq!(
+        search_reply(s.f.submit(ParticipantCommand::SearchFence(renamed)).await),
+        refused(Fault::InvalidBinding)
+    );
+    assert!(matches!(
+        search_reply(s.f.submit(ParticipantCommand::SearchFence(first)).await),
+        SearchReply::Fenced { epoch: 2, .. }
+    ));
+}
+
+#[tokio::test]
+async fn vs14_search_fences_respect_the_split_child_phase() {
+    let mut s = S::new().await;
+    for complete in [false, true] {
+        s.tamper(move |tx| {
+            let mut config = load::<Config>(tx, CONFIG)?.unwrap();
+            config.split_child = Some(lineage::SplitChildVisibility {
+                read_ts: ts(10),
+                complete,
+                published_at: None,
+            });
+            tx.put_serialized(CONFIG, &config)
+        })
+        .await;
+        let at = s.search_epoch;
+        let command = fence(&s, at, at + 1, columns(), Vec::new(), Vec::new());
+        let reply = search_reply(s.f.submit(command).await);
+        if complete {
+            assert!(matches!(reply, SearchReply::Fenced { .. }), "{reply:?}");
+        } else {
+            assert_eq!(reply, refused(Fault::SplitInProgress));
+        }
+    }
+}
+
+#[tokio::test]
+async fn vs14_publishing_a_column_clears_its_backfill_marker() {
+    use crate::oltp::mvcc::store::backfill;
+
+    let mut s = S::new().await;
+    let done = |s: &S| {
+        let store = s.f.machine().store().clone();
+        async move {
+            let raw = store
+                .read(BUDGET, |view| {
+                    let complete = backfill::complete(view, EMBEDDED)?;
+                    view.encode(&complete)
+                })
+                .await
+                .unwrap();
+            serde_json::from_slice::<bool>(raw.as_slice()).unwrap()
+        }
+    };
+    assert!(!done(&s).await);
+    assert_eq!(s.backfill(s.page(10)).await, SearchReply::Backfilled { complete: true });
+    assert!(done(&s).await);
+    let at = s.search_epoch;
+    let command = fence(&s, at, at + 1, columns(), vec![EMBEDDED], Vec::new());
+    assert!(matches!(
+        search_reply(s.f.submit(command).await),
+        SearchReply::Fenced { .. }
+    ));
+    assert!(!done(&s).await);
+}
+
+#[tokio::test]
+async fn vs16_backup_cut_checks_each_held_column_definition() {
+    let mut s = S::new().await;
+    let at = s.search_epoch;
+    let command = fence(&s, at, at + 1, columns(), vec![PLAIN], vec![text(6, "body", false)]);
+    assert!(matches!(search_reply(s.f.submit(command).await), SearchReply::Fenced { .. }));
+    let cut = schema(&mut s).await.unwrap();
+    s.tamper(move |tx| {
+        let config = load::<Config>(tx, CONFIG)?.unwrap();
+        assert_eq!(search::at_cut(config.clone(), &cut)?.search.as_ref(), Some(&cut));
+        let mut older = cut.clone();
+        older.text[0].serving = true;
+        assert_eq!(search::at_cut(config.clone(), &older)?.search, Some(older));
+        let mut wrong_vector = cut.clone();
+        wrong_vector.columns[0].dim += 1;
+        let mut wrong_text = cut.clone();
+        wrong_text.text[0].column = Text::try_from("other").unwrap();
+        let mut wrong_analyzer = cut;
+        wrong_analyzer.text[0].language = Text::try_from("french").unwrap();
+        for wrong in [wrong_vector, wrong_text, wrong_analyzer] {
+            assert_eq!(
+                search::at_cut(config.clone(), &wrong).unwrap_err().code,
+                ErrorCode::StorageUnavailable
+            );
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn vs17_search_schema_charges_spare_capacity_and_nested_text() {
+    let s = S::new().await;
+    let ParticipantCommand::SearchFence(mut fence) = s.fence_from(1, 2, columns()) else {
+        unreachable!()
+    };
+    fence.columns.reserve(10);
+    fence.serving = Vec::with_capacity(5);
+    fence.serving.extend([PLAIN, EMBEDDED]);
+    fence.text = Vec::with_capacity(3);
+    fence.text.push(text(6, "body", true));
+    fence.text.push(text(7, "title", false));
+    fence.names = Vec::with_capacity(7);
+    fence.names.extend([named(PLAIN, "plain", None), named(EMBEDDED, "embedded", Some("model"))]);
+    let bytes = size_of::<SearchColumn>() * fence.columns.capacity()
+        + size_of::<ColumnId>() * fence.serving.capacity()
+        + size_of::<TextColumn>() * fence.text.capacity()
+        + size_of::<VectorName>() * fence.names.capacity()
+        + fence.columns[1].source.as_ref().unwrap().capacity_bytes()
+        + fence.names[0].name.capacity_bytes()
+        + fence.names[1].name.capacity_bytes()
+        + fence.names[1].model.as_ref().unwrap().capacity_bytes()
+        + fence.text[0].column.capacity_bytes()
+        + fence.text[0].language.capacity_bytes()
+        + fence.text[1].column.capacity_bytes()
+        + fence.text[1].language.capacity_bytes();
+    assert_eq!(fence.heap_bytes(), bytes);
+    let schema = SearchSchema {
+        epoch: fence.epoch,
+        high: 7,
+        columns: fence.columns,
+        serving: fence.serving,
+        text: fence.text,
+        names: fence.names,
+    };
+    assert_eq!(schema.heap_bytes(), size_of::<SearchSchema>() + bytes);
+    let split = SplitSearch { schema, closed_floor: Some(ts(17)) };
+    assert_eq!(split.heap_bytes(), size_of::<SplitSearch>() + bytes);
 }
 
 /// A full-text id names one incarnation like a vector id: its column and
