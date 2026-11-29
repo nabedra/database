@@ -4,7 +4,7 @@
 //! this worker's database. Each reply is charged to the lane's own arena by its encoded size and
 //! keeps that charge until the transport has written it or its write deadline ends it, so a slow
 //! peer holds only its own reply (`serve::Worker::reply`).
-use super::Worker;
+use super::{Worker, serve::query_deadline};
 use crate::oltp_replication::{
     multiplex::{
         AuthenticatedSession, ChargedReply, ChargedSections, Endpoint, EndpointFuture, Purpose,
@@ -18,12 +18,10 @@ use crate::oltp_replication::{
 };
 use crate::protocol::{ErrorCode, Outcome, ProtocolError};
 use bytes::Bytes;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 /// Section 0 of a query: its header and body. The probe vectors travel in section 1.
 pub(crate) const MAX_QUERY_BODY: u32 = 1 << 20;
-/// A call that names no deadline, or a longer one, ends after this.
-const MAX_DEADLINE_MS: u32 = 60_000;
 
 fn unauthorized() -> ProtocolError {
     ProtocolError::new(
@@ -130,13 +128,16 @@ impl Endpoint for QueryEndpoint {
             if vectors.len() != prologue.vector_bytes as usize {
                 return Err(invalid());
             }
-            let ms = request.deadline_ms.clamp(1, MAX_DEADLINE_MS);
-            let deadline = start + Duration::from_millis(u64::from(ms));
+            let ms = match &request.method {
+                SearchMethod::Query(req) => request.deadline_ms.min(req.budget.deadline_ms),
+                _ => request.deadline_ms,
+            };
+            let deadline = query_deadline(start, ms);
             let worker = &self.worker;
             let call = request.call;
             let (answer, out) = match request.method {
                 SearchMethod::Query(req) => {
-                    let (reply, out) = worker.query(req, vectors).await?;
+                    let (reply, out) = worker.query_until(req, vectors, deadline).await?;
                     (SearchAnswer::Query(reply), out)
                 }
                 SearchMethod::Stats(req) => (SearchAnswer::Stats(worker.stats(req).await?), Bytes::new()),

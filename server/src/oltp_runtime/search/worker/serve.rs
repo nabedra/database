@@ -42,6 +42,10 @@ const MAX_SELECT: usize = 256;
 /// Snapshot interest lasts this long after the last snapshot query or `Floors`.
 pub(crate) const INTEREST_MS: u64 = 60_000;
 
+pub(crate) fn query_deadline(start: Instant, deadline_ms: u32) -> Instant {
+    start + Duration::from_millis(u64::from(deadline_ms.clamp(1, 60_000)))
+}
+
 fn invalid(message: &'static str) -> ProtocolError {
     ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied)
 }
@@ -169,7 +173,7 @@ impl Worker {
         table: Uuid,
         ranges: &[Held],
         columns: &[ColumnId],
-        deadline: Duration,
+        deadline: Instant,
     ) -> (BTreeMap<RangeId, u64>, Vec<(GroupIdentity, Refusal)>) {
         let mut want = BTreeMap::new();
         let mut refused = Vec::new();
@@ -203,11 +207,13 @@ impl Worker {
                 ));
                 asked.push(h);
             }
-            let answers =
-                match nabedra_rt::time::timeout(deadline, self.barriers.wait(table, asks)).await {
-                    Ok(a) => a,
-                    Err(_) => vec![None; asked.len()],
-                };
+            let answers = if nabedra_rt::time::now() >= deadline {
+                vec![None; asked.len()]
+            } else {
+                nabedra_rt::time::timeout_at(deadline, self.barriers.wait(table, asks))
+                    .await
+                    .unwrap_or_else(|_| vec![None; asked.len()])
+            };
             let mut again = Vec::new();
             for (h, answer) in asked.into_iter().zip(answers) {
                 match answer {
@@ -247,31 +253,41 @@ impl Worker {
         (want, refused)
     }
 
-    /// Waits until each range applied its barrier position, within the deadline.
-    async fn reach(&self, table: Uuid, want: &BTreeMap<RangeId, u64>, deadline: Duration) -> bool {
-        let start = nabedra_rt::time::now();
-        let want = want.clone();
-        loop {
-            let w = want.clone();
-            let done = self
-                .on_core(table, Class::Interactive, move |t| {
-                    w.iter().all(|(r, p)| t.applied(*r).is_ok_and(|a| a >= *p))
-                })
-                .await;
-            if done.unwrap_or(false) {
-                return true;
+    /// Waits until each range applied its barrier position, within the query deadline.
+    async fn reach(&self, table: Uuid, want: &BTreeMap<RangeId, u64>, deadline: Instant) -> bool {
+        let check = async {
+            loop {
+                let w = want.clone();
+                let done = self
+                    .on_core(table, Class::Interactive, move |t| {
+                        w.iter().all(|(r, p)| t.applied(*r).is_ok_and(|a| a >= *p))
+                    })
+                    .await;
+                if done.unwrap_or(false) {
+                    return;
+                }
+                nabedra_rt::time::sleep(Duration::from_millis(2)).await;
             }
-            if nabedra_rt::time::elapsed(start) >= deadline {
-                return false;
-            }
-            nabedra_rt::time::sleep(Duration::from_millis(2)).await;
-        }
+        };
+        nabedra_rt::time::now() < deadline
+            && nabedra_rt::time::timeout_at(deadline, check).await.is_ok()
     }
 
+    #[cfg(test)]
     pub(crate) async fn query(
         self: &Arc<Self>,
         req: QueryRequest,
         vectors: &[u8],
+    ) -> Result<(QueryReply, Bytes), ProtocolError> {
+        let deadline = query_deadline(nabedra_rt::time::now(), req.budget.deadline_ms);
+        self.query_until(req, vectors, deadline).await
+    }
+
+    pub(crate) async fn query_until(
+        self: &Arc<Self>,
+        req: QueryRequest,
+        vectors: &[u8],
+        deadline: Instant,
     ) -> Result<(QueryReply, Bytes), ProtocolError> {
         if req.ranges.len() > MAX_RANGES
             || req.rankings.is_empty()
@@ -284,7 +300,6 @@ impl Worker {
             return Err(invalid("query out of bounds"));
         }
         let table = req.table_id;
-        let deadline = Duration::from_millis(u64::from(req.budget.deadline_ms.clamp(1, 60_000)));
         let (mut held, mut refused, empty) = self.sort_ranges(table, &req.ranges);
         let queue = || {
             self.tables()
@@ -335,13 +350,13 @@ impl Worker {
                     .await;
                 refused.extend(more);
                 held.retain(|h| want.contains_key(&h.id));
-                if !self.reach(table, &want, deadline).await {
-                    // Some range did not catch up in time: the pin below refuses exactly those.
+                if !held.is_empty() && !self.reach(table, &want, deadline).await {
+                    refused.extend(held.drain(..).map(|h| (h.group, Refusal::Behind)));
+                } else {
+                    reads.extend(want.into_iter().map(|(id, barrier)| {
+                        (id, ReadAt::Latest { barrier })
+                    }));
                 }
-                reads.extend(
-                    want.iter()
-                        .map(|(r, p)| (*r, ReadAt::Latest { barrier: *p })),
-                );
             }
             ReadMode::Latest => {}
             ReadMode::Snapshot { cut } => {
@@ -362,9 +377,15 @@ impl Worker {
         let exact = q.exact;
         let found = if reads.is_empty() || q.rankings.is_empty() {
             Ok((Vec::new(), Vec::new(), None))
+        } else if nabedra_rt::time::now() >= deadline {
+            Err(Refusal::Unavailable)
         } else {
             let reads: Vec<(RangeId, ReadAt)> = reads.into_iter().collect();
-            self.on_core(table, Self::class(req.class), move |t| {
+            let search = self.on_core(table, Self::class(req.class), move |t| {
+                if nabedra_rt::time::now() >= deadline {
+                    let refused = reads.iter().map(|(r, _)| (*r, Refusal::Unavailable)).collect();
+                    return (Vec::new(), refused, None);
+                }
                 // Pins every range it can in one step; a range that cannot be read is refused alone.
                 let mut reads = reads;
                 let mut refused = Vec::new();
@@ -398,9 +419,11 @@ impl Worker {
                         },
                     }
                 }
-            })
-            .await
-            .map_err(|e| refusal(&e))
+            });
+            nabedra_rt::time::timeout_at(deadline, search)
+                .await
+                .map_err(|_| Refusal::Unavailable)
+                .and_then(|r| r.map_err(|e| refusal(&e)))
         };
         let groups: BTreeMap<RangeId, Held> = held.iter().map(|h| (h.id, h.clone())).collect();
         let (at, pin_refused, result) = match found {
@@ -483,6 +506,12 @@ impl Worker {
         serde_json::to_writer(&mut count, &reply).map_err(|_| oversized_reply())?;
         if let QueryReply::Done { rows, .. } = &mut reply {
             for h in hits {
+                if nabedra_rt::time::now() >= deadline {
+                    return Err(super::refused(
+                        ErrorCode::SearchUnavailable,
+                        "query deadline expired",
+                    ));
+                }
                 let (Some(key), Ok(commit_ts)) = (
                     convert::decode_key(&h.key),
                     CommitTs::new(h.commit_ts.max(1)),
@@ -498,6 +527,12 @@ impl Worker {
                 serde_json::to_writer(&mut count, &row).map_err(|_| oversized_reply())?;
                 rows.push(row);
             }
+        }
+        if nabedra_rt::time::now() >= deadline {
+            return Err(super::refused(
+                ErrorCode::SearchUnavailable,
+                "query deadline expired",
+            ));
         }
         Ok((reply, Bytes::new()))
     }
@@ -750,7 +785,8 @@ impl Worker {
         vectors: Bytes,
         deadline: Instant,
     ) -> Result<Reply, ProtocolError> {
-        let (reply, out) = self.query(req, &vectors).await?;
+        let deadline = deadline.min(query_deadline(nabedra_rt::time::now(), req.budget.deadline_ms));
+        let (reply, out) = self.query_until(req, &vectors, deadline).await?;
         self.reply(MethodName::Query, call, SearchAnswer::Query(reply), out, deadline)
             .await
     }

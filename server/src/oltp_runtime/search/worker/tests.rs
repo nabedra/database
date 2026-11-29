@@ -502,6 +502,46 @@ async fn vs02_a_late_reply_to_an_earlier_try_answers_nothing() {
     assert_eq!(late_reply("uncorrelated_reply").await, Some(3));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs03_barrier_retry_shares_the_query_deadline() {
+    delayed_barrier(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs03_reach_shares_the_query_deadline() {
+    delayed_barrier(true).await;
+}
+
+async fn delayed_barrier(retry_answers: bool) {
+    let f = fx("no_barrier_retry");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    f.leader.hold.store(true, Ordering::SeqCst);
+    let (mut req, vectors) = query_request(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    req.budget.deadline_ms = 500;
+    let start = nabedra_rt::time::now();
+    let query = nabedra_rt::time::timeout_at(
+        start + Duration::from_millis(650), f.worker.query(req, &vectors),
+    );
+    let (result, ()) = tokio::join!(query, async {
+        let first = held(&f.leader, 1).await.pop().unwrap();
+        nabedra_rt::time::sleep_until(start + Duration::from_millis(360)).await;
+        answer(first, BarrierReply { ranges: vec![BarrierAnswer::NotLeader { hint: None }] });
+        let retry = held(&f.leader, 1).await.pop().unwrap();
+        if retry_answers {
+            // The follower never reaches this index.
+            answer(retry, at(20));
+        } else {
+            // Keep its reply open until the query deadline has passed.
+            nabedra_rt::time::sleep_until(start + Duration::from_millis(650)).await;
+            drop(retry);
+        }
+    });
+    let (reply, _) = result.expect("barrier retry and reach must share the query deadline").unwrap();
+    let why = if retry_answers { Refusal::Behind } else { Refusal::Unavailable };
+    assert_eq!(refusals(&reply), vec![why]);
+}
+
 async fn lost_reply(mutant: &'static str) -> Option<u64> {
     let (b, leader) = barriers(mutant);
     let mut q = nabedra_rt::task::spawn(async move { b.wait(TABLE, vec![ask(G)]).await });
