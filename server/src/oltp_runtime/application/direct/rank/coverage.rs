@@ -204,7 +204,7 @@ pub(super) fn tiles(requested: &[KeySpan], covered: &[KeySpan]) -> bool {
 }
 
 /// Whether `key` lies in one of `spans`.
-pub(super) fn contains(spans: &[KeySpan], key: &Key) -> bool {
+pub(super) fn contains<'a>(spans: impl IntoIterator<Item = &'a KeySpan>, key: &Key) -> bool {
     let at = Edge::At(key.clone());
-    spans.iter().map(interval).any(|(s, e)| s <= at && at < e)
+    spans.into_iter().map(interval).any(|(s, e)| s <= at && at < e)
 }

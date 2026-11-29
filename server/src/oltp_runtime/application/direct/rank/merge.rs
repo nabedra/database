@@ -5,8 +5,7 @@
 //! `nabedra_vector::impact::fusion`.
 use super::{Fail, coverage};
 use crate::{
-    oltp::mvcc::store::KeySpan,
-    oltp_replication::search_rpc::{Candidate, RowOut},
+    oltp_replication::search_rpc::{Candidate, Covered, RowOut},
     protocol::{Key, RankOp},
 };
 use nabedra_vector::impact::fusion::{self, Order};
@@ -16,7 +15,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) struct Answer {
     pub lists: Vec<Vec<Candidate>>,
     pub rows: Vec<RowOut>,
-    pub covered: Vec<KeySpan>,
+    pub covered: Vec<Covered>,
 }
 
 /// How the lists of one query become its result.
@@ -103,7 +102,7 @@ fn rows<'a>(answers: &'a [Answer], shape: &Shape) -> Result<RowsByKey<'a>, Fail>
             if !c.score.is_finite() || !rerank_ok {
                 return Err(malformed());
             }
-            if !coverage::contains(&answer.covered, &row.key) {
+            if !coverage::contains(answer.covered.iter().map(|c| &c.span), &row.key) {
                 return Err(super::stale("a search worker answered for a key it does not cover"));
             }
             rows.entry(key_bytes(&row.key)).or_insert((row, c.rerank));

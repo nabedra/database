@@ -25,7 +25,8 @@ use crate::{
     oltp::mvcc::store::KeySpan,
     oltp_replication::{
         search_rpc::{
-            FloorsRequest, Probe, QueryBudget, QueryClass, QueryReply, QueryRequest, ReadMode,
+            Covered, FloorsRequest, Probe, QueryBudget, QueryClass, QueryRange, QueryReply,
+            QueryRequest, ReadMode,
             Refusal, StatsRequest, TextStats, VectorSection, WorkerRanking,
         },
         types::{ColumnId, CommitTs, GroupIdentity, Text},
@@ -385,7 +386,7 @@ impl Ranker {
         let covered: Vec<KeySpan> = if mutant("trust_route") {
             asks.iter().flat_map(|a| a.requested.iter().cloned()).collect()
         } else {
-            answers.iter().flat_map(|a| a.covered.iter().cloned()).collect()
+            answers.iter().flat_map(|a| a.covered.iter().map(|c| c.span.clone())).collect()
         };
         if !coverage::tiles(&requested, &covered) {
             return Err(stale("the search answers do not cover the ranges exactly"));
@@ -514,11 +515,9 @@ impl Ranker {
                 self.ask_one(&shard.replicas, deadline, move |worker| {
                     let request = request.clone();
                     async move {
-                        self.ports
-                            .workers
-                            .stats(&worker, request)
-                            .await
-                            .map(Said::Answer)
+                        let reply = self.ports.workers.stats(&worker, request.clone()).await?;
+                        check_coverage(&request.ranges, &reply.covered)?;
+                        Ok(Said::Answer(reply))
                     }
                 })
             }),
@@ -638,7 +637,7 @@ impl Ranker {
     async fn ask_shard(
         &self,
         shard: &route::RouteShard,
-        ranges: &[crate::oltp_replication::search_rpc::QueryRange],
+        ranges: &[QueryRange],
         base: &QueryRequest,
         vectors: &Bytes,
         bound: ReplyBound,
@@ -656,6 +655,10 @@ impl Ranker {
             let remaining = deadline.saturating_duration_since(start);
             request.budget.cpu_us = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
             request.budget.deadline_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+            let cut = match request.read {
+                ReadMode::Latest => None,
+                ReadMode::Snapshot { cut } => Some(cut),
+            };
             let (reply, _) = self
                 .ports
                 .workers
@@ -671,12 +674,16 @@ impl Ranker {
                     if !within_bound(bound, &lists, &rows) {
                         return Err(unavailable("a search worker answered more than it was asked"));
                     }
+                    check_coverage(ranges, &covered)?;
+                    if cut.is_some_and(|cut| rows.iter().any(|row| row.commit_ts > cut)) {
+                        return Err(unavailable("a search worker sent a row newer than the snapshot cut"));
+                    }
                     let latency = nabedra_rt::time::elapsed(start);
                     self.observed.record(worker.worker_id, Some(latency), queue);
                     Said::Answer(Answer {
                         lists,
                         rows,
-                        covered: covered.into_iter().map(|c| c.span).collect(),
+                        covered,
                     })
                 }
                 QueryReply::Refused {
@@ -812,6 +819,18 @@ fn read_error(error: ProtocolError) -> ProtocolError {
     } else {
         error
     }
+}
+
+fn check_coverage(ranges: &[QueryRange], covered: &[Covered]) -> Result<(), ProtocolError> {
+    let epochs: HashMap<_, _> = ranges.iter().map(|r| (&r.group, r.routing_epoch)).collect();
+    // The worker reports the pin's applied index; term and node may be absent.
+    if covered
+        .iter()
+        .any(|c| c.at.index == 0 || epochs.get(&c.group) != Some(&c.routing_epoch))
+    {
+        return Err(unavailable("a search worker sent invalid coverage metadata"));
+    }
+    Ok(())
 }
 
 fn same_group(a: &GroupIdentity, b: &GroupIdentity) -> bool {

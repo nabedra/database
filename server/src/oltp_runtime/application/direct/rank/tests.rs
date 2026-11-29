@@ -1703,7 +1703,12 @@ fn merge_fixture() -> (merge::Answer, merge::Shape) {
             commit_ts: crate::oltp_replication::types::CommitTs::new(1).unwrap(),
             columns: RowJson(serde_json::value::RawValue::from_string(r#"{"id":"a"}"#.into()).unwrap()),
         }],
-        covered: vec![span(None, Some("m"))],
+        covered: vec![Covered {
+            group: group(0),
+            routing_epoch: 1,
+            span: span(None, Some("m")),
+            at: crate::oltp_replication::types::AppliedPosition { term: 1, node_id: 1, index: 1 },
+        }],
     };
     let shape = merge::Shape {
         orders: vec![merge::order(RankOp::Dot)],
@@ -1779,4 +1784,62 @@ async fn vs17_fake_worker_enforces_the_encoded_reply_bound() {
             assert_eq!(result.unwrap_err().code, ErrorCode::LimitExceeded);
         }
     }
+}
+
+#[tokio::test]
+async fn vs06_catalog_ranges_must_tile_the_entire_key_space() {
+    for start in ["a", "z"] {
+        let world = World::docs(Vec::new(), &["m"], &[vec![0], vec![1]]);
+        let mut broken = ranges(&[key("m")], 0);
+        broken[1].span.start = Some(key(start));
+        world.place(broken, &[vec![0], vec![1]], 1);
+        let result = world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 5)).await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::SearchUnavailable, "{start}");
+        assert_eq!(world.workers.calls("query"), 0, "{start}");
+    }
+}
+
+#[tokio::test]
+async fn vs06_rejects_coverage_from_another_routing_epoch() {
+    check_query_reply_fault("epoch").await;
+}
+
+#[tokio::test]
+async fn vs06_rejects_coverage_without_an_applied_position() {
+    check_query_reply_fault("position").await;
+}
+
+#[tokio::test]
+async fn vs06_snapshot_rejects_rows_newer_than_the_cut() {
+    check_query_reply_fault("cut").await;
+}
+
+async fn check_query_reply_fault(fault: &str) {
+    use crate::oltp_replication::types::{AppliedPosition, CommitTs};
+    let world = World::docs(Vec::new(), &[], &[vec![0]]);
+    *world.workers.brute.lock().unwrap() = None;
+    let (answer, _) = merge_fixture();
+    let covered = Covered {
+        group: group(0),
+        routing_epoch: if fault == "epoch" { 2 } else { 1 },
+        span: span(None, None),
+        at: AppliedPosition { term: 0, node_id: 0, index: u64::from(fault != "position") },
+    };
+    let mut rows = answer.rows;
+    let payload = if fault == "cut" {
+        let cut = CommitTs::new(5).unwrap();
+        rows[0].commit_ts = CommitTs::new(6).unwrap();
+        world.workers.floors.push(Ok(FloorsReply {
+            floors: vec![(group(0), Some((cut, nabedra_rt::time::unix_ms())), cut)],
+        }));
+        snapshot_query()
+    } else {
+        simple("v", "dot", dense(&[1.0; 4]), 5)
+    };
+    let reply = QueryReply::Done { lists: answer.lists, rows, covered: vec![covered], queue: 0 };
+    for _ in 0..4 {
+        world.workers.query.push(Ok((reply.clone(), bytes::Bytes::new())));
+    }
+    let result = world.call("query.rank", payload).await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::SearchUnavailable, "{fault}");
 }

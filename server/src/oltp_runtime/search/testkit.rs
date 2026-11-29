@@ -885,7 +885,7 @@ pub(crate) mod brute {
             .has
             .clone()
             .unwrap_or_else(|| ranges.iter().map(|r| r.span.clone()).collect());
-        let reported = if replica.echo {
+        let reported = if replica.echo || replica.has.is_none() {
             ranges
                 .iter()
                 .map(|r| covered(&r.group, r.routing_epoch, r.span.clone()))

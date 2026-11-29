@@ -216,6 +216,23 @@ async fn fetch(ports: &RankPorts, table_id: Uuid) -> Result<Option<SearchRoute>,
     if after.is_some() {
         return Err(unavailable("the table has too many ranges to search"));
     }
+    let ranges: Vec<QueryRange> = shards
+        .into_iter()
+        .map(|s| QueryRange {
+            group: s.group,
+            routing_epoch: s.routing_epoch,
+            span: s.span,
+        })
+        .collect();
+    let spans: Vec<KeySpan> = ranges.iter().map(|r| r.span.clone()).collect();
+    let whole_table = KeySpan { start: None, end: None };
+    if spans.iter().any(|span| {
+        let (start, end) = interval(span);
+        start >= end
+    }) || !super::coverage::tiles(&[whole_table], &spans)
+    {
+        return Err(unavailable("the Catalog ranges do not tile the table"));
+    }
     let members: HashMap<Uuid, SearchEndpoint> = ports
         .control
         .members()
@@ -231,14 +248,6 @@ async fn fetch(ports: &RankPorts, table_id: Uuid) -> Result<Option<SearchRoute>,
                     zone: m.zone,
                 },
             )
-        })
-        .collect();
-    let ranges: Vec<QueryRange> = shards
-        .into_iter()
-        .map(|s| QueryRange {
-            group: s.group,
-            routing_epoch: s.routing_epoch,
-            span: s.span,
         })
         .collect();
     let route_shards = assignment
