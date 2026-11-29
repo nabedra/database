@@ -1,0 +1,15 @@
+# Red tests and corresponding commands are recorded in w4/eb2/m1-before.log.
+id = "VEC-BUG-embedding-backfill-apply-size"
+title = "An oversized embedding backfill rewrite fails committed apply"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G07"]
+scenarios = ["VS13"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/backfill.rs::vec_g07_backfill_fails_over_budget_rewrites_and_reaches_later_rows"
+seed = "unknown"
+why_not_caught = "The widest legacy key in the backfill fixture still fit the apply transaction."
+invariant_added = "A page checks the rewrite cost first, records the failure if the rewrite exceeds capacity, and advances."
+fix_commits = ["79789cff3375ab70d58c722a78dd869fc33b6490"]
+revert_patch_ok = true

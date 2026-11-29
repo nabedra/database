@@ -1,0 +1,15 @@
+# Red tests and corresponding commands are recorded in w4/eb2/l1-before.log.
+id = "VEC-BUG-embedding-backfill-hot-row"
+title = "Repeated metadata writes prevent embedding column publication"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G08"]
+scenarios = ["VS14"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/write_path.rs::vs14_hot_rows_seed_themselves_and_allow_backfill_publication"
+seed = "unknown"
+why_not_caught = "The existing same-text race fixture let backfill catch up after one write."
+invariant_added = "Direct and queued row writes seed building embedded columns, allowing publication while the row keeps changing."
+fix_commits = ["d3242901c08ad5be4459435d24689258668947d8"]
+revert_patch_ok = true

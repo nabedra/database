@@ -1,4 +1,5 @@
-//! Data-leader embedding RPCs. Leasing is advisory and never changes the log.
+//! Data-leader embedding RPCs. Lease claims live in memory. A lease can
+//! propose a terminal failure for a source that exceeds its size limits.
 use super::*;
 use crate::oltp::{
     mvcc::{

@@ -1,0 +1,15 @@
+# Red tests and corresponding commands are recorded in w4/eb2/h1-lease-before.log and h1-backfill-before.log.
+id = "VEC-BUG-embedding-lease-size"
+title = "Oversized embedding sources block later leases"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G07"]
+scenarios = ["VS13"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-replication/src/oltp_replication/search_rpc/embed/tests.rs::vs13_embedding_lease_records_both_size_failures_and_advances"
+seed = "unknown"
+why_not_caught = "The lease fixtures supplied sources small enough to read and return in one item."
+invariant_added = "A read or reply size refusal records a terminal reason without charging a provider attempt, and the lease continues."
+fix_commits = ["029b8ecc325b2f5d698d44fedfd728681d1a51b3"]
+revert_patch_ok = true
