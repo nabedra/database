@@ -168,15 +168,28 @@ struct TestControl {
     reads: Mutex<usize>,
     catalog: Arc<TestCatalog>,
 }
+async fn delay_route_call(block: bool) {
+    if block {
+        nabedra_rt::time::sleep(super::GATEWAY_DEADLINE * 2).await;
+    }
+}
 impl SearchControl for TestControl {
     fn assignment<'a>(&'a self, _table_id: Uuid) -> SearchFuture<'a, Option<SearchAssignment>> {
         *self.reads.lock().unwrap() += 1;
         let a = self.state.lock().unwrap().assignment.clone();
-        Box::pin(async move { Ok(a) })
+        let block = self.catalog.blocked("assignment");
+        Box::pin(async move {
+            delay_route_call(block).await;
+            Ok(a)
+        })
     }
     fn members<'a>(&'a self) -> SearchFuture<'a, Vec<SearchMember>> {
         let m = self.state.lock().unwrap().members.clone();
-        Box::pin(async move { Ok(m) })
+        let block = self.catalog.blocked("members");
+        Box::pin(async move {
+            delay_route_call(block).await;
+            Ok(m)
+        })
     }
     fn models<'a>(&'a self) -> SearchFuture<'a, Vec<EmbedModel>> {
         Box::pin(async move { Ok(Vec::new()) })
@@ -214,14 +227,27 @@ impl SearchControl for TestControl {
             next,
             columns: state.columns.clone(),
         };
-        Box::pin(async move { Ok(reply) })
+        let block = self.catalog.blocked("routes") || (from > 0 && self.catalog.blocked("next page"));
+        Box::pin(async move {
+            delay_route_call(block).await;
+            Ok(reply)
+        })
     }
 }
-struct TestCatalog(Mutex<Option<TableDescriptor>>);
+struct TestCatalog(Mutex<Option<TableDescriptor>>, Mutex<Option<&'static str>>);
+impl TestCatalog {
+    fn blocked(&self, method: &str) -> bool {
+        *self.1.lock().unwrap() == Some(method)
+    }
+}
 impl SearchCatalog for TestCatalog {
     fn describe<'a>(&'a self, _table_id: Uuid) -> SearchFuture<'a, Option<(TableDescriptor, u64)>> {
         let d = self.0.lock().unwrap().clone();
-        Box::pin(async move { Ok(d.map(|d| (d, SCHEMA_EPOCH))) })
+        let block = self.blocked("describe");
+        Box::pin(async move {
+            delay_route_call(block).await;
+            Ok(d.map(|d| (d, SCHEMA_EPOCH)))
+        })
     }
 }
 
@@ -255,7 +281,7 @@ impl World {
             table: Arc::new(table),
             replicas: HashMap::new(),
         });
-        let catalog = Arc::new(TestCatalog(Mutex::new(Some(descriptor.clone()))));
+        let catalog = Arc::new(TestCatalog(Mutex::new(Some(descriptor.clone())), Mutex::new(None)));
         let control = Arc::new(TestControl {
             state: Mutex::new(ControlState {
                 assignment: None,
@@ -1164,6 +1190,16 @@ fn snapshot_query() -> Value {
     rank(&["id"], Value::Null, 10, json!({"rankings": [ranking("v", "dot", dense(&[1.0, 0.0, 0.0, 0.0]))], "consistency": "snapshot"}))
 }
 
+#[tokio::test(start_paused = true)]
+async fn vs06_worker_validation_still_takes_precedence_over_a_peer_timeout() {
+    let world = World::docs(Vec::new(), &[], &[vec![0]]);
+    world.workers.replica(worker(0), |r| r.fail = Some(super::invalid("worker validation")));
+    world.workers.replica(worker(1), |r| r.delay = super::GATEWAY_DEADLINE * 2);
+    let result = world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 5)).await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::ValidationError);
+    assert_eq!(*world.control.reads.lock().unwrap(), 1);
+}
+
 /// A floor older than 2 s by its wall time is 503; a range without a floor
 /// waits once, at most 1 s, then is 503 (never a timestamp read); a floor
 /// that appears during the wait is used.
@@ -1587,4 +1623,29 @@ async fn rv_mi3_a_pending_embedded_column_does_not_fail_the_query() {
     let payload = rank(&["id", "e"], Value::Null, 4, json!({"rankings": [ranking("v", "dot", dense(&[1.0; 4]))]}));
     let result = world.call("query.rank", payload).await;
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs06_every_route_read_shares_the_query_deadline() {
+    for method in ["describe", "assignment", "routes", "next page", "members"] {
+        let world = World::docs(Vec::new(), &["b", "c"], &[vec![0], vec![1], vec![2]]);
+        *world.catalog.1.lock().unwrap() = Some(method);
+        let start = nabedra_rt::time::now();
+        let result = world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 5)).await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::SearchUnavailable, "{method}");
+        assert_eq!(nabedra_rt::time::elapsed(start), super::GATEWAY_DEADLINE, "{method}");
+        assert_eq!(world.workers.calls("query"), 0, "{method}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs06_expired_worker_calls_do_not_refresh_the_route() {
+    let world = World::docs(Vec::new(), &[], &[vec![0]]);
+    world.each_replica(|r| r.delay = super::GATEWAY_DEADLINE * 2);
+    let start = nabedra_rt::time::now();
+    let result = world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 5)).await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::SearchUnavailable);
+    assert_eq!(nabedra_rt::time::elapsed(start), super::GATEWAY_DEADLINE);
+    assert_eq!(*world.control.reads.lock().unwrap(), 1);
+    assert_eq!(world.workers.calls("query"), 2);
 }

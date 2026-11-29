@@ -4,7 +4,7 @@
 //! when the first refuses, fails, or has not answered after 20% of the
 //! remaining time or the observed p95, whichever is shorter. Never more than
 //! two requests per shard and attempt.
-use crate::{oltp_runtime::search::ports::SearchEndpoint, protocol::ProtocolError};
+use crate::oltp_runtime::search::ports::SearchEndpoint;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     collections::{HashMap, VecDeque},
@@ -81,13 +81,13 @@ pub(crate) enum Said<T, F> {
 /// Asks `order[0]`, then `order[1]` on a refusal, an error or after
 /// `hedge_after`; the first answer wins. Every refusal and error, in arrival
 /// order, when no replica answers.
-pub(crate) async fn ask<'a, T, F, Fut>(
+pub(crate) async fn ask<'a, T, F, E, Fut>(
     order: &'a [SearchEndpoint],
     hedge_after: Duration,
     send: impl Fn(&'a SearchEndpoint) -> Fut,
-) -> Result<T, Vec<Result<F, ProtocolError>>>
+) -> Result<T, Vec<Result<F, E>>>
 where
-    Fut: Future<Output = Result<Said<T, F>, ProtocolError>>,
+    Fut: Future<Output = Result<Said<T, F>, E>>,
 {
     let mut pending = FuturesUnordered::new();
     let mut failures = Vec::new();

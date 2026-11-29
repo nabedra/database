@@ -231,7 +231,7 @@ impl Ranker {
     async fn rank_once(&self, request: &Request) -> Result<EncodedResponse, ProtocolError> {
         let plan = Plan::new(request)?;
         let deadline = nabedra_rt::time::now() + self.deadline;
-        let mut route = self.table(plan.table_id, None).await?;
+        let mut route = self.table(plan.table_id, None, deadline).await?;
         let mut embedded = Embedded::new();
         let mut refreshed = false;
         loop {
@@ -247,7 +247,7 @@ impl Ranker {
                 Err(Fail::Stale(_) | Fail::InvalidRoute(_)) if !refreshed => {
                     refreshed = true;
                     if !mutant("no_refresh") {
-                        route = self.table(plan.table_id, Some(&route)).await?;
+                        route = self.table(plan.table_id, Some(&route), deadline).await?;
                     }
                 }
                 Err(Fail::Stale(why)) => return Err(unavailable(why)),
@@ -260,10 +260,14 @@ impl Ranker {
         &self,
         table_id: Uuid,
         stale: Option<&Arc<SearchRoute>>,
+        deadline: Instant,
     ) -> Result<Arc<SearchRoute>, ProtocolError> {
-        self.routes
-            .get(&self.ports, table_id, stale)
-            .await?
+        if nabedra_rt::time::now() >= deadline {
+            return Err(unavailable("the search route did not answer in time"));
+        }
+        nabedra_rt::time::timeout_at(deadline, self.routes.get(&self.ports, table_id, stale))
+            .await
+            .map_err(|_| unavailable("the search route did not answer in time"))??
             .ok_or_else(|| {
                 ProtocolError::new(ErrorCode::NotFound, "table not found", Outcome::NotApplied)
             })
@@ -695,6 +699,9 @@ impl Ranker {
                 Output = Result<Said<T, Vec<(GroupIdentity, Refusal)>>, ProtocolError>,
             >,
     {
+        if nabedra_rt::time::now() >= deadline {
+            return Err(unavailable("the search deadline elapsed").into());
+        }
         let order = self.observed.order(&self.ports.zone, replicas);
         if order.is_empty() {
             return Err(stale("a search shard has no replica"));
@@ -703,9 +710,13 @@ impl Ranker {
         hedge::ask(&order, self.observed.hedge_after(remaining), |worker| {
             let call = send(worker.clone());
             async move {
+                if nabedra_rt::time::now() >= deadline {
+                    return Err(ReplicaError::Deadline);
+                }
                 nabedra_rt::time::timeout_at(deadline, call)
                     .await
-                    .map_err(|_| unavailable("a search worker did not answer in time"))?
+                    .map_err(|_| ReplicaError::Deadline)?
+                    .map_err(ReplicaError::Remote)
             }
         })
         .await
@@ -803,13 +814,19 @@ fn same_group(a: &GroupIdentity, b: &GroupIdentity) -> bool {
     a.group_id == b.group_id && a.group_format_version == b.group_format_version
 }
 
+enum ReplicaError {
+    Deadline,
+    Remote(ProtocolError),
+}
+
 /// What the refusals of every replica asked mean for the query: a stale
 /// route is refreshed once; an overloaded or invalid answer stands; anything
 /// else is `search_unavailable`.
-fn classify(failures: Vec<Result<Vec<(GroupIdentity, Refusal)>, ProtocolError>>) -> Fail {
+fn classify(failures: Vec<Result<Vec<(GroupIdentity, Refusal)>, ReplicaError>>) -> Fail {
     let mut overloaded = None;
     let mut final_error = None;
     let mut stale_route = failures.is_empty();
+    let mut timed_out = false;
     for failure in &failures {
         match failure {
             Ok(refusals) => {
@@ -832,7 +849,8 @@ fn classify(failures: Vec<Result<Vec<(GroupIdentity, Refusal)>, ProtocolError>>)
                     stale_route = true;
                 }
             }
-            Err(error) => match error.code {
+            Err(ReplicaError::Deadline) => timed_out = true,
+            Err(ReplicaError::Remote(error)) => match error.code {
                 ErrorCode::Overloaded => overloaded = Some(error.clone()),
                 ErrorCode::ValidationError | ErrorCode::LimitExceeded => {
                     final_error = Some(error.clone())
@@ -844,6 +862,8 @@ fn classify(failures: Vec<Result<Vec<(GroupIdentity, Refusal)>, ProtocolError>>)
     }
     if let Some(error) = final_error {
         Fail::Final(error)
+    } else if timed_out {
+        Fail::Final(unavailable("a search worker did not answer in time"))
     } else if stale_route {
         stale("no search replica of a range could answer")
     } else if let Some(error) = overloaded {
