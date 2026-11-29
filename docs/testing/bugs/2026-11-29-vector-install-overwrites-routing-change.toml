@@ -1,0 +1,14 @@
+id = "VEC-BUG-install-overwrites-routing-change"
+title = "A stale install or catch-up can overwrite a routing transition"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G04", "VEC-G08"]
+scenarios = ["VS08", "VS10"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::rv_int2_a_routing_change_during_an_install_installs_again"
+seed = "unknown"
+why_not_caught = "The install tests held routing still while a snapshot was in flight."
+invariant_added = "An install or catch-up may advance only the phase and routing epoch it started with. The range refreshes its span on a routing change."
+fix_commits = ["e77ec8c71ecb382d85d90c1d4774bc9a8c0661fc"]
+revert_patch_ok = true

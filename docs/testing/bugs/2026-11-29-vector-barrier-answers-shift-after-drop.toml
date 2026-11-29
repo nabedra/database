@@ -1,0 +1,14 @@
+id = "VEC-BUG-barrier-answers-shift-after-drop"
+title = "Dropping a range between barrier attempts shifts the remaining answers"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G04"]
+scenarios = ["VS06"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::int2_vs06_a_dropped_range_does_not_take_another_ranges_barrier"
+seed = "unknown"
+why_not_caught = "The coverage tests dropped ranges before the request began."
+invariant_added = "Every barrier answer goes to the range actually sent in that position."
+fix_commits = ["37dda920aba231bde656ff86f8c913a7b38901fb"]
+revert_patch_ok = true

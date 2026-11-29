@@ -1,0 +1,14 @@
+id = "VEC-BUG-search-frame-memory-escapes-charge"
+title = "Search wire bytes escape their memory charges and row parsing exceeds the reply cap"
+class = "resource-release-order"
+module = "vector"
+guarantees = ["VEC-G11"]
+scenarios = ["VS17"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::int2_vs17_query_probes_remain_charged_while_waiting_for_a_barrier"
+seed = "unknown"
+why_not_caught = "The memory tests measured already-encoded replies and did not sample held query probes or oversized selected rows."
+invariant_added = "Feed frame and vector charges survive decoding and query probes remain charged. Selected rows are bounded during reply construction."
+fix_commits = ["47a0967f4c34522fb5b140c4adfa9ec13fde4cbc"]
+revert_patch_ok = true

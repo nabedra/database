@@ -1,0 +1,14 @@
+id = "VEC-BUG-catch-up-misses-text-columns"
+title = "A text-only range never catches up"
+class = "fence-lifecycle-order"
+module = "vector"
+guarantees = ["VEC-G08"]
+scenarios = ["VS14"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::rv_int2_a_range_serving_only_full_text_catches_up"
+seed = "unknown"
+why_not_caught = "The install fixtures used vector columns, so the vector-only list was never empty."
+invariant_added = "Each range's catch-up barrier names both vector and full-text serving incarnations from its applied schema."
+fix_commits = ["51a5afcfda2604a45da787ac8725565ef10247be"]
+revert_patch_ok = true

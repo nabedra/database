@@ -1,0 +1,14 @@
+id = "VEC-BUG-query-restarts-deadline"
+title = "A search query restarts its timeout at each blocking stage"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G11"]
+scenarios = ["VS03", "VS17"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::int2_vs03_barrier_retry_shares_the_query_deadline"
+seed = "unknown"
+why_not_caught = "Retry and lagging-feed tests exercised the waits separately."
+invariant_added = "Both barrier attempts, reach, and search use one absolute deadline."
+fix_commits = ["65daf16e392b8ab042b65d88c05dd35113fa9755"]
+revert_patch_ok = true
