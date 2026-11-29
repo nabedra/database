@@ -404,7 +404,7 @@ impl ParticipantHandle {
         self.local_machine().scan_page(request).await
     }
 }
-fn domain_prefix(domain: &ScanDomain) -> Result<Vec<u8>, ProtocolError> {
+pub(super) fn domain_prefix(domain: &ScanDomain) -> Result<Vec<u8>, ProtocolError> {
     Ok(match domain {
         ScanDomain::Rows { table_id } => {
             let mut p = vec![HEAD, 1];

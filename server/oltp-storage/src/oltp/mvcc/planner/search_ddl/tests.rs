@@ -262,6 +262,7 @@ struct FakeGroup {
 struct FakeState {
     schema: Option<SearchSchema>,
     lifecycle: Option<Uuid>,
+    unfinished_backfill: Vec<ColumnId>,
     late: Vec<SearchFence>,
     fences: usize,
 }
@@ -319,7 +320,11 @@ impl FenceTarget for Arc<FakeGroup> {
     }
     fn probe(&self) -> ResolveFuture<'_, SearchProbe> {
         let state = self.state.lock().unwrap();
-        let probe = SearchProbe { schema: state.schema.clone(), lifecycle: state.lifecycle };
+        let probe = SearchProbe {
+            schema: state.schema.clone(),
+            lifecycle: state.lifecycle,
+            unfinished_backfill: state.unfinished_backfill.clone(),
+        };
         Box::pin(async move { Ok(probe) })
     }
 }
@@ -572,4 +577,40 @@ async fn vs14_the_publish_driver_retries_every_pass_until_the_build_publishes() 
     want.sort();
     assert_eq!(published, want);
     assert_eq!(publish_tick(&port).await.unwrap(), 0, "published once");
+}
+
+#[tokio::test]
+async fn vs14_search_publication_requires_backfill_on_every_current_range() {
+    let table = nabedra_rt::ids::uuid_v4();
+    let groups = [FakeGroup::new(), FakeGroup::new()];
+    let mut added = template(Vec::new(), table);
+    added.columns[0].source = Some(Text::try_from("body").unwrap());
+    fenced(&groups, 0, 1, &added).await;
+    let mut published = added.clone();
+    published.serving = vec![1];
+
+    groups[1].state.lock().unwrap().unfinished_backfill = vec![1];
+    let mut probed = SearchGroups::probe(groups.to_vec()).await.unwrap();
+    let step = |groups: &SearchGroups<Arc<FakeGroup>>| {
+        groups.require_backfilled(1)?;
+        Ok((published.clone(), ()))
+    };
+    assert!(fence_search(&mut probed, table, 1, step).await.is_err());
+    assert!(groups.iter().all(|group| group.holds().unwrap().serving.is_empty()));
+
+    let child = FakeGroup::new();
+    let mut probed = SearchGroups::probe(vec![groups[0].clone(), child.clone()]).await.unwrap();
+    assert!(fence_search(&mut probed, table, 1, step).await.is_err());
+    assert!(groups[0].holds().unwrap().serving.is_empty());
+
+    fenced(std::slice::from_ref(&child), 0, 1, &added).await;
+    child.state.lock().unwrap().schema.as_mut().unwrap().epoch = 0;
+    let mut probed = SearchGroups::probe(vec![groups[0].clone(), child.clone()]).await.unwrap();
+    assert!(fence_search(&mut probed, table, 1, step).await.is_err());
+    assert!(groups[0].holds().unwrap().serving.is_empty());
+
+    child.state.lock().unwrap().schema.as_mut().unwrap().epoch = 1;
+    probed.reprobe().await.unwrap();
+    assert_eq!(fence_search(&mut probed, table, 1, step).await.unwrap(), (2, ()));
+    assert_eq!(child.holds().unwrap().serving, vec![1]);
 }

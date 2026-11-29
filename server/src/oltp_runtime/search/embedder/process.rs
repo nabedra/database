@@ -290,7 +290,15 @@ async fn start(options: EmbedderOptions) -> Result<(), ProtocolError> {
         .bind_endpoint(endpoint.as_str())
         .await
         .map_err(|_| unavailable("cannot bind the embedder transport"))?;
-    let scheduler = Arc::new(super::Scheduler::default());
+    let ports = Ports::new(
+        Arc::new(CatalogRanges {
+            cluster: cluster.clone(),
+            tables: settings.tables,
+        }),
+        cluster.clone(),
+        client,
+        provider.clone(),
+    );
     let served = connection.registry.reserve(control_group.clone())?;
     served.bind(
         Purpose::SearchQuery,
@@ -300,7 +308,7 @@ async fn start(options: EmbedderOptions) -> Result<(), ProtocolError> {
             cluster.clone(),
             provider.clone(),
             connection.shared.clone(),
-            scheduler.clone(),
+            ports.scheduler.clone(),
             config.parallel_calls_per_model,
         )),
     )?;
@@ -316,19 +324,7 @@ async fn start(options: EmbedderOptions) -> Result<(), ProtocolError> {
             .directory
             .run_revocation_refresh(connection.control, stopped),
     );
-    let run = super::run(
-        config,
-        Ports {
-            ranges: Arc::new(CatalogRanges {
-                cluster: cluster.clone(),
-                tables: settings.tables,
-            }),
-            control: cluster,
-            leaders: client,
-            provider,
-            scheduler,
-        },
-    );
+    let run = super::run(config, ports);
     let mut transport_stop = stop.subscribe();
     let transport = connection.transport.run(listener, async move {
         let _ = transport_stop.changed().await;

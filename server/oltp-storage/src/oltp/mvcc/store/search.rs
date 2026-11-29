@@ -40,6 +40,8 @@ pub struct VectorName {
 pub struct SearchProbe {
     pub schema: Option<SearchSchema>,
     pub lifecycle: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfinished_backfill: Vec<ColumnId>,
 }
 
 /// One full-text column of a search range (contract-w2 2.7). It has no
@@ -290,6 +292,9 @@ pub enum SearchReply {
     Set {
         commit_ts: CommitTs,
     },
+    Backfilled {
+        complete: bool,
+    },
     /// An earlier delivery of the same embedding took effect.
     AlreadySet,
     /// The row, its text or the column it was made for is gone.
@@ -393,9 +398,14 @@ pub(super) fn fence(
     // coordinator picks an epoch above every group's and checks what a
     // fence installed (`planner::search_ddl`).
     if command.is_probe() {
+        let unfinished_backfill = match &config.search {
+            Some(schema) => backfill::unfinished(tx.read_view(), schema)?,
+            None => Vec::new(),
+        };
         return reply(tx, SearchReply::Schema(Box::new(SearchProbe {
             schema: config.search,
             lifecycle: config.direct_schema.and_then(|direct| direct.lifecycle),
+            unfinished_backfill,
         })));
     }
     if frozen(&config) {
@@ -430,6 +440,21 @@ pub(super) fn fence(
     let Some(direct) = direct::fenced(&config, command.lifecycle) else {
         return rejected(tx, Fault::ResourceLimit);
     };
+    if let Some(current) = &config.search {
+        for column in &current.columns {
+            if column.source.is_none() || current.serving.contains(&column.id) {
+                continue;
+            }
+            if command.serving.contains(&column.id) && !backfill::complete(tx.read_view(), column.id)? {
+                return rejected(tx, Fault::Incomplete);
+            }
+            if !command.columns.iter().any(|next| next.id == column.id)
+                || command.serving.contains(&column.id)
+            {
+                backfill::clear(tx, column.id)?;
+            }
+        }
+    }
     let first = config.search.is_none();
     config.search = Some(SearchSchema {
         epoch: command.epoch,

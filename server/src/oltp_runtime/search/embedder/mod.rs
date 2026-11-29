@@ -94,6 +94,23 @@ pub(crate) struct Ports {
     scheduler: Arc<Scheduler>,
 }
 
+impl Ports {
+    pub(crate) fn new(
+        ranges: Arc<dyn RangeSource>,
+        control: Arc<dyn SearchControl>,
+        leaders: Arc<dyn EmbedLeaderClient>,
+        provider: Arc<dyn EmbeddingProvider>,
+    ) -> Self {
+        Self {
+            ranges,
+            control,
+            leaders,
+            provider,
+            scheduler: Arc::new(Scheduler::default()),
+        }
+    }
+}
+
 pub(crate) async fn run(config: Config, ports: Ports) -> Result<(), ProtocolError> {
     if config.poll.is_zero()
         || config.poll > Duration::from_secs(60)

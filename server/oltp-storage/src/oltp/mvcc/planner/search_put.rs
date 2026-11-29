@@ -4,7 +4,8 @@
 //! stores as an `'x'` record and references from the row version. Apply
 //! derives `blobs`, `source` and the `'e'` records from what a write names
 //! (`store/row.rs`, `RowWrite::plan`): a vector column the write does not name
-//! keeps its vector, and an embedded column follows its source text.
+//! keeps its vector, and an embedded column follows its source text. A user
+//! write also seeds any building embedded column whose source is unchanged.
 //!
 //! Both the queued planner (`PutRow`) and the direct executor
 //! (`DirectWrite::search`) build their writes here, so both paths store the
@@ -55,10 +56,14 @@ pub fn split(
         ));
     }
     let mut vectors = Vec::new();
+    let mut backfill = Vec::new();
     for column in &search.columns {
         let CatalogSearchKind::Vector(definition) = &column.kind else {
             continue;
         };
+        if column.state == ColumnLife::Building && definition.source.is_some() {
+            backfill.push(definition.id);
+        }
         let Some(value) = row.remove(column.name.as_str()) else {
             continue;
         };
@@ -84,10 +89,8 @@ pub fn split(
         });
     }
     vectors.sort_by_key(|change| change.column);
-    Ok(Some(Box::new(RowSearch {
-        vectors,
-        backfill: Vec::new(),
-    })))
+    backfill.sort_unstable();
+    Ok(Some(Box::new(RowSearch { vectors, backfill })))
 }
 
 /// The change of a row put: `PutRow` on a table with search columns, so that

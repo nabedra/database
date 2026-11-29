@@ -175,6 +175,16 @@ impl RowWrite<'_> {
             Some(raw) => Version::decode(raw)?,
             None => Version::plain(None),
         };
+        self.plan_from(tx, &old, value, None)
+    }
+
+    pub(super) fn plan_from<'v>(
+        &self,
+        tx: &mut GroupTransaction<'_>,
+        old: &Version<'_>,
+        value: Option<&'v RawValue>,
+        terminal: Option<(ColumnId, &str)>,
+    ) -> Result<Version<'v>, ProtocolError> {
         let mut next = Version::plain(value);
         for column in &self.schema.columns {
             let id = column.id;
@@ -182,19 +192,24 @@ impl RowWrite<'_> {
                 let before = old.value.and_then(|row| text(row, source));
                 let after = value.and_then(|row| text(row, source));
                 if value.is_some() && old.value.is_some() && before == after {
-                    next.keep(&old, id);
+                    next.keep(old, id);
                     if after.is_some()
                         && self.backfill.contains(&id)
-                        && old.blobs.get(id).is_none()
-                        && embed::load(tx, self.logical, id)?.is_none()
+                        && missing_embedding(tx, self.logical, old, id)?
                     {
                         next.source.0.insert(id, self.commit_ts);
-                        embed::put(tx, self.logical, id, &EmbedRecord::fresh(self.commit_ts))?;
+                        let record = match terminal {
+                            Some((column, reason)) if column == id => {
+                                EmbedRecord::terminal(self.commit_ts, reason)?
+                            }
+                            _ => EmbedRecord::fresh(self.commit_ts),
+                        };
+                        embed::put(tx, self.logical, id, &record)?;
                     }
                 } else if after.is_some() {
                     next.source.0.insert(id, self.commit_ts);
                     embed::put(tx, self.logical, id, &EmbedRecord::fresh(self.commit_ts))?;
-                } else if old.source.get(id).is_some() {
+                } else if before.is_some() || old.source.get(id).is_some() {
                     embed::delete(tx, self.logical, id)?;
                 }
             } else if value.is_some() {
@@ -203,7 +218,7 @@ impl RowWrite<'_> {
                         next.blobs.0.insert(id, self.commit_ts);
                     }
                     Some((_, false)) => {}
-                    None if old.value.is_some() => next.keep(&old, id),
+                    None if old.value.is_some() => next.keep(old, id),
                     None => {}
                 }
             }
@@ -217,6 +232,52 @@ impl RowWrite<'_> {
         Ok(next)
     }
 }
+pub(super) fn backfill_source<'a>(
+    tx: &mut GroupTransaction<'_>,
+    logical: &[u8],
+    row: &Version<'a>,
+    column: ColumnId,
+    source: &str,
+) -> Result<Option<&'a str>, ProtocolError> {
+    let text = row.value.and_then(|value| text(value, source));
+    if text.is_some() && missing_embedding(tx, logical, row, column)? {
+        return Ok(text);
+    }
+    Ok(None)
+}
+
+pub(super) fn backfill_failure(
+    tx: &mut GroupTransaction<'_>,
+    schema: &SearchSchema,
+    logical: &[u8],
+    old: &Version<'_>,
+    column: ColumnId,
+    commit_ts: CommitTs,
+    text: &str,
+) -> Result<Option<&'static str>, ProtocolError> {
+    let mut next = Version::plain(old.value);
+    for column in &schema.columns {
+        next.keep(old, column.id);
+    }
+    next.source.0.insert(column, commit_ts);
+    Ok(if read_cost(tx.read_view(), logical, &next)? > embed::LEASE_READ_BYTES {
+        Some(embed::LEASE_READ_LIMIT_REASON)
+    } else if text.len() + 1 > embed::LEASE_REPLY_BYTES - embed::LEASE_REPLY_ENVELOPE {
+        Some(embed::LEASE_REPLY_LIMIT_REASON)
+    } else {
+        None
+    })
+}
+
+fn missing_embedding(
+    tx: &mut GroupTransaction<'_>,
+    logical: &[u8],
+    row: &Version<'_>,
+    column: ColumnId,
+) -> Result<bool, ProtocolError> {
+    Ok(row.blobs.get(column).is_none() && embed::load(tx, logical, column)?.is_none())
+}
+
 /// The columns a write names.
 pub(super) fn named(search: Option<&RowSearch>) -> Vec<(ColumnId, bool)> {
     search.map_or_else(Vec::new, |search| {
@@ -448,7 +509,10 @@ impl RowImage {
             && self.records.is_sorted_by(|a, b| a.column < b.column)
             && self.records.iter().all(|image| {
                 self.blobs.get(image.column).is_none()
-                    && self.source.get(image.column) == Some(image.record.source_version)
+                    && match self.source.get(image.column) {
+                        Some(at) => at == image.record.source_version,
+                        None => image.record.rewrite_failed() && image.record.source_version <= commit_ts,
+                    }
             })
     }
     pub(crate) fn heap_bytes(&self) -> Result<usize, ProtocolError> {
@@ -488,11 +552,11 @@ pub(super) fn image_cost(
     version: &Version<'_>,
     records: bool,
 ) -> Result<Option<usize>, ProtocolError> {
-    if !version.searched() {
+    let records = records && version.value.is_some();
+    if !version.searched() && !records {
         return Ok(Some(0));
     }
-    let source = if records { 768 } else { 64 };
-    let mut bytes = 2048 + version.source.0.len() * source;
+    let mut bytes = 2048 + if records { MAX_SEARCH_COLUMNS * 768 } else { version.source.0.len() * 64 };
     for (column, at) in &version.blobs.0 {
         let key = column_key(VECTOR, logical, *column, Some(*at))?;
         let Some(raw) = view.pinned(&key)? else {
@@ -516,7 +580,8 @@ pub(super) fn image(
     records: bool,
     owner: &Arc<ScratchLease>,
 ) -> Result<Option<Box<RowImage>>, ProtocolError> {
-    if !version.searched() {
+    let records = records && version.value.is_some();
+    if !version.searched() && (!records || search::ready(config).is_none()) {
         return Ok(None);
     }
     // A restored range learns its columns from its first search fence.
@@ -544,14 +609,16 @@ pub(super) fn image(
     source.0.retain(|column, _| schema.column(*column).is_some());
     let mut found = Vec::new();
     if records {
-        for column in source.0.keys() {
-            if let Some(record) = embed::read(view, logical, *column)? {
-                found.push(RecordImage {
-                    column: *column,
-                    record,
-                });
+        for column in schema.columns.iter().filter(|column| column.source.is_some()) {
+            if let Some(record) = embed::read(view, logical, column.id)?
+                && (source.get(column.id).is_some() || record.rewrite_failed())
+            {
+                found.push(RecordImage { column: column.id, record });
             }
         }
+    }
+    if !version.searched() && found.is_empty() {
+        return Ok(None);
     }
     Ok(Some(Box::new(RowImage {
         blobs,
@@ -604,6 +671,9 @@ impl RowImage {
             .0
             .keys()
             .all(|id| schema.column(*id).is_some_and(|column| column.source.is_some()))
+            && self.records.iter().all(|image| {
+                schema.column(image.column).is_some_and(|column| column.source.is_some())
+            })
             && self.vectors.iter().all(|image| {
                 schema.column(image.column).is_some_and(|column| {
                     image
@@ -1237,15 +1307,8 @@ fn read_row(
         .map(|at| !u64::from_be_bytes(at))
         .map_err(|_| recovery_unknown())?;
     let version = Version::decode(record.value())?;
-    let bytes = image_cost(view, &logical, &version, true)?
-        .ok_or_else(damaged_value)?
-        .checked_add(version.value.map_or(0, |value| value.get().len() + 256))
-        .ok_or_else(invalid)?;
-    if bytes > max_bytes {
-        return Err(failure(
-            ErrorCode::LimitExceeded,
-            "row exceeds its read budget",
-        ));
+    if read_cost(view, &logical, &version)? > max_bytes {
+        return Err(failure(ErrorCode::LimitExceeded, embed::LEASE_READ_LIMIT_REASON));
     }
     let search = image(view, &config, &logical, &version, true, owner)?;
     Ok(SearchRow::Row {
@@ -1259,6 +1322,17 @@ fn read_row(
             .transpose()?,
     })
 }
+pub(super) fn read_cost(
+    view: &mut GroupRead<'_>,
+    logical: &[u8],
+    version: &Version<'_>,
+) -> Result<usize, ProtocolError> {
+    image_cost(view, logical, version, true)?
+        .ok_or_else(damaged_value)?
+        .checked_add(version.value.map_or(0, |value| value.get().len() + 256))
+        .ok_or_else(invalid)
+}
+
 /// The exact version `at` of a row, or `None` when it is gone.
 pub(super) fn exact(
     view: &mut GroupRead<'_>,

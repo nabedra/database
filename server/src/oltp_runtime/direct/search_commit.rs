@@ -183,3 +183,9 @@ impl SetVectorProposer for DirectExecutor {
         })
     }
 }
+
+impl DirectExecutor {
+    pub(crate) fn embedding_backfill_timestamps(&self) -> Option<&DirectTimestampClient> {
+        (self.gate.direct_active() && self.gate.vector()).then_some(&self.timestamps)
+    }
+}

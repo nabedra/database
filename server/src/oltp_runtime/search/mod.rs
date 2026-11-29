@@ -6,6 +6,7 @@
 //!
 //! The `nabedra-db search ...` commands dispatch through [`run`].
 pub mod admin;
+mod backfill;
 mod closer;
 mod collector;
 pub(super) mod gateway;
@@ -61,6 +62,7 @@ pub(crate) fn spawn_leader_tasks(
     LeaderTasks {
         _closer: closer,
         _collector: collector,
+        backfill: Some(backfill::spawn(&services.shared, executor)),
     }
 }
 
@@ -68,10 +70,14 @@ pub(crate) fn spawn_leader_tasks(
 pub(crate) struct LeaderTasks {
     _closer: Option<closer::Running>,
     _collector: Option<collector::Running>,
+    backfill: Option<backfill::Running>,
 }
 
 impl LeaderTasks {
     pub(crate) async fn stop(self) {
+        if let Some(backfill) = self.backfill {
+            backfill.stop().await;
+        }
         if let Some(collector) = self._collector {
             collector.stop().await;
         }

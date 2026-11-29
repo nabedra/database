@@ -462,9 +462,16 @@ impl LeaseFixture {
     }
 
     async fn write(&self, id: i64, prior: Option<u64>, at: u64, body: &str) {
+        self.write_value(id, prior, at, serde_json::json!({"id": id, "body": body}))
+            .await;
+    }
+
+    async fn write_value(&self, id: i64, prior: Option<u64>, at: u64, value: serde_json::Value) {
         let epochs = self.handle.direct_epochs().await.unwrap();
         let json = |value: serde_json::Value| {
-            CanonicalJson::from_serializable(self.handle.resources(), &value, 4096).unwrap()
+            CanonicalJson::from_serializable(
+                self.handle.resources(), &value, crate::protocol::MAX_BODY_BYTES,
+            ).unwrap()
         };
         let commit_ts = CommitTs::new(at).unwrap();
         let reply = self
@@ -479,7 +486,7 @@ impl LeaseFixture {
                 writes: vec![DirectWrite {
                     key: self.key(id),
                     expected_version: prior.map(|ts| CommitTs::new(ts).unwrap()),
-                    value: Some(json(serde_json::json!({"id": id, "body": body}))),
+                    value: Some(json(value)),
                     index: Vec::new(),
                     search: Some(Box::default()),
                 }],
@@ -1006,4 +1013,118 @@ async fn vs13_embedding_dispatch_requeues_the_matching_record_once() {
     let record = fixture.record().await;
     assert_eq!(record.attempts, 0);
     assert!(record.failed.is_none());
+}
+
+// rv-eb proof: backfill gives a pending record to a legacy row of any size.
+// A pending row whose text exceeds the lease reply makes every lease from the
+// column cursor fail, and the cursor never passes it, so later rows of the
+// range are never leased.
+#[tokio::test]
+async fn rv_eb_one_wide_pending_row_does_not_block_later_rows() {
+    let fixture = LeaseFixture::new().await;
+    let epochs = fixture.handle.direct_epochs().await.unwrap();
+    let body = "x".repeat(3 << 20);
+    let json = |value: serde_json::Value| {
+        CanonicalJson::from_serializable(
+            fixture.handle.resources(),
+            &value,
+            crate::protocol::MAX_BODY_BYTES,
+        )
+        .unwrap()
+    };
+    let commit_ts = CommitTs::new(10).unwrap();
+    let reply = fixture
+        .apply(ParticipantCommand::Direct(DirectCommit {
+            authority: fixture.authority,
+            table_id: fixture.table,
+            schema_epoch: epochs.direct_schema.unwrap().epoch,
+            routing_epoch: epochs.routing_epoch,
+            request_id: nabedra_rt::ids::uuid_v4(),
+            digest: Digest::from_bytes([1; 32]),
+            commit_ts,
+            writes: vec![DirectWrite {
+                key: fixture.key(1),
+                expected_version: None,
+                value: Some(json(serde_json::json!({"id": 1, "body": body}))),
+                index: Vec::new(),
+                search: Some(Box::default()),
+            }],
+            result: json(serde_json::Value::Null),
+            applied_unix_ms: 10,
+        }))
+        .await;
+    assert_eq!(
+        reply,
+        ParticipantReply::Direct(DirectReply::Applied { commit_ts })
+    );
+    fixture.write(2, None, 20, "small").await;
+    for attempt in 0..1 {
+        let answer = dispatch(
+            fixture.handle.identity(),
+            &fixture.worker,
+            Some(&fixture.handle),
+            SearchMethod::EmbedLease(fixture.request(1)),
+            &[],
+        )
+        .await;
+        let leased = match &answer {
+            Ok(SearchAnswer::EmbedLease(LeaseReply::Items { items, .. })) => items.clone(),
+            _ => Vec::new(),
+        };
+        assert!(
+            leased.iter().any(|item| item.key == fixture.key(2)),
+            "attempt {attempt}: row 2 was not leased: {:?}",
+            answer.err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn vs13_embedding_lease_records_both_size_failures_and_advances() {
+    let f = LeaseFixture::new().await;
+    f.write_value(1, None, 10, serde_json::json!({
+        "id": 1, "body": "small", "padding": "x".repeat(4 << 20),
+    })).await;
+    f.write(2, None, 11, &"x".repeat(2 << 20)).await;
+    f.write(3, None, 12, "embeddable").await;
+
+    let LeaseReply::Items { items, .. } = f.lease().await else {
+        panic!("expected lease items");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].key, f.key(3));
+    assert_eq!(items[0].text, "embeddable");
+    {
+        let leases = f.worker.leases(&f.handle);
+        let leases = leases.lock().await;
+        assert_eq!(leases.column_cursors.get(&1), Some(&(f.key(3), 1)));
+    }
+    let records = f.handle.embed_records_local(None, 8).await.unwrap();
+    for (entry, reason) in records.iter().zip([
+        "row exceeds its read budget",
+        "embedding source exceeds the lease reply budget",
+    ]) {
+        assert_eq!(entry.record.failed.as_deref(), Some(reason));
+        assert_eq!(entry.record.attempts, 0);
+    }
+    assert_eq!(records[2].record.failed, None);
+    let leased = &items[0];
+    let epochs = f.handle.direct_epochs().await.unwrap();
+    let reply = f.apply(ParticipantCommand::SetVector(
+        crate::oltp::mvcc::store::embed::SetVector {
+            authority: f.authority,
+            table_id: f.table,
+            schema_epoch: epochs.direct_schema.unwrap().epoch,
+            routing_epoch: 1,
+            primary_key: Key::Int64(3),
+            column: leased.column,
+            source_version: leased.source_version,
+            expected_version: leased.source_version,
+            commit_ts: CommitTs::new(20).unwrap(),
+            value: VectorValue::new(f.handle.resources(), VectorKind::Dense, &[0; 8]).unwrap(),
+        },
+    )).await;
+    assert_eq!(reply, ParticipantReply::Search(SearchReply::Set { commit_ts: CommitTs::new(20).unwrap() }));
+    let remaining = f.handle.embed_records_local(None, 8).await.unwrap();
+    assert_eq!(remaining.len(), 2);
 }
