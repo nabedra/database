@@ -40,14 +40,6 @@ impl Entry {
     }
 }
 
-/// A bounded cache of the last rotation at this slot modulo the cache size. The full
-/// version identity distinguishes a slot's updates and reuse after a resync.
-#[derive(Clone)]
-pub(super) struct RotatedRow {
-    version: (Gen, Slot, Pos),
-    direction: Vec<f32>,
-}
-
 /// Entries of similar length, a structure of arrays.
 #[derive(Clone)]
 pub struct Band<B> {
@@ -164,38 +156,20 @@ impl<C: Codec> Shard<C> {
             });
         let band = &mut p.bands[i];
         if let Some(centroid) = &p.centroid {
-            let uncached;
-            let rotated = if let Some(i) = (e.slot as usize).checked_rem(sh.rotations.len()) {
-                let version = (e.generation, e.slot, e.at);
-                let cached = &mut sh.rotations[i];
-                if cached
-                    .as_ref()
-                    .is_some_and(|cached| cached.version != version)
-                {
-                    *cached = None;
-                }
-                &cached
-                    .get_or_insert_with(|| RotatedRow {
-                        version,
-                        direction: codec.rotate(&dir),
-                    })
-                    .direction
-            } else {
-                uncached = codec.rotate(&dir);
-                &uncached
-            };
+            let rotated = sh.rotations.direction(codec, (e.generation, e.slot, e.at), &dir);
             let before = codec.held(&band.codes);
             let detached = sh.codes.is_some() && codec.ext_bytes() > 0;
             let ext = if detached {
-                codec.push_detached(&mut band.codes, rotated, centroid, len as f32)
+                codec.push_detached(&mut band.codes, &rotated, centroid, len as f32)
             } else {
-                codec.push(&mut band.codes, rotated, centroid, len as f32);
+                codec.push(&mut band.codes, &rotated, centroid, len as f32);
                 Vec::new()
             };
             if let Some(store) = &sh.codes {
                 // 1-bit codes first: the extension takes what they leave.
                 let grown = codec.held(&band.codes).saturating_sub(before);
                 store.memory().charge_codes(grown);
+                sh.rotations.clear_if_over_limit();
                 // Codes that grew take their room back from extensions in RAM. A store that cannot
                 // take one fails the range of this entry after this step.
                 let demoted = store.demote();

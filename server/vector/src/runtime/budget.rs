@@ -6,8 +6,8 @@
 //! an exact score is one unit, a code estimate a fraction of that), so a budget ends the same
 //! query at the same point on every run and every machine.
 //!
-//! [`Memory`] is the worker's RAM for codes. 1-bit codes are always charged and always stay; the
-//! 4-bit extensions take what is left, and go to NVMe when it is gone (plan section 5).
+//! [`Memory`] is the worker's RAM for codes, extensions and cached rotations. 1-bit codes always
+//! stay. Extensions can move to NVMe and cached rotations can be dropped to free RAM.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -122,7 +122,7 @@ pub enum Tier {
 #[derive(Debug)]
 pub struct Memory {
     limit: u64,
-    /// 1-bit codes, then extensions in RAM.
+    /// 1-bit codes and cached rotations, then extensions in RAM.
     held: Mutex<(u64, u64)>,
 }
 
@@ -142,7 +142,7 @@ impl Memory {
         self.limit
     }
 
-    /// Bytes of 1-bit codes and of extensions in RAM.
+    /// Bytes of resident codes and cached rotations, followed by extensions in RAM.
     pub fn used(&self) -> (u64, u64) {
         *self.held()
     }
@@ -151,6 +151,22 @@ impl Memory {
     pub fn charge_codes(&self, bytes: u64) {
         let mut h = self.held();
         h.0 = h.0.saturating_add(bytes);
+    }
+
+    /// Charges optional resident allocations only while the budget has room for them.
+    pub(crate) fn try_charge_codes(&self, bytes: u64) -> bool {
+        let mut h = self.held();
+        let room = self.limit.saturating_sub(h.0.saturating_add(h.1));
+        if bytes > room {
+            return false;
+        }
+        h.0 += bytes;
+        true
+    }
+
+    pub(crate) fn over_limit(&self) -> bool {
+        let (codes, extensions) = self.used();
+        codes.saturating_add(extensions) > self.limit
     }
 
     pub fn release_codes(&self, bytes: u64) {

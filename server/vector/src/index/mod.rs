@@ -18,6 +18,7 @@ mod codec;
 mod filter;
 mod mutant;
 mod rows;
+mod rotations;
 mod scan;
 mod shard;
 mod tree;
@@ -43,8 +44,9 @@ use crate::types::{
 use checkpoint::Running;
 use filter::{Scalar, Summary, finite};
 use mutant::mutant;
+use rotations::RotationCache;
 use rows::{Gen, Point, Rows, Slot};
-use shard::{Entry, RotatedRow, Shard};
+use shard::{Entry, Shard};
 use tree::{Leaf, Tree, bisect};
 
 #[derive(Clone, Debug)]
@@ -68,8 +70,8 @@ pub struct Config {
     pub summary_pairs: usize,
     /// Where raw vectors live. `None` keeps them in the rows, in RAM.
     pub vectors: Option<Arc<dyn Vectors>>,
-    /// Where 4-bit extensions live: in RAM while its code memory lasts, which every code block is
-    /// charged to as well, and on NVMe after. `None` keeps extensions in the blocks, uncharged.
+    /// Where 4-bit extensions live: in RAM while its code memory lasts, then on NVMe. The code
+    /// blocks and rotation cache share that budget. `None` keeps extensions in the blocks.
     pub codes: Option<Arc<Extensions>>,
 }
 
@@ -299,13 +301,13 @@ impl Readers {
     }
 }
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct Shared {
     ranges: BTreeMap<RangeId, Range>,
     gens: BTreeMap<Gen, RangeId>,
     rows: Rows,
     /// Reuse recent rotations when a row moves to another partition.
-    rotations: Vec<Option<RotatedRow>>,
+    rotations: RotationCache,
     dir: BTreeMap<PartId, Meta>,
     roots: BTreeMap<Group, Root>,
     summary: Summary,
@@ -375,6 +377,9 @@ impl Shared {
             Some(r) => self.rows.forget(Some(&mut r.keys), slot, at, r.low),
             None => self.rows.forget(None, slot, at, 0),
         }
+        self.rotations.evict(generation, slot, |cached_at| {
+            cached_at == at && self.rows.refs(slot, at) == 0
+        });
     }
 
     /// A core finished the entry of a position.
@@ -534,6 +539,8 @@ pub struct Stats {
     pub versions: usize,
     /// 1-bit codes and their factors in RAM, with the extensions that blocks keep inline.
     pub code_bytes: u64,
+    /// The rotation cache's allocated slots and rotation payloads in RAM.
+    pub rotation_cache_bytes: u64,
     /// 4-bit extensions in the extension store, in RAM and on NVMe.
     pub ext_ram_bytes: u64,
     pub ext_nvme_bytes: u64,
@@ -606,7 +613,10 @@ impl<C: Codec> Index<C> {
             ranges: BTreeMap::new(),
             gens: BTreeMap::new(),
             rows: Rows::new(cfg.vectors.clone()),
-            rotations: vec![None; codec.rotation_cache_capacity()],
+            rotations: RotationCache::new(
+                codec.rotation_cache_capacity(),
+                cfg.codes.as_ref().map(|store| Arc::clone(store.memory())),
+            ),
             dir: BTreeMap::new(),
             roots: BTreeMap::new(),
             summary: Summary::new(cfg.schema.columns.len(), cfg.summary_pairs),
@@ -655,6 +665,7 @@ impl<C: Codec> Index<C> {
         }
         let (rows, versions, values) = self.shared.rows.census_counts();
         (s.rows, s.versions) = (rows, versions);
+        s.rotation_cache_bytes = self.shared.rotations.bytes();
         s.raw_ram_bytes = (values * size_of::<f32>()) as u64;
         if let Some(store) = self.shared.rows.store() {
             let st = store.stats();
@@ -821,6 +832,8 @@ impl<C: Codec> Index<C> {
                 at,
                 generation,
             });
+        } else {
+            sh.rotations.evict(generation, slot, |_| true);
         }
         Ok(())
     }
@@ -987,6 +1000,7 @@ impl<C: Codec> Index<C> {
             shard.purge(sh, &self.codec, generation);
         }
         for slot in keys.into_values() {
+            sh.rotations.evict(generation, slot, |_| true);
             sh.rows.kill(slot);
         }
     }

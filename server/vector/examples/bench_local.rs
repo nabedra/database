@@ -513,13 +513,14 @@ fn build(
     let (rss, peak) = memory();
     let s = ix.stats();
     let stats = format!(
-        "\"partitions\":[{},{},{}],\"entries\":{},\"code_bytes\":{},\"ext_ram_bytes\":{},\
+        "\"partitions\":[{},{},{}],\"entries\":{},\"code_bytes\":{},\"rotation_cache_bytes\":{},\"ext_ram_bytes\":{},\
          \"ext_nvme_bytes\":{},\"raw_ram_bytes\":{},\"raw_nvme_bytes\":{},\"column_bytes\":{}",
         s.ready,
         s.draining,
         s.retired,
         s.entries,
         s.code_bytes,
+        s.rotation_cache_bytes,
         s.ext_ram_bytes,
         s.ext_nvme_bytes,
         s.raw_ram_bytes,
