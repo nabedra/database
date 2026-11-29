@@ -1748,3 +1748,35 @@ async fn vs06_hedge_spends_only_the_time_remaining_when_sent() {
         hedge_delay.as_micros(),
     );
 }
+
+#[tokio::test]
+async fn vs17_fake_worker_enforces_the_encoded_reply_bound() {
+    use crate::oltp_runtime::search::ports::WorkerClient;
+    use bytes::Bytes;
+
+    let world = World::docs(Vec::new(), &[], &[vec![0]]);
+    world.call("query.rank", simple("v", "dot", dense(&[1.0; 4]), 1)).await.unwrap();
+    let request = world.workers.queries.lock().unwrap()[0].1.clone();
+    let endpoint = world.ranker.routes.cached(TABLE).unwrap().shards[0].replicas[0].0.clone();
+    let vectors = Bytes::from_static(&[0; 16]);
+    let error = world.workers.query(&endpoint, request.clone(), vectors, 1).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
+
+    let worker = FakeWorker::default();
+    let reply = QueryReply::Done { lists: vec![Vec::new()], covered: Vec::new(), rows: Vec::new(), queue: 0 };
+    let reply_vectors = Bytes::from_static(b"vector bytes");
+    let frame = SearchReplyFrame {
+        call: CallId { process: Uuid::nil(), seq: 0 },
+        answer: SearchAnswer::Query(reply.clone()),
+    };
+    let bytes = serde_json::to_vec(&frame).unwrap().len() + reply_vectors.len();
+    for max in [bytes, bytes - 1] {
+        worker.query.push(Ok((reply.clone(), reply_vectors.clone())));
+        let result = worker.query(&endpoint, request.clone(), Bytes::new(), max).await;
+        if max == bytes {
+            assert_eq!(result.unwrap(), (reply.clone(), reply_vectors.clone()));
+        } else {
+            assert_eq!(result.unwrap_err().code, ErrorCode::LimitExceeded);
+        }
+    }
+}

@@ -514,16 +514,35 @@ impl WorkerClient for FakeWorker {
         max_reply_bytes: usize,
     ) -> SearchFuture<'a, (QueryReply, Bytes)> {
         Box::pin(async move {
-            if !self.is_brute() {
-                return self.query.answer((worker.clone(), req, vectors, max_reply_bytes));
+            let (reply, vectors) = if self.is_brute() {
+                let (replica, table) = self.faults(worker, "query")?;
+                self.queries
+                    .lock()
+                    .unwrap()
+                    .push((worker.worker_id, req.clone(), max_reply_bytes));
+                replica.pause().await?;
+                (brute::query(&table, &replica, &req, &vectors)?, Bytes::new())
+            } else {
+                self.query.answer((worker.clone(), req, vectors, max_reply_bytes))?
+            };
+            let oversized = || ProtocolError::new(
+                ErrorCode::LimitExceeded,
+                "the reply is over its bound",
+                Outcome::NotApplied,
+            );
+            let frame = SearchReplyFrame {
+                call: CallId { process: Uuid::nil(), seq: 0 },
+                answer: SearchAnswer::Query(reply),
+            };
+            let mut count = nabedra_resources::memory::CountingWriter {
+                bytes: 0,
+                limit: max_reply_bytes.checked_sub(vectors.len()).ok_or_else(oversized)?,
+            };
+            serde_json::to_writer(&mut count, &frame).map_err(|_| oversized())?;
+            match frame.answer {
+                SearchAnswer::Query(reply) => Ok((reply, vectors)),
+                _ => unreachable!("the fake constructed a Query answer"),
             }
-            let (replica, table) = self.faults(worker, "query")?;
-            self.queries
-                .lock()
-                .unwrap()
-                .push((worker.worker_id, req.clone(), max_reply_bytes));
-            replica.pause().await?;
-            Ok((brute::query(&table, &replica, &req, &vectors)?, Bytes::new()))
         })
     }
     fn stats<'a>(
