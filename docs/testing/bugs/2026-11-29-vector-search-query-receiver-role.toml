@@ -1,0 +1,14 @@
+id = "VEC-BUG-search-query-receiver-role"
+title = "The caller role matrix rejects an enrolled search query receiver"
+class = "membership-replacement-trust"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G06"]
+scenarios = ["VS01", "VS11"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-replication/src/oltp_replication/peer_directory/search/tests.rs::vs11_search_query_receiver_requires_a_live_search_enrollment_for_its_control"
+seed = "unknown"
+why_not_caught = "The cluster fixtures authenticated both peers through an in-memory test directory."
+invariant_added = "The query receiver has a live search enrollment in the Control scope. Inbound callers still pass the caller role matrix."
+fix_commits = ["41f237bb7d18b15c539d65d06283a9d14730f75c"]
+revert_patch_ok = true
