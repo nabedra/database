@@ -22,6 +22,19 @@ struct Config {
     #[serde(default)]
     native_group_capacity: Option<NativeGroupCapacity>,
 }
+pub(super) fn search_bootstrap(path: &std::path::Path) -> Result<super::search::connection::Bootstrap, ProtocolError> {
+    let config: Config = read_config(path)?;
+    Ok(super::search::connection::Bootstrap {
+        enrollment: config.node.enrollment,
+        control: config.node.placements.control,
+        control_enrollments: config.node.control_enrollments,
+        certificate: config.node.certificate,
+        private_key: config.node.private_key,
+        authority_ca: config.node.authority_ca,
+        resources: config.resources,
+    })
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum NativeGroupCapacity {

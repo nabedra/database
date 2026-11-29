@@ -78,6 +78,19 @@ struct Config {
     scoped_oltp: bool,
 }
 
+pub(super) fn search_bootstrap(path: &Path) -> Result<super::search::connection::Bootstrap, ProtocolError> {
+    let config: Config = super::read_config(path)?;
+    Ok(super::search::connection::Bootstrap {
+        enrollment: config.node.intent.enrollment,
+        control: config.node.control,
+        control_enrollments: config.node.control_enrollments,
+        certificate: config.node.certificate,
+        private_key: config.node.private_key,
+        authority_ca: config.node.authority_ca,
+        resources: config.resources,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Node {
@@ -547,7 +560,9 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
             }
         }
         endpoint.release_join_mount()?;
-        let manager = HostedGroupManager::new(shared.clone(), client.clone(), registry.clone());
+        let manager = HostedGroupManager::with_search_roles(
+            shared.clone(), client.clone(), registry.clone(), directory.clone(),
+        );
         let cluster_features = manager.cluster_features().clone();
         let (direct_catalog, direct_timestamps) = (catalog.identity.clone(), timestamps.clone());
         let scoped = if let Some(limits) = scoped_limits {
