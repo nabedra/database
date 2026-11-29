@@ -1679,3 +1679,51 @@ async fn vs06_unrated_rows_fill_the_limit_in_first_stage_order() {
     assert_eq!(lists(&data, false), vec![vec![(key("r"), -2.0), (key("z"), 4.0), (key("b"), 3.0)]]);
     world.compare("query.rank", payload, None).await.unwrap();
 }
+
+#[test]
+fn vs06_merge_refuses_a_row_outside_the_workers_spans() {
+    let (mut answer, shape) = merge_fixture();
+    answer.rows[0].key = key("z");
+    assert!(matches!(merge::merge(&[answer], &shape), Err(super::Fail::Stale(_))));
+}
+
+#[test]
+fn vs17_merge_refuses_a_list_longer_than_worker_depth() {
+    let (mut answer, shape) = merge_fixture();
+    let candidate = answer.lists[0][0];
+    answer.lists[0].push(candidate);
+    assert!(matches!(merge::merge(&[answer], &shape), Err(super::Fail::Final(_))));
+}
+
+fn merge_fixture() -> (merge::Answer, merge::Shape) {
+    let answer = merge::Answer {
+        lists: vec![vec![Candidate { row: 0, score: 1.0, rerank: None }]],
+        rows: vec![RowOut {
+            key: key("a"),
+            commit_ts: crate::oltp_replication::types::CommitTs::new(1).unwrap(),
+            columns: RowJson(serde_json::value::RawValue::from_string(r#"{"id":"a"}"#.into()).unwrap()),
+        }],
+        covered: vec![span(None, Some("m"))],
+    };
+    let shape = merge::Shape {
+        orders: vec![merge::order(RankOp::Dot)],
+        fusion: None,
+        depth: 1,
+        rerank: None,
+        limit: 1,
+    };
+    (answer, shape)
+}
+
+#[tokio::test]
+async fn vs06_bm25_counts_must_tile_the_entire_table() {
+    let world = World::docs(Vec::new(), &[], &[vec![0]]);
+    world.each_replica(|r| r.has = Some(vec![span(None, Some("m"))]));
+    let result = world.call("query.rank", simple("body", "match", json!("network"), 5)).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::SearchUnavailable);
+    assert_eq!(error.message, "the text counts do not cover the ranges exactly");
+    assert_eq!(*world.control.reads.lock().unwrap(), 2);
+    assert_eq!(world.workers.calls("stats"), 2);
+    assert_eq!(world.workers.calls("query"), 0);
+}
