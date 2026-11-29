@@ -21,6 +21,7 @@ mod feed;
 mod process;
 mod rpc;
 mod serve;
+pub(crate) use serve::MAX_REPLY_BYTES;
 #[cfg(test)]
 mod tests;
 

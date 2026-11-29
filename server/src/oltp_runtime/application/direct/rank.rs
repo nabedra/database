@@ -30,7 +30,10 @@ use crate::{
         },
         types::{ColumnId, CommitTs, GroupIdentity, Text},
     },
-    oltp_runtime::search::ports::{QueryEmbedder, SearchControl, SearchEndpoint, WorkerClient},
+    oltp_runtime::search::{
+        ports::{QueryEmbedder, SearchControl, SearchEndpoint, WorkerClient},
+        worker::MAX_REPLY_BYTES,
+    },
     protocol::{
         ColumnType, Consistency, ErrorCode, MAX_BODY_BYTES, Operation, Outcome, ProtocolError,
         RankOp, RankOptions, RankQuery, RankValue, Ranking, Request, Vector,
@@ -713,10 +716,10 @@ impl ReplyBound {
         // Count the encoded ranges without allocating a second copy.
         let mut ranges = nabedra_resources::memory::CountingWriter {
             bytes: 0,
-            limit: MAX_BODY_BYTES,
+            limit: MAX_REPLY_BYTES,
         };
         if serde_json::to_writer(&mut ranges, &request.ranges).is_err() {
-            return MAX_BODY_BYTES;
+            return MAX_REPLY_BYTES;
         }
         // Row columns are already JSON. Keys can expand by up to six times
         // when escaped. Include the row and candidate wrappers and the
@@ -728,7 +731,7 @@ impl ReplyBound {
             .saturating_add(request.ranges.len().saturating_mul(128))
             .saturating_add(request.rankings.len().saturating_mul(3))
             .saturating_add(1024)
-            .min(MAX_BODY_BYTES)
+            .min(MAX_REPLY_BYTES)
     }
 }
 /// Rows: one per candidate of every list. Bytes per row: the key and the
