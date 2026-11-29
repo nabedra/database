@@ -12,15 +12,17 @@ use crate::{
         multiplex::{Purpose, ReceivedReply, RequestTarget, WorkerClient},
         search_rpc::{
             BarrierReply, BarrierRequest, CallId, CloseInterest, CloseInterestReply,
-            MAX_PROLOGUE_BYTES, MethodName, SEARCH_VERSION, SearchAnswer, SearchHeader, SearchMethod,
-            SearchPrologue, SearchReplyFrame, SnapshotClose, SnapshotOpen, SnapshotOpenReply,
-            SnapshotPageReply, SnapshotPageRequest, TailReply, TailRequest,
+            MAX_LEADER_RANGES, MAX_PROLOGUE_BYTES, MethodName, SEARCH_VERSION, SearchAnswer,
+            SearchHeader, SearchMethod, SearchPrologue, SearchReplyFrame, SnapshotClose,
+            SnapshotOpen, SnapshotOpenReply, SnapshotPageReply, SnapshotPageRequest, TailReply,
+            TailRequest,
         },
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
 use bytes::Bytes;
 use nabedra_resources::memory::ScratchLease;
+use serde::Serialize;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -37,6 +39,92 @@ const PROLOGUE_DECODE_BYTES: usize = 16 << 10;
 
 fn invalid(message: &'static str) -> ProtocolError {
     ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied)
+}
+
+fn request_header(call: CallId, method: SearchMethod) -> SearchHeader {
+    SearchHeader {
+        version: SEARCH_VERSION,
+        call,
+        deadline_ms: DEADLINE_MS,
+        method,
+    }
+}
+
+pub(super) struct RequestBatch<'a, T> {
+    pub ranges: &'a [T],
+    pub fits: bool,
+}
+
+pub(super) fn request_batches<T: Serialize>(
+    ranges: &[T],
+    empty: SearchMethod,
+    split_refused: bool,
+) -> Vec<RequestBatch<'_, T>> {
+    // The empty header includes both array brackets. The real JSON for each
+    // range and the separating commas account for every remaining byte.
+    // Reserve the widest encoded CallId so any retry can use this batch.
+    let call = CallId {
+        process: Uuid::nil(),
+        seq: u64::MAX,
+    };
+    let measure =
+        |header: &SearchHeader| serde_json::to_vec(header).map_or(usize::MAX, |b| b.len());
+    let base = measure(&request_header(call, empty));
+    let max_ranges = if split_refused {
+        MAX_LEADER_RANGES.min(ranges.len().div_ceil(2))
+    } else {
+        MAX_LEADER_RANGES
+    };
+    let mut batches = Vec::new();
+    let mut first = 0;
+    let mut bytes = base;
+    for (index, range) in ranges.iter().enumerate() {
+        let range_bytes = serde_json::to_vec(range).map_or(usize::MAX, |b| b.len());
+        if index - first == max_ranges
+            || index > first
+                && bytes.saturating_add(1).saturating_add(range_bytes) > MAX_REQUEST_BYTES
+        {
+            batches.push(RequestBatch {
+                ranges: &ranges[first..index],
+                fits: bytes <= MAX_REQUEST_BYTES,
+            });
+            first = index;
+            bytes = base;
+        }
+        bytes = bytes
+            .saturating_add(usize::from(index > first))
+            .saturating_add(range_bytes);
+    }
+    if first < ranges.len() {
+        batches.push(RequestBatch {
+            ranges: &ranges[first..],
+            fits: bytes <= MAX_REQUEST_BYTES,
+        });
+    }
+    batches
+}
+
+pub(super) fn range_too_large() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::LimitExceeded,
+        "search range exceeds the request bound",
+        Outcome::NotApplied,
+    )
+}
+
+pub(super) fn record_batch_refusal(
+    counter: &AtomicU64,
+    method: MethodName,
+    node: &VoterAddr,
+    table: Uuid,
+    ranges: usize,
+    error: &ProtocolError,
+) {
+    let refused_total = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::warn!(
+        ?method, worker = %node.worker.worker_id, %table, ranges, refused_total,
+        code = ?error.code, message = %error.message, "search leader batch refused"
+    );
 }
 
 /// The feed consumes a page and its section together, even for a page with no vector bytes.
@@ -102,12 +190,7 @@ impl SearchClient {
         if let Some(i) = MethodName::ALL.iter().position(|m| *m == name) {
             self.sent[i].fetch_add(1, Ordering::Relaxed);
         }
-        let header = SearchHeader {
-            version: SEARCH_VERSION,
-            call,
-            deadline_ms: DEADLINE_MS,
-            method,
-        };
+        let header = request_header(call, method);
         let body = self
             .shared
             .encode_in(ByteClass::Data, &header, MAX_REQUEST_BYTES)?;

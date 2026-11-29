@@ -112,6 +112,7 @@ struct Fx {
     feed: Arc<FakeFeed>,
     leader: Arc<FakeLeader>,
     control: Arc<FakeControl>,
+    directory: Arc<FakeDirectory>,
 }
 
 fn assignment(epoch: u64, since: u64, draining: Option<Draining>) -> SearchAssignment {
@@ -233,7 +234,7 @@ fn fx_with(
         feed: wrap(feed.clone()),
         leader: leader.clone(),
         control: control.clone(),
-        directory,
+        directory: directory.clone(),
     };
     let worker = Worker::start(config(), ports, shared(), Mutants(mutant)).unwrap();
     Fx {
@@ -241,6 +242,7 @@ fn fx_with(
         feed,
         leader,
         control,
+        directory,
     }
 }
 
@@ -1697,36 +1699,212 @@ async fn rv_int2_a_routing_change_during_an_install_installs_again() {
     assert_eq!(f.worker.range(TABLE, id).unwrap().span, span);
 }
 
-/// RV-MI proof: the barrier client puts every waiting range of one leader and table into one RPC
-/// (`barrier.rs:126-163`), with no bound on ranges or bytes. The client refuses to encode a
-/// request over 16 KiB (`rpc.rs:31`), F refuses over 16 KiB or 256 ranges (`search_rpc/barrier.rs:29,178`),
-/// and an error reply is only sent again, with the same ranges, by the deadline (`barrier.rs:189-191`).
-/// So such a group of ranges never gets a barrier: its queries and its catch-up wait for good.
+/// RV-MI proof: one data worker leads 100 ranges and one query needs them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rv_mi_a_barrier_rpc_fits_the_request_bound() {
-    use crate::oltp_replication::search_rpc::{SEARCH_VERSION, SearchHeader, SearchMethod};
     let (b, leader) = barriers("none");
-    // One data worker leads 100 ranges of the table; one query reads them all.
     let asks: Vec<_> = (1..=100).map(|g| ask(10_000 + g)).collect();
-    let _q = nabedra_rt::task::spawn(async move { b.wait(TABLE, asks).await });
-    let mut calls = held(&leader, 1).await;
-    nabedra_rt::time::sleep(Duration::from_millis(10)).await;
-    calls.extend(leader.take_held());
-    let mut sent = 0;
-    for call in calls {
-        let ranges = call.req.ranges.len();
-        sent += ranges;
-        let header = SearchHeader {
-            version: SEARCH_VERSION,
-            call: call.call,
-            deadline_ms: 10_000,
-            method: SearchMethod::Barrier(call.req),
-        };
-        let bytes = serde_json::to_vec(&header).unwrap().len();
-        assert!(
-            bytes <= 16 << 10 && ranges <= 256,
-            "one barrier RPC of {ranges} ranges is {bytes} bytes"
-        );
+    let q = nabedra_rt::task::spawn(async move { b.wait(TABLE, asks).await });
+    let mut sent = std::collections::BTreeSet::new();
+    while sent.len() < 100 {
+        for call in held(&leader, 1).await {
+            let count = call.req.ranges.len();
+            assert_wire_batch(SearchMethod::Barrier(call.req.clone()), count);
+            for r in &call.req.ranges {
+                assert!(sent.insert(r.group.group_id));
+            }
+            answer(
+                call,
+                BarrierReply {
+                    ranges: vec![at(1).ranges[0].clone(); count],
+                },
+            );
+        }
     }
-    assert_eq!(sent, 100);
+    assert!(q.await.unwrap().into_iter().all(|r| r.is_some()));
+}
+
+fn assert_wire_batch(method: SearchMethod, ranges: usize) {
+    let header = SearchHeader {
+        version: SEARCH_VERSION,
+        call: CallId {
+            process: ME,
+            seq: u64::MAX,
+        },
+        deadline_ms: 10_000,
+        method,
+    };
+    let bytes = serde_json::to_vec(&header).unwrap().len();
+    assert!(
+        bytes <= 16 << 10 && ranges <= 256,
+        "one leader RPC of {ranges} ranges is {bytes} bytes"
+    );
+}
+
+#[tokio::test]
+async fn vs02_a_refused_barrier_splits_on_retry() {
+    let (b, leader) = barriers("none");
+    let q = {
+        let b = b.clone();
+        nabedra_rt::task::spawn(async move { b.wait(TABLE, (1..=4).map(ask).collect()).await })
+    };
+    let first = held(&leader, 1).await.pop().unwrap();
+    assert_eq!(first.req.ranges.len(), 4);
+    let first_call = first.call;
+    first
+        .reply
+        .send(Err(refused(
+            ErrorCode::LimitExceeded,
+            "test peer range limit",
+        )))
+        .unwrap();
+    let retry = held(&leader, 2).await;
+    assert_eq!(retry.len(), 2);
+    for call in retry {
+        assert_ne!(call.call, first_call);
+        assert_eq!(call.req.ranges.len(), 2);
+        let ranges = call
+            .req
+            .ranges
+            .iter()
+            .map(|r| at(r.group.group_id.as_u128() as u64).ranges.remove(0))
+            .collect();
+        answer(call, BarrierReply { ranges });
+    }
+    let answers = q.await.unwrap();
+    for (i, reply) in answers.into_iter().enumerate() {
+        assert_eq!(reply, Some(at(i as u64 + 1).ranges.remove(0)));
+    }
+    assert_eq!(b.refused_batches.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs01_vs09_three_hundred_ranges_at_one_leader_get_ready_and_close() {
+    let f = fx("none");
+    let mut routes = routes(&[(FAKE_DENSE, "emb")]);
+    routes.shards.clear();
+    let mut ranges = Vec::new();
+    for i in 0..300 {
+        let id = 10_000 + i as u128;
+        let group = group(id);
+        let span = KeySpan {
+            start: Some(Key::Int64(i)),
+            end: Some(Key::Int64(i + 1)),
+        };
+        f.directory.voters.lock().unwrap().insert(
+            group.group_id,
+            vec![Voter {
+                addr: voter(id, 1),
+                zone: "a".into(),
+            }],
+        );
+        f.feed.group(group.group_id, |g| {
+            g.table = TABLE;
+            g.dim = 2;
+            g.log.push((
+                1,
+                vec![FakeChange::Row {
+                    key: i,
+                    ts: 10,
+                    row: Some((format!(r#"{{"id":{i},"tag":"t"}}"#), Some(vec![1.0, 0.0]))),
+                }],
+            ));
+        });
+        f.leader.committed.lock().unwrap().insert(
+            group.group_id,
+            AppliedPosition {
+                term: 1,
+                node_id: 1,
+                index: 1,
+            },
+        );
+        routes.shards.push(ShardRoute {
+            group: group.clone(),
+            span: span.clone(),
+            schema_epoch: 1,
+            routing_epoch: 1,
+        });
+        ranges.push(QueryRange {
+            group,
+            span,
+            routing_epoch: 1,
+        });
+    }
+    f.control.table_routes.lock().unwrap().insert(TABLE, routes);
+    f.worker.poll().await;
+    nabedra_rt::time::timeout(Duration::from_secs(10), async {
+        while !ranges.iter().all(|r| {
+            f.worker
+                .range(TABLE, convert::range_id(&r.group))
+                .is_some_and(|r| r.phase == Phase::Ready)
+        }) {
+            nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("all 300 ranges reach Ready");
+
+    let (mut req, vectors) = query_request(ReadMode::Latest, ranges.clone(), FAKE_DENSE);
+    req.budget.deadline_ms = 2_000;
+    let (reply, _) = f.worker.query(req, &vectors).await.unwrap();
+    let QueryReply::Done { covered, .. } = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(covered.len(), 300);
+
+    let request = FloorsRequest {
+        table_id: TABLE,
+        ranges,
+    };
+    let before = f.worker.floors(request.clone()).await.unwrap();
+    assert_eq!(before.floors.len(), 300);
+    assert!(before.floors.iter().all(|entry| entry.1.is_none()));
+    f.leader.close.push(Err(refused(
+        ErrorCode::LimitExceeded,
+        "test peer range limit",
+    )));
+    f.worker.poll().await;
+
+    let sent = f.leader.interest.lock().unwrap().clone();
+    assert!(sent.len() > 2);
+    for req in &sent {
+        assert_wire_batch(SearchMethod::Close(req.clone()), req.ranges.len());
+    }
+    let (refused, accepted) = sent.split_first().unwrap();
+    let n = refused.ranges.len().div_ceil(2);
+    assert_eq!(accepted[0].ranges, refused.ranges[..n]);
+    assert_eq!(accepted[1].ranges, refused.ranges[n..]);
+    let refused_calls = f.leader.close.calls();
+    assert_eq!(refused_calls.len(), 1);
+    assert_eq!(refused_calls[0].0.group, refused.ranges[0].0);
+    assert_eq!(f.worker.close_refused_batches.load(Ordering::Relaxed), 1);
+    // The fake data worker writes a Closed entry only for accepted interest.
+    let mut interested = std::collections::BTreeSet::new();
+    for req in accepted {
+        for (group, _) in &req.ranges {
+            assert!(interested.insert(group.group_id));
+            f.feed.group(group.group_id, |g| {
+                g.log
+                    .push((1, vec![FakeChange::Closed { ts: 50, unix_ms: 1 }]))
+            });
+        }
+    }
+    assert_eq!(interested.len(), 300);
+    nabedra_rt::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let after = f.worker.floors(request.clone()).await.unwrap();
+            assert_eq!(after.floors.len(), 300);
+            if after
+                .floors
+                .iter()
+                .all(|entry| entry.1 == Some((CommitTs::new(50).unwrap(), 1)))
+            {
+                break;
+            }
+            nabedra_rt::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the closed floor advances for all 300 ranges");
+    f.worker.shutdown();
 }

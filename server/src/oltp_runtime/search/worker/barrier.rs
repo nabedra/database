@@ -1,16 +1,19 @@
 //! The barrier client (SearchLatest `JoinBarrier`, `SendBarrier`, `RetryBarrier`, `SpuriousRetry`,
 //! `RecvReply`; plan section 4 step 2). Queries of one range share a barrier RPC, but a query joins
 //! only a barrier that has not been sent yet: one in flight may have been answered before the query
-//! began. Ranges whose leader is the same data worker go in one RPC per table. A reply counts only
+//! began. Ranges of one table at the same data worker share bounded RPCs. A reply counts only
 //! for the `CallId` of the RPC it answers, which names this process's start, so a late reply to an
 //! earlier try is dropped. When an RPC's deadline passes, it is sent again under a new identity,
 //! with its waiters; the old reply, if it still comes, answers nothing.
-use super::Mutants;
+use super::{
+    Mutants,
+    rpc::{range_too_large, record_batch_refusal, request_batches},
+};
 use crate::oltp_replication::search_rpc::{
-    BarrierAnswer, BarrierRange, BarrierReply, BarrierRequest, CallId,
+    BarrierAnswer, BarrierRange, BarrierReply, BarrierRequest, CallId, MethodName, SearchMethod,
 };
 use crate::oltp_runtime::search::ports::{LeaderClient, VoterAddr};
-use crate::protocol::ProtocolError;
+use crate::protocol::{ErrorCode, ProtocolError};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -23,10 +26,12 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 type Waiter = oneshot::Sender<BarrierAnswer>;
+type LeaderTable = (u64, Uuid, Uuid);
 
 struct Flight {
     call: CallId,
     waiters: Vec<Waiter>,
+    refused: bool,
 }
 
 struct Slot {
@@ -38,17 +43,29 @@ struct Slot {
     flight: Option<Flight>,
 }
 
+impl Slot {
+    fn bucket(&self) -> LeaderTable {
+        (
+            self.leader.node_id,
+            self.leader.worker.worker_id,
+            self.table,
+        )
+    }
+}
+
 /// One RPC to send: its identity, its node and its ranges in order.
 struct Send {
     call: CallId,
     node: VoterAddr,
     req: BarrierRequest,
+    fits: bool,
 }
 
 pub(crate) struct Barriers {
     leader: Arc<dyn LeaderClient>,
     process: Uuid,
     seq: AtomicU64,
+    pub(super) refused_batches: AtomicU64,
     retry: Duration,
     slots: Mutex<BTreeMap<Uuid, Slot>>,
     mutants: Mutants,
@@ -65,6 +82,7 @@ impl Barriers {
             leader,
             process,
             seq: AtomicU64::new(0),
+            refused_batches: AtomicU64::new(0),
             retry,
             slots: Mutex::new(BTreeMap::new()),
             mutants,
@@ -122,42 +140,65 @@ impl Barriers {
         out
     }
 
-    /// Sends every barrier that has waiters and none in flight, one RPC per leader and table.
+    /// Sends every barrier that has waiters and none in flight.
     fn pump(&self, slots: &mut BTreeMap<Uuid, Slot>) -> Vec<Send> {
-        let mut by_node: BTreeMap<(u64, Uuid, Uuid), Vec<Uuid>> = BTreeMap::new();
-        for (group, slot) in slots.iter() {
-            if slot.flight.is_none() && !slot.waiting.is_empty() {
-                let key = (
-                    slot.leader.node_id,
-                    slot.leader.worker.worker_id,
-                    slot.table,
-                );
-                by_node.entry(key).or_default().push(*group);
+        let mut by_node: BTreeMap<LeaderTable, Vec<BarrierRange>> = BTreeMap::new();
+        for slot in slots.values_mut().filter(|slot| slot.flight.is_none()) {
+            slot.waiting.retain(|w| !w.is_closed());
+            if !slot.waiting.is_empty() {
+                by_node
+                    .entry(slot.bucket())
+                    .or_default()
+                    .push(slot.range.clone());
             }
         }
+        by_node
+            .into_values()
+            .flat_map(|ranges| self.batch_sends(slots, &ranges, false))
+            .collect()
+    }
+
+    fn batch_sends(
+        &self,
+        slots: &mut BTreeMap<Uuid, Slot>,
+        ranges: &[BarrierRange],
+        split_refused: bool,
+    ) -> Vec<Send> {
+        let Some(first) = ranges.first().and_then(|r| slots.get(&r.group.group_id)) else {
+            return Vec::new();
+        };
+        let table_id = first.table;
+        let empty = SearchMethod::Barrier(BarrierRequest {
+            table_id,
+            ranges: Vec::new(),
+        });
         let mut sends = Vec::new();
-        for groups in by_node.into_values() {
+        for batch in request_batches(ranges, empty, split_refused) {
+            let Some(first) = slots.get(&batch.ranges[0].group.group_id) else {
+                continue;
+            };
+            let node = first.leader.clone();
             let call = self.call();
-            let mut ranges = Vec::with_capacity(groups.len());
-            let mut first = None;
-            for g in groups {
-                let Some(slot) = slots.get_mut(&g) else {
-                    continue;
-                };
-                slot.flight = Some(Flight {
-                    call,
-                    waiters: std::mem::take(&mut slot.waiting),
-                });
-                ranges.push(slot.range.clone());
-                first.get_or_insert((slot.leader.clone(), slot.table));
+            for range in batch.ranges {
+                if let Some(slot) = slots.get_mut(&range.group.group_id) {
+                    let flight = slot.flight.get_or_insert_with(|| Flight {
+                        call,
+                        waiters: std::mem::take(&mut slot.waiting),
+                        refused: false,
+                    });
+                    flight.call = call;
+                    flight.refused = false;
+                }
             }
-            if let Some((node, table_id)) = first {
-                sends.push(Send {
-                    call,
-                    node,
-                    req: BarrierRequest { table_id, ranges },
-                });
-            }
+            sends.push(Send {
+                call,
+                node,
+                req: BarrierRequest {
+                    table_id,
+                    ranges: batch.ranges.to_vec(),
+                },
+                fits: batch.fits,
+            });
         }
         sends
     }
@@ -169,7 +210,22 @@ impl Barriers {
             let retry_groups = groups.clone();
             let call = s.call;
             nabedra_rt::task::spawn(async move {
-                let reply = me.leader.barrier(&s.node, s.call, s.req).await;
+                let table = s.req.table_id;
+                let reply = if s.fits {
+                    me.leader.barrier(&s.node, s.call, s.req).await
+                } else {
+                    Err(range_too_large())
+                };
+                if let Err(error) = &reply {
+                    record_batch_refusal(
+                        &me.refused_batches,
+                        MethodName::Barrier,
+                        &s.node,
+                        table,
+                        groups.len(),
+                        error,
+                    );
+                }
                 me.on_reply(call, &groups, reply);
             });
             nabedra_rt::task::spawn(async move {
@@ -186,12 +242,35 @@ impl Barriers {
         groups: &[Uuid],
         reply: Result<BarrierReply, ProtocolError>,
     ) {
-        let Ok(reply) = reply else {
-            // The deadline sends it again.
-            return;
-        };
         let sends = {
             let mut slots = self.slots();
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error)
+                    if groups.len() == 1
+                        && matches!(
+                            error.code,
+                            ErrorCode::ValidationError | ErrorCode::LimitExceeded
+                        ) =>
+                {
+                    // An invalid singleton cannot be split further.
+                    BarrierReply {
+                        ranges: vec![BarrierAnswer::Unavailable],
+                    }
+                }
+                Err(_) => {
+                    for g in groups {
+                        if let Some(flight) = slots
+                            .get_mut(g)
+                            .and_then(|s| s.flight.as_mut())
+                            .filter(|f| f.call == call)
+                        {
+                            flight.refused = true;
+                        }
+                    }
+                    return;
+                }
+            };
             for (i, g) in groups.iter().enumerate() {
                 let Some(slot) = slots.get_mut(g) else {
                     continue;
@@ -223,9 +302,10 @@ impl Barriers {
         if self.mutants.on("no_barrier_retry") {
             return;
         }
-        let mut sends: BTreeMap<(u64, Uuid, Uuid), Send> = BTreeMap::new();
-        {
+        let sends = {
             let mut slots = self.slots();
+            let mut by_node: BTreeMap<LeaderTable, (bool, Vec<BarrierRange>)> = BTreeMap::new();
+            let mut canceled = false;
             for g in groups {
                 let Some(slot) = slots.get_mut(g) else {
                     continue;
@@ -233,26 +313,27 @@ impl Barriers {
                 let Some(flight) = slot.flight.as_mut().filter(|f| f.call == call) else {
                     continue;
                 };
-                let key = (
-                    slot.leader.node_id,
-                    slot.leader.worker.worker_id,
-                    slot.table,
-                );
-                let send = sends.entry(key).or_insert_with(|| Send {
-                    call: CallId {
-                        process: self.process,
-                        seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
-                    },
-                    node: slot.leader.clone(),
-                    req: BarrierRequest {
-                        table_id: slot.table,
-                        ranges: Vec::new(),
-                    },
-                });
-                flight.call = send.call;
-                send.req.ranges.push(slot.range.clone());
+                flight.waiters.retain(|w| !w.is_closed());
+                if flight.waiters.is_empty() {
+                    slot.flight = None;
+                    canceled = true;
+                    continue;
+                }
+                let refused = flight.refused;
+                let batch = by_node.entry(slot.bucket()).or_default();
+                batch.0 |= refused;
+                batch.1.push(slot.range.clone());
             }
-        }
-        self.start(sends.into_values().collect());
+            let mut sends: Vec<_> = by_node
+                .into_values()
+                .flat_map(|(refused, ranges)| self.batch_sends(&mut slots, &ranges, refused))
+                .collect();
+            if canceled {
+                sends.extend(self.pump(&mut slots));
+                slots.retain(|_, s| s.flight.is_some() || !s.waiting.is_empty());
+            }
+            sends
+        };
+        self.start(sends);
     }
 }

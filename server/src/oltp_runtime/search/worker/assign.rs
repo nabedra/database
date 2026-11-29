@@ -5,11 +5,14 @@
 //! then drops it only if the drop names the epoch it holds: a late drop of an earlier assignment
 //! never deletes a later one. An assignment at or below the largest epoch it dropped is ignored.
 //! The report is a heartbeat: it repeats every poll until Control has it.
-use super::{Phase, RangeInfo, Voter, Worker, convert, refused};
+use super::{
+    Phase, RangeInfo, Voter, Worker, convert, refused,
+    rpc::{RequestBatch, range_too_large, record_batch_refusal, request_batches},
+};
 use crate::oltp_replication::{
     search_rpc::{
-        CloseInterest, ColumnState, MAX_REPORT_RANGES, RangeReport, RoutesReply, RoutesRequest,
-        SearchReport,
+        CloseInterest, ColumnState, MAX_REPORT_RANGES, MethodName, RangeReport, RoutesReply,
+        RoutesRequest, SearchMethod, SearchReport,
     },
     types::{AppliedPosition, Text},
 };
@@ -336,7 +339,7 @@ impl Worker {
     async fn send_interest(&self) {
         let now = nabedra_rt::time::unix_ms();
         let mut asks: BTreeMap<
-            (Uuid, u64),
+            (Uuid, u64, Uuid),
             (crate::oltp_runtime::search::ports::VoterAddr, CloseInterest),
         > = BTreeMap::new();
         {
@@ -350,7 +353,8 @@ impl Worker {
                         continue;
                     };
                     r.interest_sent = now;
-                    let ask = asks.entry((*table, leader.node_id)).or_insert_with(|| {
+                    let key = (*table, leader.node_id, leader.worker.worker_id);
+                    let ask = asks.entry(key).or_insert_with(|| {
                         (
                             leader,
                             CloseInterest {
@@ -365,8 +369,44 @@ impl Worker {
                 }
             }
         }
-        for (_, (leader, ask)) in asks {
-            let _ = self.ports.leader.close_interest(&leader, ask).await;
+        for (mut leader, mut ask) in asks.into_values() {
+            let ranges = std::mem::take(&mut ask.ranges);
+            let empty = SearchMethod::Close(ask.clone());
+            let mut pending = request_batches(&ranges, empty, false);
+            pending.reverse();
+            while let Some(batch) = pending.pop() {
+                leader.group = batch.ranges[0].0.clone();
+                let reply = if batch.fits {
+                    let req = CloseInterest {
+                        ranges: batch.ranges.to_vec(),
+                        ..ask
+                    };
+                    self.ports.leader.close_interest(&leader, req).await
+                } else {
+                    Err(range_too_large())
+                };
+                if let Err(error) = reply {
+                    record_batch_refusal(
+                        &self.close_refused_batches,
+                        MethodName::Close,
+                        &leader,
+                        ask.table_id,
+                        batch.ranges.len(),
+                        &error,
+                    );
+                    if batch.ranges.len() > 1 {
+                        let (left, right) = batch.ranges.split_at(batch.ranges.len().div_ceil(2));
+                        pending.push(RequestBatch {
+                            ranges: right,
+                            fits: true,
+                        });
+                        pending.push(RequestBatch {
+                            ranges: left,
+                            fits: true,
+                        });
+                    }
+                }
+            }
         }
     }
 

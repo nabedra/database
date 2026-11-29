@@ -45,6 +45,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod barrier;
+pub use barrier::MAX_RANGES as MAX_LEADER_RANGES;
 mod embed;
 mod feed;
 mod routes;

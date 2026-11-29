@@ -23,7 +23,7 @@ use std::time::Duration;
 /// leadership with ReadIndex. Flip once the lead forwards the reviewed SHA.
 pub(crate) const LEASE_WITH_MARGIN: bool = false;
 /// Ranges per barrier or interest call.
-pub(crate) const MAX_RANGES: usize = 256;
+pub const MAX_RANGES: usize = 256;
 /// Column incarnations per range.
 pub(crate) const MAX_COLUMNS: usize = 64;
 const MAX_BODY_BYTES: u32 = 16 << 10;
