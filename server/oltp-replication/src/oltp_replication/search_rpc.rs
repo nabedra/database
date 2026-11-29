@@ -46,7 +46,7 @@ use uuid::Uuid;
 
 mod barrier;
 pub use barrier::MAX_RANGES as MAX_LEADER_RANGES;
-mod embed;
+pub mod embed;
 mod feed;
 pub(crate) mod routes;
 #[cfg(test)]
@@ -757,6 +757,7 @@ pub struct LeasedItem {
     pub source_version: CommitTs,
     pub id: CommitTs,
     pub attempt: u32,
+    pub generation: u32,
     pub text: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -775,6 +776,7 @@ pub enum SetReply {
     Set { commit_ts: CommitTs },
     AlreadySet,
     Obsolete,
+    InvalidBinding { reason: Text<256> },
     NotLeader { hint: Option<u64> },
     Retry,
 }
@@ -788,6 +790,8 @@ pub struct FailRequest {
     pub source_version: CommitTs,
     pub id: CommitTs,
     pub attempt: u32,
+    pub generation: u32,
+    pub terminal: bool,
     pub reason: Text<256>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -806,6 +810,7 @@ pub struct RequeueRequest {
     pub column: ColumnId,
     pub source_version: CommitTs,
     pub id: CommitTs,
+    pub generation: u32,
 }
 /// Contract addition: the reply of `Requeue`, as `SearchReply::Requeued`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

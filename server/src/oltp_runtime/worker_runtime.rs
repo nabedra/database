@@ -180,6 +180,11 @@ impl WorkerRuntime {
             execution.max_workers_per_request,
         )?;
         planner.set_search_readiness(Arc::new(search_publish::ControlReadiness(services.control_client.clone())))?;
+        planner.set_embed_models(Arc::new(crate::oltp_replication::search_rpc::embed::ModelRegistry {
+            local: Some(services.control.clone()),
+            remote: services.control_client.clone(),
+            resources: services.shared.clone(),
+        }))?;
         let transactions = TransactionCoordinator::new(
             services.shared.clone(),
             services.status.clone(),

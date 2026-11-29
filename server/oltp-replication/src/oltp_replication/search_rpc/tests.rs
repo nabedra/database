@@ -319,6 +319,8 @@ fn methods() -> Vec<SearchMethod> {
             source_version: ts(4),
             id: ts(5),
             attempt: 2,
+            generation: 0,
+            terminal: false,
             reason: text("429"),
         }),
         SearchMethod::Requeue(RequeueRequest {
@@ -327,6 +329,7 @@ fn methods() -> Vec<SearchMethod> {
             column: 1,
             source_version: ts(4),
             id: ts(5),
+            generation: 0,
         }),
     ]
 }
@@ -645,6 +648,7 @@ fn vs00_embed_types_round_trip_and_refuse_unknown_fields() {
                 model: text("m"),
                 source_version: ts(4),
                 id: ts(5),
+                generation: 0,
                 attempt: 0,
                 text: "hello".into(),
             }],
@@ -959,16 +963,16 @@ fn prologue(method: MethodName, version: u16) -> Vec<u8> {
         version,
         method,
         body_bytes: 2,
-        vector_bytes: 0,
+        vector_bytes: if method == MethodName::EmbedSet { 4 } else { 0 },
     })
     .unwrap()
 }
 
 /// The endpoints S binds refuse a caller the matrix does not list with
 /// `Unauthorized`, a bad version with `ValidationError`, and answer every
-/// permitted call `UnsupportedOperation` until its owner serves it.
+/// permitted call only once its owner serves it.
 #[tokio::test]
-async fn vs11_bound_endpoints_check_lane_and_role_then_answer_unsupported() {
+async fn vs11_bound_endpoints_check_lane_and_role_before_planning() {
     for method in MethodName::ALL {
         let group = home(method);
         let purpose = method.purpose();
@@ -980,8 +984,15 @@ async fn vs11_bound_endpoints_check_lane_and_role_then_answer_unsupported() {
                 .await
                 .err()
                 .map(|error| error.code);
-            // F serves `Barrier` and `Close`: preflight plans them.
-            let served = matches!(method, MethodName::Barrier | MethodName::Close);
+            let served = matches!(
+                method,
+                MethodName::Barrier
+                    | MethodName::Close
+                    | MethodName::EmbedLease
+                    | MethodName::EmbedSet
+                    | MethodName::EmbedFail
+                    | MethodName::Requeue
+            );
             let want = match (listed(name, method), served) {
                 (true, true) => None,
                 (true, false) => Some(ErrorCode::UnsupportedOperation),

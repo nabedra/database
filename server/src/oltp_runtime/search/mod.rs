@@ -11,10 +11,10 @@ mod collector;
 pub(super) mod connection;
 pub(crate) use closer::{LeaderPorts, LeaderStatus};
 pub(crate) use collector::stats as collection_stats;
-mod embed_leader;
+pub(crate) mod embed_leader;
 pub mod embedder;
 pub(crate) mod ports;
-mod query_embed;
+pub(crate) mod query_embed;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod worker;
@@ -30,8 +30,8 @@ pub(crate) const NOT_BUILT: &str = "this search command is not built yet";
 pub async fn run(command: SearchCommand) -> Result<(), &'static str> {
     match command {
         SearchCommand::Worker(options) => worker::run(options).await,
-        SearchCommand::Embedder(options) => embedder::run(options).await,
-        SearchCommand::RetryEmbeddings(options) => embedder::retry(options).await,
+        SearchCommand::Embedder(options) => embedder::run_command(options).await,
+        SearchCommand::RetryEmbeddings(options) => embedder::retry_command(options).await,
         SearchCommand::Status(options) => admin::status(options).await,
         SearchCommand::Enroll(options) => admin::enroll(options).await,
         SearchCommand::Assign(options) => admin::assign(options).await,

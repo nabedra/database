@@ -162,6 +162,11 @@ impl ScopedWorker {
             services.resolver.clone(),
             max_workers_per_request,
         )?;
+        planner.set_embed_models(Arc::new(crate::oltp_replication::search_rpc::embed::ModelRegistry {
+            local: None,
+            remote: services.control.clone(),
+            resources: shared.clone(),
+        }))?;
         let transactions = TransactionCoordinator::new(
             shared,
             services.status.clone(),

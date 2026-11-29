@@ -1,0 +1,14 @@
+id = "VEC-BUG-embed-wait-failed-keys"
+title = "SDK embedding waits treated failed keys as completed"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G12"]
+scenarios = ["VS13", "VS18"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "orm/python/tests/test_batches.py::BatchTests::test_vs13_wait_reports_failed_keys_separately_from_done_across_pages"
+seed = "unknown"
+why_not_caught = "The two SDKs agreed with each other and explicitly expected a failed key to act like a done key."
+invariant_added = "Wait errors in both SDKs report the applied count and the disjoint failed and done embedding keys."
+fix_commits = ["58dc8cc544c25eb4a9326d4e7804f283ac601250"]
+revert_patch_ok = true

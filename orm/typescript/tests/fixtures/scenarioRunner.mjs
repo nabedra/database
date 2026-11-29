@@ -153,6 +153,8 @@ function describeError(error) {
   if (known) Object.assign(summary, { code: error.code, outcome: error.outcome, status: error.statusCode ?? null })
   if (error instanceof BatchError) {
     summary.applied = error.applied
+    summary.failed_embedding_keys = error.failedEmbeddingKeys.map(keyText)
+    summary.done_embedding_keys = error.doneEmbeddingKeys.map(keyText)
     summary.outcomes = error.outcomes.map(({ key, outcome, error: cause }) =>
       [keyText(key), outcome, cause && cause.constructor.name, cause && cause.outcome])
     summary.cause = error.cause ? error.cause.constructor.name : null
@@ -263,8 +265,8 @@ export function problems(scenario, run) {
     if (texts.some((text) => text.includes(needle))) found.push(`a request contains ${needle}`)
   }
   if (error?.type === "BatchError") {
-    for (const field of ["applied", "outcome"]) {
-      if (expect[field] !== undefined && error[field] !== expect[field]) {
+    for (const field of ["applied", "outcome", "failed_embedding_keys", "done_embedding_keys"]) {
+      if (expect[field] !== undefined && !same(error[field], expect[field])) {
         found.push(`${field} ${error[field]}, expected ${expect[field]}`)
       }
     }

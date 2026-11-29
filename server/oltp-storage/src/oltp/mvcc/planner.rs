@@ -140,6 +140,7 @@ pub struct NativePlanner {
     query_scheduler: QueryScheduler,
     direct: direct_fence::DirectProbeSlot,
     search: search_ddl::SearchSlot,
+    embed_models: search_ddl::EmbedModelSlot,
 }
 /// Retain only one charged route page and its selected participant during a
 /// mutation plan. The cache cannot outlive or be reused with another pin.
@@ -171,6 +172,7 @@ impl NativePlanner {
             query_scheduler,
             direct: Default::default(),
             search: Default::default(),
+            embed_models: Default::default(),
         })
     }
     pub(crate) fn with_scoped_execution(
@@ -189,6 +191,7 @@ impl NativePlanner {
             query_scheduler: self.query_scheduler.clone(),
             direct: self.direct.clone(),
             search: self.search.clone(),
+            embed_models: self.embed_models.clone(),
         })
     }
 
@@ -683,6 +686,7 @@ impl NativePlanner {
             search: payload.search,
         };
         descriptor.validate()?;
+        self.validate_embed_dimensions(&descriptor, None).await?;
         let guard = self
             .guard(pin, txn, request, id, None, 1, GuardMode::Exclusive)
             .await?;

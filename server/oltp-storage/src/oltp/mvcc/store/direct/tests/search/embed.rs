@@ -9,6 +9,7 @@ fn record(source: u64, id: u64, attempts: u32, limit: u32) -> EmbedRecord {
     EmbedRecord {
         source_version: ts(source),
         id: ts(id),
+        generation: 0,
         attempts,
         limit,
         failed: None,
@@ -207,6 +208,7 @@ async fn vs13_an_attempt_counts_once_and_requeue_goes_on() {
         column: EMBEDDED,
         source_version: ts(10),
         id: ts(id),
+        generation: 0,
     };
     let (wrong, right) = (requeue(9), requeue(10));
     let submit = ParticipantCommand::RequeueEmbedding;
@@ -505,6 +507,8 @@ async fn vs12_vs13_random_histories_follow_the_embed_apply_spec() {
                         source_version: ts(task.source),
                         id: ts(task.id),
                         attempt: task.attempts,
+                        generation: 0,
+                        terminal: false,
                         reason: Text::try_from("no").unwrap(),
                     };
                     let reply = search_reply(s.f.submit(ParticipantCommand::EmbedFailed(failed)).await);
@@ -547,6 +551,8 @@ async fn vs12_vs13_random_histories_follow_the_embed_apply_spec() {
                                 source_version: ts(source),
                                 id: ts(id),
                                 attempt: record.attempts,
+                                generation: 0,
+                                terminal: false,
                                 reason: Text::try_from("no").unwrap(),
                             };
                             let reply = s.f.submit(ParticipantCommand::EmbedFailed(failed)).await;
@@ -565,6 +571,7 @@ async fn vs12_vs13_random_histories_follow_the_embed_apply_spec() {
                         column: m.column,
                         source_version: record.source_version,
                         id: record.id,
+                        generation: 0,
                     };
                     s.f.submit(ParticipantCommand::RequeueEmbedding(requeue)).await;
                     record.failed = None;
@@ -596,4 +603,61 @@ async fn vs12_vs13_random_histories_follow_the_embed_apply_spec() {
         }
     }
     assert!(sets > 30 && failures > 2 && replies.len() == 7, "{replies:?}");
+}
+
+#[tokio::test]
+async fn vs13_terminal_failure_requeues_without_charging_an_attempt_or_replaying() {
+    let mut s = S::new().await;
+    put(&mut s, 1, None, 10, "a").await;
+    let failure = ParticipantCommand::EmbedFailed(EmbedFailed {
+        authority: s.f.authority,
+        table_id: s.f.table,
+        primary_key: Key::Int64(1),
+        column: EMBEDDED,
+        source_version: ts(10),
+        id: ts(10),
+        attempt: 0,
+        generation: 0,
+        terminal: true,
+        reason: Text::try_from("embedding model is missing").unwrap(),
+    });
+    assert_eq!(
+        search_reply(s.f.submit(failure.clone()).await),
+        SearchReply::EmbedFailed { attempts: 0 }
+    );
+    assert_eq!(s.get(1).await.records[&EMBEDDED].failed.as_ref().unwrap().as_str(),
+               "embedding model is missing");
+    let requeue = ParticipantCommand::RequeueEmbedding(RequeueEmbedding {
+        authority: s.f.authority,
+        table_id: s.f.table,
+        primary_key: Key::Int64(1),
+        column: EMBEDDED,
+        source_version: ts(10),
+        id: ts(10),
+        generation: 0,
+    });
+    assert_eq!(
+        search_reply(s.f.submit(requeue).await),
+        SearchReply::Requeued { attempts: 0, limit: EMBED_ATTEMPTS }
+    );
+    assert_eq!(search_reply(s.f.submit(failure).await), SearchReply::Unmatched);
+    assert_eq!(s.embed(s.set_vector(1, 10, 10, 20)).await, SearchReply::Set { commit_ts: ts(20) });
+}
+
+#[test]
+fn vs13_logged_provider_failures_keep_their_original_encoding() {
+    let command = serde_json::json!({
+        "authority": {"run_id": Uuid::from_u128(1), "owner_term": 1},
+        "table_id": Uuid::from_u128(2),
+        "primary_key": Key::Int64(3),
+        "column": EMBEDDED,
+        "source_version": ts(10),
+        "id": ts(10),
+        "attempt": 2,
+        "reason": "refused"
+    });
+    let failure: EmbedFailed = serde_json::from_value(command.clone()).unwrap();
+    assert!(!failure.terminal);
+    assert_eq!(failure.generation, 0);
+    assert_eq!(serde_json::to_value(failure).unwrap(), command);
 }

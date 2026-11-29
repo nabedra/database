@@ -445,20 +445,25 @@ add("an invalid key in the second chunk of deletes", "docs",
 
 
 # --- waiting for embeddings -------------------------------------------------------------------------------------
-def status(pending, failed=0, state="ready"):
-    return {"data": '{"columns":{"emb":{"state":"%s","lag_ms":0,"pending_embeddings":%d,"failed_embeddings":%d,'
-                    '"recall":0.5}}}' % (state, pending, failed)}
+def status(pending=(), failed=()):
+    return {"data": json.dumps({"keys": [{"pending": list(pending), "failed": list(failed)}]}, separators=(",", ":"))}
 
 
 chunk_row = {"id": "a", "body": "text", "note": "n", "year": I(1), "sp": {"$sparse": []}, "mu": [], "tags": []}
 waiting = {"method": "upsert_many", "args": [[chunk_row]], "options": {"wait_for_embedding": True}}
-add("wait until nothing is pending", "chunks", waiting, [applied(1), status(2), status(1), status(0)],
+add("wait until nothing is pending", "chunks", waiting, [applied(1), status(["emb"]), status(["emb"]), status()],
     type="ok", requests=4, result_count=1)
-add("wait ends on failed embeddings", "chunks", waiting, [applied(1), status(0, failed=3, state="failed")],
-    type="ok", requests=2, result_count=1)
-add("wait with a missing column", "chunks", waiting,
-    [applied(1), {"data": '{"columns":{}}'}], type="BatchError", applied=1, outcome="applied", outcomes=[])
-add("wait that never ends", "chunks", waiting, [applied(1), status(1)], type="BatchError", applied=1,
+add("wait ends on failed embeddings", "chunks", {**waiting, "args": [[chunk_row, {**chunk_row, "id": "b"}]]},
+    [applied(2), {"data": '{"keys":[{"pending":[],"failed":["emb"]},{"pending":[],"failed":[]}]}'}],
+    type="BatchError", applied=2, outcome="applied", outcomes=[], requests=2,
+    failed_embedding_keys=["a"], done_embedding_keys=["b"])
+add("wait with a missing key status", "chunks", waiting,
+    [applied(1), {"data": '{"keys":[]}'}], type="BatchError", applied=1, outcome="applied", outcomes=[])
+add("wait with an unrelated column", "chunks", waiting, [applied(1), status(["other"])],
+    type="BatchError", applied=1, outcome="applied", outcomes=[], requests=2)
+add("wait with contradictory column status", "chunks", waiting, [applied(1), status(["emb"], ["emb"])],
+    type="BatchError", applied=1, outcome="applied", outcomes=[], requests=2)
+add("wait that never ends", "chunks", waiting, [applied(1), status(["emb"])], type="BatchError", applied=1,
     outcome="applied", outcomes=[])
 add("wait with a failing status request", "chunks", waiting, [applied(1), {"status": 500}], type="BatchError",
     applied=1, outcome="applied", requests=2)
@@ -472,7 +477,7 @@ add("wait that is not a bool", "chunks", {**waiting, "options": {"wait_for_embed
     type="ValidationError", requests=0)
 add("wait after a rejected row does not poll", "chunks", {**waiting, "args": [[chunk_row, {**chunk_row, "id": "b"}]]},
     [{"data": '{"outcomes":[{"o":"applied"},{"o":"not_applied","error":{"code":"conflict","message":"m",'
-              '"outcome":"not_applied"}}]}'}, status(0)], type="BatchError", applied=1, requests=1)
+              '"outcome":"not_applied"}}]}'}, status()], type="BatchError", applied=1, requests=1)
 add("an embedded column in a row", "chunks", {"method": "upsert_many", "args": [[{**chunk_row, "emb": V(1, 2, 3)}]]},
     [applied(1)], type="ValidationError", requests=0)
 add("an embedded column set to null in a row", "chunks",

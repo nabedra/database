@@ -167,6 +167,8 @@ def describe_error(error):
         summary.update(code=error.code, outcome=error.outcome, status=error.status_code)
     if isinstance(error, BatchError):
         summary["applied"] = error.applied
+        summary["failed_embedding_keys"] = [key_text(key) for key in error.failed_embedding_keys]
+        summary["done_embedding_keys"] = [key_text(key) for key in error.done_embedding_keys]
         summary["outcomes"] = [[key_text(row["key"]), row["outcome"], row["error"] and type(row["error"]).__name__,
                                 row["error"] and row["error"].outcome] for row in error.outcomes]
         summary["cause"] = type(error.__cause__).__name__ if error.__cause__ else None
@@ -260,7 +262,7 @@ def problems(scenario, run):
         if any(needle in text for text in texts):
             found.append(f"a request contains {needle}")
     if error and error["type"] == "BatchError":
-        for field in ("applied", "outcome"):
+        for field in ("applied", "outcome", "failed_embedding_keys", "done_embedding_keys"):
             if field in expect and error[field] != expect[field]:
                 found.append(f"{field} {error[field]!r}, expected {expect[field]!r}")
         names = [row[1] for row in error["outcomes"]]

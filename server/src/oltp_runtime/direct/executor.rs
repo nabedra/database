@@ -1,5 +1,8 @@
 //! The leader executor: steps 1-6 of plan section 6, `table.get`,
 //! `DirectForward` and dedup expiry. See the module doc in `mod.rs`.
+#[path = "search_commit.rs"]
+mod search_commit;
+
 use super::{
     admission::{Admitted, DirectAdmission},
     batcher::{Batchers, Committed, Seat},
@@ -205,6 +208,7 @@ impl DirectExecutor {
     pub(crate) fn install(self: &Arc<Self>) {
         let service: Arc<dyn DirectService> = self.clone();
         crate::oltp_replication::service_rpc::direct::install(&self.resources, &service);
+        crate::oltp_runtime::search::embed_leader::install(self, &self.resources);
     }
 
     /// The `direct` section of `/v1/runtime/stats`.

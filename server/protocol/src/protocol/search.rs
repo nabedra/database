@@ -1449,6 +1449,56 @@ impl RankManyPayload {
     }
 }
 
+/// Point statuses for the keys of one committed SDK call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingStatusPayload {
+    pub table_id: Uuid,
+    #[serde(deserialize_with = "embedding_status_keys")]
+    pub keys: Vec<Key>,
+    #[serde(deserialize_with = "embedding_status_columns")]
+    pub columns: Vec<String>,
+}
+
+fn embedding_status_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Key>, D::Error> {
+    bounded_list(d, 128, false)
+}
+
+fn embedding_status_columns<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    bounded_list(d, MAX_SEARCH_COLUMNS, false)
+}
+
+impl EmbeddingStatusPayload {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.keys.is_empty()
+            || self.keys.len() > 128
+            || self.columns.is_empty()
+            || self.columns.len() > MAX_SEARCH_COLUMNS
+        {
+            return Err(invalid(
+                "embedding status requires 1 to 128 keys and 1 to 8 columns",
+            ));
+        }
+        self.columns
+            .iter()
+            .try_for_each(|column| validate_identifier(column))
+    }
+
+    pub fn validate_for(&self, table: &TableDescriptor) -> Result<(), ProtocolError> {
+        for key in &self.keys {
+            key.validate(table.schema[&table.key])?;
+        }
+        if self
+            .columns
+            .iter()
+            .any(|column| !table.search.embed.contains_key(column))
+        {
+            return Err(invalid("embedding status column is not embedded"));
+        }
+        Ok(())
+    }
+}
+
 impl Operation {
     /// Refuses what this build decodes but does not serve yet, and a table
     /// that needs `data.vector.v1` while the cluster has not enabled it.
@@ -1459,6 +1509,8 @@ impl Operation {
             Self::AddFullText(_) => served::ADD_FULL_TEXT,
             Self::DropFullText(_) => served::DROP_FULL_TEXT,
             Self::SearchStatus(_) => served::SEARCH_STATUS,
+            Self::EmbeddingStatus(_) if !vector => return Err(search_disabled()),
+            Self::EmbeddingStatus(_) => served::EMBEDDING_STATUS,
             Self::Rank(_) => served::RANK,
             Self::RankMany(_) => served::RANK_MANY,
             Self::Create(p) if !vector && uses_search(&p.schema, &p.search) => {
@@ -1474,7 +1526,10 @@ impl Operation {
     /// As `check_served`, for the queued path, which runs the rows of a
     /// `*_many` call one by one.
     pub fn check_queued(&self, vector: bool) -> Result<(), ProtocolError> {
-        if matches!(self, Self::UpsertMany(_) | Self::DeleteMany(_)) {
+        if matches!(
+            self,
+            Self::UpsertMany(_) | Self::DeleteMany(_) | Self::EmbeddingStatus(_)
+        ) {
             return Err(unsupported("the operation needs the direct path"));
         }
         self.check_served(vector)
@@ -1653,6 +1708,7 @@ pub(super) fn decode_operation(
         "table.add_full_text" => Operation::AddFullText(payload(p)?),
         "table.drop_full_text" => Operation::DropFullText(payload(p)?),
         "table.search_status" => Operation::SearchStatus(payload(p)?),
+        "table.embedding_status" => Operation::EmbeddingStatus(payload(p)?),
         "query.rank" => Operation::Rank(payload_ref(p)?),
         "query.rank_many" => Operation::RankMany(payload_ref(p)?),
         _ => return Ok(None),

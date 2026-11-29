@@ -366,6 +366,8 @@ pub enum Operation {
     DropFullText(FullTextPayload),
     #[serde(rename = "table.search_status")]
     SearchStatus(TablePayload),
+    #[serde(rename = "table.embedding_status")]
+    EmbeddingStatus(search::EmbeddingStatusPayload),
     #[serde(rename = "query.rank")]
     Rank(RankPayload),
     #[serde(rename = "query.rank_many")]
@@ -500,6 +502,7 @@ impl Operation {
             Self::AddFullText(_) => "table.add_full_text",
             Self::DropFullText(_) => "table.drop_full_text",
             Self::SearchStatus(_) => "table.search_status",
+            Self::EmbeddingStatus(_) => "table.embedding_status",
             Self::Rank(_) => "query.rank",
             Self::RankMany(_) => "query.rank_many",
         }
@@ -522,6 +525,7 @@ impl Operation {
             | Self::AddFullText(_)
             | Self::DropFullText(_) => true,
             Self::SearchStatus(_)
+            | Self::EmbeddingStatus(_)
             | Self::Rank(_)
             | Self::RankMany(_)
             | Self::Describe(_)
@@ -545,6 +549,7 @@ impl Operation {
                 Err(limit("batch exceeds 10000 rows"))
             }
             Self::DeleteMany(p) => p.validate(),
+            Self::EmbeddingStatus(p) => p.validate(),
             Self::AddColumn(p) => p.validate(),
             Self::DropColumn(p) => validate_identifier(&p.name),
             Self::AddFullText(p) => p.validate(),
@@ -565,6 +570,7 @@ impl Operation {
             Self::Insert(p) | Self::Upsert(p) => p.table_id,
             Self::InsertMany(p) | Self::UpsertMany(p) => p.table_id,
             Self::DeleteMany(p) => p.table_id,
+            Self::EmbeddingStatus(p) => p.table_id,
             Self::AddColumn(p) => p.table_id,
             Self::DropColumn(p) => p.table_id,
             Self::AddFullText(p) => p.table_id,
@@ -600,6 +606,7 @@ impl Operation {
                 .iter()
                 .try_for_each(|key| key.validate(table.schema[&table.key])),
             Self::AddColumn(p) => p.validate_for(table),
+            Self::EmbeddingStatus(p) => p.validate_for(table),
             Self::DropColumn(p) => p.validate_for(table),
             Self::AddFullText(p) => p.validate_for(table),
             Self::DropFullText(p) => p.validate_for(table),

@@ -26,6 +26,7 @@ from .validation import (
 SearchStatus: TypeAlias = dict[str, str | int | float | None]
 
 _MAX_ROWS = 10_000
+_MAX_EMBEDDING_KEYS = 128
 _MAX_BODY = 8 * 1024 * 1024
 _MAX_ROW = 1024 * 1024
 _DESCRIPTOR_FIELDS = {'id', 'name', 'schema', 'key', 'format'}
@@ -72,6 +73,45 @@ def _status_result(data: object) -> dict[str, SearchStatus]:
                 or not (status['recall'] is None or type(status['recall']) is float)):
             raise ProtocolError('Invalid search status')
     return data['columns']
+
+
+def _embedding_status(data: object, keys: list[Key], columns: tuple[str, ...]) -> tuple[bool, list[Key], list[Key]]:
+    if type(data) is not dict or set(data) != {'keys'} or type(data['keys']) is not list or len(data['keys']) != len(keys):
+        raise ProtocolError('Expected one embedding status for each key')
+    pending = False
+    failed: list[Key] = []
+    done: list[Key] = []
+    for key, status in zip(keys, data['keys']):
+        if (type(status) is not dict or set(status) != {'pending', 'failed'}
+                or type(status['pending']) is not list or type(status['failed']) is not list
+                or len(status['pending']) + len(status['failed']) > len(columns)):
+            raise ProtocolError('Invalid embedding status')
+        reported = status['pending'] + status['failed']
+        if any(type(column) is not str or column not in columns for column in reported) or len(set(reported)) != len(reported):
+            raise ProtocolError('Invalid embedding status')
+        pending |= bool(status['pending'])
+        if status['failed']:
+            failed.append(key)
+        elif not status['pending']:
+            done.append(key)
+    return pending, failed, done
+
+
+def _embedding_pages(table_id: str, keys: Iterable[Key], columns: tuple[str, ...]) -> Iterator[list[Key]]:
+    # Include the whole envelope and both array brackets, just as for write chunks.
+    base = len(_encode({'request_id': '0' * 36, 'operation': 'table.embedding_status',
+                        'payload': {'table_id': table_id, 'keys': [], 'columns': columns}}))
+    page: list[Key] = []
+    size = base
+    for key in keys:
+        encoded = len(_encode(key))
+        if len(page) == _MAX_EMBEDDING_KEYS or page and size + encoded + 1 > _MAX_BODY:
+            yield page
+            page, size = [], base
+        size += encoded + bool(page)
+        page.append(key)
+    if page:
+        yield page
 
 
 def _row_outcome(data: object, key: Key, request_id: str) -> RowOutcome:
@@ -198,21 +238,22 @@ class Table:
         """Write rows in bounded requests and return how many were applied.
 
         Each row is atomic and durable. The call is not atomic across rows. A failure
-        stops the call with BatchError, and nothing is sent again.
+        stops the call with BatchError, and nothing is sent again. With
+        wait_for_embedding, poll these keys after all writes apply until their
+        embeddings finish or fail. A failed or timed-out wait raises BatchError
+        with the applied count and the observed failed and done embedding keys.
         """
         if type(wait_for_embedding) is not bool:
             raise ValidationError('wait_for_embedding must be a bool')
-        if wait_for_embedding and not self._layout.embed:
+        columns = tuple(self._layout.embed) if wait_for_embedding else ()
+        if wait_for_embedding and not columns:
             raise ValidationError('Waiting for embeddings requires an embedded column')
 
         def check(row: Row) -> tuple[Key, object]:
             checked = self._row(row)
             return checked[self.key], checked
 
-        applied = self._write_many('table.upsert_many', 'rows', rows, check)
-        if wait_for_embedding and applied:
-            self._wait_for_embedding(applied)
-        return applied
+        return self._write_many('table.upsert_many', 'rows', rows, check, columns)
 
     def delete_many(self, keys: Iterable[Key]) -> int:
         """Delete keys in bounded requests. A missing key counts as applied."""
@@ -227,8 +268,10 @@ class Table:
         return self._write_many('table.delete_many', 'keys', keys, check)
 
     def _write_many(self, operation: str, field: str, items: Iterable,
-                    check: Callable[[object], tuple[Key, object]]) -> int:
-        chunks = self._chunks(operation, field, items, check)
+                    check: Callable[[object], tuple[Key, object]], embedding_columns: tuple[str, ...] = ()) -> int:
+        # Preserve input order for status requests using the same keys that detect duplicates.
+        seen: dict[Key, None] = {}
+        chunks = self._chunks(operation, field, items, check, seen)
         applied = 0
         while True:
             try:
@@ -239,11 +282,13 @@ class Table:
                 raise BatchError(f'Batch stopped after {applied} applied rows: {error}',
                                  applied=applied, outcome='partial') from error
             if chunk is None:
+                if embedding_columns and applied:
+                    self._wait_for_embedding(applied, seen, embedding_columns)
                 return applied
             applied += self._send_chunk(operation, field, chunk, applied)
 
     def _chunks(self, operation: str, field: str, items: Iterable,
-                check: Callable[[object], tuple[Key, object]]) -> Iterator[dict[Key, object]]:
+                check: Callable[[object], tuple[Key, object]], seen: dict[Key, None]) -> Iterator[dict[Key, object]]:
         # The empty chunk already accounts for both brackets and the entire envelope.
         base = len(_encode({'request_id': '0' * 36, 'operation': operation,
                             'payload': {'table_id': self.id, field: []}}))
@@ -252,13 +297,12 @@ class Table:
         except TypeError:
             raise ValidationError('Rows must be iterable' if field == 'rows' else 'Keys must be iterable') from None
         chunk: dict[Key, object] = {}
-        seen: set[Key] = set()
         size = base
         for item in iterator:
             key, checked = check(item)
             if key in seen:
                 raise ValidationError('A key appears more than once')
-            seen.add(key)
+            seen[key] = None
             encoded = len(_encode(checked))
             if base + encoded > _MAX_BODY:
                 raise LimitExceededError('Encoded request exceeds 8 MiB')
@@ -299,20 +343,48 @@ class Table:
             outcome='unknown' if unknown else 'partial' if applied else 'not_applied',
         ) from (cause or (rejected + unknown)[0]['error'])
 
-    def _wait_for_embedding(self, applied: int) -> None:
-        deadline, pause, cause = time.monotonic() + self._transport._timeout, 0.05, None
-        while (remaining := deadline - time.monotonic()) > 0:
-            try:
-                status = self.search_status()
-            except NabedraError as error:
-                cause = error
-                break
-            if all(column in status and status[column]['pending_embeddings'] == 0 for column in self._layout.embed):
-                return
-            time.sleep(min(pause, remaining))
-            pause = min(pause * 2, 1.0)
-        raise BatchError(f'{applied} rows were applied and their embeddings can still be pending',
-                         applied=applied, outcome='applied') from cause
+    def _wait_for_embedding(self, applied: int, keys: Iterable[Key], columns: tuple[str, ...]) -> None:
+        deadline = time.monotonic() + self._transport._timeout
+        failed: list[Key] = []
+        done: list[Key] = []
+        page_failed: list[Key] = []
+        page_done: list[Key] = []
+
+        def incomplete() -> BatchError:
+            return BatchError(f'{applied} rows were applied and their embeddings can still be pending',
+                              applied=applied, outcome='applied', failed_embedding_keys=failed + page_failed,
+                              done_embedding_keys=done + page_done)
+
+        for page in _embedding_pages(self.id, keys, columns):
+            page_failed, page_done = [], []
+            pause = 0.05
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise incomplete()
+                try:
+                    pending, page_failed, page_done = self._transport.request(
+                        'table.embedding_status', {'table_id': self.id, 'keys': page, 'columns': columns},
+                        decode=lambda data: _embedding_status(data, page, columns), timeout=remaining)
+                except (SearchUnavailableError, StorageError):
+                    pending = True
+                except NabedraError as error:
+                    raise incomplete() from (error if time.monotonic() < deadline else None)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise incomplete()
+                if not pending:
+                    failed.extend(page_failed)
+                    done.extend(page_done)
+                    break
+                time.sleep(min(pause, remaining))
+                if remaining <= pause:
+                    raise incomplete()
+                pause = min(pause * 2, 1.0)
+        if failed:
+            raise BatchError(f'{applied} rows were applied and some embeddings failed',
+                             applied=applied, outcome='applied', failed_embedding_keys=failed,
+                             done_embedding_keys=done)
 
     def add_column(self, name: str, type: Vector | list[Vector], *,
                    embed: Mapping[str, str] | None = None) -> None:

@@ -87,8 +87,13 @@ struct Search {
 impl Search {
     /// A fenced range with `columns` and a leader that knows their ids.
     async fn new(columns: Vec<Column>) -> Self {
+        Self::with_electors(columns, vec![1]).await
+    }
+
+    async fn with_electors(columns: Vec<Column>, electors: Vec<u64>) -> Self {
         let counter: Arc<dyn DirectTimestampSource> = Arc::new(Counter(AtomicU64::new(1_000)));
         let cluster = Cluster::new(Options {
+            electors,
             batch: true,
             timestamps: Some(counter.clone()),
             ..Options::default()
@@ -254,6 +259,7 @@ fn fresh(at: u64) -> EmbedRecord {
     EmbedRecord {
         source_version: CommitTs::new(at).unwrap(),
         id: CommitTs::new(at).unwrap(),
+        generation: 0,
         attempts: 0,
         limit: EMBED_ATTEMPTS,
         failed: None,
@@ -442,4 +448,309 @@ async fn vs18_a_get_of_a_search_row_answers_its_vectors() {
     let got: Value = serde_json::from_str(&search.run("table.get", json!({"key": 1})).await).unwrap();
     assert_eq!(got, row);
     search.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs12_embedding_executor_refuses_expired_source_after_the_new_vector_applies() {
+    use crate::{
+        oltp::mvcc::vector::VectorValue,
+        oltp_replication::search_rpc::embed,
+        oltp_runtime::search::ports::{SetVectorCall, SetVectorProposer},
+    };
+
+    let s = Search::new(vec![dense(1, "embedding", 2, Some("tag"))]).await;
+    let handle = &s.cluster.voters[s.leader].handle;
+    s.executor.install();
+    let epochs = handle.direct_epochs().await.unwrap();
+    let upsert = |text: &str| {
+        json!({
+            "table_id": s.cluster.table, "row": {"id": 1, "value": 5, "tag": text, "score": 0.0}
+        })
+    };
+    assert_eq!(s.run("table.upsert", upsert("first")).await, "null");
+    let first = s.read(1).await.records[&1].source_version;
+    let key = s.cluster.row_key(1);
+    let columns = ["embedding".to_owned()];
+    let status = embed::key_status(handle, epochs.routing_epoch, key.clone(), &columns)
+        .await
+        .unwrap();
+    assert_eq!(status.pending, columns);
+    assert!(status.failed.is_empty());
+    assert_eq!(embed::embed_counts(handle).await.unwrap()[&1].pending, 1);
+
+    assert_eq!(s.run("table.upsert", upsert("second")).await, "null");
+    let second = s.read(1).await.records[&1].source_version;
+    let current = |at, values: &[f32]| SetVectorCall {
+        routing_epoch: epochs.routing_epoch,
+        table_id: s.cluster.table,
+        primary_key: Key::Int64(1),
+        column: 1,
+        source_version: at,
+        value: VectorValue::new(handle.resources(), VectorKind::Dense, &le(values)).unwrap(),
+    };
+    let latest = current(second, &[3.0, 4.0]);
+    let mut stale_route = latest.clone();
+    stale_route.routing_epoch += 1;
+    let index = handle.direct_lease_index().await.unwrap();
+    assert_eq!(
+        s.executor.set_vector(handle, stale_route).await.unwrap(),
+        SearchReply::Rejected(crate::oltp::mvcc::store::Fault::StaleEpoch)
+    );
+    assert_eq!(handle.direct_lease_index().await.unwrap(), index);
+    let outcome = s.executor.set_vector(handle, latest.clone()).await.unwrap();
+    assert!(matches!(outcome, SearchReply::Set { commit_ts } if commit_ts > second));
+    assert_eq!(
+        s.executor.set_vector(handle, latest).await.unwrap(),
+        SearchReply::AlreadySet
+    );
+    assert_eq!(
+        s.executor
+            .set_vector(handle, current(first, &[1.0, 2.0]))
+            .await
+            .unwrap(),
+        SearchReply::Obsolete
+    );
+    let seen = s.read(1).await;
+    assert_eq!(seen.vectors[&1].1, le(&[3.0, 4.0]));
+    assert!(seen.records.is_empty());
+    let status = embed::key_status(handle, epochs.routing_epoch, key, &columns)
+        .await
+        .unwrap();
+    assert!(status.pending.is_empty());
+    assert!(status.failed.is_empty());
+    assert!(embed::embed_counts(handle).await.unwrap().is_empty());
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs12_embedding_executor_rereads_the_row_after_a_conflicting_write() {
+    use crate::{
+        oltp::mvcc::vector::VectorValue,
+        oltp_runtime::search::ports::{SetVectorCall, SetVectorProposer},
+    };
+    use std::sync::Mutex;
+
+    struct TimestampGate {
+        counter: Counter,
+        release: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    impl DirectTimestampSource for TimestampGate {
+        fn allocate_direct(&self, count: u64) -> ConsensusFuture<'_, DirectTimestampRange> {
+            let gate = self.release.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some((started, release)) = gate {
+                    started.send(()).unwrap();
+                    release.await.unwrap();
+                }
+                self.counter.allocate_direct(count).await
+            })
+        }
+    }
+
+    let s = Search::new(vec![dense(1, "embedding", 2, Some("tag"))]).await;
+    let table = s.cluster.table;
+    let voter = &s.cluster.voters[s.leader];
+    let handle = &voter.handle;
+    let epochs = handle.direct_epochs().await.unwrap();
+    assert_eq!(
+        s.run(
+            "table.upsert",
+            json!({
+                "table_id": table, "row": {"id": 1, "value": 5, "tag": "same text", "score": 0.0}
+            })
+        )
+        .await,
+        "null"
+    );
+    let source_version = s.read(1).await.records[&1].source_version;
+
+    let (started, first_read) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let timestamps = Arc::new(TimestampGate {
+        counter: Counter(AtomicU64::new(2_000)),
+        release: Mutex::new(Some((started, release))),
+    });
+    let embedding = DirectExecutor::new(
+        voter.shared.clone(),
+        DirectConfig::default(),
+        Arc::new(VectorGate),
+        s.cluster.schema.clone(),
+        DirectTimestampClient::new(None, timestamps),
+    );
+    let set = SetVectorCall {
+        routing_epoch: epochs.routing_epoch,
+        table_id: table,
+        primary_key: Key::Int64(1),
+        column: 1,
+        source_version,
+        value: VectorValue::new(handle.resources(), VectorKind::Dense, &le(&[1.0, 2.0])).unwrap(),
+    };
+    let write = async {
+        nabedra_rt::time::timeout(Duration::from_secs(5), first_read)
+            .await
+            .unwrap()
+            .unwrap();
+        // Queued writes don't take the direct executor's latch. A second
+        // executor models that interleaving without changing the row's text.
+        assert_eq!(
+            s.run(
+                "table.update",
+                json!({
+                    "table_id": table, "key": 1, "values": {"value": 6}
+                })
+            )
+            .await,
+            "true"
+        );
+        let seen = s.read(1).await;
+        assert_eq!(seen.records[&1].source_version, source_version);
+        resume.send(()).unwrap();
+    };
+    let (answer, ()) = tokio::join!(embedding.set_vector(handle, set), write);
+    assert_eq!(
+        answer.unwrap(),
+        SearchReply::Set {
+            commit_ts: CommitTs::new(2_001).unwrap()
+        }
+    );
+    let seen = s.read(1).await;
+    assert_eq!(seen.value.unwrap()["value"], 6);
+    assert_eq!(seen.vectors[&1].1, le(&[1.0, 2.0]));
+    assert!(seen.records.is_empty());
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs12_embedding_set_after_election_fences_the_old_source_and_replays_the_current_one() {
+    use crate::{
+        oltp::mvcc::vector::VectorValue,
+        oltp_runtime::search::ports::{SetVectorCall, SetVectorProposer},
+    };
+
+    struct RefuseFirstBarrier {
+        inner: Arc<RaftConsensus<DataConfig, ParticipantMachine>>,
+        refuse: AtomicBool,
+    }
+
+    impl Consensus<ParticipantCommand, ParticipantReply> for RefuseFirstBarrier {
+        fn propose(
+            &self,
+            command: OwnedCommand<ParticipantCommand>,
+        ) -> ConsensusFuture<'_, Applied<ParticipantReply>> {
+            self.inner.propose(command)
+        }
+
+        fn ensure_linearizable(&self) -> ConsensusFuture<'_, ReadBarrier> {
+            if self.refuse.swap(false, Ordering::Relaxed) {
+                Box::pin(async { Err(barrier_failure()) })
+            } else {
+                self.inner.ensure_linearizable_lease()
+            }
+        }
+    }
+
+    fn barrier_failure() -> ProtocolError {
+        ProtocolError::new(
+            ErrorCode::StorageUnavailable,
+            "test lost the Set read barrier",
+            Outcome::NotApplied,
+        )
+    }
+
+    let mut s =
+        Search::with_electors(vec![dense(1, "embedding", 2, Some("tag"))], vec![1, 2, 3]).await;
+    let old = s.leader;
+    let table = s.cluster.table;
+    let mut old_sources = Vec::new();
+    for id in [1, 2] {
+        assert_eq!(
+            s.run(
+                "table.upsert",
+                json!({"row": {"id": id, "value": 5, "tag": "original", "score": 0.0}}),
+            )
+            .await,
+            "null",
+        );
+        old_sources.push(s.read(id).await.records[&1].source_version);
+    }
+    let old_token = s.cluster.clock(old).leader_token().unwrap();
+    s.cluster.converge(old).await;
+    s.cluster.stop(old).await;
+
+    let leader = s.cluster.leader().await;
+    assert_ne!(leader, old);
+    s.cluster.serving(leader).await;
+    assert_ne!(s.cluster.clock(leader).leader_token().unwrap(), old_token);
+    s.leader = leader;
+    let voter = &s.cluster.voters[leader];
+    s.executor = DirectExecutor::new(
+        voter.shared.clone(),
+        DirectConfig::default(),
+        Arc::new(VectorGate),
+        s.cluster.schema.clone(),
+        DirectTimestampClient::new(None, Arc::new(Counter(AtomicU64::new(2_000)))),
+    );
+
+    // The first row changes under the new leader before the old provider
+    // result arrives. The second row's source is still the one leased.
+    assert_eq!(
+        s.run(
+            "table.update",
+            json!({"key": 1, "values": {"tag": "changed"}})
+        )
+        .await,
+        "true",
+    );
+    let handle = &s.cluster.voters[leader].handle;
+    let epochs = handle.direct_epochs().await.unwrap();
+    let make_set = |id: i64, source_version, values: &[f32]| SetVectorCall {
+        routing_epoch: epochs.routing_epoch,
+        table_id: table,
+        primary_key: Key::Int64(id),
+        column: 1,
+        source_version,
+        value: VectorValue::new(handle.resources(), VectorKind::Dense, &le(values)).unwrap(),
+    };
+    let before = s.read(1).await;
+    assert_ne!(before.records[&1].source_version, old_sources[0]);
+    assert_eq!(
+        s.executor
+            .set_vector(handle, make_set(1, old_sources[0], &[1.0, 2.0]))
+            .await
+            .unwrap(),
+        SearchReply::Obsolete,
+    );
+    assert_eq!(s.read(1).await, before);
+
+    let set = make_set(2, old_sources[1], &[3.0, 4.0]);
+    let voter = &s.cluster.voters[leader];
+    let guarded = ParticipantHandle::new(
+        ParticipantMachine::new(voter.store.clone()).unwrap(),
+        Arc::new(RefuseFirstBarrier {
+            inner: voter.consensus.clone(),
+            refuse: AtomicBool::new(true),
+        }),
+    );
+    let before = s.read(2).await;
+    assert_eq!(
+        s.executor.set_vector(&guarded, set.clone()).await,
+        Err(barrier_failure()),
+    );
+    assert_eq!(s.read(2).await, before);
+
+    let SearchReply::Set { commit_ts } =
+        s.executor.set_vector(&guarded, set.clone()).await.unwrap()
+    else {
+        panic!("the source that survived the election should accept its vector");
+    };
+    assert_eq!(
+        s.executor.set_vector(&guarded, set).await.unwrap(),
+        SearchReply::AlreadySet
+    );
+    let after = s.read(2).await;
+    assert_eq!(after.version, commit_ts.get());
+    assert_eq!(after.vectors[&1], (commit_ts.get(), le(&[3.0, 4.0])));
+    assert!(after.records.is_empty());
+    s.shutdown().await;
 }

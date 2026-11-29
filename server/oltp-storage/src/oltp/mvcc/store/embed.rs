@@ -30,10 +30,17 @@ pub struct EmbedRecord {
     pub id: CommitTs,
     pub attempts: u32,
     pub limit: u32,
-    /// Set on a failure record: why the last attempt failed.
+    /// Fences reports that predate a requeue of a terminal failure.
+    #[serde(default, skip_serializing_if = "zero")]
+    pub generation: u32,
+    /// Set on a failure record with the reason it needs operator attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Text<256>>,
 }
+fn zero(value: &u32) -> bool {
+    *value == 0
+}
+
 impl EmbedRecord {
     pub(super) fn fresh(commit_ts: CommitTs) -> Self {
         Self::derived(commit_ts, commit_ts)
@@ -46,6 +53,7 @@ impl EmbedRecord {
             id,
             attempts: 0,
             limit: EMBED_ATTEMPTS,
+            generation: 0,
             failed: None,
         }
     }
@@ -134,8 +142,8 @@ pub struct SetVector {
     pub commit_ts: CommitTs,
     pub value: VectorValue,
 }
-/// One provider attempt failed. It counts once, and only for the record, source
-/// version and attempt it was made for.
+/// Report a refused provider attempt or a terminal binding failure against
+/// the leased record. Terminal failures leave the provider attempt count alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbedFailed {
@@ -147,6 +155,10 @@ pub struct EmbedFailed {
     pub id: CommitTs,
     /// Attempts the record counted when it was leased.
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub generation: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
     pub reason: Text<256>,
 }
 /// An operator lets a failed record try again. The attempt number goes on, so a
@@ -160,6 +172,8 @@ pub struct RequeueEmbedding {
     pub column: ColumnId,
     pub source_version: CommitTs,
     pub id: CommitTs,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub generation: u32,
 }
 
 pub(super) fn set_vector(
@@ -263,15 +277,19 @@ pub(super) fn failed(
             && record.source_version == command.source_version
             && record.id == command.id
             && record.attempts == command.attempt
+            && record.generation == command.generation
     });
     let Some(mut record) = record else {
         return search::reply(tx, SearchReply::Unmatched);
     };
-    let Some(attempts) = record.attempts.checked_add(1) else {
-        return search::rejected(tx, Fault::ResourceLimit);
-    };
-    record.attempts = attempts;
-    let reply = if attempts >= record.limit {
+    if !command.terminal {
+        let Some(attempts) = record.attempts.checked_add(1) else {
+            return search::rejected(tx, Fault::ResourceLimit);
+        };
+        record.attempts = attempts;
+    }
+    let attempts = record.attempts;
+    let reply = if command.terminal || attempts >= record.limit {
         record.failed = Some(command.reason.clone());
         SearchReply::EmbedFailed { attempts }
     } else {
@@ -302,6 +320,7 @@ pub(super) fn requeue(
         record.failed.is_some()
             && record.source_version == command.source_version
             && record.id == command.id
+            && record.generation == command.generation
     });
     let Some(mut record) = record else {
         return search::reply(tx, SearchReply::Unmatched);
@@ -309,6 +328,12 @@ pub(super) fn requeue(
     let Some(limit) = record.attempts.checked_add(EMBED_ATTEMPTS) else {
         return search::rejected(tx, Fault::ResourceLimit);
     };
+    if record.attempts < record.limit {
+        let Some(generation) = record.generation.checked_add(1) else {
+            return search::rejected(tx, Fault::ResourceLimit);
+        };
+        record.generation = generation;
+    }
     record.limit = limit;
     record.failed = None;
     put(tx, &logical, command.column, &record)?;

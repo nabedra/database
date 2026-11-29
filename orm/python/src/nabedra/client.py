@@ -38,7 +38,7 @@ _MUTATIONS = frozenset({
 _READS = frozenset({
     'table.describe', 'table.list', 'table.get',
     'query.collect', 'query.count', 'query.explain',
-    'table.search_status', 'query.rank', 'query.rank_many',
+    'table.search_status', 'table.embedding_status', 'query.rank', 'query.rank_many',
 })
 _ERROR_STATUS = {
     'validation_error': 400, 'unsupported_operation': 400, 'unauthorized': 401,
@@ -147,7 +147,7 @@ class _Transport:
         return self._token
 
     def request(self, operation: str, payload: dict, *, decode: Callable[[object], _T] | None = None,
-                request_id: str | None = None) -> _T | object:
+                request_id: str | None = None, timeout: float | None = None) -> _T | object:
         """POST one v0 operation and return data, or the exact decode(data) result.
 
         Decoders must validate server data and raise ValidationError,
@@ -187,7 +187,7 @@ class _Transport:
 
         try:
             try:
-                response = self._opener.open(request, timeout=self._timeout)
+                response = self._opener.open(request, timeout=self._timeout if timeout is None else min(timeout, self._timeout))
             except HTTPError as error:
                 # HTTPError is also a response stream and must always be closed.
                 response = error

@@ -1,0 +1,14 @@
+id = "VEC-BUG-embed-terminal-binding"
+title = "Invalid embedding bindings left rows pending"
+class = "fence-lifecycle-order"
+module = "vector"
+guarantees = ["VEC-G07"]
+scenarios = ["VS13", "VS17"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/embed.rs::vs13_terminal_failure_requeues_without_charging_an_attempt_or_replaying"
+seed = "unknown"
+why_not_caught = "The Set fence tests covered a stale source and conflicts without a permanent validation refusal."
+invariant_added = "Known incompatible dimensions are refused at DDL. Permanent failures keep their reason and can be requeued with a fresh generation."
+fix_commits = ["c8785b2a6f74ff519c2b07b9c386da5a5ae5e9c4"]
+revert_patch_ok = true

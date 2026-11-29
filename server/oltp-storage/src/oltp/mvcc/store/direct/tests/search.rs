@@ -339,6 +339,8 @@ impl S {
             source_version: ts(source),
             id: ts(id),
             attempt,
+            generation: 0,
+            terminal: false,
             reason: Text::try_from("provider said no").unwrap(),
         };
         search_reply(self.f.submit(ParticipantCommand::EmbedFailed(failed)).await)

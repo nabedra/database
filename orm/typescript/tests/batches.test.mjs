@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { test } from "node:test"
-import { BatchError, Database, LimitExceededError, TransportError, UnknownOutcomeError, ValidationError, vector } from "nabedra"
+import { BatchError, Database, LimitExceededError, ProtocolError, TransportError, UnknownOutcomeError, ValidationError, vector } from "nabedra"
 
 const limit = 8 * 1024 * 1024
 const applied = { o: "applied" }
@@ -12,14 +12,14 @@ const unknown = { o: "outcome_unknown", error: { code: "outcome_unknown", messag
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 
 const allApplied = (_, items) => ({ outcomes: items.map(() => applied) })
-const status = (pending) => ({ columns: { vec: {
-  state: "ready", lag_ms: 1, pending_embeddings: pending, failed_embeddings: 0, recall: null,
-} } })
+const status = (pending = [], failed = [], count = 1) => ({
+  keys: Array.from({ length: count }, () => ({ pending, failed })),
+})
 const row = (id, note = "") => ({ id: BigInt(id), note })
 
 async function setUp(t) {
   const server = {
-    chunks: [], answer: allApplied, statuses: [status(0)],
+    chunks: [], polls: [], answer: allApplied, statuses: [status()],
     descriptor: {
       id: "12345678-1234-4234-8234-123456789abc", name: "users", schema: { id: "int64", note: "utf8" },
       key: "id", format: "parquet",
@@ -38,7 +38,8 @@ async function setUp(t) {
     const { request_id: requestId, operation, payload } = JSON.parse(raw)
     let data
     if (operation === "table.describe") data = server.descriptor
-    else if (operation === "table.search_status") {
+    else if (operation === "table.embedding_status") {
+      server.polls.push([server.chunks.length, payload])
       data = server.statuses.length > 1 ? server.statuses.shift() : server.statuses[0]
     } else {
       const items = payload.rows ?? payload.keys
@@ -46,6 +47,10 @@ async function setUp(t) {
       data = server.answer(server.chunks.length, items)
     }
     if (data === null) return request.socket.destroy()
+    if (Object.hasOwn(data, "error")) {
+      response.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ request_id: requestId, ...data }))
+      return
+    }
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ request_id: requestId, data }))
   })
   app.listen(0, "127.0.0.1")
@@ -226,28 +231,102 @@ function embedded(server) {
   server.descriptor.embed = { vec: { source: "note", model: "m" } }
 }
 
-test("waitForEmbedding polls until nothing is pending", async (t) => {
+test("VS13 waitForEmbedding polls only this call's keys", async (t) => {
   const server = await setUp(t)
   embedded(server)
   const table = await server.table()
-  server.statuses = [status(2), { columns: {} }, status(0)]
-  assert.equal(await table.upsertMany([row(1, "a")], { waitForEmbedding: true }), 1)
-  assert.equal(server.statuses.length, 1)
-  server.statuses = [status(2)]
+  assert.equal(await table.upsertMany([row(9, "unrelated")]), 1)
+  const unavailable = { error: { code: "search_unavailable", message: "leader changed", outcome: "not_applied" } }
+  server.statuses = [unavailable, status(["vec"]), status([], ["vec"])]
+  const error = await batchError(table.upsertMany([row(1, "a")], { waitForEmbedding: true }))
+  assert.equal(error.applied, 1)
+  assert.deepEqual(error.failedEmbeddingKeys, [1n])
+  assert.deepEqual(error.doneEmbeddingKeys, [])
+  const expected = [2, { table_id: table.id, keys: [1], columns: ["vec"] }]
+  assert.deepEqual(server.polls, [expected, expected, expected])
   assert.equal(await table.upsertMany([], { waitForEmbedding: true }), 0)
+  assert.equal(server.polls.length, 3)
 })
 
-test("waitForEmbedding reports applied rows when it times out or fails", async (t) => {
+test("VS13 waitForEmbedding reports failed keys separately from done across pages", async (t) => {
   const server = await setUp(t)
   embedded(server)
+  server.descriptor.schema.other_vec = { type: "vector", dim: 2 }
+  server.descriptor.embed.other_vec = { source: "note", model: "m" }
+  const table = await server.table()
+  const keys = Array.from({ length: 130 }, (_, index) => 129 - index)
+  const first = status([], [], 128)
+  first.keys[2] = { pending: [], failed: ["vec"] }
+  server.statuses = [first, { keys: [
+    { pending: ["other_vec"], failed: ["vec"] }, { pending: [], failed: [] },
+  ] }, { keys: [
+    { pending: [], failed: ["vec", "other_vec"] }, { pending: [], failed: [] },
+  ] }]
+  const error = await batchError(table.upsertMany(keys.map((key) => row(key, "a")), { waitForEmbedding: true }))
+  assert.deepEqual([error.applied, error.outcomes, error.outcome], [130, [], "applied"])
+  assert.deepEqual(error.failedEmbeddingKeys, [127n, 1n])
+  assert.deepEqual(error.doneEmbeddingKeys, keys.filter((key) => key !== 127 && key !== 1).map(BigInt))
+  assert.deepEqual(server.polls.map(([, payload]) => payload.keys), [keys.slice(0, 128), keys.slice(128), keys.slice(128)])
+  assert.deepEqual(server.sizes(), [130])
+})
+
+test("VS13 waitForEmbedding paginates keys after all write chunks apply", async (t) => {
+  const server = await setUp(t)
+  embedded(server)
+  const table = await server.table()
+  server.statuses = [...Array.from({ length: 78 }, () => status([], [], 128)), status([], [], 17)]
+  const keys = Array.from({ length: 10_001 }, (_, index) => 20_010 - index)
+  assert.equal(await table.upsertMany(keys.map((key) => row(key, "a")), { waitForEmbedding: true }), keys.length)
+  assert.deepEqual(server.sizes(), [10_000, 1])
+  assert.deepEqual(server.polls.map(([count]) => count), Array(79).fill(2))
+  const pages = server.polls.map(([, payload]) => payload.keys)
+  assert.deepEqual(pages.map((page) => page.length), [...Array(78).fill(128), 17])
+  assert.deepEqual(pages.flat(), keys)
+})
+
+test("VS13 waitForEmbedding paginates keys by encoded bytes", async (t) => {
+  const server = await setUp(t)
+  embedded(server)
+  server.descriptor.schema.id = "utf8"
+  const table = await server.table()
+  server.statuses = [status([], [], 8), status()]
+  const rows = Array.from({ length: 9 }, (_, number) => ({ id: number + "x".repeat(960_000), note: "a" }))
+  assert.equal(await table.upsertMany(rows, { waitForEmbedding: true }), 9)
+  assert.deepEqual(server.polls.map(([, payload]) => payload.keys.length), [8, 1])
+})
+
+test("VS13 waitForEmbedding reports applied rows when it times out or fails", async (t) => {
+  const server = await setUp(t)
+  embedded(server)
+  server.descriptor.schema.other_vec = { type: "vector", dim: 2 }
+  server.descriptor.embed.other_vec = { source: "note", model: "m" }
   const table = await server.table(0.3)
-  for (const [answer, cause] of [[status(1), undefined], [null, TransportError]]) {
+  const scenarios = [[status(["vec"]), undefined], [null, TransportError], [status([], [], 0), ProtocolError],
+    [status(["other"]), ProtocolError], [status(["vec"], ["vec"]), ProtocolError]]
+  for (const [answer, cause] of scenarios) {
     server.statuses = [answer]
     const error = await batchError(table.upsertMany([row(1, "a")], { waitForEmbedding: true }))
     assert.deepEqual([error.applied, error.outcomes, error.outcome], [1, [], "applied"])
     assert.equal(error.message, "1 rows were applied and their embeddings can still be pending")
     assert.equal(error.cause?.constructor, cause)
   }
+})
+
+test("VS13 waitForEmbedding timeout keeps observed failed and done keys", async (t) => {
+  const server = await setUp(t)
+  embedded(server)
+  const table = await server.table(0.3)
+  server.statuses = [
+    { keys: [
+      { pending: [], failed: ["vec"] }, { pending: [], failed: [] }, { pending: ["vec"], failed: [] },
+    ] },
+    { error: { code: "search_unavailable", message: "leader changed", outcome: "not_applied" } },
+  ]
+  const error = await batchError(table.upsertMany([3, 1, 2].map((key) => row(key, "a")), { waitForEmbedding: true }))
+  assert.match(error.message, /can still be pending/)
+  assert.equal(error.applied, 3)
+  assert.deepEqual(error.failedEmbeddingKeys, [3n])
+  assert.deepEqual(error.doneEmbeddingKeys, [1n])
 })
 
 test("upsertMany and addColumn refuse unknown option names and null before any request", async (t) => {

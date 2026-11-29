@@ -229,10 +229,10 @@ writer changes them. Rows after the failed request were not sent. An invalid row
 raises `ValidationError` if nothing was sent yet. After that, it or an exception
 from the iterable raises `BatchError` with the applied count and no `outcomes`.
 
-`wait_for_embedding=True` polls `search_status()` after the last request until no
-embedding of the table is pending, for at most the client's `timeout`. Other
-writers' rows count too. If the wait fails, `BatchError` reports every row as
-applied. Failed embeddings end the wait; see `failed_embeddings`.
+`wait_for_embedding=True` polls the keys of this call after the last write
+applies. The wait ends once all of their embeddings are ready or failed, or
+the client's `timeout` expires. If the wait fails, `BatchError` reports every
+row as applied. Use `search_status()` for table-wide failure counts.
 
 Missing tables raise `NotFoundError`, including through old handles after a
 drop. Recreating the same name gives a new ID; existing handles and their queries

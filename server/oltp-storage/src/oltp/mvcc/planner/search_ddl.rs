@@ -118,6 +118,12 @@ pub trait SearchReadiness: Send + Sync {
 #[derive(Clone, Default)]
 pub(crate) struct SearchSlot(Arc<OnceLock<Arc<dyn SearchReadiness>>>);
 
+pub trait EmbedModelDimensions: Send + Sync {
+    fn dimensions(&self) -> ResolveFuture<'_, BTreeMap<String, u32>>;
+}
+
+pub(super) type EmbedModelSlot = OnceLock<Arc<dyn EmbedModelDimensions>>;
+
 /// IndexLifecycle `AllReady`: every range has a replica that reported this
 /// incarnation ready. A report counts only for the column it names, and only
 /// for a range of the table's current routing.
@@ -612,6 +618,37 @@ pub(crate) async fn fence_search<G: FenceTarget, T>(
 }
 
 impl NativePlanner {
+    pub fn set_embed_models(&self, registry: Arc<dyn EmbedModelDimensions>) -> Result<(), ProtocolError> {
+        self.embed_models.set(registry).map_err(|_| conflict("embedding model registry already installed"))
+    }
+
+    pub(super) async fn validate_embed_dimensions(
+        &self,
+        descriptor: &TableDescriptor,
+        added: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        let bindings = &descriptor.search.embed;
+        if bindings.is_empty() || added.is_some_and(|name| !bindings.contains_key(name)) {
+            return Ok(());
+        }
+        let registry = self.embed_models.get().ok_or_else(|| {
+            failure(ErrorCode::SearchUnavailable, "embedding model registry is unavailable")
+        })?;
+        let dimensions = registry.dimensions().await?;
+        for (column, binding) in bindings {
+            if added.is_some_and(|name| name != column) {
+                continue;
+            }
+            if let (Some(ColumnType::Vector(dim)), Some(model_dim)) =
+                (descriptor.schema.get(column), dimensions.get(&binding.model))
+                && u32::from(*dim) != *model_dim
+            {
+                return Err(invalid("embedding column dimension differs from the registered model"));
+            }
+        }
+        Ok(())
+    }
+
     /// Installs the worker's reader of Control's ready reports. Without one
     /// no column is ever published and `search_status` reports no lag.
     pub fn set_search_readiness(
@@ -857,6 +894,9 @@ impl NativePlanner {
                 _ => return Err(not_found().into()),
             }
             descriptor.validate()?;
+            if let Operation::AddColumn(p) = operation {
+                self.validate_embed_dimensions(&descriptor, Some(&p.name)).await?;
+            }
             let current = table.search.clone().unwrap_or_else(CatalogSearch::empty);
             let step = |base: CatalogSearch| -> Result<CatalogSearch, ProtocolError> {
                 match operation {

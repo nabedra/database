@@ -32,6 +32,7 @@ type Check = (item: unknown) => [Key, unknown]
 type Chunk = Map<Key, unknown>
 
 const maxRows = 10_000
+const maxEmbeddingKeys = 128
 const maxBody = 8 * 1024 * 1024
 const maxRow = 1024 * 1024
 // The class of a row's error follows its outcome, then its code. A not_applied row is never unknown.
@@ -112,6 +113,108 @@ function statusResult(data: unknown): Record<string, SearchStatus> {
   }))
 }
 
+function embeddingStatus(data: unknown, keys: Key[], columns: string[]): {
+  pending: boolean
+  failed: Key[]
+  done: Key[]
+} {
+  if (!hasFields(data, "keys") || !Array.isArray(data.keys) || data.keys.length !== keys.length) {
+    throw new ProtocolError("Expected one embedding status for each key")
+  }
+  let pending = false
+  const failed: Key[] = []
+  const done: Key[] = []
+  for (const [index, status] of data.keys.entries()) {
+    if (!hasFields(status, "pending", "failed") || !Array.isArray(status.pending) || !Array.isArray(status.failed)
+        || status.pending.length + status.failed.length > columns.length) {
+      throw new ProtocolError("Invalid embedding status")
+    }
+    const reported = [...status.pending, ...status.failed]
+    if (reported.some((column) => typeof column !== "string" || !columns.includes(column))
+        || new Set(reported).size !== reported.length) {
+      throw new ProtocolError("Invalid embedding status")
+    }
+    pending ||= status.pending.length > 0
+    if (status.failed.length > 0) failed.push(keys[index]!)
+    else if (status.pending.length === 0) done.push(keys[index]!)
+  }
+  return { pending, failed, done }
+}
+
+function* embeddingPages(tableId: string, keys: Iterable<Key>, columns: string[]): Generator<Key[]> {
+  // Include the whole envelope and both array brackets, just as for write chunks.
+  const base = encode({
+    request_id: "0".repeat(36), operation: "table.embedding_status", payload: { table_id: tableId, keys: [], columns },
+  }).byteLength
+  let page: Key[] = []
+  let size = base
+  for (const key of keys) {
+    const encoded = encode(key).byteLength
+    if (page.length === maxEmbeddingKeys || page.length > 0 && size + encoded + 1 > maxBody) {
+      yield page
+      page = []
+      size = base
+    }
+    size += encoded + Number(page.length > 0)
+    page.push(key)
+  }
+  if (page.length > 0) yield page
+}
+
+async function waitForEmbeddings(
+  table: { id: string }, applied: number, keys: Iterable<Key>, columns: string[],
+): Promise<void> {
+  const transport = tableTransport(table)
+  const deadline = performance.now() / 1000 + transport.timeout
+  const failed: Key[] = []
+  const done: Key[] = []
+  let pageFailed: Key[] = []
+  let pageDone: Key[] = []
+  const incomplete = (cause?: NabedraError) => new BatchError(
+    `${applied} rows were applied and their embeddings can still be pending`,
+    { applied, outcome: "applied", cause, failedEmbeddingKeys: [...failed, ...pageFailed], doneEmbeddingKeys: [...done, ...pageDone] },
+  )
+  for (const page of embeddingPages(table.id, keys, columns)) {
+    pageFailed = []
+    pageDone = []
+    let pause = 50
+    for (;;) {
+      if (performance.now() / 1000 >= deadline) throw incomplete()
+      let pending: boolean
+      try {
+        const status = await transport.request(
+          "table.embedding_status", { table_id: table.id, keys: page, columns },
+          (data) => embeddingStatus(data, page, columns), undefined, deadline,
+        )
+        pending = status.pending
+        pageFailed = status.failed
+        pageDone = status.done
+      } catch (error) {
+        if (!(error instanceof NabedraError)) throw error
+        if (!(error instanceof SearchUnavailableError || error instanceof StorageError)) {
+          throw incomplete(performance.now() / 1000 < deadline ? error : undefined)
+        }
+        pending = true
+      }
+      const remaining = deadline * 1000 - performance.now()
+      if (remaining <= 0) throw incomplete()
+      if (!pending) {
+        failed.push(...pageFailed)
+        done.push(...pageDone)
+        break
+      }
+      await delay(Math.min(pause, remaining))
+      if (remaining <= pause) throw incomplete()
+      pause = Math.min(pause * 2, 1000)
+    }
+  }
+  if (failed.length > 0) {
+    throw new BatchError(`${applied} rows were applied and some embeddings failed`, {
+      applied, outcome: "applied", failedEmbeddingKeys: failed, doneEmbeddingKeys: done,
+    })
+  }
+}
+
 function rowOutcome(data: unknown, key: Key, requestId: string): RowOutcome {
   if (hasFields(data, "o") && data.o === "applied") return { key, outcome: "applied", error: null }
   if (!hasFields(data, "o", "error") || (data.o !== "not_applied" && data.o !== "outcome_unknown")) {
@@ -127,7 +230,7 @@ function rowOutcome(data: unknown, key: Key, requestId: string): RowOutcome {
 }
 
 async function* chunksOf(
-  table: { id: string }, operation: string, field: "rows" | "keys", items: unknown, check: Check,
+  table: { id: string }, operation: string, field: "rows" | "keys", items: unknown, check: Check, seen: Set<Key>,
 ): AsyncGenerator<Chunk, undefined> {
   // The empty chunk already accounts for both brackets and the entire envelope.
   const base = encode({
@@ -139,7 +242,6 @@ async function* chunksOf(
     throw new ValidationError(field === "rows" ? "Rows must be iterable" : "Keys must be iterable")
   }
   let chunk: Chunk = new Map()
-  const seen = new Set<Key>()
   let size = base
   for await (const item of iterable) {
     const [key, checked] = check(item)
@@ -194,8 +296,10 @@ async function sendChunk(
 
 async function writeMany(
   table: { id: string }, operation: string, field: "rows" | "keys", items: unknown, check: Check,
+  embeddingColumns: string[] = [],
 ): Promise<number> {
-  const chunks = chunksOf(table, operation, field, items, check)
+  const seen = new Set<Key>()
+  const chunks = chunksOf(table, operation, field, items, check, seen)
   let applied = 0
   for (;;) {
     let chunk: Chunk | undefined
@@ -207,7 +311,10 @@ async function writeMany(
       throw new BatchError(`Batch stopped after ${applied} applied rows: ${detail}`,
         { applied, outcome: "partial", cause: error })
     }
-    if (chunk === undefined) return applied
+    if (chunk === undefined) {
+      if (embeddingColumns.length > 0 && applied > 0) await waitForEmbeddings(table, applied, seen, embeddingColumns)
+      return applied
+    }
     try {
       applied += await sendChunk(table, operation, field, chunk, applied)
     } catch (error) {
@@ -316,6 +423,9 @@ export class Table<
   /**
    * Write rows in bounded requests and return how many were applied. Each row is atomic and durable.
    * The call is not atomic across rows. A failure stops the call with BatchError, and nothing is sent again.
+   * With waitForEmbedding, poll these keys after all writes apply until their embeddings finish or fail.
+   * A failed or timed-out wait raises BatchError with the applied count and the observed failed
+   * and done embedding keys.
    */
   async upsertMany(
     rows: Iterable<RowInput<S, E>> | AsyncIterable<RowInput<S, E>>,
@@ -323,15 +433,14 @@ export class Table<
   ): Promise<number> {
     const { waitForEmbedding = false } = checkOptions(options, ["waitForEmbedding"])
     if (typeof waitForEmbedding !== "boolean") throw new ValidationError("wait_for_embedding must be a bool")
-    if (waitForEmbedding && Object.keys(layoutOf(this).embed).length === 0) {
+    const columns = waitForEmbedding ? Object.keys(layoutOf(this).embed) : []
+    if (waitForEmbedding && columns.length === 0) {
       throw new ValidationError("Waiting for embeddings requires an embedded column")
     }
-    const applied = await writeMany(this, "table.upsert_many", "rows", rows, (row) => {
+    return writeMany(this, "table.upsert_many", "rows", rows, (row) => {
       const checked = checkedRow(this, row)
       return [checked[this.key] as Key, checked]
-    })
-    if (waitForEmbedding && applied > 0) await this.#waitForEmbedding(applied)
-    return applied
+    }, columns)
   }
 
   /** Delete keys in bounded requests. A missing key counts as applied. */
@@ -344,27 +453,6 @@ export class Table<
       const checked = validateKey(key, layoutOf(this).schema, this.key)
       return [checked, checked]
     })
-  }
-
-  async #waitForEmbedding(applied: number): Promise<void> {
-    const deadline = performance.now() + tableTransport(this).timeout * 1000
-    let pause = 50
-    let cause: unknown
-    for (let remaining = deadline - performance.now(); remaining > 0; remaining = deadline - performance.now()) {
-      let status: Record<string, SearchStatus>
-      try {
-        status = await this.searchStatus()
-      } catch (error) {
-        if (!(error instanceof NabedraError)) throw error
-        cause = error
-        break
-      }
-      if (Object.keys(layoutOf(this).embed).every((column) => status[column]?.pendingEmbeddings === 0)) return
-      await delay(Math.min(pause, remaining))
-      pause = Math.min(pause * 2, 1000)
-    }
-    throw new BatchError(`${applied} rows were applied and their embeddings can still be pending`,
-      { applied, outcome: "applied", cause })
   }
 
   /** Add a vector column online. This handle then uses the new schema. */
