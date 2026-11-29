@@ -889,6 +889,8 @@ pub struct ControlClient {
     last_read_route: Mutex<Option<(Option<Uuid>, Uuid)>>,
     replica_routes: Option<Box<Mutex<ReplicaRouteCache>>>,
     service_grants: crate::oltp_replication::service_rpc::GrantCache,
+    #[cfg(any(test, feature = "test-hooks"))]
+    read_count: std::sync::atomic::AtomicU64,
 }
 impl ControlClient {
     /// The Control group this client reads (API ingress enrollments live
@@ -1521,9 +1523,20 @@ impl ControlClient {
             last_read_route: Mutex::new(None),
             replica_routes,
             service_grants: Default::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            read_count: Default::default(),
         }))
     }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn read_count_for_test(&self) -> u64 {
+        self.read_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn read(&self, request: &ReadRequest) -> Result<ReceivedReply, ProtocolError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.read_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let header = self
             .shared
             .encode_in(ByteClass::Progress, request, HEADER_LIMIT)?;
