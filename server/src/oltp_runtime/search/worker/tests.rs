@@ -1696,3 +1696,37 @@ async fn rv_int2_a_routing_change_during_an_install_installs_again() {
     );
     assert_eq!(f.worker.range(TABLE, id).unwrap().span, span);
 }
+
+/// RV-MI proof: the barrier client puts every waiting range of one leader and table into one RPC
+/// (`barrier.rs:126-163`), with no bound on ranges or bytes. The client refuses to encode a
+/// request over 16 KiB (`rpc.rs:31`), F refuses over 16 KiB or 256 ranges (`search_rpc/barrier.rs:29,178`),
+/// and an error reply is only sent again, with the same ranges, by the deadline (`barrier.rs:189-191`).
+/// So such a group of ranges never gets a barrier: its queries and its catch-up wait for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv_mi_a_barrier_rpc_fits_the_request_bound() {
+    use crate::oltp_replication::search_rpc::{SEARCH_VERSION, SearchHeader, SearchMethod};
+    let (b, leader) = barriers("none");
+    // One data worker leads 100 ranges of the table; one query reads them all.
+    let asks: Vec<_> = (1..=100).map(|g| ask(10_000 + g)).collect();
+    let _q = nabedra_rt::task::spawn(async move { b.wait(TABLE, asks).await });
+    let mut calls = held(&leader, 1).await;
+    nabedra_rt::time::sleep(Duration::from_millis(10)).await;
+    calls.extend(leader.take_held());
+    let mut sent = 0;
+    for call in calls {
+        let ranges = call.req.ranges.len();
+        sent += ranges;
+        let header = SearchHeader {
+            version: SEARCH_VERSION,
+            call: call.call,
+            deadline_ms: 10_000,
+            method: SearchMethod::Barrier(call.req),
+        };
+        let bytes = serde_json::to_vec(&header).unwrap().len();
+        assert!(
+            bytes <= 16 << 10 && ranges <= 256,
+            "one barrier RPC of {ranges} ranges is {bytes} bytes"
+        );
+    }
+    assert_eq!(sent, 100);
+}
