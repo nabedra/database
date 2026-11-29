@@ -287,3 +287,69 @@ async fn vs13_embedding_operator_requeue_refuses_repeated_cursor() {
     assert_eq!(error.code, ErrorCode::SearchUnavailable);
     assert_eq!(source.pages.calls(), [None, Some(next)]);
 }
+
+// ---- rv-k proof tests (review only; they pass on 6dcec6a6 and document the findings) ----
+
+/// rv-k F1: one failed batch call counts an attempt for every leased row in it,
+/// whatever the cause (a transient outage, a missing credential alias, or one
+/// row the provider refuses). Neighbours of a poison row burn their attempts.
+#[tokio::test]
+async fn rv_k_a_failed_batch_counts_an_attempt_for_every_innocent_row() {
+    let leaders = Arc::new(FakeEmbedLeader::default());
+    let provider = Arc::new(FakeProvider::default());
+    let ports = ports(&leaders, &provider);
+    leaders.lease.push(Ok(LeaseReply::Items {
+        items: vec![leased(1), leased(2), leased(3)],
+        more: false,
+    }));
+    for _ in 0..3 {
+        leaders.fail.push(Ok(FailReply::Counted { attempts: 4 }));
+    }
+    // A connection failure: transient, says nothing about any one row.
+    provider.embed.push(Err(ProtocolError::new(
+        ErrorCode::SearchUnavailable,
+        "embedding provider connection failed",
+        Outcome::NotApplied,
+    )));
+    let m = model("m");
+    process_range(&ports, &Mutex::default(), &BTreeMap::from([("m", &m)]), range()).await;
+    assert_eq!(provider.embed.calls().len(), 1);
+    assert_eq!(leaders.fail.calls().len(), 3, "every row of the batch was counted");
+}
+
+/// rv-k F2: a Set the leader refuses as invalid (a model whose dimension differs
+/// from the column's: `column.accepts` -> InvalidBinding -> ValidationError) is
+/// dropped like a lost reply. No failure is recorded, so the row stays pending
+/// and is re-leased and re-embedded (a paid provider call) every lease period.
+#[tokio::test]
+async fn rv_k_an_invalid_set_is_never_recorded_as_a_failure() {
+    let leaders = Arc::new(FakeEmbedLeader::default());
+    let provider = Arc::new(FakeProvider::default());
+    let ports = ports(&leaders, &provider);
+    let pace = Mutex::default();
+    let m = model("m");
+    let models = BTreeMap::from([("m", &m)]);
+    for round in 0..2u64 {
+        leaders.lease.push(Ok(LeaseReply::Items {
+            items: vec![leased(1)],
+            more: false,
+        }));
+        leaders.set.push(Err(ProtocolError::new(
+            ErrorCode::ValidationError,
+            "invalid embedding request",
+            Outcome::NotApplied,
+        )));
+        provider.embed.push(Ok(vec![vec![0.5, 0.5]]));
+        let later = time::now() + Duration::from_secs(2 * (round + 1));
+        // Let the per-model pace admit the next call.
+        if round > 0 {
+            assert!(try_call(&pace, &m, later));
+            record_call(&pace, &m, later, true);
+            pace.lock().unwrap().get_mut("m").unwrap().next = time::now();
+        }
+        process_range(&ports, &pace, &models, range()).await;
+    }
+    assert_eq!(provider.embed.calls().len(), 2, "the same row was embedded twice");
+    assert_eq!(leaders.set.calls().len(), 2);
+    assert!(leaders.fail.calls().is_empty(), "no failure is ever recorded");
+}
