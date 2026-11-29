@@ -473,18 +473,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn vs12_query_finishes_during_a_rate_limited_backfill() {
-        use crate::oltp_runtime::search::ports::SearchFuture;
+        use super::super::{Ports, process_column, tests::{NoRanges, leased, range}};
+        use crate::{
+            oltp_replication::search_rpc::{EmbedModel, LeaseReply},
+            oltp_runtime::search::{ports::SearchFuture, testkit::FakeEmbedLeader},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct BackfillProvider;
+        #[derive(Default)]
+        struct BackfillProvider(AtomicBool);
         impl EmbeddingProvider for BackfillProvider {
             fn embed<'a>(
                 &'a self,
-                _: &'a crate::oltp_replication::search_rpc::EmbedModel,
+                _: &'a EmbedModel,
                 _: &'a [&'a str],
                 call: EmbedCall,
             ) -> SearchFuture<'a, Vec<Vec<f32>>> {
                 match call {
-                    EmbedCall::Rows => Box::pin(std::future::pending()),
+                    EmbedCall::Rows => Box::pin(async {
+                        self.0.store(true, Ordering::Relaxed);
+                        std::future::pending().await
+                    }),
                     EmbedCall::Query { .. } => Box::pin(async { Ok(vec![vec![1.0, 0.0]]) }),
                 }
             }
@@ -494,8 +503,14 @@ mod tests {
         let mut model = super::super::tests::model("m");
         model.max_rps = 1;
         control.models.push(Ok(vec![model.clone()]));
-        let provider = Arc::new(BackfillProvider);
-        let scheduler = Arc::new(Scheduler::default());
+        let provider = Arc::new(BackfillProvider::default());
+        let leaders = Arc::new(FakeEmbedLeader::default());
+        leaders.lease.push(Ok(LeaseReply::Items {
+            items: vec![leased(1)],
+            more: false,
+        }));
+        let ports = Ports::new(Arc::new(NoRanges), control, leaders.clone(), provider.clone());
+        let scheduler = ports.scheduler.clone();
         let endpoint = Endpoint::new(
             GroupIdentity {
                 cluster_id: Uuid::from_u128(1),
@@ -505,7 +520,7 @@ mod tests {
                 group_format_version: 1,
             },
             Arc::new(FixedRole(Some(CallerRole::Worker))),
-            Arc::new(ModelRegistry::new(control)),
+            ports.models.clone(),
             provider.clone(),
             WorkerSharedResources::new(
                 1,
@@ -517,11 +532,11 @@ mod tests {
         );
         let now = time::now();
         let row_deadline = now + MAX_WAIT;
-        let mut row = scheduler.reserve("m", 1, row_deadline).await.unwrap();
-        row.start(model.max_rps, row_deadline).await.unwrap();
-        let batch = provider.embed(&model, &["backfill text"], EmbedCall::Rows);
-        tokio::pin!(batch);
-        assert!(futures_util::poll!(&mut batch).is_pending());
+        let range = range();
+        let mut row = Box::pin(process_column(&ports, &scheduler, &range, 1, "m", Some(&model), 1));
+        assert!(futures_util::poll!(&mut row).is_pending());
+        assert!(provider.0.load(Ordering::Relaxed));
+        assert_eq!(leaders.lease.calls().len(), 1);
         let mut queued = Box::pin(scheduler.reserve("m", 1, row_deadline));
         assert!(futures_util::poll!(&mut queued).is_pending());
 

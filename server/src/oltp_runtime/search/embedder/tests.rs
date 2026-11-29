@@ -21,7 +21,7 @@ pub(super) fn model(name: &str) -> EmbedModel {
     }
 }
 
-fn range() -> Range {
+pub(super) fn range() -> Range {
     let group = GroupIdentity {
         cluster_id: Uuid::from_u128(1),
         database: Text::try_from("db").unwrap(),
@@ -51,7 +51,7 @@ fn range() -> Range {
     }
 }
 
-fn leased(n: i64) -> LeasedItem {
+pub(super) fn leased(n: i64) -> LeasedItem {
     LeasedItem {
         key: MvccKey::Row {
             table_id: Uuid::from_u128(3),
@@ -87,7 +87,7 @@ async fn process_range(
     }
 }
 
-struct NoRanges;
+pub(super) struct NoRanges;
 impl RangeSource for NoRanges {
     fn ranges(&self) -> SearchFuture<'_, Arc<[Range]>> {
         Box::pin(async { Ok(Arc::from([])) })
