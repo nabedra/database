@@ -131,10 +131,14 @@ pub(super) fn normal_quantile(p: f64) -> f64 {
 
 /// Allocate the miss probability across the scan. At high recall, four trials understate
 /// the risk of a late hit. The entry count bounds the number of nonempty units, including
-/// length bands whose next partition has yet to be discovered. Lower targets keep the original
-/// four-trial heuristic.
-pub(super) fn unit_confidence(recall: f64, entries: usize) -> f64 {
-    let trials = if recall >= 0.99 { entries.max(4) } else { 4 };
+/// length bands whose next partition has yet to be discovered. Dot needs this budget at 0.95 too:
+/// its nominal band can promise a much longer row than the estimate actually observes.
+pub(super) fn unit_confidence(op: Op, recall: f64, entries: usize) -> f64 {
+    let trials = if recall >= 0.99 || (op == Op::Dot && recall >= 0.95) {
+        entries.max(4)
+    } else {
+        4
+    };
     1.0 - (1.0 - recall) / trials as f64
 }
 
@@ -541,7 +545,7 @@ impl<C: Codec> Index<C> {
         };
         Plan::Stream(Stream {
             walk,
-            confidence: unit_confidence(query.recall, entries),
+            confidence: unit_confidence(query.op, query.recall, entries),
             met: Vec::new(),
             bands,
         })

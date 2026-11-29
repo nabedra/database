@@ -110,11 +110,30 @@ fn vs07_high_recall_reads_on_when_one_of_many_units_may_reach_the_floor() {
             units: 32,
             origins: &[0; 10],
             floor: 0.4,
-            reach: excess_bound(&excess, 32, unit_confidence(recall, entries)),
+            reach: excess_bound(&excess, 32, unit_confidence(Op::Cosine, recall, entries)),
         })
     };
     assert!(enough(0.99, 4));
     assert!(!enough(0.99, 100_000));
-    assert_eq!(unit_confidence(0.95, 4), unit_confidence(0.95, 100_000));
+    assert_eq!(unit_confidence(Op::Cosine, 0.95, 4), unit_confidence(Op::Cosine, 0.95, 100_000));
     assert!(enough(0.95, 100_000));
+}
+
+#[test]
+fn vs07_dot_at_095_budgets_for_more_than_four_unseen_units() {
+    use super::super::scan::{excess_bound, unit_confidence};
+
+    let excess = [-0.1, 0.1].repeat(16);
+    let enough = |op| {
+        RecallEstimate.enough(&Progress {
+            limit: 10,
+            recall: 0.95,
+            units: 32,
+            origins: &[0; 10],
+            floor: 0.25,
+            reach: excess_bound(&excess, 32, unit_confidence(op, 0.95, 100_000)),
+        })
+    };
+    assert!(enough(Op::Cosine));
+    assert!(!enough(Op::Dot));
 }
