@@ -12,5 +12,5 @@ pub(super) const ADD_FULL_TEXT: bool = true; // J
 pub(super) const DROP_FULL_TEXT: bool = true; // J
 pub(super) const SEARCH_STATUS: bool = true; // J
 pub(super) const EMBEDDING_STATUS: bool = true; // K
-pub(super) const RANK: bool = false; // I
-pub(super) const RANK_MANY: bool = false; // I
+pub(super) const RANK: bool = true; // I
+pub(super) const RANK_MANY: bool = true; // I
