@@ -1,5 +1,5 @@
 # The review proof measured 30,683 encoded bytes for 100 ranges in one barrier request.
-# Evidence: w4/rv-mi/s0-proof.log and w4/mi2b/h1-worker-fixture-50x.log.
+# See w4/rv-mi/s0-proof.log and w4/mi2b/h1-worker-fixture-50x.log for the test results.
 id = "VEC-BUG-leader-request-batches"
 title = "Unbounded search leader requests stall catch-up barriers and closed floors"
 class = "other"

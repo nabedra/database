@@ -2,7 +2,9 @@
 # A held snapshot page makes the Behind refusal observable. The probe measures from the start of
 # that refused query to the first successful query, including the probe interval and RPC time.
 # The focused run observed 36.848 ms, including 33.331 ms after releasing the snapshot page.
-# Evidence: w4/mi2b/vs14_a_new_column_reinstalls_ready_ranges_and_old_columns_are_behind.log.
+# Across 20 runs the observed window was 31.213 to 214.745 ms (median 98.487 ms).
+# Post-release recovery was 29.632 to 187.847 ms (median 92.958 ms).
+# See w4/mi2b/worker-cluster-20x.log for the individual measurements.
 id = "VEC-BUG-add-column-reinstall-window"
 title = "Adding a search column can reinstall every Ready range and refuse queries on published columns"
 class = "fence-lifecycle-order"
