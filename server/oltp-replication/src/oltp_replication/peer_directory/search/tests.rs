@@ -186,6 +186,18 @@ fn vs11_search_query_receiver_requires_a_live_search_enrollment_for_its_control(
     assert!(directory.verify_target(embedder, &control, lane).is_ok());
     assert!(directory.verify_target(embedder, &foreign, lane).is_err());
     assert!(directory.verify(embedder, &control, lane).is_err());
+    let api = WorkerEnrollment {
+        worker_id: Uuid::from_u128(51),
+        certificate_sha256: Digest::from_bytes([51; 32]),
+        ..enrollment(1)
+    };
+    directory.install(api.clone(), Role::Api(text("db")), 1).unwrap();
+    let api = WorkerIdentity::from(&api);
+    assert!(directory.verify(api, &control, lane).is_ok());
+    assert_eq!(
+        directory.verify_target(api, &control, lane).unwrap_err().code,
+        ErrorCode::Unauthorized,
+    );
     directory.install_revocations(vec![from, embedder]);
     assert!(directory.verify_target(from, &control, lane).is_err());
     assert!(directory.verify_target(embedder, &control, lane).is_err());
