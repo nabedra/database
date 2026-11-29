@@ -48,6 +48,9 @@ pub const ONE_SHOT_ALPN: &[u8] = b"nabedra-oltp-worker/1";
 const MAGIC: &[u8; 8] = b"NABOTP01";
 const PROLOGUE_BYTES: usize = 173;
 const CLASSES: usize = 18;
+const SEARCH_FEED_REQUEST_BYTES: usize = 16 << 10;
+// A page can contain one full fixed command, its frame and its vector section.
+const SEARCH_FEED_REPLY_BYTES: usize = MAX_FIXED_COMMAND_BYTES + (1 << 20);
 
 /// Applied enrollment authenticates only transport identity. Application
 /// endpoints still require fresh authority in preflight. Control Raft trust
@@ -173,6 +176,7 @@ pub struct TransportConfig {
     pub handshake_slots: usize,
     pub preflight_slots: [usize; CLASSES],
     pub handler_slots: [usize; CLASSES],
+    /// Request section limit per lane. SearchFeed replies have their own limit.
     pub payload_bytes: [usize; CLASSES],
     pub decode_bytes: [usize; CLASSES],
     pub deadline: Duration,
@@ -250,12 +254,8 @@ impl Default for TransportConfig {
                 128 << 10,
                 128 << 10,
                 0,
-                // Search lanes: feed and embed requests are small; a query
-                // carries its probe vectors in section 1. A feed reply is one
-                // page of whole log entries, so it has to hold the largest
-                // entry's changes: at most a fixed command, and the page's
-                // frame and vector section around them (INT2).
-                MAX_FIXED_COMMAND_BYTES + (1 << 20),
+                // A query carries its probe vectors in section 1.
+                SEARCH_FEED_REQUEST_BYTES,
                 4 << 20,
                 1 << 20,
             ],
@@ -310,6 +310,7 @@ impl TransportConfig {
                 .iter()
                 .enumerate()
                 .any(|(i, &n)| (n == 0) != (i == TrafficClass::RaftProgress as usize))
+            || self.payload_bytes[TrafficClass::SearchFeed as usize] > SEARCH_FEED_REQUEST_BYTES
             || self.decode_bytes.contains(&0)
             || self.deadline.is_zero()
             || self.ping_idle.is_zero()
@@ -1181,7 +1182,7 @@ impl WorkerTransport {
                 .reserve_scratch(class.byte_class(), header_decode_bytes(class, header.len()))?;
             let plan = endpoint.preflight(&session, header.as_slice()).await?;
             drop(header_scratch);
-            validate_plan(&self.common.config, class, plan)?;
+            validate_request_plan(&self.common.config, class, plan)?;
             let handler = self
                 .common
                 .handler_pool(class, group)
@@ -1619,14 +1620,10 @@ impl WorkerClient {
         }
         let trust = self.common.directory.verify(identity, group, purpose)?;
         admit_trust(trust, group, purpose)?;
-        validate_reply(
-            &self.common.config,
-            class,
-            &ChargedReply {
-                header: header.clone(),
-                sections: sections.clone(),
-            },
-        )?;
+        if header.len() > header_limit(class) {
+            return Err(malformed("worker header exceeds limit").into());
+        }
+        validate_request_plan(&self.common.config, class, sections_plan(class, &sections))?;
         let nonce = nabedra_rt::ids::uuid_v4();
         let hello = Hello {
             cluster_id: group.cluster_id,
@@ -2048,10 +2045,34 @@ fn header_decode_bytes(class: TrafficClass, header_len: usize) -> usize {
         header_len * 32 + 4096
     }
 }
+fn validate_request_plan(
+    config: &TransportConfig,
+    class: TrafficClass,
+    plan: ReceivePlan,
+) -> Result<(), ProtocolError> {
+    validate_plan_limit(config, class, plan, config.payload_bytes[class as usize])
+}
+
+// Replies have their own SearchFeed limit. Incoming sessions already apply
+// the request limit before reading sections and match those lengths to the plan.
 fn validate_plan(
     config: &TransportConfig,
     class: TrafficClass,
     plan: ReceivePlan,
+) -> Result<(), ProtocolError> {
+    let limit = if class == TrafficClass::SearchFeed {
+        SEARCH_FEED_REPLY_BYTES
+    } else {
+        config.payload_bytes[class as usize]
+    };
+    validate_plan_limit(config, class, plan, limit)
+}
+
+fn validate_plan_limit(
+    config: &TransportConfig,
+    class: TrafficClass,
+    plan: ReceivePlan,
+    limit: usize,
 ) -> Result<(), ProtocolError> {
     let length = plan
         .section_lengths
@@ -2059,7 +2080,7 @@ fn validate_plan(
         .try_fold(0u64, |n, &length| n.checked_add(length))
         .ok_or_else(|| malformed("worker section lengths overflow"))?;
     if plan.class != class
-        || length > config.payload_bytes[class as usize] as u64
+        || length > limit as u64
         || plan.decode_budget_bytes > config.decode_bytes[class as usize]
         || class == TrafficClass::RaftProgress
             && plan.decode_budget_bytes > RAFT_PROGRESS_DECODE_BYTES
@@ -2076,20 +2097,39 @@ fn validate_reply(
     if reply.header.len() > header_limit(class) {
         return Err(malformed("worker header exceeds limit"));
     }
-    validate_plan(
-        config,
-        class,
-        ReceivePlan {
-            class,
-            section_lengths: std::array::from_fn(|i| {
-                reply.sections[i]
-                    .as_ref()
-                    .map_or(0, |bytes| bytes.len() as u64)
-            }),
-            decode_budget_bytes: 0,
-        },
-    )
+    validate_plan(config, class, sections_plan(class, &reply.sections))
 }
+
+fn sections_plan(
+    class: TrafficClass,
+    sections: &[Option<ChargedBytes>; MAX_SECTIONS],
+) -> ReceivePlan {
+    ReceivePlan {
+        class,
+        section_lengths: std::array::from_fn(|i| {
+            sections[i].as_ref().map_or(0, |bytes| bytes.len() as u64)
+        }),
+        decode_budget_bytes: 0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn search_feed_request_and_reply_limits_are_independent() {
+    let config = TransportConfig::default();
+    let class = TrafficClass::SearchFeed;
+    let plan = |bytes: usize| ReceivePlan {
+        class,
+        section_lengths: std::array::from_fn(|i| if i == 0 { bytes as u64 } else { 0 }),
+        decode_budget_bytes: 0,
+    };
+    assert_eq!(config.payload_bytes[class as usize], 16 << 10);
+    assert!(validate_request_plan(&config, class, plan(16 << 10)).is_ok());
+    assert!(validate_request_plan(&config, class, plan((16 << 10) + 1)).is_err());
+    assert!(validate_plan(&config, class, plan(33 << 20)).is_ok());
+    assert!(validate_plan(&config, class, plan((33 << 20) + 1)).is_err());
+}
+
 async fn read_sections(
     stream: &mut (impl AsyncRead + Unpin),
     common: &Common,
