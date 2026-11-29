@@ -298,6 +298,7 @@ pub(super) async fn collect_range(
             }
             ParticipantReply::VersionsCollectedWide {
                 rows,
+                advance,
                 versions,
                 vectors,
                 digest,
@@ -307,7 +308,7 @@ pub(super) async fn collect_range(
                 collect.vector_after = vector_after;
                 let next = nabedra_rt::time::timeout(
                     TIMEOUT,
-                    handle.wide_collection_command(collect, rows, digest),
+                    handle.wide_collection_command(collect, advance, digest),
                 )
                 .await
                 .map_err(|_| unavailable("version collection bookmark read timed out"))??;

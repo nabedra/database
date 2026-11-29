@@ -367,7 +367,7 @@ async fn vs16_a_backup_carries_rows_and_vectors_and_a_restore_derives_its_record
     assert!(matches!(
         s.collect(50, None, 128).await,
         ParticipantReply::VersionsCollected {
-            versions: 3,
+            versions: 4,
             vectors: 1,
             next: None,
             ..
@@ -574,7 +574,7 @@ async fn vs16_collection_refuses_lineage_and_images_below_its_floor() {
     assert!(matches!(
         s.collect(45, None, 128).await,
         ParticipantReply::VersionsCollected {
-            versions: 3,
+            versions: 4,
             vectors: 1,
             next: None,
             ..
@@ -602,7 +602,7 @@ async fn vs16_collection_refuses_lineage_and_images_below_its_floor() {
             .iter()
             .filter(|image| matches!(image.key, MvccKey::Row { .. }))
             .count(),
-        6
+        5
     );
 }
 

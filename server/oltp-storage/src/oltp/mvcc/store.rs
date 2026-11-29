@@ -293,6 +293,7 @@ pub enum ParticipantReply {
     },
     VersionsCollectedWide {
         rows: u16,
+        advance: u16,
         versions: u64,
         vectors: u64,
         digest: Digest,

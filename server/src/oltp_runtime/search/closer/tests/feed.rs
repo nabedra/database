@@ -978,7 +978,7 @@ async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barrie
     let stats = collect(leader, wide_safe).await.unwrap();
     assert_eq!(
         (stats.proposals, stats.pages, stats.rows, stats.versions, stats.vectors),
-        (2, 2, 2, 2, 1)
+        (2, 2, 2, 3, 1)
     );
     let mut cut = None;
     let safe_before = cluster.stamps.next.load(Ordering::SeqCst);

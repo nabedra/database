@@ -263,7 +263,7 @@ async fn vs16_collection_refuses_a_split_barrier_frozen_source_and_copying_child
     let mut s = S::new().await;
     copies::fill(&mut s).await;
     let before = s.get(2).await;
-    assert_eq!(s.collect(40, None, 128).await, collected(6, 3, 1, None));
+    assert_eq!(s.collect(40, None, 128).await, collected(6, 4, 1, None));
     assert_eq!(s.get(2).await, before);
 
     let split_id = nabedra_rt::ids::uuid_v4();
@@ -413,6 +413,7 @@ async fn vs16_collection_recovers_a_wide_continuation_and_checks_its_digest() {
     let reply = s.collect(12, None, 1).await;
     let ParticipantReply::VersionsCollectedWide {
         rows: 1,
+        advance: 1,
         versions: 0,
         vectors: 0,
         digest,
@@ -559,4 +560,34 @@ async fn vs16_collection_caps_reads_even_when_one_row_has_thousands_of_obsolete_
     assert!(finished);
     assert_eq!(s.count(VALUE).await, 1);
     assert_eq!(s.count(VECTOR).await, 1);
+}
+
+#[tokio::test]
+async fn vs16_collection_removes_a_deleted_row_only_below_the_cut() {
+    let mut s = S::new().await;
+    put(&mut s, 1, 10, None, Some(1)).await;
+    let delete = s.write(1, Some(10), None, Vec::new());
+    assert_eq!(s.direct(11, delete).await, applied(11));
+
+    assert_eq!(s.collect(11, None, 1).await, collected(1, 1, 1, None));
+    assert_eq!(s.count(HEAD).await, 1);
+    assert_eq!(s.count(VALUE).await, 1);
+    assert_eq!(s.at(1, 11).await.version, Some(11));
+
+    let stage = vec![s.put_row(
+        1, Some(11), serde_json::json!({"id": 1}), vec![s.set(PLAIN, s.dense(2))],
+    )];
+    let plan = s.f.queued_plan(16, &stage);
+    assert!(matches!(s.f.prepare(&plan, stage).await, ParticipantReply::PreparedPage { .. }));
+    assert_eq!(s.collect(12, None, 1).await, collected(1, 0, 0, None));
+    assert_eq!(s.count(HEAD).await, 1);
+    // Abort the only remaining reference to the tombstone.
+    s.abort(&plan).await;
+
+    assert_eq!(s.collect(12, None, 1).await, collected(1, 1, 0, None));
+    assert_eq!(s.count(HEAD).await, 0);
+    assert_eq!(s.count(VALUE).await, 0);
+    assert_eq!(s.count(VECTOR).await, 0);
+    assert_eq!(s.at(1, 12).await.version, None);
+    put(&mut s, 1, 17, None, Some(3)).await;
 }

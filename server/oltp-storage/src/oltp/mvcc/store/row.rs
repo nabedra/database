@@ -668,6 +668,7 @@ const CURSOR_BYTES: usize = 60 << 10;
 
 pub(super) struct CollectionPage {
     rows: u16,
+    removed_heads: u16,
     versions: u64,
     vectors: u64,
     bytes: usize,
@@ -681,6 +682,7 @@ impl CollectionPage {
     fn new() -> Self {
         Self {
             rows: 0,
+            removed_heads: 0,
             versions: 0,
             vectors: 0,
             bytes: 0,
@@ -713,13 +715,28 @@ impl CollectionPage {
         true
     }
 
+    // The head and its tombstone leave together. A very wide row can use the
+    // whole page, as for any single logical deletion.
+    fn forget_row(&mut self, view: &GroupRead<'_>, head: &[u8], anchor: &[u8]) -> bool {
+        let cost = view.delete_cost(head.len()) + view.delete_cost(anchor.len());
+        if self.bytes != 0 && self.bytes + cost > COLLECT_BYTES {
+            return false;
+        }
+        self.bytes += cost;
+        self.deletes.push(head.to_vec());
+        self.deletes.push(anchor.to_vec());
+        self.removed_heads += 1;
+        self.versions += 1;
+        true
+    }
+
     pub(super) fn has_deletes(&self) -> bool {
         !self.deletes.is_empty()
     }
 
     fn reply(self) -> Result<ParticipantReply, ProtocolError> {
         let Self {
-            rows, versions, vectors, next, vector_after, ..
+            rows, removed_heads, versions, vectors, next, vector_after, ..
         } = self;
         if let Some(key) = next
             .as_ref()
@@ -727,7 +744,7 @@ impl CollectionPage {
         {
             let digest = cursor_digest(key)?;
             return Ok(ParticipantReply::VersionsCollectedWide {
-                rows, versions, vectors, digest, vector_after,
+                rows, advance: rows - removed_heads, versions, vectors, digest, vector_after,
             });
         }
         Ok(ParticipantReply::VersionsCollected {
@@ -828,7 +845,7 @@ pub(super) fn scan_collection(
         }
         let state: Head = serde_json::from_slice(head.value()).map_err(|_| recovery_unknown())?;
         if state.intent.is_none()
-            && !collect_row(view, &head.key()[1..], command.safe_ts, resume.take(), &mut page)?
+            && !collect_row(view, head.key(), state.version, command.safe_ts, resume.take(), &mut page)?
         {
             page.next = Some(primary(head.key())?);
             break;
@@ -842,11 +859,13 @@ pub(super) fn scan_collection(
 
 fn collect_row(
     view: &mut GroupRead<'_>,
-    logical: &[u8],
+    head: &[u8],
+    newest: Option<CommitTs>,
     safe: ReadTs,
     resume: Option<search::CollectionVectorCursor>,
     page: &mut CollectionPage,
 ) -> Result<bool, ProtocolError> {
+    let logical = &head[1..];
     let prefix = tagged(VALUE, logical, 9)?;
     let mut cursor = prefix.clone();
     cursor.extend_from_slice(&(!safe.get()).to_be_bytes());
@@ -878,7 +897,9 @@ fn collect_row(
     // Later versions can only inherit a reference from the previous version.
     // Thus any vector newer than the anchor still has its originating
     // version, and the anchor holds every older reference that can survive.
-    let used = Version::decode(anchor.value())?.blobs;
+    let version = Version::decode(anchor.value())?;
+    let forget = at < safe && newest == Some(at) && version.value.is_none()
+        && version.blobs.is_empty() && version.source.is_empty();
     let prefix = tagged(VECTOR, logical, 11)?;
     let mut after = resume;
     cursor = vector_scan_start(logical, &prefix, after)?;
@@ -888,14 +909,18 @@ fn collect_row(
             return Ok(false);
         }
         let Some(blob) = view.first_key_from(&prefix, &cursor)? else {
+            if forget && !page.forget_row(view, head, anchor.key()) {
+                page.vector_after = after;
+                return Ok(false);
+            }
             return Ok(true);
         };
         let (column, stamp) = blob_id(&blob[prefix.len()..])?;
-        if stamp > at {
+        if stamp > at && !forget {
             // All later vectors of this column are also newer than the anchor.
             after = Some(search::CollectionVectorCursor { column, at: u64::MAX });
         } else {
-            if used.get(column) != Some(stamp) {
+            if version.blobs.get(column) != Some(stamp) {
                 if !page.delete(view, blob) {
                     page.vector_after = after;
                     return Ok(false);
