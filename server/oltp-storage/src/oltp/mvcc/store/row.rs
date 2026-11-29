@@ -671,6 +671,9 @@ impl RowImage {
             .0
             .keys()
             .all(|id| schema.column(*id).is_some_and(|column| column.source.is_some()))
+            && self.records.iter().all(|image| {
+                schema.column(image.column).is_some_and(|column| column.source.is_some())
+            })
             && self.vectors.iter().all(|image| {
                 schema.column(image.column).is_some_and(|column| {
                     image
