@@ -1216,6 +1216,12 @@ async fn rv_int2_a_range_serving_only_full_text_catches_up() {
         row: Some((r#"{"id":1,"tag":"hello"}"#.into(), None)),
     }]);
     f.until(Phase::Ready).await;
+    let calls = f.leader.barrier.calls();
+    assert!(calls.iter().any(|(_, _, req)| {
+        req.ranges
+            .iter()
+            .any(|r| r.group == group(G) && r.columns == [2])
+    }));
 }
 
 /// RV-INT2 proof: a routing change that lands while an install of the old routing epoch is in

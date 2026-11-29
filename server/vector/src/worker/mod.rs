@@ -666,6 +666,14 @@ impl TableIndex {
         self.ranges.get(&id).map_or(&[], |r| &r.schema.1)
     }
 
+    /// The columns named by a catch-up barrier for this range, from its applied search schema.
+    pub fn catch_up_columns(&self, id: RangeId) -> Vec<u16> {
+        self.ranges
+            .get(&id)
+            .map(|r| r.schema.1.iter().chain(&r.schema.2).copied().collect())
+            .unwrap_or_default()
+    }
+
     pub fn status(&self, id: RangeId) -> Result<TableRangeStatus> {
         let r = self.ranges.get(&id).ok_or(Error::NotHeld(id))?;
         let damage = match &r.service {

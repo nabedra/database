@@ -420,7 +420,7 @@ impl Worker {
             // A barrier names the columns it reads (F refuses none, DB-9): the ones this range
             // serves. With none served yet there is nothing to serve, and the range waits.
             let columns = self
-                .on_core(table, Class::Apply, move |t| t.serving(range).to_vec())
+                .on_core(table, Class::Apply, move |t| t.catch_up_columns(range))
                 .await
                 .unwrap_or_default();
             if columns.is_empty() {
