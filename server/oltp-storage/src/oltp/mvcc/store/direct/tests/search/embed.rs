@@ -2,6 +2,84 @@
 use super::*;
 use crate::oltp::mvcc::store::embed::EMBED_ATTEMPTS;
 
+#[tokio::test]
+async fn vs13_search_embedding_counts_track_batched_apply_failure_retry_and_delete() {
+    use crate::oltp::mvcc::store::embed::EmbedCounts;
+
+    let mut s = S::new().await;
+    let reads = |pending, failed| {
+        if pending == 0 && failed == 0 {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(EMBEDDED, EmbedCounts { pending, failed })])
+        }
+    };
+    let writes = (1..=3)
+        .map(|id| s.write(id, None, Some(row(id, "new")), Vec::new()))
+        .collect();
+    let commit = s.commit(10, writes);
+    assert_eq!(s.f.direct(&commit).await, applied(10));
+    assert_eq!(
+        s.f.machine().embed_counts(Some(vec![EMBEDDED])).await.unwrap(),
+        reads(3, 0)
+    );
+    for attempt in 0..EMBED_ATTEMPTS {
+        s.fail(1, 10, 10, attempt).await;
+    }
+    assert_eq!(
+        s.f.machine().embed_counts(Some(vec![EMBEDDED])).await.unwrap(),
+        reads(2, 1)
+    );
+    let requeue = ParticipantCommand::RequeueEmbedding(RequeueEmbedding {
+        authority: s.f.authority,
+        table_id: s.f.table,
+        primary_key: Key::Int64(1),
+        column: EMBEDDED,
+        source_version: ts(10),
+        id: ts(10),
+        generation: 0,
+    });
+    assert_eq!(
+        search_reply(s.f.replica.submit(requeue).await),
+        SearchReply::Requeued { attempts: EMBED_ATTEMPTS, limit: 2 * EMBED_ATTEMPTS },
+    );
+    let set = s.set_vector(2, 10, 10, 11);
+    assert!(matches!(s.embed(set).await, SearchReply::Set { .. }));
+    assert_eq!(
+        s.f.machine().embed_counts(Some(vec![EMBEDDED, 99])).await.unwrap(),
+        reads(2, 0)
+    );
+    let dropped = embedded(5);
+    assert!(matches!(s.fence(vec![dropped]).await, SearchReply::Fenced { .. }));
+    assert!(s.f.machine().embed_counts(None).await.unwrap().is_empty());
+    assert!(s.f.machine().embed_counts(Some(vec![EMBEDDED])).await.unwrap().is_empty());
+    let writes = [1, 3]
+        .into_iter()
+        .map(|id| s.write(id, Some(10), None, Vec::new()))
+        .collect();
+    let commit = s.commit(12, writes);
+    assert_eq!(s.f.direct(&commit).await, applied(12));
+    assert_eq!(
+        s.f.machine().embed_counts(Some(vec![EMBEDDED])).await.unwrap(),
+        reads(0, 0)
+    );
+}
+
+#[tokio::test]
+async fn vs13_search_embedding_counts_do_not_read_row_records() {
+    use crate::oltp::mvcc::store::embed::{EMBED, EmbedCounts};
+
+    let mut s = S::new().await;
+    put(&mut s, 1, None, 10, "text").await;
+    let record = s.records(EMBED).await.remove(0).0;
+    s.tamper(move |tx| tx.put(&record, b"damaged record")).await;
+    assert!(s.f.machine().embed_records(None, 1).await.is_err());
+    assert_eq!(
+        s.f.machine().embed_counts(None).await.unwrap(),
+        BTreeMap::from([(EMBEDDED, EmbedCounts { pending: 1, failed: 0 })])
+    );
+}
+
 fn row(key: i64, body: &str) -> serde_json::Value {
     serde_json::json!({"id": key, "body": body})
 }

@@ -34,7 +34,7 @@ use crate::oltp::mvcc::{
     vector::{ColumnId, MAX_SEARCH_COLUMNS, SearchColumn, VectorKind},
 };
 use crate::protocol::{ColumnType, Embed};
-use futures_util::{TryStreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use nabedra_oltp_types::types::{CommitTs, Text};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -1069,8 +1069,8 @@ impl NativePlanner {
     }
 
     /// `table.search_status`: the Catalog's column states with Control's
-    /// ready reports. The SDK shape: `{"columns": {name: {state, lag_ms,
-    /// pending_embeddings, failed_embeddings, recall}}}`.
+    /// ready reports. When a Data range is unavailable, the returned
+    /// counts cover the other ranges and the reply names the missing group.
     pub(super) async fn search_status(
         &self,
         pin: &PinnedCatalog,
@@ -1091,10 +1091,15 @@ impl NativePlanner {
             .filter(|column| matches!(&column.kind, CatalogSearchKind::Vector(vector) if vector.source.is_some()))
             .map(|column| column.id)
             .collect();
-        let counts = if let Some(reader) = self.search.0.get() {
+        let totals = if let Some(reader) = self.search.0.get() {
             embedding_totals(reader.as_ref(), &routes, &embedded).await?
+        } else if embedded.is_empty() {
+            EmbeddingTotals::default()
         } else {
-            BTreeMap::new()
+            EmbeddingTotals {
+                counts: BTreeMap::new(),
+                unavailable: routes.iter().map(|(group, _)| group.group_id).collect(),
+            }
         };
         let mut columns = serde_json::Map::new();
         for column in &search.columns {
@@ -1115,7 +1120,7 @@ impl NativePlanner {
                         .and_then(|range| range.lag_ms)
                 })
                 .try_fold(0u32, |worst, lag| lag.map(|lag| worst.max(lag)));
-            let count = counts.get(&column.id).copied().unwrap_or_default();
+            let count = totals.counts.get(&column.id).copied().unwrap_or_default();
             columns.insert(
                 column.name.as_str().to_owned(),
                 serde_json::json!({
@@ -1127,7 +1132,11 @@ impl NativePlanner {
                 }),
             );
         }
-        Ok(serde_json::json!({ "columns": columns }))
+        let mut reply = serde_json::json!({ "columns": columns });
+        if !totals.unavailable.is_empty() {
+            reply["unavailable_ranges"] = serde_json::json!(totals.unavailable);
+        }
+        Ok(reply)
     }
     /// The group ids the table routes to at `pin`, without probing them.
     async fn route_groups(
@@ -1167,30 +1176,50 @@ impl NativePlanner {
     }
 }
 
+#[derive(Default)]
+struct EmbeddingTotals {
+    counts: BTreeMap<ColumnId, EmbedCounts>,
+    unavailable: Vec<Uuid>,
+}
+
 async fn embedding_totals(
     reader: &dyn SearchReadiness,
     routes: &[(GroupIdentity, u64)],
     columns: &[ColumnId],
-) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
-    let mut totals = BTreeMap::<ColumnId, EmbedCounts>::new();
+) -> Result<EmbeddingTotals, ProtocolError> {
+    let mut totals = EmbeddingTotals::default();
     if columns.is_empty() {
         return Ok(totals);
     }
     for batch in routes.chunks(MAX_COUNT_READS) {
         let mut reads = FuturesUnordered::new();
         for (group, epoch) in batch {
-            reads.push(reader.embedding_counts(group, *epoch, columns));
+            reads.push(async move {
+                (group.group_id, reader.embedding_counts(group, *epoch, columns).await)
+            });
         }
-        while let Some(counts) = reads.try_next().await? {
+        while let Some((group, result)) = reads.next().await {
+            let counts = match result {
+                Ok(counts) => counts,
+                Err(error) if matches!(
+                    error.code,
+                    ErrorCode::SearchUnavailable | ErrorCode::StorageUnavailable | ErrorCode::Overloaded
+                ) => {
+                    totals.unavailable.push(group);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for column in columns {
                 if let Some(count) = counts.get(column) {
-                    let total = totals.entry(*column).or_default();
+                    let total = totals.counts.entry(*column).or_default();
                     total.pending = total.pending.saturating_add(count.pending);
                     total.failed = total.failed.saturating_add(count.failed);
                 }
             }
         }
     }
+    totals.unavailable.sort_unstable();
     Ok(totals)
 }
 

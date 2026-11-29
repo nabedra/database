@@ -226,7 +226,7 @@ impl RowWrite<'_> {
         // A dropped column's record goes with the first write after the drop.
         for id in old.source.0.keys() {
             if self.schema.column(*id).is_none() {
-                embed::delete(tx, self.logical, *id)?;
+                embed::delete_retired_record(tx, self.logical, *id)?;
             }
         }
         Ok(next)

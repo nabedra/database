@@ -414,7 +414,7 @@ async fn describe(
     }
     Ok(Ok((head, view)))
 }
-fn config_in(view: &mut GroupRead<'_>) -> Result<Config, ProtocolError> {
+pub(super) fn config_in(view: &mut GroupRead<'_>) -> Result<Config, ProtocolError> {
     let raw = view.pinned(CONFIG)?.ok_or_else(invalid)?;
     if raw.len() > METADATA_BYTES {
         return Err(recovery_unknown());

@@ -93,7 +93,13 @@ function count(value: unknown): value is bigint {
 }
 
 function statusResult(data: unknown): Record<string, SearchStatus> {
-  if (!hasFields(data, "columns") || !isRecord(data.columns)) throw new ProtocolError("Invalid search status")
+  if ((!hasFields(data, "columns") && !hasFields(data, "columns", "unavailable_ranges"))
+      || !isRecord(data.columns)) throw new ProtocolError("Invalid search status")
+  if (Object.hasOwn(data, "unavailable_ranges")
+      && (!Array.isArray(data.unavailable_ranges)
+        || data.unavailable_ranges.some((group) => typeof group !== "string" || !tableIdPattern.test(group)))) {
+    throw new ProtocolError("Invalid unavailable search ranges")
+  }
   return Object.fromEntries(Object.entries(data.columns).map(([column, status]) => {
     validateIdentifier(column)
     if (!hasFields(status, "state", "lag_ms", "pending_embeddings", "failed_embeddings", "recall")

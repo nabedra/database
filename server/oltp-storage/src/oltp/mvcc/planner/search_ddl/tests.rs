@@ -46,7 +46,7 @@ fn ids(search: &CatalogSearch) -> Vec<(String, ColumnId)> {
 
 #[tokio::test]
 async fn vs14_search_status_sums_current_incarnations_across_ranges_without_ready_reports() {
-    struct Counts;
+    struct Counts(bool);
     impl SearchReadiness for Counts {
         fn readiness(&self, _: Uuid) -> ResolveFuture<'_, Vec<RangeReadiness>> {
             Box::pin(async { Ok(Vec::new()) })
@@ -62,6 +62,9 @@ async fn vs14_search_status_sums_current_incarnations_across_ranges_without_read
                 let range = group.group_id.as_u128() as u64;
                 assert_eq!(routing_epoch, range);
                 assert_eq!(columns, [2, 8]);
+                if self.0 && range == 2 {
+                    return Err(crate::oltp::failure(ErrorCode::SearchUnavailable, "Data leader unavailable"));
+                }
                 Ok(BTreeMap::from([
                     (
                         1,
@@ -104,13 +107,14 @@ async fn vs14_search_status_sums_current_incarnations_across_ranges_without_read
         )
     });
     assert!(
-        embedding_totals(&Counts, &routes, &[])
+        embedding_totals(&Counts(false), &routes, &[])
             .await
             .unwrap()
+            .counts
             .is_empty()
     );
     assert_eq!(
-        embedding_totals(&Counts, &routes, &[2, 8]).await.unwrap(),
+        embedding_totals(&Counts(false), &routes, &[2, 8]).await.unwrap().counts,
         BTreeMap::from([
             (
                 2,
@@ -128,6 +132,10 @@ async fn vs14_search_status_sums_current_incarnations_across_ranges_without_read
             ),
         ]),
     );
+    let partial = embedding_totals(&Counts(true), &routes, &[2, 8]).await.unwrap();
+    assert_eq!(partial.unavailable, [routes[1].0.group_id]);
+    assert_eq!(partial.counts[&2], EmbedCounts { pending: 1, failed: 11 });
+    assert_eq!(partial.counts[&8], EmbedCounts { pending: 0, failed: 1 });
 }
 
 /// `table.create`: ids 1, 2, ... in name order, vector columns first, all

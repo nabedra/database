@@ -417,7 +417,7 @@ async fn dispatch(
                 return Err(invalid());
             }
             let counts = read_current(handle, &epochs, request.range.routing_epoch, async || {
-                count_records(handle, |id| request.columns.contains(&id)).await
+                handle.embed_counts_local(Some(request.columns)).await
             })
             .await?;
             Ok(SearchAnswer::EmbedCounts(counts))
@@ -705,33 +705,8 @@ async fn lease(
 pub async fn embed_counts(
     range: &ParticipantHandle,
 ) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
-    count_records(range, |_| true).await
-}
-
-async fn count_records(
-    range: &ParticipantHandle,
-    include: impl Fn(ColumnId) -> bool,
-) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
     let leader = token(range).ok_or_else(unavailable)?;
-    let mut after = None;
-    let mut counts: BTreeMap<ColumnId, EmbedCounts> = BTreeMap::new();
-    loop {
-        let page = range.embed_records_local(after, PAGE).await?;
-        let Some(last) = page.last() else { break };
-        after = Some((last.key.clone(), last.column));
-        for item in page {
-            if !include(item.column) {
-                continue;
-            }
-            let counts = counts.entry(item.column).or_default();
-            let count = if item.record.failed.is_some() {
-                &mut counts.failed
-            } else {
-                &mut counts.pending
-            };
-            *count = count.checked_add(1).ok_or_else(unavailable)?;
-        }
-    }
+    let counts = range.embed_counts_local(None).await?;
     if token(range) != Some(leader) {
         return Err(unavailable());
     }

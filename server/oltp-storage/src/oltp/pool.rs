@@ -48,7 +48,7 @@ pub(crate) use resources::{DEFAULT_REPLY_DECODE_BYTES, GroupCapacityLease};
 #[doc(hidden)]
 pub use tests::acceptance_damaged_checkpoints;
 
-use super::{failure, recovery_unknown};
+use super::{failure, mvcc::store::embed, recovery_unknown};
 use crate::protocol::{ErrorCode, ProtocolError};
 use bytes::Bytes;
 use nabedra_kv::{Durability, Snapshot, Store, WriteBatch};
@@ -1162,7 +1162,10 @@ impl GroupStore {
                     }
                     let transition = work(&mut transaction)?;
                     let response = match transition {
-                        Transition::Commit(response) => response,
+                        Transition::Commit(response) => {
+                            embed::flush_count_changes(&mut transaction)?;
+                            response
+                        }
                         Transition::Reject(response) => {
                             transaction.batch.clear();
                             transaction.batch_used = 12;
@@ -1978,6 +1981,7 @@ pub struct GroupTransaction<'a> {
     batch_used: usize,
     batch_limit: usize,
     _batch_charge: ByteReservation,
+    pub(crate) embed_count_changes: embed::CountChanges,
 }
 impl<'a> GroupTransaction<'a> {
     fn new(
@@ -1998,6 +2002,7 @@ impl<'a> GroupTransaction<'a> {
             batch_used: 12,
             batch_limit: budget.batch_bytes,
             _batch_charge: batch,
+            embed_count_changes: Default::default(),
         }
     }
     /// Temporary private encoding has one owner, is copied into the native

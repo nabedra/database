@@ -6,6 +6,7 @@
 //! and its own identity, the commit timestamp that created it, so a report that
 //! was made for another text, another record or another attempt matches nothing.
 //! (The plan calls the tag `'E'`, which the expiry index of dedup records has.)
+//! Live incarnations also have a counter in the same replicated batch.
 use super::{
     feed::Changes,
     row::Version,
@@ -13,12 +14,14 @@ use super::{
     *,
 };
 use crate::oltp::{
-    mvcc::vector::{ColumnId, SearchColumn, VectorValue},
+    mvcc::vector::{ColumnId, MAX_SEARCH_COLUMNS, SearchColumn, VectorValue},
     pool::GroupRead,
 };
 use nabedra_oltp_types::types::Text;
+use std::collections::BTreeMap;
 
 pub(super) const EMBED: u8 = b'e';
+const COUNTS: &[u8] = b"mvcc/embed-counts/v1/";
 /// Provider attempts before a record becomes a failure, and per requeue.
 pub const EMBED_ATTEMPTS: u32 = 10;
 /// Bounds shared by the backfill apply path and the lease reader.
@@ -107,9 +110,32 @@ pub(super) fn put(
     column: ColumnId,
     record: &EmbedRecord,
 ) -> Result<(), ProtocolError> {
+    let before = load(tx, logical, column)?;
+    count_change(
+        tx,
+        column,
+        before.as_ref().map(|record| record.failed.is_some()),
+        Some(record.failed.is_some()),
+    )?;
     tx.put_serialized(&row::column_key(EMBED, logical, column, None)?, record)
 }
 pub(super) fn delete(
+    tx: &mut GroupTransaction<'_>,
+    logical: &[u8],
+    column: ColumnId,
+) -> Result<(), ProtocolError> {
+    let before = load(tx, logical, column)?;
+    count_change(
+        tx,
+        column,
+        before.as_ref().map(|record| record.failed.is_some()),
+        None,
+    )?;
+    delete_retired_record(tx, logical, column)
+}
+
+/// The fence already removed the counter for a retired incarnation.
+pub(super) fn delete_retired_record(
     tx: &mut GroupTransaction<'_>,
     logical: &[u8],
     column: ColumnId,
@@ -459,6 +485,106 @@ pub struct EmbedCounts {
     pub failed: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CountChange {
+    column: ColumnId,
+    counts: [i32; 2],
+}
+
+// A range has at most MAX_SEARCH_COLUMNS live incarnations. A command
+// changes any particular record at most once, against one pinned snapshot.
+pub(crate) type CountChanges = [Option<CountChange>; MAX_SEARCH_COLUMNS];
+
+fn count_change(
+    tx: &mut GroupTransaction<'_>,
+    column: ColumnId,
+    before_failed: Option<bool>,
+    after_failed: Option<bool>,
+) -> Result<(), ProtocolError> {
+    if before_failed == after_failed {
+        return Ok(());
+    }
+    let counts = &mut tx
+        .embed_count_changes
+        .iter_mut()
+        .find(|change| change.is_none_or(|change| change.column == column))
+        .ok_or_else(recovery_unknown)?
+        .get_or_insert(CountChange {
+            column,
+            counts: [0; 2],
+        })
+        .counts;
+    if let Some(failed) = before_failed {
+        let count = &mut counts[usize::from(failed)];
+        *count = count.checked_sub(1).ok_or_else(recovery_unknown)?;
+    }
+    if let Some(failed) = after_failed {
+        let count = &mut counts[usize::from(failed)];
+        *count = count.checked_add(1).ok_or_else(recovery_unknown)?;
+    }
+    Ok(())
+}
+
+fn count_key(column: ColumnId) -> [u8; COUNTS.len() + 2] {
+    let mut key = [0; COUNTS.len() + 2];
+    key[..COUNTS.len()].copy_from_slice(COUNTS);
+    key[COUNTS.len()..].copy_from_slice(&column.to_be_bytes());
+    key
+}
+
+fn decode_counts(raw: Option<&[u8]>) -> Result<EmbedCounts, ProtocolError> {
+    let Some(raw) = raw else {
+        return Ok(EmbedCounts::default());
+    };
+    let ([pending, failed], []) = raw.as_chunks::<8>() else {
+        return Err(recovery_unknown());
+    };
+    Ok(EmbedCounts {
+        pending: u64::from_be_bytes(*pending),
+        failed: u64::from_be_bytes(*failed),
+    })
+}
+
+pub(super) fn retire_counts(
+    tx: &mut GroupTransaction<'_>,
+    column: ColumnId,
+) -> Result<(), ProtocolError> {
+    let key = count_key(column);
+    if tx.pinned(&key)?.is_some() {
+        tx.delete(&key)?;
+    }
+    Ok(())
+}
+
+/// Apply each column's net change once even when a page touches many rows.
+pub(crate) fn flush_count_changes(tx: &mut GroupTransaction<'_>) -> Result<(), ProtocolError> {
+    for change in tx.embed_count_changes.into_iter().map_while(|change| change) {
+        let [pending, failed] = change.counts;
+        if pending == 0 && failed == 0 {
+            continue;
+        }
+        let key = count_key(change.column);
+        let before = decode_counts(tx.pinned(&key)?.as_deref())?;
+        let pending = before
+            .pending
+            .checked_add_signed(i64::from(pending))
+            .ok_or_else(recovery_unknown)?;
+        let failed = before
+            .failed
+            .checked_add_signed(i64::from(failed))
+            .ok_or_else(recovery_unknown)?;
+        if pending == 0 && failed == 0 {
+            tx.delete(&key)?;
+        } else {
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&pending.to_be_bytes());
+            bytes[8..].copy_from_slice(&failed.to_be_bytes());
+            tx.put(&key, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
 /// One waiting or failed embedding, for the leader's lease and for status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -483,6 +609,46 @@ impl OwnedPayload for EmbedItems {
     }
 }
 impl ParticipantMachine {
+    pub(crate) async fn embed_counts(
+        &self,
+        columns: Option<Vec<ColumnId>>,
+    ) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
+        const BUDGET: TransactionBudget = TransactionBudget {
+            scratch_bytes: 16 << 10,
+            batch_bytes: 0,
+            output_bytes: 4 << 10,
+        };
+        if columns
+            .as_ref()
+            .is_some_and(|columns| columns.len() > MAX_SEARCH_COLUMNS)
+        {
+            return Err(invalid());
+        }
+        let bytes = self
+            .store
+            .read(BUDGET, move |view| {
+                let columns = match columns {
+                    Some(columns) => columns,
+                    None => search_image::config_in(view)?
+                        .search
+                        .into_iter()
+                        .flat_map(|schema| schema.columns)
+                        .filter_map(|column| column.source.is_some().then_some(column.id))
+                        .collect(),
+                };
+                let mut counts = BTreeMap::new();
+                for column in columns {
+                    let value = decode_counts(view.pinned(&count_key(column))?.as_deref())?;
+                    if value != EmbedCounts::default() {
+                        counts.insert(column, value);
+                    }
+                }
+                view.encode(&counts)
+            })
+            .await?;
+        serde_json::from_slice(bytes.as_slice()).map_err(|_| recovery_unknown())
+    }
+
     /// Up to `max_items` records of this replica's applied state, in key order
     /// after `after`. The caller took the read barrier.
     pub async fn embed_records(
@@ -546,6 +712,19 @@ impl ParticipantMachine {
     }
 }
 impl ParticipantHandle {
+    /// Bounded per-incarnation counters behind the leader's read barrier.
+    /// With no explicit selection, reads the locally fenced incarnations.
+    pub async fn embed_counts_local(
+        &self,
+        columns: Option<Vec<ColumnId>>,
+    ) -> Result<BTreeMap<ColumnId, EmbedCounts>, ProtocolError> {
+        if self.remote.is_some() {
+            return Err(invalid());
+        }
+        self.local_consensus().ensure_linearizable_lease().await?;
+        self.local_machine().embed_counts(columns).await
+    }
+
     /// `ParticipantMachine::embed_records` behind the leader's read barrier.
     pub async fn embed_records_local(
         &self,

@@ -62,8 +62,16 @@ def _count(value: object) -> bool:
 
 
 def _status_result(data: object) -> dict[str, SearchStatus]:
-    if type(data) is not dict or set(data) != {'columns'} or type(data['columns']) is not dict:
+    if (type(data) is not dict or set(data) not in ({'columns'}, {'columns', 'unavailable_ranges'})
+            or type(data['columns']) is not dict):
         raise ProtocolError('Invalid search status')
+    unavailable = data.get('unavailable_ranges', [])
+    try:
+        if type(unavailable) is not list or any(
+                type(group) is not str or str(UUID(group)) != group for group in unavailable):
+            raise ProtocolError('Invalid unavailable search ranges')
+    except ValueError:
+        raise ProtocolError('Invalid unavailable search ranges') from None
     for column, status in data['columns'].items():
         validate_identifier(column)
         if (type(status) is not dict or set(status) != _STATUS_FIELDS

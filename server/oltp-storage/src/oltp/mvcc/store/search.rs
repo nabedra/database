@@ -442,15 +442,20 @@ pub(super) fn fence(
     };
     if let Some(current) = &config.search {
         for column in &current.columns {
-            if column.source.is_none() || current.serving.contains(&column.id) {
+            if column.source.is_none() {
+                continue;
+            }
+            let dropped = !command.columns.iter().any(|next| next.id == column.id);
+            if dropped {
+                embed::retire_counts(tx, column.id)?;
+            }
+            if current.serving.contains(&column.id) {
                 continue;
             }
             if command.serving.contains(&column.id) && !backfill::complete(tx.read_view(), column.id)? {
                 return rejected(tx, Fault::Incomplete);
             }
-            if !command.columns.iter().any(|next| next.id == column.id)
-                || command.serving.contains(&column.id)
-            {
+            if dropped || command.serving.contains(&column.id) {
                 backfill::clear(tx, column.id)?;
             }
         }
