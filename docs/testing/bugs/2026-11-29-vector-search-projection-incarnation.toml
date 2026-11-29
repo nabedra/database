@@ -1,0 +1,15 @@
+id = "VEC-BUG-search-projection-incarnation"
+title = "Projection can pick an incarnation absent from the search layout"
+class = "stale-route-topology-schema"
+module = "vector"
+guarantees = ["VEC-G08"]
+scenarios = ["VS14"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::vs14_projection_uses_the_incarnation_in_the_index_layout"
+seed = "unknown"
+evidence = "w4/rv-kw.md finding 7"
+why_not_caught = "Projection tests used names and incarnations from the same schema cut."
+invariant_added = "Only an incarnation present in the serving layout can supply a pinned vector for a projected column name."
+fix_commits = ["191e00194247c0c0cff7548dc5a280fb3d439d4a"]
+revert_patch_ok = true
