@@ -911,6 +911,15 @@ async fn vs14_move_ready_needs_every_page_of_the_workers_shard_snapshot() {
             routing_epoch: 1,
         })
         .collect();
+    // Each route has an enrolled voter. The fake feed stays unhosted
+    // because this test sets the apply positions explicitly.
+    for route in &r.shards {
+        let id = route.group.group_id;
+        f.directory.voters.lock().unwrap().insert(
+            id,
+            vec![Voter { addr: voter(id.as_u128(), 1), zone: "a".into() }],
+        );
+    }
     let mut second = r.clone();
     second.shards = r.shards.split_off(13);
     r.next = Some(Key::Int64(13));
