@@ -626,6 +626,7 @@ impl LocalServices {
             });
             let control_client =
                 ControlClient::new(manager.client(), shared.clone(), group.clone(), routes)?;
+            // Apply enrolled search roles and operator pins to the lone Control handle.
             control.use_registered_directory(directory.clone())?;
             directory.refresh(&control_client).await?;
             directory_refresh = Some(nabedra_rt::task::spawn(
