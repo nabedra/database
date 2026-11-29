@@ -242,6 +242,7 @@ impl Fx {
             self.control.clone(),
             self.directory.clone(),
         )
+        .await
         .unwrap();
         self.search = Some(Search {
             running,

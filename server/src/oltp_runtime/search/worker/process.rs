@@ -20,10 +20,13 @@ use crate::{
         },
         types::{GroupIdentity, GroupKind, Text, WorkerEnrollment},
     },
-    protocol::{ProtocolError, TableDescriptor},
+    protocol::{ErrorCode, ProtocolError, TableDescriptor},
 };
-use std::{io::Read, path::Path, sync::Arc};
+use std::{future::Future, io::Read, path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
 
 struct Cluster {
     control: Arc<ControlClient>,
@@ -115,6 +118,19 @@ impl Directory for Cluster {
                 zone: Text::new(member.zone).map_err(|_| invalid("invalid search zone"))?,
                 budget_bytes: member.budget_bytes,
             };
+            // The member key is the worker UUID in byte order and the cursor is exclusive.
+            let after = member
+                .enrollment
+                .worker_id
+                .as_u128()
+                .checked_sub(1)
+                .map(Uuid::from_u128);
+            let reply = self
+                .control
+                .search(SearchRequest::Read(SearchRead::Members { after, max: 1 }))
+                .await?;
+            let page = reply.decode_section::<InventoryPage<SearchMember>>(0)?;
+            check_enrollment(&member, page.items.first())?;
             command(&self.control, SearchCommand::Enroll(member)).await?;
             Ok(())
         })
@@ -156,6 +172,55 @@ impl Directory for Cluster {
     }
 }
 
+fn check_enrollment(
+    configured: &SearchMember,
+    enrolled: Option<&SearchMember>,
+) -> Result<(), ProtocolError> {
+    let enrolled = enrolled
+        .filter(|enrolled| {
+            enrolled.enrollment == configured.enrollment
+                && enrolled.database == configured.database
+                && enrolled.role == configured.role
+        })
+        .ok_or_else(|| invalid("search TLS bootstrap differs from applied Control enrollment"))?;
+    let message = match (
+        configured.zone == enrolled.zone,
+        configured.budget_bytes == enrolled.budget_bytes,
+    ) {
+        (true, true) => return Ok(()),
+        (false, true) => "search TOML zone differs from applied Control enrollment",
+        (true, false) => "search TOML budget_bytes differs from applied Control enrollment",
+        (false, false) => {
+            "search TOML zone and budget_bytes differ from applied Control enrollment"
+        }
+    };
+    Err(invalid(message))
+}
+
+pub(super) async fn retry_control<T, F: Future<Output = Result<T, ProtocolError>>>(
+    stage: &'static str,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T, ProtocolError> {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match attempt().await {
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::StorageUnavailable
+                        | ErrorCode::OutcomeUnknown
+                        | ErrorCode::Overloaded
+                ) =>
+            {
+                tracing::debug!(stage, code=?error.code, message=%error.message, delay_ms=delay.as_millis(), "search worker Control startup retry");
+            }
+            result => return result,
+        }
+        nabedra_rt::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
 pub(super) async fn run(options: WorkerOptions) -> Result<(), &'static str> {
     start(options, shutdown_signal()).await.map_err(|error| {
         eprintln!(
@@ -168,7 +233,7 @@ pub(super) async fn run(options: WorkerOptions) -> Result<(), &'static str> {
 
 async fn start(
     options: WorkerOptions,
-    shutdown: impl std::future::Future<Output = ()> + Send,
+    shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), ProtocolError> {
     let mut text = String::new();
     std::fs::File::open(&options.config)
@@ -214,14 +279,6 @@ async fn start(
         connection.shared.clone(),
         nabedra_rt::ids::uuid_v4(),
     );
-    // These voters must already recognize the operator-provisioned search member.
-    tracing::debug!("search worker loading Control revocations");
-    connection
-        .directory
-        .seed_remote_revocations(&*connection.control)
-        .await?;
-    tracing::debug!("search worker loading Control enrollment");
-    connection.directory.refresh(&connection.control).await?;
     let cluster = Arc::new(Cluster {
         control: connection.control.clone(),
         peers: connection.directory.clone(),
@@ -229,16 +286,37 @@ async fn start(
         catalog,
         enrollment,
     });
-    let worker = launch(
-        config,
-        connection.transport.client(),
-        connection.shared,
-        query,
-        connection.directory.clone(),
-        cluster.clone(),
-        cluster,
-    )
-    .map_err(unavailable)?;
+    let startup = async {
+        // The Control voters must recognize the operator-provisioned search member.
+        tracing::debug!("search worker loading Control revocations");
+        retry_control("revocations", || {
+            connection
+                .directory
+                .seed_remote_revocations(&*connection.control)
+        })
+        .await?;
+        tracing::debug!("search worker loading Control enrollment");
+        retry_control("peer directory", || {
+            connection.directory.refresh(&connection.control)
+        })
+        .await?;
+        launch(
+            config,
+            connection.transport.client(),
+            connection.shared,
+            query,
+            connection.directory.clone(),
+            cluster.clone(),
+            cluster,
+        )
+        .await
+    };
+    tokio::pin!(shutdown);
+    let worker = tokio::select! {
+        biased;
+        _ = &mut shutdown => return connection.registry.close_worker(),
+        result = startup => result?,
+    };
     tracing::debug!(
         tables = worker.worker.config.tables.len(),
         "search worker started"

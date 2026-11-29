@@ -6,7 +6,9 @@
 //! never deletes a later one. An assignment at or below the largest epoch it dropped is ignored.
 //! The report is a heartbeat: it repeats every poll until Control has it.
 use super::{
-    Phase, RangeInfo, Voter, Worker, convert, refused,
+    Config, Directory, Phase, RangeInfo, Voter, Worker, convert,
+    process::retry_control,
+    refused,
     rpc::{RequestBatch, range_too_large, record_batch_refusal, request_batches},
 };
 use crate::oltp_replication::{
@@ -61,30 +63,35 @@ fn inside(
     start && end
 }
 
-impl Worker {
+impl Config {
     /// Enrolls with Control under the search role.
-    pub(crate) async fn enroll(&self) -> Result<(), crate::protocol::ProtocolError> {
-        let c = &self.config;
+    pub(super) async fn enroll(
+        &self,
+        directory: &dyn Directory,
+    ) -> Result<(), crate::protocol::ProtocolError> {
         let member = Enrollment {
-            worker_id: c.worker_id,
-            database: c.database.clone(),
-            zone: c.zone.clone(),
-            budget_bytes: c.budget_bytes,
+            worker_id: self.worker_id,
+            database: self.database.clone(),
+            zone: self.zone.clone(),
+            budget_bytes: self.budget_bytes,
         };
-        self.ports.directory.enroll(member).await
+        retry_control("enrollment", || directory.enroll(member.clone()))
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(worker=%self.worker_id, code=?error.code, message=%error.message, "search worker enrollment refused");
+            })?;
+        tracing::debug!(worker=%self.worker_id, "search worker enrolled");
+        Ok(())
     }
+}
 
-    /// Enrolls, then runs the poll loop until the worker shuts down.
+impl Worker {
+    /// Runs the poll loop for an enrolled worker until it shuts down.
     pub(crate) fn spawn_loops(self: &Arc<Self>) {
         let me = self.clone();
         let mut stopped = self.stopped.subscribe();
         nabedra_rt::task::spawn(async move {
             let run = async move {
-                while let Err(error) = me.enroll().await {
-                    tracing::debug!(code=?error.code, message=%error.message, "search enrollment retry");
-                    nabedra_rt::time::sleep(me.config.poll).await;
-                }
-                tracing::debug!(worker=%me.config.worker_id, "search worker enrolled");
                 let mut last_checkpoint = nabedra_rt::time::now();
                 loop {
                     me.poll().await;

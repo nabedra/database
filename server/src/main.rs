@@ -79,6 +79,10 @@ async fn run_cli() -> ExitCode {
                             rpc_trace,
                         )
                         .with_target("nabedra_database_server::oltp_runtime", rpc_trace)
+                        .with_target(
+                            "nabedra_database_server::oltp_runtime::search::worker::assign",
+                            rpc_trace.max(tracing::level_filters::LevelFilter::WARN),
+                        )
                         .with_target("nabedra_database_server::oltp_replication::manager::data_factory", rpc_trace)
                         .with_target("nabedra_database_server::oltp_replication::authority::control::forwarding", rpc_trace)
                         .with_target("nabedra_database_server::oltp_replication::typed_network", rpc_trace)

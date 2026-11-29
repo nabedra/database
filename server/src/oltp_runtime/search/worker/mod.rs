@@ -93,7 +93,7 @@ impl Running {
 /// Starts a search worker on a worker transport: E's and F's RPCs as the feed and barrier
 /// clients, `control` and `directory` for J's parts, and the SearchQuery lane bound under the
 /// cluster's Control identity in `query`, the transport's registry reservation of it (Q4).
-pub(crate) fn launch(
+pub(crate) async fn launch(
     config: Config,
     transport: WorkerClient,
     shared: Arc<WorkerSharedResources>,
@@ -101,7 +101,8 @@ pub(crate) fn launch(
     roles: Arc<dyn RoleCheck>,
     control: Arc<dyn SearchControl>,
     directory: Arc<dyn Directory>,
-) -> Result<Running, &'static str> {
+) -> Result<Running, ProtocolError> {
+    config.enroll(&*directory).await?;
     let client = SearchClient::new(transport, shared.clone(), nabedra_rt::ids::uuid_v4());
     let ports = Ports {
         feed: client.clone(),
@@ -109,14 +110,15 @@ pub(crate) fn launch(
         control,
         directory,
     };
-    let worker = Worker::start(config, ports, shared, Mutants::default())?;
+    let worker = Worker::start(config, ports, shared, Mutants::default())
+        .map_err(super::connection::unavailable)?;
     let identity = query.lease().identity().clone();
     query
         .bind(
             Purpose::SearchQuery,
             QueryEndpoint::new(worker.clone(), identity, roles),
         )
-        .map_err(|_| "cannot bind the search query lane")?;
+        .map_err(|_| super::connection::unavailable("cannot bind the search query lane"))?;
     worker.spawn_loops();
     Ok(Running {
         worker,
