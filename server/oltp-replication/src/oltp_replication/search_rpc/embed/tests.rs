@@ -428,9 +428,16 @@ impl LeaseFixture {
     }
 
     async fn write(&self, id: i64, prior: Option<u64>, at: u64, body: &str) {
+        self.write_value(id, prior, at, serde_json::json!({"id": id, "body": body}))
+            .await;
+    }
+
+    async fn write_value(&self, id: i64, prior: Option<u64>, at: u64, value: serde_json::Value) {
         let epochs = self.handle.direct_epochs().await.unwrap();
         let json = |value: serde_json::Value| {
-            CanonicalJson::from_serializable(self.handle.resources(), &value, 4096).unwrap()
+            CanonicalJson::from_serializable(
+                self.handle.resources(), &value, crate::protocol::MAX_BODY_BYTES,
+            ).unwrap()
         };
         let commit_ts = CommitTs::new(at).unwrap();
         let reply = self
@@ -445,7 +452,7 @@ impl LeaseFixture {
                 writes: vec![DirectWrite {
                     key: self.key(id),
                     expected_version: prior.map(|ts| CommitTs::new(ts).unwrap()),
-                    value: Some(json(serde_json::json!({"id": id, "body": body}))),
+                    value: Some(json(value)),
                     index: Vec::new(),
                     search: Some(Box::default()),
                 }],
@@ -808,4 +815,54 @@ async fn rv_eb_one_wide_pending_row_does_not_block_later_rows() {
             answer.err()
         );
     }
+}
+
+#[tokio::test]
+async fn vs13_embedding_lease_records_both_size_failures_and_advances() {
+    let f = LeaseFixture::new().await;
+    f.write_value(1, None, 10, serde_json::json!({
+        "id": 1, "body": "small", "padding": "x".repeat(4 << 20),
+    })).await;
+    f.write(2, None, 11, &"x".repeat(2 << 20)).await;
+    f.write(3, None, 12, "embeddable").await;
+
+    let LeaseReply::Items { items, .. } = f.lease().await else {
+        panic!("expected lease items");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].key, f.key(3));
+    assert_eq!(items[0].text, "embeddable");
+    {
+        let leases = f.worker.leases(&f.handle);
+        let leases = leases.lock().await;
+        assert_eq!(leases.column_cursors.get(&1), Some(&(f.key(3), 1)));
+    }
+    let records = f.handle.embed_records_local(None, 8).await.unwrap();
+    for (entry, reason) in records.iter().zip([
+        "row exceeds its read budget",
+        "embedding source exceeds the lease reply budget",
+    ]) {
+        assert_eq!(entry.record.failed.as_deref(), Some(reason));
+        assert_eq!(entry.record.attempts, 0);
+    }
+    assert_eq!(records[2].record.failed, None);
+    let leased = &items[0];
+    let epochs = f.handle.direct_epochs().await.unwrap();
+    let reply = f.apply(ParticipantCommand::SetVector(
+        crate::oltp::mvcc::store::embed::SetVector {
+            authority: f.authority,
+            table_id: f.table,
+            schema_epoch: epochs.direct_schema.unwrap().epoch,
+            routing_epoch: 1,
+            primary_key: Key::Int64(3),
+            column: leased.column,
+            source_version: leased.source_version,
+            expected_version: leased.source_version,
+            commit_ts: CommitTs::new(20).unwrap(),
+            value: VectorValue::new(f.handle.resources(), VectorKind::Dense, &[0; 8]).unwrap(),
+        },
+    )).await;
+    assert_eq!(reply, ParticipantReply::Search(SearchReply::Set { commit_ts: CommitTs::new(20).unwrap() }));
+    let remaining = f.handle.embed_records_local(None, 8).await.unwrap();
+    assert_eq!(remaining.len(), 2);
 }

@@ -21,6 +21,12 @@ use nabedra_oltp_types::types::Text;
 pub(super) const EMBED: u8 = b'e';
 /// Provider attempts before a record becomes a failure, and per requeue.
 pub const EMBED_ATTEMPTS: u32 = 10;
+/// Bounds shared by the backfill apply path and the lease reader.
+pub const LEASE_READ_BYTES: usize = 4 << 20;
+pub const LEASE_REPLY_BYTES: usize = 2 << 20;
+pub const LEASE_REPLY_ENVELOPE: usize = 512;
+pub const LEASE_READ_LIMIT_REASON: &str = "row exceeds its read budget";
+pub const LEASE_REPLY_LIMIT_REASON: &str = "embedding source exceeds the lease reply budget";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +50,15 @@ fn zero(value: &u32) -> bool {
 impl EmbedRecord {
     pub(super) fn fresh(commit_ts: CommitTs) -> Self {
         Self::derived(commit_ts, commit_ts)
+    }
+    pub(super) fn terminal(
+        commit_ts: CommitTs,
+        reason: &str,
+    ) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            failed: Some(Text::try_from(reason).map_err(|_| invalid())?),
+            ..Self::fresh(commit_ts)
+        })
     }
     /// The record of a row that lacks its vector. A restore gives it an identity
     /// of its own.
@@ -282,6 +297,19 @@ pub(super) fn failed(
     let Some(mut record) = record else {
         return search::reply(tx, SearchReply::Unmatched);
     };
+    if command.terminal && command.reason.as_str() == LEASE_READ_LIMIT_REASON {
+        // An unchanged source can keep its record across a row write that
+        // removes large unrelated fields. Check the current head at apply.
+        let head = super::load::<Head>(tx, &row::tagged(HEAD, &logical, 0)?)?.unwrap_or_default();
+        let Some(at) = head.version else {
+            return search::reply(tx, SearchReply::Unmatched);
+        };
+        let raw = row::stored(tx, &logical, at)?;
+        let version = Version::decode(&raw)?;
+        if row::read_cost(tx.read_view(), &logical, &version)? <= LEASE_READ_BYTES {
+            return search::reply(tx, SearchReply::Unmatched);
+        }
+    }
     if !command.terminal {
         let Some(attempts) = record.attempts.checked_add(1) else {
             return search::rejected(tx, Fault::ResourceLimit);

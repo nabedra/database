@@ -175,7 +175,7 @@ impl RowWrite<'_> {
             Some(raw) => Version::decode(raw)?,
             None => Version::plain(None),
         };
-        self.plan_from(tx, &old, value)
+        self.plan_from(tx, &old, value, None)
     }
 
     pub(super) fn plan_from<'v>(
@@ -183,6 +183,7 @@ impl RowWrite<'_> {
         tx: &mut GroupTransaction<'_>,
         old: &Version<'_>,
         value: Option<&'v RawValue>,
+        terminal: Option<(ColumnId, &str)>,
     ) -> Result<Version<'v>, ProtocolError> {
         let mut next = Version::plain(value);
         for column in &self.schema.columns {
@@ -197,7 +198,13 @@ impl RowWrite<'_> {
                         && missing_embedding(tx, self.logical, old, id)?
                     {
                         next.source.0.insert(id, self.commit_ts);
-                        embed::put(tx, self.logical, id, &EmbedRecord::fresh(self.commit_ts))?;
+                        let record = match terminal {
+                            Some((column, reason)) if column == id => {
+                                EmbedRecord::terminal(self.commit_ts, reason)?
+                            }
+                            _ => EmbedRecord::fresh(self.commit_ts),
+                        };
+                        embed::put(tx, self.logical, id, &record)?;
                     }
                 } else if after.is_some() {
                     next.source.0.insert(id, self.commit_ts);
@@ -225,15 +232,41 @@ impl RowWrite<'_> {
         Ok(next)
     }
 }
-pub(super) fn needs_backfill(
+pub(super) fn backfill_source<'a>(
     tx: &mut GroupTransaction<'_>,
     logical: &[u8],
-    row: &Version<'_>,
+    row: &Version<'a>,
     column: ColumnId,
     source: &str,
-) -> Result<bool, ProtocolError> {
-    Ok(row.value.and_then(|value| text(value, source)).is_some()
-        && missing_embedding(tx, logical, row, column)?)
+) -> Result<Option<&'a str>, ProtocolError> {
+    let text = row.value.and_then(|value| text(value, source));
+    if text.is_some() && missing_embedding(tx, logical, row, column)? {
+        return Ok(text);
+    }
+    Ok(None)
+}
+
+pub(super) fn backfill_failure(
+    tx: &mut GroupTransaction<'_>,
+    schema: &SearchSchema,
+    logical: &[u8],
+    old: &Version<'_>,
+    column: ColumnId,
+    commit_ts: CommitTs,
+    text: &str,
+) -> Result<Option<&'static str>, ProtocolError> {
+    let mut next = Version::plain(old.value);
+    for column in &schema.columns {
+        next.keep(old, column.id);
+    }
+    next.source.0.insert(column, commit_ts);
+    Ok(if read_cost(tx.read_view(), logical, &next)? > embed::LEASE_READ_BYTES {
+        Some(embed::LEASE_READ_LIMIT_REASON)
+    } else if text.len() + 1 > embed::LEASE_REPLY_BYTES - embed::LEASE_REPLY_ENVELOPE {
+        Some(embed::LEASE_REPLY_LIMIT_REASON)
+    } else {
+        None
+    })
 }
 
 fn missing_embedding(
@@ -1265,15 +1298,8 @@ fn read_row(
         .map(|at| !u64::from_be_bytes(at))
         .map_err(|_| recovery_unknown())?;
     let version = Version::decode(record.value())?;
-    let bytes = image_cost(view, &logical, &version, true)?
-        .ok_or_else(damaged_value)?
-        .checked_add(version.value.map_or(0, |value| value.get().len() + 256))
-        .ok_or_else(invalid)?;
-    if bytes > max_bytes {
-        return Err(failure(
-            ErrorCode::LimitExceeded,
-            "row exceeds its read budget",
-        ));
+    if read_cost(view, &logical, &version)? > max_bytes {
+        return Err(failure(ErrorCode::LimitExceeded, embed::LEASE_READ_LIMIT_REASON));
     }
     let search = image(view, &config, &logical, &version, true, owner)?;
     Ok(SearchRow::Row {
@@ -1287,6 +1313,17 @@ fn read_row(
             .transpose()?,
     })
 }
+pub(super) fn read_cost(
+    view: &mut GroupRead<'_>,
+    logical: &[u8],
+    version: &Version<'_>,
+) -> Result<usize, ProtocolError> {
+    image_cost(view, logical, version, true)?
+        .ok_or_else(damaged_value)?
+        .checked_add(version.value.map_or(0, |value| value.get().len() + 256))
+        .ok_or_else(invalid)
+}
+
 /// The exact version `at` of a row, or `None` when it is gone.
 pub(super) fn exact(
     view: &mut GroupRead<'_>,

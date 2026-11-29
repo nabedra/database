@@ -5,7 +5,10 @@ use crate::oltp::{
         store::{
             Fault, ParticipantCommand, ParticipantEpochs, ParticipantHandle, ParticipantReply,
             direct::LeaderToken,
-            embed::{EmbedFailed, EmbedItem, RequeueEmbedding},
+            embed::{
+                EmbedFailed, EmbedItem, LEASE_READ_BYTES, LEASE_READ_LIMIT_REASON,
+                LEASE_REPLY_ENVELOPE, LEASE_REPLY_LIMIT_REASON, RequeueEmbedding,
+            },
             row::SearchRow,
             search::SearchReply,
         },
@@ -23,7 +26,7 @@ use std::{
 const REQUEST_BYTES: u32 = 2 << 20;
 const VECTOR_BYTES: u32 = 4096 * 4;
 /// Allows a full-sized row's source text plus the lease envelope.
-pub const LEASE_REPLY_BYTES: usize = 2 << 20;
+pub use crate::oltp::mvcc::store::embed::LEASE_REPLY_BYTES;
 const PAGE: u16 = 128;
 const MAX_LEASES: usize = 4096;
 const MAX_DEADLINE: Duration = Duration::from_secs(30);
@@ -441,7 +444,32 @@ async fn latest(
     key: MvccKey,
 ) -> Result<OwnedCommand<SearchRow>, ProtocolError> {
     let latest = CommitTs::new(u64::MAX).map_err(|_| unavailable())?;
-    handle.search_row_local(latest, key, 4 << 20).await
+    handle.search_row_local(latest, key, LEASE_READ_BYTES).await
+}
+
+async fn fail_lease_item(
+    handle: &ParticipantHandle,
+    epochs: &ParticipantEpochs,
+    item: EmbedItem,
+    reason: &str,
+) -> Result<(), ProtocolError> {
+    let (table_id, primary_key) = row(handle.identity(), &item.key)?;
+    let command = EmbedFailed {
+        authority: epochs.authority,
+        table_id,
+        primary_key,
+        column: item.column,
+        source_version: item.record.source_version,
+        id: item.record.id,
+        attempt: item.record.attempts,
+        generation: item.record.generation,
+        terminal: true,
+        reason: Text::try_from(reason).map_err(|_| invalid())?,
+    };
+    match propose(handle, ParticipantCommand::EmbedFailed(command)).await? {
+        SearchReply::EmbedFailed { .. } | SearchReply::Unmatched => Ok(()),
+        _ => Err(unavailable()),
+    }
 }
 
 async fn lease(
@@ -489,7 +517,7 @@ async fn lease(
     #[cfg(test)]
     tests::after_page(handle.identity().group_id).await;
     let mut items = Vec::new();
-    let mut bytes = 512;
+    let mut bytes = LEASE_REPLY_ENVELOPE;
     let more = !page.is_empty();
     let mut claims = Vec::new();
     for item in page {
@@ -506,7 +534,17 @@ async fn lease(
             cursor = next;
             continue;
         };
-        let image = latest(handle, item.key.clone()).await?;
+        let image = match latest(handle, item.key.clone()).await {
+            Err(error)
+                if error.code == ErrorCode::LimitExceeded
+                    && error.message == LEASE_READ_LIMIT_REASON =>
+            {
+                fail_lease_item(handle, epochs, item, LEASE_READ_LIMIT_REASON).await?;
+                cursor = next;
+                continue;
+            }
+            result => result?,
+        };
         let SearchRow::Row {
             value: Some(row),
             search: Some(image),
@@ -546,10 +584,12 @@ async fn lease(
             .map_err(|_| unavailable())?
             .len()
             + 1;
+        if size > LEASE_REPLY_BYTES - LEASE_REPLY_ENVELOPE {
+            fail_lease_item(handle, epochs, item, LEASE_REPLY_LIMIT_REASON).await?;
+            cursor = next;
+            continue;
+        }
         if size > LEASE_REPLY_BYTES - bytes {
-            if items.is_empty() {
-                return Err(unavailable());
-            }
             break;
         }
         bytes += size;

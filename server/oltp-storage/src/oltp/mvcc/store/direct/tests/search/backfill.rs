@@ -548,7 +548,8 @@ async fn vec_g07_backfill_seeds_a_wide_key_written_before_search() {
     );
     let first = s.f.machine().embed_records(None, 2).await.unwrap();
     assert_eq!(first.len(), 1);
-    assert_eq!(first[0].record, EmbedRecord::fresh(ts(20)));
+    assert_eq!(first[0].record.source_version, ts(20));
+    assert_eq!(first[0].record.failed.as_deref(), Some("row exceeds its read budget"));
     let after = Some((first[0].key.clone(), EMBEDDED));
     let next = s.f.machine().embed_records(after, 2).await.unwrap();
     assert_eq!(next.len(), 1);
@@ -623,5 +624,39 @@ async fn rv_eb_wide_key_rewrite_must_fit_the_apply_budget() {
         result.is_ok(),
         "a committed backfill page failed to apply: {:?}",
         result.err()
+    );
+}
+
+#[tokio::test]
+async fn vec_g07_backfill_fails_unleasable_sources_and_reaches_later_rows() {
+    let mut s = S::plain(None).await;
+    for (key, value) in [
+        (1, row(1, &"x".repeat(2 << 20))),
+        (2, serde_json::json!({"id": 2, "body": "small", "padding": "x".repeat(4 << 20)})),
+        (3, row(3, "small")),
+    ] {
+        let writes = vec![PreparedWrite {
+            change: Change::Put(s.f.json(value)),
+            ..s.f.queued_put(key, None, serde_json::Value::Null)
+        }];
+        let plan = s.f.queued_plan(9, &writes);
+        assert!(matches!(s.f.prepare(&plan, writes).await, ParticipantReply::PreparedPage { .. }));
+        s.f.seal_and_resolve(&plan, 10).await;
+    }
+    s.add_embedding().await;
+    for (at, complete) in [(20, false), (21, false), (22, true)] {
+        assert_eq!(s.backfill(s.page(at)).await, SearchReply::Backfilled { complete });
+    }
+    let records = s.f.machine().embed_records(None, 8).await.unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0].record.failed.as_deref(),
+        Some("embedding source exceeds the lease reply budget")
+    );
+    assert_eq!(records[1].record.failed.as_deref(), Some("row exceeds its read budget"));
+    assert_eq!(records[2].record, EmbedRecord::fresh(ts(22)));
+    assert_eq!(
+        s.embed(s.set_vector(3, 22, 22, 23)).await,
+        SearchReply::Set { commit_ts: ts(23) }
     );
 }

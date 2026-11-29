@@ -160,7 +160,7 @@ pub(super) fn apply(
         if let Some(at) = head.version {
             let raw = row::stored(tx, logical, at)?;
             let version = Version::decode(&raw)?;
-            if row::needs_backfill(tx, logical, &version, target.column, source)? {
+            if let Some(text) = row::backfill_source(tx, logical, &version, target.column, source)? {
                 if commit_ts <= at {
                     if !progressed {
                         return search::rejected(tx, Fault::Conflict);
@@ -171,6 +171,9 @@ pub(super) fn apply(
                 if bytes != 0 && bytes.saturating_add(cost) > PAGE_BYTES {
                     break;
                 }
+                let terminal = row::backfill_failure(
+                    tx, schema, logical, &version, target.column, commit_ts, text,
+                )?.map(|reason| (target.column, reason));
                 let next = row::RowWrite {
                     schema,
                     logical,
@@ -179,7 +182,7 @@ pub(super) fn apply(
                     named: &[],
                     backfill: &search.backfill,
                 }
-                .plan_from(tx, &version, version.value)?;
+                .plan_from(tx, &version, version.value, terminal)?;
                 row::put_version(tx, logical, commit_ts, &next)?;
                 changes.row(logical, commit_ts, true)?;
                 bytes = bytes.saturating_add(cost);
