@@ -637,13 +637,14 @@ impl Ranker {
             ranges: ranges.to_vec(),
             ..base.clone()
         };
+        let max_reply_bytes = bound.wire_bytes(&request);
         let request = &request;
         self.ask_one(&shard.replicas, deadline, |worker| async move {
             let start = nabedra_rt::time::now();
             let (reply, _) = self
                 .ports
                 .workers
-                .query(&worker, request.clone(), vectors.clone())
+                .query(&worker, request.clone(), vectors.clone(), max_reply_bytes)
                 .await?;
             Ok(match reply {
                 QueryReply::Done {
@@ -712,6 +713,30 @@ impl Ranker {
 pub(crate) struct ReplyBound {
     pub rows: usize,
     pub bytes: usize,
+}
+impl ReplyBound {
+    fn wire_bytes(self, request: &QueryRequest) -> usize {
+        // Covered entries repeat the range metadata with an applied position.
+        // Count the encoded ranges without allocating a second copy.
+        let mut ranges = nabedra_resources::memory::CountingWriter {
+            bytes: 0,
+            limit: MAX_BODY_BYTES,
+        };
+        if serde_json::to_writer(&mut ranges, &request.ranges).is_err() {
+            return MAX_BODY_BYTES;
+        }
+        // Row columns are already JSON. Keys can expand by up to six times
+        // when escaped. Include the row and candidate wrappers and the
+        // coverage/refusal metadata even when the worker returns no rows.
+        self.bytes
+            .saturating_mul(6)
+            .saturating_add(self.rows.saturating_mul(128))
+            .saturating_add(ranges.bytes)
+            .saturating_add(request.ranges.len().saturating_mul(128))
+            .saturating_add(request.rankings.len().saturating_mul(3))
+            .saturating_add(1024)
+            .min(MAX_BODY_BYTES)
+    }
 }
 /// Rows: one per candidate of every list. Bytes per row: the key and the
 /// selected columns at their largest encoding (a dense vector by its

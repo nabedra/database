@@ -86,11 +86,14 @@ pub(crate) trait LeaderClient: Send + Sync {
 }
 /// I uses; W's server answers; `testkit::FakeWorker`. `vectors` is section 1.
 pub(crate) trait WorkerClient: Send + Sync {
+    /// Bound the combined reply sections before reserving or reading them.
+    /// The fixed transport header and decoded values are budgeted separately.
     fn query<'a>(
         &'a self,
         worker: &'a SearchEndpoint,
         req: QueryRequest,
         vectors: Bytes,
+        max_reply_bytes: usize,
     ) -> SearchFuture<'a, (QueryReply, Bytes)>;
     fn stats<'a>(
         &'a self,

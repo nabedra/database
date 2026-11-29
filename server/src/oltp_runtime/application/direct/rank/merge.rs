@@ -79,7 +79,7 @@ fn malformed() -> Fail {
 
 /// The answers' rows by key, each with its rerank value, after checking every
 /// candidate against its answer: a row inside the spans the worker covered,
-/// finite scores, at most `depth` per list.
+/// finite scores, at most the worker's requested depth per list.
 fn rows<'a>(
     answers: &'a [Answer],
     shape: &Shape,

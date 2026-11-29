@@ -813,7 +813,7 @@ async fn d_snapshot_reads_brute_force_at_the_lowest_floor() {
     world.workers.replica(worker(3), |r| r.floor = Some((5, now)));
     let payload = rank(&["id"], Value::Null, 20, json!({"rankings": [ranking("v", "dot", dense(&[1.0, 2.0, 0.0, -1.0]))], "consistency": "snapshot"}));
     world.compare("query.rank", payload, Some(5)).await.unwrap();
-    let cuts: Vec<_> = world.workers.queries.lock().unwrap().iter().map(|(_, q)| q.read.clone()).collect();
+    let cuts: Vec<_> = world.workers.queries.lock().unwrap().iter().map(|(_, q, _)| q.read.clone()).collect();
     assert!(cuts.iter().all(|c| *c == ReadMode::Snapshot { cut: crate::oltp_replication::types::CommitTs::new(5).unwrap() }), "{cuts:?}");
 }
 
@@ -926,7 +926,7 @@ async fn moved_shard_is_found() -> Result<(), String> {
         world.workers.replica(worker(j), |r| r.holds.clear());
     }
     world.compare("query.rank", payload, None).await?;
-    if world.workers.queries.lock().unwrap().iter().all(|(w, _)| *w != worker(4)) {
+    if world.workers.queries.lock().unwrap().iter().all(|(w, _, _)| *w != worker(4)) {
         return Err("the new worker was never asked".into());
     }
     Ok(())
@@ -1030,7 +1030,7 @@ async fn vs06_one_worker_per_shard_own_zone_then_shortest_queue() {
     let world = World::docs(versions(&mut g, 40), &["k100"], &[vec![0], vec![1]]);
     let payload = simple("v", "dot", dense(&[1.0, 0.0, 0.0, 0.0]), 10);
     world.call("query.rank", payload.clone()).await.unwrap();
-    let asked: Vec<Uuid> = world.workers.queries.lock().unwrap().iter().map(|(w, _)| *w).collect();
+    let asked: Vec<Uuid> = world.workers.queries.lock().unwrap().iter().map(|(w, _, _)| *w).collect();
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert!(asked.contains(&worker(0)) && asked.contains(&worker(2)), "{asked:?}");
     // Both replicas of shard 0 in z1; worker 0 reports a long queue.
@@ -1041,7 +1041,7 @@ async fn vs06_one_worker_per_shard_own_zone_then_shortest_queue() {
     super::route::RouteCache::forget(&world.ranker.routes, TABLE);
     world.workers.queries.lock().unwrap().clear();
     world.call("query.rank", payload).await.unwrap();
-    let asked: Vec<Uuid> = world.workers.queries.lock().unwrap().iter().map(|(w, _)| *w).collect();
+    let asked: Vec<Uuid> = world.workers.queries.lock().unwrap().iter().map(|(w, _, _)| *w).collect();
     assert!(asked.contains(&worker(1)) && !asked.contains(&worker(0)), "{asked:?}");
 }
 
@@ -1082,6 +1082,29 @@ async fn vs06_a_refusal_goes_to_the_other_replica() {
     assert_eq!(error.code, ErrorCode::Overloaded);
 }
 
+/// Both replicas of a small query receive a per-call wire budget.
+#[tokio::test]
+async fn vs17_small_queries_pass_a_reply_budget_to_each_replica() {
+    let mut g = Gen::from_seed(29);
+    let world = World::docs(versions(&mut g, 10), &[], &[vec![0]]);
+    world.workers.replica(worker(0), |replica| {
+        replica.refuse = Some(Refusal::Behind);
+    });
+    let payload = rank(
+        &["year"],
+        Value::Null,
+        1,
+        json!({"rankings": [ranking("v", "dot", dense(&[1.0; 4]))]}),
+    );
+    world.call("query.rank", payload).await.unwrap();
+
+    let queries = world.workers.queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    let first = queries[0].2;
+    assert_eq!(queries[1].2, first);
+    assert!((1024..16 * 1024).contains(&first), "{first} bytes");
+}
+
 /// Each reply is bounded by what was asked (rows per list, the selected
 /// columns at their largest): a worker that answers more is not believed, and
 /// the other replica answers. The bound is not tighter than real rows.
@@ -1095,7 +1118,7 @@ async fn vs17_a_reply_larger_than_asked_goes_to_the_other_replica() {
     world.workers.queries.lock().unwrap().clear();
     let data = world.call("query.rank", payload).await.unwrap();
     assert_eq!(data, plain);
-    let asked: Vec<Uuid> = world.workers.queries.lock().unwrap().iter().map(|(w, _)| *w).collect();
+    let asked: Vec<Uuid> = world.workers.queries.lock().unwrap().iter().map(|(w, _, _)| *w).collect();
     assert!(asked.contains(&worker(0)) && asked.contains(&worker(1)), "{asked:?}");
     // Both oversized: an explicit refusal, nothing partial.
     world.workers.replica(worker(1), |r| r.pad = 4096);
@@ -1180,7 +1203,7 @@ async fn vs06_cut_too_new_tries_the_other_replica_then_fails() {
     // Worker 0 reported floor 8 but serves only up to 6.
     world.workers.replica(worker(0), |r| r.serves = Some(6));
     world.compare("query.rank", snapshot_query(), Some(8)).await.unwrap();
-    let asked: Vec<Uuid> = world.workers.queries.lock().unwrap().iter().map(|(w, _)| *w).collect();
+    let asked: Vec<Uuid> = world.workers.queries.lock().unwrap().iter().map(|(w, _, _)| *w).collect();
     assert!(asked.contains(&worker(0)) && asked.contains(&worker(1)), "{asked:?}");
     world.workers.replica(worker(1), |r| r.serves = Some(6));
     let error = world.call("query.rank", snapshot_query()).await.unwrap_err();
@@ -1276,7 +1299,7 @@ async fn vs06_key_bounds_prune_the_shards_asked() {
     let filter = json!({"op": "and", "args": [{"op": "ge", "column": "id", "value": "k060"}, {"op": "starts_with", "column": "id", "value": "k0"}]});
     let payload = rank(&["id", "tenant"], filter, 50, json!({"rankings": [ranking("v", "dot", v.clone())]}));
     world.compare("query.rank", payload, None).await.unwrap();
-    let asked: Vec<_> = world.workers.queries.lock().unwrap().iter().map(|(_, q)| q.ranges.clone()).collect();
+    let asked: Vec<_> = world.workers.queries.lock().unwrap().iter().map(|(_, q, _)| q.ranges.clone()).collect();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0][0].span, span(Some("k050"), Some("k100")));
     world.workers.queries.lock().unwrap().clear();

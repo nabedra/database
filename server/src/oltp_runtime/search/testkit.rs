@@ -460,14 +460,14 @@ impl LeaderClient for FakeLeader {
 /// in-memory table, each worker with the ranges it holds and its faults.
 #[derive(Default)]
 pub(crate) struct FakeWorker {
-    pub query: Script<(SearchEndpoint, QueryRequest, Bytes), (QueryReply, Bytes)>,
+    pub query: Script<(SearchEndpoint, QueryRequest, Bytes, usize), (QueryReply, Bytes)>,
     pub stats: Script<(SearchEndpoint, StatsRequest), StatsReply>,
     pub floors: Script<(SearchEndpoint, FloorsRequest), FloorsReply>,
     pub brute: Mutex<Option<brute::Brute>>,
     /// Every brute-force call: the worker and the method.
     pub seen: Mutex<Vec<(Uuid, &'static str)>>,
-    /// Every brute-force query.
-    pub queries: Mutex<Vec<(Uuid, QueryRequest)>>,
+    /// Every brute-force query with its maximum reply bytes.
+    pub queries: Mutex<Vec<(Uuid, QueryRequest, usize)>>,
 }
 impl FakeWorker {
     pub(crate) fn brute(brute: brute::Brute) -> Arc<Self> {
@@ -508,16 +508,17 @@ impl WorkerClient for FakeWorker {
         worker: &'a SearchEndpoint,
         req: QueryRequest,
         vectors: Bytes,
+        max_reply_bytes: usize,
     ) -> SearchFuture<'a, (QueryReply, Bytes)> {
         Box::pin(async move {
             if !self.is_brute() {
-                return self.query.answer((worker.clone(), req, vectors));
+                return self.query.answer((worker.clone(), req, vectors, max_reply_bytes));
             }
             let (replica, table) = self.faults(worker, "query")?;
             self.queries
                 .lock()
                 .unwrap()
-                .push((worker.worker_id, req.clone()));
+                .push((worker.worker_id, req.clone(), max_reply_bytes));
             replica.pause().await?;
             Ok((brute::query(&table, &replica, &req, &vectors)?, Bytes::new()))
         })
