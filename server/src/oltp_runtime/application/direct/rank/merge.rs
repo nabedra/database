@@ -152,25 +152,24 @@ pub(crate) fn merge<'a>(answers: &'a [Answer], shape: &Shape) -> Result<Vec<Vec<
         .collect())
 }
 
-/// Rerank (rows without a rerank value never rank on it), then `limit`.
+/// Rerank the scored rows and append unrated rows in first-stage order.
 fn finish<'a>(
     list: Vec<fusion::Candidate>,
     rows: &RowsByKey<'a>,
     shape: &Shape,
 ) -> Vec<Ranked<'a>> {
-    let mut out: Vec<(Arc<[u8]>, Ranked<'a>)> = list
-        .into_iter()
-        .filter_map(|c| {
-            let (row, rerank) = rows.get(&c.key)?;
-            let score = match shape.rerank {
-                Some(_) => (*rerank)?,
-                None => c.score,
-            };
-            Some((c.key, Ranked { row, score }))
-        })
-        .collect();
+    let mut ranked = Vec::new();
+    let mut unrated = Vec::new();
+    for candidate in list {
+        let Some(&(row, score)) = rows.get(&candidate.key) else { continue };
+        match (shape.rerank, score) {
+            (Some(_), Some(score)) => ranked.push((candidate.key, Ranked { row, score })),
+            (Some(_), None) => unrated.push(Ranked { row, score: candidate.score }),
+            (None, _) => ranked.push((candidate.key, Ranked { row, score: candidate.score })),
+        }
+    }
     if let Some((order, _)) = shape.rerank {
-        out.sort_by(|(ka, a), (kb, b)| {
+        ranked.sort_by(|(ka, a), (kb, b)| {
             let by = match order {
                 Order::HigherFirst => b.score.total_cmp(&a.score),
                 Order::LowerFirst => a.score.total_cmp(&b.score),
@@ -178,8 +177,7 @@ fn finish<'a>(
             by.then_with(|| ka.cmp(kb))
         });
     }
-    out.truncate(shape.limit);
-    out.into_iter().map(|(_, r)| r).collect()
+    ranked.into_iter().map(|(_, row)| row).chain(unrated).take(shape.limit).collect()
 }
 
 /// A key order check the tests use: `key_bytes` keeps `compare_primary`.

@@ -549,12 +549,17 @@ fn reference(
     if let Some((op, score, _)) = &rerank {
         let by_key: HashMap<&Key, &Row> = rows.iter().map(|(k, _, r)| (*k, *r)).collect();
         for list in &mut results {
-            let mut again: Vec<(Key, f32)> = list
-                .iter()
-                .filter_map(|(k, _)| Some((k.clone(), score(by_key[k])?)))
-                .collect();
-            again.sort_by(|a, b| brute::best(*op, (&a.0, a.1), (&b.0, b.1)));
-            *list = again;
+            let mut rated = Vec::new();
+            let mut unrated = Vec::new();
+            for (key, first_score) in std::mem::take(list) {
+                match score(by_key[&key]) {
+                    Some(score) => rated.push((key, score)),
+                    None => unrated.push((key, first_score)),
+                }
+            }
+            rated.sort_by(|a, b| brute::best(*op, (&a.0, a.1), (&b.0, b.1)));
+            rated.extend(unrated);
+            *list = rated;
         }
     }
     for list in &mut results {
@@ -1649,4 +1654,28 @@ async fn vs06_expired_worker_calls_do_not_refresh_the_route() {
     assert_eq!(nabedra_rt::time::elapsed(start), super::GATEWAY_DEADLINE);
     assert_eq!(*world.control.reads.lock().unwrap(), 1);
     assert_eq!(world.workers.calls("query"), 2);
+}
+
+#[tokio::test]
+async fn vs06_unrated_rows_fill_the_limit_in_first_stage_order() {
+    let rows = [("z", 4.0, None), ("b", 3.0, None), ("a", 2.0, None), ("r", 1.0, Some(-2.0))]
+        .into_iter()
+        .map(|(id, first, second)| {
+            let mut row = Row::new();
+            row.insert("id".into(), Scalar::Utf8(id.into()));
+            row.insert("v".into(), Scalar::Vector(Box::new(Vector::Dense(vec![first, 0.0, 0.0, 0.0]))));
+            if let Some(second) = second {
+                row.insert("e".into(), Scalar::Vector(Box::new(Vector::Dense(vec![second, 0.0, 0.0]))));
+            }
+            (key(id), 1, Some(row))
+        })
+        .collect();
+    let world = World::docs(rows, &["c"], &[vec![0], vec![1]]);
+    let mut payload = simple("v", "dot", dense(&[1.0, 0.0, 0.0, 0.0]), 3);
+    payload["rank"]["rerank"] = json!({
+        "ranking": ranking("e", "dot", dense(&[1.0, 0.0, 0.0])), "candidates": 4,
+    });
+    let data = world.call("query.rank", payload.clone()).await.unwrap();
+    assert_eq!(lists(&data, false), vec![vec![(key("r"), -2.0), (key("z"), 4.0), (key("b"), 3.0)]]);
+    world.compare("query.rank", payload, None).await.unwrap();
 }
