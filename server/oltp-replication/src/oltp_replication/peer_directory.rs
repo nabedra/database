@@ -706,6 +706,25 @@ impl AppliedPeerDirectory {
     }
 }
 impl PeerDirectory for AppliedPeerDirectory {
+    fn verify_target(
+        &self,
+        peer: WorkerIdentity,
+        group: &GroupIdentity,
+        purpose: Purpose,
+    ) -> Result<TransportTrust, ProtocolError> {
+        if purpose != Purpose::SearchQuery {
+            return self.verify(peer, group, purpose);
+        }
+        use super::search_rpc::{CallerRole, RoleCheck};
+        if group == &self.control
+            && matches!(self.role(&peer), Some(CallerRole::Search(database)) if database == group.database)
+        {
+            Ok(TransportTrust::AppliedEnrollment)
+        } else {
+            Err(invalid())
+        }
+    }
+
     fn applied_revision(&self) -> Option<u64> {
         let revision = self
             .system
