@@ -32,6 +32,7 @@ pub(crate) const MAX_TEXT_BYTES: usize = 2 << 20;
 const MAX_CREDENTIAL_BYTES: usize = 4096;
 const MAX_DNS_ADDRESSES: usize = 64;
 const MAX_HTTP_HEADERS: usize = 32 << 10;
+const MAX_ERROR_BYTES: usize = 8 << 10;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -273,6 +274,23 @@ async fn exchange(
             StatusCode::TOO_MANY_REQUESTS => {
                 return Err(unavailable("embedding provider rate limited the request"));
             }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::PAYLOAD_TOO_LARGE => {
+                let body = Limited::new(reply.into_body(), MAX_ERROR_BYTES)
+                    .collect()
+                    .await;
+                let code = if body.is_ok_and(|body| input_refused(&body.to_bytes())) {
+                    ErrorCode::ValidationError
+                } else {
+                    ErrorCode::LimitExceeded
+                };
+                return Err(ProtocolError::new(
+                    code,
+                    "embedding provider refused the request",
+                    Outcome::NotApplied,
+                ));
+            }
             _ => return Err(unavailable("embedding provider returned an error")),
         }
         Limited::new(reply.into_body(), max_reply)
@@ -293,6 +311,26 @@ async fn exchange(
         result = &mut reply => result,
         _ = connection => reply.await,
     }
+}
+
+fn input_refused(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        error: Refusal<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Refusal<'a> {
+        param: Option<&'a str>,
+        code: Option<&'a str>,
+    }
+    serde_json::from_slice::<Reply<'_>>(body).is_ok_and(|reply| {
+        reply.error.param == Some("input")
+            || matches!(
+                reply.error.code,
+                Some("context_length_exceeded" | "input_too_long")
+            )
+    })
 }
 
 fn decode_reply(

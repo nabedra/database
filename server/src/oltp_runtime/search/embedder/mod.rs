@@ -207,61 +207,109 @@ async fn process_batch(
     model: &EmbedModel,
     items: &[&LeasedItem],
 ) {
-    let text: Vec<_> = items.iter().map(|item| item.text.as_str()).collect();
-    let result = time::timeout(PROVIDER_DEADLINE, ports.provider.embed(model, &text))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .filter(|values| valid_vectors(model, items.len(), values));
-    record_call(pace, model, time::now(), result.is_some());
-    match result {
-        Some(values) => {
-            for (item, values) in items.iter().zip(values) {
-                let vector: Bytes = values
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect::<Vec<_>>()
-                    .into();
-                let request = SetRequest {
-                    group: range.leader.group.clone(),
-                    routing_epoch: range.routing_epoch,
-                    key: item.key.clone(),
-                    column: item.column,
-                    source_version: item.source_version,
-                    value: VecRef {
-                        offset: 0,
-                        len: vector.len() as u32,
-                    },
-                };
-                // A lost reply has the same completion fence as the original.
-                // If it was lost before submission, the lease expires.
-                let _ = time::timeout(
-                    RPC_DEADLINE,
-                    ports.leaders.set(&range.leader, request, vector),
-                )
-                .await;
+    let deadline = time::now() + LEASE - 2 * RPC_DEADLINE;
+    let mut pending = vec![items];
+    let mut ambiguous = Vec::new();
+    let mut accepted = false;
+    while let Some(batch) = pending.pop() {
+        let text: Vec<_> = batch.iter().map(|item| item.text.as_str()).collect();
+        let result = time::timeout(PROVIDER_DEADLINE, ports.provider.embed(model, &text)).await;
+        let refusal = match result {
+            Ok(Ok(values)) if valid_vectors(model, batch.len(), &values) => {
+                record_call(pace, model, time::now(), true);
+                accepted = true;
+                for (item, values) in batch.iter().zip(values) {
+                    set_vector(ports, range, item, values).await;
+                }
+                None
+            }
+            Ok(Err(error))
+                if matches!(
+                    error.code,
+                    ErrorCode::ValidationError | ErrorCode::LimitExceeded
+                ) =>
+            {
+                record_call(pace, model, time::now(), true);
+                Some(error.code)
+            }
+            _ => {
+                record_call(pace, model, time::now(), false);
+                break;
+            }
+        };
+        if let Some(code) = refusal {
+            if let [item] = batch {
+                if code == ErrorCode::ValidationError {
+                    fail_row(ports, range, item, "embedding provider refused this input").await;
+                } else {
+                    ambiguous.push(*item);
+                }
+            } else {
+                let (left, right) = batch.split_at(batch.len() / 2);
+                pending.extend([right, left]);
             }
         }
-        None => {
-            let Ok(reason) = Text::try_from("embedding provider failed") else {
-                return;
-            };
-            for item in items {
-                let request = FailRequest {
-                    group: range.leader.group.clone(),
-                    routing_epoch: range.routing_epoch,
-                    key: item.key.clone(),
-                    column: item.column,
-                    source_version: item.source_version,
-                    id: item.id,
-                    attempt: item.attempt,
-                    reason: reason.clone(),
-                };
-                let _ =
-                    time::timeout(RPC_DEADLINE, ports.leaders.fail(&range.leader, request)).await;
+        if !pending.is_empty() {
+            let next = pace.lock().unwrap_or_else(|e| e.into_inner())[model.name.as_str()].next;
+            if next >= deadline {
+                break;
+            }
+            time::sleep_until(next).await;
+            if time::now() >= deadline || !try_call(pace, model, time::now()) {
+                break;
             }
         }
     }
+    // A generic refusal on a singleton could still be a model-level error.
+    // A successful sibling establishes that the same request works for other text.
+    if accepted {
+        for item in ambiguous {
+            fail_row(ports, range, item, "embedding provider refused this input").await;
+        }
+    } else if !ambiguous.is_empty() {
+        record_call(pace, model, time::now(), false);
+    }
+}
+
+async fn set_vector(ports: &Ports, range: &Range, item: &LeasedItem, values: Vec<f32>) {
+    let vector: Bytes = values
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>()
+        .into();
+    let request = SetRequest {
+        group: range.leader.group.clone(),
+        routing_epoch: range.routing_epoch,
+        key: item.key.clone(),
+        column: item.column,
+        source_version: item.source_version,
+        value: VecRef {
+            offset: 0,
+            len: vector.len() as u32,
+        },
+    };
+    let _ = time::timeout(
+        RPC_DEADLINE,
+        ports.leaders.set(&range.leader, request, vector),
+    )
+    .await;
+}
+
+async fn fail_row(ports: &Ports, range: &Range, item: &LeasedItem, reason: &str) {
+    let Ok(reason) = Text::try_from(reason) else {
+        return;
+    };
+    let request = FailRequest {
+        group: range.leader.group.clone(),
+        routing_epoch: range.routing_epoch,
+        key: item.key.clone(),
+        column: item.column,
+        source_version: item.source_version,
+        id: item.id,
+        attempt: item.attempt,
+        reason,
+    };
+    let _ = time::timeout(RPC_DEADLINE, ports.leaders.fail(&range.leader, request)).await;
 }
 
 pub(super) fn valid_vectors(model: &EmbedModel, count: usize, values: &[Vec<f32>]) -> bool {

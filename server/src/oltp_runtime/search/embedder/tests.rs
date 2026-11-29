@@ -142,7 +142,6 @@ async fn vs13_embedding_failure_is_fenced_and_open_breaker_counts_nothing() {
             more: false,
         }));
     }
-    leaders.fail.push(Ok(FailReply::Counted { attempts: 4 }));
     provider.embed.push(Ok(vec![vec![f32::INFINITY, 1.0]]));
     let m = model("m");
     let models = BTreeMap::from([("m", &m)]);
@@ -151,14 +150,7 @@ async fn vs13_embedding_failure_is_fenced_and_open_breaker_counts_nothing() {
     process_range(&ports, &pace, &models, range()).await;
     assert_eq!(provider.embed.calls().len(), 1);
     assert!(leaders.set.calls().is_empty());
-    let fails = leaders.fail.calls();
-    assert_eq!(fails.len(), 1);
-    let report = &fails[0].1;
-    let item = leased(1);
-    assert_eq!(
-        (report.source_version, report.id, report.attempt),
-        (item.source_version, item.id, item.attempt)
-    );
+    assert!(leaders.fail.calls().is_empty());
     let reopened = time::now() + Duration::from_secs(3);
     assert!(try_call(&pace, &m, reopened));
     assert!(!try_call(&pace, &m, reopened));
@@ -288,13 +280,9 @@ async fn vs13_embedding_operator_requeue_refuses_repeated_cursor() {
     assert_eq!(source.pages.calls(), [None, Some(next)]);
 }
 
-// ---- rv-k proof tests (review only; they pass on 6dcec6a6 and document the findings) ----
-
-/// rv-k F1: one failed batch call counts an attempt for every leased row in it,
-/// whatever the cause (a transient outage, a missing credential alias, or one
-/// row the provider refuses). Neighbours of a poison row burn their attempts.
+// rv-k F1: a failed connection says nothing about any individual row.
 #[tokio::test]
-async fn rv_k_a_failed_batch_counts_an_attempt_for_every_innocent_row() {
+async fn vs13_provider_outage_counts_no_attempt_for_any_row() {
     let leaders = Arc::new(FakeEmbedLeader::default());
     let provider = Arc::new(FakeProvider::default());
     let ports = ports(&leaders, &provider);
@@ -302,9 +290,6 @@ async fn rv_k_a_failed_batch_counts_an_attempt_for_every_innocent_row() {
         items: vec![leased(1), leased(2), leased(3)],
         more: false,
     }));
-    for _ in 0..3 {
-        leaders.fail.push(Ok(FailReply::Counted { attempts: 4 }));
-    }
     // A connection failure: transient, says nothing about any one row.
     provider.embed.push(Err(ProtocolError::new(
         ErrorCode::SearchUnavailable,
@@ -312,9 +297,15 @@ async fn rv_k_a_failed_batch_counts_an_attempt_for_every_innocent_row() {
         Outcome::NotApplied,
     )));
     let m = model("m");
-    process_range(&ports, &Mutex::default(), &BTreeMap::from([("m", &m)]), range()).await;
+    process_range(
+        &ports,
+        &Mutex::default(),
+        &BTreeMap::from([("m", &m)]),
+        range(),
+    )
+    .await;
     assert_eq!(provider.embed.calls().len(), 1);
-    assert_eq!(leaders.fail.calls().len(), 3, "every row of the batch was counted");
+    assert!(leaders.fail.calls().is_empty());
 }
 
 /// rv-k F2: a Set the leader refuses as invalid (a model whose dimension differs
@@ -349,7 +340,58 @@ async fn rv_k_an_invalid_set_is_never_recorded_as_a_failure() {
         }
         process_range(&ports, &pace, &models, range()).await;
     }
-    assert_eq!(provider.embed.calls().len(), 2, "the same row was embedded twice");
+    assert_eq!(
+        provider.embed.calls().len(),
+        2,
+        "the same row was embedded twice"
+    );
     assert_eq!(leaders.set.calls().len(), 2);
-    assert!(leaders.fail.calls().is_empty(), "no failure is ever recorded");
+    assert!(
+        leaders.fail.calls().is_empty(),
+        "no failure is ever recorded"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs13_batch_refusal_isolates_the_poison_row() {
+    let leaders = Arc::new(FakeEmbedLeader::default());
+    let provider = Arc::new(FakeProvider::default());
+    let ports = ports(&leaders, &provider);
+    leaders.lease.push(Ok(LeaseReply::Items {
+        items: vec![leased(1), leased(2)],
+        more: false,
+    }));
+    for code in [ErrorCode::LimitExceeded, ErrorCode::ValidationError] {
+        provider.embed.push(Err(ProtocolError::new(
+            code,
+            "provider refused input",
+            Outcome::NotApplied,
+        )));
+    }
+    provider.embed.push(Ok(vec![vec![1.0, 2.0]]));
+    leaders.fail.push(Ok(FailReply::Counted { attempts: 4 }));
+    leaders.set.push(Ok(SetReply::AlreadySet));
+    let m = model("m");
+    process_range(
+        &ports,
+        &Mutex::default(),
+        &BTreeMap::from([("m", &m)]),
+        range(),
+    )
+    .await;
+    assert_eq!(provider.embed.calls().len(), 3);
+    let fails = leaders.fail.calls();
+    assert_eq!(fails.len(), 1);
+    let report = &fails[0].1;
+    let item = leased(1);
+    assert_eq!(
+        (
+            &report.key,
+            report.source_version,
+            report.id,
+            report.attempt
+        ),
+        (&item.key, item.source_version, item.id, item.attempt)
+    );
+    assert_eq!(leaders.set.calls()[0].1.key, leased(2).key);
 }

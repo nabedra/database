@@ -140,7 +140,9 @@ pub(crate) struct SetVectorCall {
     pub source_version: CommitTs,
     pub value: VectorValue,
 }
-/// K; `testkit::FakeProvider` (K turns it into a local HTTP server).
+/// Provider errors use ValidationError for explicitly refused input and
+/// LimitExceeded for a request refusal that may be input-dependent. Other
+/// errors indicate a provider or configuration problem.
 pub(crate) trait EmbeddingProvider: Send + Sync {
     fn embed<'a>(
         &'a self,
