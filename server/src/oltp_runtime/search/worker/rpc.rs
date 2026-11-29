@@ -389,7 +389,10 @@ async fn round_trip(
         _ => (MAX_REQUEST_BYTES, 0),
     };
     if vector.len() > vector_limit {
-        return Err(range_too_large());
+        return Err(match purpose {
+            Purpose::SearchEmbed => invalid("embedding vector is too large"),
+            _ => range_too_large(),
+        });
     }
     let vector_bytes = u32::try_from(vector.len()).map_err(|_| invalid("request too large"))?;
     let vector = if vector.is_empty() {

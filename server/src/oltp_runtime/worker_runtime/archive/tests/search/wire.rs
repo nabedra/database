@@ -21,7 +21,6 @@ use std::{
     io::Read,
     net::{SocketAddr, TcpListener},
     process::{Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -258,15 +257,9 @@ async fn wait_for_embeddings(
     assert!(result.is_ok(), "embedding count failed to settle: {last}");
 }
 
-fn provider_reply(request: &Value, accept_blue: bool) -> (StatusCode, String) {
+fn provider_reply(request: &Value) -> (StatusCode, String) {
     assert_eq!(request["model"], "example");
     let inputs = request["input"].as_array().unwrap();
-    if !accept_blue && inputs.iter().any(|input| input == "atlas blue") {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"error": {"param": "input"}}).to_string(),
-        );
-    }
     let mut data = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
         let embedding = match input.as_str().unwrap() {
@@ -469,13 +462,7 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
     });
     write_protected(&operator, &template);
 
-    let accept_blue = Arc::new(AtomicBool::new(false));
-    let accept = accept_blue.clone();
-    let provider = FakeProvider::serve(
-        move |request| provider_reply(request, accept.load(Ordering::Acquire)),
-        Some(Duration::ZERO),
-    )
-    .await;
+    let provider = FakeProvider::serve(provider_reply, Some(Duration::ZERO)).await;
     let model = provider.model();
     let model_config = root.join("model.toml");
     std::fs::write(
@@ -487,13 +474,6 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
         ),
     )
     .unwrap();
-    cli(&[
-        "model",
-        "--bootstrap",
-        operator.to_str().unwrap(),
-        "--set",
-        model_config.to_str().unwrap(),
-    ]);
 
     // The CLI's HTTP listener and the runtime it serves, with the lone
     // runtime's services retained for the interrupted-fence proof below.
@@ -710,7 +690,9 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
 
     drop(embedder_socket);
     let mut embedder = SearchProcess::start("embedder", &embed_config);
-    wait_for_embeddings(api, table, &mut embedder, 1).await;
+    // K records a missing model as a terminal row failure. Registering
+    // the provider and requeuing then exercises the successful Set path.
+    wait_for_embeddings(api, table, &mut embedder, 2).await;
     let retry_args = |bootstrap| {
         [
             "retry-embeddings",
@@ -730,7 +712,13 @@ async fn vs14_production_search_publishes_and_answers_after_worker_restart() {
         !refused.status.success() && stderr.contains("Unauthorized"),
         "{stderr}"
     );
-    accept_blue.store(true, Ordering::Release);
+    cli(&[
+        "model",
+        "--bootstrap",
+        operator.to_str().unwrap(),
+        "--set",
+        model_config.to_str().unwrap(),
+    ]);
     cli(&retry_args(operator.to_str().unwrap()));
     wait_for_embeddings(api, table, &mut embedder, 0).await;
     let status = search_status(api, table).await;
