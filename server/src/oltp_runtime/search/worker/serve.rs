@@ -314,7 +314,10 @@ impl Worker {
                     let projected_columns = t
                         .names
                         .iter()
-                        .filter(|(_, name)| req.select.iter().any(|selected| selected.as_str() == name.as_str()))
+                        .filter(|(id, name)| {
+                            t.layout.columns.contains_key(id)
+                                && req.select.iter().any(|selected| selected.as_str() == name.as_str())
+                        })
                         .map(|(id, name)| (name.clone(), *id))
                         .collect();
                     (Some(self.build(t, &req, vectors)), projected_columns)

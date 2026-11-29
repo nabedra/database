@@ -666,6 +666,27 @@ async fn vs05_updates_and_deletes_show_at_the_next_barrier() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs14_projection_uses_the_incarnation_in_the_index_layout() {
+    let f = fx("none");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    // The Catalog names can be ahead of the layout applied by the feed.
+    {
+        let mut tables = f.worker.tables();
+        let table = tables.get_mut(&TABLE).unwrap();
+        assert!(table.layout.columns.contains_key(&FAKE_DENSE));
+        table.names.insert(FAKE_DENSE + 1, "emb".into());
+    }
+    let (mut req, vectors) = query_request(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    req.select = vec![Text::try_from("emb").unwrap()];
+    let (QueryReply::Done { rows, .. }, _) = f.worker.query(req, &vectors).await.unwrap() else {
+        panic!("the indexed incarnation must remain readable");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].columns.0.get(), r#"{"emb":{"f32":"AACAPwAAAAA="}}"#);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vs06_covered_is_the_workers_own_view_and_other_ranges_are_refused() {
     let f = fx("none");
     f.put(1, 11, [1.0, 0.0]);
