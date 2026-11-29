@@ -643,3 +643,21 @@ async fn vs13_terminal_failure_requeues_without_charging_an_attempt_or_replaying
     assert_eq!(search_reply(s.f.submit(failure).await), SearchReply::Unmatched);
     assert_eq!(s.embed(s.set_vector(1, 10, 10, 20)).await, SearchReply::Set { commit_ts: ts(20) });
 }
+
+#[test]
+fn vs13_logged_provider_failures_keep_their_original_encoding() {
+    let command = serde_json::json!({
+        "authority": {"run_id": Uuid::from_u128(1), "owner_term": 1},
+        "table_id": Uuid::from_u128(2),
+        "primary_key": Key::Int64(3),
+        "column": EMBEDDED,
+        "source_version": ts(10),
+        "id": ts(10),
+        "attempt": 2,
+        "reason": "refused"
+    });
+    let failure: EmbedFailed = serde_json::from_value(command.clone()).unwrap();
+    assert!(!failure.terminal);
+    assert_eq!(failure.generation, 0);
+    assert_eq!(serde_json::to_value(failure).unwrap(), command);
+}

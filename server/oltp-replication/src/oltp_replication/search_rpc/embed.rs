@@ -486,6 +486,8 @@ async fn lease(
         None => leases.cursor.clone(),
     };
     let page = handle.embed_records_local(cursor.clone(), PAGE).await?;
+    #[cfg(test)]
+    tests::after_page(handle.identity().group_id).await;
     let mut items = Vec::new();
     let mut bytes = 512;
     let more = !page.is_empty();
@@ -560,12 +562,12 @@ async fn lease(
             break;
         }
     }
+    let current = handle.direct_epochs().await?;
     if leader != token(handle) {
         return Ok(LeaseReply::NotLeader {
             hint: handle.direct_leadership().0,
         });
     }
-    let current = handle.direct_epochs().await?;
     if current.routing_epoch != epochs.routing_epoch {
         return Ok(LeaseReply::StaleRoute {
             routing_epoch: current.routing_epoch,

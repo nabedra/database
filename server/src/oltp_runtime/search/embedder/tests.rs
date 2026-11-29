@@ -597,3 +597,40 @@ async fn vs13_batch_sets_overlap_and_finish_within_the_lease() {
     assert!(finished.contains(&leased(2).key));
     assert!(time::now() - started < LEASE);
 }
+
+#[tokio::test(start_paused = true)]
+async fn vs13_breaker_expands_until_a_new_probe_succeeds() {
+    let scheduler = Scheduler::default();
+    let deadline = time::now() + Duration::from_secs(60);
+    let mut first = scheduler.reserve("m", 2, deadline).await.unwrap();
+    let started = first.start(10, deadline).await.unwrap();
+    let mut running = scheduler.reserve("m", 2, deadline).await.unwrap();
+    let old_probe = running.start(10, deadline).await.unwrap();
+    first.record(started, false);
+    running.record(old_probe, true);
+    drop(first);
+    drop(running);
+
+    time::sleep(Duration::from_secs(1)).await;
+    assert!(scheduler.reserve("m", 2, deadline).await.is_none());
+    time::sleep(Duration::from_secs(1)).await;
+    let mut retry = scheduler.reserve("m", 2, deadline).await.unwrap();
+    let probe = retry.start(10, deadline).await.unwrap();
+    retry.record(probe, false);
+    drop(retry);
+
+    time::sleep(Duration::from_secs(2)).await;
+    assert!(scheduler.reserve("m", 2, deadline).await.is_none());
+    time::sleep(Duration::from_secs(2)).await;
+    let mut retry = scheduler.reserve("m", 2, deadline).await.unwrap();
+    let probe = retry.start(10, deadline).await.unwrap();
+    retry.record(probe, true);
+    drop(retry);
+
+    let mut retry = scheduler.reserve("m", 2, deadline).await.unwrap();
+    let probe = retry.start(10, deadline).await.unwrap();
+    retry.record(probe, false);
+    drop(retry);
+    time::sleep(Duration::from_secs(2)).await;
+    assert!(scheduler.reserve("m", 2, deadline).await.is_some());
+}

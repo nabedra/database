@@ -33,11 +33,13 @@ pub struct EmbedRecord {
     /// Fences reports that predate a requeue of a terminal failure.
     #[serde(default, skip_serializing_if = "zero")]
     pub generation: u32,
-    /// Set on a failure record: why the last attempt failed.
+    /// Set on a failure record with the reason it needs operator attention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Text<256>>,
 }
-fn zero(value: &u32) -> bool { *value == 0 }
+fn zero(value: &u32) -> bool {
+    *value == 0
+}
 
 impl EmbedRecord {
     pub(super) fn fresh(commit_ts: CommitTs) -> Self {
@@ -140,8 +142,8 @@ pub struct SetVector {
     pub commit_ts: CommitTs,
     pub value: VectorValue,
 }
-/// One provider attempt failed. It counts once, and only for the record, source
-/// version and attempt it was made for.
+/// Report a refused provider attempt or a terminal binding failure against
+/// the leased record. Terminal failures leave the provider attempt count alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbedFailed {
@@ -153,7 +155,9 @@ pub struct EmbedFailed {
     pub id: CommitTs,
     /// Attempts the record counted when it was leased.
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "zero")]
     pub generation: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
     pub reason: Text<256>,
 }
@@ -168,6 +172,7 @@ pub struct RequeueEmbedding {
     pub column: ColumnId,
     pub source_version: CommitTs,
     pub id: CommitTs,
+    #[serde(default, skip_serializing_if = "zero")]
     pub generation: u32,
 }
 

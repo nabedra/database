@@ -1,5 +1,30 @@
 use super::*;
-use crate::oltp::mvcc::store::embed::EmbedRecord;
+use crate::{
+    oltp::{
+        mvcc::{
+            CanonicalJson,
+            store::{
+                ParticipantMachine,
+                direct::{DirectCommit, DirectReply, DirectWrite},
+                embed::{EMBED_ATTEMPTS, EmbedRecord},
+                search::SearchFence,
+            },
+            vector::SearchColumn,
+        },
+        pool::{ApplyMeta, OltpPool, POOL_FORMAT_VERSION, PoolIdentity},
+    },
+    oltp_replication::{
+        authority::consensus::{Applied, Consensus, ConsensusFuture, ReadBarrier, owned_applied},
+        owned::serialized_digest,
+        types::{Authority, Digest},
+    },
+};
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::oneshot;
 
 fn item(attempts: u32) -> EmbedItem {
     let source_version = CommitTs::new(1).unwrap();
@@ -202,4 +227,521 @@ fn vs17_embedding_lease_memory_has_a_hard_entry_cap() {
     }
     let extra = claim(&item(MAX_LEASES as u32)).unwrap();
     assert!(!leases.available(&extra));
+}
+
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// Model the read barrier and log placement, and apply actual participant commands.
+struct LocalLog {
+    machine: ParticipantMachine,
+    index: AtomicU64,
+}
+
+impl LocalLog {
+    fn position(index: u64) -> AppliedPosition {
+        AppliedPosition {
+            term: 1,
+            node_id: 1,
+            index,
+        }
+    }
+}
+
+impl Consensus<ParticipantCommand, ParticipantReply> for LocalLog {
+    fn propose(
+        &self,
+        command: OwnedCommand<ParticipantCommand>,
+    ) -> ConsensusFuture<'_, Applied<ParticipantReply>> {
+        Box::pin(async move {
+            let position = Self::position(self.index.fetch_add(1, Ordering::Relaxed) + 1);
+            let meta = ApplyMeta {
+                position,
+                command_digest: serialized_digest(&command)?,
+                membership: None,
+            };
+            let raw = self.machine.apply(meta, command).await?;
+            let reply = serde_json::from_slice(raw.as_slice()).map_err(|_| unavailable())?;
+            let resources = self.machine.store().resources();
+            let owner = Arc::new(resources.reserve_scratch(ByteClass::Progress, 4096)?);
+            Ok(owned_applied(position, reply, owner))
+        })
+    }
+
+    fn ensure_linearizable(&self) -> ConsensusFuture<'_, ReadBarrier> {
+        Box::pin(async {
+            Ok(ReadBarrier {
+                applied: Self::position(self.index.load(Ordering::Relaxed)),
+            })
+        })
+    }
+}
+
+struct Columns;
+
+impl EmbedExecutor for Columns {
+    fn columns<'a>(
+        &'a self,
+        _handle: &'a ParticipantHandle,
+        _epochs: &'a ParticipantEpochs,
+    ) -> EndpointFuture<'a, Vec<EmbedColumn>> {
+        Box::pin(async {
+            Ok(vec![EmbedColumn {
+                name: "embedding".try_into().unwrap(),
+                id: 1,
+                source: "body".try_into().unwrap(),
+                model: "small".try_into().unwrap(),
+            }])
+        })
+    }
+
+    fn set<'a>(
+        &'a self,
+        _handle: &'a ParticipantHandle,
+        _request: SetRequest,
+        _value: VectorValue,
+    ) -> EndpointFuture<'a, SearchReply> {
+        panic!("this fixture drives the real failure and requeue commands")
+    }
+}
+
+struct LeaseFixture {
+    worker: Worker,
+    handle: Arc<ParticipantHandle>,
+    table: Uuid,
+    authority: Authority,
+    _pool: OltpPool,
+    _dir: Dir,
+}
+
+impl LeaseFixture {
+    async fn new() -> Self {
+        let table = nabedra_rt::ids::uuid_v4();
+        let group = GroupIdentity {
+            cluster_id: nabedra_rt::ids::uuid_v4(),
+            database: "db".try_into().unwrap(),
+            group_id: nabedra_rt::ids::uuid_v4(),
+            kind: GroupKind::Data {
+                table_id: table,
+                shard_id: nabedra_rt::ids::uuid_v4(),
+            },
+            group_format_version: 1,
+        };
+        let dir = Dir(std::env::temp_dir().join(format!("embed-rpc-{}", group.group_id)));
+        let shared = WorkerSharedResources::new(2, Default::default(), Default::default()).unwrap();
+        let pool = OltpPool::open_development(
+            &dir.0,
+            PoolIdentity {
+                engine: "oltp".into(),
+                pool_format_version: POOL_FORMAT_VERSION,
+                cluster_id: group.cluster_id,
+                worker_id: nabedra_rt::ids::uuid_v4(),
+                pool_id: nabedra_rt::ids::uuid_v4(),
+            },
+            shared.clone(),
+        )
+        .unwrap();
+        let machine = ParticipantMachine::new(pool.group(group).await.unwrap()).unwrap();
+        let log = Arc::new(LocalLog {
+            machine: machine.clone(),
+            index: AtomicU64::new(0),
+        });
+        let handle = Arc::new(ParticipantHandle::new(machine, log));
+        let authority = Authority {
+            run_id: nabedra_rt::ids::uuid_v4(),
+            owner_term: 1,
+        };
+        let fixture = Self {
+            worker: Worker {
+                resources: Arc::downgrade(&shared),
+                executor: Arc::new(Columns),
+                ranges: Mutex::default(),
+            },
+            handle,
+            table,
+            authority,
+            _pool: pool,
+            _dir: dir,
+        };
+        fixture.handle.direct_clock().unwrap().lead(1);
+        fixture
+            .handle
+            .fence_initial(
+                nabedra_rt::ids::uuid_v4(),
+                authority,
+                nabedra_rt::ids::uuid_v4(),
+                1,
+                1,
+                KeySpan {
+                    start: None,
+                    end: None,
+                },
+            )
+            .await
+            .unwrap();
+        fixture.fence_schema(1).await;
+        assert!(token(&fixture.handle).is_some());
+        fixture
+    }
+
+    async fn apply(&self, command: ParticipantCommand) -> ParticipantReply {
+        let command =
+            OwnedCommand::new_owned(command, self.handle.resources(), ByteClass::Data).unwrap();
+        self.handle.propose(command).await.unwrap().reply
+    }
+
+    async fn fence_schema(&self, epoch: u64) {
+        let reply = self
+            .apply(ParticipantCommand::SearchFence(SearchFence {
+                authority: self.authority,
+                table_id: self.table,
+                epoch,
+                expected_epoch: Some(epoch - 1),
+                lifecycle: Some(self.table),
+                columns: vec![SearchColumn {
+                    id: 1,
+                    kind: VectorKind::Dense,
+                    dim: 2,
+                    source: Some("body".try_into().unwrap()),
+                }],
+                serving: Vec::new(),
+                text: Vec::new(),
+                names: Vec::new(),
+            }))
+            .await;
+        assert!(
+            matches!(reply, ParticipantReply::Search(SearchReply::Fenced { epoch: actual, .. }) if actual == epoch),
+            "{reply:?}"
+        );
+    }
+
+    fn key(&self, id: i64) -> MvccKey {
+        MvccKey::Row {
+            table_id: self.table,
+            primary_key: Key::Int64(id),
+        }
+    }
+
+    async fn write(&self, id: i64, prior: Option<u64>, at: u64, body: &str) {
+        let epochs = self.handle.direct_epochs().await.unwrap();
+        let json = |value: serde_json::Value| {
+            CanonicalJson::from_serializable(self.handle.resources(), &value, 4096).unwrap()
+        };
+        let commit_ts = CommitTs::new(at).unwrap();
+        let reply = self
+            .apply(ParticipantCommand::Direct(DirectCommit {
+                authority: self.authority,
+                table_id: self.table,
+                schema_epoch: epochs.direct_schema.unwrap().epoch,
+                routing_epoch: epochs.routing_epoch,
+                request_id: nabedra_rt::ids::uuid_v4(),
+                digest: Digest::from_bytes([1; 32]),
+                commit_ts,
+                writes: vec![DirectWrite {
+                    key: self.key(id),
+                    expected_version: prior.map(|ts| CommitTs::new(ts).unwrap()),
+                    value: Some(json(serde_json::json!({"id": id, "body": body}))),
+                    index: Vec::new(),
+                    search: Some(Box::default()),
+                }],
+                result: json(serde_json::Value::Null),
+                applied_unix_ms: at,
+            }))
+            .await;
+        assert_eq!(
+            reply,
+            ParticipantReply::Direct(DirectReply::Applied { commit_ts })
+        );
+    }
+
+    fn request(&self, routing_epoch: u64) -> LeaseRequest {
+        LeaseRequest {
+            group: self.handle.identity().clone(),
+            routing_epoch,
+            columns: vec![1],
+            max_items: 8,
+            lease_ms: 60_000,
+        }
+    }
+
+    async fn dispatch(&self, method: SearchMethod) -> SearchAnswer {
+        dispatch(
+            self.handle.identity(),
+            &self.worker,
+            Some(&self.handle),
+            method,
+            &[],
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn lease(&self) -> LeaseReply {
+        match self
+            .dispatch(SearchMethod::EmbedLease(self.request(1)))
+            .await
+        {
+            SearchAnswer::EmbedLease(reply) => reply,
+            other => panic!("unexpected lease reply: {other:?}"),
+        }
+    }
+
+    async fn record(&self) -> EmbedRecord {
+        let mut records = self.handle.embed_records_local(None, 2).await.unwrap();
+        assert_eq!(records.len(), 1);
+        records.pop().unwrap().record
+    }
+}
+
+type PagePause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+static PAGE_PAUSES: Mutex<Option<HashMap<Uuid, PagePause>>> = Mutex::new(None);
+
+pub(super) async fn after_page(group: Uuid) {
+    let pause = PAGE_PAUSES
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|pauses| pauses.remove(&group));
+    if let Some((reached, resume)) = pause {
+        reached.send(()).unwrap();
+        resume.await.unwrap();
+    }
+}
+
+async fn change_after_page(fixture: &LeaseFixture, change: impl Future<Output = ()>) -> LeaseReply {
+    let (reached, paused) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    assert!(
+        PAGE_PAUSES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(fixture.handle.identity().group_id, (reached, release))
+            .is_none()
+    );
+    let change = async {
+        time::timeout(Duration::from_secs(5), paused)
+            .await
+            .unwrap()
+            .unwrap();
+        change.await;
+        resume.send(()).unwrap();
+    };
+    tokio::join!(fixture.lease(), change).0
+}
+
+fn items(reply: LeaseReply) -> Vec<LeasedItem> {
+    match reply {
+        LeaseReply::Items { items, .. } => items,
+        other => panic!("unexpected lease reply: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn vs13_embedding_lease_rejects_a_record_changed_after_the_page() {
+    let fixture = LeaseFixture::new().await;
+    fixture.write(1, None, 10, "old text").await;
+    let reply = change_after_page(&fixture, fixture.write(1, Some(10), 20, "new text")).await;
+    assert!(
+        items(reply).is_empty(),
+        "the old record must not supply the new text"
+    );
+    assert!(
+        items(fixture.lease().await).is_empty(),
+        "finish the cursor's pass"
+    );
+    let leased = items(fixture.lease().await);
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0].text, "new text");
+    assert_eq!(leased[0].source_version.get(), 20);
+}
+
+#[tokio::test]
+async fn vs13_embedding_lease_skips_failed_records() {
+    let fixture = LeaseFixture::new().await;
+    fixture.write(1, None, 10, "failed").await;
+    assert_eq!(
+        fixture
+            .apply(ParticipantCommand::EmbedFailed(EmbedFailed {
+                authority: fixture.authority,
+                table_id: fixture.table,
+                primary_key: Key::Int64(1),
+                column: 1,
+                source_version: CommitTs::new(10).unwrap(),
+                id: CommitTs::new(10).unwrap(),
+                attempt: 0,
+                generation: 0,
+                terminal: true,
+                reason: "model unavailable".try_into().unwrap(),
+            }))
+            .await,
+        ParticipantReply::Search(SearchReply::EmbedFailed { attempts: 0 }),
+    );
+    fixture.write(2, None, 20, "pending").await;
+    let leased = items(fixture.lease().await);
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0].key, fixture.key(2));
+}
+
+#[tokio::test]
+async fn vs13_embedding_lease_rechecks_leadership_after_the_page() {
+    let fixture = LeaseFixture::new().await;
+    fixture.write(1, None, 10, "pending").await;
+    let reply = change_after_page(&fixture, async {
+        let clock = fixture.handle.direct_clock().unwrap();
+        let old = clock.leader_token().unwrap();
+        clock.step_down();
+        clock.lead(2);
+        clock.observe_applied(AppliedPosition {
+            index: 5,
+            term: 2,
+            node_id: 1,
+        });
+        assert_ne!(clock.leader_token().unwrap(), old);
+    })
+    .await;
+    assert!(matches!(reply, LeaseReply::NotLeader { .. }), "{reply:?}");
+    assert_eq!(items(fixture.lease().await).len(), 1);
+}
+
+#[tokio::test]
+async fn vs13_embedding_lease_rechecks_the_captured_routing_epoch() {
+    let fixture = LeaseFixture::new().await;
+    fixture.write(1, None, 10, "pending").await;
+    let mut captured = fixture.handle.direct_epochs().await.unwrap();
+    // Emulate a dispatch that captured a formerly installed routing epoch.
+    captured.routing_epoch += 1;
+    assert_eq!(
+        lease(
+            &fixture.worker,
+            &fixture.handle,
+            &captured,
+            fixture.request(captured.routing_epoch)
+        )
+        .await
+        .unwrap(),
+        LeaseReply::StaleRoute { routing_epoch: 1 }
+    );
+    assert_eq!(items(fixture.lease().await).len(), 1);
+}
+
+#[tokio::test]
+async fn vs13_embedding_lease_rechecks_the_schema_epoch_after_the_page() {
+    let fixture = LeaseFixture::new().await;
+    fixture.write(1, None, 10, "pending").await;
+    let reply = change_after_page(&fixture, fixture.fence_schema(2)).await;
+    assert_eq!(reply, LeaseReply::Inactive);
+    assert_eq!(items(fixture.lease().await).len(), 1);
+}
+
+async fn failure_for_lease(fixture: &LeaseFixture) -> FailRequest {
+    let mut leased = items(fixture.lease().await);
+    assert_eq!(leased.len(), 1);
+    let item = leased.pop().unwrap();
+    FailRequest {
+        group: fixture.handle.identity().clone(),
+        routing_epoch: 1,
+        key: item.key,
+        column: item.column,
+        source_version: item.source_version,
+        id: item.id,
+        attempt: item.attempt,
+        generation: item.generation,
+        terminal: false,
+        reason: "provider refused this row".try_into().unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn vs13_embedding_dispatch_fails_the_matching_record_once() {
+    let fixture = LeaseFixture::new().await;
+    fixture.write(1, None, 10, "pending").await;
+    let failure = failure_for_lease(&fixture).await;
+    let mut wrong = failure.clone();
+    wrong.id = CommitTs::new(11).unwrap();
+    assert_eq!(
+        fixture.dispatch(SearchMethod::EmbedFail(wrong)).await,
+        SearchAnswer::EmbedFail(FailReply::Unmatched),
+    );
+    assert_eq!(
+        fixture
+            .dispatch(SearchMethod::EmbedFail(failure.clone()))
+            .await,
+        SearchAnswer::EmbedFail(FailReply::Counted { attempts: 1 }),
+    );
+    assert_eq!(
+        fixture
+            .dispatch(SearchMethod::EmbedFail(failure.clone()))
+            .await,
+        SearchAnswer::EmbedFail(FailReply::Unmatched),
+    );
+    let mut terminal = failure;
+    terminal.attempt = 1;
+    terminal.terminal = true;
+    let reason = terminal.reason.clone();
+    assert_eq!(
+        fixture.dispatch(SearchMethod::EmbedFail(terminal)).await,
+        SearchAnswer::EmbedFail(FailReply::Failed { attempts: 1 }),
+    );
+    let record = fixture.record().await;
+    assert_eq!(record.attempts, 1);
+    assert_eq!(record.failed, Some(reason));
+}
+
+#[tokio::test]
+async fn vs13_embedding_dispatch_requeues_the_matching_record_once() {
+    let fixture = LeaseFixture::new().await;
+    fixture.write(1, None, 10, "pending").await;
+    let mut failure = failure_for_lease(&fixture).await;
+    failure.terminal = true;
+    assert_eq!(
+        fixture
+            .apply(ParticipantCommand::EmbedFailed(EmbedFailed {
+                authority: fixture.authority,
+                table_id: fixture.table,
+                primary_key: Key::Int64(1),
+                column: failure.column,
+                source_version: failure.source_version,
+                id: failure.id,
+                attempt: failure.attempt,
+                generation: failure.generation,
+                terminal: true,
+                reason: failure.reason.clone(),
+            }))
+            .await,
+        ParticipantReply::Search(SearchReply::EmbedFailed { attempts: 0 }),
+    );
+    let requeue = RequeueRequest {
+        group: failure.group.clone(),
+        key: failure.key.clone(),
+        column: failure.column,
+        source_version: failure.source_version,
+        id: failure.id,
+        generation: failure.generation,
+    };
+    assert_eq!(
+        fixture
+            .dispatch(SearchMethod::Requeue(requeue.clone()))
+            .await,
+        SearchAnswer::Requeue(RequeueReply::Requeued {
+            attempts: 0,
+            limit: EMBED_ATTEMPTS
+        }),
+    );
+    assert_eq!(
+        fixture.dispatch(SearchMethod::Requeue(requeue)).await,
+        SearchAnswer::Requeue(RequeueReply::Unmatched),
+    );
+    assert_eq!(
+        fixture.dispatch(SearchMethod::EmbedFail(failure)).await,
+        SearchAnswer::EmbedFail(FailReply::Unmatched),
+    );
+    let record = fixture.record().await;
+    assert_eq!(record.attempts, 0);
+    assert!(record.failed.is_none());
 }
