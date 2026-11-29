@@ -100,40 +100,51 @@ fn vs07_filter_bitmap_yields_only_matching_rows_across_word_boundaries() {
 
 #[test]
 fn vs07_high_recall_reads_on_when_one_of_many_units_may_reach_the_floor() {
-    use super::super::scan::{excess_bound, unit_confidence};
+    use super::super::scan::tests::reaches_floor;
 
-    let excess = [-0.1, 0.1].repeat(16);
-    let enough = |recall, entries| {
-        RecallEstimate.enough(&Progress {
-            limit: 10,
-            recall,
-            units: 32,
-            origins: &[0; 10],
-            floor: 0.4,
-            reach: excess_bound(&excess, 32, unit_confidence(Op::Cosine, recall, entries)),
-        })
-    };
-    assert!(enough(0.99, 4));
-    assert!(!enough(0.99, 100_000));
-    assert_eq!(unit_confidence(Op::Cosine, 0.95, 4), unit_confidence(Op::Cosine, 0.95, 100_000));
-    assert!(enough(0.95, 100_000));
+    let few = || std::iter::repeat_n(-1.0, 299).chain([0.0]);
+    assert!(!reaches_floor(few(), Op::Cosine, 0.99, 0.32));
+    assert!(reaches_floor([0.0; 300], Op::Cosine, 0.99, 0.32));
+    assert!(reaches_floor(few(), Op::Cosine, 1.0, 0.32));
+    assert!(reaches_floor(few(), Op::Cosine, 0.99, 0.1), "a tie can rank");
 }
 
 #[test]
 fn vs07_dot_at_095_budgets_for_more_than_four_unseen_units() {
-    use super::super::scan::{excess_bound, unit_confidence};
+    use super::super::scan::tests::reaches_floor;
 
-    let excess = [-0.1, 0.1].repeat(16);
-    let enough = |op| {
-        RecallEstimate.enough(&Progress {
-            limit: 10,
-            recall: 0.95,
-            units: 32,
-            origins: &[0; 10],
-            floor: 0.25,
-            reach: excess_bound(&excess, 32, unit_confidence(op, 0.95, 100_000)),
-        })
-    };
-    assert!(enough(Op::Cosine));
-    assert!(!enough(Op::Dot));
+    assert!(!reaches_floor([0.0; 4], Op::Dot, 0.95, 0.26));
+    assert!(reaches_floor([0.0; 300], Op::Dot, 0.95, 0.26));
+}
+
+#[test]
+fn vs07_strict_dot_reads_the_more_promising_populated_band_first() {
+    struct First;
+    impl StopRule for First {
+        fn enough(&mut self, _: &Progress<'_>) -> bool {
+            true
+        }
+    }
+
+    // Both lengths fall in the same nominal band. The farther centroid's row
+    // wins by length, which is visible in that partition's own band summary.
+    let mut cfg = Config::new(schema(2, &[ColumnType::Int], Some(0)), 1);
+    cfg.flat = 0;
+    let mut ix = serving(cfg, ExactCodec, None);
+    feed(
+        &mut ix,
+        RANGE,
+        &page(
+            0,
+            vec![
+                (0, Some(row(&[1.0, 0.0], vec![Value::Int(0)], 0))),
+                (1, Some(row(&[1.33, 0.43], vec![Value::Int(1)], 1))),
+            ],
+        ),
+    );
+    let pin = latest(&mut ix, None);
+    let q = Query { exact: false, recall: 0.95, ..query(Op::Dot, &[1.0, 0.0], 1) };
+    let mut scan = ix.scan(&pin, &q, Box::new(First)).unwrap();
+    assert!(!ix.visit(&mut scan).unwrap());
+    assert_eq!(images(&ix.finish(scan).unwrap()), [1]);
 }

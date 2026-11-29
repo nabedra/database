@@ -54,6 +54,9 @@ pub struct Band<B> {
     pub exp: i32,
     pub entries: Vec<Entry>,
     pub lens: Vec<f64>,
+    /// Extrema of lengths added to this band, retained until the band empties.
+    pub lo: f64,
+    pub hi: f64,
     pub cols: Vec<Column>,
     pub codes: B,
 }
@@ -152,6 +155,8 @@ impl<C: Codec> Shard<C> {
                     exp,
                     entries: Vec::new(),
                     lens: Vec::new(),
+                    lo: len,
+                    hi: len,
                     cols: vec![Vec::new(); row.cols.len()],
                     codes: codec.block(),
                 });
@@ -202,6 +207,8 @@ impl<C: Codec> Shard<C> {
         }
         band.entries.push(e);
         band.lens.push(len);
+        band.lo = band.lo.min(len);
+        band.hi = band.hi.max(len);
         for (col, v) in band.cols.iter_mut().zip(&row.cols) {
             col.push(v.clone());
         }

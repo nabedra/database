@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use nabedra_check::Gen;
 
 use super::super::codec::{cosine_with, exact, goodness, length};
-use super::super::scan::{excess_bound, normal_quantile, unit_confidence};
+use super::super::scan::{excess_bound, normal_quantile};
 use super::*;
 use crate::store::{RamVectors, Stats as StoreStats, VecKey, Vectors};
 
@@ -344,15 +344,15 @@ fn vs07_the_stop_rule_reads_on_while_a_unit_may_reach_the_result() {
     assert!(!enough(0.95, 0.5, 0.6), "the next unit may hold a better row");
     assert!(!enough(0.95, 0.5, 0.5), "a tie may enter by its key");
     // The expected excess of a unit grows with the recall, by the normal quantile.
-    let excess: Vec<f32> = (0..32).map(|i| 0.05 + 0.002 * i as f32).collect();
-    let at = |r| excess_bound(&excess, 32, unit_confidence(Op::Cosine, r, 4));
+    let excess: Vec<f64> = (0..32).map(|i| 0.05 + 0.002 * f64::from(i)).collect();
+    let at = |r| excess_bound(&excess, 32, 1.0 - (1.0 - r) / 4.0);
     assert!(at(0.5) < at(0.9) && at(0.9) < at(0.95) && at(0.95) < at(0.99));
     // At 0.95 a unit may miss a quarter as often: the bound is at least the largest of the last 16.
     assert!(at(0.95) >= 0.05 + 0.002 * 31.0 - 1e-6, "{}", at(0.95));
     assert!(at(0.5) > 0.097 && at(0.5) < at(0.95), "above the mean of the last 16: {}", at(0.5));
     assert_eq!(at(1.0), f64::INFINITY);
     assert_eq!(
-        excess_bound(&[], 32, unit_confidence(Op::Cosine, 0.9, 4)),
+        excess_bound(&[], 32, 1.0 - 0.1 / 4.0),
         f64::INFINITY,
         "nothing measured yet",
     );
