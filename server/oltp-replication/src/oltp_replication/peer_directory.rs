@@ -560,6 +560,14 @@ impl AppliedPeerDirectory {
     ) -> Result<(), ProtocolError> {
         self.install(enrollment, Role::Worker, self.epoch.load(Ordering::Relaxed))
     }
+    #[cfg(test)]
+    pub(crate) fn install_embed_for_test(
+        &self,
+        enrollment: WorkerEnrollment,
+        database: Text<128>,
+    ) -> Result<(), ProtocolError> {
+        self.install(enrollment, Role::Embed(database), self.epoch.load(Ordering::Relaxed))
+    }
     pub(crate) fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }

@@ -199,3 +199,85 @@ async fn rv_wire_a_data_worker_that_is_not_an_operator_cannot_command_search() {
         "only an operator commands search"
     );
 }
+
+/// rv-kw: hook 26443637 lets an embedder of this database read models and
+/// members only. Other reads, commands for others, and an embedder of
+/// another database stay refused.
+#[tokio::test]
+async fn rv_kw_an_embedder_reads_only_models_and_members_of_its_database() {
+    use crate::oltp::pool::{SharedResourceConfig, WorkerSharedResources};
+    use crate::oltp_replication::{
+        multiplex::{AuthenticatedSession, Purpose},
+        AppliedPeerDirectory,
+        types::{WorkerEnrollment, WorkerIdentity},
+    };
+    let directory = Directory::new();
+    let (scope, pool) = identities();
+    let mut fixture = Fixture::open(&directory, scope, pool).await;
+    fixture.initialize().await;
+    let control = handle(&fixture);
+    let base = (nabedra_rt::ids::uuid_v4().as_u128() >> 64) << 64;
+    let group = fixture.machine.store().identity().clone();
+    let shared = WorkerSharedResources::new(
+        1,
+        nabedra_resources::config::WorkerResources::default(),
+        SharedResourceConfig::default(),
+    )
+    .unwrap();
+    let peers = AppliedPeerDirectory::from_bootstrap(
+        group.clone(),
+        vec![worker(base + 90)],
+        shared,
+    )
+    .unwrap();
+    let own = worker(base + 92);
+    let foreign = worker(base + 93);
+    peers
+        .install_embed_for_test(own.clone(), group.database.clone())
+        .unwrap();
+    peers
+        .install_embed_for_test(foreign.clone(), Text::try_from("rv-kw-other").unwrap())
+        .unwrap();
+    control.use_registered_directory(peers).unwrap();
+    let session = |enrollment: &WorkerEnrollment| {
+        let remote = WorkerIdentity::from(enrollment);
+        AuthenticatedSession::for_test(
+            remote,
+            remote,
+            group.clone(),
+            Purpose::Authority,
+            nabedra_rt::ids::uuid_v4(),
+        )
+    };
+    let code = |result: Result<ChargedBytes, ProtocolError>| result.err().map(|error| error.code);
+    let table_id = nabedra_rt::ids::uuid_v4();
+    let allowed = [
+        SearchRequest::Read(SearchRead::Models),
+        SearchRequest::Read(SearchRead::Members { after: None, max: 1 }),
+    ];
+    let refused = [
+        SearchRequest::Read(SearchRead::Assignment { table_id }),
+        SearchRequest::Read(SearchRead::Status { table_id }),
+        SearchRequest::Command {
+            operation_id: nabedra_rt::ids::uuid_v4(),
+            command: SearchCommand::DropModel {
+                name: Text::try_from("m").unwrap(),
+            },
+        },
+    ];
+    for request in allowed.clone() {
+        assert_eq!(code(control.search_rpc(&session(&own), request.clone(), None).await), None, "{request:?}");
+        assert_eq!(
+            code(control.search_rpc(&session(&foreign), request.clone(), None).await),
+            Some(ErrorCode::Unauthorized),
+            "another database's embedder: {request:?}"
+        );
+    }
+    for request in refused {
+        assert_eq!(
+            code(control.search_rpc(&session(&own), request.clone(), None).await),
+            Some(ErrorCode::Unauthorized),
+            "{request:?}"
+        );
+    }
+}
