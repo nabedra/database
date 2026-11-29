@@ -285,6 +285,10 @@ fn full() -> KeySpan {
 impl Cluster {
     /// A serving search range on three voters, every one an elector.
     async fn new() -> Self {
+        Self::with_snapshot_gate(None).await
+    }
+
+    async fn with_snapshot_gate(gate: Option<Arc<worker::SnapshotGate>>) -> Self {
         let dir =
             Dir(std::env::temp_dir().join(format!("f-search-{}", nabedra_rt::ids::uuid_v4())));
         std::fs::create_dir_all(&dir.0).unwrap();
@@ -450,7 +454,14 @@ impl Cluster {
                 local.clone(),
                 ImageCursors::default(),
             );
-            resident.bind(Purpose::SearchFeed, endpoint.clone()).unwrap();
+            let bound: Arc<dyn Endpoint> = match &gate {
+                Some(gate) => Arc::new(worker::GatedSnapshot {
+                    endpoint: endpoint.clone(),
+                    gate: gate.clone(),
+                }),
+                None => endpoint.clone(),
+            };
+            resident.bind(Purpose::SearchFeed, bound).unwrap();
             voters.push(Voter {
                 node,
                 identity: WorkerIdentity::from(worker),

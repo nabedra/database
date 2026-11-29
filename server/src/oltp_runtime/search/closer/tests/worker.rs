@@ -17,12 +17,13 @@ use crate::{
         store::direct::{DirectCommit, DirectReply, DirectWrite},
         vector::{RowSearch, VectorChange, VectorValue},
     },
+    oltp::pool::ChargedBytes,
     oltp_replication::{
-        multiplex::RequestTarget,
+        multiplex::{ChargedReply, EndpointFuture, ReceivePlan, RequestTarget},
         search_rpc::{
             MethodName, Probe, QueryBudget, QueryClass, QueryRange, QueryReply, QueryRequest,
-            ReadMode, RoutesReply, SearchAssignment, SearchReplica, SearchShard, VectorSection,
-            WorkerRanking,
+            ReadMode, RoutesReply, SearchAssignment, SearchReplica, SearchRpcEndpoint, SearchShard,
+            VectorSection, WorkerRanking,
         },
     },
     oltp_runtime::search::{
@@ -115,7 +116,10 @@ struct Fx {
 
 impl Fx {
     async fn new() -> Self {
-        let cluster = Cluster::new().await;
+        Self::with_cluster(Cluster::new().await)
+    }
+
+    fn with_cluster(cluster: Cluster) -> Self {
         let table = cluster.table;
         let (me, _) = &cluster.search;
         let control = Arc::new(FakeControl::default());
@@ -577,5 +581,118 @@ async fn vs02_a_search_worker_leaves_a_quarantined_voter() {
     fx.writes(&mut rng, 4).await;
     fx.exact("with the quarantined voter left").await;
     fx.cluster.halt(c).await;
+    fx.shutdown().await;
+}
+
+/// Holds an image page after begin_install, so a query must see the reinstall.
+pub(super) struct SnapshotGate {
+    armed: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+pub(super) struct GatedSnapshot {
+    pub endpoint: Arc<SearchRpcEndpoint>,
+    pub gate: Arc<SnapshotGate>,
+}
+
+impl Endpoint for GatedSnapshot {
+    fn preflight<'a>(
+        &'a self,
+        session: &'a AuthenticatedSession,
+        header: &'a [u8],
+    ) -> EndpointFuture<'a, ReceivePlan> {
+        self.endpoint.preflight(session, header)
+    }
+
+    fn handle<'a>(
+        &'a self,
+        session: AuthenticatedSession,
+        header: ChargedBytes,
+        sections: ChargedSections,
+    ) -> EndpointFuture<'a, ChargedReply> {
+        Box::pin(async move {
+            if self.gate.armed.load(Ordering::Acquire)
+                && self.endpoint.admit(&session, header.as_slice())?.method
+                    == MethodName::SnapshotPage
+            {
+                self.gate.entered.notify_one();
+                let _permit = self.gate.release.acquire().await;
+            }
+            self.endpoint.handle(session, header, sections).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs14_a_new_column_reinstalls_ready_ranges_and_old_columns_are_behind() {
+    let gate = Arc::new(SnapshotGate {
+        armed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let mut fx = Fx::with_cluster(Cluster::with_snapshot_gate(Some(gate.clone())).await);
+    fx.commit(&[(1, Some(20))], 0).await;
+    fx.start().await;
+    fx.exact("before add_column").await;
+    let opens = fx.client().sent(MethodName::SnapshotOpen);
+    gate.armed.store(true, Ordering::Release);
+    let table = fx.cluster.table;
+    // Apply the data-group fence of add_column. The Catalog still publishes only emb.
+    let vector = |id| SearchColumn {
+        id,
+        kind: VectorKind::Dense,
+        dim: 2,
+        source: None,
+    };
+    let name = |id, name| VectorName {
+        id,
+        name: Text::try_from(name).unwrap(),
+        model: None,
+    };
+    let (position, reply) = fx
+        .cluster
+        .until(ParticipantCommand::SearchFence(SearchFence {
+            authority: fx.cluster.authority,
+            table_id: table,
+            epoch: 2,
+            expected_epoch: Some(1),
+            lifecycle: Some(table),
+            columns: vec![vector(1), vector(2)],
+            serving: vec![1],
+            text: Vec::new(),
+            names: vec![name(1, "v"), name(2, "new_emb")],
+        }))
+        .await;
+    assert!(
+        matches!(reply, ParticipantReply::Search(SearchReply::Fenced { .. })),
+        "{reply:?}"
+    );
+    for voter in &fx.cluster.voters {
+        voter
+            .consensus
+            .raft
+            .wait(Some(Duration::from_secs(10)))
+            .applied_index_at_least(Some(position.index), "new search column fenced")
+            .await
+            .unwrap();
+    }
+    nabedra_rt::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("tailing an add_column fence must start a fresh snapshot");
+    assert!(fx.client().sent(MethodName::SnapshotOpen) > opens);
+    let began = nabedra_rt::time::now();
+    let refusal = fx.query().await.unwrap_err();
+    assert!(refusal.contains("Behind"), "{refusal}");
+    let released = nabedra_rt::time::now();
+    gate.armed.store(false, Ordering::Release);
+    gate.release.close();
+    fx.exact("after add_column reinstall").await;
+    let ended = nabedra_rt::time::now();
+    println!(
+        "L28 unavailable_observed_us={} recovery_after_release_us={}",
+        (ended - began).as_micros(),
+        (ended - released).as_micros()
+    );
     fx.shutdown().await;
 }

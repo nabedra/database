@@ -1,0 +1,16 @@
+# The review proof measured 30,683 encoded bytes for 100 ranges in one barrier request.
+# Evidence: w4/rv-mi/s0-proof.log and w4/mi2b/h1-worker-fixture-50x.log.
+id = "VEC-BUG-leader-request-batches"
+title = "Unbounded search leader requests stall catch-up barriers and closed floors"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G01", "VEC-G02", "VEC-G08"]
+scenarios = ["VS01", "VS02", "VS09", "VS14"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/worker/tests.rs::rv_mi_a_barrier_rpc_fits_the_request_bound"
+seed = "unknown"
+why_not_caught = "Fixtures coalesced only a few ranges and fake leaders accepted oversized requests."
+invariant_added = "Barrier sends, retries and close-interest sends fit both the range count and encoded request byte limits. A refused multi-range request retries as smaller batches."
+fix_commits = ["8f33e67c8f078180a7e5831137c77fa9aa5c062d"]
+revert_patch_ok = true
