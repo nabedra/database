@@ -208,7 +208,9 @@ pub(super) fn plan(
 
 fn bounds(prologue: &SearchPrologue) -> Result<(), ProtocolError> {
     let request_bytes = match prologue.method {
-        MethodName::EmbedLeader | MethodName::EmbedCounts => SMALL_REQUEST_BYTES,
+        MethodName::LocateEmbedLeader | MethodName::EmbedLeader | MethodName::EmbedCounts => {
+            SMALL_REQUEST_BYTES
+        }
         _ => REQUEST_BYTES,
     };
     let vector = prologue.vector_bytes;
@@ -308,6 +310,7 @@ async fn dispatch(
         SearchMethod::EmbedSet(r) => &r.group,
         SearchMethod::EmbedFail(r) => &r.group,
         SearchMethod::Requeue(r) => &r.group,
+        SearchMethod::LocateEmbedLeader(r) => &r.group,
         SearchMethod::EmbedLeader(r) => &r.group,
         SearchMethod::EmbedCounts(r) => &r.range.group,
         SearchMethod::FailedPage(r) => &r.range.group,
@@ -315,6 +318,15 @@ async fn dispatch(
     };
     if requested != group {
         return Err(invalid());
+    }
+    if let SearchMethod::LocateEmbedLeader(request) = &method {
+        let Some((handle, leader)) = handle.and_then(|handle| Some((handle, token(handle)?))) else {
+            return Ok(SearchAnswer::LocateEmbedLeader(None));
+        };
+        let current = handle.direct_epochs().await?.routing_epoch;
+        let term = (current == request.routing_epoch && token(handle) == Some(leader))
+            .then(|| leader.term());
+        return Ok(SearchAnswer::LocateEmbedLeader(term));
     }
     let hint = handle.and_then(|handle| {
         let (leader, local) = handle.direct_leadership();

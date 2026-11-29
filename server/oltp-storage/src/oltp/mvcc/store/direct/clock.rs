@@ -74,8 +74,8 @@ pub struct LeaderToken {
     generation: u64,
 }
 impl LeaderToken {
-    #[cfg(test)]
-    pub(crate) fn term(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn term(&self) -> u64 {
         self.term
     }
 }

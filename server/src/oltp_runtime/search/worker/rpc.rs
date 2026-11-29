@@ -213,8 +213,7 @@ impl SearchClient {
         }
         round_trip(
             &self.shared,
-            call,
-            method,
+            request_header(call, method),
             vector,
             async |purpose, header, sections| {
                 let target = voter.worker.worker_id;
@@ -308,6 +307,21 @@ impl SearchClient {
         }
     }
 
+    pub(in crate::oltp_runtime::search) async fn locate_embed_leader(
+        &self,
+        voter: &VoterAddr,
+        routing_epoch: u64,
+    ) -> Result<Option<u64>, ProtocolError> {
+        let request = EmbedRangeRequest {
+            group: voter.group.clone(),
+            routing_epoch,
+        };
+        match self.ask(voter, SearchMethod::LocateEmbedLeader(request)).await? {
+            (SearchAnswer::LocateEmbedLeader(term), _) => Ok(term),
+            _ => Err(mismatch()),
+        }
+    }
+
     pub(crate) async fn embed_leader(
         &self,
         voter: &VoterAddr,
@@ -372,8 +386,7 @@ type RequestSections = [Option<ChargedBytes>; 3];
 
 async fn round_trip(
     shared: &WorkerSharedResources,
-    call: CallId,
-    method: SearchMethod,
+    request: SearchHeader,
     vector: Bytes,
     send: impl AsyncFnOnce(
         Purpose,
@@ -381,7 +394,8 @@ async fn round_trip(
         RequestSections,
     ) -> Result<(SearchReplyFrame, Bytes), ProtocolError>,
 ) -> Result<(SearchAnswer, Bytes), ProtocolError> {
-    let name = method.name();
+    let call = request.call;
+    let name = request.method.name();
     let purpose = name.purpose();
     let (body_limit, vector_limit) = match purpose {
         Purpose::SearchEmbed => (MAX_EMBED_REQUEST_BYTES, MAX_EMBED_VECTOR_BYTES),
@@ -400,7 +414,7 @@ async fn round_trip(
     } else {
         Some(shared.copy_bytes_in(ByteClass::Data, &vector)?)
     };
-    let body = shared.encode_in(ByteClass::Data, &request_header(call, method), body_limit)?;
+    let body = shared.encode_in(ByteClass::Data, &request, body_limit)?;
     let prologue = shared.encode_in(
         ByteClass::Progress,
         &SearchPrologue {
@@ -641,8 +655,7 @@ mod tests {
             let answer = SearchAnswer::EmbedLease(LeaseReply::Inactive);
             let result = round_trip(
                 &shared,
-                CALL,
-                lease(),
+                request_header(CALL, lease()),
                 Bytes::new(),
                 async |purpose, header, sections| {
                     assert_eq!(purpose, Purpose::SearchEmbed);
@@ -679,8 +692,7 @@ mod tests {
         let vector = Bytes::copy_from_slice(&1_f32.to_le_bytes());
         let result = round_trip(
             &shared,
-            CALL,
-            set(),
+            request_header(CALL, set()),
             vector.clone(),
             async |purpose, header, sections| {
                 assert_eq!(purpose, Purpose::SearchEmbed);
@@ -704,7 +716,7 @@ mod tests {
     #[tokio::test]
     async fn vs17_embed_transport_refuses_unexpected_vectors_in_a_reply() {
         let shared = super::super::tests::shared();
-        let result = round_trip(&shared, CALL, lease(), Bytes::new(), async |_, _, _| {
+        let result = round_trip(&shared, request_header(CALL, lease()), Bytes::new(), async |_, _, _| {
             Ok((
                 SearchReplyFrame {
                     call: CALL,
@@ -724,7 +736,7 @@ mod tests {
     async fn vs17_embed_transport_bounds_the_set_vector_before_sending() {
         let shared = super::super::tests::shared();
         let oversized = Bytes::from(vec![0; MAX_EMBED_VECTOR_BYTES + 4]);
-        let result = round_trip(&shared, CALL, set(), oversized, async |_, _, _| {
+        let result = round_trip(&shared, request_header(CALL, set()), oversized, async |_, _, _| {
             panic!("oversized vector reached the transport")
         })
         .await;
@@ -741,8 +753,7 @@ mod tests {
         let answer = SearchAnswer::EmbedSet(SetReply::AlreadySet);
         let reply = round_trip(
             &shared,
-            CALL,
-            method.clone(),
+            request_header(CALL, method.clone()),
             vector,
             async |purpose, header, sections| {
                 assert_eq!(purpose, Purpose::SearchEmbed);
@@ -774,8 +785,7 @@ mod tests {
         ));
         let result = round_trip(
             &shared,
-            CALL,
-            method,
+            request_header(CALL, method),
             Bytes::from_static(&[0; 4]),
             async |_, _, _| panic!("oversized request frame reached the transport"),
         )

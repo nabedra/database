@@ -331,6 +331,7 @@ fn methods() -> Vec<SearchMethod> {
             id: ts(5),
             generation: 0,
         }),
+        SearchMethod::LocateEmbedLeader(EmbedRangeRequest { group: data(), routing_epoch: 1 }),
         SearchMethod::EmbedLeader(EmbedRangeRequest { group: data(), routing_epoch: 1 }),
         SearchMethod::EmbedCounts(EmbedCountsRequest {
             range: EmbedRangeRequest { group: data(), routing_epoch: 1 },
@@ -398,6 +399,7 @@ fn answers() -> Vec<SearchAnswer> {
         SearchAnswer::EmbedSet(SetReply::Retry),
         SearchAnswer::EmbedFail(FailReply::Unmatched),
         SearchAnswer::Requeue(RequeueReply::Unmatched),
+        SearchAnswer::LocateEmbedLeader(Some(3)),
         SearchAnswer::EmbedLeader(true),
         SearchAnswer::EmbedCounts(std::collections::BTreeMap::from([(
             1, embed::EmbedCounts { pending: 2, failed: 1 },
@@ -903,7 +905,7 @@ fn listed(role: &str, method: MethodName) -> bool {
             method,
             Tail | SnapshotOpen | SnapshotPage | SnapshotClose | Barrier | Close | Routes
         ),
-        "embed" => matches!(method, EmbedLease | EmbedSet | EmbedFail | EmbedLeader | Routes),
+        "embed" => matches!(method, EmbedLease | EmbedSet | EmbedFail | LocateEmbedLeader | EmbedLeader | Routes),
         "api" => matches!(method, Query | Stats | Floors | Ping | Routes | QueryEmbed),
         _ => unreachable!(),
     }
@@ -1013,6 +1015,7 @@ async fn vs11_bound_endpoints_check_lane_and_role_before_planning() {
                     | MethodName::EmbedSet
                     | MethodName::EmbedFail
                     | MethodName::Requeue
+                    | MethodName::LocateEmbedLeader
                     | MethodName::EmbedLeader
                     | MethodName::EmbedCounts
                     | MethodName::FailedPage

@@ -128,6 +128,7 @@ pub enum SearchMethod {
     EmbedSet(SetRequest),
     EmbedFail(FailRequest),
     Requeue(RequeueRequest),
+    LocateEmbedLeader(EmbedRangeRequest),
     EmbedLeader(EmbedRangeRequest),
     EmbedCounts(EmbedCountsRequest),
     FailedPage(FailedPageRequest),
@@ -153,13 +154,14 @@ pub enum MethodName {
     EmbedSet,
     EmbedFail,
     Requeue,
+    LocateEmbedLeader,
     EmbedLeader,
     EmbedCounts,
     FailedPage,
     QueryEmbed,
 }
 impl MethodName {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Tail,
         Self::SnapshotOpen,
         Self::SnapshotPage,
@@ -175,6 +177,7 @@ impl MethodName {
         Self::EmbedSet,
         Self::EmbedFail,
         Self::Requeue,
+        Self::LocateEmbedLeader,
         Self::EmbedLeader,
         Self::EmbedCounts,
         Self::FailedPage,
@@ -195,6 +198,7 @@ impl MethodName {
             | Self::EmbedSet
             | Self::EmbedFail
             | Self::Requeue
+            | Self::LocateEmbedLeader
             | Self::EmbedLeader
             | Self::EmbedCounts
             | Self::FailedPage => Purpose::SearchEmbed,
@@ -227,6 +231,7 @@ impl SearchMethod {
             Self::EmbedSet(_) => MethodName::EmbedSet,
             Self::EmbedFail(_) => MethodName::EmbedFail,
             Self::Requeue(_) => MethodName::Requeue,
+            Self::LocateEmbedLeader(_) => MethodName::LocateEmbedLeader,
             Self::EmbedLeader(_) => MethodName::EmbedLeader,
             Self::EmbedCounts(_) => MethodName::EmbedCounts,
             Self::FailedPage(_) => MethodName::FailedPage,
@@ -260,6 +265,8 @@ pub enum SearchAnswer {
     EmbedSet(SetReply),
     EmbedFail(FailReply),
     Requeue(RequeueReply),
+    /// This replica's local leadership term, if it is serving as leader.
+    LocateEmbedLeader(Option<u64>),
     EmbedLeader(bool),
     EmbedCounts(std::collections::BTreeMap<ColumnId, embed::EmbedCounts>),
     FailedPage(embed::FailedPageReply),
@@ -1070,6 +1077,7 @@ impl CallerRole {
                     MethodName::EmbedLease
                         | MethodName::EmbedSet
                         | MethodName::EmbedFail
+                        | MethodName::LocateEmbedLeader
                         | MethodName::EmbedLeader
                         | MethodName::Routes
                 ) && *db == group.database
@@ -1215,6 +1223,7 @@ impl Endpoint for SearchRpcEndpoint {
                 | MethodName::EmbedSet
                 | MethodName::EmbedFail
                 | MethodName::Requeue
+                | MethodName::LocateEmbedLeader
                 | MethodName::EmbedLeader
                 | MethodName::EmbedCounts
                 | MethodName::FailedPage => embed::plan(self, session, &prologue, plan),
@@ -1248,6 +1257,7 @@ impl Endpoint for SearchRpcEndpoint {
                 | MethodName::EmbedSet
                 | MethodName::EmbedFail
                 | MethodName::Requeue
+                | MethodName::LocateEmbedLeader
                 | MethodName::EmbedLeader
                 | MethodName::EmbedCounts
                 | MethodName::FailedPage => embed::handle(self, session, prologue, sections).await,

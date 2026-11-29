@@ -9,7 +9,7 @@ use crate::{
         types::{ColumnId, GroupKind, Text, WorkerIdentity},
     },
     oltp_runtime::search::{
-        cluster::SearchCluster,
+        cluster::{CatalogVoters, SearchCluster},
         connection::{Bootstrap, invalid, unavailable},
         ports::{SearchFuture, VoterAddr},
         worker::{SearchClient, retry_control, shutdown_signal},
@@ -17,7 +17,7 @@ use crate::{
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
 use futures_util::{StreamExt, stream};
-use nabedra_rt::time::{self, Duration};
+use nabedra_rt::time::{self, Duration, Instant};
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
@@ -28,14 +28,19 @@ use std::{
     io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const MAX_CONFIG_BYTES: u64 = 64 << 10;
 const MAX_CA_BYTES: u64 = 1 << 20;
 const MAX_TABLES: usize = 4096;
 const DISCOVERY_FANOUT: usize = 8;
+const PLACEMENT_REFRESH: Duration = Duration::from_secs(5);
 const RETRY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
@@ -145,9 +150,24 @@ fn provider_roots(configured: Option<PathBuf>) -> Result<RootCertStore, Protocol
     Ok(roots)
 }
 
-struct CatalogRanges {
+pub(crate) struct CatalogRanges {
     cluster: Arc<SearchCluster>,
     tables: Vec<Uuid>,
+    placement: Mutex<PlacementCache>,
+    changed: AtomicBool,
+}
+
+#[derive(Default)]
+struct PlacementCache {
+    placement: Option<Placement>,
+    next_refresh: Option<Instant>,
+    peer_revision: Option<u64>,
+}
+
+struct Placement {
+    group_revision: u64,
+    catalog: CatalogVoters,
+    ranges: Arc<[Range]>,
 }
 
 fn embeddings(reply: &RoutesReply) -> impl Iterator<Item = (&str, ColumnId, &str)> {
@@ -166,55 +186,117 @@ fn embeddings(reply: &RoutesReply) -> impl Iterator<Item = (&str, ColumnId, &str
         })
 }
 
-impl RangeSource for CatalogRanges {
-    fn ranges(&self) -> SearchFuture<'_, Vec<Range>> {
-        Box::pin(async move {
-            let mut ranges = Vec::new();
-            for table in &self.tables {
-                let (reply, shards) = match self.cluster.table_routes(*table).await {
-                    Ok(value) => value,
-                    Err(error) if error.code == ErrorCode::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                let columns = embeddings(&reply)
-                    .map(|(_, column, model)| {
-                        let model = Text::try_from(model)
-                            .map_err(|_| invalid("invalid Catalog embedding model"))?;
-                        Ok((column, model))
-                    })
-                    .collect::<Result<Vec<_>, ProtocolError>>()?;
-                if columns.is_empty() {
-                    continue;
-                }
-                let mut probed = stream::iter(shards)
-                    .map(|shard| {
-                        let columns = &columns;
-                        async move {
-                            match self.cluster.leader(&shard.group, shard.routing_epoch).await {
-                                Ok(leader) => Ok(Some(Range {
-                                    leader,
-                                    routing_epoch: shard.routing_epoch,
-                                    columns: columns.clone(),
-                                })),
-                                Err(error)
-                                    if matches!(
-                                        error.code,
-                                        ErrorCode::StorageUnavailable | ErrorCode::Overloaded
-                                    ) =>
-                                {
-                                    Ok(None)
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                    })
-                    .buffer_unordered(DISCOVERY_FANOUT);
-                while let Some(range) = probed.next().await {
-                    ranges.extend(range?);
-                }
+impl CatalogRanges {
+    pub(crate) fn new(cluster: Arc<SearchCluster>, tables: Vec<Uuid>) -> Self {
+        Self {
+            cluster,
+            tables,
+            placement: Mutex::default(),
+            changed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) async fn ranges_at(&self, now: Instant) -> Result<Arc<[Range]>, ProtocolError> {
+        let mut cache = self.placement.lock().await;
+        let revision = self.cluster.enrollment_revision();
+        let changed = self.changed.swap(false, Ordering::AcqRel) || revision != cache.peer_revision;
+        if changed || cache.next_refresh.is_none_or(|next| now >= next) {
+            cache.next_refresh = Some(now + PLACEMENT_REFRESH);
+            cache.peer_revision = revision;
+            if changed {
+                cache.placement = None;
             }
-            Ok(ranges)
+            cache.placement = Some(self.discover(cache.placement.as_ref()).await?);
+        }
+        Ok(cache
+            .placement
+            .as_ref()
+            .map_or_else(Arc::default, |placement| placement.ranges.clone()))
+    }
+
+    async fn discover(&self, previous: Option<&Placement>) -> Result<Placement, ProtocolError> {
+        let group_revision = self.cluster.control.group_inventory_revision().await?;
+        let previous = previous.filter(|placement| placement.group_revision == group_revision);
+        let mut catalog = match previous {
+            Some(placement) => placement.catalog.clone(),
+            None => self.cluster.catalog_voters().await?,
+        };
+        let leaders: BTreeMap<_, _> = previous
+            .into_iter()
+            .flat_map(|placement| placement.ranges.iter())
+            .map(|range| {
+                (
+                    (range.leader.group.group_id, range.routing_epoch),
+                    &range.leader,
+                )
+            })
+            .collect();
+        let mut ranges = Vec::new();
+        for table in &self.tables {
+            let (reply, shards) = match self.cluster.table_routes_on(*table, &mut catalog).await {
+                Ok(value) => value,
+                Err(error) if error.code == ErrorCode::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let columns = embeddings(&reply)
+                .map(|(_, column, model)| {
+                    let model = Text::try_from(model)
+                        .map_err(|_| invalid("invalid Catalog embedding model"))?;
+                    Ok((column, model))
+                })
+                .collect::<Result<Vec<_>, ProtocolError>>()?;
+            if columns.is_empty() {
+                continue;
+            }
+            let mut probed = stream::iter(shards)
+                .map(|shard| {
+                    let known = leaders.get(&(shard.group.group_id, shard.routing_epoch));
+                    let columns = &columns;
+                    async move {
+                        let result = match known {
+                            Some(leader) => Ok((*leader).clone()),
+                            None => self.cluster.leader(&shard.group, shard.routing_epoch).await,
+                        };
+                        match result {
+                            Ok(leader) => Ok(Some(Range {
+                                leader,
+                                routing_epoch: shard.routing_epoch,
+                                columns: columns.clone(),
+                            })),
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::SearchUnavailable
+                                        | ErrorCode::StorageUnavailable
+                                        | ErrorCode::Overloaded
+                                ) =>
+                            {
+                                Ok(None)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                })
+                .buffer_unordered(DISCOVERY_FANOUT);
+            while let Some(range) = probed.next().await {
+                ranges.extend(range?);
+            }
+        }
+        Ok(Placement {
+            group_revision,
+            catalog,
+            ranges: ranges.into(),
         })
+    }
+}
+
+impl RangeSource for CatalogRanges {
+    fn ranges(&self) -> SearchFuture<'_, Arc<[Range]>> {
+        Box::pin(self.ranges_at(time::now()))
+    }
+
+    fn placement_changed(&self) {
+        self.changed.store(true, Ordering::Release);
     }
 }
 
@@ -291,10 +373,7 @@ async fn start(options: EmbedderOptions) -> Result<(), ProtocolError> {
         .await
         .map_err(|_| unavailable("cannot bind the embedder transport"))?;
     let ports = Ports::new(
-        Arc::new(CatalogRanges {
-            cluster: cluster.clone(),
-            tables: settings.tables,
-        }),
+        Arc::new(CatalogRanges::new(cluster.clone(), settings.tables)),
         cluster.clone(),
         client,
         provider.clone(),
@@ -305,11 +384,10 @@ async fn start(options: EmbedderOptions) -> Result<(), ProtocolError> {
         Arc::new(super::relay::Endpoint::new(
             control_group,
             connection.directory.clone(),
-            cluster.clone(),
+            ports.models.clone(),
             provider.clone(),
             connection.shared.clone(),
             ports.scheduler.clone(),
-            config.parallel_calls_per_model,
         )),
     )?;
     let (stop, stopped) = tokio::sync::watch::channel(false);

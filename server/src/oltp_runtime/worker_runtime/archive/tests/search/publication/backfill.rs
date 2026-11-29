@@ -7,11 +7,12 @@ use crate::{
     },
     oltp_replication::{
         multiplex::{PeerDirectory, TransportConfig, WorkerTransport},
-        search_rpc::{EmbedModel, LeaseReply, LeaseRequest},
+        search_rpc::{EmbedModel, LeaseReply, LeaseRequest, MethodName},
         service_rpc::direct::registered_replicas,
     },
     oltp_runtime::search::{
-        embedder::{self, Range, RangeSource},
+        cluster::SearchCluster,
+        embedder::{self, CatalogRanges, Range, RangeSource},
         ports::{EmbedLeaderClient, SearchFuture, VoterAddr},
         testkit::{FakeControl, FakeProvider},
         worker::SearchClient,
@@ -21,13 +22,14 @@ use crate::{
 struct OneRange(VoterAddr);
 
 impl RangeSource for OneRange {
-    fn ranges(&self) -> SearchFuture<'_, Vec<Range>> {
+    fn ranges(&self) -> SearchFuture<'_, Arc<[Range]>> {
         Box::pin(async {
             Ok(vec![Range {
                 leader: self.0.clone(),
                 routing_epoch: 1,
                 columns: vec![(1, "test-model".try_into().unwrap())],
-            }])
+            }]
+            .into())
         })
     }
 }
@@ -198,7 +200,7 @@ async fn vs12_search_backfill_existing_rows_survive_embedder_crash_and_get_vecto
             ..Default::default()
         },
         embedder::Ports::new(
-            Arc::new(OneRange(voter)),
+            Arc::new(OneRange(voter.clone())),
             control,
             search_client(),
             provider.clone(),
@@ -249,5 +251,55 @@ async fn vs12_search_backfill_existing_rows_survive_embedder_crash_and_get_vecto
         );
         assert!(image.records.is_empty());
     }
+    verify_idle_placement_cost(&cluster, owner, table_id, voter, search_client()).await;
     cluster.close().await;
+}
+
+async fn verify_idle_placement_cost(
+    cluster: &Cluster,
+    owner: &WorkerRuntime,
+    table: Uuid,
+    voter: VoterAddr,
+    client: Arc<SearchClient>,
+) {
+    let control = &cluster.search.control;
+    let search_cluster = Arc::new(
+        SearchCluster::new(
+            control.clone(),
+            owner.services.directory.clone(),
+            client.clone(),
+        )
+        .with_catalog(owner.services.catalog.participant().identity().clone()),
+    );
+    let placement = CatalogRanges::new(search_cluster, vec![table]);
+    let start = nabedra_rt::time::now();
+    let warm = placement.ranges_at(start).await.unwrap();
+    assert_eq!(warm.len(), 1);
+    assert_eq!(warm[0].leader.node_id, voter.node_id);
+    assert!(client.sent(MethodName::LocateEmbedLeader) > 1);
+    assert_eq!(client.sent(MethodName::EmbedLeader), 1);
+    let control_before = control.read_count_for_test();
+    let catalog_before = client.sent(MethodName::Routes);
+    // Advance the discovery clock through 240 idle sweeps while the
+    // actual Control, Catalog and Data RPCs use the real runtime.
+    for sweep in 1..=240 {
+        let ranges = placement
+            .ranges_at(start + Duration::from_millis(250 * sweep))
+            .await
+            .unwrap();
+        assert_eq!(ranges.len(), 1);
+    }
+    let control_reads = control.read_count_for_test() - control_before;
+    let catalog_reads = client.sent(MethodName::Routes) - catalog_before;
+    println!("idle placement reads/min: Control={control_reads}, Catalog={catalog_reads}");
+    assert_eq!((control_reads, catalog_reads), (12, 12));
+    assert_eq!(client.sent(MethodName::EmbedLeader), 1);
+
+    placement.placement_changed();
+    let routes = placement
+        .ranges_at(start + Duration::from_millis(60_250))
+        .await
+        .unwrap();
+    assert_eq!(routes[0].leader.node_id, voter.node_id);
+    assert_eq!(client.sent(MethodName::EmbedLeader), 2);
 }

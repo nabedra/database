@@ -22,12 +22,20 @@ use crate::{
     protocol::{ErrorCode, ProtocolError},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use nabedra_rt::time::{self, Duration};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 const ROUTE_PAGE: u16 = 128;
 const MAX_ROUTE_PAGES: usize = 128;
+const LEADER_LOCATE_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+pub(super) struct CatalogVoters {
+    voters: Vec<VoterAddr>,
+    preferred: Option<u64>,
+}
 
 pub(crate) struct SearchCluster {
     pub(crate) control: Arc<ControlClient>,
@@ -79,21 +87,27 @@ impl SearchCluster {
         group: &GroupIdentity,
         routing_epoch: u64,
     ) -> Result<VoterAddr, ProtocolError> {
-        // The first voter in Control placement may be disconnected while a
-        // different voter already leads. Do not spend the caller's whole
-        // deadline waiting for that one probe to fail.
+        // Locating the leader only asks for local Raft state. Take a barrier
+        // once, on the voter serving at the highest observed term.
         let mut probes = FuturesUnordered::new();
         for voter in self.voters(group).await? {
             probes.push(async move {
-                let reply = self.client.embed_leader(&voter, routing_epoch).await;
+                let reply = time::timeout(
+                    LEADER_LOCATE_TIMEOUT,
+                    self.client.locate_embed_leader(&voter, routing_epoch),
+                )
+                .await;
                 (voter, reply)
             });
         }
+        let mut best = None;
         let mut failure = unavailable("no current embedding leader for the range");
         while let Some((voter, reply)) = probes.next().await {
             match reply {
-                Ok(true) => return Ok(voter),
-                Err(error)
+                Ok(Ok(Some(term))) if best.as_ref().is_none_or(|(seen, _)| term > *seen) => {
+                    best = Some((term, voter));
+                }
+                Ok(Err(error))
                     if matches!(
                         error.code,
                         ErrorCode::Unauthorized | ErrorCode::ValidationError
@@ -104,7 +118,22 @@ impl SearchCluster {
                 _ => {}
             }
         }
-        Err(failure)
+        let (_, voter) = best.ok_or(failure)?;
+        if self.client.embed_leader(&voter, routing_epoch).await? {
+            return Ok(voter);
+        }
+        Err(unavailable("no current embedding leader for the range"))
+    }
+
+    pub(super) fn enrollment_revision(&self) -> Option<u64> {
+        self.directory.applied_revision()
+    }
+
+    pub(super) async fn catalog_voters(&self) -> Result<CatalogVoters, ProtocolError> {
+        Ok(CatalogVoters {
+            voters: self.voters(self.catalog().await?).await?,
+            preferred: None,
+        })
     }
 
     async fn catalog(&self) -> Result<&GroupIdentity, ProtocolError> {
@@ -130,12 +159,24 @@ impl SearchCluster {
         &self,
         table_id: Uuid,
     ) -> Result<(RoutesReply, Vec<ShardRoute>), ProtocolError> {
+        self.table_routes_on(table_id, &mut self.catalog_voters().await?)
+            .await
+    }
+
+    pub(super) async fn table_routes_on(
+        &self,
+        table_id: Uuid,
+        catalog: &mut CatalogVoters,
+    ) -> Result<(RoutesReply, Vec<ShardRoute>), ProtocolError> {
         let mut page = self
-            .routes(RoutesRequest {
-                table_id,
-                after: None,
-                max: ROUTE_PAGE,
-            })
+            .routes_on(
+                catalog,
+                RoutesRequest {
+                    table_id,
+                    after: None,
+                    max: ROUTE_PAGE,
+                },
+            )
             .await?;
         let mut shards = std::mem::take(&mut page.shards);
         let mut next = page.next.take();
@@ -144,11 +185,14 @@ impl SearchCluster {
                 return Ok((page, shards));
             };
             let reply = self
-                .routes(RoutesRequest {
-                    table_id,
-                    after: Some(after.clone()),
-                    max: ROUTE_PAGE,
-                })
+                .routes_on(
+                    catalog,
+                    RoutesRequest {
+                        table_id,
+                        after: Some(after.clone()),
+                        max: ROUTE_PAGE,
+                    },
+                )
                 .await?;
             if reply.schema_epoch != page.schema_epoch
                 || reply.routing_epoch != page.routing_epoch
@@ -166,6 +210,64 @@ impl SearchCluster {
         Err(unavailable(
             "Catalog search route pagination exceeded its bound",
         ))
+    }
+
+    async fn routes_on(
+        &self,
+        catalog: &mut CatalogVoters,
+        request: RoutesRequest,
+    ) -> Result<RoutesReply, ProtocolError> {
+        let mut failure = unavailable("search Catalog has no available voter");
+        let preferred = catalog
+            .preferred
+            .take()
+            .filter(|_| catalog.voters.len() > 1);
+        if let Some(voter) = catalog
+            .voters
+            .iter()
+            .find(|voter| Some(voter.node_id) == preferred)
+        {
+            match time::timeout(
+                LEADER_LOCATE_TIMEOUT,
+                self.client.routes(voter, request.clone()),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => {
+                    catalog.preferred = preferred;
+                    return checked_routes(request.table_id, reply);
+                }
+                Ok(Err(error)) if error.code == ErrorCode::NotFound => {
+                    catalog.preferred = preferred;
+                    return Err(error);
+                }
+                Ok(Err(error)) => failure = error,
+                Err(_) => {}
+            }
+        }
+        let mut reads = FuturesUnordered::new();
+        for voter in catalog
+            .voters
+            .iter()
+            .filter(|voter| Some(voter.node_id) != preferred)
+        {
+            let request = request.clone();
+            reads.push(async move { (voter.node_id, self.client.routes(voter, request).await) });
+        }
+        while let Some((node_id, reply)) = reads.next().await {
+            match reply {
+                Ok(reply) => {
+                    catalog.preferred = Some(node_id);
+                    return checked_routes(request.table_id, reply);
+                }
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    catalog.preferred = Some(node_id);
+                    return Err(error);
+                }
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
     }
 
     /// Retry is an offline operator command. Resolve its table name using the
@@ -237,6 +339,13 @@ struct GroupScan {
     done: bool,
 }
 
+fn checked_routes(table: Uuid, reply: RoutesReply) -> Result<RoutesReply, ProtocolError> {
+    if reply.descriptor.id != table {
+        return Err(invalid("search Catalog replied for another table"));
+    }
+    Ok(reply)
+}
+
 impl SearchControl for SearchCluster {
     fn assignment(&self, table_id: Uuid) -> SearchFuture<'_, Option<SearchAssignment>> {
         Box::pin(async move {
@@ -293,22 +402,6 @@ impl SearchControl for SearchCluster {
     }
 
     fn routes(&self, req: RoutesRequest) -> SearchFuture<'_, RoutesReply> {
-        Box::pin(async move {
-            let mut reads = FuturesUnordered::new();
-            for voter in self.voters(self.catalog().await?).await? {
-                let request = req.clone();
-                reads.push(async move { self.client.routes(&voter, request).await });
-            }
-            let mut failure = unavailable("search Catalog has no available voter");
-            while let Some(reply) = reads.next().await {
-                match reply {
-                    Ok(reply) if reply.descriptor.id == req.table_id => return Ok(reply),
-                    Ok(_) => return Err(invalid("search Catalog replied for another table")),
-                    Err(error) if error.code == ErrorCode::NotFound => return Err(error),
-                    Err(error) => failure = error,
-                }
-            }
-            Err(failure)
-        })
+        Box::pin(async move { self.routes_on(&mut self.catalog_voters().await?, req).await })
     }
 }

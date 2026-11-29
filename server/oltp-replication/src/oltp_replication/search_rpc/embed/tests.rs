@@ -99,6 +99,7 @@ fn vs17_embedding_request_frame_limits() {
 #[test]
 fn vs17_embedding_status_request_frames_are_bounded_before_decode() {
     for method in [
+        MethodName::LocateEmbedLeader,
         MethodName::EmbedLeader,
         MethodName::EmbedCounts,
         MethodName::FailedPage,
@@ -663,6 +664,31 @@ async fn vs13_embedding_reads_reject_wrong_group_bad_cursor_and_column_count() {
             ErrorCode::ValidationError
         );
     }
+}
+
+#[tokio::test]
+async fn vs12_embed_locator_requires_a_serving_replica_of_the_current_route() {
+    let fixture = LeaseFixture::new().await;
+    let handle = &fixture.handle;
+    let request = |routing_epoch| {
+        SearchMethod::LocateEmbedLeader(EmbedRangeRequest {
+            group: handle.identity().clone(),
+            routing_epoch,
+        })
+    };
+    assert_eq!(
+        fixture.dispatch(request(1)).await,
+        SearchAnswer::LocateEmbedLeader(Some(1)),
+    );
+    assert_eq!(
+        fixture.dispatch(request(2)).await,
+        SearchAnswer::LocateEmbedLeader(None),
+    );
+    handle.direct_clock().unwrap().step_down();
+    assert_eq!(
+        fixture.dispatch(request(1)).await,
+        SearchAnswer::LocateEmbedLeader(None),
+    );
 }
 
 #[tokio::test]
