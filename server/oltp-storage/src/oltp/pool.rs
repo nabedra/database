@@ -1755,7 +1755,11 @@ impl<'a> GroupRead<'a> {
         }))
     }
 
-    fn first_key_from(
+    pub(crate) fn delete_cost(&self, key_bytes: usize) -> usize {
+        self.prefix.len() + key_bytes + BATCH_OVERHEAD
+    }
+    /// Reads only the key when its value is irrelevant.
+    pub(crate) fn first_key_from(
         &mut self,
         prefix: &[u8],
         start: &[u8],
@@ -2023,13 +2027,8 @@ impl<'a> GroupTransaction<'a> {
     ) -> Result<Option<ScopedRecord<'a>>, ProtocolError> {
         self.read.first_from(prefix, start)
     }
-    /// Read only the key when its value is irrelevant, as for GC candidates.
-    pub(crate) fn first_key_from(
-        &mut self,
-        prefix: &[u8],
-        start: &[u8],
-    ) -> Result<Option<Vec<u8>>, ProtocolError> {
-        self.read.first_key_from(prefix, start)
+    pub(crate) fn read_view(&mut self) -> &mut GroupRead<'a> {
+        &mut self.read
     }
     pub fn encode<T: Serialize>(&mut self, value: &T) -> Result<ChargedBytes, ProtocolError> {
         self.read.encode(value)
@@ -2078,9 +2077,6 @@ impl<'a> GroupTransaction<'a> {
         let key = self.read.key(key)?;
         self.batch.put_journal(key, value);
         Ok(())
-    }
-    pub(crate) fn delete_cost(&self, key_bytes: usize) -> usize {
-        self.read.prefix.len() + key_bytes + BATCH_OVERHEAD
     }
     pub fn delete(&mut self, key: &[u8]) -> Result<(), ProtocolError> {
         if key.len() > MAX_KEY_BYTES {

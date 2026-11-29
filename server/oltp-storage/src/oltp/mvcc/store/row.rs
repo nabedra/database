@@ -661,56 +661,78 @@ impl ParticipantMachine {
 /// Typical pages keep the write batch small. A single wide key can consume
 /// more than this target, up to the fixed batch limit.
 const COLLECT_BYTES: usize = 256 << 10;
-const BLOB_CANDIDATES: usize = 128;
+pub(super) const COLLECT_READS: usize = 2048;
 /// The native apply reply has a fixed 64 KiB budget. Preview the actual JSON
 /// encoding, since a key with control characters can expand when escaped.
 const CURSOR_BYTES: usize = 60 << 10;
 
-#[derive(Default)]
-struct Collected {
+pub(super) struct CollectionPage {
     rows: u16,
     versions: u64,
     vectors: u64,
     bytes: usize,
+    pub(super) reads: usize,
+    deletes: Vec<Vec<u8>>,
+    pub(super) next: Option<Key>,
+    pub(super) vector_after: Option<search::CollectionVectorCursor>,
 }
 
-impl Collected {
-    fn delete(&mut self, tx: &mut GroupTransaction<'_>, key: &[u8]) -> Result<bool, ProtocolError> {
-        let cost = tx.delete_cost(key.len());
-        if self.bytes != 0 && self.bytes + cost > COLLECT_BYTES {
-            return Ok(false);
+impl CollectionPage {
+    fn new() -> Self {
+        Self {
+            rows: 0,
+            versions: 0,
+            vectors: 0,
+            bytes: 0,
+            reads: 0,
+            deletes: Vec::new(),
+            next: None,
+            vector_after: None,
         }
-        tx.delete(key)?;
-        self.bytes += cost;
-        Ok(true)
     }
 
-    fn reply(self, next: Option<Key>) -> Result<ParticipantReply, ProtocolError> {
+    fn record_read(&mut self) -> bool {
+        if self.reads == COLLECT_READS {
+            return false;
+        }
+        self.reads += 1;
+        true
+    }
+
+    fn record_row_read(&mut self) -> bool {
+        self.reads + 1 < COLLECT_READS && self.record_read()
+    }
+
+    fn delete(&mut self, view: &GroupRead<'_>, key: Vec<u8>) -> bool {
+        let cost = view.delete_cost(key.len());
+        if self.bytes != 0 && self.bytes + cost > COLLECT_BYTES {
+            return false;
+        }
+        self.bytes += cost;
+        self.deletes.push(key);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_deletes(&self) -> bool {
+        !self.deletes.is_empty()
+    }
+
+    fn reply(self) -> Result<ParticipantReply, ProtocolError> {
         let Self {
-            rows,
-            versions,
-            vectors,
-            ..
+            rows, versions, vectors, next, vector_after, ..
         } = self;
         if let Some(key) = next
             .as_ref()
             .filter(|key| encoded_length(key, CURSOR_BYTES).is_err())
         {
-            // Keep wide continuations out of the fixed apply reply. The leader
-            // re-reads this bookmark from the heads and checks its digest.
             let digest = cursor_digest(key)?;
             return Ok(ParticipantReply::VersionsCollectedWide {
-                rows,
-                versions,
-                vectors,
-                digest,
+                rows, versions, vectors, digest, vector_after,
             });
         }
         Ok(ParticipantReply::VersionsCollected {
-            rows,
-            versions,
-            vectors,
-            next,
+            rows, versions, vectors, next, vector_after,
         })
     }
 }
@@ -774,88 +796,136 @@ pub(super) fn collect_page(
     tx: &mut GroupTransaction<'_>,
     command: &search::CollectVersions,
 ) -> Result<ParticipantReply, ProtocolError> {
+    let mut page = scan_collection(tx.read_view(), command)?;
+    for key in std::mem::take(&mut page.deletes) {
+        tx.delete(&key)?;
+    }
+    page.reply()
+}
+
+pub(super) fn scan_collection(
+    view: &mut GroupRead<'_>,
+    command: &search::CollectVersions,
+) -> Result<CollectionPage, ProtocolError> {
     let prefix = row_heads(command.table_id);
     let mut cursor = head_start(command.table_id, command.after.clone())?;
-    let mut collected = Collected::default();
-    while let Some(head) = tx.first_from(&prefix, &cursor)? {
-        if collected.rows == command.max_rows {
-            return collected.reply(Some(primary(head.key())?));
+    let mut page = CollectionPage::new();
+    let mut resume = command.vector_after;
+    loop {
+        // Reserve the last seek for the next head so the reply can name it.
+        let visit = page.rows < command.max_rows && page.reads + 1 < COLLECT_READS;
+        if !page.record_read() {
+            return Err(recovery_unknown());
+        }
+        let Some(head) = view.first_from(&prefix, &cursor)? else {
+            break;
+        };
+        if !visit {
+            page.next = Some(primary(head.key())?);
+            break;
+        }
+        if head.key() != cursor {
+            resume = None;
         }
         let state: Head = serde_json::from_slice(head.value()).map_err(|_| recovery_unknown())?;
         if state.intent.is_none()
-            && !collect_row(tx, &head.key()[1..], command.safe_ts, &mut collected)?
+            && !collect_row(view, &head.key()[1..], command.safe_ts, resume.take(), &mut page)?
         {
-            return collected.reply(Some(primary(head.key())?));
+            page.next = Some(primary(head.key())?);
+            break;
         }
-        collected.rows += 1;
+        resume = None;
+        page.rows += 1;
         cursor = [head.key(), &[0]].concat();
     }
-    collected.reply(None)
+    Ok(page)
 }
 
 fn collect_row(
-    tx: &mut GroupTransaction<'_>,
+    view: &mut GroupRead<'_>,
     logical: &[u8],
     safe: ReadTs,
-    collected: &mut Collected,
+    resume: Option<search::CollectionVectorCursor>,
+    page: &mut CollectionPage,
 ) -> Result<bool, ProtocolError> {
-    // Versions sort newest first. Keep every version newer than the cut and
-    // the first one visible at it, including a tombstone.
     let prefix = tagged(VALUE, logical, 9)?;
     let mut cursor = prefix.clone();
     cursor.extend_from_slice(&(!safe.get()).to_be_bytes());
-    let Some(anchor) = tx.first_key_from(&prefix, &cursor)? else {
+    if !page.record_row_read() {
+        return Ok(false);
+    }
+    let Some(anchor) = view.first_from(&prefix, &cursor)? else {
         return Ok(true);
     };
-    cursor = anchor.clone();
-    cursor.push(0);
-    while let Some(old) = tx.first_key_from(&prefix, &cursor)? {
-        if !collected.delete(tx, &old)? {
-            return Ok(false);
-        }
-        collected.versions += 1;
-        cursor = old;
-        cursor.push(0);
-    }
-
-    // GroupTransaction reads its original snapshot. The anchor bounds the
-    // retained interval even when this batch has just deleted its older tail.
-    let vectors = tagged(VECTOR, logical, 11)?;
-    cursor = vectors.clone();
-    loop {
-        let mut candidates = BTreeSet::new();
-        for _ in 0..BLOB_CANDIDATES {
-            let Some(blob) = tx.first_key_from(&vectors, &cursor)? else {
-                break;
-            };
-            candidates.insert(blob_id(&blob[vectors.len()..])?);
-            cursor = blob;
-            cursor.push(0);
-        }
-        if candidates.is_empty() {
-            return Ok(true);
-        }
-        let mut version = prefix.clone();
-        while let Some(record) = tx.first_from(&prefix, &version)? {
-            drop_referenced(&mut candidates, &Version::decode(record.value())?.blobs);
-            if candidates.is_empty() || record.key() == anchor {
-                break;
-            }
-            version = [record.key(), &[0]].concat();
-        }
-        for (column, at) in candidates {
-            if !collected.delete(tx, &column_key(VECTOR, logical, column, Some(at))?)? {
+    let at = version_timestamp(&anchor.key()[prefix.len()..])?;
+    if resume.is_none() {
+        cursor = [anchor.key(), &[0]].concat();
+        loop {
+            if !page.record_row_read() {
                 return Ok(false);
             }
-            collected.vectors += 1;
+            let Some(old) = view.first_key_from(&prefix, &cursor)? else {
+                break;
+            };
+            cursor = [&old[..], &[0]].concat();
+            if !page.delete(view, old) {
+                return Ok(false);
+            }
+            page.versions += 1;
         }
+    }
+
+    // A vector is first referenced by the version written at its timestamp.
+    // Later versions can only inherit a reference from the previous version.
+    // Thus any vector newer than the anchor still has its originating
+    // version, and the anchor holds every older reference that can survive.
+    let used = Version::decode(anchor.value())?.blobs;
+    let prefix = tagged(VECTOR, logical, 11)?;
+    let mut after = resume;
+    cursor = vector_scan_start(logical, &prefix, after)?;
+    loop {
+        if !page.record_row_read() {
+            page.vector_after = after;
+            return Ok(false);
+        }
+        let Some(blob) = view.first_key_from(&prefix, &cursor)? else {
+            return Ok(true);
+        };
+        let (column, stamp) = blob_id(&blob[prefix.len()..])?;
+        if stamp > at {
+            // All later vectors of this column are also newer than the anchor.
+            after = Some(search::CollectionVectorCursor { column, at: u64::MAX });
+        } else {
+            if used.get(column) != Some(stamp) {
+                if !page.delete(view, blob) {
+                    page.vector_after = after;
+                    return Ok(false);
+                }
+                page.vectors += 1;
+            }
+            after = Some(search::CollectionVectorCursor { column, at: stamp.get() });
+        }
+        cursor = vector_scan_start(logical, &prefix, after)?;
     }
 }
 
-fn drop_referenced(candidates: &mut BTreeSet<(ColumnId, CommitTs)>, blobs: &Columns) {
-    for (&column, &at) in &blobs.0 {
-        candidates.remove(&(column, at));
-    }
+fn vector_scan_start(
+    logical: &[u8],
+    prefix: &[u8],
+    after: Option<search::CollectionVectorCursor>,
+) -> Result<Vec<u8>, ProtocolError> {
+    let Some(after) = after else {
+        return Ok(prefix.to_vec());
+    };
+    let mut cursor = column_key(VECTOR, logical, after.column, None)?;
+    cursor.extend_from_slice(&after.at.to_be_bytes());
+    cursor.push(0);
+    Ok(cursor)
+}
+
+fn version_timestamp(suffix: &[u8]) -> Result<CommitTs, ProtocolError> {
+    let raw = suffix.try_into().map_err(|_| recovery_unknown())?;
+    CommitTs::new(!u64::from_be_bytes(raw)).map_err(|_| recovery_unknown())
 }
 
 fn blob_id(suffix: &[u8]) -> Result<(ColumnId, CommitTs), ProtocolError> {

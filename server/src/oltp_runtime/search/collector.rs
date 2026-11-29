@@ -175,6 +175,7 @@ pub(super) async fn collect_range(
         safe_ts,
         through,
         after: None,
+        vector_after: None,
         max_rows,
     };
     let mut command = OwnedCommand::new_owned(
@@ -202,11 +203,13 @@ pub(super) async fn collect_range(
                 versions,
                 vectors,
                 next,
+                vector_after,
             } => {
                 let next = next
                     .map(|after| {
                         let next = CollectVersions {
                             after: Some(after),
+                            vector_after,
                             ..collect.clone()
                         };
                         OwnedCommand::new_owned(
@@ -223,10 +226,13 @@ pub(super) async fn collect_range(
                 versions,
                 vectors,
                 digest,
+                vector_after,
             } => {
+                let mut collect = collect.clone();
+                collect.vector_after = vector_after;
                 let next = nabedra_rt::time::timeout(
                     TIMEOUT,
-                    handle.wide_collection_command(collect.clone(), rows, digest),
+                    handle.wide_collection_command(collect, rows, digest),
                 )
                 .await
                 .map_err(|_| unavailable("version collection bookmark read timed out"))??;

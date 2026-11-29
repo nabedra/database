@@ -17,6 +17,7 @@ impl S {
             safe_ts: ts(safe),
             through: u64::MAX,
             after,
+            vector_after: None,
             max_rows,
         }
     }
@@ -41,6 +42,7 @@ fn collected(rows: u16, versions: u64, vectors: u64, next: Option<i64>) -> Parti
         versions,
         vectors,
         next: next.map(Key::Int64),
+        vector_after: None,
     }
 }
 
@@ -322,17 +324,18 @@ async fn vs16_collection_parts_a_long_row_when_its_deletes_fill_the_byte_budget(
         assert_eq!(s.direct(at, write).await, applied(at));
         expected = Some(at);
     }
-    let mut after = None;
+    let mut command = s.collection(309, None, 1);
     let (mut versions, mut vectors) = (0, 0);
     let mut pages = 0;
     loop {
         assert!(pages < 8, "every continuation should make progress");
-        let reply = s.collect(309, after, 1).await;
+        let reply = s.f.submit(ParticipantCommand::CollectVersions(command.clone())).await;
         let ParticipantReply::VersionsCollected {
             rows,
             versions: v,
             vectors: x,
             next,
+            vector_after,
         } = reply
         else {
             panic!("{reply:?}");
@@ -348,7 +351,8 @@ async fn vs16_collection_parts_a_long_row_when_its_deletes_fill_the_byte_budget(
         }
         assert_eq!(rows, 0);
         assert_eq!(next, Some(key.clone()));
-        after = next;
+        command.after = next;
+        command.vector_after = vector_after;
     }
     assert!(pages > 1, "a single row cannot bypass the byte budget");
     assert_eq!((versions, vectors), (299, 299));
@@ -412,6 +416,7 @@ async fn vs16_collection_recovers_a_wide_continuation_and_checks_its_digest() {
         versions: 0,
         vectors: 0,
         digest,
+        vector_after: None,
     } = reply
     else {
         panic!("{reply:?}");
@@ -485,7 +490,7 @@ async fn vs16_collection_refuses_a_cut_when_the_feed_changed_after_the_log_read(
     let mut s = S::new().await;
     put(&mut s, 1, 10, None, Some(1)).await;
     let mut command = s.collection(20, None, 1);
-    command.through = s.f.replica.index;
+    command.through = s.f.replica.index - 1;
     put(&mut s, 1, 12, Some(10), Some(2)).await;
     assert_eq!(
         s.f.submit(ParticipantCommand::CollectVersions(command)).await,
@@ -493,4 +498,65 @@ async fn vs16_collection_refuses_a_cut_when_the_feed_changed_after_the_log_read(
     );
     assert_eq!(s.count(VALUE).await, 2);
     assert_eq!(s.count(VECTOR).await, 2);
+}
+
+/// Review proof (rv-gc H2): when a pin holds the first version, all
+/// vectors newer than the anchor are still referenced by their own versions.
+#[tokio::test]
+async fn vs16_collection_retained_history_timings() {
+    for n in [1000u64, 2000, 4000, 8000] {
+        let mut s = S::new().await;
+        let mut expected = None;
+        for i in 0..n {
+            let at = 10 + i;
+            put(&mut s, 1, at, expected, Some((i % 100) as u8)).await;
+            expected = Some(at);
+        }
+        let started = nabedra_rt::time::now();
+        assert_eq!(s.collect(10, None, 1).await, collected(1, 0, 0, None));
+        eprintln!("retained_versions={n} one_page_apply={:?}", started.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn vs16_collection_caps_reads_even_when_one_row_has_thousands_of_obsolete_versions() {
+    let mut s = S::new().await;
+    let mut expected = None;
+    for at in 10..3010 {
+        put(&mut s, 1, at, expected, Some((at % 100) as u8)).await;
+        expected = Some(at);
+    }
+    let mut command = s.collection(3009, None, 1);
+    let probe = command.clone();
+    s.f.machine().store().read(BUDGET, move |view| {
+        let page = row::scan_collection(view, &probe)?;
+        assert!(page.has_deletes());
+        assert!(page.reads <= row::COLLECT_READS);
+        assert_eq!(page.next, Some(Key::Int64(1)));
+        view.copy_output(b"")
+    }).await.unwrap();
+    let first = s.f.submit(ParticipantCommand::CollectVersions(command.clone())).await;
+    let ParticipantReply::VersionsCollected { versions, vectors, next, .. } = first else {
+        panic!("{first:?}");
+    };
+    assert!(versions + vectors < 2048, "one native read per deleted key: versions={versions}, vectors={vectors}");
+    assert_eq!(next, Some(Key::Int64(1)));
+    command.after = next;
+    let mut finished = false;
+    for _ in 0..4 {
+        let ParticipantReply::VersionsCollected { next, vector_after, .. } =
+            s.f.submit(ParticipantCommand::CollectVersions(command.clone())).await
+        else {
+            panic!("unreadable collection continuation");
+        };
+        command.after = next;
+        command.vector_after = vector_after;
+        if command.after.is_none() {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished);
+    assert_eq!(s.count(VALUE).await, 1);
+    assert_eq!(s.count(VECTOR).await, 1);
 }

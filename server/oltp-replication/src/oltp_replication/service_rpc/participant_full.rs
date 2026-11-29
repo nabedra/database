@@ -629,6 +629,7 @@ fn vs16_collection_cannot_be_submitted_through_the_generic_proposal_lane() {
         safe_ts: ReadTs::new(11).unwrap(),
         through: u64::MAX,
         after: None,
+        vector_after: None,
         max_rows: 1,
     });
     assert!(validate_unbound_proposal(&command, ServiceAction::Owner, false).is_err());

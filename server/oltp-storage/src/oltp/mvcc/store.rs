@@ -289,12 +289,14 @@ pub enum ParticipantReply {
         versions: u64,
         vectors: u64,
         next: Option<Key>,
+        vector_after: Option<search::CollectionVectorCursor>,
     },
     VersionsCollectedWide {
         rows: u16,
         versions: u64,
         vectors: u64,
         digest: Digest,
+        vector_after: Option<search::CollectionVectorCursor>,
     },
     Search(search::SearchReply),
 }

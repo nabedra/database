@@ -508,7 +508,17 @@ pub struct CollectVersions {
     /// Replica feed bounds include all changes through this log index.
     pub through: u64,
     pub after: Option<Key>,
+    pub vector_after: Option<CollectionVectorCursor>,
     pub max_rows: u16,
+}
+
+/// A partial row whose obsolete row versions have already been removed.
+/// Resume its vector scan strictly after this column and timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionVectorCursor {
+    pub column: ColumnId,
+    pub at: u64,
 }
 
 pub const COLLECT_ROWS: u16 = 128;
@@ -540,6 +550,7 @@ pub(super) fn collect_versions(
     }
     if !matches!(group.kind, GroupKind::Data { table_id, .. } if table_id == command.table_id)
         || !(1..=COLLECT_ROWS).contains(&command.max_rows)
+        || (command.vector_after.is_some() && command.after.is_none())
     {
         return reject(tx, Fault::InvalidBinding);
     }
