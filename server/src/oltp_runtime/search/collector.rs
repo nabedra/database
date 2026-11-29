@@ -29,6 +29,7 @@ use std::{
 
 const INTERVAL: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(5);
+const LOG_TIMEOUT: Duration = Duration::from_millis(750);
 pub(super) const TICK_PAGES: u16 = 16;
 const PRESCAN_PAGES: usize = 32;
 
@@ -86,48 +87,64 @@ pub(super) fn spawn(
             let Some(shared) = shared.upgrade() else {
                 return;
             };
-            let mut cut = None;
-            let mut remaining = TICK_PAGES;
-            let mut replicas = registered_replicas(&shared);
-            replicas.retain(|handle| {
-                handle
-                    .direct_clock()
-                    .is_ok_and(|clock| clock.leader_token().is_some())
-            });
-            replicas.sort_unstable_by_key(|handle| handle.identity().group_id);
-            sweeps.retain(|id, sweep: &mut Sweep| {
-                sweep.next.is_some()
-                    && replicas
-                        .binary_search_by_key(id, |handle| handle.identity().group_id)
-                        .is_ok()
-            });
-            let next = replicas.partition_point(|handle| Some(handle.identity().group_id) <= last);
-            replicas.rotate_left(next);
-            for handle in replicas {
-                if remaining == 0 {
-                    break;
-                }
-                let group = handle.identity().group_id;
-                last = Some(group);
-                if let Err(error) = visit(
-                    &handle,
-                    &*timestamps,
-                    |authority| retention.advance_floor(authority, None),
-                    &mut cut,
-                    sweeps.entry(group).or_default(),
-                    &mut remaining,
-                )
-                .await
-                {
-                    INTERRUPTED.fetch_add(1, Relaxed);
-                    tracing::debug!(
-                        group = %handle.identity().group_id, code = ?error.code,
-                        message = %error.message, "search collection interrupted"
-                    );
-                }
-            }
+            tick(
+                registered_replicas(&shared),
+                &*timestamps,
+                |authority| retention.advance_floor(authority, None),
+                &mut sweeps,
+                &mut last,
+            )
+            .await;
         }
     }))
+}
+
+pub(super) async fn tick<'a>(
+    mut replicas: Vec<Arc<ParticipantHandle>>,
+    timestamps: &dyn DirectTimestampSource,
+    advance_floor: impl Fn(Authority) -> ConsensusFuture<'a, u64>,
+    sweeps: &mut HashMap<uuid::Uuid, Sweep>,
+    last: &mut Option<uuid::Uuid>,
+) {
+    let mut cut = None;
+    let mut remaining = TICK_PAGES;
+    replicas.retain(|handle| {
+        handle
+            .direct_clock()
+            .is_ok_and(|clock| clock.leader_token().is_some())
+    });
+    replicas.sort_unstable_by_key(|handle| handle.identity().group_id);
+    sweeps.retain(|id, sweep: &mut Sweep| {
+        sweep.next.is_some()
+            && replicas
+                .binary_search_by_key(id, |handle| handle.identity().group_id)
+                .is_ok()
+    });
+    let next = replicas.partition_point(|handle| Some(handle.identity().group_id) <= *last);
+    replicas.rotate_left(next);
+    for handle in replicas {
+        if remaining == 0 {
+            break;
+        }
+        let group = handle.identity().group_id;
+        *last = Some(group);
+        if let Err(error) = visit(
+            &handle,
+            timestamps,
+            &advance_floor,
+            &mut cut,
+            sweeps.entry(group).or_default(),
+            &mut remaining,
+        )
+        .await
+        {
+            INTERRUPTED.fetch_add(1, Relaxed);
+            tracing::debug!(
+                group = %handle.identity().group_id, code = ?error.code,
+                message = %error.message, "search collection interrupted"
+            );
+        }
+    }
 }
 
 /// Reuse a cut across the worker's led ranges of the same authority. The TSO
@@ -167,7 +184,7 @@ pub(super) async fn visit<'a>(
             ts
         }
     };
-    let log = nabedra_rt::time::timeout(TIMEOUT, handle.collection_log())
+    let log = nabedra_rt::time::timeout(LOG_TIMEOUT, handle.collection_log())
         .await
         .map_err(|_| unavailable("version collection log read timed out"))??;
     if clock.leader_token() == Some(token) {

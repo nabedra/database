@@ -520,29 +520,7 @@ impl Cluster {
                 },
             ))
             .await;
-        let (position, fenced) = cluster
-            .until(ParticipantCommand::SearchFence(SearchFence {
-                authority: cluster.authority,
-                table_id: table,
-                epoch: 1,
-                expected_epoch: Some(0),
-                lifecycle: Some(table),
-                columns: vec![SearchColumn {
-                    id: 1,
-                    kind: VectorKind::Dense,
-                    dim: 2,
-                    source: None,
-                }],
-                // Published: the search worker serves it (DB-9, INT2).
-                serving: vec![1],
-                text: Vec::new(),
-                names: vec![VectorName {
-                    id: 1,
-                    name: "v".try_into().unwrap(),
-                    model: None,
-                }],
-            }))
-            .await;
+        let (position, fenced) = cluster.until(cluster.search_fence()).await;
         let ParticipantReply::Search(SearchReply::Fenced {
             direct: Some(direct),
             ..
@@ -562,6 +540,30 @@ impl Cluster {
                 .unwrap();
         }
         cluster
+    }
+
+    fn search_fence(&self) -> ParticipantCommand {
+        ParticipantCommand::SearchFence(SearchFence {
+            authority: self.authority,
+            table_id: self.table,
+            epoch: 1,
+            expected_epoch: Some(0),
+            lifecycle: Some(self.table),
+            columns: vec![SearchColumn {
+                id: 1,
+                kind: VectorKind::Dense,
+                dim: 2,
+                source: None,
+            }],
+            // Published: the search worker serves it (DB-9, INT2).
+            serving: vec![1],
+            text: Vec::new(),
+            names: vec![VectorName {
+                id: 1,
+                name: "v".try_into().unwrap(),
+                model: None,
+            }],
+        })
     }
 
     /// The voter that leads and serves.

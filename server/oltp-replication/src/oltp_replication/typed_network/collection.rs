@@ -21,18 +21,37 @@ pub fn collection_log_reader(
 async fn bounds(raft: Arc<DataRaft>, client: WorkerClient) -> Result<CollectionLog, ProtocolError> {
     let store = raft.state.store();
     let metrics = raft.raft.metrics();
-    let (local, vote, membership) = {
+    let (local, vote, membership, purged, replication) = {
         let state = metrics.borrow_watched();
         if state.current_leader != Some(state.id) || !state.vote.is_committed() {
             return Err(unavailable());
         }
-        (state.id, state.vote, state.membership_config.clone())
+        (
+            state.id,
+            state.vote,
+            state.membership_config.clone(),
+            state.purged,
+            state.replication.clone(),
+        )
     };
     let nodes = membership.membership();
     if !nodes.nodes().any(|(&id, _)| id == local) {
         return Err(unavailable());
     }
-    let replies = futures_util::future::try_join_all(nodes.nodes().map(|(&node, member)| {
+    let members = nodes.nodes().filter(|&(&node, _)| {
+        // A member whose match is below the purge point needs a snapshot
+        // before it can apply collection. Keep querying unknown matches.
+        let matched = replication
+            .as_ref()
+            .and_then(|progress| progress.get(&node))
+            .copied()
+            .flatten();
+        node == local
+            || !matched
+                .zip(purged)
+                .is_some_and(|(at, purge)| at.index < purge.index)
+    });
+    let replies = futures_util::future::try_join_all(members.map(|(&node, member)| {
         let client = &client;
         async move {
             if node == local {
