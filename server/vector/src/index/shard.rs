@@ -40,6 +40,14 @@ impl Entry {
     }
 }
 
+/// A bounded cache of the last rotation at this slot modulo the cache size. The full
+/// version identity distinguishes a slot's updates and reuse after a resync.
+#[derive(Clone)]
+pub(super) struct RotatedRow {
+    version: (Gen, Slot, Pos),
+    direction: Vec<f32>,
+}
+
 /// Entries of similar length, a structure of arrays.
 #[derive(Clone)]
 pub struct Band<B> {
@@ -53,7 +61,7 @@ pub struct Band<B> {
 #[derive(Clone)]
 pub struct Partition<B> {
     /// Rotated, or `None` in the list of vectors without a direction.
-    pub centroid: Option<Vec<f32>>,
+    pub centroid: Option<Arc<[f32]>>,
     pub bands: Vec<Band<B>>,
     /// Entries that moved away: instance, and the pins to wait for once the copy landed.
     removals: BTreeMap<u64, Option<u64>>,
@@ -130,7 +138,7 @@ impl<C: Codec> Shard<C> {
             return;
         };
         let p = self.parts.entry(part).or_insert_with(|| Partition {
-            centroid: (!meta.undirected).then(|| codec.rotate(&meta.centroid)),
+            centroid: meta.rotated(codec).cloned(),
             bands: Vec::new(),
             removals: BTreeMap::new(),
         });
@@ -151,13 +159,32 @@ impl<C: Codec> Shard<C> {
             });
         let band = &mut p.bands[i];
         if let Some(centroid) = &p.centroid {
-            let rotated = codec.rotate(&dir);
+            let uncached;
+            let rotated = if let Some(i) = (e.slot as usize).checked_rem(sh.rotations.len()) {
+                let version = (e.generation, e.slot, e.at);
+                let cached = &mut sh.rotations[i];
+                if cached
+                    .as_ref()
+                    .is_some_and(|cached| cached.version != version)
+                {
+                    *cached = None;
+                }
+                &cached
+                    .get_or_insert_with(|| RotatedRow {
+                        version,
+                        direction: codec.rotate(&dir),
+                    })
+                    .direction
+            } else {
+                uncached = codec.rotate(&dir);
+                &uncached
+            };
             let before = codec.held(&band.codes);
             let detached = sh.codes.is_some() && codec.ext_bytes() > 0;
             let ext = if detached {
-                codec.push_detached(&mut band.codes, &rotated, centroid, len as f32)
+                codec.push_detached(&mut band.codes, rotated, centroid, len as f32)
             } else {
-                codec.push(&mut band.codes, &rotated, centroid, len as f32);
+                codec.push(&mut band.codes, rotated, centroid, len as f32);
                 Vec::new()
             };
             if let Some(store) = &sh.codes {
@@ -561,8 +588,8 @@ impl<C: Codec> Shard<C> {
         let queries: Vec<(PartId, C::Query)> = near
             .iter()
             .filter_map(|(t, _)| {
-                let centroid = &sh.dir.get(t)?.centroid;
-                Some((*t, codec.query(&codec.rotate(centroid), own)))
+                let centroid = sh.dir.get(t)?.rotated(codec)?;
+                Some((*t, codec.query(centroid, own)))
             })
             .collect();
         if queries.is_empty() {

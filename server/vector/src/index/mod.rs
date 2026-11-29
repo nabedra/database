@@ -32,7 +32,7 @@ pub use scan::{Hit, Progress, Query, RecallEstimate, Scan, StopRule};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::runtime::{Budget, Meter};
 use crate::store::{ExtensionLease, Extensions, Vectors};
@@ -44,7 +44,7 @@ use checkpoint::Running;
 use filter::{Scalar, Summary, finite};
 use mutant::mutant;
 use rows::{Gen, Point, Rows, Slot};
-use shard::{Entry, Shard};
+use shard::{Entry, RotatedRow, Shard};
 use tree::{Leaf, Tree, bisect};
 
 #[derive(Clone, Debug)]
@@ -134,6 +134,7 @@ struct Meta {
     /// The list of vectors without a direction. It never drains.
     undirected: bool,
     centroid: Arc<[f32]>,
+    rotated: OnceLock<Arc<[f32]>>,
     entries: usize,
     /// The smallest cosine of an entry to the centroid.
     radius: f32,
@@ -151,6 +152,15 @@ struct Meta {
     landed: Vec<(u64, u64)>,
     /// The pins that a retired partition waits for.
     waits: u64,
+}
+
+impl Meta {
+    fn rotated(&self, codec: &impl Codec) -> Option<&Arc<[f32]>> {
+        (!self.undirected).then(|| {
+            self.rotated
+                .get_or_init(|| codec.rotate(&self.centroid).into())
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -294,6 +304,8 @@ struct Shared {
     ranges: BTreeMap<RangeId, Range>,
     gens: BTreeMap<Gen, RangeId>,
     rows: Rows,
+    /// Reuse recent rotations when a row moves to another partition.
+    rotations: Vec<Option<RotatedRow>>,
     dir: BTreeMap<PartId, Meta>,
     roots: BTreeMap<Group, Root>,
     summary: Summary,
@@ -390,6 +402,7 @@ impl Shared {
             owner: part.0 as usize % self.shards,
             undirected,
             centroid: centroid.clone(),
+            rotated: OnceLock::new(),
             entries: 0,
             radius: 1.0,
             targets: Vec::new(),
@@ -593,6 +606,7 @@ impl<C: Codec> Index<C> {
             ranges: BTreeMap::new(),
             gens: BTreeMap::new(),
             rows: Rows::new(cfg.vectors.clone()),
+            rotations: vec![None; codec.rotation_cache_capacity()],
             dir: BTreeMap::new(),
             roots: BTreeMap::new(),
             summary: Summary::new(cfg.schema.columns.len(), cfg.summary_pairs),

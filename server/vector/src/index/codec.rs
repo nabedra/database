@@ -23,6 +23,11 @@ pub trait Codec: Clone + Send + Sync + 'static {
         (dim, 2 * dim * size_of::<f32>() as u64)
     }
     fn rotate(&self, dir: &[f32]) -> Vec<f32>;
+    /// Capacity for reusing rotations of recent row versions. A codec that opts in must
+    /// give the same rotation whenever the direction is the same.
+    fn rotation_cache_capacity(&self) -> usize {
+        0
+    }
     fn block(&self) -> Self::Block;
     fn push(&self, block: &mut Self::Block, dir: &[f32], centroid: &[f32], len: f32);
     fn swap_remove(&self, block: &mut Self::Block, i: usize);
@@ -89,6 +94,10 @@ impl Codec for DirectionCodec {
         let mut rotated = vec![0.0; self.rotation.padded()];
         self.rotation.apply(dir, &mut rotated);
         rotated
+    }
+    fn rotation_cache_capacity(&self) -> usize {
+        const BYTES: usize = 8 * 1024 * 1024;
+        (BYTES / (self.rotation.padded() * size_of::<f32>())).min(8192)
     }
     fn block(&self) -> CodeBlock {
         CodeBlock::new(self.rotation.padded())
