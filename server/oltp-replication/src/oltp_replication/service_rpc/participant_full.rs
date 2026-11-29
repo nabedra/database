@@ -605,6 +605,7 @@ fn validate_unbound_proposal(
     match command {
         // Version collection is proposed locally by the range leader.
         ParticipantCommand::CollectVersions(_)
+        | ParticipantCommand::Backfill(_)
         | ParticipantCommand::Fence { .. }
         | ParticipantCommand::FenceScopedQueue(_)
         | ParticipantCommand::ResolveTimestampPoint { .. }
@@ -633,6 +634,30 @@ fn vs16_collection_cannot_be_submitted_through_the_generic_proposal_lane() {
         max_rows: 1,
     });
     assert!(validate_unbound_proposal(&command, ServiceAction::Owner, false).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn vec_g07_backfill_is_proposed_locally_by_the_range_leader() {
+    use crate::oltp::mvcc::store::backfill::BackfillTarget;
+    use crate::oltp_replication::types::{Authority, CommitTs};
+
+    let command = ParticipantCommand::Backfill(
+        BackfillTarget {
+            authority: Authority {
+                run_id: nabedra_rt::ids::uuid_v4(),
+                owner_term: 1,
+            },
+            table_id: nabedra_rt::ids::uuid_v4(),
+            routing_epoch: 1,
+            schema_epoch: 2,
+            search_epoch: 1,
+            column: 1,
+        }
+        .at(CommitTs::new(11).unwrap()),
+    );
+    assert!(validate_unbound_proposal(&command, ServiceAction::Owner, false).is_err());
+    assert!(validate_unbound_proposal(&command, ServiceAction::Owner, true).is_err());
 }
 
 fn proof_method(method: Method) -> bool {

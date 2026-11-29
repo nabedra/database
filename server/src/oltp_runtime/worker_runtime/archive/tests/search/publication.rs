@@ -21,6 +21,8 @@ use crate::{
 };
 use std::{net::TcpListener, process::Command, time::Duration};
 
+mod backfill;
+
 const LIMIT: Duration = Duration::from_secs(45);
 
 fn openssl(root: &Path, args: &[&str]) {
@@ -101,6 +103,10 @@ struct Cluster {
 
 impl Cluster {
     async fn open() -> Self {
+        Self::open_as(SearchRole::Worker).await
+    }
+
+    async fn open_as(role: SearchRole) -> Self {
         let root = Cleanup(std::env::temp_dir().join(format!(
             "nabedra-publication-{}",
             nabedra_rt::ids::uuid_v4()
@@ -222,7 +228,7 @@ impl Cluster {
                 owner,
                 SearchCommand::Enroll(SearchMember {
                     database: "test".try_into().unwrap(),
-                    role: SearchRole::Worker,
+                    role,
                     enrollment: search,
                     zone: "zone".try_into().unwrap(),
                     budget_bytes: 1 << 30,
@@ -353,12 +359,20 @@ impl Cluster {
 }
 
 async fn table(owner: &Arc<WorkerRuntime>, name: &str) -> (Uuid, GroupIdentity) {
+    create_table(owner, name, json!({"id": "int64"})).await
+}
+
+async fn create_table(
+    owner: &Arc<WorkerRuntime>,
+    name: &str,
+    schema: Value,
+) -> (Uuid, GroupIdentity) {
     let (_, result) = run(
         owner,
         request(
             "table.create",
             json!({
-                "name": name, "schema": {"id": "int64"}, "key": "id", "format": "parquet",
+                "name": name, "schema": schema, "key": "id", "format": "parquet",
             }),
         ),
     )

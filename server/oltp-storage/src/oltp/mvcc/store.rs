@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 #[doc(hidden)]
 pub mod archive;
+/// Embedding backfill on the range leader.
+pub mod backfill;
 #[doc(hidden)]
 pub mod consensus;
 #[doc(hidden)]
@@ -223,14 +225,14 @@ pub enum ParticipantCommand {
     DirectSchema(direct::DirectSchemaFence),
     ReclaimIndex(index_reclaim::ReclaimIndex),
     CollectVersions(search::CollectVersions),
-    /// The search columns of a Data group. This and the next four are proposed
-    /// only while `data.vector.v1` is active: an older replica cannot decode
-    /// them, nor a direct write or a prepared row that names vectors.
+    /// The search columns of a Data group. These search commands are proposed
+    /// only while `data.vector.v1` is active.
     SearchFence(search::SearchFence),
     /// Closes a timestamp for `snapshot` search reads.
     Closed(search::Closed),
     /// Stores an embedding as a conditional direct commit.
     SetVector(embed::SetVector),
+    Backfill(backfill::Backfill),
     /// Counts one failed provider attempt.
     EmbedFailed(embed::EmbedFailed),
     /// Lets a failed embedding try again.
@@ -452,7 +454,13 @@ impl ParticipantMachine {
         let identity = self.store.identity().clone();
         let position = meta.position;
         let command_digest = meta.command_digest;
-        let direct: Vec<CommitTs> = match command.payload()? {
+        let payload = command.payload()?;
+        let budget = if matches!(payload, ParticipantCommand::Backfill(_)) {
+            backfill::APPLY_BUDGET
+        } else {
+            APPLY
+        };
+        let direct: Vec<CommitTs> = match payload {
             ParticipantCommand::Direct(direct) => vec![direct.commit_ts],
             ParticipantCommand::DirectBatch(batch) => batch
                 .members
@@ -460,11 +468,12 @@ impl ParticipantMachine {
                 .map(|member| member.commit_ts)
                 .collect(),
             ParticipantCommand::SetVector(set) => vec![set.commit_ts],
+            ParticipantCommand::Backfill(page) => vec![page.commit_ts],
             _ => Vec::new(),
         };
         let applied = self
             .store
-            .transaction(meta, APPLY, move |tx| {
+            .transaction(meta, budget, move |tx| {
                 apply(tx, &identity, position, command_digest, command.payload()?)
             })
             .await;
@@ -738,6 +747,9 @@ fn apply(
         }
         ParticipantCommand::Closed(closed) => {
             return search::closed(tx, config, position, closed);
+        }
+        ParticipantCommand::Backfill(page) => {
+            return backfill::apply(tx, group, config.as_ref(), position, page);
         }
         ParticipantCommand::SetVector(set) => {
             return embed::set_vector(tx, group, config.as_ref(), position, set);
@@ -1227,6 +1239,7 @@ fn apply(
         | ParticipantCommand::SearchFence(_)
         | ParticipantCommand::Closed(_)
         | ParticipantCommand::SetVector(_)
+        | ParticipantCommand::Backfill(_)
         | ParticipantCommand::EmbedFailed(_)
         | ParticipantCommand::RequeueEmbedding(_) => unreachable!(),
     }
@@ -1566,6 +1579,7 @@ impl std::fmt::Display for ParticipantCommand {
             Self::SearchFence(_) => "participant-search-fence",
             Self::Closed(_) => "participant-closed",
             Self::SetVector(_) => "participant-set-vector",
+            Self::Backfill(_) => "participant-embed-backfill",
             Self::EmbedFailed(_) => "participant-embed-failed",
             Self::RequeueEmbedding(_) => "participant-requeue-embedding",
         })
@@ -1903,6 +1917,7 @@ impl ParticipantCommand {
                 | Self::SearchFence(_)
                 | Self::Closed(_)
                 | Self::SetVector(_)
+                | Self::Backfill(_)
                 | Self::EmbedFailed(_)
                 | Self::RequeueEmbedding(_)
         )

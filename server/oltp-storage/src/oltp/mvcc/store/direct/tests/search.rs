@@ -14,6 +14,7 @@ use crate::oltp::mvcc::{
 use nabedra_kv::fs::{FaultFs, Fs};
 
 mod adv;
+mod backfill;
 mod blobs;
 mod closed;
 mod collect;

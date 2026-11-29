@@ -21,7 +21,7 @@ pub trait ParticipantReplyProof {
     ) -> Result<(), ProtocolError>;
 }
 
-const META: TransactionBudget = TransactionBudget {
+pub(super) const META: TransactionBudget = TransactionBudget {
     scratch_bytes: 128 << 10,
     batch_bytes: 0,
     output_bytes: 16 << 10,

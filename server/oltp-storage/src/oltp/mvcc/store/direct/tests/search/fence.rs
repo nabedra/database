@@ -60,7 +60,17 @@ async fn vs14_a_fence_installs_serving_and_text_columns() {
     assert_eq!(schema(&mut s).await, None);
     assert_eq!(s.f.dump().await, before, "a probe writes nothing");
     let command = fence(&s, 0, 3, columns(), vec![PLAIN, SPARSE], vec![text(6, "body", false)]);
-    assert!(matches!(search_reply(s.f.submit(command).await), SearchReply::Fenced { epoch: 3, .. }));
+    let SearchReply::Fenced { epoch: 3, direct: Some(direct) } =
+        search_reply(s.f.submit(command).await)
+    else {
+        panic!("first search fence did not apply");
+    };
+    s.search_epoch = 3;
+    s.epoch = direct.epoch;
+    assert_eq!(
+        s.backfill(s.page(10)).await,
+        SearchReply::Backfilled { complete: true }
+    );
     let got = schema(&mut s).await.unwrap();
     assert_eq!((got.epoch, got.serving.clone(), got.high), (3, vec![PLAIN, SPARSE], 6));
     assert_eq!(got.text, vec![text(6, "body", false)]);
@@ -227,10 +237,19 @@ async fn vs14_a_group_takes_a_fence_only_at_its_expected_epoch() {
             let takes = expected == installed;
             let repeat = epoch == installed;
             match reply {
-                SearchReply::Fenced { epoch: e, .. } => {
+                SearchReply::Fenced { epoch: e, direct: Some(direct) } => {
                     assert!(takes || repeat, "seed {seed}: {command:?} at {installed}");
                     assert_eq!(e, epoch, "seed {seed}");
                     installed = epoch;
+                    s.search_epoch = epoch;
+                    s.epoch = direct.epoch;
+                    if !serving_of(epoch).contains(&EMBEDDED) {
+                        let at = s.tick();
+                        assert!(matches!(
+                            s.backfill(s.page(at)).await,
+                            SearchReply::Backfilled { complete: true } | SearchReply::Obsolete
+                        ));
+                    }
                 }
                 SearchReply::Rejected(Fault::Conflict) => {
                     assert!(!takes && !repeat, "seed {seed}: {command:?} at {installed}")

@@ -175,6 +175,15 @@ impl RowWrite<'_> {
             Some(raw) => Version::decode(raw)?,
             None => Version::plain(None),
         };
+        self.plan_from(tx, &old, value)
+    }
+
+    pub(super) fn plan_from<'v>(
+        &self,
+        tx: &mut GroupTransaction<'_>,
+        old: &Version<'_>,
+        value: Option<&'v RawValue>,
+    ) -> Result<Version<'v>, ProtocolError> {
         let mut next = Version::plain(value);
         for column in &self.schema.columns {
             let id = column.id;
@@ -182,11 +191,10 @@ impl RowWrite<'_> {
                 let before = old.value.and_then(|row| text(row, source));
                 let after = value.and_then(|row| text(row, source));
                 if value.is_some() && old.value.is_some() && before == after {
-                    next.keep(&old, id);
+                    next.keep(old, id);
                     if after.is_some()
                         && self.backfill.contains(&id)
-                        && old.blobs.get(id).is_none()
-                        && embed::load(tx, self.logical, id)?.is_none()
+                        && missing_embedding(tx, self.logical, old, id)?
                     {
                         next.source.0.insert(id, self.commit_ts);
                         embed::put(tx, self.logical, id, &EmbedRecord::fresh(self.commit_ts))?;
@@ -203,7 +211,7 @@ impl RowWrite<'_> {
                         next.blobs.0.insert(id, self.commit_ts);
                     }
                     Some((_, false)) => {}
-                    None if old.value.is_some() => next.keep(&old, id),
+                    None if old.value.is_some() => next.keep(old, id),
                     None => {}
                 }
             }
@@ -217,6 +225,26 @@ impl RowWrite<'_> {
         Ok(next)
     }
 }
+pub(super) fn needs_backfill(
+    tx: &mut GroupTransaction<'_>,
+    logical: &[u8],
+    row: &Version<'_>,
+    column: ColumnId,
+    source: &str,
+) -> Result<bool, ProtocolError> {
+    Ok(row.value.and_then(|value| text(value, source)).is_some()
+        && missing_embedding(tx, logical, row, column)?)
+}
+
+fn missing_embedding(
+    tx: &mut GroupTransaction<'_>,
+    logical: &[u8],
+    row: &Version<'_>,
+    column: ColumnId,
+) -> Result<bool, ProtocolError> {
+    Ok(row.blobs.get(column).is_none() && embed::load(tx, logical, column)?.is_none())
+}
+
 /// The columns a write names.
 pub(super) fn named(search: Option<&RowSearch>) -> Vec<(ColumnId, bool)> {
     search.map_or_else(Vec::new, |search| {
