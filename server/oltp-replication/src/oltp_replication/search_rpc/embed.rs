@@ -157,6 +157,7 @@ type Claim = (
 struct Leases {
     leader: Option<LeaderToken>,
     cursor: Option<Cursor>,
+    column_cursors: HashMap<ColumnId, Cursor>,
     until: HashMap<Claim, Instant>,
 }
 
@@ -474,14 +475,21 @@ async fn lease(
     if columns.is_empty() {
         return Ok(LeaseReply::Inactive);
     }
-    let page = handle
-        .embed_records_local(leases.cursor.clone(), PAGE)
-        .await?;
+    let one_column = match request.columns.as_slice() {
+        [id] if columns.iter().any(|column| column.id == *id) => Some(*id),
+        [_] => return Ok(LeaseReply::Inactive),
+        _ => None,
+    };
+    leases.column_cursors.retain(|id, _| columns.iter().any(|column| column.id == *id));
+    let mut cursor = match one_column {
+        Some(id) => leases.column_cursors.get(&id).cloned(),
+        None => leases.cursor.clone(),
+    };
+    let page = handle.embed_records_local(cursor.clone(), PAGE).await?;
     let mut items = Vec::new();
     let mut bytes = 512;
     let more = !page.is_empty();
     let mut claims = Vec::new();
-    let mut cursor = leases.cursor.clone();
     for item in page {
         let next = Some((item.key.clone(), item.column));
         let claim = claim(&item)?;
@@ -575,7 +583,15 @@ async fn lease(
     leases
         .until
         .extend(claims.into_iter().map(|key| (key, expires)));
-    leases.cursor = cursor;
+    if let Some(id) = one_column {
+        if let Some(cursor) = cursor {
+            leases.column_cursors.insert(id, cursor);
+        } else {
+            leases.column_cursors.remove(&id);
+        }
+    } else {
+        leases.cursor = cursor;
+    }
     Ok(LeaseReply::Items { items, more })
 }
 

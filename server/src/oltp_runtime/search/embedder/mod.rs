@@ -42,26 +42,31 @@ use crate::{
             EmbedModel, FailRequest, LeaseReply, LeaseRequest, LeasedItem, RequeueReply,
             RequeueRequest, SetReply, SetRequest, VecRef,
         },
-        types::{ColumnId, Text},
+        types::{ColumnId, Digest, Text},
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use nabedra_oltp_types::owned::serialized_digest;
 use nabedra_rt::time::{self, Duration, Instant};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 const LEASE: Duration = Duration::from_secs(60);
 const RPC_DEADLINE: Duration = Duration::from_secs(10);
 const PROVIDER_DEADLINE: Duration = Duration::from_secs(30);
+const SET_CONCURRENCY: usize = 32;
+const MAX_SENT: usize = 1 << 16;
 
 pub(crate) struct Config {
     pub poll: Duration,
     pub parallel_ranges: usize,
+    pub parallel_calls_per_model: usize,
 }
 
 impl Default for Config {
@@ -69,6 +74,7 @@ impl Default for Config {
         Self {
             poll: Duration::from_millis(250),
             parallel_ranges: 8,
+            parallel_calls_per_model: 4,
         }
     }
 }
@@ -81,7 +87,7 @@ pub(crate) trait RangeSource: Send + Sync {
 pub(crate) struct Range {
     pub leader: VoterAddr,
     pub routing_epoch: u64,
-    pub columns: Vec<ColumnId>,
+    pub columns: Vec<(ColumnId, Text<128>)>,
 }
 
 pub(crate) struct Ports {
@@ -95,6 +101,7 @@ pub(crate) async fn run(config: Config, ports: Ports) -> Result<(), ProtocolErro
     if config.poll.is_zero()
         || config.poll > Duration::from_secs(60)
         || !(1..=128).contains(&config.parallel_ranges)
+        || !(1..=32).contains(&config.parallel_calls_per_model)
     {
         return Err(ProtocolError::new(
             ErrorCode::ValidationError,
@@ -102,10 +109,10 @@ pub(crate) async fn run(config: Config, ports: Ports) -> Result<(), ProtocolErro
             Outcome::NotApplied,
         ));
     }
-    let pace = Mutex::new(HashMap::new());
+    let scheduler = Scheduler::default();
     let mut backoff = config.poll;
     loop {
-        if sweep(&config, &ports, &pace).await.is_ok() {
+        if sweep(&config, &ports, &scheduler).await.is_ok() {
             backoff = config.poll;
         } else {
             backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -114,11 +121,7 @@ pub(crate) async fn run(config: Config, ports: Ports) -> Result<(), ProtocolErro
     }
 }
 
-async fn sweep(
-    config: &Config,
-    ports: &Ports,
-    pace: &Mutex<HashMap<String, Pace>>,
-) -> Result<(), ProtocolError> {
+async fn sweep(config: &Config, ports: &Ports, scheduler: &Scheduler) -> Result<(), ProtocolError> {
     let models = time::timeout(RPC_DEADLINE, ports.control.models())
         .await
         .map_err(|_| unavailable())??;
@@ -126,106 +129,139 @@ async fn sweep(
         .iter()
         .map(|model| (model.name.as_str(), model))
         .collect();
-    pace.lock()
+    scheduler
+        .models
+        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|model, _| models.contains_key(model.as_str()));
     let ranges = time::timeout(RPC_DEADLINE, ports.ranges.ranges())
         .await
         .map_err(|_| unavailable())??;
-    let models = &models;
-    stream::iter(ranges)
-        .map(|range| process_range(ports, pace, models, range))
+    let jobs = (0..config.parallel_calls_per_model).flat_map(|lane| {
+        let models = &models;
+        ranges.iter().flat_map(move |range| {
+            range.columns.iter().filter_map(move |(column, name)| {
+                let model = models.get(name.as_str()).copied();
+                (lane == 0 || model.is_some()).then_some((range, *column, name.as_str(), model))
+            })
+        })
+    });
+    stream::iter(jobs)
+        .map(|(range, column, name, model)| {
+            process_column(
+                ports,
+                scheduler,
+                range,
+                column,
+                name,
+                model,
+                config.parallel_calls_per_model,
+            )
+        })
         .buffer_unordered(config.parallel_ranges)
         .for_each(|()| async {})
         .await;
     Ok(())
 }
 
-async fn process_range(
+async fn process_column(
     ports: &Ports,
-    pace: &Mutex<HashMap<String, Pace>>,
-    models: &BTreeMap<&str, &EmbedModel>,
-    range: Range,
+    scheduler: &Scheduler,
+    range: &Range,
+    column: ColumnId,
+    name: &str,
+    model: Option<&EmbedModel>,
+    parallel_calls: usize,
 ) {
-    if range.columns.is_empty() {
-        return;
-    }
+    // Reserve a model slot before claiming anything on the leader.
+    let (mut slot, max_items) = if let Some(model) = model {
+        let max = usize::from(model.max_batch).min(SET_CONCURRENCY);
+        if max == 0 || model.max_rps == 0 || !(1..=4096).contains(&model.dim) {
+            return;
+        }
+        let Some(slot) = scheduler
+            .reserve(name, parallel_calls, time::now() + PROVIDER_DEADLINE)
+            .await
+        else {
+            return;
+        };
+        (Some(slot), max)
+    } else {
+        (None, SET_CONCURRENCY)
+    };
+    // The leader cannot start its lease before this request starts.
+    let expires = time::now() + LEASE;
     let request = LeaseRequest {
         group: range.leader.group.clone(),
         routing_epoch: range.routing_epoch,
-        columns: range.columns.clone(),
-        max_items: provider::MAX_BATCH as u16,
+        columns: vec![column],
+        max_items: max_items as u16,
         lease_ms: LEASE.as_millis() as u32,
     };
-    let Ok(Ok(LeaseReply::Items { items, .. })) =
+    let Ok(Ok(LeaseReply::Items { mut items, .. })) =
         time::timeout(RPC_DEADLINE, ports.leaders.lease(&range.leader, request)).await
     else {
         return;
     };
-    if items.len() > provider::MAX_BATCH {
+    if items.len() > max_items {
         return;
     }
-    let mut groups: BTreeMap<&str, Vec<&LeasedItem>> = BTreeMap::new();
-    for item in &items {
-        if range.columns.contains(&item.column) && item.text.len() <= provider::MAX_TEXT_BYTES {
-            groups.entry(item.model.as_str()).or_default().push(item);
-        }
+    items.retain(|item| item.column == column && item.model.as_str() == name);
+    if items.is_empty()
+        || items.iter().map(|item| item.text.len()).sum::<usize>() > provider::MAX_TEXT_BYTES
+    {
+        return;
     }
-    for (name, mut items) in groups {
-        let Some(model) = models.get(name).copied() else {
-            let reason = format!("embedding model {name} is missing from the registry");
-            for item in items {
-                fail_row(ports, &range, item, &reason, true).await;
-            }
-            continue;
-        };
-        let max = usize::from(model.max_batch).min(provider::MAX_BATCH);
-        if max == 0 || model.max_rps == 0 || !(1..=4096).contains(&model.dim) {
-            continue;
-        }
-        while !items.is_empty() {
-            let mut bytes = 0;
-            let count = items
-                .iter()
-                .take(max)
-                .take_while(|item| {
-                    bytes += item.text.len();
-                    bytes <= provider::MAX_TEXT_BYTES
-                })
-                .count();
-            let batch: Vec<_> = items.drain(..count).collect();
-            if !try_call(pace, model, time::now()) {
-                // The lease is advisory. The next lease can retry after the
-                // model's backoff, without recording a provider error.
-                break;
-            }
-            process_batch(ports, pace, &range, model, &batch).await;
-        }
-    }
+    let Some(model) = model else {
+        let reason = format!("embedding model {name} is missing from the registry");
+        let _ = time::timeout_at(
+            expires,
+            stream::iter(&items)
+                .map(|item| fail_row(ports, range, item, &reason, true))
+                .buffer_unordered(SET_CONCURRENCY)
+                .for_each(|()| async {}),
+        )
+        .await;
+        return;
+    };
+    let Some(slot) = slot.take() else { return };
+    process_batch(ports, scheduler, slot, range, model, &items, expires).await;
 }
+
+const REFUSED_INPUT: &str = "embedding provider refused this input";
 
 async fn process_batch(
     ports: &Ports,
-    pace: &Mutex<HashMap<String, Pace>>,
+    scheduler: &Scheduler,
+    mut slot: CallSlot<'_>,
     range: &Range,
     model: &EmbedModel,
-    items: &[&LeasedItem],
+    items: &[LeasedItem],
+    expires: Instant,
 ) {
-    let deadline = time::now() + LEASE - 2 * RPC_DEADLINE;
-    let mut pending = vec![items];
+    let deadline = expires - 2 * RPC_DEADLINE;
+    let Some(mut started) = slot.start(model.max_rps, deadline).await else {
+        return;
+    };
+    let items = scheduler.new_items(items);
+    let mut pending = vec![items.as_slice()];
     let mut ambiguous = Vec::new();
-    let mut accepted = false;
+    let mut refused = Vec::new();
+    let mut updates = Vec::new();
     while let Some(batch) = pending.pop() {
+        if batch.is_empty() {
+            break;
+        }
         let text: Vec<_> = batch.iter().map(|item| item.text.as_str()).collect();
-        let result = time::timeout(PROVIDER_DEADLINE, ports.provider.embed(model, &text)).await;
-        let refusal = match result {
+        let result = time::timeout_at(
+            deadline.min(started + PROVIDER_DEADLINE),
+            ports.provider.embed(model, &text),
+        )
+        .await;
+        match result {
             Ok(Ok(values)) if valid_vectors(model, batch.len(), &values) => {
-                record_call(pace, model, time::now(), true);
-                accepted = true;
-                for (item, values) in batch.iter().zip(values) {
-                    set_vector(ports, range, item, values).await;
-                }
-                None
+                slot.record(started, true);
+                updates.extend(batch.iter().copied().zip(values));
             }
             Ok(Err(error))
                 if matches!(
@@ -233,46 +269,55 @@ async fn process_batch(
                     ErrorCode::ValidationError | ErrorCode::LimitExceeded
                 ) =>
             {
-                record_call(pace, model, time::now(), true);
-                Some(error.code)
+                if let [item] = batch {
+                    if error.code == ErrorCode::ValidationError {
+                        refused.push(*item);
+                    } else {
+                        ambiguous.push((*item, started));
+                    }
+                } else {
+                    let (left, right) = batch.split_at(batch.len() / 2);
+                    pending.extend([right, left]);
+                }
             }
             _ => {
-                record_call(pace, model, time::now(), false);
+                slot.record(started, false);
                 break;
-            }
-        };
-        if let Some(code) = refusal {
-            if let [item] = batch {
-                if code == ErrorCode::ValidationError {
-                    fail_row(ports, range, item, "embedding provider refused this input", false).await;
-                } else {
-                    ambiguous.push(*item);
-                }
-            } else {
-                let (left, right) = batch.split_at(batch.len() / 2);
-                pending.extend([right, left]);
             }
         }
         if !pending.is_empty() {
-            let next = pace.lock().unwrap_or_else(|e| e.into_inner())[model.name.as_str()].next;
-            if next >= deadline {
+            let Some(next) = slot.start(model.max_rps, deadline).await else {
                 break;
-            }
-            time::sleep_until(next).await;
-            if time::now() >= deadline || !try_call(pace, model, time::now()) {
-                break;
-            }
+            };
+            started = next;
         }
     }
-    // A generic refusal on a singleton could still be a model-level error.
-    // A successful sibling establishes that the same request works for other text.
-    if accepted {
-        for item in ambiguous {
-            fail_row(ports, range, item, "embedding provider refused this input", false).await;
-        }
-    } else if !ambiguous.is_empty() {
-        record_call(pace, model, time::now(), false);
+    // A successful sibling distinguishes a generic singleton refusal from a
+    // model-wide refusal of the same request.
+    if !updates.is_empty() {
+        refused.extend(ambiguous.into_iter().map(|(item, _)| item));
+    } else if let Some((_, started)) = ambiguous.last() {
+        slot.record(*started, false);
     }
+    drop(slot);
+    let work = stream::iter(
+        updates
+            .into_iter()
+            .map(|(item, vector)| (item, Some(vector)))
+            .chain(refused.into_iter().map(|item| (item, None))),
+    );
+    let _ = time::timeout_at(
+        expires,
+        work.map(|(item, vector)| async move {
+            match vector {
+                Some(vector) => set_vector(ports, range, item, vector).await,
+                None => fail_row(ports, range, item, REFUSED_INPUT, false).await,
+            }
+        })
+        .buffer_unordered(SET_CONCURRENCY)
+        .for_each(|()| async {}),
+    )
+    .await;
 }
 
 async fn set_vector(ports: &Ports, range: &Range, item: &LeasedItem, values: Vec<f32>) {
@@ -292,8 +337,11 @@ async fn set_vector(ports: &Ports, range: &Range, item: &LeasedItem, values: Vec
             len: vector.len() as u32,
         },
     };
-    if let Ok(Ok(SetReply::InvalidBinding { reason })) =
-        time::timeout(RPC_DEADLINE, ports.leaders.set(&range.leader, request, vector)).await
+    if let Ok(Ok(SetReply::InvalidBinding { reason })) = time::timeout(
+        RPC_DEADLINE,
+        ports.leaders.set(&range.leader, request, vector),
+    )
+    .await
     {
         fail_row(ports, range, item, reason.as_str(), true).await;
     }
@@ -325,42 +373,176 @@ pub(super) fn valid_vectors(model: &EmbedModel, count: usize, values: &[Vec<f32>
         })
 }
 
+#[derive(Default)]
+struct Scheduler {
+    models: Mutex<HashMap<String, Pace>>,
+    wake: Notify,
+    sent: Mutex<Sent>,
+}
+
+#[derive(Default)]
+struct Sent {
+    keys: HashSet<Digest>,
+    expiry: VecDeque<(Instant, Digest)>,
+}
+
+impl Scheduler {
+    fn new_items<'a>(&self, items: &'a [LeasedItem]) -> Vec<&'a LeasedItem> {
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let now = time::now();
+        while let Some(&(expires, key)) = sent.expiry.front() {
+            if expires > now {
+                break;
+            }
+            sent.expiry.pop_front();
+            sent.keys.remove(&key);
+        }
+        let expires = now + LEASE;
+        items
+            .iter()
+            .filter(|item| {
+                let Ok(key) =
+                    serialized_digest(&(&item.key, item.column, item.source_version, item.id))
+                else {
+                    return false;
+                };
+                if sent.keys.len() == MAX_SENT || !sent.keys.insert(key) {
+                    return false;
+                }
+                sent.expiry.push_back((expires, key));
+                true
+            })
+            .collect()
+    }
+
+    async fn reserve<'a>(
+        &'a self,
+        name: &'a str,
+        limit: usize,
+        deadline: Instant,
+    ) -> Option<CallSlot<'a>> {
+        loop {
+            let wake = self.wake.notified();
+            let until = {
+                let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+                let now = time::now();
+                let pace = models
+                    .entry(name.to_owned())
+                    .or_insert_with(|| Pace::new(now));
+                if now >= deadline || now < pace.reopen {
+                    return None;
+                }
+                if pace.leasing || pace.in_flight >= limit {
+                    deadline
+                } else if pace.next > now {
+                    pace.next.min(deadline)
+                } else {
+                    pace.leasing = true;
+                    pace.in_flight += 1;
+                    return Some(CallSlot {
+                        scheduler: self,
+                        name,
+                        leasing: true,
+                    });
+                }
+            };
+            let _ = time::timeout_at(until, wake).await;
+        }
+    }
+}
+
 struct Pace {
     next: Instant,
+    reopen: Instant,
     failures: u32,
-    in_flight: bool,
+    in_flight: usize,
+    leasing: bool,
 }
 
-fn try_call(pace: &Mutex<HashMap<String, Pace>>, model: &EmbedModel, now: Instant) -> bool {
-    let mut pace = pace.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = pace.entry(model.name.to_string()).or_insert(Pace {
-        next: now,
-        failures: 0,
-        in_flight: false,
-    });
-    if entry.in_flight || entry.next > now {
-        return false;
+impl Pace {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            reopen: now,
+            failures: 0,
+            in_flight: 0,
+            leasing: false,
+        }
     }
-    entry.next = now + Duration::from_secs(1) / model.max_rps;
-    entry.in_flight = true;
-    true
 }
 
-fn record_call(
-    pace: &Mutex<HashMap<String, Pace>>,
-    model: &EmbedModel,
-    now: Instant,
-    success: bool,
-) {
-    let mut pace = pace.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = pace.get_mut(model.name.as_str()) {
-        entry.in_flight = false;
-        if success {
-            entry.failures = 0;
-        } else {
-            entry.failures = entry.failures.saturating_add(1);
-            let seconds = 1 << entry.failures.min(5);
-            entry.next = entry.next.max(now + Duration::from_secs(seconds));
+struct CallSlot<'a> {
+    scheduler: &'a Scheduler,
+    name: &'a str,
+    leasing: bool,
+}
+
+impl CallSlot<'_> {
+    async fn start(&mut self, max_rps: u32, deadline: Instant) -> Option<Instant> {
+        loop {
+            let wake = self.scheduler.wake.notified();
+            let until = {
+                let mut models = self
+                    .scheduler
+                    .models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let pace = models.get_mut(self.name)?;
+                let now = time::now();
+                if now >= deadline || now < pace.reopen {
+                    return None;
+                }
+                if pace.leasing && !self.leasing {
+                    deadline
+                } else if pace.next > now {
+                    pace.next.min(deadline)
+                } else {
+                    pace.next =
+                        now + Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(max_rps)));
+                    pace.leasing = false;
+                    self.leasing = false;
+                    self.scheduler.wake.notify_waiters();
+                    return Some(now);
+                }
+            };
+            let _ = time::timeout_at(until, wake).await;
+        }
+    }
+
+    fn record(&self, started: Instant, success: bool) {
+        let mut models = self
+            .scheduler
+            .models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pace) = models.get_mut(self.name) {
+            if success {
+                // A call already running when the breaker opened cannot close it.
+                if started >= pace.reopen {
+                    pace.failures = 0;
+                }
+            } else {
+                pace.failures = pace.failures.saturating_add(1);
+                pace.reopen = time::now() + Duration::from_secs(1 << pace.failures.min(5));
+                self.scheduler.wake.notify_waiters();
+            }
+        }
+    }
+}
+
+impl Drop for CallSlot<'_> {
+    fn drop(&mut self) {
+        let mut models = self
+            .scheduler
+            .models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pace) = models.get_mut(self.name) {
+            pace.in_flight -= 1;
+            if self.leasing {
+                pace.leasing = false;
+            }
+            self.scheduler.wake.notify_waiters();
         }
     }
 }

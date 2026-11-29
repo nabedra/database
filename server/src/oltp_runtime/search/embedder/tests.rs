@@ -47,7 +47,7 @@ fn range() -> Range {
             worker,
         },
         routing_epoch: 9,
-        columns: vec![1],
+        columns: vec![(1, Text::try_from("m").unwrap())],
     }
 }
 
@@ -64,6 +64,26 @@ fn leased(n: i64) -> LeasedItem {
         attempt: 3,
         generation: 0,
         text: format!("text {n}"),
+    }
+}
+
+async fn process_range(
+    ports: &Ports,
+    scheduler: &Scheduler,
+    models: &BTreeMap<&str, &EmbedModel>,
+    range: Range,
+) {
+    for (column, name) in &range.columns {
+        process_column(
+            ports,
+            scheduler,
+            &range,
+            *column,
+            name.as_str(),
+            models.get(name.as_str()).copied(),
+            1,
+        )
+        .await;
     }
 }
 
@@ -102,7 +122,7 @@ async fn vs12_embedding_provider_answers_batch_with_source_fences() {
     let m = model("m");
     process_range(
         &ports,
-        &Mutex::default(),
+        &Scheduler::default(),
         &BTreeMap::from([("m", &m)]),
         range(),
     )
@@ -146,18 +166,17 @@ async fn vs13_embedding_failure_is_fenced_and_open_breaker_counts_nothing() {
     provider.embed.push(Ok(vec![vec![f32::INFINITY, 1.0]]));
     let m = model("m");
     let models = BTreeMap::from([("m", &m)]);
-    let pace = Mutex::default();
+    let pace = Scheduler::default();
     process_range(&ports, &pace, &models, range()).await;
     process_range(&ports, &pace, &models, range()).await;
     assert_eq!(provider.embed.calls().len(), 1);
     assert!(leaders.set.calls().is_empty());
     assert!(leaders.fail.calls().is_empty());
-    let reopened = time::now() + Duration::from_secs(3);
-    assert!(try_call(&pace, &m, reopened));
-    assert!(!try_call(&pace, &m, reopened));
-    record_call(&pace, &m, reopened, true);
-    assert!(!try_call(&pace, &m, reopened));
-    assert!(try_call(&pace, &m, reopened + Duration::from_secs(1)));
+    assert_eq!(
+        leaders.lease.calls().len(),
+        1,
+        "open breaker must stop before leasing"
+    );
 }
 
 #[tokio::test]
@@ -178,7 +197,7 @@ async fn vs13_embedding_lost_reports_are_not_provider_failures() {
     let m = model("m");
     process_range(
         &ports,
-        &Mutex::default(),
+        &Scheduler::default(),
         &BTreeMap::from([("m", &m)]),
         range(),
     )
@@ -301,7 +320,7 @@ async fn vs13_provider_outage_counts_no_attempt_for_any_row() {
     let m = model("m");
     process_range(
         &ports,
-        &Mutex::default(),
+        &Scheduler::default(),
         &BTreeMap::from([("m", &m)]),
         range(),
     )
@@ -315,20 +334,32 @@ async fn vs13_invalid_set_records_terminal_failure() {
     let leaders = Arc::new(FakeEmbedLeader::default());
     let provider = Arc::new(FakeProvider::default());
     let ports = ports(&leaders, &provider);
-    leaders.lease.push(Ok(LeaseReply::Items { items: vec![leased(1)], more: false }));
+    leaders.lease.push(Ok(LeaseReply::Items {
+        items: vec![leased(1)],
+        more: false,
+    }));
     leaders.set.push(Ok(SetReply::InvalidBinding {
         reason: Text::try_from("embedding vector does not match the column binding").unwrap(),
     }));
     leaders.fail.push(Ok(FailReply::Failed { attempts: 3 }));
     provider.embed.push(Ok(vec![vec![0.5, 0.5]]));
     let m = model("m");
-    process_range(&ports, &Mutex::default(), &BTreeMap::from([("m", &m)]), range()).await;
+    process_range(
+        &ports,
+        &Scheduler::default(),
+        &BTreeMap::from([("m", &m)]),
+        range(),
+    )
+    .await;
     assert_eq!(provider.embed.calls().len(), 1);
     assert_eq!(leaders.set.calls().len(), 1);
     let calls = leaders.fail.calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].1.terminal);
-    assert_eq!(calls[0].1.reason.as_str(), "embedding vector does not match the column binding");
+    assert_eq!(
+        calls[0].1.reason.as_str(),
+        "embedding vector does not match the column binding"
+    );
 }
 
 #[tokio::test]
@@ -336,14 +367,20 @@ async fn vs13_missing_model_is_reported_without_calling_the_provider() {
     let leaders = Arc::new(FakeEmbedLeader::default());
     let provider = Arc::new(FakeProvider::default());
     let ports = ports(&leaders, &provider);
-    leaders.lease.push(Ok(LeaseReply::Items { items: vec![leased(1)], more: false }));
+    leaders.lease.push(Ok(LeaseReply::Items {
+        items: vec![leased(1)],
+        more: false,
+    }));
     leaders.fail.push(Ok(FailReply::Failed { attempts: 3 }));
-    process_range(&ports, &Mutex::default(), &BTreeMap::new(), range()).await;
+    process_range(&ports, &Scheduler::default(), &BTreeMap::new(), range()).await;
     assert!(provider.embed.calls().is_empty());
     let calls = leaders.fail.calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].1.terminal);
-    assert_eq!(calls[0].1.reason.as_str(), "embedding model m is missing from the registry");
+    assert_eq!(
+        calls[0].1.reason.as_str(),
+        "embedding model m is missing from the registry"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -368,7 +405,7 @@ async fn vs13_batch_refusal_isolates_the_poison_row() {
     let m = model("m");
     process_range(
         &ports,
-        &Mutex::default(),
+        &Scheduler::default(),
         &BTreeMap::from([("m", &m)]),
         range(),
     )
@@ -388,4 +425,175 @@ async fn vs13_batch_refusal_isolates_the_poison_row() {
         (&item.key, item.source_version, item.id, item.attempt)
     );
     assert_eq!(leaders.set.calls()[0].1.key, leased(2).key);
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs13_a_sent_row_is_not_sent_again_before_lease_expiry() {
+    let leaders = Arc::new(FakeEmbedLeader::default());
+    let provider = Arc::new(FakeProvider::default());
+    let ports = ports(&leaders, &provider);
+    for _ in 0..3 {
+        leaders.lease.push(Ok(LeaseReply::Items {
+            items: vec![leased(1)],
+            more: false,
+        }));
+    }
+    let m = model("m");
+    let models = BTreeMap::from([("m", &m)]);
+    let pace = Scheduler::default();
+    provider.embed.push(Ok(vec![vec![0.5, 0.5]]));
+    leaders.set.push(Ok(SetReply::Retry));
+    process_range(&ports, &pace, &models, range()).await;
+    time::sleep(Duration::from_secs(1)).await;
+    // A newly elected leader can hand out a lease while the old one is live.
+    let mut next = range();
+    next.leader.node_id += 1;
+    process_range(&ports, &pace, &models, next).await;
+    assert_eq!(provider.embed.calls().len(), 1);
+    time::sleep(LEASE).await;
+    provider.embed.push(Ok(vec![vec![0.5, 0.5]]));
+    leaders.set.push(Ok(SetReply::AlreadySet));
+    process_range(&ports, &pace, &models, range()).await;
+    assert_eq!(provider.embed.calls().len(), 2);
+}
+
+struct GatedProvider {
+    starts: Mutex<Vec<Instant>>,
+    started: Notify,
+    ready: tokio::sync::Semaphore,
+}
+
+impl EmbeddingProvider for GatedProvider {
+    fn embed<'a>(
+        &'a self,
+        _model: &'a EmbedModel,
+        texts: &'a [&'a str],
+    ) -> SearchFuture<'a, Vec<Vec<f32>>> {
+        Box::pin(async move {
+            self.starts.lock().unwrap().push(time::now());
+            self.started.notify_waiters();
+            self.ready.acquire().await.unwrap().forget();
+            Ok(vec![vec![1.0, 2.0]; texts.len()])
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs13_model_calls_overlap_at_the_rate_limit_and_lease_only_available_slots() {
+    let leaders = Arc::new(FakeEmbedLeader::default());
+    let mut ports = ports(&leaders, &Arc::new(FakeProvider::default()));
+    let provider = Arc::new(GatedProvider {
+        starts: Mutex::default(),
+        started: Notify::new(),
+        ready: tokio::sync::Semaphore::new(0),
+    });
+    ports.provider = provider.clone();
+    for row in 1..=3 {
+        leaders.lease.push(Ok(LeaseReply::Items {
+            items: vec![leased(row)],
+            more: false,
+        }));
+        leaders.set.push(Ok(SetReply::AlreadySet));
+    }
+    let scheduler = Scheduler::default();
+    let mut model = model("m");
+    model.max_rps = 2;
+    model.max_batch = 1;
+    let range = range();
+    let call = || process_column(&ports, &scheduler, &range, 1, "m", Some(&model), 2);
+    let inspect = async {
+        for expected in 1..=2 {
+            let changed = provider.started.notified();
+            if provider.starts.lock().unwrap().len() < expected {
+                time::timeout(Duration::from_secs(5), changed)
+                    .await
+                    .unwrap();
+            }
+            let calls = leaders.lease.calls();
+            assert_eq!(calls.len(), expected);
+            assert_eq!(calls[expected - 1].1.max_items, 1);
+        }
+        time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(provider.starts.lock().unwrap().len(), 2);
+        assert_eq!(
+            leaders.lease.calls().len(),
+            2,
+            "third slot must not lease while saturated"
+        );
+        provider.ready.add_permits(3);
+    };
+    tokio::join!(call(), call(), call(), inspect);
+    let starts = provider.starts.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert!(
+        starts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= Duration::from_millis(500))
+    );
+    assert_eq!(leaders.set.calls().len(), 3);
+}
+
+struct GatedSets {
+    leader: Arc<FakeEmbedLeader>,
+    barrier: tokio::sync::Barrier,
+    finished: Mutex<Vec<MvccKey>>,
+}
+
+impl EmbedLeaderClient for GatedSets {
+    fn lease<'a>(&'a self, node: &'a VoterAddr, req: LeaseRequest) -> SearchFuture<'a, LeaseReply> {
+        self.leader.lease(node, req)
+    }
+
+    fn set<'a>(
+        &'a self,
+        _node: &'a VoterAddr,
+        req: SetRequest,
+        _vector: Bytes,
+    ) -> SearchFuture<'a, SetReply> {
+        Box::pin(async move {
+            self.barrier.wait().await;
+            self.finished.lock().unwrap().push(req.key);
+            Ok(SetReply::AlreadySet)
+        })
+    }
+
+    fn fail<'a>(&'a self, node: &'a VoterAddr, req: FailRequest) -> SearchFuture<'a, FailReply> {
+        self.leader.fail(node, req)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs13_batch_sets_overlap_and_finish_within_the_lease() {
+    let leaders = Arc::new(FakeEmbedLeader::default());
+    let provider = Arc::new(FakeProvider::default());
+    let client = Arc::new(GatedSets {
+        leader: leaders.clone(),
+        barrier: tokio::sync::Barrier::new(2),
+        finished: Mutex::default(),
+    });
+    let mut ports = ports(&leaders, &provider);
+    ports.leaders = client.clone();
+    leaders.lease.push(Ok(LeaseReply::Items {
+        items: vec![leased(1), leased(2)],
+        more: false,
+    }));
+    provider.embed.push(Ok(vec![vec![1.0, 2.0]; 2]));
+    let model = model("m");
+    let range = range();
+    let started = time::now();
+    process_column(
+        &ports,
+        &Scheduler::default(),
+        &range,
+        1,
+        "m",
+        Some(&model),
+        1,
+    )
+    .await;
+    let finished = client.finished.lock().unwrap();
+    assert_eq!(finished.len(), 2);
+    assert!(finished.contains(&leased(1).key));
+    assert!(finished.contains(&leased(2).key));
+    assert!(time::now() - started < LEASE);
 }
