@@ -1,0 +1,33 @@
+id = "VECTOR-ranked-planning-partition-cost"
+title = "Ranked scan setup reads every populated partition centroid"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G13"]
+scenarios = ["VS19"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/vector/src/index/scan.rs::ranked_units (measured by w4/perf4/plan_cost.rs)"
+seed = "unknown"
+evidence = """
+Release scan_within setup, with a prebuilt pin and zero visits, measures
+query preparation, one centroid dot per populated partition and the sort.
+Synthetic 768-dimensional RAM data used one group per partition and four
+populated length bands per group. One thread pinned to logical CPU 7 on the
+shared Ryzen 9 8945HS WSL host, 100 warmups and 1,000 measured queries per cell.
+
+Partitions | 0.99 cosine p50/p95 us | 0.95 dot p50/p95 us | Metered CPU cosine/dot
+128        | 29.5/40.4              | 61.4/96.4           | 99,328/103,424
+512        | 193.9/358.9            | 471.1/942.1         | 398,336/417,792
+2,048      | 2,790.5/5,191.1        | 4,246.2/7,164.9     | 1,597,440/1,687,552
+8,192      | 11,487.2/15,090.6      | 15,976.5/19,522.7   | 6,406,144/6,815,744
+
+Reproduce with w4/perf4/run-plan-cost.sh in the round logs. Raw results are
+in w4/perf4/plan-cost.csv and w4/perf4/plan-cost-repeat.csv.
+"""
+why_not_caught = "Existing end-to-end query timings combine scan setup and visits without varying the number of populated partitions."
+invariant_added = "Retain scan setup cost and recall together as follow-up measures for reducing the full centroid pass and sort."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "Vector ranked planning follow-up"
+expires = "2026-12-29"
