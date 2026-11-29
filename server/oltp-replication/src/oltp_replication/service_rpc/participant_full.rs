@@ -587,12 +587,7 @@ impl ParticipantEndpoint {
                     return Err(invalid());
                 }
             }
-            ParticipantCommand::Fence { .. }
-            | ParticipantCommand::FenceScopedQueue(_)
-            | ParticipantCommand::ResolveTimestampPoint { .. }
-            | ParticipantCommand::Scoped { .. } => return Err(invalid()),
-            _ if !scoped && head.action != ServiceAction::Owner => return Err(invalid()),
-            _ => {}
+            _ => validate_unbound_proposal(validated, head.action, scoped)?,
         }
         if matches!(head.method, Method::ParticipantPropose { progress: true })
             && command.uses_prepare_lane()
@@ -602,6 +597,44 @@ impl ParticipantEndpoint {
         Ok(())
     }
 }
+fn validate_unbound_proposal(
+    command: &ParticipantCommand,
+    action: ServiceAction,
+    scoped: bool,
+) -> Result<(), ProtocolError> {
+    match command {
+        // Version collection is proposed locally by the range leader.
+        ParticipantCommand::CollectVersions(_)
+        | ParticipantCommand::Fence { .. }
+        | ParticipantCommand::FenceScopedQueue(_)
+        | ParticipantCommand::ResolveTimestampPoint { .. }
+        | ParticipantCommand::Scoped { .. } => Err(invalid()),
+        _ if !scoped && action != ServiceAction::Owner => Err(invalid()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vs16_collection_cannot_be_submitted_through_the_generic_proposal_lane() {
+    use crate::oltp::mvcc::store::search::CollectVersions;
+    use crate::oltp_replication::types::Authority;
+
+    let command = ParticipantCommand::CollectVersions(CollectVersions {
+        authority: Authority {
+            run_id: nabedra_rt::ids::uuid_v4(),
+            owner_term: 1,
+        },
+        table_id: nabedra_rt::ids::uuid_v4(),
+        safe_ts: ReadTs::new(11).unwrap(),
+        through: u64::MAX,
+        after: None,
+        vector_after: None,
+        max_rows: 1,
+    });
+    assert!(validate_unbound_proposal(&command, ServiceAction::Owner, false).is_err());
+}
+
 fn proof_method(method: Method) -> bool {
     matches!(
         method,

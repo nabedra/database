@@ -2038,6 +2038,7 @@ impl HttpRuntime for WorkerRuntime {
                     "batch":switch.is_batch_enabled(),
                 })),
                 "direct_gateway":self.direct_gateway_handle().map(|gateway| gateway.stats()),
+                "search_collection":super::search::collection_stats(),
                 // Local lane refusals (NS11 finding 8).
                 "transport":self.services.manager.client().lane_refusals(),
                 // RV-APPLY: transient retries and stopped cores.

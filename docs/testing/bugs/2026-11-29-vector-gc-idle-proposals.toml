@@ -1,0 +1,14 @@
+id = "VEC-BUG-gc-idle-proposals"
+title = "Collection appended pages for ranges without obsolete records"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/closer/tests/feed.rs::vs16_collection_prescans_clean_ranges_and_caps_proposals_per_tick"
+seed = 0
+why_not_caught = "The previous sweep test expected a proposal for every populated page."
+invariant_added = "A clean range appends no collection entry, and a busy sweep resumes after its tick budget is exhausted."
+fix_commits = ["0423ad15ec2dad7a7b23d20a9b2ee25ab2c3a692"]
+revert_patch_ok = true

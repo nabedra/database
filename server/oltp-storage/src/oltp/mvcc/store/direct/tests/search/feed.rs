@@ -1,6 +1,9 @@
 //! Per-entry change records (DB-5).
 use super::*;
-use crate::oltp::mvcc::store::row::VECTOR;
+use crate::oltp::mvcc::store::{
+    feed::{COLLECTION_LOG_RECORDS, collection_log},
+    row::VECTOR,
+};
 
 fn row(key: i64, v: u64) -> serde_json::Value {
     serde_json::json!({"id": key, "v": v})
@@ -20,6 +23,27 @@ async fn purge(s: &S, from: u64, through: u64) {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn vs16_collection_log_checks_its_budget_before_decoding_the_next_record() {
+    let mut s = S::new().await;
+    purge(&s, 0, START).await;
+    for at in 10..10 + COLLECTION_LOG_RECORDS as u64 {
+        assert_eq!(s.close(at).await, SearchReply::Closed { floor: ts(at) });
+    }
+    let bound = collection_log(s.f.machine().store()).await.unwrap();
+    assert_eq!(bound.through, s.last());
+    assert_eq!(bound.oldest, None);
+
+    let over_budget = s.last() + 1;
+    s.tamper(move |tx| tx.put_change(over_budget, b"malformed"))
+        .await;
+    let error = collection_log(s.f.machine().store())
+        .await
+        .err()
+        .expect("the over-budget suffix must defer the bound query");
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
 }
 
 #[tokio::test]
@@ -135,17 +159,35 @@ async fn vs02_purged_records_and_collected_values_answer_explicitly() {
         s.direct(10, write).await;
         let write = s.write(1, Some(10), Some(row(1, 2)), vec![s.set(PLAIN, s.dense(2))]);
         s.direct(11, write).await;
-        // Newest first for row versions, oldest first for vectors.
-        let records = s.records(tag).await;
-        let key = records[if tag == VALUE { 1 } else { 0 }].0.clone();
-        s.tamper(move |tx| tx.delete(&key)).await;
         if tag == VECTOR {
-            let error = s.f.machine().change_page(START, 1024, 8 << 20).await.err().unwrap();
-            assert!(error.message.starts_with("storage corrupt"), "{}", error.message);
+            let key = s.records(VECTOR).await[0].0.clone();
+            s.tamper(move |tx| tx.delete(&key)).await;
+            let error =
+                s.f.machine()
+                    .change_page(START, 1024, 8 << 20)
+                    .await
+                    .err()
+                    .unwrap();
+            assert!(
+                error.message.starts_with("storage corrupt"),
+                "{}",
+                error.message
+            );
             assert!(s.f.pool.is_group_quarantined(s.f.group.group_id));
             continue;
         }
-        assert!(matches!(page(&s, START).await.payload().unwrap(), ChangePage::Gone { .. }));
+        assert!(matches!(
+            s.collect(11, None, 8).await,
+            ParticipantReply::VersionsCollected {
+                versions: 1,
+                vectors: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            page(&s, START).await.payload().unwrap(),
+            ChangePage::Gone { .. }
+        ));
         assert_eq!(seen(&s.changes(3, 8).await).len(), 1);
     }
 }

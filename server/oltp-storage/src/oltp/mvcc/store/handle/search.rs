@@ -4,6 +4,7 @@
 //! `SearchRoute` `Barrier`, `IndexLifecycle` DB-9), and the leader memory the
 //! barrier endpoint and the closer share on one data worker.
 use super::*;
+use crate::oltp::mvcc::store::search as schema;
 use crate::oltp::{
     mvcc::{store::search::SearchSchema, vector::ColumnId},
     pool::WorkerSharedResources,
@@ -103,6 +104,37 @@ struct IntentPage {
 struct IntentHead {
     txn: TxnId,
     manifest: ManifestRef,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CollectionContinuation(Option<OwnedCommand<ParticipantCommand>>);
+impl OwnedPayload for CollectionContinuation {
+    fn heap_bytes(&self) -> Result<usize, ProtocolError> {
+        Ok(0)
+    }
+    fn attach_fields(&self, _: Arc<crate::oltp::pool::ScratchLease>) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+    fn fields_attached(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CollectionProbe {
+    pub eligible: bool,
+    pub next: Option<OwnedCommand<ParticipantCommand>>,
+}
+impl OwnedPayload for CollectionProbe {
+    fn heap_bytes(&self) -> Result<usize, ProtocolError> {
+        Ok(0)
+    }
+    fn attach_fields(&self, _: Arc<crate::oltp::pool::ScratchLease>) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+    fn fields_attached(&self) -> bool {
+        true
+    }
 }
 
 impl ParticipantHandle {
@@ -230,6 +262,155 @@ impl ParticipantHandle {
         self.machine
             .as_ref()
             .map(|machine| machine.store.pool().identity().worker_id)
+    }
+
+    /// Binds the hosted range's authenticated replica-log reader.
+    pub fn with_collection_log(
+        mut self,
+        read: impl Fn() -> consensus::ConsensusFuture<'static, feed::CollectionLog>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.collection_log = Some(Arc::new(read));
+        self
+    }
+
+    pub async fn collection_log(&self) -> Result<feed::CollectionLog, ProtocolError> {
+        self.collection_log.as_ref().ok_or_else(invalid)?().await
+    }
+
+    /// The local search range's authority, if it is eligible for collection.
+    /// The replicated transition validates it again in log order.
+    pub async fn collection_authority(&self) -> Result<Option<Authority>, ProtocolError> {
+        if self.remote.is_some() || !matches!(self.identity.kind, GroupKind::Data { .. }) {
+            return Ok(None);
+        }
+        let raw = self
+            .local_machine()
+            .store
+            .read_metadata(META, |view| {
+                let raw = view.pinned(CONFIG)?.ok_or_else(invalid)?;
+                if raw.len() > METADATA_BYTES {
+                    return Err(recovery_unknown());
+                }
+                let config: Config =
+                    serde_json::from_slice(&raw).map_err(|_| recovery_unknown())?;
+                let eligible =
+                    schema::has_search_columns(&config) && !schema::copy_in_progress(&config);
+                view.encode(&eligible.then_some(config.authority))
+            })
+            .await?;
+        serde_json::from_slice(raw.as_slice()).map_err(|_| recovery_unknown())
+    }
+
+    /// Plans the next bounded collection page against the leader's current
+    /// native snapshot. An empty page returns the first row still to check.
+    pub async fn probe_collection(
+        &self,
+        mut command: schema::CollectVersions,
+    ) -> Result<CollectionProbe, ProtocolError> {
+        use crate::oltp::pool::ByteClass;
+
+        if self.remote.is_some()
+            || !(1..=schema::COLLECT_ROWS).contains(&command.max_rows)
+            || !matches!(self.identity.kind, GroupKind::Data { table_id, .. } if table_id == command.table_id)
+        {
+            return Err(invalid());
+        }
+        let store = &self.local_machine().store;
+        let owner = Arc::new(
+            self.resources
+                .reserve_scratch_wait(ByteClass::Data, crate::protocol::MAX_BODY_BYTES + 4096, 0)
+                .await?,
+        );
+        let probe = store
+            .read_owned(
+                TransactionBudget {
+                    scratch_bytes: APPLY.scratch_bytes,
+                    batch_bytes: 0,
+                    output_bytes: 0,
+                },
+                owner,
+                move |view, owner| {
+                    let page = row::scan_collection(view, &command)?;
+                    let eligible = page.has_deletes();
+                    let next = if eligible {
+                        None
+                    } else {
+                        page.next
+                            .map(|key| {
+                                command.after = Some(key);
+                                command.vector_after = page.vector_after;
+                                OwnedCommand::new_with_owner(
+                                    ParticipantCommand::CollectVersions(command),
+                                    owner.clone(),
+                                )
+                            })
+                            .transpose()?
+                    };
+                    OwnedCommand::new_with_owner(CollectionProbe { eligible, next }, owner)
+                },
+            )
+            .await?;
+        Ok(probe.payload()?.clone())
+    }
+
+    /// Re-reads a wide continuation that would exceed the fixed apply reply
+    /// budget, and returns the next command with the key charged to Data.
+    pub async fn wide_collection_command(
+        &self,
+        mut command: schema::CollectVersions,
+        rows: u16,
+        digest: Digest,
+    ) -> Result<Option<OwnedCommand<ParticipantCommand>>, ProtocolError> {
+        use crate::oltp::pool::ByteClass;
+
+        if self.remote.is_some()
+            || rows > schema::COLLECT_ROWS
+            || !matches!(self.identity.kind, GroupKind::Data { table_id, .. } if table_id == command.table_id)
+        {
+            return Err(invalid());
+        }
+        let store = &self.local_machine().store;
+        let owner = Arc::new(
+            self.resources
+                .reserve_scratch_wait(ByteClass::Data, crate::protocol::MAX_BODY_BYTES + 4096, 0)
+                .await?,
+        );
+        let next = store
+            .read_owned(
+                TransactionBudget {
+                    scratch_bytes: APPLY.scratch_bytes,
+                    batch_bytes: 0,
+                    output_bytes: 0,
+                },
+                owner,
+                move |view, owner| {
+                    let key = row::wide_cursor(
+                        view,
+                        command.table_id,
+                        command.after.take(),
+                        rows,
+                        digest,
+                    )?;
+                    let next = key
+                        .map(|(key, matched)| {
+                            command.after = Some(key);
+                            if !matched {
+                                command.vector_after = None;
+                            }
+                            OwnedCommand::new_with_owner(
+                                ParticipantCommand::CollectVersions(command),
+                                owner.clone(),
+                            )
+                        })
+                        .transpose()?;
+                    OwnedCommand::new_with_owner(CollectionContinuation(next), owner)
+                },
+            )
+            .await?;
+        Ok(next.payload()?.0.clone())
     }
 
     /// This replica's applied position and the parts of its config the

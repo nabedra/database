@@ -222,6 +222,7 @@ pub enum ParticipantCommand {
     /// DDL publishes (plan section 7). Gated like `Direct`.
     DirectSchema(direct::DirectSchemaFence),
     ReclaimIndex(index_reclaim::ReclaimIndex),
+    CollectVersions(search::CollectVersions),
     /// The search columns of a Data group. This and the next four are proposed
     /// only while `data.vector.v1` is active: an older replica cannot decode
     /// them, nor a direct write or a prepared row that names vectors.
@@ -282,6 +283,23 @@ pub enum ParticipantReply {
     IndexReclaimed {
         deleted: usize,
         complete: bool,
+    },
+    VersionsCollected {
+        lowered_to: Option<ReadTs>,
+        rows: u16,
+        versions: u64,
+        vectors: u64,
+        next: Option<Key>,
+        vector_after: Option<search::CollectionVectorCursor>,
+    },
+    VersionsCollectedWide {
+        lowered_to: Option<ReadTs>,
+        rows: u16,
+        advance: u16,
+        versions: u64,
+        vectors: u64,
+        digest: Digest,
+        vector_after: Option<search::CollectionVectorCursor>,
     },
     Search(search::SearchReply),
 }
@@ -711,6 +729,9 @@ fn apply(
         }
         ParticipantCommand::ReclaimIndex(reclaim) => {
             return index_reclaim::apply(tx, group, config, *reclaim);
+        }
+        ParticipantCommand::CollectVersions(collect) => {
+            return search::collect_versions(tx, group, config, position, collect);
         }
         ParticipantCommand::SearchFence(fence) => {
             return search::fence(tx, group, config, position, fence);
@@ -1202,6 +1223,7 @@ fn apply(
         | ParticipantCommand::ChildPublished(_)
         | ParticipantCommand::DirectSchema(_)
         | ParticipantCommand::ReclaimIndex(_)
+        | ParticipantCommand::CollectVersions(_)
         | ParticipantCommand::SearchFence(_)
         | ParticipantCommand::Closed(_)
         | ParticipantCommand::SetVector(_)
@@ -1540,6 +1562,7 @@ impl std::fmt::Display for ParticipantCommand {
             Self::ChildPublished(_) => "participant-child-published",
             Self::DirectSchema(_) => "participant-direct-schema",
             Self::ReclaimIndex(_) => "participant-reclaim-index",
+            Self::CollectVersions(_) => "participant-collect-versions",
             Self::SearchFence(_) => "participant-search-fence",
             Self::Closed(_) => "participant-closed",
             Self::SetVector(_) => "participant-set-vector",
@@ -1876,6 +1899,7 @@ impl ParticipantCommand {
                 | Self::DirectPause(_)
                 | Self::ChildPublished(_)
                 | Self::DirectSchema(_)
+                | Self::CollectVersions(_)
                 | Self::SearchFence(_)
                 | Self::Closed(_)
                 | Self::SetVector(_)
@@ -1958,6 +1982,12 @@ impl OwnedPayload for ParticipantCommand {
             Self::Direct(direct) => add(direct.heap_bytes()?)?,
             Self::DirectBatch(batch) => add(batch.heap_bytes()?)?,
             Self::DirectForward(forward) => add(forward.heap_bytes())?,
+            Self::CollectVersions(search::CollectVersions {
+                after: Some(Key::Utf8(key)),
+                ..
+            }) => {
+                add(key.capacity())?;
+            }
             Self::SearchFence(fence) => add(fence.heap_bytes())?,
             Self::SetVector(set) => add(set.heap_bytes()?)?,
             Self::EmbedFailed(failed) => add(failed.heap_bytes())?,

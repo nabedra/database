@@ -229,9 +229,10 @@ pub fn expiry_cutoff(now_unix_ms: u64, retention_ms: u64) -> Option<u64> {
 #[serde(deny_unknown_fields)]
 pub struct DirectWrite {
     pub key: MvccKey,
-    /// The exact head version: `None` only when the key has no head. A
-    /// deleted row keeps its tombstone's commit timestamp as its head
-    /// version, as for `PreparedWrite`, so the executor passes that.
+    /// The exact head version. A deleted row has its tombstone's commit
+    /// timestamp as its head version until collection removes the head.
+    /// After collection, `Some(delete_ts)` returns `Conflict` and a fresh read
+    /// reports `None` as the version.
     pub expected_version: Option<CommitTs>,
     /// `None` writes a tombstone.
     pub value: Option<CanonicalJson>,

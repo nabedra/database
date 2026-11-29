@@ -1,0 +1,14 @@
+id = "VEC-BUG-gc-unbounded-log-scan"
+title = "A collection bound scans the whole retained change log"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G03", "VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/feed.rs::vs16_collection_log_checks_its_budget_before_decoding_the_next_record"
+seed = "unknown"
+why_not_caught = "Bound-query tests kept fewer records than the scan budget."
+invariant_added = "An over-budget scan defers the range before decoding the excess record."
+fix_commits = ["c6549c09c9efc8868ed6b2b2888d15ca32f3e749"]
+revert_patch_ok = true

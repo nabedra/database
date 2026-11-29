@@ -16,6 +16,7 @@ use nabedra_kv::fs::{FaultFs, Fs};
 mod adv;
 mod blobs;
 mod closed;
+mod collect;
 mod copies;
 mod crash;
 mod embed;

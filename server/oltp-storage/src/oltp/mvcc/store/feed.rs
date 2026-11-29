@@ -22,6 +22,8 @@ use crate::oltp::{
 const LAST: &[u8] = b"mvcc/changes/v1";
 /// The index the record chain of this range starts after (`start`).
 const START: &[u8] = b"mvcc/changes/start/v1";
+/// Replicated with the rows and carried by full Raft snapshots.
+const COLLECTION: &[u8] = b"mvcc/changes/collection/v1";
 const FORMAT: u8 = 1;
 const HEADER: usize = 1 + 8 + 8 + 8;
 const PUT: u8 = 1;
@@ -35,12 +37,14 @@ pub(super) struct Changes {
     /// Only a range with search columns has a feed.
     on: bool,
     items: Vec<u8>,
+    oldest_row: Option<CommitTs>,
 }
 impl Changes {
     pub(super) fn new(config: &Config) -> Self {
         Self {
             on: config.search.is_some(),
             items: Vec::new(),
+            oldest_row: None,
         }
     }
     /// A row version. Index entries follow from rows, so they are not recorded.
@@ -50,9 +54,10 @@ impl Changes {
         commit_ts: CommitTs,
         live: bool,
     ) -> Result<(), ProtocolError> {
-        if logical.first() != Some(&1) {
+        if !self.on || logical.first() != Some(&1) {
             return Ok(());
         }
+        self.oldest_row = Some(self.oldest_row.map_or(commit_ts, |old| old.min(commit_ts)));
         self.push(if live { PUT } else { DELETE }, commit_ts.get(), logical)
     }
     pub(super) fn closed(&mut self, ts: CommitTs, unix_ms: u64) -> Result<(), ProtocolError> {
@@ -111,6 +116,12 @@ impl Changes {
             record[HEADER..].copy_from_slice(&self.items);
             tx.put_change(position.index, record)
         })?;
+        if let Some(oldest) = self.oldest_row {
+            let mut collection = load::<CollectionState>(tx, COLLECTION)?.unwrap_or_default();
+            let oldest = collection.pending.map_or(oldest, |(_, at)| at.min(oldest));
+            collection.pending = Some((position.index, oldest));
+            tx.put_serialized(COLLECTION, &collection)?;
+        }
         tx.put_serialized(LAST, &position.index)
     }
 }
@@ -641,6 +652,105 @@ impl<'a> Entry<'a> {
         Ok(Some(Some(changes)))
     }
 }
+/// A replica's retained feed at one applied position. Commit timestamps can
+/// arrive out of order across rows, so every retained row change contributes
+/// to the lower bound.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct CollectionLog {
+    pub through: u64,
+    pub oldest: Option<CommitTs>,
+}
+
+// The usual snapshot cycle retains at most 6,000 entries. Larger scans
+// defer this range instead of returning a minimum for an incomplete suffix.
+pub(super) const COLLECTION_LOG_RECORDS: usize = 8 << 10;
+const COLLECTION_LOG_BYTES: usize = 64 << 20;
+
+pub async fn collection_log(
+    store: &crate::oltp::pool::GroupStore,
+) -> Result<CollectionLog, ProtocolError> {
+    let raw = store
+        .read_archive(
+            TransactionBudget {
+                scratch_bytes: 4 << 10,
+                batch_bytes: 0,
+                output_bytes: 4 << 10,
+            },
+            |view, applied| {
+                let start = view
+                    .pinned(START)?
+                    .and_then(|raw| serde_json::from_slice::<u64>(&raw).ok())
+                    .ok_or_else(recovery_unknown)?;
+                let mut oldest = None;
+                view.visit_changes(
+                    start.saturating_add(1),
+                    applied.index,
+                    COLLECTION_LOG_RECORDS,
+                    COLLECTION_LOG_BYTES,
+                    |index, raw| {
+                        let mut items = Entry::decode(index, raw)?.items;
+                        while !items.is_empty() {
+                            let (head, rest) = items
+                                .split_first_chunk::<13>()
+                                .ok_or_else(recovery_unknown)?;
+                            let length =
+                                u32::from_be_bytes(head[9..].try_into().expect("fixed item"));
+                            items = rest.get(length as usize..).ok_or_else(recovery_unknown)?;
+                            if matches!(head[0], PUT | DELETE) {
+                                let at = CommitTs::new(u64::from_be_bytes(
+                                    head[1..9].try_into().expect("fixed item"),
+                                ))
+                                .map_err(|_| recovery_unknown())?;
+                                oldest = Some(oldest.map_or(at, |old: CommitTs| old.min(at)));
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                view.encode(&CollectionLog {
+                    through: applied.index,
+                    oldest,
+                })
+            },
+        )
+        .await?;
+    serde_json::from_slice(raw.as_slice()).map_err(|_| recovery_unknown())
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CollectionState {
+    /// Latest change index and minimum row commit timestamp since collection.
+    pending: Option<(u64, CommitTs)>,
+    /// Last collection's apply index and effective cut.
+    collected: Option<(u64, ReadTs)>,
+}
+
+pub(super) fn collection_cut(
+    tx: &mut GroupTransaction<'_>,
+    position: AppliedPosition,
+    through: u64,
+    requested: ReadTs,
+) -> Result<ReadTs, ProtocolError> {
+    let mut state = load::<CollectionState>(tx, COLLECTION)?.unwrap_or_default();
+    let mut cut = requested;
+    if let Some((last, oldest)) = state.pending.take()
+        && last > through
+    {
+        cut = cut.min(oldest);
+    }
+    // Another page can reuse the same sampled bounds after the first page
+    // reset the pending minimum. Carry forward the cut until a fresh sample
+    // covers the last collection.
+    if let Some((last, previous)) = state.collected
+        && last > through
+    {
+        cut = cut.min(previous);
+    }
+    state.collected = Some((position.index, cut));
+    tx.put_serialized(COLLECTION, &state)?;
+    Ok(cut)
+}
+
 /// The wall clock of the `Closed` entry that set floor `ts`, from the newest
 /// records, at most 64 back. 0 when they do not hold it (a split child, an
 /// installed snapshot): a floor of unknown age reads as an old one.
@@ -735,6 +845,7 @@ mod tests {
         let mut changes = Changes {
             on: true,
             items: Vec::new(),
+            oldest_row: None,
         };
         changes.schema(&schema).unwrap();
         let (head, bytes) = changes.items.split_first_chunk::<13>().unwrap();
@@ -761,6 +872,7 @@ mod tests {
         let mut off = Changes {
             on: false,
             items: Vec::new(),
+            oldest_row: None,
         };
         off.schema(&schema).unwrap();
         assert!(off.items.is_empty());

@@ -1,0 +1,14 @@
+id = "VEC-BUG-gc-shifted-bookmark-stalls"
+title = "A shifted wide bookmark ended the sweep"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/collect.rs::vs16_collection_resumes_a_shifted_wide_bookmark"
+seed = 0
+why_not_caught = "The bookmark test expected a failed digest check to end the sweep."
+invariant_added = "An insertion before the bookmarked row leaves a conservative key from which the sweep can resume."
+fix_commits = ["72804c76cb9ff92b30f02ad4237b2a565c784aab"]
+revert_patch_ok = true

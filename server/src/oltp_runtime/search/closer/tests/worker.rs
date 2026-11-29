@@ -211,7 +211,10 @@ impl Fx {
             )
             .unwrap(),
         );
-        let listener = TcpListener::bind(enrollment.endpoint.as_str()).await.unwrap();
+        let listener = match self.cluster.search_listener.take() {
+            Some(listener) => listener,
+            None => TcpListener::bind(enrollment.endpoint.as_str()).await.unwrap(),
+        };
         let (stop, stopped) = oneshot::channel();
         let task = nabedra_rt::task::spawn(transport.clone().run(listener, async {
             let _ = stopped.await;
@@ -584,8 +587,9 @@ async fn vs02_a_search_worker_leaves_a_quarantined_voter() {
     fx.shutdown().await;
 }
 
-/// Holds an image page after begin_install, so a query must see the reinstall.
+/// Pauses one feed method before it reads the voter's state.
 pub(super) struct SnapshotGate {
+    method: MethodName,
     armed: AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
@@ -614,7 +618,7 @@ impl Endpoint for GatedSnapshot {
         Box::pin(async move {
             if self.gate.armed.load(Ordering::Acquire)
                 && self.endpoint.admit(&session, header.as_slice())?.method
-                    == MethodName::SnapshotPage
+                    == self.gate.method
             {
                 self.gate.entered.notify_one();
                 let _permit = self.gate.release.acquire().await;
@@ -627,6 +631,7 @@ impl Endpoint for GatedSnapshot {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs14_a_new_column_reinstalls_ready_ranges_and_old_columns_are_behind() {
     let gate = Arc::new(SnapshotGate {
+        method: MethodName::SnapshotPage,
         armed: AtomicBool::new(false),
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Semaphore::new(0),
@@ -694,5 +699,48 @@ async fn vs14_a_new_column_reinstalls_ready_ranges_and_old_columns_are_behind() 
         (ended - began).as_micros(),
         (ended - released).as_micros()
     );
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs16_collection_keeps_a_live_worker_serving_without_an_image() {
+    use crate::oltp_runtime::search::collector::{Sweep, TICK_PAGES, visit};
+
+    let gate = Arc::new(SnapshotGate {
+        method: MethodName::Tail,
+        armed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let mut fx = Fx::with_cluster(Cluster::with_snapshot_gate(Some(gate.clone())).await);
+    fx.commit(&[(1, Some(1))], 0).await;
+    fx.start().await;
+    fx.exact("before collection").await;
+    let opens = fx.client().sent(MethodName::SnapshotOpen);
+    gate.armed.store(true, Ordering::Release);
+    nabedra_rt::time::timeout(Duration::from_secs(10), gate.entered.notified())
+        .await
+        .unwrap();
+    fx.commit(&[(1, Some(2))], 0).await;
+    fx.commit(&[(1, Some(3))], 0).await;
+    let leader = fx.cluster.leader().await;
+    let through = fx.cluster.last_index(leader);
+    for voter in &fx.cluster.voters {
+        watchdog(|| async { voter.consensus.applied_index().filter(|at| *at >= through) }).await;
+    }
+    visit(
+        &fx.cluster.voters[leader].handle,
+        &*fx.cluster.stamps,
+        |_| Box::pin(async { Ok(u64::MAX) }),
+        &mut None,
+        &mut Sweep::default(),
+        &mut { TICK_PAGES },
+    )
+    .await
+    .unwrap();
+    gate.armed.store(false, Ordering::Release);
+    gate.release.add_permits(1);
+    fx.exact("after collection with a pending tail").await;
+    assert_eq!(fx.client().sent(MethodName::SnapshotOpen), opens);
     fx.shutdown().await;
 }

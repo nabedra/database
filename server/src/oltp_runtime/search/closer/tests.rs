@@ -45,7 +45,7 @@ use crate::{
         },
         service_rpc::direct::{DirectData, DirectRequest, DirectResponse, register_replica},
         typed_log::TypedLogStore,
-        typed_network::{ReplicaEndpoint, TypedNetworkFactory},
+        typed_network::{ReplicaEndpoint, TypedNetworkFactory, collection_log_reader},
         types::{
             AbortReason, AppliedPosition, DecisionStatement, Digest, GroupKind, Page,
             ParticipantPlan, ReplicaMember, RequestBinding, Text, WorkerEnrollment, WorkerIdentity,
@@ -252,6 +252,7 @@ struct Cluster {
     seq: AtomicU64,
     /// The enrollment, certificate and directory of a search worker the voters know (INT2).
     search: (WorkerEnrollment, crate::oltp_replication::TlsMaterial),
+    search_listener: Option<TcpListener>,
     peers: Arc<Peers>,
     _dir: Dir,
 }
@@ -334,12 +335,9 @@ impl Cluster {
                 (node, member)
             })
             .collect();
-        // Its port is taken now and given back: the search worker binds it when it starts.
-        let search_port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // Keep the enrolled port reserved until the search worker starts.
+        let search_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let search_port = search_listener.local_addr().unwrap();
         let search = WorkerEnrollment {
             worker_id: nabedra_rt::ids::uuid_v4(),
             incarnation: nabedra_rt::ids::uuid_v4(),
@@ -435,7 +433,8 @@ impl Cluster {
             }));
             let dyn_consensus: Arc<dyn Consensus<ParticipantCommand, ParticipantReply>> =
                 consensus.clone();
-            let handle = Arc::new(ParticipantHandle::new(machine, dyn_consensus));
+            let handle = Arc::new(ParticipantHandle::new(machine, dyn_consensus)
+                .with_collection_log(collection_log_reader(consensus.clone(), client.clone())));
             register_replica(&handle);
             let services = Arc::new(LeaderServices {
                 status: status.clone(),
@@ -495,6 +494,7 @@ impl Cluster {
             stamps,
             seq: AtomicU64::new(0),
             search: (search, search_tls),
+            search_listener: Some(search_listener),
             peers,
             _dir: dir,
         };
@@ -520,29 +520,7 @@ impl Cluster {
                 },
             ))
             .await;
-        let (position, fenced) = cluster
-            .until(ParticipantCommand::SearchFence(SearchFence {
-                authority: cluster.authority,
-                table_id: table,
-                epoch: 1,
-                expected_epoch: Some(0),
-                lifecycle: Some(table),
-                columns: vec![SearchColumn {
-                    id: 1,
-                    kind: VectorKind::Dense,
-                    dim: 2,
-                    source: None,
-                }],
-                // Published: the search worker serves it (DB-9, INT2).
-                serving: vec![1],
-                text: Vec::new(),
-                names: vec![VectorName {
-                    id: 1,
-                    name: "v".try_into().unwrap(),
-                    model: None,
-                }],
-            }))
-            .await;
+        let (position, fenced) = cluster.until(cluster.search_fence()).await;
         let ParticipantReply::Search(SearchReply::Fenced {
             direct: Some(direct),
             ..
@@ -562,6 +540,30 @@ impl Cluster {
                 .unwrap();
         }
         cluster
+    }
+
+    fn search_fence(&self) -> ParticipantCommand {
+        ParticipantCommand::SearchFence(SearchFence {
+            authority: self.authority,
+            table_id: self.table,
+            epoch: 1,
+            expected_epoch: Some(0),
+            lifecycle: Some(self.table),
+            columns: vec![SearchColumn {
+                id: 1,
+                kind: VectorKind::Dense,
+                dim: 2,
+                source: None,
+            }],
+            // Published: the search worker serves it (DB-9, INT2).
+            serving: vec![1],
+            text: Vec::new(),
+            names: vec![VectorName {
+                id: 1,
+                name: "v".try_into().unwrap(),
+                model: None,
+            }],
+        })
     }
 
     /// The voter that leads and serves.
@@ -1395,7 +1397,10 @@ async fn vs04_direct_switch_stop_ends_the_closer_and_refuses_barriers() {
         stamps.clone(),
     )
     .unwrap();
-    switch.install_leader_tasks_for_test(LeaderTasks { _closer: Some(running) });
+    switch.install_leader_tasks_for_test(LeaderTasks {
+        _closer: Some(running),
+        _collector: None,
+    });
     at(&cluster.barrier(leader).await);
     cluster.interest(leader, nabedra_rt::time::unix_ms() + 5_000).await;
     nabedra_rt::time::timeout(TICK * 3, stamps.0.notified())

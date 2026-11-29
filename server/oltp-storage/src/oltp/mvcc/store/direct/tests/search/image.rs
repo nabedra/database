@@ -144,44 +144,27 @@ async fn vs09_q21_prefix_bound_of_dropped_the_bound_covers_every_commit() {
             log.entry(key).or_default().push((at, live));
             retained = at;
         }
-        // A collector at `safe` drops the versions a newer one superseded below
-        // it, and a tombstone below it with its head. Its timestamp may be above
-        // every commit, so that every tombstone goes.
+        // A cut keeps its visible version and every newer version. A
+        // terminal tombstone strictly below it can leave with the row head.
         let safe = if rng.one_in(4) {
-            0
+            1
         } else {
             s.clock + 8 - rng.below(40) as u64
         };
-        let mut doomed = Vec::new();
-        for (key, versions) in &mut log {
-            let logical = row::logical_key(&s.f.key(*key)).unwrap();
-            let value = |at: u64| [&[VALUE][..], &logical, &(!at).to_be_bytes()].concat();
-            let newest = *versions.last().unwrap();
-            versions.retain(|(at, live)| {
-                let keep = if *at == newest.0 {
-                    *live || *at >= safe
-                } else {
-                    *at >= safe
-                };
-                if !keep {
-                    doomed.push(value(*at));
-                }
-                keep
-            });
-            if versions.is_empty() {
-                doomed.push([&[HEAD][..], &logical].concat());
-            }
-        }
-        log.retain(|_, versions| !versions.is_empty());
-        s.tamper(move |tx| {
-            for key in &doomed {
-                tx.delete(key)?;
-            }
-            let mut config: Config = load(tx, CONFIG)?.unwrap();
-            config.gc_floor = safe;
-            tx.put_serialized(CONFIG, &config)
-        })
-        .await;
+        let doomed: usize = log
+            .values()
+            .map(|versions| {
+                let removes_head = versions.last().is_some_and(|&(at, live)| at < safe && !live);
+                versions
+                    .iter()
+                    .filter(|(at, _)| *at <= safe)
+                    .count()
+                    .saturating_sub(usize::from(!removes_head))
+            })
+            .sum();
+        assert!(matches!(s.collect(safe, None, 128).await,
+            ParticipantReply::VersionsCollected { versions, next: None, .. } if versions == doomed as u64
+        ));
         let cursors = ImageCursors::default();
         let head = open(&s, &cursors).await;
         let newest = log

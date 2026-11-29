@@ -1,0 +1,14 @@
+id = "VEC-BUG-vs16-unbounded-version-history"
+title = "Search ranges grew row and vector history without bound"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G10"]
+scenarios = ["VS16"]
+found_by = "review"
+found_date = "2026-11-27"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/collect.rs::vs16_collection_keeps_vector_bytes_bounded_under_updates"
+seed = 0
+why_not_caught = "Reference tests used synthetic row deletion. Production only reclaimed entire retired indexes and never dropped superseded search rows or their vector references."
+invariant_added = "A replicated collection page advances the retained floor and removes obsolete row versions atomically. Retained versions keep every vector they name, and repeatedly updating and collecting one row leaves only its live vector bytes."
+fix_commits = ["e0f7e2c65b6da878028679e6e550e292d89e01ad"]
+revert_patch_ok = true

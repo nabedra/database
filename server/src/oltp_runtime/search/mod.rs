@@ -7,7 +7,9 @@
 //! The `nabedra-db search ...` commands dispatch through [`run`].
 pub mod admin;
 mod closer;
+mod collector;
 pub(crate) use closer::{LeaderPorts, LeaderStatus};
+pub(crate) use collector::stats as collection_stats;
 mod embed_leader;
 pub mod embedder;
 pub(crate) mod ports;
@@ -46,18 +48,32 @@ pub(crate) fn spawn_leader_tasks(
     executor: &Arc<DirectExecutor>,
     ports: Option<LeaderPorts>,
 ) -> LeaderTasks {
+    let collector = ports.as_ref().map(|ports| {
+        collector::spawn(
+            &services.shared,
+            ports.timestamps.clone(),
+            ports.retention.clone(),
+        )
+    });
     let closer = closer::spawn(services, ports);
     embed_leader::spawn(services, executor);
-    LeaderTasks { _closer: closer }
+    LeaderTasks {
+        _closer: closer,
+        _collector: collector,
+    }
 }
 
 /// The running search leader tasks of one data worker.
 pub(crate) struct LeaderTasks {
     _closer: Option<closer::Running>,
+    _collector: Option<collector::Running>,
 }
 
 impl LeaderTasks {
     pub(crate) async fn stop(self) {
+        if let Some(collector) = self._collector {
+            collector.stop().await;
+        }
         if let Some(closer) = self._closer {
             closer.stop().await;
         }

@@ -496,3 +496,92 @@ pub(super) fn closed(
     changes.flush(tx, position)?;
     reply(tx, SearchReply::Closed { floor: command.ts })
 }
+
+/// Collects one bounded page of row versions at an applied Timestamp safe point.
+/// `after` is the first row to visit when resuming, including a partial row.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectVersions {
+    pub authority: Authority,
+    pub table_id: Uuid,
+    pub safe_ts: ReadTs,
+    /// Replica feed bounds include all changes through this log index.
+    pub through: u64,
+    pub after: Option<Key>,
+    pub vector_after: Option<CollectionVectorCursor>,
+    pub max_rows: u16,
+}
+
+/// A partial row whose obsolete row versions have already been removed.
+/// Resume its vector scan strictly after this column and timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectionVectorCursor {
+    pub column: ColumnId,
+    pub at: u64,
+}
+
+pub const COLLECT_ROWS: u16 = 128;
+
+pub(super) fn has_search_columns(config: &Config) -> bool {
+    ready(config).is_some_and(|schema| !schema.columns.is_empty() || !schema.text.is_empty())
+}
+
+pub(super) fn copy_in_progress(config: &Config) -> bool {
+    config.direct_pause.is_some()
+        || config
+            .split_source
+            .as_ref()
+            .is_some_and(|source| source.published_at.is_none())
+        || config.split_child.is_some_and(|child| !child.complete)
+}
+
+pub(super) fn collect_versions(
+    tx: &mut GroupTransaction<'_>,
+    group: &GroupIdentity,
+    config: Option<Config>,
+    position: AppliedPosition,
+    command: &CollectVersions,
+) -> Result<Transition, ProtocolError> {
+    let Some(mut config) = config else {
+        return reject(tx, Fault::NotInitialized);
+    };
+    if command.authority != config.authority {
+        return reject(tx, Fault::StaleAuthority);
+    }
+    if !matches!(group.kind, GroupKind::Data { table_id, .. } if table_id == command.table_id)
+        || !(1..=COLLECT_ROWS).contains(&command.max_rows)
+        || (command.vector_after.is_some() && command.after.is_none())
+    {
+        return reject(tx, Fault::InvalidBinding);
+    }
+    if copy_in_progress(&config) {
+        return reject(tx, Fault::SplitInProgress);
+    }
+    if !has_search_columns(&config) {
+        return reject(tx, Fault::DirectInactive);
+    }
+    let requested = command.safe_ts;
+    let safe_ts = feed::collection_cut(tx, position, command.through, requested)?;
+    let lowered_to = (safe_ts < requested).then_some(safe_ts);
+    let lowered;
+    let command = if lowered_to.is_some() {
+        lowered = CollectVersions {
+            safe_ts,
+            vector_after: None,
+            ..command.clone()
+        };
+        &lowered
+    } else {
+        command
+    };
+    if command.safe_ts.get() > config.gc_floor {
+        config.gc_floor = command.safe_ts.get();
+        if encoded_length(&config, METADATA_BYTES).is_err() {
+            return reject(tx, Fault::ResourceLimit);
+        }
+        tx.put_serialized(CONFIG, &config)?;
+    }
+    let reply = row::collect_page(tx, command, lowered_to)?;
+    commit(tx, &reply)
+}

@@ -1743,6 +1743,34 @@ impl<'a> GroupRead<'a> {
         prefix: &[u8],
         start: &[u8],
     ) -> Result<Option<ScopedRecord<'a>>, ProtocolError> {
+        let Some(iterator) = self.seek_from(prefix, start)? else {
+            return Ok(None);
+        };
+        let value = iterator.value()?;
+        Ok(Some(ScopedRecord {
+            iterator: iterator.into_inner(),
+            value,
+            scope_length: self.prefix.len(),
+            _snapshot: std::marker::PhantomData,
+        }))
+    }
+
+    pub(crate) fn delete_cost(&self, key_bytes: usize) -> usize {
+        self.prefix.len() + key_bytes + BATCH_OVERHEAD
+    }
+    /// Reads only the key when its value is irrelevant.
+    pub(crate) fn first_key_from(
+        &mut self,
+        prefix: &[u8],
+        start: &[u8],
+    ) -> Result<Option<Vec<u8>>, ProtocolError> {
+        let scope = self.prefix.len();
+        Ok(self
+            .seek_from(prefix, start)?
+            .and_then(|iterator| iterator.key().map(|key| key[scope..].to_vec())))
+    }
+
+    fn seek_from(&mut self, prefix: &[u8], start: &[u8]) -> Result<Option<RawIter>, ProtocolError> {
         if !start.starts_with(prefix) || prefix.len() > MAX_KEY_BYTES {
             return Err(failure(
                 ErrorCode::ValidationError,
@@ -1756,18 +1784,12 @@ impl<'a> GroupRead<'a> {
         let mut iterator = RawIter::bounded(snapshot, start, &upper, true);
         iterator.seek(start);
         iterator.status()?;
-        if iterator.key().is_none_or(|key| {
-            !key.starts_with(&self.prefix) || !key[scope_length..].starts_with(prefix)
-        }) {
-            return Ok(None);
-        }
-        let value = iterator.value()?;
-        Ok(Some(ScopedRecord {
-            iterator: iterator.into_inner(),
-            value,
-            scope_length,
-            _snapshot: std::marker::PhantomData,
-        }))
+        Ok(iterator
+            .key()
+            .is_some_and(|key| {
+                key.starts_with(&self.prefix) && key[scope_length..].starts_with(prefix)
+            })
+            .then_some(iterator))
     }
     /// The first change record at or after log index `index` (`feed`).
     #[doc(hidden)]
@@ -1787,6 +1809,37 @@ impl<'a> GroupRead<'a> {
             .map(u64::from_be_bytes)
             .ok_or_else(recovery_unknown)?;
         Ok(Some((index, iterator.value()?)))
+    }
+    pub(crate) fn visit_changes(
+        &mut self,
+        first: u64,
+        last: u64,
+        mut records_left: usize,
+        mut bytes_left: usize,
+        mut visit: impl FnMut(u64, &[u8]) -> Result<(), ProtocolError>,
+    ) -> Result<(), ProtocolError> {
+        if first > last {
+            return Ok(());
+        }
+        let start = change_key(&self.prefix, first);
+        let mut end = change_key(&self.prefix, last);
+        end.push(0);
+        let mut iterator = RawIter::bounded(self.snapshot, &start, &end, true);
+        iterator.seek(&start);
+        let over_budget = || failure(ErrorCode::LimitExceeded, "change scan exceeds its budget");
+        while let Some(key) = iterator.key() {
+            records_left = records_left.checked_sub(1).ok_or_else(over_budget)?;
+            let index = key
+                .get(CHANGE_PREFIX_BYTES..)
+                .and_then(|suffix| suffix.try_into().ok())
+                .map(u64::from_be_bytes)
+                .ok_or_else(recovery_unknown)?;
+            let raw = iterator.value()?;
+            bytes_left = bytes_left.checked_sub(raw.len()).ok_or_else(over_budget)?;
+            visit(index, &raw)?;
+            iterator.next();
+        }
+        iterator.status()
     }
     /// Snapshot-only. Candidate writes are deliberately not consulted.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<ChargedBytes>, ProtocolError> {
@@ -1980,6 +2033,9 @@ impl<'a> GroupTransaction<'a> {
         start: &[u8],
     ) -> Result<Option<ScopedRecord<'a>>, ProtocolError> {
         self.read.first_from(prefix, start)
+    }
+    pub(crate) fn read_view(&mut self) -> &mut GroupRead<'a> {
+        &mut self.read
     }
     pub fn encode<T: Serialize>(&mut self, value: &T) -> Result<ChargedBytes, ProtocolError> {
         self.read.encode(value)

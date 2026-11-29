@@ -421,10 +421,12 @@ fn wire_participant(
     node_id: u64,
     running: ManagedData,
 ) -> Result<(), ProtocolError> {
-    let participant = Arc::new(ParticipantHandle::new(
-        ParticipantMachine::new(running.state.store().clone())?,
-        running,
-    ));
+    let read_log =
+        super::super::typed_network::collection_log_reader(running.clone(), manager.client());
+    let participant = Arc::new(
+        ParticipantHandle::new(ParticipantMachine::new(running.state.store().clone())?, running)
+            .with_collection_log(read_log),
+    );
     manager.bind_service(
         group,
         node_id,

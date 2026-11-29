@@ -113,7 +113,12 @@ pub(super) async fn activate_registered(
             let running = worker
                 .start_restored_data(group.clone(), registered_raft_config())
                 .await?;
-            let participant = Arc::new(ParticipantHandle::new(machine, running.clone()));
+            let read_log = crate::oltp_replication::typed_network::collection_log_reader(
+                running.clone(), worker.manager.client(),
+            );
+            let participant = Arc::new(
+                ParticipantHandle::new(machine, running.clone()).with_collection_log(read_log),
+            );
             let node = running.state.resident().node_id();
             worker.manager.bind_service(
                 group,

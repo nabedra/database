@@ -20,7 +20,10 @@
 use super::*;
 use crate::{
     oltp::mvcc::{
-        store::direct::{DirectCommit, DirectReply, DirectWrite},
+        store::{
+            direct::{DirectCommit, DirectReply, DirectWrite},
+            search::CollectVersions,
+        },
         vector::{RowSearch, VectorChange, VectorValue},
     },
     oltp_replication::search_rpc::{
@@ -280,6 +283,33 @@ impl Cluster {
     /// tombstone (also of a key that never existed, as OD-2 writes for a miss).
     async fn commit(&self, model: &mut Model, key: i64, row: Option<(serde_json::Value, Vec<u8>)>) {
         let at = self.stamps.next.fetch_add(1, Ordering::SeqCst);
+        self.commit_at(model, key, row, at).await;
+    }
+
+    async fn commit_at(
+        &self,
+        model: &mut Model,
+        key: i64,
+        row: Option<(serde_json::Value, Vec<u8>)>,
+        at: u64,
+    ) {
+        let expected = model.rows.get(&key).map(|(head, _)| ts(*head));
+        let command = self.row_command(key, at, expected, row.as_ref());
+        let (position, reply) = self.until(command).await;
+        assert_eq!(
+            reply,
+            ParticipantReply::Direct(DirectReply::Applied { commit_ts: ts(at) })
+        );
+        model.rows.insert(key, (at, row));
+        model.acks.push((position.index, at));
+    }
+    fn row_command(
+        &self,
+        key: i64,
+        at: u64,
+        expected_version: Option<CommitTs>,
+        row: Option<&(serde_json::Value, Vec<u8>)>,
+    ) -> ParticipantCommand {
         let shared = &self.voters[0].shared;
         let json = |value: &serde_json::Value| {
             CanonicalJson::from_serializable(shared, value, crate::protocol::MAX_BODY_BYTES)
@@ -297,15 +327,15 @@ impl Cluster {
                 table_id: self.table,
                 primary_key: Key::Int64(key),
             },
-            expected_version: model.rows.get(&key).map(|(head, _)| ts(*head)),
-            value: row.as_ref().map(|(value, _)| json(value)),
+            expected_version,
+            value: row.map(|(value, _)| json(value)),
             index: Vec::new(),
             search: Some(Box::new(RowSearch {
                 vectors,
                 backfill: Vec::new(),
             })),
         };
-        let commit = DirectCommit {
+        ParticipantCommand::Direct(DirectCommit {
             authority: self.authority,
             table_id: self.table,
             schema_epoch: self.direct_epoch,
@@ -316,14 +346,7 @@ impl Cluster {
             writes: vec![write],
             result: json(&serde_json::json!({ "ts": at })),
             applied_unix_ms: at,
-        };
-        let (position, reply) = self.until(ParticipantCommand::Direct(commit)).await;
-        assert_eq!(
-            reply,
-            ParticipantReply::Direct(DirectReply::Applied { commit_ts: ts(at) })
-        );
-        model.rows.insert(key, (at, row));
-        model.acks.push((position.index, at));
+        })
     }
     /// One to three random writes.
     async fn burst(&self, model: &mut Model, rng: &mut Rng) {
@@ -583,28 +606,7 @@ impl Cluster {
     }
     /// Raft snapshot and log purge on `voter` up to what it applied.
     pub(super) async fn purge(&self, voter: usize, through: u64) {
-        let raft = &self.voters[voter].consensus.raft;
-        watchdog(|| async {
-            let applied = self.voters[voter].consensus.applied_index().unwrap_or(0);
-            (applied >= through).then_some(())
-        })
-        .await;
-        raft.trigger().snapshot().await.unwrap();
-        let snapshot = raft
-            .wait(Some(Duration::from_secs(30)))
-            .metrics(
-                |metrics| metrics.snapshot.is_some_and(|entry| entry.index >= through),
-                "snapshot covers the writes",
-            )
-            .await
-            .unwrap()
-            .snapshot
-            .unwrap();
-        raft.trigger().purge_log(snapshot.index).await.unwrap();
-        raft.wait(Some(Duration::from_secs(30)))
-            .metrics(|metrics| metrics.purged == Some(snapshot), "log purged")
-            .await
-            .unwrap();
+        purge_replica(&self.voters[voter].consensus, through).await;
     }
     /// Damage on `voter`, as a disk loses records behind the state machine's
     /// back: every vector record of the range's state is gone from the pool's
@@ -805,5 +807,645 @@ async fn vs02_a_reader_leaves_an_unhosted_or_quarantined_voter() {
     cluster.caught_up(&mut reader, &mut model, &mut rng).await;
     eprintln!("{:?}", reader.seen);
     assert!(reader.seen.not_hosted > 0 && reader.seen.quarantined > 0);
+    cluster.shutdown().await;
+}
+
+async fn purge_replica(consensus: &RaftConsensus<DataConfig, ParticipantMachine>, through: u64) {
+    let raft = &consensus.raft;
+    watchdog(|| async {
+        let applied = consensus.applied_index().unwrap_or(0);
+        (applied >= through).then_some(())
+    })
+    .await;
+    raft.trigger().snapshot().await.unwrap();
+    let snapshot = raft
+        .wait(Some(Duration::from_secs(30)))
+        .metrics(
+            |metrics| metrics.snapshot.is_some_and(|entry| entry.index >= through),
+            "snapshot covers the writes",
+        )
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    raft.trigger().purge_log(snapshot.index).await.unwrap();
+    raft.wait(Some(Duration::from_secs(30)))
+        .metrics(|metrics| metrics.purged == Some(snapshot), "log purged")
+        .await
+        .unwrap();
+}
+
+async fn collection_dump(voter: &Voter, group: Uuid) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let pool = voter.pool.clone();
+    nabedra_rt::task::spawn_blocking(move || {
+        let store = pool.kv_store();
+        let snapshot = store.snapshot();
+        let scope = [&[0x40][..], group.as_bytes()].concat();
+        let generation = snapshot
+            .get(&[scope.as_slice(), b"a"].concat())
+            .unwrap()
+            .unwrap();
+        let start = [scope.as_slice(), b"s", &generation].concat();
+        let end = [scope.as_slice(), b"t"].concat();
+        let mut cursor = snapshot.iter(
+            std::ops::Bound::Included(&start[..]),
+            std::ops::Bound::Excluded(&end[..]),
+            false,
+        );
+        let mut records = Vec::new();
+        cursor.seek(&start);
+        while cursor.valid() {
+            let key = &cursor.key()[start.len()..];
+            records.push((key.to_vec(), cursor.value().unwrap().to_vec()));
+            cursor.next();
+        }
+        cursor.status().unwrap();
+        records
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barriers() {
+    use crate::oltp_runtime::search::collector::{
+        Collected, Sweep, TICK_PAGES, collect_range, visit,
+    };
+
+    let mut rng = test_rng(0x6114);
+    let cluster = Cluster::new().await;
+    let mut model = Model::default();
+    let leader = cluster.leader().await;
+    let follower = (leader + 1) % cluster.voters.len();
+    let mut reader = Reader::new(follower);
+    let start = cluster.barrier_index().await;
+    reader.pos = start;
+
+    for vector in [1.0f32, 2.0] {
+        for key in 1..=3 {
+            let value = serde_json::json!({ "id": key });
+            let bytes = [vector, key as f32]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            cluster.commit(&mut model, key, Some((value, bytes))).await;
+        }
+    }
+
+    let safe = ts(model.acks.last().unwrap().1);
+    let collect = async |voter: usize, safe_ts| {
+        collect_range(
+            &cluster.voters[voter].handle,
+            CollectVersions {
+                authority: cluster.authority,
+                table_id: cluster.table,
+                safe_ts,
+                through: u64::MAX,
+                after: None,
+                vector_after: None,
+                max_rows: 1,
+            },
+            &mut Sweep::default(),
+            &mut { TICK_PAGES },
+        )
+        .await
+    };
+    assert_eq!(collect(follower, safe).await.unwrap(), Collected::default());
+    assert_eq!(
+        collect(leader, safe).await.unwrap(),
+        Collected {
+            proposals: 3,
+            skipped: false,
+            pages: 3,
+            rows: 3,
+            versions: 3,
+            vectors: 3,
+            refused: None,
+        }
+    );
+    let barrier = cluster.barrier_index().await;
+    watchdog(|| async {
+        cluster
+            .voters
+            .iter()
+            .all(|v| v.consensus.applied_index().is_some_and(|at| at >= barrier))
+            .then_some(())
+    })
+    .await;
+
+    let expected = collection_dump(&cluster.voters[leader], cluster.group.group_id).await;
+    assert_eq!(expected.iter().filter(|(key, _)| key[0] == b'v').count(), 3);
+    assert_eq!(expected.iter().filter(|(key, _)| key[0] == b'x').count(), 3);
+    for voter in &cluster.voters {
+        assert_eq!(
+            collection_dump(voter, cluster.group.group_id).await,
+            expected
+        );
+    }
+    let sent = cluster.tail(&reader, follower, start, 8).await;
+    assert!(
+        matches!(sent.reply, TailReply::SnapshotRequired { .. }),
+        "{:?}",
+        sent.reply
+    );
+    assert!(matches!(
+        cluster.deliver(&mut reader, &model, &sent).await,
+        Took::Snapshot
+    ));
+    assert_eq!(reader.seen.snapshot, 1);
+    cluster.caught_up(&mut reader, &mut model, &mut rng).await;
+    cluster.commit(&mut model, 3, None).await;
+    cluster.caught_up(&mut reader, &mut model, &mut rng).await;
+    // Wide native keys cannot fit in the fixed Raft apply reply. The same
+    // sweep has to recover its compact bookmark and still reach that row.
+    let key = Key::Utf8("wide".repeat(18 << 10));
+    for expected in [None, Some(ts(cluster.stamps.next.load(Ordering::SeqCst)))] {
+        let at = ts(cluster.stamps.next.fetch_add(1, Ordering::SeqCst));
+        let shared = &cluster.voters[leader].shared;
+        let json = || {
+            CanonicalJson::from_serializable(
+                shared,
+                &serde_json::json!({"id": 4}),
+                crate::protocol::MAX_BODY_BYTES,
+            )
+            .unwrap()
+        };
+        let commit = DirectCommit {
+            authority: cluster.authority,
+            table_id: cluster.table,
+            schema_epoch: cluster.direct_epoch,
+            routing_epoch: 1,
+            request_id: nabedra_rt::ids::uuid_v4(),
+            digest: digest(4),
+            commit_ts: at,
+            writes: vec![DirectWrite {
+                key: MvccKey::Row {
+                    table_id: cluster.table,
+                    primary_key: key.clone(),
+                },
+                expected_version: expected,
+                value: Some(json()),
+                index: Vec::new(),
+                search: Some(Box::new(RowSearch {
+                    vectors: Vec::new(),
+                    backfill: Vec::new(),
+                })),
+            }],
+            result: json(),
+            applied_unix_ms: at.get(),
+        };
+        let (_, reply) = cluster.until(ParticipantCommand::Direct(commit)).await;
+        assert_eq!(
+            reply,
+            ParticipantReply::Direct(DirectReply::Applied { commit_ts: at })
+        );
+    }
+    let wide_safe = ts(cluster.stamps.next.load(Ordering::SeqCst) - 1);
+    let leader = cluster.leader().await;
+    let stats = collect(leader, wide_safe).await.unwrap();
+    assert_eq!(
+        (
+            stats.proposals,
+            stats.pages,
+            stats.rows,
+            stats.versions,
+            stats.vectors
+        ),
+        (2, 2, 2, 3, 1)
+    );
+    let mut cut = None;
+    let safe_before = cluster.stamps.next.load(Ordering::SeqCst);
+    visit(
+        &cluster.voters[leader].handle,
+        &*cluster.stamps,
+        |authority| {
+            assert_eq!(authority, cluster.authority);
+            Box::pin(async { Ok(u64::MAX) })
+        },
+        &mut cut,
+        &mut Sweep::default(),
+        &mut { TICK_PAGES },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cut, Some((cluster.authority, ts(safe_before))));
+    cluster.commit(&mut model, 2, None).await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs16_collection_preserves_a_worker_one_update_behind_a_sweep() {
+    use crate::oltp_runtime::search::collector::{Sweep, TICK_PAGES, visit};
+
+    let cluster = Cluster::new().await;
+    let mut model = Model::default();
+    let leader = cluster.leader().await;
+    let follower = (leader + 1) % cluster.voters.len();
+    let mut reader = Reader::new(follower);
+    reader.pos = cluster.barrier_index().await;
+    let mut rng = test_rng(0x6129);
+    for value in 1..=3 {
+        let bytes = [value as f32, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        cluster
+            .commit(
+                &mut model,
+                1,
+                Some((serde_json::json!({"id": 1, "value": value}), bytes)),
+            )
+            .await;
+        if value == 1 {
+            cluster.caught_up(&mut reader, &mut model, &mut rng).await;
+        }
+    }
+    let through = cluster.barrier_index().await;
+    cluster.purge(leader, through).await;
+    for voter in &cluster.voters {
+        watchdog(|| async { voter.consensus.applied_index().filter(|at| *at >= through) }).await;
+    }
+    let sweep = || async {
+        let mut cut = None;
+        visit(
+            &cluster.voters[leader].handle,
+            &*cluster.stamps,
+            |_| Box::pin(async { Ok(u64::MAX) }),
+            &mut cut,
+            &mut Sweep::default(),
+            &mut { TICK_PAGES },
+        )
+        .await
+        .unwrap();
+    };
+    sweep().await;
+    let sent = cluster.tail(&reader, follower, reader.pos, 8).await;
+    assert!(
+        matches!(sent.reply, TailReply::Changes { .. }),
+        "{:?}",
+        sent.reply
+    );
+    cluster.caught_up(&mut reader, &mut model, &mut rng).await;
+    assert_eq!(reader.seen.snapshot, 0);
+
+    // Only once the other replicas have purged can the superseded versions go.
+    for voter in 0..cluster.voters.len() {
+        if voter != leader {
+            cluster.purge(voter, through).await;
+        }
+    }
+    sweep().await;
+    let dump = collection_dump(&cluster.voters[leader], cluster.group.group_id).await;
+    assert_eq!(dump.iter().filter(|(key, _)| key[0] == b'v').count(), 1);
+    cluster.commit(&mut model, 2, None).await;
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs16_collection_bounds_vector_bytes_during_concurrent_writes_on_all_voters() {
+    use crate::oltp_runtime::search::collector::{Sweep, TICK_PAGES, visit};
+
+    let cluster = Cluster::new().await;
+    let mut model = Model::default();
+    let leader = cluster.leader().await;
+    let handle = &cluster.voters[leader].handle;
+    let mut sweep = Sweep::default();
+    let row = |at| {
+        let bytes = (at as f32).to_le_bytes().repeat(2);
+        Some((serde_json::json!({"id": 1, "value": at}), bytes))
+    };
+
+    for round in 0..4 {
+        let oldest_pending = cluster.stamps.next.load(Ordering::SeqCst);
+        for key in 0..16 {
+            cluster.commit(&mut model, 1, row(key + 16 * round)).await;
+        }
+        let through = cluster.barrier_index().await;
+        for voter in 0..cluster.voters.len() {
+            cluster.purge(voter, through).await;
+        }
+
+        let raced = cluster.stamps.next.fetch_add(1, Ordering::SeqCst);
+        let (sampled, snapshot_read) = oneshot::channel();
+        let (written, wait_for_write) = oneshot::channel();
+        let gate = Mutex::new(Some((sampled, wait_for_write)));
+        let reader = handle.clone();
+        let gated = (**handle).clone().with_collection_log(move || {
+            let (sampled, wait_for_write) = gate.lock().unwrap().take().unwrap();
+            let reader = reader.clone();
+            Box::pin(async move {
+                let bound = reader.collection_log().await?;
+                sampled.send(()).unwrap();
+                wait_for_write.await.unwrap();
+                Ok(bound)
+            })
+        });
+        let mut remaining = TICK_PAGES;
+        let mut cut = None;
+        let (result, ()) = tokio::join!(
+            visit(
+                &gated,
+                &*cluster.stamps,
+                |_| Box::pin(async { Ok(u64::MAX) }),
+                &mut cut,
+                &mut sweep,
+                &mut remaining,
+            ),
+            async {
+                snapshot_read.await.unwrap();
+                cluster.commit_at(&mut model, 1, row(raced), raced).await;
+                written.send(()).unwrap();
+            }
+        );
+        result.unwrap();
+        assert_eq!(remaining, TICK_PAGES - 1);
+        let barrier = cluster.barrier_index().await;
+        for voter in &cluster.voters {
+            watchdog(|| async { voter.consensus.applied_index().filter(|at| *at >= barrier) })
+                .await;
+        }
+        let expected = collection_dump(&cluster.voters[leader], cluster.group.group_id).await;
+        for voter in &cluster.voters {
+            let dump = collection_dump(voter, cluster.group.group_id).await;
+            assert_eq!(dump, expected);
+            let vector_bytes: usize = dump
+                .iter()
+                .filter(|(key, _)| key[0] == b'x')
+                .map(|(_, value)| value.len())
+                .sum();
+            // One batch and the raced write are retained; preceding batches are reclaimed.
+            assert_eq!(vector_bytes, 17 * 13);
+            let config = dump
+                .iter()
+                .find(|(key, _)| key == b"mvcc/config/v1")
+                .unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&config.1).unwrap();
+            assert_eq!(config["gc_floor"], oldest_pending);
+        }
+    }
+    cluster.shutdown().await;
+}
+
+/// A second Data range on the lead voter's pool, using the same worker budget.
+async fn sibling_collection_range(
+    cluster: &Cluster,
+    leader: usize,
+) -> (
+    Arc<ParticipantHandle>,
+    Arc<RaftConsensus<DataConfig, ParticipantMachine>>,
+    ResidentGroup,
+) {
+    use crate::oltp::mvcc::store::direct::{DirectSchemaChange, DirectSchemaFence};
+
+    let voter = &cluster.voters[leader];
+    let member = voter
+        .consensus
+        .raft
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .membership()
+        .nodes()
+        .find(|&(&node, _)| node == voter.node)
+        .unwrap()
+        .1
+        .clone();
+    let group = GroupIdentity {
+        group_id: nabedra_rt::ids::uuid_v4(),
+        kind: GroupKind::Data {
+            table_id: cluster.table,
+            shard_id: nabedra_rt::ids::uuid_v4(),
+        },
+        ..cluster.group.clone()
+    };
+    let store = voter.pool.group(group.clone()).await.unwrap();
+    let registry = EndpointRegistry::new(voter.shared.clone());
+    let (resident, lease) = registry.reserve_replica(group, voter.node).unwrap();
+    let log = TypedLogStore::<DataConfig>::new(store.clone(), voter.node)
+        .await
+        .unwrap()
+        .with_resident(lease.clone())
+        .unwrap();
+    let machine = ParticipantMachine::new(store).unwrap();
+    let state = HostedState::new(machine.clone(), lease.clone()).unwrap();
+    let network = TypedNetworkFactory::<DataConfig>::new(
+        voter.client.clone(),
+        member.clone(),
+        lease,
+        voter.shared.clone(),
+    )
+    .unwrap();
+    let config = batched_config(openraft::Config::default()).unwrap();
+    let consensus = RaftConsensus::start(config, network, log, state)
+        .await
+        .unwrap();
+    direct_leadership::watch(&consensus);
+    consensus
+        .raft
+        .initialize(BTreeMap::from([(voter.node, member)]))
+        .await
+        .unwrap();
+    let handle = Arc::new(
+        ParticipantHandle::new(machine, consensus.clone()).with_collection_log(
+            collection_log_reader(consensus.clone(), voter.client.clone()),
+        ),
+    );
+    watchdog(|| async { handle.direct_clock().unwrap().leader_token() }).await;
+    handle
+        .fence_initial(
+            nabedra_rt::ids::uuid_v4(),
+            cluster.authority,
+            cluster.catalog_group_id,
+            1,
+            1,
+            full(),
+        )
+        .await
+        .unwrap();
+    let apply = |command| {
+        handle.propose(
+            OwnedCommand::new_owned(command, handle.resources(), ByteClass::Progress).unwrap(),
+        )
+    };
+    let activate = ParticipantCommand::DirectSchema(DirectSchemaFence {
+        authority: cluster.authority,
+        table_id: cluster.table,
+        change: DirectSchemaChange::Activate {
+            lifecycle: cluster.table,
+        },
+    });
+    assert!(matches!(
+        apply(activate).await.unwrap().reply,
+        ParticipantReply::DirectSchema(_)
+    ));
+    let fence = apply(cluster.search_fence()).await.unwrap();
+    assert!(matches!(
+        fence.reply,
+        ParticipantReply::Search(SearchReply::Fenced { .. })
+    ));
+    let row = (serde_json::json!({"id": 1}), vec![0; 8]);
+    let mut expected = None;
+    for _ in 0..2 {
+        let at = cluster.stamps.next.fetch_add(1, Ordering::SeqCst);
+        let reply = apply(cluster.row_command(1, at, expected, Some(&row)))
+            .await
+            .unwrap()
+            .reply;
+        assert_eq!(
+            reply,
+            ParticipantReply::Direct(DirectReply::Applied { commit_ts: ts(at) })
+        );
+        expected = Some(ts(at));
+    }
+    purge_replica(&consensus, consensus.applied_index().unwrap()).await;
+    assert!(Arc::ptr_eq(handle.resources(), &voter.shared));
+    register_replica(&handle);
+    (handle, consensus, resident)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs16_collection_one_voter_down_defers_only_its_range_until_purge() {
+    use crate::oltp_runtime::search::collector::{Sweep, TICK_PAGES, tick, visit};
+
+    let mut cluster = Cluster::new().await;
+    let leader = cluster.leader().await;
+    let follower = (leader + 1) % cluster.voters.len();
+    let down = (leader + 2) % cluster.voters.len();
+    let (healthy, healthy_raft, _resident) = sibling_collection_range(&cluster, leader).await;
+    let handle = cluster.voters[leader].handle.clone();
+    cluster.halt(down).await;
+    let mut model = Model::default();
+    for _ in 0..2 {
+        cluster
+            .commit(
+                &mut model,
+                1,
+                Some((serde_json::json!({"id": 1}), vec![0; 8])),
+            )
+            .await;
+    }
+
+    // Model an unreachable peer whose request stays in flight until cancelled.
+    // Force its range to be visited before the healthy one on this worker.
+    let stalled = Arc::new(
+        (*handle)
+            .clone()
+            .with_collection_log(|| Box::pin(std::future::pending())),
+    );
+    let mut last = Some(healthy.identity().group_id);
+    nabedra_rt::time::timeout(
+        Duration::from_secs(3),
+        tick(
+            vec![stalled, healthy.clone()],
+            &*cluster.stamps,
+            |_| Box::pin(async { Ok(u64::MAX) }),
+            &mut HashMap::new(),
+            &mut last,
+        ),
+    )
+    .await
+    .expect("an unreachable member consumed the worker tick");
+    let versions = async |group| {
+        collection_dump(&cluster.voters[leader], group)
+            .await
+            .iter()
+            .filter(|(key, _)| key[0] == b'x')
+            .count()
+    };
+    assert_eq!(versions(healthy.identity().group_id).await, 1);
+    assert_eq!(versions(cluster.group.group_id).await, 2);
+
+    // Once the missing replica falls below the purge point, the real log
+    // query can use the two online voters. The missing one needs a snapshot.
+    let through = cluster.barrier_index().await;
+    cluster.purge(leader, through).await;
+    cluster.purge(follower, through).await;
+    visit(
+        &handle,
+        &*cluster.stamps,
+        |_| Box::pin(async { Ok(u64::MAX) }),
+        &mut None,
+        &mut Sweep::default(),
+        &mut { TICK_PAGES },
+    )
+    .await
+    .unwrap();
+    assert_eq!(versions(cluster.group.group_id).await, 1);
+    healthy_raft.shutdown().await.unwrap();
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs16_collection_prescans_clean_ranges_and_caps_proposals_per_tick() {
+    use crate::oltp_runtime::search::collector::{Sweep, TICK_PAGES, collect_range};
+
+    let cluster = Cluster::new().await;
+    let mut model = Model::default();
+    let leader = cluster.leader().await;
+    let handle = &cluster.voters[leader].handle;
+    let collect = |safe_ts| CollectVersions {
+        authority: cluster.authority,
+        table_id: cluster.table,
+        safe_ts,
+        through: u64::MAX,
+        after: None,
+        vector_after: None,
+        max_rows: 1,
+    };
+    let mut sweep = Sweep::default();
+    let mut remaining = TICK_PAGES;
+    for key in 1..=i64::from(TICK_PAGES) + 2 {
+        cluster
+            .commit(
+                &mut model,
+                key,
+                Some((serde_json::json!({"id": key}), vec![0; 8])),
+            )
+            .await;
+    }
+    let safe = ts(cluster.stamps.next.load(Ordering::SeqCst) - 1);
+    let before = cluster.barrier_index().await;
+    let idle = collect_range(handle, collect(safe), &mut sweep, &mut remaining)
+        .await
+        .unwrap();
+    assert_eq!(idle.proposals, 0);
+    assert!(idle.skipped);
+    assert_eq!(remaining, TICK_PAGES);
+    assert_eq!(cluster.barrier_index().await, before);
+
+    for key in 1..=i64::from(TICK_PAGES) + 2 {
+        cluster
+            .commit(
+                &mut model,
+                key,
+                Some((serde_json::json!({"id": key}), vec![0; 8])),
+            )
+            .await;
+    }
+    let safe = ts(cluster.stamps.next.load(Ordering::SeqCst) - 1);
+    let before = cluster.barrier_index().await;
+    let first = collect_range(handle, collect(safe), &mut sweep, &mut remaining)
+        .await
+        .unwrap();
+    assert_eq!(first.proposals, u64::from(TICK_PAGES));
+    assert_eq!(first.versions, u64::from(TICK_PAGES));
+    assert_eq!(
+        cluster.barrier_index().await,
+        before + u64::from(TICK_PAGES)
+    );
+    assert_eq!(remaining, 0);
+    let deferred = collect_range(handle, collect(safe), &mut sweep, &mut remaining)
+        .await
+        .unwrap();
+    assert_eq!(deferred.proposals, 0);
+
+    remaining = TICK_PAGES;
+    let resumed = collect_range(handle, collect(safe), &mut sweep, &mut remaining)
+        .await
+        .unwrap();
+    assert_eq!(
+        (resumed.proposals, resumed.versions, resumed.vectors),
+        (2, 2, 2)
+    );
     cluster.shutdown().await;
 }

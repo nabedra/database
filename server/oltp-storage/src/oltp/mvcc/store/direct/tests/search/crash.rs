@@ -232,3 +232,113 @@ async fn vs15_vs16_replay_after_any_crash_leaves_the_state_and_feed_of_no_crash(
     }
     assert!(crashes > 20 && lost > 5, "{crashes} crashes, {lost} lost applied entries");
 }
+
+#[tokio::test]
+async fn vs15_vs16_replay_of_collection_pages_after_a_crash_is_idempotent() {
+    let mut s = S::new().await;
+    let mut log = vec![
+        s.f.first_fence.clone(),
+        s.f.activation(),
+        s.fence_command(1, columns()),
+    ];
+    for (at, expected) in [(10, None), (11, Some(10))] {
+        let writes = (1..=3)
+            .map(|key| {
+                s.write(
+                    key,
+                    expected,
+                    Some(serde_json::json!({"id":key})),
+                    vec![s.set(PLAIN, s.dense(at as u8))],
+                )
+            })
+            .collect();
+        let command = ParticipantCommand::Direct(s.commit(at, writes));
+        s.f.submit(command.clone()).await;
+        log.push(command);
+    }
+    let first_page = log.len();
+    let mut replies = Vec::new();
+    let mut snapshots = vec![s.f.dump().await];
+    for after in [None, Some(Key::Int64(2)), Some(Key::Int64(3))] {
+        let command = ParticipantCommand::CollectVersions(s.collection(11, after, 1));
+        let reply = s.f.submit(command.clone()).await;
+        assert!(matches!(
+            reply,
+            ParticipantReply::VersionsCollected {
+                rows: 1,
+                versions: 1,
+                vectors: 1,
+                ..
+            }
+        ));
+        replies.push(reply);
+        log.push(command);
+        snapshots.push(s.f.dump().await);
+    }
+    let expected = snapshots.last().unwrap();
+    let mut failed = 0;
+    for step in 0..12 {
+        let mut fs = FaultFs::new();
+        let dir =
+            Dir(std::env::temp_dir()
+                .join(format!("search-gc-crash-{}", nabedra_rt::ids::uuid_v4())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        fs.create_dir_all_durable(&dir.0);
+        let mut identity = s.f.pool_identity.clone();
+        identity.worker_id = nabedra_rt::ids::uuid_v4();
+        identity.pool_id = nabedra_rt::ids::uuid_v4();
+        let position = first_page + usize::from(step % 2 == 0);
+        {
+            let shared = shared();
+            let pool = open_on(&dir, &fs, &identity, &shared);
+            let machine =
+                ParticipantMachine::new(pool.group(s.f.group.clone()).await.unwrap()).unwrap();
+            for (index, command) in log[..position].iter().enumerate() {
+                apply(&machine, &shared, index as u64, command)
+                    .await
+                    .unwrap();
+            }
+            if step != 0 {
+                fs.crash_after(step);
+                if apply(&machine, &shared, position as u64, &log[position])
+                    .await
+                    .is_err()
+                {
+                    failed += 1;
+                }
+            }
+        }
+        fs = fs.crash();
+        let shared = shared();
+        let pool = open_on(&dir, &fs, &identity, &shared);
+        let store = pool.group(s.f.group.clone()).await.unwrap();
+        let applied = store
+            .applied_state(BUDGET)
+            .await
+            .unwrap()
+            .unwrap()
+            .position
+            .index as usize;
+        let machine = ParticipantMachine::new(store).unwrap();
+        assert_eq!(
+            dump(&machine).await,
+            snapshots[applied + 1 - first_page],
+            "step {step}: recovered prefix"
+        );
+        // Repeat the last durable entry, then resume the remaining pages.
+        for (index, command) in log.iter().enumerate().skip(applied) {
+            let reply = apply(&machine, &shared, index as u64, command)
+                .await
+                .unwrap();
+            if index >= first_page {
+                assert_eq!(
+                    reply,
+                    replies[index - first_page],
+                    "step {step} page {index}"
+                );
+            }
+        }
+        assert_eq!(&dump(&machine).await, expected, "step {step}");
+    }
+    assert!(failed > 0, "at least one crash interrupted an apply");
+}
