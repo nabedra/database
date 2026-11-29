@@ -219,13 +219,6 @@ impl Ranker {
             deadline: GATEWAY_DEADLINE,
         })
     }
-    #[cfg(test)]
-    pub(crate) fn with_deadline(ports: RankPorts, deadline: Duration) -> Arc<Self> {
-        let mut ranker = Arc::into_inner(Self::new(ports)).expect("unshared");
-        ranker.deadline = deadline;
-        Arc::new(ranker)
-    }
-
     /// Answers one ranked query: its success response, or its error. A ranked
     /// query is a read: whatever a port answered, its error is `not_applied`,
     /// never `outcome_unknown`.

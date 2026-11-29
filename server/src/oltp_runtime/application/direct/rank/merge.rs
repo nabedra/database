@@ -38,7 +38,10 @@ impl Shape {
         // The worker may return enough candidates for the final limit or
         // rerank pool. The gateway still merges each list at self.depth.
         let pool = self.rerank.map_or(0, |(_, pool)| pool);
-        self.depth.max(self.limit).max(pool).min(nabedra_vector::types::MAX_LIMIT)
+        self.depth
+            .max(self.limit)
+            .max(pool)
+            .min(nabedra_vector::types::MAX_LIMIT)
     }
 }
 
@@ -77,13 +80,12 @@ fn malformed() -> Fail {
     Fail::Final(super::unavailable("a search worker sent a malformed answer"))
 }
 
+type RowsByKey<'a> = HashMap<Arc<[u8]>, (&'a RowOut, Option<f32>)>;
+
 /// The answers' rows by key, each with its rerank value, after checking every
 /// candidate against its answer: a row inside the spans the worker covered,
 /// finite scores, at most the worker's requested depth per list.
-fn rows<'a>(
-    answers: &'a [Answer],
-    shape: &Shape,
-) -> Result<HashMap<Arc<[u8]>, (&'a RowOut, Option<f32>)>, Fail> {
+fn rows<'a>(answers: &'a [Answer], shape: &Shape) -> Result<RowsByKey<'a>, Fail> {
     let mut rows = HashMap::new();
     for answer in answers {
         if answer.lists.len() != shape.orders.len()
@@ -153,7 +155,7 @@ pub(crate) fn merge<'a>(answers: &'a [Answer], shape: &Shape) -> Result<Vec<Vec<
 /// Rerank (rows without a rerank value never rank on it), then `limit`.
 fn finish<'a>(
     list: Vec<fusion::Candidate>,
-    rows: &HashMap<Arc<[u8]>, (&'a RowOut, Option<f32>)>,
+    rows: &RowsByKey<'a>,
     shape: &Shape,
 ) -> Vec<Ranked<'a>> {
     let mut out: Vec<(Arc<[u8]>, Ranked<'a>)> = list
