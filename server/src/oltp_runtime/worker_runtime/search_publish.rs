@@ -1,8 +1,15 @@
 use super::*;
 use crate::{
-    oltp::mvcc::planner::{
-        ResolveFuture,
-        search_ddl::{BuildingTable, PublishPort, RangeReadiness, SearchReadiness, publish_tick},
+    oltp::mvcc::{
+        MvccKey,
+        catalog::{NameRecord, OwnedRecord, decode_canonical},
+        planner::{
+            ResolveFuture,
+            search_ddl::{
+                BuildingTable, PublishPort, RangeReadiness, SearchReadiness, publish_tick,
+            },
+        },
+        store::scan::{ScanDomain, ScanPage, ScanRequest},
     },
     oltp_replication::{
         authority::control::{
@@ -13,6 +20,8 @@ use crate::{
     },
 };
 use std::time::Duration;
+
+const TABLES_PER_TICK: u16 = 16;
 
 pub(super) struct ControlReadiness(pub Arc<ControlClient>);
 
@@ -41,12 +50,12 @@ impl SearchReadiness for ControlReadiness {
 struct Publisher {
     runtime: Arc<WorkerRuntime>,
     authority: Authority,
-    tables: Vec<BuildingTable>,
+    table: BuildingTable,
 }
 
 impl PublishPort for Publisher {
     fn building(&self) -> ResolveFuture<'_, Vec<BuildingTable>> {
-        Box::pin(async { Ok(self.tables.clone()) })
+        Box::pin(async { Ok(vec![self.table.clone()]) })
     }
 
     fn readiness(&self, table_id: Uuid) -> ResolveFuture<'_, Vec<RangeReadiness>> {
@@ -63,7 +72,7 @@ impl PublishPort for Publisher {
 }
 
 pub(super) async fn run(runtime: Weak<WorkerRuntime>) {
-    let mut sweep = automatic_split::Sweep::default();
+    let mut after = None;
     loop {
         nabedra_rt::time::sleep(Duration::from_secs(1)).await;
         let Some(runtime) = runtime.upgrade() else {
@@ -78,51 +87,76 @@ pub(super) async fn run(runtime: Weak<WorkerRuntime>) {
         let Ok(authority) = runtime.index_authority(None).await else {
             continue;
         };
-        if let Err(error) = tick(&runtime, authority, &mut sweep).await {
+        if let Err(error) = tick(&runtime, authority, &mut after, TABLES_PER_TICK).await {
             tracing::debug!(code=?error.code, message=%error.message, "search publication interrupted");
         }
     }
 }
 
-async fn tick(
+pub(super) async fn tick(
     runtime: &Arc<WorkerRuntime>,
     authority: Authority,
-    sweep: &mut automatic_split::Sweep,
+    after: &mut Option<MvccKey>,
+    max_items: u16,
 ) -> Result<(), ProtocolError> {
-    let pin = runtime
-        .services
-        .catalog
-        .snapshot(ReadTs::new(u64::MAX).map_err(|_| unknown())?, authority)?;
-    let mut tables = BTreeSet::new();
-    // Read a bounded slice of the durable inventory on each pass, including
-    // after a restart or a change of queue owner.
-    for _ in 0..16 {
-        match sweep.next(runtime).await {
-            Ok(Some(record)) => {
-                if let GroupKind::Data { table_id, .. } = record.identity.kind {
-                    tables.insert(table_id);
-                }
-            }
-            Ok(None) => break,
+    let catalog = &runtime.services.catalog;
+    let pin = catalog.snapshot(ReadTs::new(u64::MAX).map_err(|_| unknown())?, authority)?;
+    // Table names are stable across splits. The next pass resumes by key
+    // against the current Catalog, even when the group inventory changed.
+    let page = catalog
+        .participant()
+        .scan_page(ScanRequest {
+            domain: ScanDomain::CatalogNames,
+            read_ts: pin.read_ts,
+            after: after.clone(),
+            after_owner: None,
+            lower: None,
+            upper: None,
+            max_items,
+            max_bytes: 64 << 10,
+        })
+        .await?;
+    let (records, exhausted) = match page.payload()? {
+        ScanPage::Blocked { txn, manifest } => {
+            return runtime
+                .help_intent(IntentRef {
+                    txn: *txn,
+                    manifest: *manifest,
+                })
+                .await;
+        }
+        ScanPage::Records { records, exhausted } => (records, *exhausted),
+    };
+    for record in records.iter() {
+        // Advance before fetching readiness or fencing. A slow table gets
+        // another attempt after the sweep, and later tables get a turn.
+        *after = Some(record.key.clone());
+        let Some(value) = &record.value else {
+            continue;
+        };
+        let name: OwnedRecord<NameRecord> =
+            decode_canonical(catalog.resources(), value.clone()).await?;
+        let table = match runtime.planner.search_building(&pin, name.table_id).await {
+            Ok(Some(table)) => table,
+            Ok(None) => continue,
             Err(error) => {
-                *sweep = automatic_split::Sweep::default();
-                return Err(error);
+                tracing::debug!(?error, table=%name.table_id, "search Catalog table unavailable");
+                continue;
             }
+        };
+        if let Err(error) = publish_tick(&Publisher {
+            runtime: runtime.clone(),
+            authority,
+            table,
+        })
+        .await
+        {
+            tracing::debug!(code=?error.code, message=%error.message, table=%name.table_id,
+                "search publication interrupted");
         }
     }
-    let mut building = Vec::new();
-    for table in tables {
-        match runtime.planner.search_building(&pin, table).await {
-            Ok(Some(table)) => building.push(table),
-            Ok(None) => {}
-            Err(error) => tracing::debug!(?error, %table, "search Catalog table unavailable"),
-        }
+    if exhausted {
+        *after = None;
     }
-    publish_tick(&Publisher {
-        runtime: runtime.clone(),
-        authority,
-        tables: building,
-    })
-    .await?;
     Ok(())
 }

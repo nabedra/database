@@ -17,6 +17,7 @@ use crate::oltp::{
 };
 use crate::oltp_replication::authority::control::VECTOR_FEATURE;
 
+mod publication;
 mod repair;
 mod wire;
 
