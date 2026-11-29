@@ -148,3 +148,27 @@ fn vs11_role_check_answers_only_for_the_enrolled_identity() {
     directory.install_revocations(vec![identity]);
     assert_eq!(directory.role(&identity), None, "revoked");
 }
+
+
+#[test]
+fn vs11_search_query_receiver_requires_a_live_search_enrollment_for_its_control() {
+    let shared = WorkerSharedResources::new(
+        1, WorkerResources::default(), SharedResourceConfig::default()
+    ).unwrap();
+    let control = group("db", GroupKind::Control);
+    let mut bootstrap = enrollment(1);
+    bootstrap.worker_id = Uuid::from_u128(99);
+    let directory = AppliedPeerDirectory::from_bootstrap(control.clone(), vec![bootstrap.clone()], shared).unwrap();
+    let member = enrollment(1);
+    directory.install(member.clone(), Role::Search(text("db")), 1).unwrap();
+    let from = WorkerIdentity::from(&member);
+    let lane = Purpose::SearchQuery;
+    assert!(directory.verify_target(from, &control, lane).is_ok());
+    assert_eq!(directory.verify(from, &control, lane).unwrap_err().code, ErrorCode::Unauthorized);
+    let mut foreign = control.clone();
+    foreign.database = text("other");
+    assert!(directory.verify_target(from, &foreign, lane).is_err());
+    assert!(directory.verify_target(WorkerIdentity::from(&bootstrap), &control, lane).is_err());
+    directory.install_revocations(vec![from]);
+    assert!(directory.verify_target(from, &control, lane).is_err());
+}

@@ -7,6 +7,7 @@
 //! The `nabedra-db search ...` commands dispatch through [`run`].
 pub mod admin;
 mod closer;
+pub(super) mod connection;
 pub(crate) use closer::{LeaderPorts, LeaderStatus};
 mod embed_leader;
 pub mod embedder;
@@ -30,6 +31,7 @@ pub async fn run(command: SearchCommand) -> Result<(), &'static str> {
         SearchCommand::Embedder(options) => embedder::run(options).await,
         SearchCommand::RetryEmbeddings(options) => embedder::retry(options).await,
         SearchCommand::Status(options) => admin::status(options).await,
+        SearchCommand::Enroll(options) => admin::enroll(options).await,
         SearchCommand::Assign(options) => admin::assign(options).await,
         SearchCommand::Model(options) => admin::model(options).await,
     }

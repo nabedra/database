@@ -18,6 +18,7 @@ use crate::oltp::{
 use crate::oltp_replication::authority::control::VECTOR_FEATURE;
 
 mod repair;
+mod wire;
 
 struct Cleanup(PathBuf);
 impl Drop for Cleanup {

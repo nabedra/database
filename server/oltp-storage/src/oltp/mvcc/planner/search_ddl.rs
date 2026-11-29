@@ -630,6 +630,25 @@ impl NativePlanner {
         }
     }
 
+    /// One candidate for the runtime's bounded publication sweep.
+    pub async fn search_building(
+        &self,
+        pin: &PinnedCatalog,
+        table_id: Uuid,
+    ) -> Result<Option<BuildingTable>, PlanError> {
+        let (_, table) = value(self.catalog.describe(pin, table_id).await?)?;
+        let building: Vec<_> = table.iter().filter_map(|table| table.search.as_ref())
+            .flat_map(|search| &search.columns)
+            .filter(|column| column.state == ColumnLife::Building)
+            .map(|column| column.id)
+            .collect();
+        if building.is_empty() {
+            return Ok(None);
+        }
+        let groups = self.route_groups(pin, table_id).await?;
+        Ok(Some(BuildingTable { table_id, groups, building }))
+    }
+
     /// Every Data group the table routes to at `pin`, with its schema.
     pub(crate) async fn search_groups(
         &self,

@@ -11,8 +11,6 @@
 //! tests fake. This process adds one port of its own, [`Directory`], for what Control does not
 //! offer yet: enrollment, the voters of a group with their zones (Q19) and the table descriptor
 //! (its filter columns).
-// `run` builds the process once J's Control client and directory land; until then only the
-// integration tests start it, through `launch`.
 #![allow(dead_code)]
 mod assign;
 mod barrier;
@@ -20,6 +18,7 @@ mod config;
 mod convert;
 mod endpoint;
 mod feed;
+mod process;
 mod rpc;
 mod serve;
 #[cfg(test)]
@@ -72,12 +71,7 @@ pub struct WorkerOptions {
 }
 
 pub async fn run(options: WorkerOptions) -> Result<(), &'static str> {
-    let text = std::fs::read_to_string(&options.config)
-        .map_err(|_| "cannot read the search worker configuration")?;
-    let _config = Config::parse(&text)?;
-    // The feed, barrier and query lanes are wired (`launch`); the process still needs J's
-    // Control client, its peer directory for the transport and the worker's TLS enrollment.
-    Err("the search worker needs Control's search client (J), which is not built yet")
+    process::run(options).await
 }
 
 /// What a running search worker holds: the worker and the binding of its query lane.

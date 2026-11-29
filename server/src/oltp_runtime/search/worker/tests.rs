@@ -151,6 +151,7 @@ fn routes(columns: &[(u16, &str)]) -> RoutesReply {
         routing_epoch: 1,
     };
     RoutesReply {
+        descriptor: descriptor(),
         schema_epoch: 1,
         routing_epoch: 1,
         shards: vec![shard],
@@ -1906,5 +1907,38 @@ async fn vs01_vs09_three_hundred_ranges_at_one_leader_get_ready_and_close() {
     })
     .await
     .expect("the closed floor advances for all 300 ranges");
+    f.worker.shutdown();
+}
+
+#[tokio::test]
+async fn vs06_search_assignment_retries_when_voters_are_temporarily_unknown() {
+    let f = fx("none");
+    let group = Uuid::from_u128(G);
+    let voters = f.directory.voters.lock().unwrap().remove(&group).unwrap();
+    f.worker.poll().await;
+    assert!(f.worker.range(TABLE, RangeId(G)).is_none());
+    f.directory.voters.lock().unwrap().insert(group, voters);
+    f.worker.poll().await;
+    assert!(f.worker.range(TABLE, RangeId(G)).is_some());
+    f.worker.shutdown();
+}
+
+#[tokio::test]
+async fn vs06_the_first_search_move_syncs_before_an_assignment_is_published() {
+    let f = fx("none");
+    let mut first = assignment(0, 0, None);
+    first.shards[0].replicas.clear();
+    first.next = Some(crate::oltp_replication::search_rpc::SearchMove {
+        shard: 0,
+        add: ME,
+        remove: None,
+        epoch: 1,
+    });
+    f.control.assignments.lock().unwrap().insert(TABLE, first);
+    f.worker.poll().await;
+    assert_eq!(f.worker.range(TABLE, RangeId(G)).unwrap().epoch, 1);
+    f.worker.recv_drop(TABLE, RangeId(G), 1).await;
+    f.worker.poll().await;
+    assert!(f.worker.range(TABLE, RangeId(G)).is_none(), "the dropped move cannot sync again");
     f.worker.shutdown();
 }

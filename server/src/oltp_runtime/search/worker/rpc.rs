@@ -260,6 +260,17 @@ impl SearchClient {
         Ok((frame.answer, section))
     }
 
+    pub(crate) async fn routes(
+        &self,
+        voter: &VoterAddr,
+        request: crate::oltp_replication::search_rpc::RoutesRequest,
+    ) -> Result<crate::oltp_replication::search_rpc::RoutesReply, ProtocolError> {
+        match self.ask(voter, SearchMethod::Routes(request)).await? {
+            (SearchAnswer::Routes(routes), vectors) if vectors.is_empty() => Ok(routes),
+            _ => Err(mismatch()),
+        }
+    }
+
     async fn ask(
         &self,
         voter: &VoterAddr,

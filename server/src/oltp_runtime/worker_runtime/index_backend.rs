@@ -41,6 +41,12 @@ pub(super) fn search_ddl_table(operation: &protocol::Operation) -> Option<Uuid> 
     }
 }
 
+#[derive(Clone, Copy)]
+enum SearchMetadata {
+    Repair,
+    Publish(ColumnId),
+}
+
 impl WorkerRuntime {
     // Reuse the internal Catalog metadata transaction and settlement path
     // used by online indexes. The reserved owner domain gives repair its
@@ -50,12 +56,31 @@ impl WorkerRuntime {
         table_id: Uuid,
         expected: Option<Authority>,
     ) -> Result<(), ProtocolError> {
+        self.search_metadata(table_id, expected, SearchMetadata::Repair).await
+    }
+
+    pub(super) async fn publish_search_column(
+        self: &Arc<Self>,
+        table_id: Uuid,
+        column: ColumnId,
+        authority: Authority,
+    ) -> Result<(), ProtocolError> {
+        self.repair_search_ddl(table_id, Some(authority)).await?;
+        self.search_metadata(table_id, Some(authority), SearchMetadata::Publish(column)).await
+    }
+
+    async fn search_metadata(
+        self: &Arc<Self>,
+        table_id: Uuid,
+        expected: Option<Authority>,
+        action: SearchMetadata,
+    ) -> Result<(), ProtocolError> {
         let authority = self.index_authority(expected).await?;
         let backend = RuntimeIndexes { runtime: self.clone(), authority: Some(authority) };
         let catalog = &self.services.catalog;
         let probe_pin = catalog.snapshot(ReadTs::new(u64::MAX).map_err(|_| unknown())?, authority)?;
         let scope = catalog.participant().identity().group_id;
-        let owner_id = repair_owner(scope, table_id)?;
+        let owner_id = search_metadata_owner(scope, table_id, action)?;
         let gate = self.gate(owner_id)?;
         let _guard = gate.lock().await;
 
@@ -66,7 +91,7 @@ impl WorkerRuntime {
         let mut attempt = self.search_repairs.lock().map_err(|_| unknown())?.get(&owner_id).copied().unwrap_or(1);
         let (mut tries, mut settled) = (0u8, true);
         loop {
-            let (id, digest, maintenance) = search_repair_attempt(authority.run_id, scope, table_id, attempt)?;
+            let (id, digest, maintenance) = search_metadata_attempt(authority.run_id, scope, table_id, attempt, action)?;
             let reservation_digest = metadata_digest(id, digest, maintenance)?;
             if let Some(IdentityLookup::Terminal(terminal)) = self.services.status.lookup_identity(id, Some(reservation_digest)).await? {
                 // rv-j3 N3: finish an attempt that stopped before it released
@@ -87,9 +112,14 @@ impl WorkerRuntime {
                 break;
             }
             tries += 1;
-            match self.planner.search_repair_epoch(&probe_pin, table_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => return Ok(()),
+            let needed = match action {
+                SearchMetadata::Repair => self.planner.search_repair_epoch(&probe_pin, table_id).await.map(|epoch| epoch.is_some()),
+                SearchMetadata::Publish(column) => self.planner.search_building(&probe_pin, table_id).await
+                    .map(|table| table.is_some_and(|table| table.building.contains(&column))),
+            };
+            match needed {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
                 Err(PlanError::Blocked(intent)) => {
                     self.help_intent(intent).await?;
                     continue;
@@ -98,9 +128,15 @@ impl WorkerRuntime {
                 Err(_) => return Err(unknown()),
             }
             let metadata = backend.begin(id, digest, maintenance, Some(id)).await?;
-            let plan = match self.planner.plan_search_repair(
-                &metadata.pin, metadata.txn, metadata.request, table_id, metadata.owner.clone()
-            ).await {
+            let planned = match action {
+                SearchMetadata::Repair => self.planner.plan_search_repair(
+                    &metadata.pin, metadata.txn, metadata.request, table_id, metadata.owner.clone(),
+                ).await,
+                SearchMetadata::Publish(column) => self.planner.plan_search_publish(
+                    &metadata.pin, metadata.txn, metadata.request, table_id, column, metadata.owner.clone(),
+                ).await,
+            };
+            let plan = match planned {
                 Ok(plan) => plan,
                 Err(error) => {
                     let (cause, guards) = match error {
@@ -852,20 +888,25 @@ fn repair_reservation(terminal: &TerminalIdentity) -> Result<(IdentityReservatio
     }
 }
 
-fn repair_owner(scope: Uuid, table_id: Uuid) -> Result<Uuid, ProtocolError> {
-    Ok(repair_uuid(serialized_digest(&(b"search-repair-owner/v1", scope, table_id))?))
+fn search_metadata_owner(scope: Uuid, table_id: Uuid, action: SearchMetadata) -> Result<Uuid, ProtocolError> {
+    let digest = match action {
+        SearchMetadata::Repair => serialized_digest(&(b"search-repair-owner/v1", scope, table_id))?,
+        SearchMetadata::Publish(column) => serialized_digest(&(b"search-publish-owner/v1", scope, table_id, column))?,
+    };
+    Ok(repair_uuid(digest))
 }
 
 /// The `attempt`th (from 1) repair transaction of `table_id` in run `run_id`:
 /// its id, digest and owner. They are fixed, so a stopped attempt resumes on
 /// its id and a later repair finds it.
-fn search_repair_attempt(
+fn search_metadata_attempt(
     run_id: Uuid,
     scope: Uuid,
     table_id: Uuid,
     attempt: u64,
+    action: SearchMetadata,
 ) -> Result<(Uuid, Digest, MaintenanceOwnerRef), ProtocolError> {
-    let owner_id = repair_owner(scope, table_id)?;
+    let owner_id = search_metadata_owner(scope, table_id, action)?;
     let maintenance = MaintenanceOwnerRef {
         catalog_group_id: scope,
         table_id,
@@ -921,7 +962,7 @@ impl WorkerRuntime {
     ) -> Result<Option<bool>, ProtocolError> {
         let authority = self.index_authority(None).await?;
         let scope = self.services.catalog.participant().identity().group_id;
-        let (id, digest, owner) = search_repair_attempt(authority.run_id, scope, table_id, attempt)?;
+        let (id, digest, owner) = search_metadata_attempt(authority.run_id, scope, table_id, attempt, SearchMetadata::Repair)?;
         let lookup = self.services.status.lookup_identity(id, Some(metadata_digest(id, digest, owner)?)).await?;
         let Some(IdentityLookup::Terminal(terminal)) = lookup else {
             return Ok(None);

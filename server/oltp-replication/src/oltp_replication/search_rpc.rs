@@ -48,7 +48,7 @@ mod barrier;
 pub use barrier::MAX_RANGES as MAX_LEADER_RANGES;
 mod embed;
 mod feed;
-mod routes;
+pub(crate) mod routes;
 #[cfg(test)]
 mod tests;
 
@@ -549,6 +549,7 @@ pub type PublishedColumn = CatalogSearchColumn;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutesReply {
+    pub descriptor: crate::protocol::TableDescriptor,
     pub schema_epoch: u64,
     pub routing_epoch: u64,
     pub shards: Vec<ShardRoute>,
@@ -1022,13 +1023,13 @@ pub trait LocalReplicas: Send + Sync + 'static {
 
 /// The endpoint of one search lane of one group. Preflight checks, in order:
 /// the session, the prologue (version 1), the lane and the role; then the
-/// owner's handler plans the sections. Nothing is served yet: every owner's
-/// handler answers `UnsupportedOperation`.
+/// owner's handler plans the sections.
 pub struct SearchRpcEndpoint {
     purpose: Purpose,
     group: GroupIdentity,
     roles: Arc<dyn RoleCheck>,
     feed: Option<FeedState>,
+    catalog: Option<Arc<routes::CatalogSlot>>,
 }
 
 struct FeedState {
@@ -1044,6 +1045,7 @@ impl SearchRpcEndpoint {
             group,
             roles,
             feed: None,
+            catalog: None,
         })
     }
     /// An endpoint whose handlers serve from this worker's replicas.
@@ -1059,6 +1061,7 @@ impl SearchRpcEndpoint {
             group,
             roles,
             feed: Some(FeedState { local, images }),
+            catalog: None,
         })
     }
     pub fn group(&self) -> &GroupIdentity {
@@ -1175,8 +1178,18 @@ pub fn feed_endpoint(
     SearchRpcEndpoint::serving(Purpose::SearchFeed, group, roles, local, images)
 }
 /// The SearchFeed endpoint of a Catalog group (J: `Routes`).
-pub fn routes_endpoint(group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<SearchRpcEndpoint> {
-    SearchRpcEndpoint::new(Purpose::SearchFeed, group, roles)
+pub(crate) fn routes_endpoint(
+    group: GroupIdentity,
+    roles: Arc<dyn RoleCheck>,
+    catalog: Arc<routes::CatalogSlot>,
+) -> Arc<SearchRpcEndpoint> {
+    Arc::new(SearchRpcEndpoint {
+        purpose: Purpose::SearchFeed,
+        group,
+        roles,
+        feed: None,
+        catalog: Some(catalog),
+    })
 }
 /// The SearchEmbed endpoint of a Data group (K).
 pub fn embed_endpoint(group: GroupIdentity, roles: Arc<dyn RoleCheck>) -> Arc<SearchRpcEndpoint> {

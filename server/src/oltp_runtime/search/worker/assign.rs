@@ -80,9 +80,11 @@ impl Worker {
         let mut stopped = self.stopped.subscribe();
         nabedra_rt::task::spawn(async move {
             let run = async move {
-                while me.enroll().await.is_err() {
+                while let Err(error) = me.enroll().await {
+                    tracing::debug!(code=?error.code, message=%error.message, "search enrollment retry");
                     nabedra_rt::time::sleep(me.config.poll).await;
                 }
+                tracing::debug!(worker=%me.config.worker_id, "search worker enrolled");
                 let mut last_checkpoint = nabedra_rt::time::now();
                 loop {
                     me.poll().await;
@@ -104,8 +106,9 @@ impl Worker {
     pub(crate) async fn poll(self: &Arc<Self>) {
         let mut reconciled = Vec::new();
         for &table in &self.config.tables {
-            if self.poll_table(table).await.is_ok() {
-                reconciled.push(table);
+            match self.poll_table(table).await {
+                Ok(()) => reconciled.push(table),
+                Err(error) => tracing::debug!(%table, code=?error.code, message=%error.message, "search assignment poll interrupted"),
             }
         }
         self.send_interest().await;
@@ -168,6 +171,8 @@ impl Worker {
             let page = self.ports.control.routes(request.clone()).await?;
             if (page.schema_epoch, page.routing_epoch)
                 != (routes.schema_epoch, routes.routing_epoch)
+                || page.columns != routes.columns
+                || page.descriptor != routes.descriptor
             {
                 return Err(changed());
             }
@@ -190,15 +195,17 @@ impl Worker {
         let me = self.config.worker_id;
         let dropped = self.tables().get(&table).map_or(0, |t| t.dropped);
         let mut wanted: BTreeMap<RangeId, Wanted> = BTreeMap::new();
-        if let Some(a) = assignment.filter(|a| a.epoch > dropped) {
-            let moving = a.next.filter(|m| m.add == me);
+        if let Some(a) = assignment {
+            // An initial move has a pending epoch even when the table has
+            // never had a published assignment (epoch zero).
+            let moving = a.next.filter(|m| m.add == me && m.epoch > dropped);
             for (i, shard) in a.shards.iter().enumerate() {
                 let replica = shard.replicas.iter().find(|r| r.worker_id == me);
                 let adding = moving.filter(|m| m.shard as usize == i);
                 let (epoch, draining) = match (replica, adding) {
-                    (Some(r), _) => (a.epoch.max(r.since_epoch), r.draining),
+                    (Some(r), _) if a.epoch > dropped => (a.epoch.max(r.since_epoch), r.draining),
                     (None, Some(m)) => (m.epoch, None),
-                    (None, None) => continue,
+                    _ => continue,
                 };
                 let shard_index = i as u32; // Control bounds an assignment to 1024 shards.
                 for route in &routes.shards {
@@ -266,6 +273,12 @@ impl Worker {
                 continue;
             }
             let voters = self.voters(&w.group).await;
+            if voters.is_empty() {
+                return Err(refused(
+                    crate::protocol::ErrorCode::StorageUnavailable,
+                    "search range has no enrolled voters",
+                ));
+            }
             let tag = (w.group.group_format_version, w.routing_epoch);
             let recovered = self
                 .on_core(table, Class::Maintenance, move |t| {
@@ -304,6 +317,7 @@ impl Worker {
             if let Some(t) = self.tables().get_mut(&table) {
                 t.ranges.insert(id, info);
             }
+            tracing::debug!(%table, ?id, ?phase, "search worker following range");
             self.follow(table, id, rx);
         }
         Ok(())
@@ -524,7 +538,10 @@ impl Worker {
 
             let mut retry = false;
             for page in &pages {
-                retry |= self.ports.control.report(page.clone()).await.is_err();
+                if let Err(error) = self.ports.control.report(page.clone()).await {
+                    tracing::debug!(%table, code=?error.code, message=%error.message, "search readiness report retry");
+                    retry = true;
+                }
             }
             if retry {
                 failed.insert((shard, epoch), pages);
