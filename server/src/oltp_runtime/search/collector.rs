@@ -19,6 +19,7 @@ use crate::{
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
 use std::{
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -28,7 +29,11 @@ use std::{
 
 const INTERVAL: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const TICK_PAGES: u16 = 16;
+const PRESCAN_PAGES: usize = 32;
 
+static PROPOSALS: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_RANGES: AtomicU64 = AtomicU64::new(0);
 static PAGES: AtomicU64 = AtomicU64::new(0);
 static ROWS: AtomicU64 = AtomicU64::new(0);
 static VERSIONS: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +43,8 @@ static INTERRUPTED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn stats() -> serde_json::Value {
     serde_json::json!({
+        "proposals": PROPOSALS.load(Relaxed),
+        "skipped_ranges": SKIPPED_RANGES.load(Relaxed),
         "pages": PAGES.load(Relaxed),
         "rows": ROWS.load(Relaxed),
         "versions": VERSIONS.load(Relaxed),
@@ -72,18 +79,43 @@ pub(super) fn spawn(
         let mut ticks = nabedra_rt::time::interval(INTERVAL);
         ticks.set_missed_tick_behavior(nabedra_rt::time::MissedTickBehavior::Delay);
         ticks.tick().await;
+        let mut sweeps = HashMap::new();
+        let mut last = None;
         loop {
             ticks.tick().await;
             let Some(shared) = shared.upgrade() else {
                 return;
             };
             let mut cut = None;
-            for handle in registered_replicas(&shared) {
+            let mut remaining = TICK_PAGES;
+            let mut replicas = registered_replicas(&shared);
+            replicas.retain(|handle| {
+                handle
+                    .direct_clock()
+                    .is_ok_and(|clock| clock.leader_token().is_some())
+            });
+            replicas.sort_unstable_by_key(|handle| handle.identity().group_id);
+            sweeps.retain(|id, sweep: &mut Sweep| {
+                sweep.next.is_some()
+                    && replicas
+                        .binary_search_by_key(id, |handle| handle.identity().group_id)
+                        .is_ok()
+            });
+            let next = replicas.partition_point(|handle| Some(handle.identity().group_id) <= last);
+            replicas.rotate_left(next);
+            for handle in replicas {
+                if remaining == 0 {
+                    break;
+                }
+                let group = handle.identity().group_id;
+                last = Some(group);
                 if let Err(error) = visit(
                     &handle,
                     &*timestamps,
                     |authority| retention.advance_floor(authority, None),
                     &mut cut,
+                    sweeps.entry(group).or_default(),
+                    &mut remaining,
                 )
                 .await
                 {
@@ -106,6 +138,8 @@ pub(super) async fn visit<'a>(
     timestamps: &dyn DirectTimestampSource,
     advance_floor: impl FnOnce(Authority) -> ConsensusFuture<'a, u64>,
     cut: &mut Option<(Authority, ReadTs)>,
+    sweep: &mut Sweep,
+    remaining: &mut u16,
 ) -> Result<(), ProtocolError> {
     let clock = handle.direct_clock()?;
     let Some(token) = clock.leader_token() else {
@@ -115,6 +149,7 @@ pub(super) async fn visit<'a>(
         .await
         .map_err(|_| unavailable("version collection config read timed out"))??;
     let Some(authority) = authority else {
+        *sweep = Sweep::default();
         return Ok(());
     };
     let safe_ts = match *cut {
@@ -137,13 +172,27 @@ pub(super) async fn visit<'a>(
         .map_err(|_| unavailable("version collection log read timed out"))??;
     if clock.leader_token() == Some(token) {
         let safe_ts = log.oldest.map_or(safe_ts, |at| safe_ts.min(at));
-        collect_range(handle, authority, safe_ts, log.through, COLLECT_ROWS).await?;
+        let GroupKind::Data { table_id, .. } = handle.identity().kind else {
+            return Err(unavailable("version collection requires a Data group"));
+        };
+        let command = CollectVersions {
+            authority,
+            table_id,
+            safe_ts,
+            through: log.through,
+            after: None,
+            vector_after: None,
+            max_rows: COLLECT_ROWS,
+        };
+        collect_range(handle, command, sweep, remaining).await?;
     }
     Ok(())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Collected {
+    pub(super) proposals: u64,
+    pub(super) skipped: bool,
     pub(super) pages: u64,
     pub(super) rows: u64,
     pub(super) versions: u64,
@@ -151,45 +200,71 @@ pub(super) struct Collected {
     pub(super) refused: Option<Fault>,
 }
 
-/// One sweep. A new leader starts with no continuation, and every page
-/// commits its floor and deletes together.
+#[derive(Default)]
+pub(super) struct Sweep {
+    next: Option<OwnedCommand<ParticipantCommand>>,
+}
+
+/// A slice of one range's sweep. Preserve a bounded, charged continuation at
+/// the end of the tick and recheck the range's cut before the next slice.
 pub(super) async fn collect_range(
     handle: &ParticipantHandle,
-    authority: Authority,
-    safe_ts: ReadTs,
-    through: u64,
-    max_rows: u16,
+    mut start: CollectVersions,
+    sweep: &mut Sweep,
+    remaining: &mut u16,
 ) -> Result<Collected, ProtocolError> {
-    let GroupKind::Data { table_id, .. } = handle.identity().kind else {
-        return Err(unavailable("version collection requires a Data group"));
-    };
     let group = handle.identity().group_id;
     let clock = handle.direct_clock()?;
     let mut stats = Collected::default();
     let Some(token) = clock.leader_token() else {
         return Ok(stats);
     };
-    let collect = CollectVersions {
-        authority,
-        table_id,
-        safe_ts,
-        through,
-        after: None,
-        vector_after: None,
-        max_rows,
-    };
-    let mut command = OwnedCommand::new_owned(
-        ParticipantCommand::CollectVersions(collect),
+    if *remaining == 0 {
+        return Ok(stats);
+    }
+    if let Some(saved) = &sweep.next
+        && let ParticipantCommand::CollectVersions(saved) = saved.payload()?
+        && saved.authority == start.authority
+    {
+        start.after.clone_from(&saved.after);
+        if saved.safe_ts <= start.safe_ts {
+            start.safe_ts = saved.safe_ts;
+            start.vector_after = saved.vector_after;
+        }
+    }
+    let safe_ts = start.safe_ts;
+    sweep.next = Some(OwnedCommand::new_owned(
+        ParticipantCommand::CollectVersions(start),
         handle.resources(),
-        ByteClass::Progress,
-    )?;
-    loop {
-        if clock.leader_token() != Some(token) {
+        ByteClass::Data,
+    )?);
+    for _ in 0..PRESCAN_PAGES {
+        if *remaining == 0 || clock.leader_token() != Some(token) {
             break;
         }
+        let Some(command) = sweep.next.clone() else {
+            break;
+        };
         let ParticipantCommand::CollectVersions(collect) = command.payload()? else {
             return Err(unavailable("invalid collection continuation"));
         };
+        let probe = nabedra_rt::time::timeout(TIMEOUT, handle.probe_collection(collect.clone()))
+            .await
+            .map_err(|_| unavailable("version collection prescan timed out"))??;
+        if !probe.eligible {
+            sweep.next = probe.next;
+            if sweep.next.is_none() && stats.proposals == 0 {
+                stats.skipped = true;
+                SKIPPED_RANGES.fetch_add(1, Relaxed);
+            }
+            continue;
+        }
+        if clock.leader_token() != Some(token) {
+            break;
+        }
+        *remaining -= 1;
+        stats.proposals += 1;
+        PROPOSALS.fetch_add(1, Relaxed);
         let reply = {
             let _timer = nabedra_resources::perf_stage!("search.gc.apply_page").timer();
             nabedra_rt::time::timeout(TIMEOUT, handle.propose(command.clone()))
@@ -215,7 +290,7 @@ pub(super) async fn collect_range(
                         OwnedCommand::new_owned(
                             ParticipantCommand::CollectVersions(next),
                             handle.resources(),
-                            ByteClass::Progress,
+                            ByteClass::Data,
                         )
                     })
                     .transpose()?;
@@ -254,10 +329,7 @@ pub(super) async fn collect_range(
         stats.versions = stats.versions.saturating_add(versions);
         stats.vectors = stats.vectors.saturating_add(vectors);
         tracing::trace!(%group, safe_ts = safe_ts.get(), rows, versions, vectors, "search collection page");
-        let Some(next) = next else {
-            break;
-        };
-        command = next;
+        sweep.next = next;
     }
     tracing::debug!(
         %group, safe_ts = safe_ts.get(), pages = stats.pages, rows = stats.rows,

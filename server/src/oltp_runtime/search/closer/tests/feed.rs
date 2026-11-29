@@ -20,7 +20,10 @@
 use super::*;
 use crate::{
     oltp::mvcc::{
-        store::direct::{DirectCommit, DirectReply, DirectWrite},
+        store::{
+            direct::{DirectCommit, DirectReply, DirectWrite},
+            search::CollectVersions,
+        },
         vector::{RowSearch, VectorChange, VectorValue},
     },
     oltp_replication::search_rpc::{
@@ -841,7 +844,7 @@ async fn collection_dump(voter: &Voter, group: Uuid) -> Vec<(Vec<u8>, Vec<u8>)> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barriers() {
-    use crate::oltp_runtime::search::collector::{Collected, collect_range, visit};
+    use crate::oltp_runtime::search::collector::{Collected, Sweep, TICK_PAGES, collect_range, visit};
 
     let mut rng = test_rng(0x6114);
     let cluster = Cluster::new().await;
@@ -864,12 +867,28 @@ async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barrie
     }
 
     let safe = ts(model.acks.last().unwrap().1);
-    let collect =
-        |voter: usize| collect_range(&cluster.voters[voter].handle, cluster.authority, safe, u64::MAX, 1);
-    assert_eq!(collect(follower).await.unwrap(), Collected::default());
+    let collect = async |voter: usize, safe_ts| {
+        collect_range(
+            &cluster.voters[voter].handle,
+            CollectVersions {
+                authority: cluster.authority,
+                table_id: cluster.table,
+                safe_ts,
+                through: u64::MAX,
+                after: None,
+                vector_after: None,
+                max_rows: 1,
+            },
+            &mut Sweep::default(),
+            &mut { TICK_PAGES },
+        ).await
+    };
+    assert_eq!(collect(follower, safe).await.unwrap(), Collected::default());
     assert_eq!(
-        collect(leader).await.unwrap(),
+        collect(leader, safe).await.unwrap(),
         Collected {
+            proposals: 3,
+            skipped: false,
             pages: 3,
             rows: 3,
             versions: 3,
@@ -956,18 +975,10 @@ async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barrie
     }
     let wide_safe = ts(cluster.stamps.next.load(Ordering::SeqCst) - 1);
     let leader = cluster.leader().await;
-    let stats = collect_range(
-        &cluster.voters[leader].handle,
-        cluster.authority,
-        wide_safe,
-        u64::MAX,
-        1,
-    )
-    .await
-    .unwrap();
+    let stats = collect(leader, wide_safe).await.unwrap();
     assert_eq!(
-        (stats.pages, stats.rows, stats.versions, stats.vectors),
-        (4, 4, 2, 1)
+        (stats.proposals, stats.pages, stats.rows, stats.versions, stats.vectors),
+        (2, 2, 2, 2, 1)
     );
     let mut cut = None;
     let safe_before = cluster.stamps.next.load(Ordering::SeqCst);
@@ -979,6 +990,8 @@ async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barrie
             Box::pin(async { Ok(u64::MAX) })
         },
         &mut cut,
+        &mut Sweep::default(),
+        &mut { TICK_PAGES },
     )
     .await
     .unwrap();
@@ -989,7 +1002,7 @@ async fn vs16_collection_applies_identical_pages_and_the_feed_recovers_at_barrie
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vs16_collection_preserves_a_worker_one_update_behind_a_sweep() {
-    use crate::oltp_runtime::search::collector::visit;
+    use crate::oltp_runtime::search::collector::{Sweep, TICK_PAGES, visit};
 
     let cluster = Cluster::new().await;
     let mut model = Model::default();
@@ -1015,7 +1028,8 @@ async fn vs16_collection_preserves_a_worker_one_update_behind_a_sweep() {
     let sweep = || async {
         let mut cut = None;
         visit(&cluster.voters[leader].handle, &*cluster.stamps,
-            |_| Box::pin(async { Ok(u64::MAX) }), &mut cut).await.unwrap();
+            |_| Box::pin(async { Ok(u64::MAX) }), &mut cut,
+            &mut Sweep::default(), &mut { TICK_PAGES }).await.unwrap();
     };
     sweep().await;
     let sent = cluster.tail(&reader, follower, reader.pos, 8).await;
@@ -1033,5 +1047,55 @@ async fn vs16_collection_preserves_a_worker_one_update_behind_a_sweep() {
     let dump = collection_dump(&cluster.voters[leader], cluster.group.group_id).await;
     assert_eq!(dump.iter().filter(|(key, _)| key[0] == b'v').count(), 1);
     cluster.commit(&mut model, 2, None).await;
+    cluster.shutdown().await;
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs16_collection_prescans_clean_ranges_and_caps_proposals_per_tick() {
+    use crate::oltp_runtime::search::collector::{Sweep, TICK_PAGES, collect_range};
+
+    let cluster = Cluster::new().await;
+    let mut model = Model::default();
+    let leader = cluster.leader().await;
+    let handle = &cluster.voters[leader].handle;
+    let collect = |safe_ts| CollectVersions {
+        authority: cluster.authority,
+        table_id: cluster.table,
+        safe_ts,
+        through: u64::MAX,
+        after: None,
+        vector_after: None,
+        max_rows: 1,
+    };
+    let mut sweep = Sweep::default();
+    let mut remaining = TICK_PAGES;
+    for key in 1..=i64::from(TICK_PAGES) + 2 {
+        cluster.commit(&mut model, key, Some((serde_json::json!({"id": key}), vec![0; 8]))).await;
+    }
+    let safe = ts(cluster.stamps.next.load(Ordering::SeqCst) - 1);
+    let before = cluster.barrier_index().await;
+    let idle = collect_range(handle, collect(safe), &mut sweep, &mut remaining).await.unwrap();
+    assert_eq!(idle.proposals, 0);
+    assert!(idle.skipped);
+    assert_eq!(remaining, TICK_PAGES);
+    assert_eq!(cluster.barrier_index().await, before);
+
+    for key in 1..=i64::from(TICK_PAGES) + 2 {
+        cluster.commit(&mut model, key, Some((serde_json::json!({"id": key}), vec![0; 8]))).await;
+    }
+    let safe = ts(cluster.stamps.next.load(Ordering::SeqCst) - 1);
+    let before = cluster.barrier_index().await;
+    let first = collect_range(handle, collect(safe), &mut sweep, &mut remaining).await.unwrap();
+    assert_eq!(first.proposals, u64::from(TICK_PAGES));
+    assert_eq!(first.versions, u64::from(TICK_PAGES));
+    assert_eq!(cluster.barrier_index().await, before + u64::from(TICK_PAGES));
+    assert_eq!(remaining, 0);
+    let deferred = collect_range(handle, collect(safe), &mut sweep, &mut remaining).await.unwrap();
+    assert_eq!(deferred.proposals, 0);
+
+    remaining = TICK_PAGES;
+    let resumed = collect_range(handle, collect(safe), &mut sweep, &mut remaining).await.unwrap();
+    assert_eq!((resumed.proposals, resumed.versions, resumed.vectors), (2, 2, 2));
     cluster.shutdown().await;
 }

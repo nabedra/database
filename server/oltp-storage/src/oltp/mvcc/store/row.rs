@@ -713,7 +713,6 @@ impl CollectionPage {
         true
     }
 
-    #[cfg(test)]
     pub(super) fn has_deletes(&self) -> bool {
         !self.deletes.is_empty()
     }

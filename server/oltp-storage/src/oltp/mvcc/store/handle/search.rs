@@ -120,6 +120,23 @@ impl OwnedPayload for CollectionContinuation {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CollectionProbe {
+    pub eligible: bool,
+    pub next: Option<OwnedCommand<ParticipantCommand>>,
+}
+impl OwnedPayload for CollectionProbe {
+    fn heap_bytes(&self) -> Result<usize, ProtocolError> {
+        Ok(0)
+    }
+    fn attach_fields(&self, _: Arc<crate::oltp::pool::ScratchLease>) -> Result<(), ProtocolError> {
+        Ok(())
+    }
+    fn fields_attached(&self) -> bool {
+        true
+    }
+}
+
 impl ParticipantHandle {
     /// The barrier of one range (plan section 4 step 3). `columns` are the
     /// query's vector and text incarnations. Answers only on a local replica
@@ -282,6 +299,54 @@ impl ParticipantHandle {
             })
             .await?;
         serde_json::from_slice(raw.as_slice()).map_err(|_| recovery_unknown())
+    }
+
+    /// Plans the next bounded collection page against the leader's current
+    /// native snapshot. An empty page returns the first row still to check.
+    pub async fn probe_collection(
+        &self,
+        mut command: schema::CollectVersions,
+    ) -> Result<CollectionProbe, ProtocolError> {
+        use crate::oltp::pool::ByteClass;
+
+        if self.remote.is_some()
+            || !(1..=schema::COLLECT_ROWS).contains(&command.max_rows)
+            || !matches!(self.identity.kind, GroupKind::Data { table_id, .. } if table_id == command.table_id)
+        {
+            return Err(invalid());
+        }
+        let store = &self.local_machine().store;
+        let owner = Arc::new(
+            self.resources
+                .reserve_scratch_wait(ByteClass::Data, crate::protocol::MAX_BODY_BYTES + 4096, 0)
+                .await?,
+        );
+        let probe = store.read_owned(
+            TransactionBudget {
+                scratch_bytes: APPLY.scratch_bytes,
+                batch_bytes: 0,
+                output_bytes: 0,
+            },
+            owner,
+            move |view, owner| {
+                let page = row::scan_collection(view, &command)?;
+                let eligible = page.has_deletes();
+                let next = if eligible {
+                    None
+                } else {
+                    page.next.map(|key| {
+                        command.after = Some(key);
+                        command.vector_after = page.vector_after;
+                        OwnedCommand::new_with_owner(
+                            ParticipantCommand::CollectVersions(command),
+                            owner.clone(),
+                        )
+                    }).transpose()?
+                };
+                OwnedCommand::new_with_owner(CollectionProbe { eligible, next }, owner)
+            },
+        ).await?;
+        Ok(probe.payload()?.clone())
     }
 
     /// Re-reads a wide continuation that would exceed the fixed apply reply
