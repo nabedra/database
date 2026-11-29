@@ -589,7 +589,8 @@ pub struct QueryRequest {
     pub rerank_candidates: u32,
     /// Columns to return; empty = key only.
     pub select: Vec<Text<128>>,
-    /// Per ranking: table-wide BM25 counts (None for non-text).
+    /// Table-wide BM25 counts in ranking order (None for non-text), followed
+    /// by one more entry for a Match rerank.
     pub stats: Vec<Option<TextStats>>,
     pub budget: QueryBudget,
     pub class: QueryClass,

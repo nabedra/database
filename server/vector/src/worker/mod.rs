@@ -1358,9 +1358,29 @@ impl TableIndex {
             lists.push(list);
         }
         if let Some(rerank) = &q.rerank {
-            let scores: Vec<Option<f32>> = (rows.iter())
-                .map(|h| self.score_row(rerank, &h.row, &mut meter))
-                .collect::<Result<_>>()?;
+            let scores: Vec<Option<f32>> = match (rerank.op, &rerank.probe) {
+                (RankOp::Match, Probe::Text(text)) => {
+                    let Some((_, Column::Impact(index))) = self.columns.get(&rerank.column) else {
+                        return Err(Error::InvalidQuery("the rerank does not fit the column"));
+                    };
+                    let Some(ColumnPin::Impact(pin)) = pin.0.columns.get(&rerank.column) else {
+                        return Err(Error::Internal("the column is not pinned"));
+                    };
+                    let stats = rerank
+                        .stats
+                        .as_ref()
+                        .ok_or(Error::InvalidQuery("match rerank requires table-wide counts"))?;
+                    let prepared = index.prepare_text(pin, text, Some(stats))?;
+                    rows.iter()
+                        .map(|h| {
+                            index.score_match(pin, &prepared, (h.range, &h.key, h.at), &mut meter)
+                        })
+                        .collect::<Result<_>>()?
+                }
+                _ => rows.iter()
+                    .map(|h| self.score_row(rerank, &h.row, &mut meter))
+                    .collect::<Result<_>>()?,
+            };
             for s in lists.iter_mut().flatten() {
                 s.rerank = scores[s.row];
             }

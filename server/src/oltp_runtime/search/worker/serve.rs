@@ -21,7 +21,7 @@ use crate::{
         },
         types::{AppliedPosition, ColumnId, CommitTs, GroupIdentity},
     },
-    protocol::{ErrorCode, Outcome, ProtocolError},
+    protocol::{ErrorCode, Outcome, ProtocolError, RankOp},
 };
 use bytes::Bytes;
 use nabedra_resources::memory::{ByteReservation, CountingWriter};
@@ -289,12 +289,13 @@ impl Worker {
         vectors: &[u8],
         deadline: Instant,
     ) -> Result<(QueryReply, Bytes), ProtocolError> {
+        let text_rerank = req.rerank.as_ref().is_some_and(|r| r.op == RankOp::Match);
         if req.ranges.len() > MAX_RANGES
             || req.rankings.is_empty()
             || req.rankings.len() > MAX_RANKINGS
             || !(1..=MAX_LIMIT as u32).contains(&req.limit)
             || req.select.len() > MAX_SELECT
-            || req.stats.len() > req.rankings.len()
+            || req.stats.len() > req.rankings.len() + usize::from(text_rerank)
             || !(0.0..=1.0).contains(&req.recall)
         {
             return Err(invalid("query out of bounds"));
@@ -544,14 +545,17 @@ impl Worker {
         req: &QueryRequest,
         vectors: &[u8],
     ) -> Result<(TableQuery, Vec<ColumnId>), Invalid> {
-        let ranking = |i: Option<usize>,
+        let ranking = |i: usize,
                        r: &crate::oltp_replication::search_rpc::WorkerRanking|
          -> Result<Ranking, Invalid> {
             let column = self
                 .column(&t.layout, &t.names, r.column)
                 .ok_or(Invalid("the column is not served here"))?;
-            let stats = i
-                .and_then(|i| req.stats.get(i).cloned().flatten())
+            let stats = req
+                .stats
+                .get(i)
+                .cloned()
+                .flatten()
                 .map(|s| impact::Stats {
                     docs: s.docs,
                     words: s.words,
@@ -565,9 +569,13 @@ impl Worker {
             })
         };
         let rankings = (req.rankings.iter().enumerate())
-            .map(|(i, r)| ranking(Some(i), r))
+            .map(|(i, r)| ranking(i, r))
             .collect::<Result<Vec<_>, _>>()?;
-        let rerank = req.rerank.as_ref().map(|r| ranking(None, r)).transpose()?;
+        let rerank = req
+            .rerank
+            .as_ref()
+            .map(|r| ranking(req.rankings.len(), r))
+            .transpose()?;
         let filter = req
             .filter
             .as_ref()

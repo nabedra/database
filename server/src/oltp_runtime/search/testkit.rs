@@ -277,7 +277,11 @@ impl FeedClient for FakeFeed {
         req: SnapshotOpen,
     ) -> SearchFuture<'a, SnapshotOpenReply> {
         Box::pin(async move {
-            self.opens.lock().unwrap().push(voter.node_id);
+            let cursor = {
+                let mut opens = self.opens.lock().unwrap();
+                opens.push(voter.node_id);
+                Uuid::from_u128(opens.len() as u128)
+            };
             self.fail(voter)?;
             let groups = self.groups.lock().unwrap();
             let Some(g) = groups.get(&req.group.group_id) else {
@@ -303,7 +307,6 @@ impl FeedClient for FakeFeed {
                     }
                 }
             }
-            let cursor = Uuid::from_u128(self.opens.lock().unwrap().len() as u128);
             let rows = rows
                 .into_iter()
                 .map(|(k, (ts, j, v))| (k, ts, j, v))

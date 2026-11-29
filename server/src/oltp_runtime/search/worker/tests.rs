@@ -281,19 +281,25 @@ impl Fx {
             .insert(Uuid::from_u128(G), at);
     }
     fn phase(&self) -> Option<Phase> {
+        self.phase_of(G)
+    }
+    fn phase_of(&self, group_id: u128) -> Option<Phase> {
         self.worker
-            .range(TABLE, convert::range_id(&group(G)))
+            .range(TABLE, convert::range_id(&group(group_id)))
             .map(|r| r.phase)
     }
     async fn until(&self, phase: Phase) {
+        self.until_group(G, phase).await;
+    }
+    async fn until_group(&self, group_id: u128, phase: Phase) {
         for _ in 0..500 {
             self.worker.poll().await;
-            if self.phase() == Some(phase) {
+            if self.phase_of(group_id) == Some(phase) {
                 return;
             }
             nabedra_rt::time::sleep(Duration::from_millis(5)).await;
         }
-        panic!("the range never reached {phase:?}: {:?}", self.phase());
+        panic!("the range never reached {phase:?}: {:?}", self.phase_of(group_id));
     }
     async fn query(&self, read: ReadMode, ranges: Vec<QueryRange>, column: u16) -> QueryReply {
         let (req, vectors) = query_request(read, ranges, column);
@@ -1618,6 +1624,188 @@ async fn rv_int2_a_range_serving_only_full_text_catches_up() {
             .iter()
             .any(|r| r.group == group(G) && r.columns == [2])
     }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vs07_rank_match_rerank_uses_global_stats_on_a_real_worker() {
+    use crate::{
+        oltp::mvcc::store::search::{SearchSchema, TextColumn},
+        oltp_runtime::{
+            application::direct::{RankPorts, Ranker, SearchCatalog},
+            search::{
+                ports::{SearchEndpoint, WorkerClient},
+                testkit::FakeQueryEmbedder,
+            },
+        },
+        protocol::{Scalar, Vector, parse_oltp_request},
+    };
+    use serde_json::{Value, json};
+
+    struct Catalog(TableDescriptor);
+    impl SearchCatalog for Catalog {
+        fn describe(&self, _: Uuid) -> SearchFuture<'_, Option<(TableDescriptor, u64)>> {
+            Box::pin(async { Ok(Some((self.0.clone(), 1))) })
+        }
+    }
+
+    // Use the actual worker's feed, barrier, index, stats and query paths.
+    struct LocalWorker(Arc<Worker>);
+    impl WorkerClient for LocalWorker {
+        fn query<'a>(
+            &'a self,
+            _: &'a SearchEndpoint,
+            request: QueryRequest,
+            vectors: Bytes,
+            _: usize,
+        ) -> SearchFuture<'a, (QueryReply, Bytes)> {
+            assert_eq!(request.ranges.len(), 1);
+            Box::pin(async move { self.0.query(request, &vectors).await })
+        }
+
+        fn stats<'a>(
+            &'a self,
+            _: &'a SearchEndpoint,
+            req: StatsRequest,
+        ) -> SearchFuture<'a, StatsReply> {
+            Box::pin(self.0.stats(req))
+        }
+
+        fn floors<'a>(
+            &'a self,
+            _: &'a SearchEndpoint,
+            req: FloorsRequest,
+        ) -> SearchFuture<'a, FloorsReply> {
+            Box::pin(self.0.floors(req))
+        }
+    }
+
+    const RIGHT: u128 = G + 1;
+    const TEXT_COLUMN: u16 = 2;
+    let f = fx("none");
+    let mut routes = routes(&[(FAKE_DENSE, "emb")]);
+    routes
+        .descriptor
+        .search
+        .full_text
+        .insert("tag".into(), "simple".into());
+    routes.columns.push(CatalogSearchColumn {
+        id: TEXT_COLUMN,
+        name: rv_text("tag"),
+        kind: CatalogSearchKind::FullText {
+            column: rv_text("tag"),
+            language: rv_text("simple"),
+        },
+        state: ColumnLife::Ready,
+    });
+    routes.shards[0].span.end = Some(Key::Int64(2));
+    routes.shards.push(ShardRoute {
+        group: group(RIGHT),
+        span: KeySpan {
+            start: Some(Key::Int64(2)),
+            end: None,
+        },
+        schema_epoch: 1,
+        routing_epoch: 1,
+    });
+    f.control
+        .table_routes
+        .lock()
+        .unwrap()
+        .insert(TABLE, routes.clone());
+    for (group_id, key, tag) in [(G, 1, "apple"), (RIGHT, 2, "pear pear pear")] {
+        f.feed.group(Uuid::from_u128(group_id), |g| {
+            g.table = TABLE;
+            g.schema = Some(SearchSchema {
+                epoch: 1,
+                columns: vec![SearchColumn {
+                    id: FAKE_DENSE,
+                    kind: VectorKind::Dense,
+                    dim: 2,
+                    source: None,
+                }],
+                high: TEXT_COLUMN,
+                names: Vec::new(),
+                serving: vec![FAKE_DENSE],
+                text: vec![TextColumn {
+                    id: TEXT_COLUMN,
+                    column: rv_text("tag"),
+                    language: rv_text("simple"),
+                    serving: true,
+                }],
+            });
+            g.log.push((
+                1,
+                vec![FakeChange::Row {
+                    key,
+                    ts: 11,
+                    row: Some((
+                        json!({"id": key, "tag": tag}).to_string(),
+                        Some(vec![1.0, 0.0]),
+                    )),
+                }],
+            ));
+        });
+        f.directory.voters.lock().unwrap().insert(
+            Uuid::from_u128(group_id),
+            vec![Voter {
+                addr: voter(group_id, 2),
+                zone: "a".into(),
+            }],
+        );
+        f.leader.committed.lock().unwrap().insert(
+            Uuid::from_u128(group_id),
+            AppliedPosition {
+                term: 1,
+                node_id: 0,
+                index: 1,
+            },
+        );
+    }
+    f.until(Phase::Ready).await;
+    f.until_group(RIGHT, Phase::Ready).await;
+
+    let mut enrollment = voter(G, 2).worker;
+    enrollment.worker_id = ME;
+    f.control.members.push(Ok(vec![SearchMember {
+        database: rv_text("db"),
+        role: SearchRole::Worker,
+        enrollment,
+        zone: rv_text("a"),
+        budget_bytes: 1 << 30,
+    }]));
+    let gateway = Ranker::new(RankPorts {
+        control: f.control.clone(),
+        catalog: Arc::new(Catalog(routes.descriptor)),
+        workers: Arc::new(LocalWorker(f.worker.clone())),
+        embedder: Arc::new(FakeQueryEmbedder::default()),
+        zone: "a".into(),
+    });
+    let request = json!({
+        "request_id": Uuid::from_u128(0xa),
+        "operation": "query.rank",
+        "payload": {
+            "table_id": TABLE,
+            "query": {"select": ["id"], "filter": {"column": "id", "op": "lt", "value": 2}, "limit": 1},
+            "rank": {
+                "rankings": [{"column": "emb", "op": "dot", "value": Scalar::Vector(Box::new(Vector::Dense(vec![1.0, 0.0])))}],
+                "rerank": {"ranking": {"column": "tag", "op": "match", "value": "apple"}, "candidates": 1},
+            },
+        },
+    });
+    let response = gateway
+        .rank(&parse_oltp_request(&serde_json::to_vec(&request).unwrap()).unwrap())
+        .await;
+    f.worker.shutdown();
+    let body: Value = serde_json::from_slice(&response.unwrap().body).unwrap();
+    let row = &body["data"][0];
+    assert_eq!(row["id"], 1);
+    // Both ranges contribute to BM25 (2 documents, 4 words, df=1), even though
+    // the key filter prunes the right range from the ranked query.
+    let expected = 2.0_f64.ln() * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 / 2.0));
+    assert!(
+        (row["_score"].as_f64().unwrap() - expected).abs() < 1e-6,
+        "{row}"
+    );
 }
 
 /// RV-INT2 proof: a routing change that lands while an install of the old routing epoch is in

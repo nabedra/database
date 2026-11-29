@@ -13,6 +13,7 @@ use super::postings::{Bounds, Cursor, Doc, PostingStore, Segment, Term};
 use super::rows::{Slot, Stored};
 use super::{Analysis, ImpactIndex, MAX_QUERY_TERMS, Pin, sparse_fits};
 use crate::index::Filter;
+use crate::runtime::Meter;
 use crate::types::{CommitTs, Error, Key, MAX_LIMIT, Pos, RangeId, Result, Schema};
 
 /// BM25 parameters, as Lucene and Tantivy.
@@ -94,7 +95,7 @@ struct QTerm {
 }
 
 #[derive(Clone, Debug)]
-struct Prepared {
+pub(crate) struct Prepared {
     op: Op,
     /// In a fixed order that does not depend on the worker: text terms by bytes, sparse by index.
     terms: Vec<QTerm>,
@@ -247,45 +248,96 @@ struct Lane<'a> {
 }
 
 impl<S: PostingStore> ImpactIndex<S> {
+    pub(crate) fn prepare_text(
+        &self,
+        pin: &Pin,
+        text: &str,
+        stats: Option<&Stats>,
+    ) -> Result<Prepared> {
+        let Analysis::Text(analyzer) = &self.analysis else {
+            return Err(Error::InvalidQuery("the operation does not fit the column"));
+        };
+        let terms = analyzer.terms(text).terms;
+        if terms.len() > MAX_QUERY_TERMS {
+            return Err(Error::InvalidQuery("the query has too many terms"));
+        }
+        let local;
+        let stats = match stats {
+            Some(stats) if !mutant("local_stats") => stats,
+            _ => {
+                let ranges: Vec<RangeId> = pin.ranges().iter().map(|r| r.0).collect();
+                local = self.counts(&ranges, text)?;
+                &local
+            }
+        };
+        if stats.df.len() != terms.len() {
+            return Err(Error::InvalidQuery("the counts do not fit the query"));
+        }
+        let docs = stats.docs as f64;
+        let terms = terms
+            .iter()
+            .zip(&stats.df)
+            .map(|((name, count), df)| {
+                let df = *df as f64;
+                let idf = (1.0 + ((docs - df).max(0.0) + 0.5) / (df + 0.5)).ln();
+                QTerm {
+                    term: self.dict.get(name),
+                    weight: idf * (K1 + 1.0) * f64::from(*count),
+                }
+            })
+            .collect();
+        let avg = match stats.docs {
+            0 => 1.0,
+            docs => (stats.words as f64 / docs as f64).max(f64::MIN_POSITIVE),
+        };
+        Ok(Prepared {
+            op: Op::Match,
+            terms,
+            avg,
+            len: 1.0,
+        })
+    }
+
+    /// Scores the document version already chosen by the first-stage pin.
+    pub(crate) fn score_match(
+        &self,
+        pin: &Pin,
+        prepared: &Prepared,
+        (range, key, at): (RangeId, &[u8], Pos),
+        meter: &mut Meter,
+    ) -> Result<Option<f32>> {
+        Self::check_pin(pin)?;
+        let range = self.range(range)?;
+        let point = pin.0.points.get(&range.generation).ok_or(Error::PinFailed)?;
+        let Some(&slot) = range.keys.get(key) else {
+            return Ok(None);
+        };
+        if !self.rows.visible(slot, at, *point) {
+            return Ok(None);
+        }
+        let row = self
+            .rows
+            .version(slot, at)
+            .and_then(|v| v.row.as_ref())
+            .ok_or(Error::Internal("a visible document has no row"))?;
+        meter.cpu(prepared.terms.len() as u64)?;
+        let mut parts = prepared.terms.iter().enumerate().filter_map(|(i, term)| {
+            let term = term.term?;
+            let at = row.terms.binary_search_by_key(&term, |&(term, _)| term).ok()?;
+            Some(prepared.part(i, row.terms[at].1, row.norm))
+        });
+        let Some(first) = parts.next() else {
+            return Ok(None);
+        };
+        let sum = parts.fold(first, |sum, part| sum + part);
+        Ok(Some(prepared.score(sum, row.norm)))
+    }
+
     fn prepare(&self, pin: &Pin, query: &Query) -> Result<Prepared> {
         const OP: Error = Error::InvalidQuery("the operation does not fit the column");
         match (&self.analysis, query.op, &query.probe) {
-            (Analysis::Text(a), Op::Match, Probe::Text(text)) => {
-                let terms = a.terms(text).terms;
-                if terms.len() > MAX_QUERY_TERMS {
-                    return Err(Error::InvalidQuery("the query has too many terms"));
-                }
-                let local;
-                let stats = match &query.stats {
-                    Some(s) if !mutant("local_stats") => s,
-                    _ => {
-                        let ranges: Vec<RangeId> = pin.ranges().iter().map(|r| r.0).collect();
-                        local = self.counts(&ranges, text)?;
-                        &local
-                    }
-                };
-                if stats.df.len() != terms.len() {
-                    return Err(Error::InvalidQuery("the counts do not fit the query"));
-                }
-                let n = stats.docs as f64;
-                let qterm = |((name, count), df): (&(String, u32), &u64)| {
-                    let df = *df as f64;
-                    let idf = (1.0 + ((n - df).max(0.0) + 0.5) / (df + 0.5)).ln();
-                    QTerm {
-                        term: self.dict.get(name),
-                        weight: idf * (K1 + 1.0) * f64::from(*count),
-                    }
-                };
-                let avg = match stats.docs {
-                    0 => 1.0,
-                    docs => (stats.words as f64 / docs as f64).max(f64::MIN_POSITIVE),
-                };
-                Ok(Prepared {
-                    op: Op::Match,
-                    terms: terms.iter().zip(&stats.df).map(qterm).collect(),
-                    avg,
-                    len: 1.0,
-                })
+            (Analysis::Text(_), Op::Match, Probe::Text(text)) => {
+                self.prepare_text(pin, text, query.stats.as_ref())
             }
             (Analysis::Sparse, Op::Dot | Op::Cosine, Probe::Sparse { indices, weights }) => {
                 if !sparse_fits(indices, weights) {
