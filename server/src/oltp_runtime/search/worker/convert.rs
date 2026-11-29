@@ -431,20 +431,25 @@ fn scalar(t: ColumnType, v: &Scalar) -> Option<Value> {
 }
 
 /// The selected columns of a row image, as one JSON object. Empty: the key only.
-pub(crate) fn select(image: &[u8], columns: &[Text<128>]) -> RowJson {
-    let empty = || RowJson(empty_object());
+pub(crate) fn select(
+    image: &[u8],
+    columns: &[Text<128>],
+    limit: usize,
+) -> Result<RowJson, serde_json::Error> {
+    let empty = || Ok(RowJson(empty_object()));
     if columns.is_empty() {
         return empty();
     }
-    let Ok(object) = serde_json::from_slice::<Map<String, Json>>(image) else {
+    let Ok(object) = serde_json::from_slice::<BTreeMap<String, &RawValue>>(image) else {
         return empty();
     };
-    let picked: Map<String, Json> = (columns.iter())
-        .filter_map(|c| Some((c.as_str().to_owned(), object.get(c.as_str())?.clone())))
+    let picked: BTreeMap<_, _> = columns
+        .iter()
+        .filter_map(|c| Some((c.as_str(), *object.get(c.as_str())?)))
         .collect();
-    serde_json::value::to_raw_value(&picked)
-        .map(RowJson)
-        .unwrap_or_else(|_| empty())
+    let mut count = nabedra_resources::memory::CountingWriter { bytes: 0, limit };
+    serde_json::to_writer(&mut count, &picked)?;
+    serde_json::value::to_raw_value(&picked).map(RowJson)
 }
 
 fn empty_object() -> Box<RawValue> {

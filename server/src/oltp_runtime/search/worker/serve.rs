@@ -33,7 +33,7 @@ use nabedra_vector::{
     types::{Error as IndexError, MAX_LIMIT, RangeId},
     worker::{NOT_SERVED, PinRequest, Ranking, TableQuery},
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io::Write, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const MAX_RANGES: usize = 1024;
@@ -271,7 +271,7 @@ impl Worker {
     pub(crate) async fn query(
         self: &Arc<Self>,
         req: QueryRequest,
-        vectors: Bytes,
+        vectors: &[u8],
     ) -> Result<(QueryReply, Bytes), ProtocolError> {
         if req.ranges.len() > MAX_RANGES
             || req.rankings.is_empty()
@@ -293,7 +293,7 @@ impl Worker {
         };
         let built = {
             let tables = self.tables();
-            tables.get(&table).map(|t| self.build(t, &req, &vectors))
+            tables.get(&table).map(|t| self.build(t, &req, vectors))
         };
         let (q, columns) = match built {
             Some(Ok(built)) => built,
@@ -451,11 +451,13 @@ impl Worker {
                 Bytes::new(),
             ));
         }
-        let (lists, rows) = match result {
+        let (lists, hits) = match result {
             Some(r) => {
-                let lists = (r.lists.iter())
+                let lists = r
+                    .lists
+                    .into_iter()
                     .map(|l| {
-                        l.iter()
+                        l.into_iter()
                             .map(|s| Candidate {
                                 row: s.row as u32,
                                 score: s.score,
@@ -464,28 +466,40 @@ impl Worker {
                             .collect()
                     })
                     .collect();
-                let rows = (r.rows.iter())
-                    .filter_map(|h| {
-                        Some(RowOut {
-                            key: convert::decode_key(&h.key)?,
-                            commit_ts: CommitTs::new(h.commit_ts.max(1)).ok()?,
-                            columns: convert::select(&h.row.image, &req.select),
-                        })
-                    })
-                    .collect();
-                (lists, rows)
+                (lists, r.rows)
             }
             None => (vec![Vec::new(); req.rankings.len()], Vec::new()),
         };
-        Ok((
-            QueryReply::Done {
-                lists,
-                covered,
-                rows,
-                queue: queue(),
-            },
-            Bytes::new(),
-        ))
+        let mut reply = QueryReply::Done {
+            lists,
+            covered,
+            rows: Vec::new(),
+            queue: queue(),
+        };
+        let mut count = CountingWriter {
+            bytes: 0,
+            limit: MAX_REPLY_BYTES,
+        };
+        serde_json::to_writer(&mut count, &reply).map_err(|_| oversized_reply())?;
+        if let QueryReply::Done { rows, .. } = &mut reply {
+            for h in hits {
+                let (Some(key), Ok(commit_ts)) = (
+                    convert::decode_key(&h.key),
+                    CommitTs::new(h.commit_ts.max(1)),
+                ) else {
+                    continue;
+                };
+                if !rows.is_empty() {
+                    count.write_all(b",").map_err(|_| oversized_reply())?;
+                }
+                let columns = convert::select(&h.row.image, &req.select, count.limit - count.bytes)
+                    .map_err(|_| oversized_reply())?;
+                let row = RowOut { key, commit_ts, columns };
+                serde_json::to_writer(&mut count, &row).map_err(|_| oversized_reply())?;
+                rows.push(row);
+            }
+        }
+        Ok((reply, Bytes::new()))
     }
 
     /// The index query of a request, and the columns it pins.
@@ -636,6 +650,14 @@ impl Worker {
 /// refuses to send past.
 pub(crate) const MAX_REPLY_BYTES: usize = 4 << 20;
 
+fn oversized_reply() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::LimitExceeded,
+        "the reply is over its bound",
+        Outcome::NotApplied,
+    )
+}
+
 /// One encoded reply of the SearchQuery lane. Its frame and vectors are charged to the lane's
 /// arena by their size and keep the charge for as long as the transport holds them: until the
 /// reply is written, or the transport's write deadline closes a session that does not take it.
@@ -669,20 +691,13 @@ impl Worker {
         vectors: Bytes,
         deadline: Instant,
     ) -> Result<Reply, ProtocolError> {
-        let over = || {
-            ProtocolError::new(
-                ErrorCode::LimitExceeded,
-                "the reply is over its bound",
-                Outcome::NotApplied,
-            )
-        };
         let frame = SearchReplyFrame { call, answer };
         let limit = MAX_REPLY_BYTES
             .min(self.replies.capacity())
             .checked_sub(vectors.len())
-            .ok_or_else(over)?;
+            .ok_or_else(oversized_reply)?;
         let mut count = CountingWriter { bytes: 0, limit };
-        serde_json::to_writer(&mut count, &frame).map_err(|_| over())?;
+        serde_json::to_writer(&mut count, &frame).map_err(|_| oversized_reply())?;
         let size = count.bytes.saturating_add(vectors.len());
         let share = if self.mutants.on("reply_takes_the_arena") {
             self.replies.capacity()
@@ -712,9 +727,9 @@ impl Worker {
         let prologue = SearchPrologue {
             version: SEARCH_VERSION,
             method,
-            body_bytes: u32::try_from(frame.len()).map_err(|_| over())?,
+            body_bytes: u32::try_from(frame.len()).map_err(|_| oversized_reply())?,
             vector_bytes: u32::try_from(vectors.as_ref().map_or(0, ChargedBytes::len))
-                .map_err(|_| over())?,
+                .map_err(|_| oversized_reply())?,
         };
         let header = self
             .shared
@@ -735,7 +750,7 @@ impl Worker {
         vectors: Bytes,
         deadline: Instant,
     ) -> Result<Reply, ProtocolError> {
-        let (reply, out) = self.query(req, vectors).await?;
+        let (reply, out) = self.query(req, &vectors).await?;
         self.reply(MethodName::Query, call, SearchAnswer::Query(reply), out, deadline)
             .await
     }

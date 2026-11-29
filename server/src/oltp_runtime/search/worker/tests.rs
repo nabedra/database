@@ -293,38 +293,9 @@ impl Fx {
         panic!("the range never reached {phase:?}: {:?}", self.phase());
     }
     async fn query(&self, read: ReadMode, ranges: Vec<QueryRange>, column: u16) -> QueryReply {
-        let mut section = VectorSection::new(1 << 20);
-        let probe = Probe::Dense(section.push_f32(&[1.0, 0.0]).unwrap());
-        let req = QueryRequest {
-            table_id: TABLE,
-            assignment_epoch: 1,
-            ranges,
-            read,
-            rankings: vec![WorkerRanking {
-                column,
-                op: RankOp::Dot,
-                probe,
-            }],
-            fused: true,
-            filter: None,
-            limit: 100,
-            candidates: 100,
-            recall: 1.0,
-            exact: true,
-            rerank: None,
-            rerank_candidates: 0,
-            select: vec![Text::new("tag".into()).unwrap()],
-            stats: Vec::new(),
-            budget: QueryBudget {
-                cpu_us: 1 << 40,
-                io_bytes: u64::MAX,
-                memory_bytes: u64::MAX,
-                deadline_ms: 300,
-            },
-            class: QueryClass::Interactive,
-        };
+        let (req, vectors) = query_request(read, ranges, column);
         self.worker
-            .query(req, Bytes::from(section.into_bytes()))
+            .query(req, &vectors)
             .await
             .unwrap()
             .0
@@ -333,6 +304,40 @@ impl Fx {
         self.query(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE)
             .await
     }
+}
+
+fn query_request(read: ReadMode, ranges: Vec<QueryRange>, column: u16) -> (QueryRequest, Bytes) {
+    let mut section = VectorSection::new(1 << 20);
+    let probe = Probe::Dense(section.push_f32(&[1.0, 0.0]).unwrap());
+    let req = QueryRequest {
+        table_id: TABLE,
+        assignment_epoch: 1,
+        ranges,
+        read,
+        rankings: vec![WorkerRanking {
+            column,
+            op: RankOp::Dot,
+            probe,
+        }],
+        fused: true,
+        filter: None,
+        limit: 100,
+        candidates: 100,
+        recall: 1.0,
+        exact: true,
+        rerank: None,
+        rerank_candidates: 0,
+        select: vec![Text::new("tag".into()).unwrap()],
+        stats: Vec::new(),
+        budget: QueryBudget {
+            cpu_us: 1 << 40,
+            io_bytes: u64::MAX,
+            memory_bytes: u64::MAX,
+            deadline_ms: 300,
+        },
+        class: QueryClass::Interactive,
+    };
+    (req, Bytes::from(section.into_bytes()))
 }
 
 fn whole(g: u128, routing_epoch: u64) -> QueryRange {
@@ -1030,6 +1035,86 @@ fn vs11_the_largest_reply_fits_the_query_lane() {
     use crate::oltp_replication::multiplex::{TrafficClass, TransportConfig};
     let lane = TransportConfig::default().payload_bytes[TrafficClass::SearchQuery as usize];
     assert!(serve::MAX_REPLY_BYTES <= lane, "{} > {lane}", serve::MAX_REPLY_BYTES);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs17_query_probes_remain_charged_while_waiting_for_a_barrier() {
+    use crate::{
+        oltp::pool::ByteClass,
+        oltp_replication::multiplex::{AuthenticatedSession, ChargedSections, Endpoint, Purpose},
+    };
+    struct Role;
+    impl RoleCheck for Role {
+        fn role(&self, _: &crate::oltp_replication::types::WorkerIdentity) -> Option<CallerRole> {
+            Some(CallerRole::Worker)
+        }
+    }
+    let f = fx("no_barrier_retry");
+    f.put(1, 11, [1.0, 0.0]);
+    f.until(Phase::Ready).await;
+    f.leader.hold.store(true, Ordering::SeqCst);
+
+    let (mut req, vectors) = query_request(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    req.budget.deadline_ms = 2_000;
+    let wire = SearchHeader {
+        version: SEARCH_VERSION,
+        call: CallId { process: ME, seq: 1 },
+        deadline_ms: 2_000,
+        method: SearchMethod::Query(req),
+    };
+    let shared = &f.worker.shared;
+    let before = shared.buffer_bytes_used(ByteClass::Data);
+    let body = shared.encode_in(ByteClass::Data, &wire, 1 << 20).unwrap();
+    let body_bytes = body.len();
+    let header = SearchPrologue {
+        version: SEARCH_VERSION,
+        method: MethodName::Query,
+        body_bytes: body.len() as u32,
+        vector_bytes: vectors.len() as u32,
+    };
+    let header = shared.encode_in(ByteClass::Progress, &header, MAX_PROLOGUE_BYTES).unwrap();
+    let sections = ChargedSections::for_test(
+        shared,
+        ByteClass::Data,
+        [Some(body), Some(shared.copy_bytes(&vectors).unwrap()), None],
+        0,
+    ).unwrap();
+    let group = GroupIdentity { kind: GroupKind::Control, ..group(0xc0) };
+    let identity = crate::oltp_replication::types::WorkerIdentity::from(&voter(G, 1).worker);
+    let session = AuthenticatedSession::for_test(
+        identity, identity, group.clone(), Purpose::SearchQuery, Uuid::nil(),
+    );
+    let endpoint = QueryEndpoint::new(f.worker.clone(), group, Arc::new(Role));
+    let handling = endpoint.handle(session, header, sections);
+    let (reply, held_bytes) = tokio::join!(handling, async {
+        let pending = held(&f.leader, 1).await.pop().unwrap();
+        let bytes = shared.buffer_bytes_used(ByteClass::Data);
+        answer(pending, at(1));
+        bytes
+    });
+    drop(reply.unwrap());
+    assert_eq!(
+        held_bytes,
+        before + body_bytes + vectors.len(),
+        "the request body and probe section stay charged during the query",
+    );
+    assert_eq!(shared.buffer_bytes_used(ByteClass::Data), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int2_vs17_query_caps_selected_rows_before_building_a_reply() {
+    let f = fx("none");
+    let tag = "a".repeat((serve::MAX_REPLY_BYTES / 3) + 1);
+    f.push((1..=3).map(|key| FakeChange::Row {
+        key,
+        ts: 11,
+        row: Some((format!(r#"{{"id":{key},"tag":"{tag}"}}"#), Some(vec![1.0, 0.0]))),
+    }).collect());
+    f.until(Phase::Ready).await;
+    let (mut req, vectors) = query_request(ReadMode::Latest, vec![whole(G, 1)], FAKE_DENSE);
+    req.budget.deadline_ms = 2_000;
+    let query = f.worker.query(req, &vectors).await;
+    assert_eq!(query.err().map(|e| e.code), Some(ErrorCode::LimitExceeded));
 }
 
 /// A sparse value travels as E writes it (contract-w2 2.7): one buffer of `n` indices then `n`

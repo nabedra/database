@@ -126,13 +126,10 @@ impl Endpoint for QueryEndpoint {
             let prologue = self.admit(&session, header.as_slice())?;
             let body = sections.section(0).ok_or_else(invalid)?;
             let request = SearchHeader::decode(&prologue, body.as_slice())?;
-            let vectors = sections
-                .section(1)
-                .map_or_else(Bytes::new, |b| Bytes::copy_from_slice(b.as_slice()));
+            let vectors = sections.section(1).map_or(&[][..], |b| b.as_slice());
             if vectors.len() != prologue.vector_bytes as usize {
                 return Err(invalid());
             }
-            drop(sections);
             let ms = request.deadline_ms.clamp(1, MAX_DEADLINE_MS);
             let deadline = start + Duration::from_millis(u64::from(ms));
             let worker = &self.worker;
@@ -149,6 +146,7 @@ impl Endpoint for QueryEndpoint {
                 SearchMethod::Ping => (SearchAnswer::Ping, Bytes::new()),
                 _ => return Err(invalid()),
             };
+            drop(sections);
             let reply = worker
                 .reply(prologue.method, call, answer, out, deadline)
                 .await?;

@@ -7,7 +7,7 @@
 //! a `ValidationError`, so the feed leaves that voter.
 use super::super::ports::{FeedClient, LeaderClient, SearchFuture, VoterAddr};
 use crate::{
-    oltp::pool::{ByteClass, WorkerSharedResources},
+    oltp::pool::{ByteClass, ChargedBytes, WorkerSharedResources},
     oltp_replication::{
         multiplex::{Purpose, ReceivedReply, RequestTarget, WorkerClient},
         search_rpc::{
@@ -20,6 +20,7 @@ use crate::{
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
 use bytes::Bytes;
+use nabedra_resources::memory::ScratchLease;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -36,6 +37,18 @@ const PROLOGUE_DECODE_BYTES: usize = 16 << 10;
 
 fn invalid(message: &'static str) -> ProtocolError {
     ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied)
+}
+
+/// The feed consumes a page and its section together, even for a page with no vector bytes.
+struct FeedSection {
+    vectors: Option<ChargedBytes>,
+    _frame: Arc<ScratchLease>,
+}
+
+impl AsRef<[u8]> for FeedSection {
+    fn as_ref(&self) -> &[u8] {
+        self.vectors.as_ref().map_or(&[][..], ChargedBytes::as_slice)
+    }
 }
 
 /// E's and F's RPC client, as the worker's [`FeedClient`] and [`LeaderClient`].
@@ -147,20 +160,21 @@ impl SearchClient {
         {
             return Err(invalid("a search reply that does not match its prologue"));
         }
-        let budget = reply.sections[0]
-            .as_ref()
-            .map(|b| nabedra_resources::decode_budget::json_decode_budget(b.as_slice()))
-            .transpose()?
-            .unwrap_or(0);
+        let frame_bytes = reply.sections[0]
+            .clone()
+            .ok_or_else(|| invalid("a search reply without a frame"))?;
+        let budget = nabedra_resources::decode_budget::json_decode_budget(frame_bytes.as_slice())?;
         let reply = reply.reserve_decode(&self.shared, budget)?;
-        let frame = reply.decode_section::<SearchReplyFrame>(0)?;
+        let frame: SearchReplyFrame = serde_json::from_slice(frame_bytes.as_slice())
+            .map_err(|_| invalid("invalid search reply frame"))?;
         if frame.call != call {
             return Err(invalid("a search reply to another call"));
         }
-        let section = reply.sections[1]
-            .as_ref()
-            .map_or_else(Bytes::new, |b| Bytes::copy_from_slice(b.as_slice()));
-        Ok((frame.answer.clone(), section))
+        let section = Bytes::from_owner(FeedSection {
+            vectors: reply.sections[1].clone(),
+            _frame: reply.scratch_lease(),
+        });
+        Ok((frame.answer, section))
     }
 
     async fn ask(
