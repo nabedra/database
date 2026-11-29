@@ -1,0 +1,15 @@
+id = "VEC-BUG-query-embedding-breaker"
+title = "A provider refusal for one query text opens the row embedding breaker"
+class = "other"
+module = "vector"
+guarantees = ["VEC-G07", "VEC-G11"]
+scenarios = ["VS12"]
+found_by = "review"
+found_date = "2026-11-29"
+lowest_regression = "server/src/oltp_runtime/search/embedder/relay.rs::tests::rv_kw_a_refused_query_text_does_not_open_the_shared_breaker"
+seed = "unknown"
+evidence = "w4/rv-kw/proof2-head.log and w4/kw2/server-search.log"
+why_not_caught = "The relay test did not exercise provider request refusals outside the recognized input errors."
+invariant_added = "A provider 4xx for query text returns a validation error and leaves the shared breaker untouched, except for 401, 403 and 429."
+fix_commits = ["4eeafb66dbf7fd3da4bb7858c8f65be56aad73b9"]
+revert_patch_ok = false
