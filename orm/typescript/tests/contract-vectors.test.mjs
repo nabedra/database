@@ -3,7 +3,7 @@ import { once } from "node:events"
 import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { test } from "node:test"
-import { Database, NabedraError, col } from "nabedra"
+import { Database, NabedraError, agg, col } from "nabedra"
 import { Events, EventsError } from "nabedra/events"
 
 const checkedHeaders = ["authorization", "content-type", "x-nabedra-database", "x-events-lease"]
@@ -22,6 +22,21 @@ async function runOlap(url, action, input) {
       const rows = await table.where().select("id", "age").orderBy("age").collect()
       return rows.map(row => ({ ...row, age: bigintText(row.age) }))
     }
+    if (action === "aggregate") {
+      const rows = await table.where(col("age").ge(BigInt(input.minimum_age))).groupBy("active")
+        .aggregate({
+          people: agg.count(), total_age: agg.sum("age"), mean_age: agg.avg("age"),
+          first_id: agg.min("id"), oldest: agg.max("age"),
+        })
+        .orderBy("total_age", true).limit(input.limit).collect()
+      return rows.map(aggregateResult)
+    }
+    if (action === "aggregate_empty") {
+      const rows = await table.aggregate({
+        people: agg.count(), total_age: agg.sum("age"), mean_age: agg.avg("age"), first_id: agg.min("id"),
+      }).collect()
+      return rows.map(aggregateResult)
+    }
     const query = table.where(col("age").ge(BigInt(input.minimum_age)), { active: true })
       .select("id", "age").orderBy("age", true).limit(input.limit)
     if (action === "collect") return (await query.collect()).map(row => ({ ...row, age: bigintText(row.age) }))
@@ -35,6 +50,12 @@ async function runOlap(url, action, input) {
   } finally {
     db.close()
   }
+}
+
+function aggregateResult(row) {
+  // Bigints become decimal text so both ORMs compare int64 values exactly.
+  return Object.fromEntries(Object.entries(row).map(([name, value]) =>
+    [name, typeof value === "bigint" ? String(value) : value]))
 }
 
 function eventResult(event) {

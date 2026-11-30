@@ -86,6 +86,8 @@ const strictIntegers = new Set(["table.get", "query.collect", "query.count", "ta
 
 export const errorMappings: ReadonlyMap<string, { status: number; type: typeof NabedraError }> = new Map([
   ["validation_error", { status: 400, type: ValidationError }],
+  // The server reports an invalid aggregate query with the code "invalid".
+  ["invalid", { status: 400, type: ValidationError }],
   ["unsupported_operation", { status: 400, type: NabedraError }],
   ["unauthorized", { status: 401, type: AuthenticationError }],
   ["not_found", { status: 404, type: NotFoundError }],

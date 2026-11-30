@@ -91,7 +91,7 @@ def payload(name, p):
             row(item)
     if 'query' in p:
         q = p['query']
-        fields(q, {'select', 'filter', 'order_by', 'limit'})
+        fields(q, {'select', 'filter', 'group_by', 'aggregates', 'order_by', 'limit'})
         if q['select'] is not None:
             cols = q['select']
             require(type(cols) is list and 0 < len(cols) <= 128)
@@ -100,6 +100,23 @@ def payload(name, p):
             require(len(set(cols)) == len(cols))
         if q['filter'] is not None:
             predicate(q['filter'])
+        if q['group_by'] is not None:
+            keys = q['group_by']
+            require(type(keys) is list and 0 < len(keys) <= 16)
+            for key in keys:
+                identifier(key)
+            require(len(set(keys)) == len(keys))
+        if q['aggregates'] is not None:
+            aggregates = q['aggregates']
+            require(type(aggregates) is list and 0 < len(aggregates) <= 64)
+            for item in aggregates:
+                fields(item, {'name', 'fn', 'column'})
+                identifier(item['name'])
+                require(item['fn'] in ('count', 'sum', 'avg', 'min', 'max'))
+                if item['fn'] == 'count':
+                    require(item['column'] is None)
+                else:
+                    identifier(item['column'])
         if q['order_by'] is not None:
             fields(q['order_by'], {'column', 'desc'})
             identifier(q['order_by']['column'])

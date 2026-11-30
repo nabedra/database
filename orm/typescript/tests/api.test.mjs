@@ -15,7 +15,7 @@ const root = ["AuthenticationError", "AwsCredentials", "BatchStream", "Cache", "
   "Expr", "Gateway", "GatewayContext", "HTTPResponse", "KubernetesProvider", "LimitExceededError",
   "NabedraError", "NotFoundError", "OverloadedError", "ProtocolError", "ProviderError", "Query",
   "RequestReceipt", "S3", "StorageError", "StreamAbandonedError", "StreamExpiredError", "StreamSnapshot",
-  "StreamUnsupportedError", "Table", "TransportError", "UnknownOutcomeError", "ValidationError", "col", "serve"]
+  "StreamUnsupportedError", "Table", "TransportError", "UnknownOutcomeError", "ValidationError", "agg", "col", "serve"]
 
 const eventValues = ["Batch", "Event", "Events", "EventsError", "EventsProtocolError", "EventsTransportError",
   "EventsUnknownOutcomeError", "Lease", "PublishRecord", "Subscription"]
@@ -26,6 +26,7 @@ function classMembers(prototype) {
 
 test("package has the Python ORM and Events exports with camelCase public members", () => {
   assert.deepEqual(Object.keys(orm).sort(), root)
+  assert.deepEqual(Object.keys(orm.agg).sort(), ["Aggregate", "avg", "count", "max", "min", "sum"])
   assert.deepEqual(Object.keys(events).sort(), eventValues)
   assert.deepEqual(Object.keys(deployment).sort(), [
     "AutomaticGrowth", "CloudLifecycleControl", "DockerGrowthAdapter", "DockerProvider", "DockerWorker",
@@ -43,9 +44,11 @@ test("package has the Python ORM and Events exports with camelCase public member
   assert.deepEqual(classMembers(orm.Database.prototype),
     ["close", "createTable", "mode", "receipt", "submit", "table", "tables"])
   assert.deepEqual(classMembers(orm.Table.prototype),
-    ["delete", "drop", "get", "insert", "insertMany", "query", "schema", "update", "upsert", "where"])
+    ["aggregate", "delete", "drop", "get", "groupBy", "insert", "insertMany", "query", "schema", "update", "upsert",
+      "where"])
   assert.deepEqual(classMembers(orm.Query.prototype),
-    ["collect", "count", "explain", "limit", "orderBy", "select", "stream", "streamSnapshot", "where"])
+    ["aggregate", "collect", "count", "explain", "groupBy", "limit", "orderBy", "select", "stream", "streamSnapshot",
+      "where"])
   assert.deepEqual(classMembers(orm.Expr.prototype),
     ["and", "eq", "ge", "gt", "le", "lt", "ne", "not", "or"])
   assert.deepEqual(classMembers(orm.Cluster.prototype), ["autoscale", "scale", "status"])
@@ -59,12 +62,13 @@ test("compares exports with the Python package", { skip: !process.env.NABEDRA_TE
     "import json, sys",
     "sys.path.insert(0, sys.argv[1])",
     "import nabedra, nabedra.deployment, nabedra.events",
-    "print(json.dumps([nabedra.__all__, nabedra.events.__all__, nabedra.deployment.__all__]))",
+    "print(json.dumps([nabedra.__all__, nabedra.events.__all__, nabedra.deployment.__all__, nabedra.agg.__all__]))",
   ].join("\n")
-  const [rootNames, eventNames, deploymentNames] = JSON.parse(execFileSync(process.env.NABEDRA_TEST_PYTHON,
+  const [rootNames, eventNames, deploymentNames, aggNames] = JSON.parse(execFileSync(process.env.NABEDRA_TEST_PYTHON,
     ["-c", script, source], { encoding: "utf8", timeout: 10_000 }))
-  const aliases = new Set(["Key", "Row", "Scalar", "Schema"])
+  const aliases = new Set(["AggregateRow", "Key", "Row", "Scalar", "Schema"])
   assert.deepEqual(rootNames.filter(name => !aliases.has(name)).sort(), Object.keys(orm).sort())
   assert.deepEqual(eventNames.sort(), Object.keys(events).sort())
+  assert.deepEqual(aggNames.filter(name => name !== "AggregateFunction").sort(), Object.keys(orm.agg).sort())
   assert.deepEqual(deploymentNames.filter(name => name !== "StatefulGrowthAdapter").sort(), Object.keys(deployment).sort())
 })

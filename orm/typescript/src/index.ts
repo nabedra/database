@@ -3,10 +3,11 @@ export { Cache, type CacheOptions, type CacheSetCondition, type CacheSetOptions 
 export { Cluster, type ClusterOptions, type ClusterPolicy, type ClusterStatus, type ClusterNode,
   type ClusterIntent, type WorkerResources, type ScaleOptions, type AutoscaleOptions } from "./cluster.js"
 export { Expr, col } from "./expr.js"
+export * as agg from "./public/agg.js"
 export { Query } from "./query.js"
 export { Table } from "./table.js"
 export { BatchStream, StreamSnapshot, type StreamOptions } from "./stream.js"
-export type { Key, Row, RowOf, Scalar, Schema } from "./validation.js"
+export type { AggregateRow, Key, Row, RowOf, Scalar, Schema } from "./validation.js"
 export {
   NabedraError, ValidationError, AuthenticationError, NotFoundError, ConflictError, LimitExceededError,
   OverloadedError, StorageError, TransportError, ProtocolError, UnknownOutcomeError, StreamUnsupportedError,

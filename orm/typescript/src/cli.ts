@@ -253,7 +253,7 @@ async function start(values: Values): Promise<number> {
       protectedWrite(authFile, { data_token: dataToken, admin_token: randomBytes(32).toString("base64url"),
         enrollment_token: randomBytes(32).toString("base64url") })
       const config = validate(example("fixed", settings, authFile, threads ?? 4))
-      return await supervise(resolveServerBinary({ check: true }), config, workers, name, coldStart)
+      return await supervise(resolveServerBinary({ compatibleWith: cliVersion }), config, workers, name, coldStart)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
@@ -269,11 +269,11 @@ async function start(values: Values): Promise<number> {
     validate(config)
   }
   auth(config)
-  return supervise(resolveServerBinary({ check: true }), config, workers, name, coldStart)
+  return supervise(resolveServerBinary({ compatibleWith: cliVersion }), config, workers, name, coldStart)
 }
 
 async function forward(args: string[]): Promise<number> {
-  const child = spawn(resolveServerBinary({ check: true }), args, { stdio: "inherit" })
+  const child = spawn(resolveServerBinary({ compatibleWith: cliVersion }), args, { stdio: "inherit" })
   const listeners = signaled.map(signal => {
     const handler = () => { child.kill(signal) }
     process.on(signal, handler)
@@ -314,7 +314,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     const json = group.json || global.json
     if (global.version || group.version) {
       if (commandArgument !== undefined) throw new ConfigError("Version does not accept a command")
-      const server = binaryVersion(resolveServerBinary())
+      const server = binaryVersion(resolveServerBinary(), cliVersion)
       const report = { cli: cliVersion, binary: server, config: 2, protocol: 1 }
       if (json) printJson(report)
       else process.stdout.write(`nabedra ${cliVersion} (binary ${server}, config 2, protocol 1)\n`)

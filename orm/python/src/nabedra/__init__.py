@@ -15,8 +15,9 @@ from .errors import (
     UnknownOutcomeError,
     ValidationError,
 )
-from .validation import Key, Row, Scalar, Schema
+from .validation import AggregateRow, Key, Row, Scalar, Schema
 from .expr import Expr, col
+from . import agg
 from .query import Query
 from .stream import BatchStream, StreamSnapshot
 from .table import Table
@@ -25,8 +26,8 @@ from .cache import Cache
 from .cluster import Cluster
 
 __all__ = [
-    "Scalar", "Key", "Row", "Schema",
-    "Cache", "Database", "DB", "RequestReceipt", "Cluster", "Expr", "col", "Query", "Table",
+    "Scalar", "Key", "Row", "AggregateRow", "Schema",
+    "Cache", "Database", "DB", "RequestReceipt", "Cluster", "Expr", "col", "agg", "Query", "Table",
     "NabedraError", "ValidationError", "AuthenticationError", "NotFoundError",
     "ConflictError", "LimitExceededError", "OverloadedError", "StorageError",
     "TransportError", "ProtocolError", "UnknownOutcomeError",

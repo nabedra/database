@@ -132,7 +132,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.call(g).status,400)
     def test_all_payload_schemas(self):
         from nabedra.gateway_protocol import payload
-        q={'select':['x'],'filter':{'op':'and','args':[{'op':'eq','column':'x','value':True},{'op':'not','arg':{'op':'gt','column':'x','value':1.0}}]},'order_by':{'column':'x','desc':False},'limit':10**50}
+        q={'select':['x'],'filter':{'op':'and','args':[{'op':'eq','column':'x','value':True},{'op':'not','arg':{'op':'gt','column':'x','value':1.0}}]},'group_by':None,'aggregates':None,'order_by':{'column':'x','desc':False},'limit':10**50}
         samples={'table.create':{'name':'a','schema':{'id':'int64'},'key':'id','format':'parquet'},'table.describe':{'name':'a'},'table.list':{},'table.drop':{'table_id':TID},'table.insert':{'table_id':TID,'row':{'x':True}},'table.insert_many':{'table_id':TID,'rows':[{'x':1}]},'table.get':{'table_id':TID,'key':'k'},'table.update':{'table_id':TID,'key':1,'values':{}},'table.upsert':{'table_id':TID,'row':{'x':2}},'table.delete':{'table_id':TID,'key':1}}
         for name in ('query.collect','query.count','query.explain'):
             samples[name]={'table_id':TID,'query':q}
@@ -140,6 +140,21 @@ class GatewayTests(unittest.TestCase):
             payload(name,p)
             with self.assertRaises(ValueError):
                 payload(name,{**p,'unknown':0})
+    def test_aggregate_query_shape(self):
+        from nabedra.gateway_protocol import payload
+        q={'select':None,'filter':None,'group_by':['country','paid'],'aggregates':[{'name':'orders','fn':'count','column':None},{'name':'revenue','fn':'sum','column':'amount'}],'order_by':{'column':'revenue','desc':True},'limit':20}
+        payload('query.collect',{'table_id':TID,'query':q})
+        many=[{'name':f'a{i}','fn':'min','column':'x'} for i in range(65)]
+        for change in ({'group_by':[]},{'group_by':['x','x']},{'group_by':[f'k{i}' for i in range(17)]},{'group_by':'x'},
+                       {'aggregates':[]},{'aggregates':many},{'aggregates':[{'name':'n','fn':'count','column':'x'}]},
+                       {'aggregates':[{'name':'n','fn':'sum','column':None}]},{'aggregates':[{'name':'n','fn':'median','column':'x'}]},
+                       {'aggregates':[{'name':'bad name','fn':'count','column':None}]},{'aggregates':[{'name':'n','fn':'count'}]},
+                       {'aggregates':[{'name':'n','fn':'count','column':None,'extra':1}]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                payload('query.collect',{'table_id':TID,'query':{**q,**change}})
+        bare={k:v for k,v in q.items() if k!='group_by'}
+        with self.assertRaises(ValueError):
+            payload('query.collect',{'table_id':TID,'query':bare})
 
 class AsyncGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_GW03_rejection_never_reparses_outside_capacity(self):

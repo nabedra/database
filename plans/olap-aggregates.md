@@ -15,7 +15,7 @@ Python:
 from nabedra import agg, col
 
 rows = (
-    orders.where(col("amount") > 0)
+    orders.where(col("amount") > 0.0)
     .group_by("country", "status")
     .aggregate(
         revenue=agg.sum("amount"),

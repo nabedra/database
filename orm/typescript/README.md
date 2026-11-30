@@ -35,6 +35,79 @@ write's response, it throws `UnknownOutcomeError`, which carries the request
 identity so you can find out what happened. To track accepted work yourself,
 use `submit` and `receipt` with the run and request ID.
 
+## Aggregates
+
+On an OLAP server, aggregates compute dashboard numbers without collecting the
+rows. They run on the OLAP engine only; an OLTP server rejects them with
+`ValidationError`.
+
+```typescript
+import { agg, col } from "nabedra"
+
+const orders = await db.createTable("orders",
+  { id: String, country: String, status: String, amount: Number, quantity: BigInt }, "id")
+const topMarkets = await orders
+  .where(col("amount").gt(0))
+  .groupBy("country", "status")
+  .aggregate({ revenue: agg.sum("amount"), orders: agg.count(), avgAmount: agg.avg("amount") })
+  .orderBy("revenue", true)
+  .limit(20)
+  .collect()
+// [{ country: "ES", status: "paid", revenue: 1234.5, orders: 10n, avgAmount: 123.45 }, ...]
+
+const [totals] = await orders.aggregate({ orders: agg.count(), units: agg.sum("quantity") }).collect()
+```
+
+Each key of the object you pass to `aggregate` names one output column. The
+`agg` functions build immutable `agg.Aggregate` values and make no requests:
+
+| Function | Column types | Result type | No matching rows, without `groupBy` |
+| --- | --- | --- | --- |
+| `agg.count()` | none | `bigint` | `0n` |
+| `agg.sum(column)` | `BigInt`, `Number` | the column's type | `0n` or `0` |
+| `agg.avg(column)` | `BigInt`, `Number` | `number` | `null` |
+| `agg.min(column)` | `BigInt`, `Number`, `String` | the column's type | `null` |
+| `agg.max(column)` | `BigInt`, `Number`, `String` | the column's type | `null` |
+
+A `bigint` sum is exact. If a group's sum leaves the signed 64-bit range, the
+query fails with `LimitExceededError` ("sum exceeds int64"). A float sum or
+average that overflows fails the same way. `Boolean` columns can be group
+columns but cannot be aggregated.
+
+`groupBy(...columns)` takes 1 to 16 unique columns of any type, and
+`aggregate({...})` takes 1 to 64 named aggregates. `Table` has both as
+shortcuts. The builders can come in any order, and a repeated call replaces the
+previous setting. With a typed table, the compiler checks the columns and their
+types, and `collect()` returns rows typed with the group columns, then the
+aggregates.
+
+- `where` filters rows before grouping. `limit` and `orderBy` apply to groups.
+  `orderBy` takes a group column or an aggregate name.
+- Without `groupBy`, the result is exactly one row, also when no row matches.
+  That row is the only place a value can be `null`: `avg`, `min` and `max` of no
+  rows. The row types say so. `AggregateRow` is the untyped row type.
+- Without `orderBy`, groups come in ascending order of the group columns. With
+  `orderBy`, ties break by that same ascending order, also for descending
+  order. Strings compare by Unicode code point. `-0` and `0` are one group,
+  returned as `0`.
+- `count()` returns the number of groups after `limit`, and `explain()` shows
+  the aggregate step. An aggregate query cannot be streamed; use `collect()`.
+- The collect limits apply to the groups: at most 10,000 within an 8 MiB
+  response, or the query fails with `LimitExceededError`. Add a smaller
+  `limit`.
+
+The client throws `ValidationError` before it sends an invalid query: unknown
+or duplicate columns and bad types when you call `groupBy` or `aggregate`, and,
+at `collect`, `count` or `explain`, `groupBy` without `aggregate`, `select`
+together with `aggregate`, an aggregate named like a group column, or an
+`orderBy` column that is neither a group column nor an aggregate name. The
+[Python reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
+describes the same rules in full. Joins, `HAVING`, expressions inside
+aggregates, distinct counts and time bucketing are not available; for a per-day
+chart, store the day in its own column and group by it.
+
+## Streaming
+
 Queries can also stream their results in batches:
 
 ```typescript

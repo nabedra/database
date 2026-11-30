@@ -193,7 +193,7 @@ export class Translator {
     }
     if (op.startsWith("query.") && !Object.hasOwn(payload, "query")) {
       const query = {}
-      for (const key of ["select", "filter", "order_by", "limit"]) {
+      for (const key of ["select", "filter", "group_by", "aggregates", "order_by", "limit"]) {
         query[key] = Object.hasOwn(payload, key) ? payload[key] : null
         delete payload[key]
       }
@@ -391,7 +391,7 @@ test("rendering and translation", () => {
   const [op, payload] = tr.translate('{"op":"query.count","table":"t","limit":3,"x":2.0}')
   assert.equal(op, "query.count")
   assert.equal(JSON.stringify(payload),
-    '{"x":2.0,"table_id":"abc","query":{"select":null,"filter":null,"order_by":null,"limit":3}}')
+    '{"x":2.0,"table_id":"abc","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":3}}')
   assert.equal(tr.translate('{"op":"table.get","table":"x","key":1}')[1].table_id, missingTableId)
   assert.equal(tr.translate('{"op":"table.describe","name":"t"}')[1].name, "p_t")
   assert.deepEqual(tr.render("query.explain", {}, "scan p_t (11111111-1111-4111-8111-111111111111)"),
