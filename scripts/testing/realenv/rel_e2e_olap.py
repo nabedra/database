@@ -799,11 +799,14 @@ def dashboard(db, url, token, cluster, args):
         model = {row["id"]: row for row in stable[name]}
         for partition in acknowledged:
             model.update({key: row for (owner, key), row in partition.items() if owner == name and row is not None})
+        actual = table.where(col("id") < 0).collect()
+        observed_rows = {row["id"]: row for row in actual}
+        assert len(observed_rows) == len(actual), (name, "duplicate mutable rows")
         for partition in uncertain:
             for (owner, key), alternate in partition.items():
                 if owner != name:
                     continue
-                observed = table.get(key)
+                observed = observed_rows.get(key)
                 assert observed in (model.get(key), alternate), (name, key, observed)
                 if observed is None:
                     model.pop(key, None)
@@ -811,7 +814,6 @@ def dashboard(db, url, token, cluster, args):
                     model[key] = observed
         actual_count = table.query().count()
         assert actual_count == len(model), (name, "count", actual_count, len(model))
-        actual = table.where(col("id") < 0).collect()
         expected_rows = [model[key] for key in sorted(model) if key < 0]
         assert actual == expected_rows, (name, "mutable rows", len(actual), len(expected_rows))
         for offset in range(0, len(stable[name]), 5_000):
