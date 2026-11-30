@@ -75,6 +75,7 @@ class LocalCluster:
     def __init__(self, binary, root, count, partition_size):
         self.binary, self.root, self.count = str(binary.resolve()), root.resolve(), count
         self.children, self.workers, self.channels = [], {}, []
+        self.worker_starts = Counter()
         self.url = f"http://127.0.0.1:{port()}"
         self.worker_urls = [f"http://127.0.0.1:{port()}" for _ in range(count)]
         self.identity = str(uuid.uuid4())
@@ -107,9 +108,9 @@ class LocalCluster:
             self.start_worker(index)
         self.wait_ready()
 
-    def spawn(self, *args, env=None, pass_fds=()):
+    def spawn(self, *args, env=None, pass_fds=(), diagnostics=None):
         process = subprocess.Popen(args, env=env or self.env, pass_fds=pass_fds,
-                                   stdout=subprocess.PIPE, stderr=self.log)
+                                   stdout=subprocess.PIPE, stderr=diagnostics or self.log)
         self.children.append(process)
         return process
 
@@ -139,15 +140,21 @@ class LocalCluster:
                      "version": 1, "cluster_id": self.identity, "node_id": self.worker_ids[index],
                      "request_id": None, "api_urls": [self.url], "advertise_url": url,
                      "storage": self.storage, "enrollment_token": "e" * 43, "tls": None})
-        child = self.spawn(self.binary, "worker", "--bootstrap", str(path))
+        self.worker_starts[index] += 1
+        diagnostic_path = self.root / f"worker-{index}-boot-{self.worker_starts[index]}.log"
+        with diagnostic_path.open("wb") as diagnostics:
+            child = self.spawn(self.binary, "worker", "--bootstrap", str(path), diagnostics=diagnostics)
         self.workers[index] = child
         assert announcement(child)["bound_url"] == url
-        wait_for(
-            lambda: (node := self.node(index)) and node["state"] == "ready"
-            and node["incarnation"] != (previous or {}).get("incarnation"),
-            f"worker {index} did not reach ready with its new incarnation",
-            50,
-        )
+
+        def ready():
+            if child.poll() is not None:
+                raise AssertionError(f"worker {index} exited {child.returncode} before readiness: {diagnostic_path}")
+            node = self.node(index)
+            return (node and node["state"] == "ready"
+                    and node["incarnation"] != (previous or {}).get("incarnation"))
+
+        wait_for(ready, f"worker {index} did not reach ready with its new incarnation", 50)
 
     def node(self, index):
         database = (self.root / "objects.sqlite").as_uri() + "?mode=ro"
@@ -725,6 +732,7 @@ def dashboard(db, url, token, cluster, args):
     last_metrics = Counter()
     last_error_count = 0
     restart_done = False
+    restart_failure = None
     report("dashboard-start", stable_rows={key: len(val) for key, val in stable.items()},
            readers=args.readers, writers=args.writers, seconds=args.seconds)
     with ThreadPoolExecutor(max_workers=args.readers + args.writers) as pool:
@@ -739,7 +747,13 @@ def dashboard(db, url, token, cluster, args):
                         receipts_at_restart = list(recent_receipts)
                     report("dashboard-restart", elapsed=round(time.monotonic() - start, 2),
                            sampled_receipts=len(receipts_at_restart))
-                    cluster.restart()
+                    try:
+                        cluster.restart()
+                    except (AssertionError, subprocess.TimeoutExpired) as error:
+                        restart_failure = error
+                        report("dashboard-restart-failed", elapsed=round(time.monotonic() - start, 2),
+                               error=type(error).__name__, message=str(error))
+                        break
                     fault.clear()
                     restart_done = True
                     report("dashboard-restart-ready", elapsed=round(time.monotonic() - start, 2))
@@ -778,6 +792,10 @@ def dashboard(db, url, token, cluster, args):
     load_elapsed = round(time.monotonic() - start, 2)
     report("dashboard-load-ended", elapsed=load_elapsed, writes=dict(write_counts),
            uncertain_writes=sum(map(len, uncertain)))
+    if restart_failure is not None:
+        if not isinstance(cluster, LocalCluster):
+            raise restart_failure
+        cluster.wait_ready()
     if receipts_at_restart:
         states = Counter()
         settle_deadline = time.monotonic() + 40
@@ -829,6 +847,8 @@ def dashboard(db, url, token, cluster, args):
                       "count": count, "during_restart": during_restart}
                      for (kind, err, code, message, during_restart), count in failures.items()])
     assert not any(error == "AssertionError" for _, error, _, _, _ in failures), "live model mismatch"
+    if restart_failure is not None:
+        raise restart_failure
 
 
 def main():

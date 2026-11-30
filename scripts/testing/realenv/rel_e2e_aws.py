@@ -3,7 +3,7 @@
 
 No credentials are loaded in this driver. Each server launch sources the supplied
 dotenv in its own shell immediately before exec. A separate, prefix-guarded
-cleanup child uses the same credential file solely for S3 object cleanup.
+cleanup child passes the file's credentials directly to its S3 client.
 """
 import argparse
 from datetime import datetime, timezone
@@ -32,13 +32,19 @@ KNOWN_STARTUP_MESSAGES = (
 )
 
 
-def cleanup(prefix):
+def cleanup(file, prefix):
     if PREFIX_RE.fullmatch(prefix) is None:
         raise ValueError("unexpected cleanup prefix")
     import boto3
+    from acceptance_support import load_config
 
-    bucket = os.environ["BUCKET_NAME"]
-    s3 = boto3.client("s3", region_name=os.environ["AWS_REGION"])
+    config = load_config(file)
+    credentials = config._aws_env()
+    s3 = boto3.client("s3", region_name=config.region,
+                      aws_access_key_id=credentials["AWS_ACCESS_KEY_ID"],
+                      aws_secret_access_key=credentials["AWS_SECRET_ACCESS_KEY"],
+                      aws_session_token=credentials.get("AWS_SESSION_TOKEN"))
+    bucket = config.bucket
     objects = []
     try:
         for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=prefix):
@@ -151,14 +157,11 @@ exec "$@"
 
 
 def cleanup_child(file, prefix):
-    subprocess.run(["bash", "-c", '''set -ae
-. "$1"
-set +a
-shift
-exec "$@"
-''', "rel-e2e-cleanup", str(file), sys.executable, str(Path(__file__).resolve()),
-                    "--internal-cleanup", prefix],
-                   env={"PATH": os.defpath, "AWS_EC2_METADATA_DISABLED": "true"}, check=True, timeout=90)
+    subprocess.run([sys.executable, str(Path(__file__).resolve()),
+                    "--credentials", str(file), "--internal-cleanup", prefix],
+                   env={"PATH": os.defpath, "AWS_EC2_METADATA_DISABLED": "true",
+                        "AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull},
+                   check=True, timeout=90)
 
 
 def main():
@@ -177,7 +180,7 @@ def main():
     args = parser.parse_args()
     if args.internal_cleanup:
         try:
-            cleanup(args.internal_cleanup)
+            cleanup(args.credentials, args.internal_cleanup)
         except Exception as error:
             report("aws-cleanup-error", type=type(error).__name__)
             sys.exit(1)
