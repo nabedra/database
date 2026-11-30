@@ -430,6 +430,22 @@ impl QueueRuntime {
         Ok(applied)
     }
 
+    fn install_join_queue(&self, base: JoinBase, root: &Control, q: RequestQueue) -> Result<()> {
+        self.admit_join_reset(JoinReset::Queue, base, root, || {
+            let mut current = self.queue.lock().unwrap();
+            // A first enrollment can become Ready without another reset.
+            // A newer queue may have started after the last control read.
+            if current.as_ref().is_some_and(|installed| {
+                installed.scheduler_term() > q.scheduler_term()
+                    || installed.membership_revision() > base.revision
+            }) {
+                return Err(unavailable());
+            }
+            *current = Some(q);
+            Ok(())
+        })
+    }
+
     /// Drop the side state of a discarded, never-accepted proposal.
     fn forget_proposal(&self, key: &RequestKey) {
         self.retained_data.lock().unwrap().remove(key);
@@ -1798,11 +1814,8 @@ impl Worker {
                 .map_err(|e| e.protocol())?;
                 q.install_snapshot(snapshot).map_err(|e| e.protocol())?;
                 let snapshot = q.snapshot();
-                self.queue
-                    .admit_join_reset(JoinReset::Queue, base, root, || {
-                        *self.queue.queue.lock().unwrap() = Some(q);
-                        Ok(())
-                    })?;
+                let current = self.root().await?;
+                self.queue.install_join_queue(base, &current, q)?;
                 Ok(Reply::Snapshot {
                     snapshot,
                     done: true,
@@ -2733,6 +2746,27 @@ mod join_tests {
         let record = q.propose(body(request), 0).unwrap();
         q.acknowledge(record.identity(), id(10)).unwrap();
         q.acknowledge(record.identity(), id(11)).unwrap()
+    }
+
+    #[test]
+    fn r03_delayed_bootstrap_cannot_clear_work_in_a_new_term() {
+        let runtime = QueueRuntime::new();
+        let authenticated = fixture_root(1);
+        let base = JoinBase::of(&authenticated);
+        let (old_copy, mut new_owner) = queues();
+        new_owner.takeover_in_place(2, 2, [id(11)].into()).unwrap();
+        let record = new_owner.propose(body(1), 0).unwrap();
+        new_owner.acknowledge(record.identity(), id(11)).unwrap();
+        runtime.install_fixture_queue(new_owner);
+
+        // The last holder disappeared during ingress. The recipient enrolled
+        // with no second reset and acknowledged work in the successor term.
+        assert!(
+            runtime
+                .install_join_queue(base, &authenticated, old_copy)
+                .is_err()
+        );
+        assert!(runtime.record(record.identity()).unwrap().accepted);
     }
 
     #[test]

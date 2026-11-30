@@ -1040,9 +1040,10 @@ async fn accept(
             {
                 return Err(wire::unauthorized().into());
             }
+            let current = worker.root().await?;
             worker
                 .queue
-                .admit_join_reset(JoinReset::Stream, base, root, || {
+                .admit_join_reset(JoinReset::Stream, base, &current, || {
                     worker.queue.streams.reset_replica(fence)
                 })?;
             ControlReply::Installed
