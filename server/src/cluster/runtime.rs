@@ -46,7 +46,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, UnixStream},
-    sync::watch,
+    sync::{Semaphore, SemaphorePermit, watch},
     time::Instant,
 };
 use uuid::Uuid;
@@ -89,6 +89,35 @@ fn deadline() -> Instant {
     time::now() + Duration::from_secs(10)
 }
 
+struct QueueExchanges {
+    submits: Semaphore,
+    lookups: Semaphore,
+}
+
+impl QueueExchanges {
+    fn new() -> Self {
+        Self {
+            // Leave room in the worker's sixteen submission and eight receipt slots.
+            submits: Semaphore::new(8),
+            lookups: Semaphore::new(4),
+        }
+    }
+
+    async fn acquire(&self, submission: bool) -> Result<SemaphorePermit<'_>> {
+        let lane = if submission {
+            &self.submits
+        } else {
+            &self.lookups
+        };
+        let end = time::now() + Duration::from_secs(5);
+        match time::timeout_at(end, lane.acquire()).await {
+            Ok(Ok(permit)) if time::now() < end => Ok(permit),
+            Ok(Err(_)) => Err(unavailable()),
+            _ => Err(failure(ErrorCode::Overloaded)),
+        }
+    }
+}
+
 struct Api {
     bridge: Option<provider_runtime::Bridge>,
     attached: AttachedConfig,
@@ -104,6 +133,7 @@ struct Api {
     data: Executor,
     controls: Executor,
     submissions: Executor,
+    queue_exchanges: QueueExchanges,
     stream_frontend: crate::api::stream::Frontend,
     accepting: AtomicBool,
     cold_start: AtomicBool,
@@ -589,11 +619,13 @@ impl Api {
         &self,
         command: crate::node::queue_runtime::Command,
     ) -> Result<crate::node::queue_runtime::Reply> {
+        let submission = matches!(command, crate::node::queue_runtime::Command::Submit { .. });
+        // Wait before loading authority. Expiry here precedes any signed exchange.
+        let _permit = self.queue_exchanges.acquire(submission).await?;
         let loaded = self.load().await?;
         let root = loaded.root();
         let node = crate::node::queue_runtime::scheduler(root)?;
         let bytes = serde_json::to_vec(&command).map_err(|_| invalid())?;
-        let submission = matches!(command, crate::node::queue_runtime::Command::Submit { .. });
         let bytes =
             crate::node::queue_transport::exchange(&self.client, &self.signer, root, node, bytes)
                 .await
@@ -1247,6 +1279,7 @@ async fn api_process(
         data: Executor::new(data_coordination, 0)?,
         controls: Executor::new(8, 0)?,
         submissions: Executor::new(16, 0)?,
+        queue_exchanges: QueueExchanges::new(),
         stream_frontend: crate::api::stream::Frontend::new()?,
         accepting: AtomicBool::new(false),
         cold_start: AtomicBool::new(cold_start),
@@ -1702,6 +1735,24 @@ mod queue_response_tests {
         assert_eq!(value["error"]["outcome"], "not_applied");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn q02_queue_exchanges_have_independent_bounded_lanes() {
+        let exchanges = QueueExchanges::new();
+        let submits = exchanges.submits.try_acquire_many(8).unwrap();
+        let lookup = exchanges.acquire(false).await.unwrap();
+        let lookups = exchanges.lookups.try_acquire_many(3).unwrap();
+        let start = time::now();
+
+        let (submit, lookup_wait) = tokio::join!(exchanges.acquire(true), exchanges.acquire(false));
+        assert_eq!(submit.unwrap_err().code, ErrorCode::Overloaded);
+        assert_eq!(lookup_wait.unwrap_err().code, ErrorCode::Overloaded);
+        assert_eq!(time::now() - start, Duration::from_secs(5));
+
+        drop((submits, lookup, lookups));
+        assert!(exchanges.acquire(true).await.is_ok());
+        assert!(exchanges.acquire(false).await.is_ok());
+    }
+
     #[tokio::test]
     async fn u02_q02_preadmission_overload_is_definite_on_api_and_worker() {
         use super::super::attachment::tests::{Fixture, candidate, store};
@@ -1787,6 +1838,7 @@ mod queue_response_tests {
             data: Executor::new(1, 0).unwrap(),
             controls: Executor::new(1, 0).unwrap(),
             submissions: Executor::new(1, 0).unwrap(),
+            queue_exchanges: QueueExchanges::new(),
             stream_frontend: crate::api::stream::Frontend::new().unwrap(),
             accepting: AtomicBool::new(true),
             cold_start: AtomicBool::new(false),
