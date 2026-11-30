@@ -3131,7 +3131,7 @@ mod join_tests {
         }
         assert!(!running.is_empty());
         assert_eq!(q.pending(), running.len());
-        let data = "x".repeat((4 << 20) - 64);
+        let data = "x".repeat((4 << 20) - 63);
         for key in running {
             let response = crate::api::response::encode_success(key.request_id, &data, false);
             assert_eq!(response.body.len(), 4 << 20);
