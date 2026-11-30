@@ -836,9 +836,15 @@ mod tests {
             changes.row(&[2, 0], ts, true).unwrap();
             assert!(changes.items.is_empty());
             assert!(changes.oldest_row.is_none());
-            changes.row(&[1, 0], ts, false).unwrap();
+            let mut logical = [3; 1024];
+            logical[0] = 1;
+            changes.row(&logical, ts, false).unwrap();
             assert_eq!(changes.oldest_row, on.then_some(ts));
             assert_eq!(changes.items.first(), on.then_some(&DELETE));
+            if on {
+                assert_eq!(changes.items.len(), 13 + logical.len());
+                assert!(changes.items.capacity() <= 2 * changes.items.len());
+            }
         }
     }
 
