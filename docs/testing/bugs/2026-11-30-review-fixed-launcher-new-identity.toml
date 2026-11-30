@@ -1,0 +1,14 @@
+id = "REVIEW-fixed-launcher-new-identity"
+title = "The direct fixed launcher minted a new cluster identity on every launch and could not reopen its own database"
+class = "other"
+module = "orm"
+guarantees = []
+scenarios = []
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "orm/python/tests/test_cli_fixed_restart.py test_shortcut_restart_reuses_its_identity; orm/typescript/tests/cliFixed.test.mjs DR-11"
+seed = "unknown"
+why_not_caught = "CLI tests launched each fixed setup once against a fixture binary that accepted any identity; no test restarted a database through the shortcut."
+invariant_added = "A fixed launch either reuses the saved cluster ID and tokens or stops with the serve --config command; a new identity is never offered to storage that already holds a database."
+fix_commits = ["8a43d23199e7a7ac03fef368f9d13b1b2f57079c", "304ed86b6e16778fffa3c50bd134dbe0ca119e4f", "fcf1bdc71a587f78f1557aae17bbed58f6702463"]
+revert_patch_ok = true
