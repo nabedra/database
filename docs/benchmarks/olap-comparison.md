@@ -65,3 +65,26 @@ python scripts/plot_olap_compare.py path/to/results.json
 - The concurrency test uses closed-loop clients and no think time. Queueing inside each engine counts toward latency, and the offered rate falls when responses slow. Validation is outside the latency timer and still consumes client time before the next request. Python validation and result conversion can limit measured throughput for fast paths. These results characterize this query mix at the chosen client counts only.
 - Request deadlines and cancellation differ between network clients and embedded or local JVM readers. Inspect error, drain and sample counts alongside latency and throughput. The latency percentiles summarize correct in-window queries. The 60-second window ends submissions. Waiting for in-flight queries can extend total runtime.
 - A short run at each load point and a single first execution are sensitive to background work and cache state. Treat a single pass as an observation for its exact source revisions, machine and configuration.
+
+## Aggregate branch evidence
+
+Group B remains pending verification on the release SHA. The combined server and Python ORM revision
+`68c4fa0b591c3a5d690768b29df6ebb0d6f30315` was tested separately through the ordinary ORM. Its
+12 warm executions at each successful size matched the oracle, including all 24 group rows.
+This supplement runs Group B directly after ingestion. In the full comparison, the alternatives run
+Group B after Group A. The supplement does not measure the concurrent dashboard mix.
+
+The initial 100,000-row run with a 1 GiB task budget returned an unknown mutation outcome before it
+published any Parquet files. A fresh cluster on the same source revision used a successful read-only
+catalog readiness probe before ingestion and completed Group B. Both outcomes are recorded. The
+512 MiB task budget rejected the next batch after acknowledging 70,000 rows.
+
+| Rows | Worker task budget | First (ms) | Warm median (ms) | Warm p95 (ms) | Outcome |
+| --- | --- | --- | --- | --- | --- |
+| 10,000 | 512 MiB | 228.075 | 296.825 | 447.030 | verified against the oracle |
+| 50,000 | 512 MiB | 461.353 | 455.394 | 493.480 | verified against the oracle |
+| 100,000 | 512 MiB | — | — | — | RuntimeError: ingest stopped after 70,000 acknowledged rows: LimitExceededError: worker resource limit exceeded |
+| 100,000 | 1 GiB, initial | — | — | — | UnknownOutcomeError: logical request outcome unavailable |
+| 100,000 | 1 GiB, fresh cluster | 581.696 | 597.678 | 709.585 | verified against the oracle |
+
+[Initial aggregate branch report](results/2026-11-30-68c4fa0b591c/report.md) · [100k readiness rerun](results/2026-11-30-68c4fa0b591c/readiness-rerun/report.md)
