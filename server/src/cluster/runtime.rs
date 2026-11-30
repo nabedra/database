@@ -618,13 +618,6 @@ impl Api {
     ) -> Result<crate::node::queue_runtime::Reply> {
         use crate::node::queue_runtime::Command;
         let submission = matches!(command, Command::Submit { .. });
-        // Wait before loading authority. Expiry here precedes any signed exchange.
-        let _permit = match &command {
-            Command::Submit { .. } | Command::Lookup { .. } => {
-                Some(self.queue_exchanges.acquire(submission).await?)
-            }
-            _ => None,
-        };
         let loaded = self.load().await?;
         let root = loaded.root();
         let node = crate::node::queue_runtime::scheduler(root)?;
@@ -665,8 +658,16 @@ impl Api {
         &self,
         bytes: Vec<u8>,
         context: Option<crate::storage::context::RequestContext>,
+        disconnected: impl Future + Send,
     ) -> Result<crate::request_queue::RequestRecord> {
         protocol::parse_request(&bytes)?;
+        // A caller can withdraw while queued. Once admitted, keep the signed
+        // submission independent of its socket so the worker can finish it.
+        let _permit = tokio::select! {
+            biased;
+            _ = disconnected => return Err(unavailable()),
+            permit = self.queue_exchanges.acquire(true) => permit?,
+        };
         match self
             .queue_call(crate::node::queue_runtime::Command::Submit {
                 body: bytes,
@@ -684,6 +685,7 @@ impl Api {
         request_id: Uuid,
         context: Option<crate::storage::context::RequestContext>,
     ) -> Result<crate::request_queue::Receipt> {
+        let _permit = self.queue_exchanges.acquire(false).await?;
         match self
             .queue_call(crate::node::queue_runtime::Command::Lookup {
                 run_id,
@@ -777,8 +779,9 @@ impl receipt_observation::QueueAccess for Api {
         &self,
         body: Vec<u8>,
         context: Option<crate::storage::context::RequestContext>,
+        disconnected: impl Future + Send,
     ) -> Result<crate::request_queue::RequestRecord> {
-        Api::submit(self, body, context).await
+        Api::submit(self, body, context, disconnected).await
     }
     async fn lookup(
         &self,
@@ -910,9 +913,8 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
         Ok(v) => v,
         Err(error) => return response(encode_error(None, error)),
     };
-    // Dropping the HTTP future signals the detached operation to stop observing
-    // once submission resolves.
-    let (_client, disconnected) = oneshot::channel();
+    // Signal disconnect to the admission wait and receipt observation.
+    let (_client, disconnected) = oneshot::channel::<()>();
     let work = admitted.spawn(move || async move {
         let result = async {
             let _staging = api.pool.scheduler().charge_memory(
@@ -974,13 +976,14 @@ async fn submit_request(State(api): State<Arc<Api>>, request: Request) -> Respon
         Ok(admitted) => admitted,
         Err(error) => return response(encode_error(None, error)),
     };
+    let (_client, disconnected) = oneshot::channel::<()>();
     let operation=admitted.spawn(move||async move{
         if !api.accepting.load(Ordering::Acquire){return Err(unavailable());}
         let _staging=api.pool.scheduler().charge_memory(0,(3*protocol::MAX_BODY_BYTES+protocol::MAX_DECODED_PAYLOAD_BYTES) as u64)?;
         let length=http::framing(request.headers(),protocol::MAX_BODY_BYTES,false)?.ok_or_else(invalid)?;
         let bytes=http::read_small(request.into_body(),length,time::now()+Duration::from_secs(30)).await?;
         let parsed=protocol::parse_request(&bytes)?;let id=parsed.request_id;drop(parsed);
-        Ok(match api.submit(bytes, context).await{
+        Ok(match api.submit(bytes, context, disconnected).await{
             Ok(record)=>EncodedResponse{status:202,body:serde_json::to_vec(&json!({"request_id":record.request_id,"run_id":record.run_id,"state":"queued"})).map_err(|_|invalid())?},
             Err(error)=>encode_error(Some(id),error),
         })
@@ -1656,6 +1659,18 @@ mod queue_response_tests {
         };
         assert_eq!(control.code, ErrorCode::StorageUnavailable);
         drop(lookups);
+
+        let submits = api.queue_exchanges.submits.try_acquire_many(8).unwrap();
+        let (client, disconnected) = oneshot::channel::<()>();
+        let submitting = api.submit(read, None, disconnected);
+        let mut submitting = std::pin::pin!(submitting);
+        assert!(futures_util::poll!(&mut submitting).is_pending());
+        drop(client);
+        let Err(canceled) = submitting.await else {
+            panic!("disconnected submission acquired a permit");
+        };
+        assert_eq!(canceled.code, ErrorCode::StorageUnavailable);
+        drop(submits);
 
         peer.abort();
         let _ = peer.await;

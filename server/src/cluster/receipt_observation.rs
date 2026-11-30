@@ -17,6 +17,7 @@ pub(super) trait QueueAccess {
         &self,
         body: Vec<u8>,
         context: Option<RequestContext>,
+        disconnect: impl Future + Send,
     ) -> impl Future<Output = Result<RequestRecord>> + Send;
     fn lookup(
         &self,
@@ -68,7 +69,12 @@ pub(super) async fn route<Q: QueueAccess, S>(
     let mutation = parsed.operation.is_mutation();
     drop(parsed);
     let completion_end = time::now() + OPERATION_TIMEOUT;
-    let submitted = timeout_at(completion_end, queue.submit(bytes, context.clone())).await;
+    let mut disconnect = std::pin::pin!(disconnect);
+    let submitted = timeout_at(
+        completion_end,
+        queue.submit(bytes, context.clone(), disconnect.as_mut()),
+    )
+    .await;
     let record = match submitted {
         Ok(Ok(record)) if time::now() < completion_end => record,
         Ok(Err(error)) if time::now() < completion_end => {
@@ -207,6 +213,7 @@ mod tests {
             &self,
             body: Vec<u8>,
             context: Option<RequestContext>,
+            _disconnect: impl Future + Send,
         ) -> Result<RequestRecord> {
             self.submissions.lock().unwrap().push((body, context));
             Ok(self.accepted.clone())
