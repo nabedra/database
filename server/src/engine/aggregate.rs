@@ -31,7 +31,7 @@ impl Serialize for AggregateRow {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct GroupKey(Vec<GroupValue>);
+struct GroupKey(Box<[GroupValue]>);
 
 // The internal format tags scalars so a streaming decoder can decode values
 // without buffering their raw JSON. Float bits retain the exact scan value.
@@ -85,9 +85,10 @@ impl PartialEq for GroupKey {
 impl Eq for GroupKey {}
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Group {
     rows: u64,
-    partials: Vec<Partial>,
+    partials: Box<[Partial]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -484,7 +485,7 @@ fn merge(
         }
     }
     if merged.entries.is_empty() && query.group_by.is_none() {
-        let key = GroupKey(Vec::new());
+        let key = GroupKey(Box::new([]));
         let group = new_group(table, query);
         merged.bytes = group_bytes(&key, &group, fixed);
         check_memory(merged.bytes, memory_limit)?;
@@ -526,7 +527,9 @@ pub(crate) fn reduce_collect(
                 .map(|spec| spec.name.clone()),
         )
         .collect();
-    let materialized = if query.order_by.is_some() {
+    let materialized = if len > MAX_RESULT_ROWS || len == 0 {
+        0
+    } else if query.order_by.is_some() {
         groups.len()
     } else {
         len

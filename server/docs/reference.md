@@ -285,8 +285,9 @@ ties. Float group keys treat both signs of zero as `0.0`.
 `count` takes `column: null` and returns an `int64`. `sum` and `avg` take an
 `int64` or `float64` column. `sum` returns the column type and fails with
 `limit_exceeded` if the final integer sum is outside the `int64` range. `avg`
-returns `float64`. `min` and `max` preserve the type of an `int64`, `float64`
-or `utf8` column. A global aggregate uses `group_by: null` and produces one
+returns `float64`. Float sums and averages that exceed the finite `float64`
+range also return `limit_exceeded`. `min` and `max` preserve the type of an
+`int64`, `float64` or `utf8` column. A global aggregate uses `group_by: null` and produces one
 row before `limit`, even when no rows match. Its empty result has zero for
 `count` and `sum`, and `null` for `avg`, `min` and `max`.
 

@@ -1578,6 +1578,7 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
     // must still make progress while previous group tables retain memory.
     let limit = pool.resources().task_memory_limit_bytes;
     let budget = match &work {
+        Work::Initialize(Initial::Stream, _) | Work::Discard => 0,
         Work::Command(Command::AppendAggregate(bytes)) => bytes.len() as u64,
         Work::Command(Command::ReadAggregate) => MAX_DATA_BYTES as u64,
         Work::Command(Command::BeginCheckedResult { result, .. }) => {
@@ -1593,7 +1594,7 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
         Work::Command(Command::StartSend {
             job,
             request: false,
-        }) if job.task.aggregate_query().is_some() => 4096,
+        }) if job.task.aggregate_query().is_some() => 2 * crate::protocol::MAX_BODY_BYTES as u64,
         Work::Command(Command::CommitAggregateEof | Command::TakeAggregate) => 0,
         _ => limit,
     };
