@@ -145,12 +145,11 @@ pub(crate) async fn attach_storage<B: ObjectStore>(
     match (control, catalog) {
         (Some(control), catalog) => {
             let attached = check_attach(control, local, expected_name, expected_provisioning)
-                .map_err(|error| {
+                .inspect_err(|_| {
                     eprintln!(
                         "nabedra-db: the storage prefix holds a different cluster; use the \
                          config and auth files from its first launch, unchanged"
                     );
-                    error
                 })?;
             let new = match catalog {
                 Some(_) => false,
