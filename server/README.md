@@ -7,76 +7,78 @@ an API and a worker in one process. A cluster runs them as separate processes.
 
 ## Get started
 
-You need Rust 1.94.1 or newer, an S3 bucket that already exists, and AWS
-credentials that can read objects under your database prefix and write them
-with conditional writes. The server never creates buckets.
+You need Rust 1.94.1 or newer, Python 3.11 or newer, and an existing S3
+general purpose bucket. Use a new, empty prefix. Grant the server's AWS
+identity bucket-level `s3:ListBucket` so S3 can report a missing object as
+404. Grant `s3:GetObject` and `s3:PutObject` on objects under the prefix.
+Your policy must allow conditional writes. See the
+[S3 permissions and endpoint settings](https://github.com/nabedra/database/blob/main/server/docs/reference.md#s3-permissions).
 
-Install the published server:
+Install the server and Python CLI:
 
 ```sh
 cargo install nabedra-database --version 0.3.0 --locked
 nabedra-db --version
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install 'nabedra[database]==0.3.0'
 ```
 
-Then pick a prefix for the new database, choose a private bearer token, and
-start the server:
+Set up the database once, then start it from the saved configuration:
 
 ```sh
 export AWS_PROFILE='<configured-profile>'
-export AWS_REGION='<bucket-region>'
-export NABEDRA_S3_BUCKET='<existing-bucket>'
-export NABEDRA_S3_PREFIX='nabedra-v0/'
-export NABEDRA_TOKEN='<your-private-bearer-token>'
-nabedra-db serve --host 127.0.0.1 --port 8000
+nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
+  --region eu-west-1 --output nabedra-database.json --non-interactive
+nabedra database serve --config nabedra-database.json --local-workers 1
 ```
 
-The AWS SDK also picks up credentials from environment variables or an
-instance role, in which case you can leave out `AWS_PROFILE`. The server
-doesn't read `.env` files.
+Replace the profile, bucket, prefix and region with your own values. You can
+omit `AWS_PROFILE` when you use environment credentials or an instance role.
+The server does not read `.env` files or create buckets. For an S3-compatible
+store, set `AWS_ENDPOINT_URL_S3` and, if required by the store,
+`NABEDRA_S3_FORCE_PATH_STYLE=true` before starting the server.
 
-Run only one `serve` process per bucket and prefix. If you need several APIs or
-workers, follow the
-[cluster deployment reference](https://github.com/nabedra/database/blob/main/server/docs/reference.md#cluster-process-acceptance)
-instead.
-
-Check that the server is ready from another terminal:
+Keep `nabedra-database.json` and the protected `nabedra-database.auth.json`.
+Both are needed to reopen the database. In another terminal, wait for
+`/health/ready` to return HTTP 200, then get the data token for your client:
 
 ```sh
 curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
+export NABEDRA_TOKEN="$(python3.11 -c 'import json; print(json.load(open("nabedra-database.auth.json"))["data_token"])')"
 ```
 
-Now connect with the [Python ORM](https://github.com/nabedra/database/blob/main/orm/python/README.md),
-using the same token. Clients only need the server URL and the token. AWS
-credentials stay on the server. To serve HTTPS, add
-`--tls-cert /path/to/cert.pem --tls-key /path/to/key.pem`.
+Connect with the
+[Python ORM](https://github.com/nabedra/database/blob/main/orm/python/README.md)
+using the server URL and that token. Keep AWS credentials and the other
+tokens on the server.
 
-Press Ctrl-C to stop. The server finishes the work it has already admitted
-before it exits. Once every worker has stopped, restart the same database with
-`--cold-start`. That flag opens the committed data with a new, empty request
-queue and abandons any requests that were still outstanding. Read the
-[configuration reference](https://github.com/nabedra/database/blob/main/server/docs/reference.md#configuration)
-before you open a catalog written by an older version or deploy a cluster.
+Press Ctrl-C to stop the server. It stops accepting requests and attempts
+to drain the work it already admitted. After every API and worker process
+from the previous run has exited, restart with the same files:
+
+```sh
+nabedra database serve --config nabedra-database.json --local-workers 1 --cold-start
+```
+
+The new run starts with an empty queue. Keep your receipt IDs to reconcile
+durable writes. If setup is interrupted, keep the prefix intact and contact
+support. See the
+[CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
+for startup, restarts and cluster deployment.
 
 ## Develop from this checkout
 
-From the repository root:
-
-```sh
-CARGO_BUILD_JOBS=2 cargo build --locked --manifest-path server/Cargo.toml
-server/target/debug/nabedra-db serve --host 127.0.0.1 --port 8000
-```
-
-This uses the same S3 environment variables as above. To install the
-checkout's Python CLI and ORM together with a release build of the server, you
-also need Python 3.11 or newer:
+From the repository root, install the checkout's Python CLI and ORM with a
+locked release build of the server:
 
 ```sh
 python3.11 scripts/install_nabedra.py --prefix .nabedra
 .nabedra/bin/nabedra --version --json
 ```
 
-The [CLI and application gateway guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
-covers the installed commands, configuration files and shared compute.
+For a native standalone server with one local worker in the same process, see
+the [native build and startup reference](https://github.com/nabedra/database/blob/main/server/docs/reference.md#build-and-start).
 
 ## Choose an engine
 

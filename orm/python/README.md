@@ -15,7 +15,7 @@ gave the server:
 
 ```sh
 python3.11 -m venv .venv
-.venv/bin/python -m pip install "nabedra[database]"
+.venv/bin/python -m pip install 'nabedra[database]==0.3.0'
 export NABEDRA_TOKEN='<same-token-configured-on-your-server>'
 ```
 
@@ -26,7 +26,7 @@ random name each time, and it doesn't delete the table afterwards:
 import uuid
 from nabedra import Database, col
 
-db = Database(url="http://127.0.0.1:8000", mode="oltp")
+db = Database(url="http://127.0.0.1:8000", mode="olap")
 users = db.create_table(
     "users_" + uuid.uuid4().hex,
     {"id": str, "age": int},
@@ -45,7 +45,16 @@ On an OLAP server, aggregates feed a dashboard without collecting the rows:
 ```python
 from nabedra import agg
 
-orders = db.table("orders")
+orders = db.create_table(
+    "orders_" + uuid.uuid4().hex,
+    {"id": str, "country": str, "amount": float},
+    key="id",
+)
+orders.insert_many([
+    {"id": "a", "country": "ES", "amount": 25.0},
+    {"id": "b", "country": "ES", "amount": 15.0},
+    {"id": "c", "country": "PT", "amount": 20.0},
+])
 revenue_by_country = (
     orders.where(col("amount") > 0.0)
     .group_by("country")
@@ -54,22 +63,26 @@ revenue_by_country = (
     .limit(10)
     .collect()
 )
-# [{"country": "ES", "revenue": 1234.5, "orders": 10}, ...]
+assert revenue_by_country == [
+    {"country": "ES", "revenue": 40.0, "orders": 2},
+    {"country": "PT", "revenue": 20.0, "orders": 1},
+]
 ```
 
 The [aggregates reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
 lists the functions, result types and limits.
 
-The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`. It
-never needs AWS credentials, because those stay on the server. Use HTTPS for
+The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`.
+Use letters, digits and `._~+/-`, with optional `=` padding at the end.
+AWS credentials stay on the server. Use HTTPS for
 any server that isn't on your machine. The client checks the certificate and
 hostname, and `ca_file=` lets you trust a private CA.
 
-`mode` takes `"oltp"` or `"olap"`. For now it only records which workload you
-expect, since both modes use the same server API.
+`mode` records a workload preference. The server at the URL determines the
+engine for both settings.
 
-The client never retries an operation on its own. If a write loses its
-response, you can't tell whether it was applied. Keep its request identity and
+Reads can retry with `read_retries`. The client sends each write once. If a
+write loses its response, keep its request identity and
 follow the
 [guidance on uncertain writes](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#errors-and-uncertain-writes).
 

@@ -1,4 +1,4 @@
-# Nabedra Database v0 server
+# Nabedra OLAP server reference
 
 The `nabedra-db` Rust binary serves the table and query API over HTTP or
 native HTTPS. Durable table data uses the configured object store. `serve`
@@ -13,7 +13,8 @@ records worker and storage requirements; the
 
 ## Worker queue and resource configuration
 
-`POST /v1/operations` waits for the terminal response. `POST /v1/requests` accepts
+`POST /v1/operations` waits for a terminal response. The connection or
+observation can fail after acceptance. `POST /v1/requests` accepts
 the same `{request_id, operation, payload}` envelope and returns HTTP 202 with
 `request_id`, `run_id`, and `state: "queued"`. `GET /v1/requests/{run_id}/{request_id}`
 returns its state, result, and protocol error. Both interfaces use the data bearer
@@ -21,18 +22,22 @@ token. A 202 response confirms replication to all ready workers, never successfu
 mutation publication.
 
 In supervised deployments, the synchronous endpoint allows 25 seconds for
-submission and receipt observation after the request body is read. An
-unavailable read result returns HTTP 503 with `storage_unavailable` and outcome
-`not_applied`. A mutation whose result cannot be confirmed may return
-`outcome_unknown`. For work that can outlast the synchronous deadline, submit
+submission and receipt observation after the request body is read. A read
+that cannot finish within the server's observation budget can return HTTP 503
+`storage_unavailable` with outcome `not_applied`. Persistent partition read
+failures settle with a storage error. A mutation whose result cannot be
+confirmed may return `outcome_unknown`. For work that can outlast the synchronous deadline, submit
 through `POST /v1/requests` and retain the receipt identifiers.
 
 Requests and read snapshots live in replicated worker RAM. Individual failures
 retain accepted work while another complete copy survives. Joining workers copy
 outstanding requests before readiness; drains transfer copies before removal.
 After a fixed/manual cluster's last queue holder stops, use `--cold-start` on
-the API or local `serve` to fence old authority and create a fresh run. Old unfinished receipts become abandoned;
-durable mutation decisions and committed rows remain available. Heartbeat expiry
+the API or local `serve` to fence old authority and create a fresh run. Stop
+every API and worker process from the previous run before doing this. An old
+mutation receipt can reconcile a durable success or failure, or report
+abandonment after fencing and proving there was no publication. Storage
+failure can prevent that check temporarily. Heartbeat expiry
 can fence a failed incarnation but never authorizes an automatic cold start.
 A configured provider can establish a new empty run only after fresh inventory
 proves that every retained member stopped, as described in
@@ -64,9 +69,10 @@ workers. The coordinator validates enough outgoing stream capacity for three
 such frontiers plus progress slots before accepting a worker enrollment or
 scaling policy. An unsupported topology reports the minimum required
 `control_memory_reserve_bytes`; it does not silently restrict the advertised CPU
-capacity. Worker listeners reserve separate connection classes for job data,
-16 submissions, 8 receipts, 8 ordinary replicas, 4 bootstrap transfers,
-8 control requests, and 24 unclassified header handshakes. Signed queue metadata
+capacity. The supervised public `POST /v1/requests` executor has 16 slots.
+Worker listeners reserve separate connection classes for job data, 8
+submissions, 8 receipts, 8 ordinary replicas, 4 bootstrap transfers, 8
+control requests, and 24 unclassified header handshakes. Signed queue metadata
 binds the command to its connection class, which the decoded body must match.
 Synchronize API and worker host clocks with NTP or equivalent so any two hosts
 differ by at most two seconds. Signed queue and stream control requests expire
@@ -99,11 +105,11 @@ nabedra-db --version
 
 The package is named `nabedra-database`; its executable is `nabedra-db`
 and its Rust library is `nabedra_database_server`.
-Version 0.1.1 renames the executable from `nabedra-database-server`.
-Update service commands and explicit `NABEDRA_SERVER_BINARY` paths when upgrading.
+The executable was named `nabedra-database-server` before 0.1.1.
 The default `s3` feature includes the AWS storage backend. The Python CLI and ORM
 are separate; use the [repository installer](../../scripts/install_nabedra.py) for
-both the Python tools and native server.
+both the Python tools and native server. For fixed deployments with saved
+configuration, follow the [getting-started guide](../README.md#get-started).
 
 The crate uses edition 2024, pins direct
 dependency versions in [Cargo.toml](../Cargo.toml), and records resolution in
@@ -121,8 +127,9 @@ cargo build --locked --release --manifest-path server/Cargo.toml
 server/target/release/nabedra-db serve
 ```
 
-Configure the environment before starting either binary. For example, with an
-already configured AWS profile and a token supplied in the environment:
+Use a new empty prefix for the first native standalone launch. Configure an
+AWS profile and supply a bearer token in the environment. Keep the bucket
+and prefix for future launches:
 
 ```sh
 export AWS_PROFILE='<configured-profile>'
@@ -148,31 +155,58 @@ AWS settings below when its configured storage uses S3. See
 | Environment variable | Requirement and meaning |
 | --- | --- |
 | `NABEDRA_S3_BUCKET` | Required, nonempty existing S3 general purpose bucket. The server does not create buckets. |
-| `NABEDRA_TOKEN` | Required, nonempty shared bearer token for operations. Use a header-safe token shared with clients. |
+| `NABEDRA_TOKEN` | Required, nonempty shared bearer token for native standalone operations. Use letters, digits and `._~+/-`, with optional `=` padding at the end. |
 | `NABEDRA_S3_PREFIX` | Optional database namespace, default `nabedra-v0/`. An explicit empty prefix is invalid. Trailing slashes normalize to one; absolute paths, traversal, empty internal components and unsafe escaped paths are rejected. |
 | `AWS_REGION` | Bucket region, required unless resolved by the standard AWS region chain. |
-| `AWS_ENDPOINT_URL_S3` | Optional endpoint URL for S3. Use the store URL, such as `http://localhost:9000` for local MinIO. |
+| `AWS_ENDPOINT_URL_S3` | Optional S3-specific endpoint URL. Takes precedence over `AWS_ENDPOINT_URL` for S3. |
 | `AWS_ENDPOINT_URL` | Optional default endpoint for AWS services used by the SDK. |
-| `NABEDRA_S3_FORCE_PATH_STYLE` | Set to `true` when the S3 store requires the bucket in the URL path. Defaults to `false`, which uses SDK addressing defaults. |
+| `NABEDRA_S3_FORCE_PATH_STYLE` | Accepts `true` or `false` and defaults to `false`. Set `true` when your store requires the bucket in the URL path. |
 | `AWS_PROFILE` | Optional named shared AWS profile. Profiles and role-based credentials are valid server configurations. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Optional environment credentials for the standard AWS credential chain; unnecessary when another provider supplies credentials. |
 | `AWS_SESSION_TOKEN` | Required with temporary environment credentials; otherwise optional. |
 | `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE` | Optional standard AWS shared-file location overrides. |
 
-The S3 backend uses the AWS SDK's standard credential and region chains, including
-shared profiles and roles. AWS credentials stay on the server; clients need only
-the API URL and bearer token. The configured identity needs access to read and
-conditionally write objects beneath the database prefix. The SDK also accepts
-`endpoint_url` in the selected AWS profile. See the [AWS endpoint settings](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html).
+### S3 permissions
 
-For an S3-compatible store such as MinIO, create the bucket first and start the
-server with the store's endpoint, region and credentials. For a local MinIO
-instance, set `AWS_ENDPOINT_URL_S3=http://localhost:9000` and
-`NABEDRA_S3_FORCE_PATH_STYLE=true`. The store must support conditional object
-creation and ETag-based conditional writes. Use the same endpoint and addressing
-settings for the supervised API and its workers, including S3 control storage.
-Serverless storage contexts supply the bucket, region and credentials while
-the server process supplies the endpoint and addressing settings.
+Use an existing general purpose bucket and a new empty prefix. Grant the AWS
+identity that accesses the prefix these permissions:
+
+- On the bucket ARN, grant `s3:ListBucket`. For a missing object, S3 returns
+  HTTP 404 when the caller can list the bucket. Otherwise it can return 403,
+  which the server treats as an access failure. The server creates a catalog
+  only after confirming that it is absent. See the [S3 GetObject
+  permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
+- On the objects under the prefix, grant `s3:GetObject` and `s3:PutObject`.
+  Allow reads, HEAD checks, and writes with `If-None-Match: *` and
+  `If-Match: <ETag>`. See the [S3 conditional write
+  requirements](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+
+Apply this to standalone storage, supervised control storage, and each
+serverless tenant prefix. To check a new prefix before launch, use the
+server's AWS identity to read a known missing key under it. Expect 404.
+A `doctor` read check does not test conditional write permissions.
+
+### S3-compatible endpoints
+
+The server uses the AWS SDK's standard region and credential chains, including
+profiles and roles. Credentials stay on the server. Create the bucket before
+starting. Set `AWS_ENDPOINT_URL_S3` to the store URL. For local MinIO, for example:
+
+```sh
+export AWS_ENDPOINT_URL_S3=http://localhost:9000
+export NABEDRA_S3_FORCE_PATH_STYLE=true
+```
+
+The store must support conditional object creation and ETag-based conditional
+writes. You can also use `AWS_ENDPOINT_URL` as the SDK's default endpoint or
+set `endpoint_url` in the AWS profile. The server fixes its S3 addressing at
+startup. Use consistent endpoint and path-style settings across the API and
+workers. Serverless context supplies the bucket, region and credentials.
+Each process supplies its own endpoint and addressing settings. Use the same
+settings on every worker for a tenant. See the
+[AWS endpoint settings](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html).
+
+### Native serve flags
 
 The supplied `.env` uses `BUCKET_NAME`. The server requires `NABEDRA_S3_BUCKET`
 and does not implicitly load dotenv files or translate `BUCKET_NAME`. Supply
@@ -200,10 +234,12 @@ Without an execution file, `workers + queue-size` supplies
 supported limits. Authentication and bounded ingress admission precede body
 reads. Acceptance then requires queue-count and replica-byte capacity and copies
 on all ready workers. Compute saturation queues accepted work within those caps.
-Ingress or queue saturation can return `429 overloaded` before acceptance;
-already accepted records retain their identity through terminal settlement.
-Coordination and ingress limits are separate from compute grants and the full
-worker-memory request queue.
+A submission refused for ingress or queue capacity returns HTTP 429
+`overloaded` with outcome `not_applied`. Retry it with backoff. An accepted
+read can also settle as overloaded if it cannot retain its result within
+the shared byte budget. Task and result limits can reject a request even
+when the table is within its logical limits. Coordination and ingress
+limits are separate from compute grants and queue storage.
 
 For example:
 
@@ -246,12 +282,23 @@ unsupported catalog is never replaced with an empty database.
 
 ## Health, requests and shutdown
 
-`GET /health/live` returns `200` without storage access. It indicates that the
-process can answer HTTP requests. `GET /health/ready` performs one fresh bounded
-catalog load, including validation, within five seconds. It returns `200` for a
-readable supported catalog and `503` on failure or timeout. Readiness does not
-scan snapshots or prove write access. Both routes are unauthenticated, bypass
-operation admission, return empty bodies and expose no configuration.
+`GET /health/live` returns HTTP 200 without accessing storage. Both health
+routes are unauthenticated and bypass operation admission.
+
+- Native standalone `GET /health/ready` attempts a bounded catalog read and
+  decode within five seconds. It returns an empty body with 200 or 503.
+- In supervised mode the API samples readiness and answers from a recent
+  sample without waiting. It returns 200 with `true` when it can read the
+  control root and catalog, the scheduler is held by a live controller, the
+  catalog matches the scheduler's term, and the coordinating worker answers
+  an authenticated probe when workers are ready. Failed or stale samples
+  return 503 with `false`. Without workers, the controller process alone
+  can report ready for administration.
+
+Readiness does not scan table objects or verify write permissions. A cold
+start while an old process is alive can report ready while requests fail.
+Stop every process from the old run first. See the
+[CLI startup and restart guide](cli-and-serverless.md#configure-and-run).
 
 `POST /v1/operations` requires `Authorization: Bearer <token>` and
 `Content-Type: application/json`. This lists table descriptors sorted by name:
@@ -272,8 +319,8 @@ The request ID can be null when validation has not recovered a valid UUID.
 See the [Python API reference](../../orm/python/docs/reference.md) for operation
 behavior and error mappings.
 
-SIGINT or SIGTERM stops admission and ingress, then drains admitted work,
-including mutations detached by client disconnects, before exiting. Operation
+SIGINT or SIGTERM stops admission and ingress and attempts to drain admitted
+work before exit. A client disconnect does not cancel accepted work. Operation
 completion logs contain request IDs, static parsed operation names, elapsed
 time, status and error codes. They omit tokens, request payloads, rows and
 configuration values.
@@ -320,8 +367,9 @@ row before `limit`, even when no rows match. Its empty result has zero for
 order and applies the existing 10,000-row and 8 MiB result limits.
 `query.count` returns the number of groups after `limit`. `query.explain`
 shows the aggregate step without scanning rows. Group tables count against
-the per-request memory budget. Aggregate validation errors use `invalid`
-(HTTP 400). OLTP rejects aggregate queries with the same code.
+the per-request memory budget. Invalid aggregate queries return HTTP 400
+`validation_error`. OLTP rejects aggregate queries with the same code.
+Values of `limit` above `2^64 - 1` are treated as that maximum.
 
 ## Storage behavior and limits
 
@@ -375,14 +423,15 @@ catalog entry and deletes no objects. Recovery follows the catalog, never a
 listing or the newest-looking file.
 
 Accepted requests deduplicate by their exact identity and body. An identical
-same-run submission attaches to its existing execution or receipt; a different
-body conflicts. Mutations also retain durable decisions, so recovery reconciles
+same-run submission attaches to a retained execution or receipt. A different
+body conflicts. After a read record retires, that ID can execute on a fresh
+snapshot. Mutations also retain durable decisions, so recovery reconciles
 a catalog PUT whose response was lost instead of applying the mutation twice.
 An unresolved publication reports `outcome_unknown` with outcome `unknown`;
 a timeout or an older read does not prove rollback. Recover the same receipt or
-reconcile the durable decision before choosing another logical write. A complete
-worker shutdown abandons outstanding memory work rather than resubmitting it.
-The ORM performs no automatic mutation resubmission.
+reconcile the durable decision before choosing another logical write. A complete worker
+shutdown loses outstanding in-memory work. A catalog PUT already sent can
+still publish before the new run fences it. The ORM sends each write once.
 
 Schemas contain 1 to 128 columns and exactly four nonnullable scalar types:
 `utf8` strings, signed `int64` integers, finite `float64` values and `bool`.
@@ -395,28 +444,33 @@ duplicate-key validation.
 | Limit | Maximum |
 | --- | --- |
 | Encoded JSON request or response, including envelope | 8 MiB each. A collected result must fit inside a receipt, including its metadata, on both synchronous and queued routes. |
-| Catalog document | 1 MiB |
+| Catalog root, including schemas and partition references | 1 MiB. About 1,900 ten-column tables, depending on the schemas and partition counts. |
 | Insert batch or collected row result | 10,000 rows |
 | Table | 100,000 rows |
 | Decoded logical row payload per table | 64 MiB |
 | Closed bytes per new partition file, including metadata | 64 MiB = 67,108,864 bytes |
 
-One partition file is decoded within one task's memory budget
+Keyed reads, row queries and aggregates read whole touched partitions. A
+projection does not prune Parquet columns or row groups. One partition file
+is decoded within one task's memory budget
 (`task_memory_limit_bytes`, 512 MiB by default). The budget is estimated as 768 bytes per cell,
 256 bytes per row, four times the decoded payload and four times the encoded file. A partition
 larger than that fails with `limit_exceeded`, so a wide table reaches fewer rows than the table
 limit: at the default budget, about 95,000 rows of 7 columns or 67,000 rows of 10 columns, fewer
 with large values. A limited row collect keeps at most the requested number of candidates per
 partition. With `select`, it retains the selected columns, the sort column and the primary key
-used to break ties. The reducer charges those candidates to the request memory budget.
+used to break ties. The reducer charges those candidates to the request memory
+budget. A selective filter can reduce matching rows. A small response can
+still hit a partition or reducer memory ceiling.
 
 Partitioning does not multiply table, request, batch or result limits.
-Limits produce `limit_exceeded`, without truncation. Only server-generated
-Parquet snapshots are supported; this is not a general Parquet file importer.
-The server has no garbage collection, general transactions across calls, SQL,
-joins, indexes or public result-streaming interface.
-Partition jobs can execute on separate worker processes through the configured
-cluster runtime. Query `count` is supported as described in the ORM guide.
+Oversized results return HTTP 413 `limit_exceeded` without truncation.
+Direct OLAP connections can use the authenticated
+[row streams and shared snapshots](../../orm/python/docs/streaming.md).
+The gateway forwards operations and receipts. `collect()` has no cursor.
+Partition jobs can run on separate workers in a supervised deployment.
+The server has no S3 garbage collection, general transactions across calls,
+SQL, joins or indexes.
 
 ## Focused checks and live acceptance
 
@@ -438,9 +492,8 @@ Each runner allocates fresh `test-<number>-<scenario>-<random-run-id>/` prefixes
 starts its own server and retains S3 fixtures. Restart scenarios reuse only
 their own allocated namespace. The process helper retains the original child
 receipt on that namespace and supplies `--cold-start` only after observing that
-child's exit, including when a new helper changes the worker count. It never
-silently acknowledges migration of a pre-existing legacy catalog. Do not substitute the default database prefix
-or manually replay a recorded acceptance prefix. Run the runners sequentially:
+child's exit, including when a new helper changes the worker count. Always
+use the runner's fresh prefix. Run the runners sequentially:
 
 ```sh
 orm/python/.venv/bin/python scripts/acceptance_http.py --binary server/target/debug/nabedra-db
@@ -497,26 +550,32 @@ over the inherited `NABEDRA_SUPERVISOR_FD` socket and
 exchange; it is not an unsupervised standalone command. `api` also accepts
 `--cold-start` with the same cold-run confirmation requirement described above.
 
-The supervised cluster uses the HTTP object backend. It supports heterogeneous
-workers, replicated in-memory requests, fenced publication, public cluster
+The fixture uses the HTTP object backend. Deployed supervised clusters can
+use S3 with the default `s3` feature. The cluster supports heterogeneous
+workers, replicated in-memory requests, fenced publication, cluster
 administration and configured provider callbacks. The Kubernetes adapter creates
-workers and uses fresh drain evidence before termination. Standalone and supervised S3
-backends are available through the `s3` feature.
+workers and uses fresh drain evidence before termination.
 
 The scheduling, failure, and provider fixtures are
 `scripts/acceptance_scheduler.py`, `scripts/acceptance_scheduler_load.py`, and
 `scripts/acceptance_providers.py`. Their case mappings and execution results are
 recorded in [scheduler evidence](../../docs/testing/scheduler-evidence.md).
 See [provider configuration](../../docs/testing/provisioning-adapters.md) for managed
-workers and the live-infrastructure verification boundary. Signal shutdown drains
-owned local work; provider termination additionally requires a distributed idle
-proof.
+workers and the live-infrastructure verification boundary. Signal shutdown
+attempts to drain owned local work. Provider termination also requires a
+distributed idle proof.
 
 
 ## Existing storage and cluster compatibility
 
-The rename keeps catalog and snapshot formats unchanged. Storage identity digests, configuration and template fingerprint domains, persisted worker verifier domains, and the stored `meshdb.callbacks.v1` callback adapter contract retain their original values. Existing committed data does not need a format migration for the rename. The real acceptance bucket `meshdb-testing` also retains its infrastructure name.
+OLAP 0.3.0 accepts fenced catalog format 6. Reuse an existing prefix only with
+a compatible catalog and the original deployment identity. Preserve the
+configuration, auth file, cluster name and worker template settings for a
+supervised deployment. Reopen native data with native `nabedra-db serve`.
+Use a fresh prefix for data from older catalog formats and reload it from
+your source. There is no in-place migration.
 
-The default namespace for a new legacy `serve` process is now `nabedra-v0/`. To reopen data previously written under the default namespace, set `NABEDRA_S3_PREFIX=meshdb-v0/` explicitly, or keep the existing configured namespace. Renaming a namespace selects a different database; it does not move existing objects.
-
-Environment settings now use `NABEDRA_*`, and HTTP headers use `X-Nabedra-Storage` and the internal `X-Nabedra-*` prefix. `X-Nabedra-Database` selects a database at the Python gateway. Restart the cluster with matching renamed API, worker and client versions, since peer authentication domains and headers changed. The public launcher is `nabedra database <command>`; direct Rust commands use `nabedra-db <command>`.
+The earlier MeshDB rename changed the default native prefix from `meshdb-v0/`
+to `nabedra-v0/`. Specify the original prefix when reopening compatible data.
+The rename also changed environment variables and HTTP headers to the
+`NABEDRA_*` and `X-Nabedra-*` names. The acceptance bucket kept its earlier name.

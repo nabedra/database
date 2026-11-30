@@ -1,18 +1,19 @@
-# Using Nabedra Database v0
+# Build a task tracker with Nabedra OLAP
 
 Build a small task tracker with the current implementation. You will start the
 server, create a table through Python, write and query rows, and verify that the
 data survives a server restart. Run shell commands from the repository root.
 
-Nabedra Database v0 has a synchronous Python client, a Rust server, and S3 storage. Python
-validates inputs and sends JSON operations to the server. The server reads and
-writes immutable Parquet files in S3. Only the server needs AWS credentials;
-your Python application needs its URL and shared bearer token.
+This tutorial uses the native standalone OLAP server and the synchronous
+Python client. The server reads and writes immutable Parquet files in S3.
+Keep AWS credentials on the server. Give your Python application the server
+URL and a shared bearer token. For setup with saved cluster configuration, use
+the [getting-started guide](README.md#get-started).
 
 ## 1 Install the client and build the server
 
 You need Python 3.11 or newer, Rust 1.94.1 or newer with Cargo, and access to an
-existing S3 general purpose bucket. There is no local disk storage mode in v0.
+existing S3 general purpose bucket. The OLAP server uses object storage.
 
 ```sh
 python3.11 -m venv orm/python/.venv
@@ -29,22 +30,22 @@ not start a server.
 
 ## 2 Configure and start the server
 
-Use two terminals. In terminal 1, configure an AWS profile that can read and
-conditionally write objects in the bucket. The server also supports the normal
-AWS SDK credential chain, including environment credentials and roles.
+Use two terminals. In terminal 1, configure an AWS profile or use environment
+credentials or a role. Grant bucket-level `s3:ListBucket` and object-level
+`s3:GetObject` and `s3:PutObject`, including conditional writes. See
+[S3 permissions](docs/reference.md#s3-permissions).
 
-For this checkout's existing testing bucket, whose AWS name is unchanged by the
-project rename:
+Choose your bucket and region. The command generates a fresh prefix:
 
 ```sh
 export AWS_PROFILE='<your-configured-profile>'
 export AWS_REGION='us-east-1'
-export NABEDRA_S3_BUCKET='meshdb-testing'
+export NABEDRA_S3_BUCKET='<existing-bucket>'
 export NABEDRA_S3_PREFIX="test-001-tutorial-$(orm/python/.venv/bin/python -c 'import uuid; print(uuid.uuid4().hex)')/"
 ```
 
-Replace the profile placeholder. Supply `NABEDRA_TOKEN` privately in both
-terminals, using the same nonempty, header-safe bearer token. Then start the
+Supply `NABEDRA_TOKEN` privately in both terminals. Use letters, digits and
+`._~+/-`, with optional `=` padding at the end. Then start the
 server in terminal 1:
 
 ```sh
@@ -93,7 +94,7 @@ Paste the following Python blocks into this same session, in order:
 import uuid
 from nabedra import Database, col
 
-db = Database(url="http://127.0.0.1:8000", mode="oltp")
+db = Database(url="http://127.0.0.1:8000", mode="olap")
 table_name = "tutorial_tasks_" + uuid.uuid4().hex
 tasks = db.create_table(
     table_name,
@@ -105,9 +106,8 @@ print(tasks.schema)
 ```
 
 `Database(url=...)` validates the connection settings without contacting the server.
-It reads `NABEDRA_TOKEN` when `token=` is omitted. You can use `mode="oltp"`
-or `mode="olap"` as a client workload preference; both currently share the
-same execution engine.
+It reads `NABEDRA_TOKEN` when `token=` is omitted. The `mode` option records
+a workload preference. The server at the URL determines the engine.
 `create_table(...)` sends a request and returns a table handle. Each run uses a
 fresh table name, so it can coexist with an earlier run.
 
@@ -200,16 +200,17 @@ batch; there is no transaction spanning multiple calls.
 ## 7 Restart and reopen the table
 
 Leave Python running in terminal 2. In terminal 1, press Ctrl+C and wait for the
-server to exit. It stops accepting work and drains admitted operations. Once
-the server has exited, restart it in the same terminal with the original
+server to exit. It stops accepting work and attempts to drain admitted
+operations. After every process from the previous run exits, restart in
+the same terminal with the original
 bucket, prefix, and token:
 
 ```sh
 server/target/debug/nabedra-db serve --workers 4 --partition_size '64 KB' --cold-start
 ```
 
-`--cold-start` opens the committed data with a fresh request queue and
-abandons any requests still outstanding from the previous run.
+`--cold-start` fences the previous run and starts a fresh request queue.
+Keep any outstanding write receipts to reconcile durable decisions.
 
 Do not rerun the prefix generation command, since that would select a different
 database. Back in your existing Python session:
@@ -228,15 +229,15 @@ A new application process can also reopen the table by its printed name with
 On restart, the server follows `catalog.json` in S3. New tables start with an
 empty `files: []` manifest and no Parquet file. Writes create immutable files at
 `tables/<table_id>/<commit_id>/<ordinal>.parquet`; keyed changes rewrite only
-affected files. Mutating requests serialize while their partitions prepare on
-local workers, then upload objects sequentially before one conditional catalog
-update commits the change. Reads retain the files in their captured catalog.
+affected files. Mutations can prepare files concurrently. One conditional
+catalog update publishes the change. Reads retain the files in their
+captured catalog.
 
 Worker count is independent of partition count, so you can change `--workers`
 on restart. A changed size target applies only to new or rewritten ranges;
-unchanged files are not repacked. Version 1 data remains readable. An actual
-data change migrates a legacy table to partitions; reads and no-ops do not.
-Version 2 catalogs can mix both layouts, and old binaries reject version 2.
+unchanged files are not repacked. OLAP opens fenced catalog format 6, which
+supports Legacy and Partitioned table layouts. A data change rewrites a
+Legacy table as Partitioned.
 
 ## 8 Handle errors and storage limits
 
@@ -279,8 +280,9 @@ and count semantics. Partitioning does not multiply any of these limits:
 
 A singleton can exceed the configured soft file target but never the hard cap;
 an impossible file fails the whole mutation. Byte limits may be reached before
-row limits. Oversized results fail instead of truncating. Use an explicit limit or fewer selected columns for smaller
-results. Count returns a scalar and can count more than 10,000 matching rows.
+row limits. Oversized results return HTTP 413 `limit_exceeded`. Use a smaller
+limit or projection to reduce the response, or a selective filter to reduce
+the number of matching rows. Count returns a scalar and can count more than 10,000 matching rows.
 Use [OLAP query streaming](../orm/python/docs/streaming.md) to read larger
 results in batches in primary-key order. The query API has no pagination,
 SQL, joins, indexes, or schema migrations.
@@ -295,7 +297,7 @@ step in Python:
 reopened.drop()
 ```
 
-Drop retains the Parquet snapshots in S3. There is no garbage collection in v0.
+Drop retains the Parquet snapshots in S3. Nabedra 0.3.0 does not collect unused S3 objects.
 After a drop, existing handles raise `NotFoundError`. Recreating the same name
 produces a new table ID, so obtain a new handle before using it.
 

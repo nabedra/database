@@ -2,6 +2,10 @@
 
 `Query.stream()` fetches batches in ascending primary-key order from a pinned OLAP snapshot. Each batch contains up to `batch_rows` matching rows. By default, the worker uses available RAM and compute to prepare the next batch while your application processes the current one.
 
+Connect to the OLAP server directly for row streams and shared snapshots.
+The application gateway forwards operations and receipts. Use `collect()`
+for aggregate results.
+
 ```python
 from nabedra import Database, col
 

@@ -44,10 +44,12 @@ error is thrown. It never resends a write. `submit`, `receipt` and
 `RequestReceipt.poll`/`wait` make their own exchanges without these retries,
 and streams keep their own retries of the same stream request. A
 `not_applied` outcome on a failed receipt poll describes that observation
-only: poll or wait again with the same run and request ID to learn what
-happened to the original operation. `RequestReceipt.wait`'s timeout bounds the
-sleeps between polls and each poll's inactivity budget, not the total time. To track accepted work yourself,
-use `submit` and `receipt` with the run and request ID.
+only. Poll or wait again with the same run and request ID to learn what
+happened to the original operation. `RequestReceipt.wait` starts polls within
+its timeout budget and uses the remaining time as a socket timeout. A
+response that keeps arriving can finish later. To track accepted work, use
+`submit` and save both IDs for later calls to `receipt`. HTTP 429 on submission is retryable and means
+the operation was not applied.
 
 ## Aggregates
 
@@ -97,7 +99,7 @@ aggregates.
 
 - `where` filters rows before grouping. `limit` and `orderBy` apply to groups.
   `orderBy` takes a group column or an aggregate name.
-- Without `groupBy`, the result is exactly one row, also when no row matches.
+- Without `groupBy`, the result is one row before applying `limit`, even when no row matches.
   That row is the only place a value can be `null`: `avg`, `min` and `max` of no
   rows. The row types say so. `AggregateRow` is the untyped row type.
 - Without `orderBy`, groups come in ascending order of the group columns. With
@@ -110,11 +112,11 @@ aggregates.
   response, or the query fails with `LimitExceededError`. Add a smaller
   `limit`.
 
-The client throws `ValidationError` before it sends an invalid query: unknown
-or duplicate columns and bad types when you call `groupBy` or `aggregate`, and,
-at `collect`, `count` or `explain`, `groupBy` without `aggregate`, `select`
-together with `aggregate`, an aggregate named like a group column, or an
-`orderBy` column that is neither a group column nor an aggregate name. The
+The client throws `ValidationError` with code `validation_error` before
+sending an invalid query. `groupBy` and `aggregate` check columns and types.
+When you call `collect`, `count` or `explain`, the client checks that grouping
+has aggregates, `select` is absent, output names are unique, and `orderBy`
+names a group column or an aggregate. The
 [Python reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
 describes the same rules in full. Joins, `HAVING`, expressions inside
 aggregates, distinct counts and time bucketing are not available; for a per-day
@@ -178,7 +180,12 @@ await main()
 
 `nabedra/deployment` has the growth and drain adapters, and the Docker, EC2
 and EKS adapters. The `nabedra database` CLI runs an installed `nabedra-db`
-binary, which must be a compatible version.
+binary with the same major and minor version. For a new fixed database,
+run `nabedra database init --mode fixed --storage s3://... --region ...` once.
+Keep the config and auth files and start with
+`nabedra database serve --config nabedra-database.json`. See the
+[CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
+for restarts and tokens.
 
 ### EC2 client settings
 

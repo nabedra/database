@@ -1,52 +1,104 @@
 # CLI and server gateway
 
-Install from this checkout on Linux or macOS with Python 3.11+ and the repository's Rust toolchain:
+Install the 0.3.0 server and CLI as shown in the
+[getting-started guide](../README.md#get-started). On a development checkout,
+`python3.11 scripts/install_nabedra.py --prefix .nabedra` builds the locked
+release binary and installs the CLI. Activate that environment with
+`. .nabedra/bin/activate` when you use it.
 
-```sh
-python3.11 scripts/install_nabedra.py --prefix .nabedra
-.nabedra/bin/nabedra --version --json
-.nabedra/bin/nabedra --help
-```
+The CLI looks for `NABEDRA_SERVER_BINARY`, then an environment-local
+executable, then one on `PATH`. It requires the same major and minor server
+version. An invalid explicit override is an error. Startup never runs Cargo.
 
-The installer runs a locked release build and copies the executable into the isolated environment. It honors `CARGO_TARGET_DIR`. Startup resolves `NABEDRA_SERVER_BINARY`, the environment-local executable, then `PATH`; it never invokes Cargo. An invalid explicit override is an error. No package or image upload is required.
-
-Activate `.nabedra/bin/activate` for the commands below. Install the server integration into an application environment with `python -m pip install '/path/to/nabedra-database/orm/python[gateway]'`. Add `[aws]` when using Boto3 discovery. Core ORM imports and CLI help require neither dependency and resolve no credentials.
+Install `nabedra[database,gateway]==0.3.0` in the application environment
+when you host a gateway. Add the `aws` extra for Boto3 credential discovery.
 
 ## Configure and run
+
+Fixed mode serves one database with the operator's AWS credentials. Use
+an existing bucket and an empty prefix. See [S3 permissions](reference.md#s3-permissions).
+
+```sh
+nabedra database init --mode fixed --storage s3://app-a/nabedra/ \
+  --region eu-west-1 --output nabedra-database.json --non-interactive
+nabedra database serve --config nabedra-database.json
+```
+
+Run `init` once. It writes version 2 JSON and a protected
+`nabedra-database.auth.json` file with admin, data and enrollment tokens.
+It refuses to overwrite saved files. Keep both files to reopen the database.
+Use the auth file's `data_token` as the client's `NABEDRA_TOKEN`. To supply
+your own token, use `init --data-token-file`. Supervised data tokens must have
+43 to 4,096 characters drawn from letters, digits and `._~+/-`, with optional
+`=` padding at the end.
+
+`serve` starts the API and owns its local worker processes in the foreground.
+`--local-workers` counts processes, default 1. Set the thread count per worker
+with `init --threads-per-worker` and keep the same worker template settings
+when you reopen the database. Local worker processes share one host failure
+domain. `nabedra.serve.launched` reports that the API listener and local
+processes launched. Check `/health/ready` for readiness and cluster status for
+enrollment.
+
+```sh
+nabedra database doctor --config nabedra-database.json --json
+nabedra database cluster status --url http://127.0.0.1:8000 \
+  --admin-token-file nabedra-database.auth.json --json
+```
+
+`doctor` checks configuration, versions, secret permissions and storage
+reads. A passing check does not establish write access. Exit codes are 0
+for success, 2 for argument or configuration errors, and 1 for runtime
+failures. Signal termination keeps its exit status.
+
+### Restart and recover
+
+On SIGINT or SIGTERM the launcher stops admission, attempts to drain and
+reaps its children. After a full stop, use `--cold-start` with the original
+config and auth files. Stop every API and worker process from the previous
+run first, including processes on other hosts. Old processes can make a
+cold start look ready while queries fail.
+
+```sh
+nabedra database serve --config nabedra-database.json --cold-start
+```
+
+Cold start fences the old run and opens committed rows with a fresh queue.
+Keep receipt identities for reconciling prior writes. To restart only the
+API while the previous workers are alive, use the same config without
+`--cold-start`. A run that never had any ready workers can also restart
+without that flag. Use the persisted cluster name and settings. The default
+cluster name for new deployments is `Nabedra`.
+
+The fixed-mode shortcut `serve --mode fixed --storage ... --region ...`
+requires matching files previously saved by `init` in the current directory.
+Use `serve --config` to select the file directly. Native standalone
+`nabedra-db serve` databases use a different deployment identity. Reopen them
+with their original launcher.
+
+Startup refuses a prefix with an incompatible catalog or cluster identity.
+Run only one first setup per prefix. If first setup was interrupted, or a
+stale setup record remains, leave the prefix intact and contact support.
+The server never advises deleting the prefix. To create a separate database,
+use an empty prefix. OLAP 0.3.0 opens catalog format 6.
+
+### Serverless compute
+
+Use separate S3 control storage for the cluster. Tenant S3 credentials go
+in the authorized storage context from the application gateway.
 
 ```sh
 nabedra database init --mode serverless \
   --control-storage s3://nabedra-ops/production/ --region eu-west-1 \
-  --data-token-file /run/secrets/nabedra-data --output nabedra-database.json \
+  --data-token-file /run/secrets/nabedra-data --output nabedra-serverless.json \
   --non-interactive
-nabedra database doctor --config nabedra-database.json --json
-nabedra database serve --config nabedra-database.json --local-workers 2 --threads-per-worker 4
+nabedra database serve --config nabedra-serverless.json --local-workers 2
 ```
 
-`init` provisions nothing and refuses overwrites. It writes version 2 JSON and protected auth material, printing paths only. Preserve those secrets on protected storage. Version 1 remains supported. In serverless mode the configured storage is operator control storage; customer credentials belong only in trusted request context. Use distinct admin, enrollment and gateway data tokens.
-
-`serve` owns its API and local worker processes in the foreground. `nabedra.serve.launched` means the API is ready and worker processes have launched; check cluster status for worker enrollment. `--local-workers` counts processes and `--threads-per-worker` bounds each process. The Rust `serve --workers` flag retains its thread meaning. Local replicas on one host do not provide separate failure domains. Signals drain and reap owned children; a failed child produces a failing status. Explicit `--cold-start` retains its fencing meaning; do not use heartbeat expiry as proof that old writers stopped.
-
-The CLI uses `Nabedra` as the cluster identifier for new storage. When reopening
-an existing cluster, pass `--cluster-name <stored-name>` to retain its original
-identifier. The project rename does not migrate stored cluster identities.
-
-Fixed mode uses configured operator credentials and existing token behavior:
-
-```sh
-nabedra database serve --mode fixed --storage s3://app-a/nabedra/ --region eu-west-1
-nabedra database worker --bootstrap /run/secrets/worker.json
-nabedra database cluster status --url https://compute.example.com \
-  --admin-token-file /run/secrets/admin --json
-nabedra database cluster scale 2 --url https://compute.example.com \
-  --admin-token-file /run/secrets/admin --json
-```
-
-Scaling provisions only through a configured provider. `doctor` checks configuration, versions, secret permissions and storage reads. It never tests writes; a passing diagnosis does not establish write permissions. Exit codes are 0 for success, 2 for argument/configuration errors and 1 for runtime failures, with signal termination preserved.
-
-A database catalog is created, owned by its cluster, on first use. Catalog format 6 is the only format; there is no migration command, and a catalog of an older format is refused.
-
-Do not perform live cross-cluster transfers. Complete worker shutdown abandons outstanding requests; committed mutations remain durable. Pending requests are replicated in worker RAM and are never replayed from object listings or Redis.
+Use distinct admin, enrollment and gateway data tokens. Workers can run on
+different hosts. Synchronize their clocks with the API hosts to within two
+seconds. Use consistent S3 endpoints and addressing settings for each
+tenant. See the [cluster process reference](reference.md#cluster-process-acceptance).
 
 ## Host an application endpoint
 
@@ -85,13 +137,27 @@ async def endpoint(method, target, header_pairs, raw_body):
 
 The host must stop collecting its input stream at 8 MiB, regardless of declared length. It must also bound headers, concurrent connections and read deadlines before allocating bodies. Gateway's post-read check cannot recover host memory already allocated. The finite loopback fixture in `scripts/gateway_host_fixture.py` demonstrates incremental collection and rejects oversized chunk lengths before reading their data; it is test infrastructure, not a production HTTP server.
 
-Gateway bounds operation/response bodies at 8 MiB, decoded storage context at 16 KiB, its encoded header at 24 KiB and total headers at 32 KiB. Configure reverse proxies with matching caps. Only the approved operation/receipt paths pass. Each receipt access runs middleware again. The helper removes the mount prefix, preserves the exact original operation bytes/ID and submits once. It consumes the application bearer and database selector, adds trusted storage context and compute authentication, and drops arbitrary client headers/cookies. Never pass external identity or storage headers through.
+The gateway bounds operation and response bodies at 8 MiB, decoded storage
+context at 16 KiB, its encoded header at 24 KiB, and total headers at 32 KiB.
+Supervised operation and submit routes require `Content-Length` and cap
+all headers together at 16 KiB and 32 fields. Leave room for the encoded
+storage context, compute token and other forwarded fields within those
+upstream limits. The gateway forwards operation, submission and receipt
+routes. Each receipt access runs middleware again. The helper removes the mount prefix, preserves the exact original operation bytes/ID and submits once. It consumes the application bearer and database selector, adds trusted storage context and compute authentication, and drops arbitrary client headers/cookies. Never pass external identity or storage headers through.
 
 Use `async with gateway` for its application worker lifetime, or `with gateway` for synchronous hosts; explicit `aclose()`/`close()` are available. `handle()` accepts synchronous middleware. `handle_async()` accepts async middleware and runs synchronous callbacks in bounded threads. Python cannot kill a running synchronous callback: timeouts stop waiting but keep its capacity charged until it returns. Give middleware and credential providers their own finite I/O deadlines. Shutdown cannot guarantee interpreter exit if application callbacks never return.
 
 `AwsCredentials` accepts a UTC `expires_at`; the wire timestamp floors fractional seconds. `S3` accepts these credentials or a zero-argument provider. Prefixes are nonempty safe paths, normalized with one trailing slash; root prefixes are unsupported. Supported regions belong to the standard, China or US Gov partitions. `nabedra.aws.default_credentials(profile=None)` lazily creates a persistent Boto3 session. Prefer scoped temporary credentials and role references. Never use a request UUID as authentication.
 
-A lost or invalid response after possible mutation forwarding yields `503 outcome_unknown` for the original ID. Never resubmit automatically. Accepted work retains its credential snapshot on workers; fresh credentials on a receipt request do not renew a pending snapshot. Responses retain original JSON bytes/status and use `Cache-Control: no-store`. Receipt locations use the public mount.
+A lost or invalid response after possible mutation forwarding yields
+HTTP 503 `outcome_unknown` for the original ID. Accepted work retains the
+credentials it was submitted with. A repeat submission after rotating
+credentials can report `not_applied` even while an accepted write applies.
+Save the receipt IDs and use fresh, authorized credentials to poll the
+original receipt. Give queued work credentials that stay valid through
+execution. Receipt and submission checks can issue HEAD requests across
+the tenant catalog. Responses retain original JSON bytes and status, use
+`Cache-Control: no-store`, and return receipt locations under the public mount.
 
 ```mermaid
 flowchart TD
@@ -119,4 +185,6 @@ docker run --rm -p 8000:8000 \
 
 Put the config and protected secret files under the mounted directory with container-readable paths. Configure a workload role for control storage, verified TLS for external API/worker links, and an explicit reachable bind/advertise address. Listeners default to loopback. Separate workers use `database worker --bootstrap /run/secrets/worker.json`. No daemonization, cloud provisioning or registry upload occurs automatically.
 
-The final release passed fresh-prefix installation and all 13 installed S3 assertions, including two enrolled workers, database isolation, replay/conflict handling, receipt authorization, signal drain and catalog migration. See the [execution ledger](../../docs/testing/cli-serverless-evidence.md) for commands, failure regressions and scope. Live STS rotation, IAM revocation, worker crash recovery and full scheduler/load acceptance remain separate. The local Docker image was not built because the Docker daemon was unavailable.
+The [historical CLI acceptance ledger](../../docs/testing/cli-serverless-evidence.md)
+records an earlier S3 run, including a catalog migration check for that
+version. The migration command is unavailable in 0.3.0.

@@ -16,6 +16,9 @@ client code, see the [Python guide](orm/python/README.md) or the
 building something, the [task tracker tutorial](server/TUTORIAL.md) walks
 through the server and the Python client.
 
+See the [OLAP 0.3.0 release notes](docs/releases/v0.3.0.md) for what ships,
+installation, and known problems.
+
 ## Repository layout
 
 ```text
