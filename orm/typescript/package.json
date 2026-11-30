@@ -18,6 +18,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./agg": {
+      "types": "./dist/public/agg.d.ts",
+      "default": "./dist/public/agg.js"
+    },
     "./aws": {
       "types": "./dist/aws.d.ts",
       "default": "./dist/aws.js"

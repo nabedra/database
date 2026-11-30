@@ -9,17 +9,20 @@ import { promisify } from "node:util"
 
 const run = promisify(execFile)
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url))
+const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
+const [major, minor] = version.split(".").map(Number)
+const server = `${major}.${minor}.17`
 
 test("CLI preserves grouped commands, version output and protected init", async t => {
   const directory = await mkdtemp(join(tmpdir(), "nabedra-typescript-cli-"))
   t.after(() => rm(directory, { force: true, recursive: true }))
   const binary = join(directory, "nabedra-db")
-  await writeFile(binary, "#!/bin/sh\nprintf 'nabedra-db 0.1.1 oltp\\n'\n", { mode: 0o700 })
+  await writeFile(binary, `#!/bin/sh\nprintf 'nabedra-db ${server} oltp\\n'\n`, { mode: 0o700 })
   const options = { cwd: directory, env: { ...process.env, NABEDRA_SERVER_BINARY: binary } }
   const launch = async (...args) => run(process.execPath, [cli, ...args], options)
   for (const flags of [["--version", "--json"], ["database", "--version", "--json"]]) {
     assert.deepEqual(JSON.parse((await launch(...flags)).stdout),
-      { cli: "0.2.2", binary: "0.1.1", config: 2, protocol: 1 })
+      { cli: version, binary: server, config: 2, protocol: 1 })
   }
   for (const command of ["init", "serve", "doctor", "worker", "cluster"]) {
     assert.match((await launch("database", command, "--help")).stdout, new RegExp("database " + command))
@@ -38,7 +41,29 @@ test("CLI preserves grouped commands, version output and protected init", async 
   await assert.rejects(launch(...args), { code: 2 })
   assert.deepEqual(await readFile(config), configBytes)
   const doctor = await launch("database", "--json", "doctor", "--config", config)
-  assert.equal(doctor.stdout.trim(), "nabedra-db 0.1.1 oltp")
+  assert.equal(doctor.stdout.trim(), `nabedra-db ${server} oltp`)
+  for (const banner of [`nabedra-db ${major}.${minor + 1}.0`, `nabedra-db ${major + 1}.${minor}.0`, `nabedra-db ${server} hybrid`]) {
+    await writeFile(binary, `#!/bin/sh\nprintf '${banner}\\n'\n`, { mode: 0o700 })
+    await assert.rejects(launch("--version", "--json"), { code: 1 })
+  }
+})
+
+test("REL2 the server banner needs the client's major.minor", async () => {
+  const { compatibleVersion } = await import(new URL("../dist/binary.js", import.meta.url).href)
+  assert.equal(compatibleVersion(`nabedra-db ${version}\n`), version)
+  for (const client of ["0.3.0", "0.3.4", "0.3.0-rc.2"]) {
+    for (const [banner, expected] of [["nabedra-db 0.3.0", "0.3.0"], ["nabedra-db 0.3.0-rc.1", "0.3.0-rc.1"],
+      ["nabedra-db 0.3.12 olap\n", "0.3.12"], ["nabedra-db 0.3.1-rc.10 oltp", "0.3.1-rc.10"]]) {
+      assert.equal(compatibleVersion(banner, client), expected, `${client} ${banner}`)
+    }
+    for (const banner of ["nabedra-db 0.2.9", "nabedra-db 0.4.0", "nabedra-db 1.3.0", "nabedra-db 0.30.0",
+      "nabedra-db 0.3", "nabedra-db 0.3.01", "nabedra-db 0.3.0-beta.1", "nabedra-db 0.3.0-rc.",
+      "nabedra-db 0.3.0-rc.01", "nabedra-db 0.3.0-rc.1-rc.2", "nabedra-db 0.3.0 hybrid", "nabedra-db  0.3.0",
+      "nabedra-db 0.3.0olap", "xnabedra-db 0.3.0", "nabedra 0.3.0", "nabedra-db 0.3.0\nnabedra-db 0.3.0", ""]) {
+      assert.equal(compatibleVersion(banner, client), null, `${client} ${banner}`)
+    }
+  }
+  assert.throws(() => compatibleVersion("nabedra-db 0.3.0", "0.3"))
 })
 
 test("D01/T9 OLTP config accepts the direct_oltp switch", async () => {

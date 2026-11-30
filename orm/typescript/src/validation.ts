@@ -4,6 +4,11 @@ import { floatToken, isJsonObject, type JsonObject } from "./transport.js"
 export type Scalar = string | bigint | number | boolean
 export type Key = string | bigint
 export type Row = Record<string, Scalar>
+/**
+ * A row of an aggregate query. avg, min and max are null only in the one row of a query without groupBy whose
+ * filter matched no rows.
+ */
+export type AggregateRow = Record<string, Scalar | null>
 export type ScalarType = StringConstructor | BigIntConstructor | NumberConstructor | BooleanConstructor
 export type Schema = Record<string, ScalarType>
 export type Column<S extends Schema> = keyof S & string

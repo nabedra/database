@@ -1,0 +1,69 @@
+"""Aggregate functions for OLAP queries. Building an aggregate makes no request.
+
+Name each aggregate with a keyword of Query.aggregate():
+
+    orders.group_by("country").aggregate(revenue=agg.sum("amount"), orders=agg.count())
+
+The query checks the column's existence and type when the aggregate is attached.
+Aggregates are supported by the OLAP engine only.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal, TypeAlias
+
+from .validation import validate_identifier
+
+__all__ = ["Aggregate", "AggregateFunction", "count", "sum", "avg", "min", "max"]
+
+AggregateFunction: TypeAlias = Literal["count", "sum", "avg", "min", "max"]
+
+
+@dataclass(frozen=True, slots=True, eq=False, init=False)
+class Aggregate:
+    """One immutable aggregate: a function and the column it reads.
+
+    Build it with agg.count(), agg.sum(), agg.avg(), agg.min() or agg.max().
+    column is None for count.
+    """
+
+    fn: AggregateFunction
+    column: str | None
+
+    def __init__(self) -> None:
+        raise TypeError("Build aggregates with agg.count(), agg.sum(), agg.avg(), agg.min() or agg.max()")
+
+    @classmethod
+    def _build(cls, fn: AggregateFunction, column: str | None) -> Aggregate:
+        aggregate = object.__new__(cls)
+        object.__setattr__(aggregate, "fn", fn)
+        object.__setattr__(aggregate, "column", column)
+        return aggregate
+
+
+def count() -> Aggregate:
+    """Count the rows in each group. The result is an int."""
+    return Aggregate._build("count", None)
+
+
+def sum(column: str) -> Aggregate:
+    """Add up an int or float column. The result keeps the column type.
+
+    An int sum that leaves the int64 range fails with LimitExceededError.
+    """
+    return Aggregate._build("sum", validate_identifier(column))
+
+
+def avg(column: str) -> Aggregate:
+    """Average an int or float column. The result is a float."""
+    return Aggregate._build("avg", validate_identifier(column))
+
+
+def min(column: str) -> Aggregate:
+    """Take the smallest value of an int, float or str column. Strings compare by code point."""
+    return Aggregate._build("min", validate_identifier(column))
+
+
+def max(column: str) -> Aggregate:
+    """Take the largest value of an int, float or str column. Strings compare by code point."""
+    return Aggregate._build("max", validate_identifier(column))

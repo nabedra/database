@@ -9,12 +9,14 @@ import tempfile
 import time
 import unittest
 
+from nabedra._binary import CLI_VERSION
+
 
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 FIXTURE = '''import json, os, signal, sys
 from pathlib import Path
 if sys.argv[1:] == ["--version"]:
-    print("nabedra-db 0.1.1")
+    print("nabedra-db @VERSION@")
     sys.exit(0)
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 state = Path(os.environ["FIXTURE_STATE"])
@@ -26,7 +28,7 @@ if os.environ.get("FIXTURE_WAIT") == "1":
     while True:
         signal.pause()
 sys.exit(23)
-'''
+'''.replace("@VERSION@", CLI_VERSION)
 
 
 @unittest.skipUnless(os.name == "posix", "exec PID and signal contract requires POSIX")

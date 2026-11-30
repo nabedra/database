@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from nabedra import cli
-from nabedra._binary import resolve_server_binary
+from nabedra._binary import CLI_VERSION, compatible_version, resolve_server_binary
 from nabedra._cli_config import ConfigError, load, protected_write, validate
 
 
@@ -162,25 +162,45 @@ class ManagementTests(unittest.TestCase):
         envbin = self.root / 'bin'
         envbin.mkdir()
         binary = envbin / 'nabedra-db'
-        binary.write_text('#!' + sys.executable + '\nprint("nabedra-db 0.1.1")\n')
+        major, minor = map(int, CLI_VERSION.split('.')[:2])
+        server = f'{major}.{minor}.17'
+        binary.write_text('#!' + sys.executable + '\nprint("nabedra-db ' + server + '")\n')
         binary.chmod(0o700)
         with patch('nabedra._binary.sys.prefix', str(self.root)), patch.dict(os.environ, {}, clear=True):
             for suffix in ('', ' olap', ' oltp'):
                 with self.subTest(engine=suffix):
-                    binary.write_text('#!' + sys.executable + '\nprint("nabedra-db 0.1.1' + suffix + '")\n')
+                    binary.write_text('#!' + sys.executable + '\nprint("nabedra-db ' + server + suffix + '")\n')
                     self.assertEqual(resolve_server_binary(check=True), str(binary))
                     with contextlib.redirect_stdout(io.StringIO()) as output:
                         self.assertEqual(cli.main(['--version', '--json']), 0)
                     versions = json.loads(output.getvalue())
-                    self.assertEqual(versions['cli'], '0.2.2')
-                    self.assertEqual(versions['binary'], '0.1.1')
+                    self.assertEqual(versions['cli'], CLI_VERSION)
+                    self.assertEqual(versions['binary'], server)
             with patch.dict(os.environ, {'NABEDRA_SERVER_BINARY': 'absent'}):
                 with self.assertRaises(RuntimeError):
                     resolve_server_binary(check=True)
-            for invalid in ('nabedra-db 9.0.0', 'nabedra-db 0.1.1 hybrid'):
+            for invalid in (f'nabedra-db {major}.{minor + 1}.0', f'nabedra-db {major + 1}.{minor}.0',
+                            f'nabedra-db {server} hybrid', 'nabedra-db 9.0.0'):
                 binary.write_text('#!' + sys.executable + '\nprint("' + invalid + '")\n')
                 with self.assertRaises(RuntimeError):
                     resolve_server_binary(check=True)
+
+    def test_server_banner_needs_the_client_major_minor(self):
+        self.assertEqual(compatible_version(f'nabedra-db {CLI_VERSION}\n'.encode()), CLI_VERSION)
+        for client in ('0.3.0', '0.3.4', '0.3.0-rc.2'):
+            for banner, version in [(b'nabedra-db 0.3.0', '0.3.0'), (b'nabedra-db 0.3.0-rc.1', '0.3.0-rc.1'),
+                                    (b'nabedra-db 0.3.12 olap\n', '0.3.12'), (b'nabedra-db 0.3.1-rc.10 oltp', '0.3.1-rc.10')]:
+                with self.subTest(client=client, banner=banner):
+                    self.assertEqual(compatible_version(banner, client), version)
+            for banner in (b'nabedra-db 0.2.9', b'nabedra-db 0.4.0', b'nabedra-db 1.3.0', b'nabedra-db 0.30.0',
+                           b'nabedra-db 0.3', b'nabedra-db 0.3.01', b'nabedra-db 0.3.0-beta.1', b'nabedra-db 0.3.0-rc.',
+                           b'nabedra-db 0.3.0-rc.01', b'nabedra-db 0.3.0-rc.1-rc.2', b'nabedra-db 0.3.0 hybrid',
+                           b'nabedra-db  0.3.0', b'nabedra-db 0.3.0olap', b'xnabedra-db 0.3.0', b'nabedra 0.3.0',
+                           b'nabedra-db 0.3.0\nnabedra-db 0.3.0', b'', b'\xff'):
+                with self.subTest(client=client, banner=banner):
+                    self.assertIsNone(compatible_version(banner, client))
+        with self.assertRaises(ValueError):
+            compatible_version(b'nabedra-db 0.3.0', '0.3')
 
 
 if __name__ == '__main__':

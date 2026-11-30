@@ -1,4 +1,5 @@
 import { LimitExceededError, ProtocolError, ValidationError } from "./errors.js"
+import type { Aggregate } from "./agg.js"
 import type { Expr } from "./expr.js"
 import { Query } from "./query.js"
 import { encodeJson, type JsonObject, type Transport } from "./transport.js"
@@ -121,6 +122,18 @@ export class Table<S extends Schema = Schema, K extends Column<S> = Column<S>> {
 
   where(expr: Expr | Filters<S> | null = null, filters: Filters<S> = {}): Query<S> {
     return this.query().where(expr, filters)
+  }
+
+  /** Start an OLAP aggregate query; see Query.groupBy. */
+  groupBy<G extends Column<S>>(...columns: G[]): Query<S, Column<S>, G> {
+    return this.query().groupBy(...columns)
+  }
+
+  /** Start an OLAP aggregate query; see Query.aggregate. */
+  aggregate<M extends Parameters<Query<S>["aggregate"]>[0] & Record<string, Aggregate>>(
+    aggregates: M,
+  ): Query<S, Column<S>, never, M> {
+    return this.query().aggregate(aggregates)
   }
 
   drop(): Promise<void> {
