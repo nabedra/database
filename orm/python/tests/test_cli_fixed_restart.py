@@ -14,11 +14,13 @@ import sys
 import tempfile
 import unittest
 
+from nabedra._binary import CLI_VERSION
+
 STORAGE = 's3://test-bucket/fixed/'
 FIXTURE = '''import json, os, signal, socket, struct, sys
 from pathlib import Path
 if sys.argv[1:] == ['--version']:
-    print('nabedra-db 0.1.1 olap')
+    print('nabedra-db @VERSION@ olap')
     sys.exit(0)
 assert sys.argv[1:3] in (['api', '--config'], ['doctor', '--config'])
 config = json.loads(Path(sys.argv[3]).read_text())
@@ -69,7 +71,7 @@ r = dict(version=1, type='prepared', cluster_id=config['cluster_id'],
          bound_url='http://127.0.0.1:8000', authorize_url=None)
 send(r); receive(); del r['authorize_url']; r['type'] = 'ready'; send(r)
 receive()
-'''
+'''.replace('@VERSION@', CLI_VERSION)
 
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX supervisor')
