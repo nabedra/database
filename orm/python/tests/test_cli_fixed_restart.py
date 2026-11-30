@@ -47,6 +47,11 @@ identity = json.dumps(dict(cluster_id=config['cluster_id'], name=init['name'], a
                            storage=config['storage'], worker=config['worker']), sort_keys=True)
 with (store / 'launches.jsonl').open('a') as log:
     log.write(json.dumps(dict(cold_start='--cold-start' in sys.argv)) + '\\n')
+if not root.exists() and (store / 'catalog.json').exists():
+    # Like the server with #198: no control state over an existing catalog.
+    send(dict(version=1, type='fatal', code='incompatible_cluster'))
+    receive()
+    sys.exit(1)
 if not root.exists():
     root.write_text(identity)
 elif root.read_text() != identity:
@@ -139,7 +144,7 @@ class FixedRestartTests(unittest.TestCase):
                     self.assertIn('There is no nabedra-database.json in ' + str(app), err)
                     self.assertIn('nabedra database init --mode fixed --storage ' + STORAGE
                                   + ' --region eu-west-1 --non-interactive', err)
-                    self.assertIn('nabedra database serve --config ' + str(app / 'nabedra-database.json'), err)
+                    self.assertIn(' and then: nabedra database serve --config nabedra-database.json', err)
                     if extra[:1] == ('--cluster-name',):
                         self.assertIn('--cluster-name Retained', err)
                     self.assertEqual(list(app.iterdir()), [])
@@ -169,6 +174,36 @@ class FixedRestartTests(unittest.TestCase):
         self.assertEqual(self.count(), 3)
         self.assertEqual((Path(files['config']).read_bytes(), Path(files['auth_file']).read_bytes()),
                          (config_bytes, auth_bytes))
+
+    def test_init_only_setup_over_a_native_prefix_is_refused(self):
+        app = self.directory()
+        self.init(app)
+        (self.store / 'catalog.json').write_text('{"native": true}')
+        before = self.snapshot()
+        status, out, err = self.finished(app, *self.shortcut())
+        self.assertEqual(status, 2, err)
+        self.assertIn(STORAGE + ' already holds data that this new setup cannot open, for example a '
+                      'database served by nabedra-db serve. The server refused it.', err)
+        self.assertEqual((self.snapshot(), self.count()), (before, 1))
+        self.assertTrue((app / 'nabedra-database.json').exists())
+        status, out, err = self.finished(app, 'serve', '--config', 'nabedra-database.json')
+        self.assertEqual(status, 2, err)
+        self.assertIn('A prefix served by nabedra-db serve opens only with nabedra-db serve', err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_wrong_directory_recovery_command_runs_from_the_original_directory(self):
+        import re
+        import shlex
+        app = self.directory()
+        self.init(app)
+        self.launched(app, *self.shortcut('--cluster-name', 'Retained')[1:])
+        status, out, err = self.finished(self.directory('elsewhere'), *self.shortcut('--cluster-name', 'Retained'))
+        self.assertEqual(status, 2, err)
+        command = re.search(r'its nabedra-database\.json and run: (.*?) \(only once', err).group(1)
+        self.assertEqual(command, 'nabedra database serve --config nabedra-database.json '
+                                  '--cluster-name Retained --cold-start')
+        self.launched(app, *shlex.split(command)[3:])
+        self.assertEqual(self.count(), 2)
 
     def test_restart_command_keeps_the_cluster_name(self):
         app = self.directory()
@@ -226,6 +261,11 @@ class FixedRestartTests(unittest.TestCase):
         status, out, err = self.finished(app, 'doctor', '--config', 'nabedra-database.json')
         self.assertEqual(status, 2, err)
         self.assertIn('The auth file ' + str(auth) + ' is not a valid auth file. ' + restore, err)
+        auth.write_text(json.dumps(dict(json.loads(original), data_token='!' * 43)))
+        status, out, err = self.finished(app, 'doctor', '--config', 'nabedra-database.json')
+        self.assertEqual(status, 2, err)
+        self.assertIn('A token in ' + str(auth) + ' is not valid. A token is 43 to 4096', err)
+        self.assertIn(restore, err)
         self.assertEqual(self.count(), 0)
 
     def test_token_files_follow_the_client_bearer_rule(self):

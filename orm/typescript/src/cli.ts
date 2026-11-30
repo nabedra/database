@@ -65,8 +65,8 @@ function count(value: string | undefined, defaultValue: number, minimum: number,
   return parsed
 }
 
-function token(value: unknown, message: string): string {
-  if (!validToken(value)) throw new SetupError(message + " " + tokenFormat)
+function token(value: unknown, message: string, suffix = ""): string {
+  if (!validToken(value)) throw new SetupError(message + " " + tokenFormat + (suffix ? "." + suffix : ""))
   return value
 }
 
@@ -108,7 +108,7 @@ function auth(config: JsonObject): Auth {
     throw error
   }
   const parsed = Object.fromEntries(tokenKeys.map(key =>
-    [key, token(record[key], `A token in ${path} is not valid.`)])) as Auth
+    [key, token(record[key], `A token in ${path} is not valid.`, restore)])) as Auth
   if (new Set(Object.values(parsed)).size !== 3) {
     throw new SetupError(`The admin, data and enrollment tokens in ${path} must differ.` + restore)
   }
@@ -325,11 +325,15 @@ async function serveFixed(storage: string, region: string | undefined, workers: 
   const start = ["nabedra database serve --config", shellQuote(output),
     ...(name === "Nabedra" ? [] : ["--cluster-name", name])].join(" ")
   if (!existsSync(output)) {
+    // Relative --config works both here after init and in the original directory.
+    const here = ["nabedra database serve --config nabedra-database.json",
+      ...(name === "Nabedra" ? [] : ["--cluster-name", name])].join(" ")
     const init = ["nabedra database init --mode fixed --storage", shellQuote(storage), "--region",
       shellQuote(String(region)), "--non-interactive"].join(" ")
-    throw new SetupError(`There is no nabedra-database.json in ${dirname(output)}. To create a new database `
-      + `on empty storage, run: ${init} and then: ${start}. For a database that already exists, run that `
-      + "serve command in the directory that holds its nabedra-database.json.")
+    throw new SetupError(`There is no nabedra-database.json in ${dirname(output)}. For a new database on `
+      + `an empty prefix, run here: ${init} and then: ${here}. For a database that already exists, change `
+      + `to the directory that holds its nabedra-database.json and run: ${here} --cold-start (only once `
+      + "its previous server has stopped; leave out --cold-start if it has never run).")
   }
   const config = resolvePaths(load(output), output)
   if (config.mode !== "fixed" || !sameStorage(config.storage, settings)) {
@@ -356,7 +360,15 @@ async function serveFixed(storage: string, region: string | undefined, workers: 
       + "still using this storage. Once its previous server has stopped, start it with: "
       + `${start} --cold-start`)
   }
-  return await supervise(binary, config, workers, name, coldStart)
+  try {
+    return await supervise(binary, config, workers, name, coldStart)
+  } catch (error) {
+    if (!(error instanceof IncompatibleCluster) || state !== "object_absent") throw error
+    throw new SetupError(`${storage} already holds data that this new setup cannot open, for example a `
+      + "database served by nabedra-db serve. The server refused it. Reopen that database the way it was "
+      + `created, or create a new one on an empty prefix: move ${configName} and `
+      + `${configName.replace(/\.json$/, ".auth.json")} away, then run init with the new prefix.`)
+  }
 }
 
 async function start(values: Values): Promise<number> {

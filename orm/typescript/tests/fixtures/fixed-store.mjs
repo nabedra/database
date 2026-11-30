@@ -49,6 +49,12 @@ const init = await receive()
 const identity = JSON.stringify([config.cluster_id, init.name, auth.admin_token, auth.data_token,
   auth.enrollment_token, config.storage, config.worker])
 appendFileSync(join(store, "launches.jsonl"), JSON.stringify({ cold_start: args.includes("--cold-start") }) + "\n")
+if (!existsSync(root) && existsSync(join(store, "catalog.json"))) {
+  // Like the server with #198: no control state over an existing catalog.
+  send({ version: 1, type: "fatal", code: "incompatible_cluster" })
+  await receive()
+  process.exit(1)
+}
 if (!existsSync(root)) writeFileSync(root, identity)
 else if (readFileSync(root, "utf8") !== identity) {
   // Today's server reports startup_failed here; incompatible_cluster is the intended code.

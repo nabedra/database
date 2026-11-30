@@ -13,8 +13,10 @@ export class SetupError extends ConfigError {}
 /** The storage holds a database that this setup cannot open. */
 export class IncompatibleCluster extends SetupError {
   constructor() {
-    super("The storage holds a database this setup cannot open. Use the config and auth file "
-      + "from its first launch, unchanged, with the same --cluster-name and --threads-per-worker as before.")
+    super("The storage holds a database this setup cannot open, and the server refused it. "
+      + "Use the config and auth file from its first launch, unchanged, with the same --cluster-name and "
+      + "--threads-per-worker as before. A prefix served by nabedra-db serve opens only with nabedra-db "
+      + "serve; use an empty prefix for a new database.")
   }
 }
 

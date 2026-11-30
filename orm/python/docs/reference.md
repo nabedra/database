@@ -142,7 +142,7 @@ them. Use an empty prefix. Use the `data_token` from the auth file as
 `nabedra database serve --config nabedra-database.json --cold-start`, but only
 once the previous `serve` process has stopped. The shortcut
 `nabedra database serve --mode fixed --storage ... --region ...` serves the files
-`init` saved in the current directory and never creates a database. `Database`
+`init` saved in the current directory and never makes a new setup. `Database`
 accepts letters, digits and `._~+/-`, with optional `=` at the end. The CLI
 also requires the supervised server's 43 to 4096 characters.
 

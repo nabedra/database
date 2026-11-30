@@ -87,7 +87,7 @@ test("DR-11 a fresh directory never creates a database, even on a native prefix"
       assert.equal(result.code, 2, result.stderr)
       assert(result.stderr.includes(`There is no nabedra-database.json in ${app}`), result.stderr)
       assert(result.stderr.includes(`nabedra database init --mode fixed --storage ${storage} --region eu-west-1 --non-interactive`))
-      assert(result.stderr.includes(`nabedra database serve --config ${join(app, "nabedra-database.json")}`))
+      assert(result.stderr.includes(" and then: nabedra database serve --config nabedra-database.json"), result.stderr)
       if (extra[0] === "--cluster-name") assert(result.stderr.includes("--cluster-name Retained"))
       assert.deepEqual(await readdir(app), [])
     }
@@ -116,6 +116,37 @@ test("DR-11 a restart after shutdown needs an explicit cold start", { timeout: 6
   await launched(app, ["serve", "--config", "nabedra-database.json", "--cold-start"])
   assert.equal(await count(), 3)
   assert.deepEqual([await readFile(files.config), await readFile(files.auth_file)], before)
+})
+
+test("DR-11 an init-only setup over a native prefix is refused", { timeout: 60_000 }, async t => {
+  const { store, directory, count, snapshot, finished, init } = await fixture(t)
+  const app = await directory()
+  await init(app)
+  await writeFile(join(store, "catalog.json"), "{\"native\":true}")
+  const before = await snapshot()
+  let result = await finished(app, shortcut())
+  assert.equal(result.code, 2, result.stderr)
+  assert(result.stderr.includes(`${storage} already holds data that this new setup cannot open, for example a `
+    + "database served by nabedra-db serve. The server refused it."), result.stderr)
+  assert.deepEqual([await snapshot(), await count()], [before, 1])
+  assert(existsSync(join(app, "nabedra-database.json")))
+  result = await finished(app, ["serve", "--config", "nabedra-database.json"])
+  assert.equal(result.code, 2, result.stderr)
+  assert.match(result.stderr, /A prefix served by nabedra-db serve opens only with nabedra-db serve/)
+  assert.deepEqual(await snapshot(), before)
+})
+
+test("DR-11 the wrong-directory recovery command runs from the original directory", { timeout: 60_000 }, async t => {
+  const { directory, count, finished, launched, init } = await fixture(t)
+  const app = await directory()
+  await init(app)
+  await launched(app, shortcut("--cluster-name", "Retained"))
+  const result = await finished(await directory("elsewhere"), shortcut("--cluster-name", "Retained"))
+  assert.equal(result.code, 2, result.stderr)
+  const command = /its nabedra-database\.json and run: (.*?) \(only once/.exec(result.stderr)[1]
+  assert.equal(command, "nabedra database serve --config nabedra-database.json --cluster-name Retained --cold-start")
+  await launched(app, command.split(" ").slice(2))
+  assert.equal(await count(), 2)
 })
 
 test("DR-11 the restart command keeps the cluster name", { timeout: 60_000 }, async t => {
@@ -178,6 +209,12 @@ test("DR-11 auth file errors name the file", { timeout: 60_000 }, async t => {
   result = await finished(app, ["doctor", "--config", "nabedra-database.json"])
   assert.equal(result.code, 2, result.stderr)
   assert(result.stderr.includes(`The auth file ${auth} is not a valid auth file. ${restore}`), result.stderr)
+  const record = JSON.parse(original)
+  await writeFile(auth, JSON.stringify({ ...record, data_token: "!".repeat(43) }), { mode: 0o600 })
+  result = await finished(app, ["doctor", "--config", "nabedra-database.json"])
+  assert.equal(result.code, 2, result.stderr)
+  assert(result.stderr.includes(`A token in ${auth} is not valid. A token is 43 to 4096`), result.stderr)
+  assert(result.stderr.includes(restore), result.stderr)
   assert.equal(await count(), 0)
 })
 

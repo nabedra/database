@@ -56,10 +56,9 @@ only after the previous `serve` process has stopped, on every machine:
 nabedra database serve --config nabedra-database.json --cold-start
 ```
 
-The API reports ready before workers can serve. After a cold start, the first
-requests can take about 30 seconds. Use the same `--cluster-name` and
-`--threads-per-worker` on every launch; both are part of the stored identity.
-Clients use the `data_token` from the auth file as `NABEDRA_TOKEN`:
+After a cold start, the database can take about 30 seconds to serve requests.
+Use the same `--cluster-name` and `--threads-per-worker` on every launch; both
+are part of the stored identity. Clients use the `data_token` from the auth file as `NABEDRA_TOKEN`:
 
 ```sh
 export NABEDRA_TOKEN="$(python3 -c 'import json; print(json.load(open("nabedra-database.auth.json"))["data_token"])')"
@@ -73,9 +72,10 @@ needs 43 to 4096 characters. The CLI refuses other tokens. Make one with
 `nabedra database serve --mode fixed --storage s3://app-a/nabedra/ --region eu-west-1`
 is a shortcut for `serve --config nabedra-database.json` in the directory where
 `init` wrote it. It checks that the saved files belong to that storage. It never
-creates a database: without saved files it prints the `init` and `serve`
-commands. For a database that has run before, it asks for `--cold-start` and
-says when that is safe.
+makes a new setup: without saved files it prints the `init` and `serve` commands
+to run. For a database that has run before, it asks for `--cold-start` and says
+when that is safe. If the prefix already holds another database, such as one
+served by `nabedra-db serve`, the server refuses to start and writes nothing.
 
 Workers and cluster administration:
 

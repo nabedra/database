@@ -14,7 +14,7 @@ import sys
 
 from ._binary import (BINARY_FAILURE, CLI_VERSION, CONFIG_VERSION, PROTOCOL_VERSION,
                       binary_version, resolve_server_binary)
-from ._cli_config import (TOKEN_FORMAT, ConfigError, SetupError,
+from ._cli_config import (TOKEN_FORMAT, ConfigError, IncompatibleCluster, SetupError,
                           example, fields, load, protected_write, read_file, read_json,
                           s3_storage, url, valid_token, validate)
 from .errors import ValidationError
@@ -261,12 +261,15 @@ def _serve_fixed(args, binary):
     name = [] if args.cluster_name == 'Nabedra' else ['--cluster-name', args.cluster_name]
     start = ' '.join(['nabedra database serve --config', shlex.quote(str(output)), *name])
     if not output.exists():
+        # Relative --config works both here after init and in the original directory.
+        here = ' '.join(['nabedra database serve --config nabedra-database.json', *name])
         init = ' '.join(['nabedra database init --mode fixed --storage', shlex.quote(args.storage),
                          '--region', shlex.quote(args.region), '--non-interactive'])
-        raise SetupError('There is no nabedra-database.json in ' + str(output.parent) + '. To create '
-                         'a new database on empty storage, run: ' + init + ' and then: ' + start
-                         + '. For a database that already exists, run that serve command in the '
-                         'directory that holds its nabedra-database.json.')
+        raise SetupError('There is no nabedra-database.json in ' + str(output.parent) + '. For a new '
+                         'database on an empty prefix, run here: ' + init + ' and then: ' + here
+                         + '. For a database that already exists, change to the directory that holds '
+                         'its nabedra-database.json and run: ' + here + ' --cold-start (only once its '
+                         'previous server has stopped; leave out --cold-start if it has never run).')
     config = _absolute_config(load(output), output)
     if config.get('mode') != 'fixed' or not _same_storage(config['storage'], storage):
         raise SetupError(str(output) + ' belongs to a different database. Start it with: ' + start
@@ -288,8 +291,17 @@ def _serve_fixed(args, binary):
         raise SetupError('This database has run before. A restart needs --cold-start, which fences '
                          'any server still using this storage. Once its previous server has stopped, '
                          'start it with: ' + start + ' --cold-start')
-    return supervise(binary, config, args.local_workers, cold_start=args.cold_start,
-                     cluster_name=args.cluster_name)
+    try:
+        return supervise(binary, config, args.local_workers, cold_start=args.cold_start,
+                         cluster_name=args.cluster_name)
+    except IncompatibleCluster:
+        if state != 'object_absent':
+            raise
+        raise SetupError(args.storage + ' already holds data that this new setup cannot open, for '
+                         'example a database served by nabedra-db serve. The server refused it. Reopen '
+                         'that database the way it was created, or create a new one on an empty prefix: '
+                         'move ' + output.name + ' and ' + auth_path.name + ' away, then run init with '
+                         'the new prefix.') from None
 
 
 def _serve(args, binary):
