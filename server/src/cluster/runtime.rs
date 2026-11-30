@@ -1211,6 +1211,14 @@ async fn api_process(
         }
     })
     .await?;
+    if !cold_start && !initialization_new && !previous_run_reachable(&client, attached.root()).await
+    {
+        eprintln!(
+            "nabedra-db: no worker of the previous run answers, so its request queue is gone; \
+             once every worker and API process has stopped, start again with --cold-start"
+        );
+        return Err(unavailable());
+    }
     let tls = crate::runtime::retained_tls(attached.local().prepared.tls.as_ref())?;
     let bridge = init.bridge;
     let data_coordination =
@@ -1331,7 +1339,7 @@ async fn api_process(
         .route("/internal/v1/enroll", post(enroll))
         .route("/internal/v1/queue/run", get(run_initialization))
         .route("/health/live", get(|| async { "true" }))
-        .route("/health/ready", get(|| async { "true" }))
+        .route("/health/ready", get(readiness))
         .merge(crate::api::stream::routes::<Api>())
         .with_state(api.clone());
     let served = if ready.is_ok() {
@@ -1361,6 +1369,79 @@ async fn api_process(
     served
 }
 
+/// One bounded GET of a worker's liveness route.
+async fn answers(client: &HttpClient, endpoint: &str, deadline: Instant) -> bool {
+    let Ok(request) = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("{}/health/live", endpoint.trim_end_matches('/')))
+        .header("connection", "close")
+        .body(Body::empty())
+    else {
+        return false;
+    };
+    client
+        .request(request, deadline)
+        .await
+        .is_ok_and(|response| response.status() == 200)
+}
+/// A run continues without `--cold-start` only while a worker that holds its
+/// queue still answers. After a full stop nothing answers, and a restart would
+/// report ready to a scheduler that cannot serve. Bounded and read-only.
+async fn previous_run_reachable(client: &HttpClient, root: &Control) -> bool {
+    let members = crate::node::queue_runtime::members(root);
+    if root.scheduler.scheduler_term == 0 || members.is_empty() {
+        return true;
+    }
+    let deadline = time::now() + Duration::from_secs(3);
+    let probes = root
+        .nodes
+        .iter()
+        .filter(|n| members.contains(&n.node_id))
+        .filter_map(|n| n.endpoint.as_deref())
+        .map(|endpoint| answers(client, endpoint, deadline));
+    futures_util::future::join_all(probes)
+        .await
+        .into_iter()
+        .any(|live| live)
+}
+/// Supervised readiness, bounded and read-only: the control root and the
+/// catalog load, a live controller holds the scheduler, the catalog is fenced
+/// at that term, and when workers are ready the coordinator answers.
+async fn readiness(State(api): State<Arc<Api>>) -> Response {
+    let end = time::now() + Duration::from_secs(2);
+    let check = async {
+        let control = api.load().await.ok()?;
+        let catalog = api.storage.load_cluster_catalog().await.ok()?;
+        let now = sample().ok()?;
+        let root = control.root();
+        if !serving(root, catalog.catalog().fence, now.unix_ms()) {
+            return None;
+        }
+        match crate::node::queue_runtime::scheduler(root) {
+            Ok(node) => answers(&api.client, node.endpoint.as_deref()?, end)
+                .await
+                .then_some(()),
+            Err(_) => Some(()),
+        }
+    };
+    let ready = api.accepting.load(Ordering::Acquire)
+        && time::timeout_at(end, check).await.ok().flatten().is_some();
+    let mut response = Response::new(Body::from(if ready { "true" } else { "false" }));
+    if !ready {
+        *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+    }
+    response
+}
+fn serving(root: &Control, fence: Option<crate::storage::CatalogFence>, now_ms: u64) -> bool {
+    follower_ready(
+        &root.controller,
+        root.scheduler.scheduler_term,
+        fence,
+        now_ms,
+        false,
+    ) && (crate::node::queue_runtime::members(root).is_empty()
+        || crate::node::queue_runtime::scheduler(root).is_ok())
+}
 fn follower_ready(
     controller: &Controller,
     scheduler_term: u64,
@@ -1405,6 +1486,69 @@ mod queue_response_tests {
         controller.lease_state = LeaseState::Held;
         controller.owner_id = None;
         assert!(!follower_ready(&controller, 7, Some(fence), 1000, false));
+    }
+    fn with_endpoint(endpoint: &str) -> Control {
+        let mut root = crate::node::queue_runtime::fixture_root(2);
+        for node in &mut root.nodes {
+            node.endpoint = Some(endpoint.into());
+        }
+        root
+    }
+    #[tokio::test]
+    async fn restart_without_cold_start_needs_a_worker_of_the_previous_run() {
+        let client = HttpClient::new(None).unwrap();
+        // Full stop: the run's queue holders no longer answer.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let stopped = with_endpoint(&format!("http://{address}"));
+        let began = time::now();
+        assert!(!previous_run_reachable(&client, &stopped).await);
+        assert!(time::now() - began < Duration::from_secs(4));
+        // A live worker of the run: an additional API process may join it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let live = Router::new().route("/health/live", get(|| async { "true" }));
+        let server = task::spawn(async move { axum::serve(listener, live).await });
+        let mut root = with_endpoint(&format!("http://{address}"));
+        assert!(previous_run_reachable(&client, &root).await);
+        // One answering holder is enough.
+        root.nodes[0].endpoint = stopped.nodes[0].endpoint.clone();
+        assert!(previous_run_reachable(&client, &root).await);
+        server.abort();
+        // No previous queue holder: nothing to lose.
+        assert!(
+            previous_run_reachable(&client, &crate::node::queue_runtime::fixture_root(0)).await
+        );
+        let mut fresh = stopped.clone();
+        fresh.scheduler.scheduler_term = 0;
+        assert!(previous_run_reachable(&client, &fresh).await);
+    }
+    #[test]
+    fn readiness_requires_live_authority_fenced_catalog_and_coordinator() {
+        let mut root = crate::node::queue_runtime::fixture_root(2);
+        root.controller = Controller {
+            owner_id: Some(ids::uuid_v4()),
+            epoch: 1,
+            lease_state: LeaseState::Held,
+            lease_until_ms: Some(2000),
+        };
+        let fence = Some(crate::storage::CatalogFence {
+            run_id: ids::uuid_v4(),
+            scheduler_term: 1,
+        });
+        assert!(serving(&root, fence, 1000));
+        assert!(!serving(&root, fence, 2000));
+        assert!(!serving(&root, None, 1000));
+        let mut stale = fence;
+        stale.as_mut().unwrap().scheduler_term = 2;
+        assert!(!serving(&root, stale, 1000));
+        let mut lost = root.clone();
+        lost.nodes[0].state = NodeState::Lost;
+        assert!(!serving(&lost, fence, 1000));
+        let mut empty = crate::node::queue_runtime::fixture_root(0);
+        empty.controller = root.controller.clone();
+        assert!(serving(&empty, fence, 1000));
     }
     #[test]
     fn r01_r03_joiner_without_scheduler_is_not_published_ready() {
