@@ -829,6 +829,7 @@ fn merge_peer_records(q: &mut RequestQueue, records: Vec<RequestRecord>) -> usiz
         record.scheduler_term = q.scheduler_term();
         record.membership_revision = q.membership_revision();
         record.replicas.clear();
+        record.read_result_reservation = None;
         if matches!(
             record.state,
             RequestState::Running | RequestState::Committing
@@ -1470,6 +1471,15 @@ impl Worker {
                 .acknowledge_version(record.identity(), record.version, id)
                 .map_err(|e| e.protocol())?;
         }
+        if record.state.terminal() {
+            self.queue
+                .queue
+                .lock()
+                .unwrap()
+                .as_mut()
+                .ok_or_else(unavailable)?
+                .release_terminal_reservation(&record.identity(), record.version);
+        }
         // Replicate acceptance evidence as well as complete payload bytes.
         let replicas = root
             .nodes
@@ -1955,7 +1965,7 @@ impl Worker {
                 let proposed = (record.identity(), record.version, record.accepted);
                 let record = match self.replicate_record(root, record).await {
                     Ok(record) => record,
-                    Err(_) => {
+                    Err(error) => {
                         // A proposal no member promoted was never acknowledged.
                         // Release its pending slot; a retry of the same
                         // identity proposes it again (SCHED-9).
@@ -1970,6 +1980,12 @@ impl Worker {
                                 .is_some_and(|q| q.discard_unaccepted(key.clone(), version).is_ok())
                         {
                             self.queue.forget_proposal(&key);
+                            if error.code == crate::protocol::ErrorCode::Overloaded {
+                                // The first install round never promoted the
+                                // proposal. A replica's explicit capacity
+                                // refusal is therefore a definite overload.
+                                return Err(crate::request_queue::QueueError::Overloaded.protocol());
+                            }
                         }
                         return Err(crate::protocol::ProtocolError::new(
                             crate::protocol::ErrorCode::OutcomeUnknown,
@@ -2308,7 +2324,7 @@ impl Worker {
                                         error,
                                     );
                                     Some(
-                                        q.finish(
+                                        q.finish_for_replication(
                                             id.clone(),
                                             encoded.status,
                                             encoded.body,
@@ -2425,6 +2441,8 @@ impl Worker {
             scheduler_term: record.scheduler_term,
         };
         let parsed = crate::protocol::parse_request(&record.body)?;
+        let read = !parsed.operation.is_mutation();
+        let mut version = record.version;
         let ids = super::auth::RequestIds {
             operation: Some(parsed.request_id),
             digest: Some(http::digest(&record.body)),
@@ -2494,15 +2512,40 @@ impl Worker {
         {
             return Err(unavailable());
         }
-        let finished = self
-            .queue
-            .queue
-            .lock()
-            .unwrap()
-            .as_mut()
-            .ok_or_else(unavailable)?
-            .finish(id.clone(), status, body, now_ms())
-            .map_err(|e| e.protocol())?;
+        if read && status == 200 {
+            let growth = {
+                let mut queue = self.queue.queue.lock().unwrap();
+                let q = queue.as_mut().ok_or_else(unavailable)?;
+                if q.record(id.clone()).is_none_or(|r| r.version != version) {
+                    return Err(unavailable());
+                }
+                q.grow_read_reservation(&id, body.len(), now_ms())
+            };
+            match growth {
+                Ok(Some(reservation)) => {
+                    version = reservation.version;
+                    match self.replicate_record(&root, reservation).await {
+                        Ok(_) => {}
+                        Err(error) if error.code == crate::protocol::ErrorCode::Overloaded => {
+                            // Without all ACKs settlement can only use the
+                            // original slot, so this read records a typed 429.
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(None) | Err(crate::request_queue::QueueError::Overloaded) => {}
+                Err(error) => return Err(error.protocol()),
+            }
+        }
+        let finished = {
+            let mut queue = self.queue.queue.lock().unwrap();
+            let q = queue.as_mut().ok_or_else(unavailable)?;
+            if read && q.record(id.clone()).is_none_or(|r| r.version != version) {
+                return Err(unavailable());
+            }
+            q.finish_for_replication(id.clone(), status, body, now_ms())
+                .map_err(|e| e.protocol())?
+        };
         self.replicate_record(&root, finished).await?;
         Ok(())
     }
@@ -3039,90 +3082,194 @@ mod join_tests {
         );
     }
 
-    #[test]
-    fn q02_default_result_cap_never_drops_an_accepted_read() {
-        use crate::request_queue::QueueError;
-
+    fn default_queue_limits() -> QueueLimits {
         let config = crate::config::ExecutionConfig::default();
-        let limits = QueueLimits {
+        QueueLimits {
             max_pending_requests: config.max_pending_requests as usize,
             max_queue_bytes_per_replica: config.max_queue_bytes_per_replica as usize,
             max_retained_result_bytes_per_worker: config.max_retained_result_bytes_per_worker
                 as usize,
             result_retention_ms: config.result_retention_ms,
-        };
-        let run = id(50);
-        let member = id(10);
-        let mut q = RequestQueue::new_olap(run, 1, 1, limits, [member].into()).unwrap();
-        let mut running = Vec::new();
-        let mut refused = 0;
-        for request in 100..120 {
-            match q.propose(body(request), 0) {
-                Ok(record) => {
-                    let key = record.identity();
-                    q.acknowledge(key.clone(), member).unwrap();
-                    let started = q.start(key.clone(), Some(b"pin".to_vec())).unwrap();
-                    q.acknowledge_version(key.clone(), started.version, member)
-                        .unwrap();
-                    running.push(key);
-                }
-                Err(QueueError::Overloaded) => {
-                    let error = QueueError::Overloaded.protocol();
-                    assert_eq!(error.status_code(), 429);
-                    assert_eq!(error.outcome, crate::protocol::Outcome::NotApplied);
-                    assert!(
-                        q.record(id(request)).is_none(),
-                        "rejected before installing work"
-                    );
-                    refused += 1;
-                }
-                Err(error) => panic!("unexpected admission error: {error:?}"),
-            }
         }
-        assert!(!running.is_empty());
-        assert_eq!(q.pending(), running.len());
-        let mut replica = RequestQueue::new_olap(run, 1, 1, limits, [member].into()).unwrap();
-        replica.install_snapshot(q.snapshot()).unwrap();
-        assert_eq!(replica.charged_bytes(), q.charged_bytes());
-        assert_eq!(replica.propose(body(120), 0), Err(QueueError::Overloaded));
-        let data = "x".repeat((4 << 20) - 63);
-        for key in running {
-            let response = crate::api::response::encode_success(key.request_id, &data, false);
-            assert_eq!(response.body.len(), 4 << 20);
-            let finished = q
-                .finish(key.clone(), response.status, response.body, 1)
-                .unwrap();
-            replica.install(finished.clone()).unwrap();
-            for queue in [&mut q, &mut replica] {
-                queue
-                    .acknowledge_version(key.clone(), finished.version, member)
-                    .unwrap();
-                let receipt = queue
-                    .lookup(run, key.clone(), 1)
-                    .expect("accepted result must be observable");
-                assert_eq!(receipt.state, RequestState::Succeeded);
-                assert_eq!(
-                    receipt.result.as_ref().and_then(|v| v.as_str()),
-                    Some(data.as_str())
-                );
-            }
-        }
-        assert!(refused > 0, "overload must be decided before the read runs");
     }
 
     #[test]
-    fn q02_default_result_cap_admits_ten_small_dashboard_charts_per_refresh() {
-        let config = crate::config::ExecutionConfig::default();
+    fn q02_default_result_cap_never_drops_an_accepted_read() {
+        let run = id(50);
+        let member = id(10);
+        let mut q =
+            RequestQueue::new_olap(run, 1, 1, default_queue_limits(), [member].into()).unwrap();
+        for request in 100..120 {
+            q.propose(body(request), 0).unwrap();
+            q.acknowledge(id(request), member).unwrap();
+            let started = q.start(id(request), Some(b"pin".to_vec())).unwrap();
+            q.acknowledge_version(id(request), started.version, member)
+                .unwrap();
+        }
+        assert_eq!(q.pending(), 20);
+        let data = "x".repeat((4 << 20) - 63);
+        let mut succeeded = 0;
+        let mut refused = 0;
+        for request in 100..120 {
+            let response = crate::api::response::encode_success(id(request), &data, false);
+            assert_eq!(response.body.len(), 4 << 20);
+            let finished = q
+                .finish(id(request), response.status, response.body, 1)
+                .unwrap();
+            q.acknowledge_version(id(request), finished.version, member)
+                .unwrap();
+            let receipt = q
+                .lookup(run, id(request), 1)
+                .expect("accepted read must have a definite receipt");
+            match receipt.state {
+                RequestState::Succeeded => {
+                    assert_eq!(
+                        receipt.result.as_ref().and_then(|v| v.as_str()),
+                        Some(data.as_str())
+                    );
+                    succeeded += 1;
+                }
+                RequestState::Failed => {
+                    let error = receipt.error.unwrap();
+                    assert_eq!(error.status_code(), 429);
+                    assert_eq!(error.outcome, crate::protocol::Outcome::NotApplied);
+                    refused += 1;
+                }
+                state => panic!("read did not settle: {state:?}"),
+            }
+        }
+        assert!(succeeded >= 15);
+        assert!(refused > 0);
+        assert_eq!(q.pending(), 0);
+    }
+
+    #[test]
+    fn q02_scheduler_keeps_capacity_until_replicas_install_terminal() {
+        use crate::request_queue::QueueError;
         let limits = QueueLimits {
-            max_pending_requests: config.max_pending_requests as usize,
-            max_queue_bytes_per_replica: config.max_queue_bytes_per_replica as usize,
-            max_retained_result_bytes_per_worker: config.max_retained_result_bytes_per_worker
-                as usize,
-            result_retention_ms: config.result_retention_ms,
+            max_retained_result_bytes_per_worker: 32 << 10,
+            ..default_queue_limits()
         };
+        let members = BTreeSet::from([id(10), id(11)]);
+        let mut scheduler = RequestQueue::new_olap(id(50), 1, 1, limits, members.clone()).unwrap();
+        let mut replica = RequestQueue::new_olap(id(50), 1, 1, limits, members.clone()).unwrap();
+        for request in [100, 101] {
+            scheduler.propose(body(request), 0).unwrap();
+            for member in &members {
+                scheduler.acknowledge(id(request), *member).unwrap();
+            }
+            replica
+                .install(scheduler.record(id(request)).unwrap().clone())
+                .unwrap();
+        }
+
+        let response = crate::api::response::encode_success(id(100), &[] as &[u8], false);
+        let key = RequestKey::from(id(100));
+        let terminal = scheduler
+            .finish_for_replication(key.clone(), 200, response.body, 1)
+            .unwrap();
+        scheduler.release_terminal_reservation(&key, terminal.version);
+        assert_eq!(scheduler.propose(body(102), 1), Err(QueueError::Overloaded));
+        assert_eq!(replica.propose(body(102), 1), Err(QueueError::Overloaded));
+
+        replica.install(terminal.clone()).unwrap();
+        for member in &members {
+            scheduler
+                .acknowledge_version(key.clone(), terminal.version, *member)
+                .unwrap();
+        }
+        scheduler.release_terminal_reservation(&key, terminal.version);
+        replica
+            .install(scheduler.propose(body(102), 1).unwrap())
+            .unwrap();
+        assert_eq!(scheduler.charged_bytes().1, replica.charged_bytes().1);
+    }
+
+    #[test]
+    fn q02_replica_refuses_growth_before_success_can_be_published() {
+        use crate::request_queue::QueueError;
+        let limits = QueueLimits {
+            max_retained_result_bytes_per_worker: 64 << 10,
+            ..default_queue_limits()
+        };
+        let members = BTreeSet::from([id(10), id(11)]);
+        let mut scheduler = RequestQueue::new_olap(id(50), 1, 1, limits, members.clone()).unwrap();
+        let mut replica = RequestQueue::new_olap(id(50), 1, 1, limits, members.clone()).unwrap();
+        for request in [100, 101] {
+            scheduler.propose(body(request), 0).unwrap();
+            for member in &members {
+                scheduler.acknowledge(id(request), *member).unwrap();
+            }
+            replica
+                .install(scheduler.record(id(request)).unwrap().clone())
+                .unwrap();
+        }
+        // A tentative record left on the replica can consume additional bytes.
+        replica.propose(body(102), 0).unwrap();
+        let key = RequestKey::from(id(100));
+        let response = crate::api::response::encode_success(id(100), &"x".repeat(40 << 10), false);
+        let expansion = scheduler
+            .grow_read_reservation(&key, response.body.len(), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replica.install(expansion), Err(QueueError::Overloaded));
+        let terminal = scheduler
+            .finish_for_replication(key.clone(), 200, response.body, 1)
+            .unwrap();
+        assert_eq!(terminal.response_status, Some(429));
+        replica.install(terminal.clone()).unwrap();
+        for member in &members {
+            scheduler
+                .acknowledge_version(key.clone(), terminal.version, *member)
+                .unwrap();
+        }
+        scheduler.release_terminal_reservation(&key, terminal.version);
+        for queue in [&scheduler, &replica] {
+            let receipt = queue.lookup(id(50), key.clone(), 1).unwrap();
+            assert_eq!(receipt.state, RequestState::Failed);
+            let error = receipt.error.unwrap();
+            assert_eq!(error.code, crate::protocol::ErrorCode::Overloaded);
+            assert_eq!(error.outcome, crate::protocol::Outcome::NotApplied);
+        }
+        let key = RequestKey::from(id(101));
+        let data = "y".repeat(40 << 10);
+        let response = crate::api::response::encode_success(id(101), &data, false);
+        let expansion = scheduler
+            .grow_read_reservation(&key, response.body.len(), 2)
+            .unwrap()
+            .unwrap();
+        replica.install(expansion.clone()).unwrap();
+        for member in &members {
+            scheduler
+                .acknowledge_version(key.clone(), expansion.version, *member)
+                .unwrap();
+        }
+        let terminal = scheduler
+            .finish_for_replication(key.clone(), 200, response.body, 2)
+            .unwrap();
+        replica.install(terminal.clone()).unwrap();
+        for member in &members {
+            scheduler
+                .acknowledge_version(key.clone(), terminal.version, *member)
+                .unwrap();
+        }
+        scheduler.release_terminal_reservation(&key, terminal.version);
+        for queue in [&scheduler, &replica] {
+            let receipt = queue.lookup(id(50), key.clone(), 2).unwrap();
+            assert_eq!(receipt.state, RequestState::Succeeded);
+            assert_eq!(
+                receipt.result.as_ref().and_then(|v| v.as_str()),
+                Some(data.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn q02_default_result_cap_admits_forty_eight_small_dashboard_charts_per_refresh() {
+        let limits = default_queue_limits();
         let member = id(10);
         let mut q = RequestQueue::new_olap(id(50), 1, 1, limits, [member].into()).unwrap();
-        let rows = (0..100)
+        let rows = (0..20)
             .map(|index| {
                 serde_json::json!({
                     "day": "2026-11-30",
@@ -3131,46 +3278,50 @@ mod join_tests {
                 })
             })
             .collect::<Vec<_>>();
+        let point = rows[0].clone();
         let rows = serde_json::to_value(rows).unwrap();
+        let query = serde_json::json!({
+            "table_id": id(51),
+            "query": {"select": null, "filter": null, "order_by": null, "limit": 20},
+        });
+        let get = serde_json::json!({"table_id": id(51), "key": 0});
         let count = serde_json::json!(100_000);
-        for refresh in 0..30 {
-            let now = (refresh * 10_000) as u64;
+        for refresh in 0..60 {
+            let now = (refresh * 1_000) as u64;
             let mut results = Vec::new();
-            for chart in 0..10 {
-                let request = id(1000 + refresh * 10 + chart);
-                let (operation, data) = if chart < 4 {
-                    ("query.count", &count)
-                } else {
-                    ("query.collect", &rows)
+            for chart in 0..48 {
+                let request = id(1000 + refresh * 48 + chart);
+                let (operation, payload, data) = match chart % 4 {
+                    0 => ("query.count", &query, &count),
+                    1 => ("table.get", &get, &point),
+                    _ => ("query.collect", &query, &rows),
                 };
                 let body = serde_json::to_vec(&serde_json::json!({
                     "request_id": request,
                     "operation": operation,
-                    "payload": {
-                        "table_id": id(51),
-                        "query": {"select": null, "filter": null, "order_by": null, "limit": 100},
-                    },
+                    "payload": payload,
                 }))
                 .unwrap();
                 q.propose(body, now).unwrap();
                 q.acknowledge(request, member).unwrap();
                 results.push(crate::api::response::encode_success(request, data, false));
             }
-            assert_eq!(q.pending(), 10, "all charts overlap at admission");
+            assert_eq!(q.pending(), 48, "all charts overlap at admission");
             assert!(q.charged_bytes().1 <= limits.max_retained_result_bytes_per_worker);
             for (chart, result) in results.into_iter().enumerate() {
                 assert_eq!(result.status, 200);
-                let request = id(1000 + refresh * 10 + chart as u128);
-                q.finish(request, result.status, result.body, now).unwrap();
+                let request = id(1000 + refresh * 48 + chart as u128);
+                let terminal = q.finish(request, result.status, result.body, now).unwrap();
+                assert_eq!(terminal.response_status, Some(200));
             }
         }
         let (_, retained) = q.charged_bytes();
-        assert_eq!(q.records().count(), 300);
+        assert_eq!(q.records().count(), 2880);
         assert!(
-            retained < (2 << 20),
+            retained < (8 << 20),
             "dashboard fixture retained {retained} bytes"
         );
-        eprintln!("five minutes of chart refreshes retained {retained} encoded bytes");
+        eprintln!("sixty seconds of chart refreshes retained {retained} encoded bytes");
     }
 
     #[test]
