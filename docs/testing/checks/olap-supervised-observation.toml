@@ -1,0 +1,11 @@
+id = "olap-supervised-observation"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G03", "OLAP-G05", "OLAP-G07"]
+scenarios = ["Q01", "Q02", "Q04", "Q06", "T04", "T06"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/observation", "SupervisedObservation", "--module", "olap"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"
