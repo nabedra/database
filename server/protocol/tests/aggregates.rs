@@ -62,7 +62,7 @@ fn oltp_rejects_either_aggregate_field_before_structure_validation() {
                 }
             });
             let error = parse_oltp_request(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
-            assert_eq!(error.code, ErrorCode::Invalid);
+            assert_eq!(error.code, ErrorCode::ValidationError);
             assert_eq!(
                 error.message,
                 "aggregates are only supported by the OLAP engine"
@@ -141,9 +141,9 @@ fn aggregate_structure_rejects_invalid_output_shapes() {
 
     for modified in variants {
         let error = modified.validate_structure().unwrap_err();
-        assert_eq!(error.code, ErrorCode::Invalid, "{modified:?}");
+        assert_eq!(error.code, ErrorCode::ValidationError, "{modified:?}");
         assert_eq!(error.status_code(), 400);
-        assert_eq!(serde_json::to_value(error).unwrap()["code"], "invalid");
+        assert_eq!(serde_json::to_value(error).unwrap()["code"], "validation_error");
     }
 }
 
@@ -163,7 +163,7 @@ fn aggregate_columns_must_exist_and_match_the_function() {
         modified.validate_structure().unwrap();
         assert_eq!(
             modified.validate(&schema).unwrap_err().code,
-            ErrorCode::Invalid
+            ErrorCode::ValidationError
         );
     }
     let mut modified = query;
@@ -171,6 +171,6 @@ fn aggregate_columns_must_exist_and_match_the_function() {
     modified.validate_structure().unwrap();
     assert_eq!(
         modified.validate(&schema).unwrap_err().code,
-        ErrorCode::Invalid
+        ErrorCode::ValidationError
     );
 }

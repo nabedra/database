@@ -320,8 +320,9 @@ row before `limit`, even when no rows match. Its empty result has zero for
 order and applies the existing 10,000-row and 8 MiB result limits.
 `query.count` returns the number of groups after `limit`. `query.explain`
 shows the aggregate step without scanning rows. Group tables count against
-the per-request memory budget. Aggregate validation errors use `invalid`
-(HTTP 400). OLTP rejects aggregate queries with the same code.
+the per-request memory budget. Aggregate validation errors use
+`validation_error` (HTTP 400), like other query validation errors. OLTP
+rejects aggregate queries with the same code.
 
 ## Storage behavior and limits
 

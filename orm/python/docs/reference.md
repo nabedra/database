@@ -353,8 +353,8 @@ with a message that names the problem:
 
 Checks that involve two builders wait for the terminal call, because builders
 can come in any order. The server repeats every check. It reports its own
-validation failures with the code `invalid`, which the client raises as
-`ValidationError`.
+validation failures with the code `validation_error`, which the client raises
+as `ValidationError`.
 
 Joins, `HAVING`, expressions inside aggregates, distinct counts and time
 bucketing are not available. For a per-day chart, store the day in its own
@@ -366,7 +366,7 @@ All client errors below derive from `NabedraError`, exported by `nabedra`.
 
 | Exception | Meaning |
 | --- | --- |
-| `ValidationError` | Invalid local input or server validation failure (codes `validation_error` and `invalid`). |
+| `ValidationError` | Invalid local input or server validation failure (code `validation_error`). |
 | `AuthenticationError` | Credentials are missing locally or the server rejected authentication. |
 | `NotFoundError` | Table does not exist, including a stale table ID. |
 | `ConflictError` | Duplicate table/key or a server commit conflict. |

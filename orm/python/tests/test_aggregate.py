@@ -275,11 +275,11 @@ class AggregateTests(unittest.TestCase):
 
     def test_server_errors_keep_their_meaning(self):
         query = self.design_query()
-        self.reply({"code": "invalid", "message": "order_by must name an aggregate output column",
+        self.reply({"code": "validation_error", "message": "order_by must name an aggregate output column",
                     "outcome": "not_applied"}, 400)
         with self.assertRaises(ValidationError) as caught:
             query.collect()
-        self.assertEqual((caught.exception.code, caught.exception.status_code), ("invalid", 400))
+        self.assertEqual((caught.exception.code, caught.exception.status_code), ("validation_error", 400))
         self.reply({"code": "limit_exceeded", "message": "sum exceeds int64", "outcome": "not_applied"}, 413)
         with self.assertRaisesRegex(LimitExceededError, "sum exceeds int64"):
             query.collect()

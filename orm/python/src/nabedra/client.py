@@ -40,13 +40,12 @@ _READS = frozenset({
     'query.collect', 'query.count', 'query.explain',
 })
 _ERROR_STATUS = {
-    'validation_error': 400, 'invalid': 400, 'unsupported_operation': 400, 'unauthorized': 401,
+    'validation_error': 400, 'unsupported_operation': 400, 'unauthorized': 401,
     'not_found': 404, 'conflict': 409, 'limit_exceeded': 413, 'overloaded': 429,
     'storage_unavailable': 503, 'outcome_unknown': 503,
 }
-# The server reports an invalid aggregate query with the code 'invalid'.
 _ERROR_TYPES = {
-    'validation_error': ValidationError, 'invalid': ValidationError, 'unauthorized': AuthenticationError,
+    'validation_error': ValidationError, 'unauthorized': AuthenticationError,
     'not_found': NotFoundError, 'conflict': ConflictError,
     'limit_exceeded': LimitExceededError, 'overloaded': OverloadedError,
     'storage_unavailable': StorageError,

@@ -425,12 +425,12 @@
       "operation": "aggregate",
       "response": {
         "status": 400,
-        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"invalid\",\"message\":\"order_by must name an aggregate output column\",\"outcome\":\"not_applied\"}}"
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"validation_error\",\"message\":\"order_by must name an aggregate output column\",\"outcome\":\"not_applied\"}}"
       },
       "error": {
         "type": "ValidationError",
         "status_code": 400,
-        "code": "invalid",
+        "code": "validation_error",
         "outcome": "not_applied"
       }
     },
