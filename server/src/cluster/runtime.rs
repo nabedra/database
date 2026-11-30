@@ -923,7 +923,24 @@ async fn run_initialization(State(api): State<Arc<Api>>, request: Request) -> Re
     ) {
         return response(encode_error(None, failure(ErrorCode::Unauthorized)));
     }
-    let result=async{let loaded=api.storage.load_cluster_catalog().await.map_err(|_|unavailable())?;Ok::<_,protocol::ProtocolError>(EncodedResponse{status:200,body:serde_json::to_vec(&json!({"fence":loaded.catalog().fence,"initialization_allowed":api.new_run.load(Ordering::Acquire)})).map_err(|_|invalid())?})}.await;
+    let result = async {
+        let loaded = api
+            .storage
+            .load_cluster_catalog()
+            .await
+            .map_err(|_| unavailable())?;
+        // A run that never had a verified queue holder has no queue to copy, also
+        // after an API restart before its first worker or a lost create reply.
+        let allowed = api.new_run.load(Ordering::Acquire) || never_held(api.load().await?.root());
+        Ok::<_, protocol::ProtocolError>(EncodedResponse {
+            status: 200,
+            body: serde_json::to_vec(
+                &json!({"fence":loaded.catalog().fence,"initialization_allowed":allowed}),
+            )
+            .map_err(|_| invalid())?,
+        })
+    }
+    .await;
     response(result.unwrap_or_else(|e| encode_error(None, e)))
 }
 
@@ -1396,6 +1413,13 @@ async fn api_process(
     served
 }
 
+/// No node of this control root ever became a verified queue holder, so the
+/// run has no queue to copy and no accepted request to lose.
+fn never_held(root: &Control) -> bool {
+    root.nodes
+        .iter()
+        .all(|n| n.registration != Registration::Verified && n.retired_incarnations.is_empty())
+}
 /// An authenticated readiness exchange addressed to the stored incarnation and
 /// session of `node`. Only that worker process can sign the reply, so another
 /// process listening on a reused address never counts. Bounded by `deadline`.

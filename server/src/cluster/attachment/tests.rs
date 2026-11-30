@@ -567,54 +567,136 @@ async fn startup_creates_the_bootstrap_record_catalog_and_control_only_in_an_emp
 const BOOTSTRAP: &str = "test/cluster/bootstrap.json";
 
 #[tokio::test]
-async fn interrupted_creation_resumes_for_its_identity_and_refuses_any_other() {
+async fn every_interrupted_first_setup_is_refused_and_only_the_last_cut_starts() {
     use crate::storage::StorageError::{Ambiguous, Unavailable};
+    // The six cuts: before and after each of the three conditional Creates.
+    // "Before" fails the Create; "after" applies it and loses the reply, and
+    // the process stops there. In-process lost replies (Ambiguous) settle by a
+    // read and finish the setup in the same start.
     for key in [BOOTSTRAP, "test/catalog.json", KEY] {
-        // Not applied, and applied with the reply lost.
-        for (error, applied) in [(Unavailable, false), (Ambiguous, true)] {
+        for (error, applied) in [(Unavailable, false), (Unavailable, true), (Ambiguous, true)] {
+            let state = format!("{key} {error:?} applied={applied}");
             let f = Fixture::new();
             let s = store(None);
-            let proposed = fence();
             s.backend()
                 .state
                 .lock()
                 .unwrap()
                 .put_faults
                 .insert(key.into(), (error, applied));
-            let first = attach(&s, &f, &f.input(), proposed).await;
-            let state = format!("{key} {error:?} applied={applied}");
-            if !applied {
-                assert!(first.is_err(), "{state}");
+            let first = attach(&s, &f, &f.input(), fence()).await;
+            assert_eq!(first.is_ok(), error == Ambiguous, "{state}");
+            let after = objects(&s);
+            let complete = after.contains_key(KEY);
+            let other = Fixture::new();
+            let mut foreign = other.input();
+            foreign["cluster_id"] = ids::uuid_v4().to_string().into();
+            let credentials = Fixture::new();
+            credentials.write("auth", serde_json::to_vec(&json!({"admin_token":"B".repeat(43),"data_token":"D".repeat(43),"enrollment_token":"E".repeat(43)})).unwrap());
+            if after.is_empty() {
+                // Cut before the first write: the prefix is still empty.
+                attach(&s, &f, &f.input(), fence()).await.unwrap();
+                continue;
             }
-            let before = objects(&s);
-            if !before.is_empty() && !before.contains_key(KEY) {
-                // A different identity never adopts or completes the creation.
-                let other = Fixture::new();
-                let mut input = other.input();
-                input["cluster_id"] = ids::uuid_v4().to_string().into();
+            // A different identity, or the same UUID with changed credentials,
+            // is refused with no write in every state.
+            for (fixture, input) in [(&other, &foreign), (&credentials, &credentials.input())] {
                 assert_eq!(
-                    attach(&s, &other, &input, fence()).await.unwrap_err(),
+                    attach(&s, fixture, input, fence()).await.unwrap_err(),
                     StartupError::IncompatibleCluster,
                     "{state}"
                 );
-                assert_eq!(objects(&s), before, "{state}");
+                assert_eq!(objects(&s), after, "{state}");
             }
-            // Plain or cold, the same identity resumes its own creation.
-            attach(&s, &f, &f.input(), fence())
-                .await
-                .unwrap_or_else(|e| panic!("{state}: {e}"));
-            assert!(s.load_control(deadline()).await.is_ok(), "{state}");
-            let catalog = s.load_cluster_catalog().await.unwrap();
-            let expected = if key == BOOTSTRAP && !applied {
-                None
+            if complete {
+                // Cut after the last write: an established cluster starts.
+                let (_, created) = attach(&s, &f, &f.input(), fence()).await.unwrap();
+                assert!(!created, "{state}");
             } else {
-                Some(proposed)
-            };
-            if let Some(expected) = expected {
-                assert_eq!(catalog.catalog().fence, Some(expected), "{state}");
+                // An interrupted setup is never completed: refused, no write.
+                assert_eq!(
+                    attach(&s, &f, &f.input(), fence()).await.unwrap_err(),
+                    StartupError::IncompatibleCluster,
+                    "{state}"
+                );
+                assert!(after.contains_key(BOOTSTRAP), "{state}");
             }
-            let (_, new) = attach(&s, &f, &f.input(), fence()).await.unwrap();
-            assert!(!new, "{state}");
+            assert_eq!(objects(&s), after, "{state}");
+        }
+    }
+}
+
+#[test]
+fn interrupted_setup_recovery_says_delete_only_when_no_data_can_exist() {
+    let record: Bootstrap =
+        serde_json::from_value(json!({"version":1,"cluster_id":ids::uuid_v4(),"fence":fence()}))
+            .unwrap();
+    let safe = interrupted_setup(Some(&record), None);
+    assert!(safe.contains("Delete every object"), "{safe}");
+    let ours = crate::storage::ClusterCatalog::empty(record.fence, None).unwrap();
+    assert_eq!(interrupted_setup(Some(&record), Some(&ours)), safe);
+    // A catalog another server created (another fence), or no record to prove it ours.
+    let native = crate::storage::ClusterCatalog::empty(fence(), None).unwrap();
+    let unsafe_ = interrupted_setup(Some(&record), Some(&native));
+    assert!(unsafe_.contains("Do not delete"), "{unsafe_}");
+    assert_eq!(interrupted_setup(None, Some(&ours)), unsafe_);
+}
+
+#[tokio::test]
+async fn a_catalog_created_by_another_server_during_first_setup_is_never_adopted() {
+    let f = Fixture::new();
+    let s = store(None);
+    let local = f.ready(&f.input());
+    let record =
+        json!({"version":1,"cluster_id":local.prepared.input.value.cluster_id,"fence":fence()});
+    let native = crate::storage::ClusterCatalog::empty(fence(), None)
+        .unwrap()
+        .encode()
+        .unwrap();
+    {
+        let mut state = s.backend().state.lock().unwrap();
+        state.objects.insert(
+            BOOTSTRAP.into(),
+            (serde_json::to_vec(&record).unwrap(), "\"b\"".into()),
+        );
+        state
+            .objects
+            .insert("test/catalog.json".into(), (native, "\"n\"".into()));
+    }
+    let before = objects(&s);
+    for _ in 0..2 {
+        assert_eq!(
+            attach(&s, &f, &f.input(), fence()).await.unwrap_err(),
+            StartupError::IncompatibleCluster
+        );
+        assert_eq!(objects(&s), before);
+    }
+    assert_eq!(s.backend().state.lock().unwrap().puts, 0);
+}
+
+#[tokio::test]
+async fn native_serve_refuses_supervised_and_interrupted_prefixes() {
+    let f = Fixture::new();
+    // Empty and native-only prefixes stay open to native serve.
+    let s = store(None);
+    assert_eq!(supervised_prefix(&s).await.unwrap(), None);
+    s.initialize_fenced_cluster_catalog(fence(), false)
+        .await
+        .unwrap();
+    assert_eq!(supervised_prefix(&s).await.unwrap(), None);
+    // Interrupted first setup: the bootstrap record alone, or with its catalog.
+    for cut in [BOOTSTRAP, "test/catalog.json", KEY] {
+        let s = store(None);
+        s.backend().state.lock().unwrap().put_faults.insert(
+            cut.into(),
+            (crate::storage::StorageError::Unavailable, true),
+        );
+        let _ = attach(&s, &f, &f.input(), fence()).await;
+        let message = supervised_prefix(&s).await.unwrap().unwrap();
+        if cut == KEY {
+            assert!(message.contains("supervised cluster"), "{message}");
+        } else {
+            assert!(message.contains("Delete every object"), "{message}");
         }
     }
 }
@@ -678,49 +760,6 @@ async fn standalone_catalog_without_control_root_is_never_adopted() {
         s.load_control(deadline()).await.unwrap_err(),
         crate::storage::StorageError::NotFound
     );
-}
-
-#[tokio::test]
-async fn catalog_created_concurrently_by_another_server_is_refused() {
-    let f = Fixture::new();
-    for first_attempt in [true, false] {
-        let s = store(None);
-        if !first_attempt {
-            // An earlier attempt of this cluster wrote only its bootstrap record.
-            let local = f.ready(&f.input());
-            let record = json!({"version":1,"cluster_id":local.prepared.input.value.cluster_id,"fence":fence()});
-            s.backend().state.lock().unwrap().objects.insert(
-                BOOTSTRAP.into(),
-                (serde_json::to_vec(&record).unwrap(), "\"b\"".into()),
-            );
-        }
-        let winner = crate::storage::ClusterCatalog::empty(fence(), None).unwrap();
-        // A native server creates its catalog just before our catalog Create.
-        let native = winner.encode().unwrap();
-        if first_attempt {
-            s.backend().state.lock().unwrap().put_faults.insert(
-                BOOTSTRAP.into(),
-                (crate::storage::StorageError::Unavailable, true),
-            );
-            // The bootstrap record lands; the reply is lost and startup stops.
-            assert!(attach(&s, &f, &f.input(), fence()).await.is_err());
-        }
-        s.backend().state.lock().unwrap().race = Some(native.clone());
-        for _ in 0..2 {
-            assert_eq!(
-                attach(&s, &f, &f.input(), fence()).await.unwrap_err(),
-                StartupError::IncompatibleCluster
-            );
-            assert_eq!(
-                s.load_control(deadline()).await.unwrap_err(),
-                crate::storage::StorageError::NotFound
-            );
-            assert_eq!(
-                s.backend().state.lock().unwrap().objects["test/catalog.json"].0,
-                native
-            );
-        }
-    }
 }
 
 #[tokio::test]

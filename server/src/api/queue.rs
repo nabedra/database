@@ -99,6 +99,26 @@ impl LocalQueue {
             run_id: nabedra_rt::ids::uuid_v4(),
             scheduler_term: 1,
         };
+        // Never open, create in, or cold-fence a prefix that holds a supervised
+        // cluster, including one whose first setup was interrupted.
+        match crate::cluster::attachment::supervised_prefix(engine.storage()).await {
+            Ok(None) => {}
+            Ok(Some(message)) => {
+                eprintln!("nabedra-db: {message}");
+                return Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    message,
+                    Outcome::NotApplied,
+                ));
+            }
+            Err(_) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::StorageUnavailable,
+                    "request queue initialization unavailable",
+                    Outcome::Unknown,
+                ));
+            }
+        }
         let loaded = engine
             .storage()
             .initialize_fenced_cluster_catalog(proposed, self.cold_start)
@@ -913,7 +933,11 @@ mod tests {
         };
         let original = body(nabedra_rt::ids::uuid_v4());
         assert_eq!(
-            engine.execute_identified(original, fence, None).await.unwrap().status,
+            engine
+                .execute_identified(original, fence, None)
+                .await
+                .unwrap()
+                .status,
             404
         );
         {

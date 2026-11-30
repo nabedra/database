@@ -88,14 +88,14 @@ pub(crate) fn check_attach(
     Ok(AttachedConfig { loaded, local })
 }
 
-/// Immutable record of one supervised cluster creation. It is created before
-/// the catalog and names the cluster and the exact catalog fence it proposes,
-/// so an interrupted creation can resume, while a catalog that any other
-/// server created (a native database, or a concurrent create winner) cannot
-/// match it.
+/// Immutable record written first when this server creates a cluster: the
+/// cluster ID and the exact catalog fence it proposes. A prefix holding it
+/// without both the catalog and the control root is an interrupted first
+/// setup. Nothing ever completes one automatically: supervised and native
+/// starts refuse it and write nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Bootstrap {
+pub(crate) struct Bootstrap {
     version: u64,
     cluster_id: uuid::Uuid,
     fence: CatalogFence,
@@ -109,6 +109,7 @@ fn optional<T>(result: Result<T, StorageError>) -> Result<Option<T>, StartupErro
         Err(error) => Err(control_result(Err(error)).unwrap_err()),
     }
 }
+/// `Ok(None)` only on definite absence. An unreadable record is a refusal.
 async fn load_bootstrap<B: ObjectStore>(
     storage: &Storage<B>,
 ) -> Result<Option<Bootstrap>, StartupError> {
@@ -120,45 +121,90 @@ async fn load_bootstrap<B: ObjectStore>(
     else {
         return Ok(None);
     };
-    let record: Bootstrap =
-        serde_json::from_slice(&object.bytes).map_err(|_| StartupError::IncompatibleCluster)?;
-    if record.version != 1 || record.fence.validate().is_err() {
-        return Err(StartupError::IncompatibleCluster);
-    }
-    Ok(Some(record))
-}
-/// One conditional Create; a conflict or lost reply is settled by one read.
-async fn create_bootstrap<B: ObjectStore>(
-    storage: &Storage<B>,
-    record: Bootstrap,
-) -> Result<Bootstrap, StartupError> {
-    let bytes = serde_json::to_vec(&record).map_err(|_| StartupError::InvalidConfig)?;
-    match storage
-        .put(&ObjectKey::bootstrap(), bytes, WriteCondition::Create)
-        .await
-    {
-        Ok(_) => Ok(record),
-        Err(StorageError::Conflict | StorageError::Ambiguous) => load_bootstrap(storage)
-            .await?
-            .ok_or(StartupError::StorageUnavailable),
-        Err(error) => Err(control_result(Err(error)).unwrap_err()),
+    match serde_json::from_slice::<Bootstrap>(&object.bytes) {
+        Ok(record) if record.version == 1 && record.fence.validate().is_ok() => Ok(Some(record)),
+        _ => {
+            eprintln!("nabedra-db: cluster/bootstrap.json in the storage prefix is not readable");
+            Err(StartupError::IncompatibleCluster)
+        }
     }
 }
 
+/// The refusal for an interrupted first setup, with the recovery that is safe
+/// for the exact state found. Deleting the prefix is safe only while it holds
+/// no catalog, or only the empty catalog this setup created (its fence equals
+/// the recorded one and it has no tables). A catalog with another fence was
+/// created by another server, possibly a live standalone database.
+pub(crate) fn interrupted_setup(
+    record: Option<&Bootstrap>,
+    catalog: Option<&crate::storage::ClusterCatalog>,
+) -> &'static str {
+    let ours = |c: &crate::storage::ClusterCatalog| {
+        record.is_some_and(|r| c.fence == Some(r.fence)) && c.tables.is_empty()
+    };
+    if catalog.is_none_or(ours) {
+        "the first setup of this storage prefix was interrupted before it finished, and \
+         the prefix holds no customer data yet. Delete every object under this storage \
+         prefix, then run `nabedra database init` again (or use a new, empty prefix)"
+    } else {
+        "the first setup of this storage prefix was interrupted, and another server has \
+         since created a database there. Do not delete the prefix. If that database is \
+         yours, delete only cluster/bootstrap.json and keep opening it with `nabedra-db \
+         serve`; otherwise use a new, empty prefix for the cluster"
+    }
+}
+
+/// For native `serve`: the refusal when the prefix belongs to a supervised
+/// cluster, complete or interrupted. Read-only; existence checks read at most
+/// one chunk of the control root.
+pub(crate) async fn supervised_prefix<B: ObjectStore>(
+    storage: &Storage<B>,
+) -> Result<Option<&'static str>, StorageError> {
+    match storage.read(&ObjectKey::control(), 0).await {
+        Ok(_) | Err(StorageError::LimitExceeded) => {
+            return Ok(Some(
+                "this storage prefix holds a supervised cluster (cluster/control.json); \
+                 `nabedra-db serve` never opens or fences it. Start the cluster with its \
+                 config, or use another prefix",
+            ));
+        }
+        Err(StorageError::NotFound) => {}
+        Err(error) => return Err(error),
+    }
+    let record = match storage
+        .read(&ObjectKey::bootstrap(), MAX_BOOTSTRAP_BYTES)
+        .await
+    {
+        Ok(object) => serde_json::from_slice::<Bootstrap>(&object.bytes).ok(),
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(StorageError::LimitExceeded) => None,
+        Err(error) => return Err(error),
+    };
+    let catalog = match storage.load_cluster_catalog().await {
+        Ok(loaded) => Some(loaded),
+        Err(StorageError::NotFound) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(Some(interrupted_setup(
+        record.as_ref(),
+        catalog.as_ref().map(|c| c.catalog()),
+    )))
+}
+
 /// Startup over a storage prefix, bounded by `deadline`. The roots are read
-/// first, and nothing is written until the stored control root matches this
-/// identity, or until the prefix provably holds no database:
+/// first and nothing is written to an existing prefix:
 ///
-/// 1. `cluster/bootstrap.json` (cluster ID and proposed catalog fence),
-/// 2. the catalog with exactly that fence,
-/// 3. the control root, then the identity check.
+/// - catalog and control root: an established cluster. Attach only after the
+///   full identity check (cluster ID, name, credentials, storage, template).
+/// - bootstrap record without both roots: an interrupted first setup. Refuse.
+/// - catalog without a control root or record: a standalone database. Refuse.
+/// - control root without a catalog: a lost catalog. Refuse.
 ///
-/// Each step is one conditional Create. A failure or crash between steps
-/// leaves a state that the same identity resumes, and that any other identity
-/// is refused on without a write. A catalog without a control root and without
-/// a matching bootstrap record is an existing (standalone) database: it is
-/// refused, never adopted. A cold start fences only later, after this check.
-/// Returns the attachment and whether this cluster is still in its creation.
+/// Only an empty prefix is created, by three conditional Creates in one
+/// process: the bootstrap record, the catalog with the recorded fence, the
+/// control root. A failure between them leaves an interrupted setup that later
+/// starts refuse. A cold start fences only later, after this check passed.
+/// Returns the attachment and whether this call created the cluster.
 pub(crate) async fn attach_storage<B: ObjectStore>(
     storage: &Storage<B>,
     initial: &Control,
@@ -205,76 +251,80 @@ async fn attach_inner<B: ObjectStore>(
             "the storage prefix holds a catalog owned by another cluster",
         ));
     }
-    if let Some(control) = optional(storage.load_control(deadline).await)? {
-        let attached = check_attach(control, local, expected_name, expected_provisioning)
-            .inspect_err(|_| {
-                eprintln!(
-                    "nabedra-db: the storage prefix holds a different cluster; use the \
-                     config and auth files from its first launch, unchanged"
-                );
-            })?;
-        // Creation writes the catalog before the control root, so a control
-        // root without a catalog means the catalog was lost: never recreate it.
-        if catalog.is_none() {
-            return Err(refused(
-                "the cluster control root exists but catalog.json is missing; restore the \
-                 catalog instead of starting an empty database",
-            ));
+    let control = optional(storage.load_control(deadline).await)?;
+    let record = load_bootstrap(storage).await?;
+    match (control, catalog) {
+        (Some(control), Some(_)) => {
+            let attached = check_attach(control, local, expected_name, expected_provisioning)
+                .inspect_err(|_| {
+                    eprintln!(
+                        "nabedra-db: the storage prefix holds a different cluster, or the same \
+                         cluster with other credentials; use the config and auth files from \
+                         its first launch, unchanged"
+                    );
+                })?;
+            Ok((attached, false))
         }
-        return Ok((attached, false));
-    }
-    let cluster_id = initial.cluster_id;
-    let record = match load_bootstrap(storage).await? {
-        Some(record) => record,
-        None if catalog.is_some() => {
-            return Err(refused(
-                "the storage prefix holds an existing database without a cluster control \
-                 root (a standalone database); open it with `nabedra-db serve`, or choose \
-                 an empty storage prefix",
-            ));
-        }
-        None => {
-            create_bootstrap(
-                storage,
-                Bootstrap {
-                    version: 1,
-                    cluster_id,
-                    fence,
-                },
-            )
-            .await?
-        }
-    };
-    if record.cluster_id != cluster_id {
-        return Err(refused(
-            "the storage prefix holds an unfinished creation of a different cluster; \
-             start it with that cluster's config and auth files to finish it",
-        ));
-    }
-    let created = match catalog {
-        Some(catalog) => catalog,
-        None => match storage
-            .initialize_fenced_cluster_catalog(record.fence, false)
-            .await
-        {
-            Ok(loaded) => loaded,
-            Err(StorageError::Conflict) => storage
-                .load_cluster_catalog()
+        // Creation writes the catalog before the control root, so this is a
+        // lost catalog, never a setup step: never start an empty database.
+        (Some(_), None) => Err(refused(
+            "the cluster control root exists but catalog.json is missing; restore the \
+             catalog instead of starting an empty database",
+        )),
+        (None, catalog) if record.is_some() => Err(refused(interrupted_setup(
+            record.as_ref(),
+            catalog.as_ref().map(|c| c.catalog()),
+        ))),
+        (None, Some(_)) => Err(refused(
+            "the storage prefix holds an existing database without a cluster control \
+             root (a standalone database); open it with `nabedra-db serve`, or use an \
+             empty storage prefix",
+        )),
+        (None, None) => {
+            let mine = Bootstrap {
+                version: 1,
+                cluster_id: initial.cluster_id,
+                fence,
+            };
+            let bytes = serde_json::to_vec(&mine).map_err(|_| StartupError::InvalidConfig)?;
+            match storage
+                .put(&ObjectKey::bootstrap(), bytes, WriteCondition::Create)
                 .await
-                .map_err(|error| control_result(Err(error)).unwrap_err())?,
-            Err(error) => return Err(control_result(Err(error)).unwrap_err()),
-        },
-    };
-    if created.catalog().fence != Some(record.fence) || created.catalog().owner_cluster.is_some() {
-        return Err(refused(
-            "another server created a database in this storage prefix; it is not adopted",
-        ));
+            {
+                Ok(_) => {}
+                // A lost reply is settled by one read; only our exact record continues.
+                Err(StorageError::Conflict | StorageError::Ambiguous) => {
+                    if load_bootstrap(storage).await? != Some(mine) {
+                        return Err(refused(
+                            "another server started a first setup of this storage prefix at \
+                             the same time; stop it and use an empty prefix",
+                        ));
+                    }
+                }
+                Err(error) => return Err(control_result(Err(error)).unwrap_err()),
+            }
+            let created = match storage
+                .initialize_fenced_cluster_catalog(fence, false)
+                .await
+            {
+                Ok(loaded) => Some(loaded),
+                Err(StorageError::Conflict) => None,
+                Err(error) => return Err(control_result(Err(error)).unwrap_err()),
+            };
+            if created.is_none_or(|c| c.catalog().fence != Some(fence)) {
+                let current = storage.load_cluster_catalog().await.ok();
+                return Err(refused(interrupted_setup(
+                    Some(&mine),
+                    current.as_ref().map(|c| c.catalog()),
+                )));
+            }
+            let loaded = control_result(storage.initialize_control(initial, deadline).await)?;
+            Ok((
+                check_attach(loaded, local, expected_name, expected_provisioning)?,
+                true,
+            ))
+        }
     }
-    let loaded = control_result(storage.initialize_control(initial, deadline).await)?;
-    Ok((
-        check_attach(loaded, local, expected_name, expected_provisioning)?,
-        true,
-    ))
 }
 #[cfg(test)]
 pub(super) mod tests;
