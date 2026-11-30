@@ -1,4 +1,4 @@
-import { DB, Database, col, type Query, type Table } from "nabedra"
+import { DB, Database, agg, col, type AggregateRow, type Query, type Scalar, type Table } from "nabedra"
 import { Cache, type CacheOptions } from "nabedra/cache"
 
 const cacheOptions: CacheOptions = { namespace: "catalog", timeoutMs: 250, poolSize: 4 }
@@ -47,6 +47,47 @@ void rows[0].active
 
 const baseQuery: Query = (await db.table("users")).query()
 void baseQuery
+
+const orders = await db.createTable("orders",
+  { id: String, country: String, amount: Number, quantity: BigInt, paid: Boolean }, "id")
+const byCountry = await orders.where(col("amount").gt(0)).groupBy("country", "paid")
+  .aggregate({ revenue: agg.sum("amount"), orders: agg.count(), avgQuantity: agg.avg("quantity"), lastId: agg.max("id") })
+  .orderBy("revenue", true).limit(20).collect()
+const grouped: { country: string; paid: boolean; revenue: number; orders: bigint; avgQuantity: number; lastId: string }[] =
+  byCountry
+void grouped
+const totals = await orders.aggregate({
+  orders: agg.count(), units: agg.sum("quantity"), avgAmount: agg.avg("amount"), firstId: agg.min("id"),
+}).collect()
+const total: { orders: bigint; units: bigint; avgAmount: number | null; firstId: string | null }[] = totals
+void total
+const anyRows: AggregateRow[] = totals
+void anyRows
+const reordered = await orders.aggregate({ revenue: agg.sum("amount") }).groupBy("country").orderBy("country").collect()
+const country: string = reordered[0].country
+void country
+const untyped = await (await db.table("orders")).groupBy("country").aggregate({ n: agg.count(), top: agg.max("amount") })
+  .collect()
+const untypedRow: { country: Scalar; n: bigint; top: Scalar } = untyped[0]
+void untypedRow
+const spec: agg.Aggregate<"sum", "amount"> = agg.sum("amount")
+void spec
+
+// @ts-expect-error The global row has a null avg when no rows match.
+const strictTotal: { avgAmount: number }[] = totals
+// @ts-expect-error Grouped rows hold only the group keys and the aggregates.
+void byCountry[0].amount
+// @ts-expect-error sum and avg need a bigint or number column.
+orders.aggregate({ bad: agg.sum("country") })
+// @ts-expect-error min and max cannot read a boolean column.
+orders.groupBy("country").aggregate({ bad: agg.min("paid") })
+// @ts-expect-error Aggregates read schema columns.
+orders.aggregate({ bad: agg.max("missing") })
+// @ts-expect-error Groups use schema columns.
+orders.query().groupBy("missing")
+// @ts-expect-error orderBy names a column or an aggregate.
+orders.aggregate({ revenue: agg.sum("amount") }).orderBy("profit")
+void strictTotal
 
 import { KubernetesProvider, serve } from "nabedra"
 import { GrowthTarget, type StatefulGrowthAdapter } from "nabedra/deployment"

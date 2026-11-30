@@ -1,7 +1,16 @@
-import { validateIdentifier } from "./validation.js"
+import { validateIdentifier, type Column, type Schema } from "./validation.js"
 
 /** The aggregate functions of an OLAP query. */
 export type AggregateFunction = "count" | "sum" | "avg" | "min" | "max"
+// Internal to the package: nabedra/agg re-exports only the public names.
+export type AggregateMap = Record<string, Aggregate>
+type ColumnsOfType<S extends Schema, T> =
+  string extends Column<S> ? string : { [P in Column<S>]-?: S[P] extends T ? P : never }[Column<S>]
+/** Aggregates whose columns exist in S and have a type the function accepts. */
+export type AggregatesOf<S extends Schema> = Record<string,
+  | Aggregate<"count", null>
+  | Aggregate<"sum" | "avg", ColumnsOfType<S, BigIntConstructor | NumberConstructor>>
+  | Aggregate<"min" | "max", ColumnsOfType<S, BigIntConstructor | NumberConstructor | StringConstructor>>>
 
 const built = new WeakSet<object>()
 

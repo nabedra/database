@@ -1,5 +1,7 @@
 import type { RecordBatch } from "apache-arrow"
-import { isAggregate, type Aggregate, type AggregateFunction } from "./agg.js"
+import {
+  isAggregate, type Aggregate, type AggregateFunction, type AggregateMap, type AggregatesOf,
+} from "./agg.js"
 import { ProtocolError, ValidationError } from "./errors.js"
 import { Expr, andExpressions, col, expressionToWire } from "./expr.js"
 import {
@@ -13,14 +15,6 @@ import {
 } from "./validation.js"
 
 type QueryLimit = number | bigint
-type AggregateMap = Record<string, Aggregate>
-type ColumnsOfType<S extends Schema, T> =
-  string extends Column<S> ? string : { [P in Column<S>]-?: S[P] extends T ? P : never }[Column<S>]
-/** Aggregates whose columns exist in S and have a type the function accepts. */
-type AggregatesOf<S extends Schema> = Record<string,
-  | Aggregate<"count", null>
-  | Aggregate<"sum" | "avg", ColumnsOfType<S, BigIntConstructor | NumberConstructor>>
-  | Aggregate<"min" | "max", ColumnsOfType<S, BigIntConstructor | NumberConstructor | StringConstructor>>>
 type ValueOf<S extends Schema, C> = C extends Column<S> ? ReturnType<S[C]> : Scalar
 /** avg, min and max are null only in the single row of a query without groupBy over no rows. */
 type AggregateValue<S extends Schema, A, Single extends boolean> =

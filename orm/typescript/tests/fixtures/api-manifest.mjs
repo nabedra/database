@@ -75,6 +75,11 @@ for (const [module, path] of entryPoints) {
         for (const member of node.members) addMember(module, name, member)
       } else if (ts.isFunctionDeclaration(node) || ts.isTypeAliasDeclaration(node)) {
         add(module, name, ts.isFunctionDeclaration(node) ? "function" : "type", node)
+      } else if (ts.isSourceFile(node)) {
+        // export * as name from "...": a namespace of another manifest module.
+        const target = entryPoints.find(([, path]) => resolve(path) === resolve(node.fileName))
+        if (!target) throw new Error(`Namespace export ${module}:${name} is not a manifest module`)
+        add(module, name, "namespace", { parameters: [] }, target[0])
       } else if (ts.isVariableDeclaration(node)) {
         add(module, name, "constant", node, text(node.type), node.initializer ? { value: text(node.initializer) } : {})
       } else {
