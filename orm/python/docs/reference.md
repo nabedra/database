@@ -277,12 +277,14 @@ decision to reconcile the outcome before submitting another logical mutation.
 
 Existing table/query methods remain synchronous. They submit through the same
 worker queue as the receipt interface. Acceptance returns a queue identity and
-does not mean a mutation has committed.
+does not mean a mutation has committed. This example uses the `guide_users`
+table from the first example and reads the bearer token from `NABEDRA_TOKEN`.
 
 ```python
 from nabedra import Database
 
-client = Database(url="http://127.0.0.1:8000", token="data-token", mode="olap")
+client = Database(url="http://127.0.0.1:8000", mode="olap")
+table = client.table("guide_users")
 receipt = client.submit("query.count", {
     "table_id": table.id,
     "query": {"select": None, "filter": None, "order_by": None, "limit": None},
