@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import tomllib
+from urllib.request import getproxies
 from zoneinfo import ZoneInfo
 
 from . import alternative_engines, spark_engine
@@ -202,7 +203,7 @@ def nabedra_build(args):
         "binary_sha256": binary_hash, "orm": orm_version,
         "orm_git_sha": orm_git.stdout.strip() if orm_git.returncode == 0 else None,
         "orm_python_tree_sha256": orm_digest.hexdigest(),
-        "rustc": command_text(["rustc", "--version"], cwd=source) if shutil.which("rustc") else None,
+        "source_checkout_rustc": command_text(["rustc", "--version"], cwd=source) if shutil.which("rustc") else None,
         "build": "external binary supplied" if args.nabedra_binary else "cargo-slot build --release --locked -j 4",
         "features": "default (olap,s3)" if not args.nabedra_binary else "external binary; inspect build provenance",
     }
@@ -512,6 +513,7 @@ def run(args, root):
             "nabedra_max_table_bytes": NABEDRA_MAX_TABLE_BYTES, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
             "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
             "object_store_topology": "local RustFS; standalone Nabedra serve with direct path-style S3",
+            "http_proxy_configured": bool(getproxies().get("http")),
             "latency_boundary": "query construction to full materialization as Python tuples",
             "cold_boundary": "first observed execution after setup, without cache flushing",
         },
