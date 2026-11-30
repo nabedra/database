@@ -107,7 +107,7 @@ if "$dry_run"; then
     cargo_publish --workspace --dry-run
 fi
 
-while read -r crate _; do
+while read -r -u 3 crate _; do
     [[ -z "$crate" || "$crate" == \#* ]] && continue
     if crate_exists "$crate"; then
         printf 'Skipping %s %s, already on crates.io.\n' "$crate" "$version"
@@ -125,7 +125,7 @@ while read -r crate _; do
         done
         ((attempt < 24)) || fail "$crate $version has not reached the index. Resume once it appears."
     fi
-done < scripts/release/publish_order.txt
+done 3< scripts/release/publish_order.txt
 
 python3 -m build --outdir "$scratch/dist" orm/python
 python3 -m twine check --strict "$scratch"/dist/*
