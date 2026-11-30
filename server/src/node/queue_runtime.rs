@@ -1094,6 +1094,24 @@ impl Worker {
             .map_err(|_| unavailable())
     }
     pub(super) async fn initialize_queue(&self) -> Result<()> {
+        if self.try_initialize_queue().await? {
+            return Ok(());
+        }
+        // A ready peer can be busy or rebase its queue during the provisional
+        // copy. Let those attempts settle before reloading the control root.
+        nabedra_rt::time::timeout(Duration::from_secs(10), async {
+            loop {
+                nabedra_rt::time::sleep(Duration::from_millis(250)).await;
+                if self.try_initialize_queue().await? {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+
+    async fn try_initialize_queue(&self) -> Result<bool> {
         let root = self.root().await?;
         let local = self.signer.sender().node_id().ok_or_else(invalid)?;
         let loaded = self
@@ -1158,7 +1176,7 @@ impl Worker {
         // A committed new run has no worker copies until its first enrollment.
         // Existing ready peers must supply a complete copy before this node initializes.
         if restored.is_none() && !self.initialization_authorized(fence).await? {
-            return Err(unavailable());
+            return Ok(false);
         }
         self.queue
             .streams
@@ -1191,7 +1209,7 @@ impl Worker {
         };
         q.expire(now_ms());
         *self.queue.queue.lock().unwrap() = Some(q);
-        Ok(())
+        Ok(true)
     }
     async fn initialization_authorized(&self, fence: CatalogFence) -> Result<bool> {
         #[derive(Deserialize)]
