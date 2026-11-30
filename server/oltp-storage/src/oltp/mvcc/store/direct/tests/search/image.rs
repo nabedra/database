@@ -361,3 +361,41 @@ async fn vs02_an_image_refuses_a_stale_route_an_inactive_or_quarantined_range() 
     ));
     assert!(cursors.is_empty());
 }
+
+#[tokio::test]
+async fn vs05_c2b_image_continues_past_a_page_of_uncommitted_heads() {
+    let mut s = S::new().await;
+    assert_eq!(
+        s.direct(10, s.write(2, None, Some(row(2, 1)), Vec::new()))
+            .await,
+        applied(10)
+    );
+    let writes = vec![s.f.queued_put(1, None, row(1, 1))];
+    let plan = s.f.queued_plan(11, &writes);
+    assert!(matches!(
+        s.f.prepare(&plan, writes).await,
+        ParticipantReply::PreparedPage { .. }
+    ));
+
+    let cursors = ImageCursors::default();
+    let cursor = open(&s, &cursors).await.cursor;
+    let first = cursors
+        .page(&s.f.group, cursor, None, 1, 64 << 10)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = first.payload().unwrap();
+    assert!(first.rows.is_empty());
+    assert!(!first.done);
+    assert_eq!(first.next, Some(s.f.key(1)));
+    let second = cursors
+        .page(&s.f.group, cursor, first.next.clone(), 1, 64 << 10)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = second.payload().unwrap();
+    assert!(second.done);
+    assert!(second.next.is_none());
+    assert_eq!(second.rows.len(), 1);
+    assert_eq!(second.rows[0].key, s.f.key(2));
+}
