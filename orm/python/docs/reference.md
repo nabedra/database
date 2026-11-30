@@ -140,7 +140,7 @@ nabedra --version
 
 `python -m nabedra database <command>` uses the same command parser.
 
-For a new fixed database, run `init` once with an empty S3 prefix:
+For a new fixed database, run `init` once with an empty S3 prefix.
 
 ```sh
 nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
@@ -296,7 +296,7 @@ All client errors below derive from `NabedraError`, exported by `nabedra`.
 | `NabedraError` | Other valid server error, including HTTP 500 `internal_error`. |
 
 Errors expose `code`, `request_id`, `status_code` and `outcome`. Local errors may
-have no request ID or HTTP status. Server errors preserve their diagnostics;
+have no request ID or HTTP status. Server errors preserve their diagnostics.
 `outcome` can be `"not_applied"` or `"unknown"`, while some local/read failures
 have `None`. Only a mutation reports `"unknown"`: a read, a receipt poll or a
 stream that the server could not finish raises `TransportError` with code

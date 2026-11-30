@@ -129,7 +129,7 @@ server/target/release/nabedra-db serve
 
 Use a new empty prefix for the first native standalone launch. Configure an
 AWS profile and supply a bearer token in the environment. Keep the bucket
-and prefix for future launches:
+and prefix for future launches.
 
 ```sh
 export AWS_PROFILE='<configured-profile>'
@@ -172,7 +172,7 @@ AWS settings below when its configured storage uses S3. See
 ### S3 permissions
 
 Use an existing general purpose bucket and a new empty prefix. Grant the AWS
-identity that accesses the prefix these permissions:
+identity that accesses the prefix the following permissions.
 
 - On the bucket ARN, grant `s3:ListBucket`. For a missing object, S3 returns
   HTTP 404 when the caller can list the bucket. Otherwise it can return 403,
@@ -193,7 +193,8 @@ A `doctor` read check does not test conditional write permissions.
 
 The server uses the AWS SDK's standard region and credential chains, including
 profiles and roles. Credentials stay on the server. Create the bucket before
-starting. Set `AWS_ENDPOINT_URL_S3` to the store URL. For local MinIO, for example:
+starting. Set `AWS_ENDPOINT_URL_S3` to the store URL. These settings work for
+a local MinIO instance.
 
 ```sh
 export AWS_ENDPOINT_URL_S3=http://localhost:9000
@@ -295,7 +296,8 @@ routes are unauthenticated and bypass operation admission.
   control root and catalog, the scheduler is held by a live controller, the
   catalog matches the scheduler's term, and the coordinating worker answers
   an authenticated probe when workers are ready. Failed or stale samples
-  return 503 with `false`. Without workers, the controller process alone
+  return 503 with `false`. A sample is current for up to five seconds. Without
+  workers, the controller process alone
   can report ready for administration.
 
 Readiness does not scan table objects or verify write permissions. A cold
@@ -496,7 +498,7 @@ starts its own server and retains S3 fixtures. Restart scenarios reuse only
 their own allocated namespace. The process helper retains the original child
 receipt on that namespace and supplies `--cold-start` only after observing that
 child's exit, including when a new helper changes the worker count. Always
-use the runner's fresh prefix. Run the runners sequentially:
+use the runner's fresh prefix. Run the runners sequentially.
 
 ```sh
 orm/python/.venv/bin/python scripts/acceptance_http.py --binary server/target/debug/nabedra-db

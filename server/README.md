@@ -14,7 +14,7 @@ identity bucket-level `s3:ListBucket` so S3 can report a missing object as
 Your policy must allow conditional writes. See the
 [S3 permissions and endpoint settings](https://github.com/nabedra/database/blob/main/server/docs/reference.md#s3-permissions).
 
-Install the server and Python CLI:
+Install the server and Python CLI.
 
 ```sh
 cargo install nabedra-database --version 0.3.0 --locked
@@ -24,7 +24,7 @@ python3.11 -m venv .venv
 python -m pip install 'nabedra[database]==0.3.0'
 ```
 
-Set up the database once, then start it from the saved configuration:
+Set up the database once, then start it from the saved configuration.
 
 ```sh
 export AWS_PROFILE='<configured-profile>'
@@ -41,7 +41,7 @@ store, set `AWS_ENDPOINT_URL_S3` and, if required by the store,
 
 Keep `nabedra-database.json` and the protected `nabedra-database.auth.json`.
 Both are needed to reopen the database. In another terminal, wait for
-`/health/ready` to return HTTP 200, then get the data token for your client:
+`/health/ready` to return HTTP 200, then get the data token for your client.
 
 ```sh
 curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
@@ -55,7 +55,7 @@ tokens on the server.
 
 Press Ctrl-C to stop the server. It stops accepting requests and attempts
 to drain the work it already admitted. After every API and worker process
-from the previous run has exited, restart with the same files:
+from the previous run has exited, restart with the same files.
 
 ```sh
 nabedra database serve --config nabedra-database.json --local-workers 1 --cold-start
@@ -70,7 +70,7 @@ for startup, restarts and cluster deployment.
 ## Develop from this checkout
 
 From the repository root, install the checkout's Python CLI and ORM with a
-locked release build of the server:
+locked release build of the server.
 
 ```sh
 python3.11 scripts/install_nabedra.py --prefix .nabedra

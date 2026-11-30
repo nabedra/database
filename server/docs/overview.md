@@ -35,7 +35,7 @@ Follow the [getting-started guide](../README.md#get-started) to install the
 Grant bucket-level `s3:ListBucket` plus object reads and conditional writes
 under the prefix. See [S3 permissions](reference.md#s3-permissions).
 
-Set up a fixed database once. Replace the storage URL and region with yours:
+Set up a fixed database once. Replace the storage URL and region with yours.
 
 ```sh
 nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
@@ -45,7 +45,7 @@ nabedra database serve --config nabedra-database.json
 
 Keep the config and protected auth file. Set `NABEDRA_TOKEN` to the auth
 file's `data_token` in a second terminal. Check readiness and list the
-database's tables:
+database's tables.
 
 ```sh
 curl --fail --silent --show-error http://127.0.0.1:8000/health/ready

@@ -35,7 +35,7 @@ credentials or a role. Grant bucket-level `s3:ListBucket` and object-level
 `s3:GetObject` and `s3:PutObject`, including conditional writes. See
 [S3 permissions](docs/reference.md#s3-permissions).
 
-Choose your bucket and region. The command generates a fresh prefix:
+Choose your bucket and region. The command generates a fresh prefix.
 
 ```sh
 export AWS_PROFILE='<your-configured-profile>'
