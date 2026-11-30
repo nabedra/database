@@ -631,15 +631,114 @@ fn interrupted_setup_recovery_says_delete_only_when_no_data_can_exist() {
     let record: Bootstrap =
         serde_json::from_value(json!({"version":1,"cluster_id":ids::uuid_v4(),"fence":fence()}))
             .unwrap();
-    let safe = interrupted_setup(Some(&record), None);
+    let present = Marker::Present(record);
+    let safe = interrupted_setup(&present, None);
     assert!(safe.contains("Delete every object"), "{safe}");
     let ours = crate::storage::ClusterCatalog::empty(record.fence, None).unwrap();
-    assert_eq!(interrupted_setup(Some(&record), Some(&ours)), safe);
-    // A catalog another server created (another fence), or no record to prove it ours.
+    assert_eq!(interrupted_setup(&present, Some(&ours)), safe);
+    // Another server's catalog (another fence), or ours with a table in it.
     let native = crate::storage::ClusterCatalog::empty(fence(), None).unwrap();
-    let unsafe_ = interrupted_setup(Some(&record), Some(&native));
-    assert!(unsafe_.contains("Do not delete"), "{unsafe_}");
-    assert_eq!(interrupted_setup(None, Some(&ours)), unsafe_);
+    let foreign = interrupted_setup(&present, Some(&native));
+    assert!(foreign.contains("Do not delete"), "{foreign}");
+    let mut used = ours.clone();
+    used.tables.insert(
+        "items".into(),
+        serde_json::from_value(json!({"id":ids::uuid_v4(),"schema":{"id":"int64"},"key":"id","format":"parquet","data":{"layout":"partitioned","files":[]},"row_count":1})).unwrap(),
+    );
+    assert_eq!(interrupted_setup(&present, Some(&used)), foreign);
+    // An unreadable record proves nothing about the prefix.
+    for catalog in [None, Some(&ours), Some(&native)] {
+        let message = interrupted_setup(&Marker::Unreadable, catalog);
+        assert!(message.contains("Do not delete"), "{message}");
+        assert!(!message.contains("Delete every object"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn unreadable_storage_never_yields_a_verdict_or_deletion_advice() {
+    let f = Fixture::new();
+    // Established cluster, then storage reads fail: retry, then
+    // storage_unavailable within the deadline, with no write.
+    let s = store(None);
+    attach(&s, &f, &f.input(), fence()).await.unwrap();
+    let before = objects(&s);
+    let puts = s.backend().state.lock().unwrap().puts;
+    s.backend().state.lock().unwrap().read_failure = true;
+    let local = f.ready(&f.input());
+    let initial = candidate(&local, false);
+    let began = time::now();
+    let result = attach_storage(
+        &s,
+        &initial,
+        fence(),
+        time::now() + Duration::from_millis(900),
+        local,
+        "Fleet_1",
+        Provisioning::External,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), StartupError::StorageUnavailable);
+    assert!(time::now() - began < Duration::from_secs(3));
+    assert!(
+        s.backend().state.lock().unwrap().gets > 2,
+        "reads were retried"
+    );
+    assert_eq!(objects(&s), before);
+    assert_eq!(s.backend().state.lock().unwrap().puts, puts);
+    // Native serve reports the failure as an error, never as a verdict.
+    assert!(supervised_prefix(&s).await.is_err());
+}
+
+#[tokio::test]
+async fn an_unreadable_marker_never_blocks_an_established_cluster() {
+    let f = Fixture::new();
+    let s = store(None);
+    attach(&s, &f, &f.input(), fence()).await.unwrap();
+    s.backend()
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(BOOTSTRAP.into(), (b"{not json".to_vec(), "\"x\"".into()));
+    let (_, created) = attach(&s, &f, &f.input(), fence()).await.unwrap();
+    assert!(!created);
+    // In a partial state the same unreadable record is refused, without advice to delete.
+    s.backend().state.lock().unwrap().objects.remove(KEY);
+    let before = objects(&s);
+    assert_eq!(
+        attach(&s, &f, &f.input(), fence()).await.unwrap_err(),
+        StartupError::IncompatibleCluster
+    );
+    assert_eq!(objects(&s), before);
+}
+
+#[tokio::test]
+async fn a_lost_catalog_race_without_a_readable_winner_is_storage_unavailable() {
+    let f = Fixture::new();
+    let s = store(None);
+    // Our catalog Create conflicts, but no catalog can be read back: the state
+    // is unproven, so the start fails as transient and advises nothing.
+    s.backend().state.lock().unwrap().put_faults.insert(
+        "test/catalog.json".into(),
+        (crate::storage::StorageError::Conflict, false),
+    );
+    let local = f.ready(&f.input());
+    let initial = candidate(&local, false);
+    let result = attach_storage(
+        &s,
+        &initial,
+        fence(),
+        time::now() + Duration::from_millis(900),
+        local,
+        "Fleet_1",
+        Provisioning::External,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), StartupError::StorageUnavailable);
+    assert_eq!(
+        s.load_control(deadline()).await.unwrap_err(),
+        crate::storage::StorageError::NotFound
+    );
 }
 
 #[tokio::test]
@@ -785,4 +884,35 @@ async fn startup_storage_steps_share_one_deadline() {
     assert!(time::now() - began < Duration::from_secs(2));
     assert_eq!(s.backend().state.lock().unwrap().puts, 0);
     gate.release.add_permits(1);
+}
+
+#[tokio::test]
+async fn native_cold_start_never_fences_a_cluster_set_up_while_it_paused() {
+    let f = Fixture::new();
+    for check_after_setup in [true, false] {
+        let s = store(None);
+        // The native start observes an empty prefix, then pauses. A supervised
+        // setup completes before (or right after) its supervised-prefix check.
+        let result = s
+            .initialize_fenced_cluster_catalog_guarded(fence(), true, || async {
+                if check_after_setup {
+                    attach(&s, &f, &f.input(), fence()).await.unwrap();
+                }
+                let verdict = supervised_prefix(&s).await?;
+                if !check_after_setup {
+                    attach(&s, &f, &f.input(), fence()).await.unwrap();
+                }
+                match verdict {
+                    None => Ok(()),
+                    Some(_) => Err(crate::storage::StorageError::Conflict),
+                }
+            })
+            .await;
+        assert!(result.is_err(), "check_after_setup={check_after_setup}");
+        // The supervised cluster's catalog keeps its fence and still attaches.
+        let before = objects(&s);
+        let (_, created) = attach(&s, &f, &f.input(), fence()).await.unwrap();
+        assert!(!created);
+        assert_eq!(objects(&s), before);
+    }
 }

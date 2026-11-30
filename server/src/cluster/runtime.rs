@@ -1727,7 +1727,13 @@ mod queue_response_tests {
         root.policy.max_nodes = 1;
         root.nodes.push(node);
         let loaded = store(Some(&root)).load_control(deadline()).await.unwrap();
-        let attached = check_attach(loaded, local, "Fleet_1", Provisioning::External).unwrap();
+        let attached = crate::cluster::attachment::check_attach(
+            loaded,
+            local,
+            "Fleet_1",
+            Provisioning::External,
+        )
+        .unwrap();
         let root_bytes = root.encode().unwrap();
         let peer_status = Arc::new(AtomicU16::new(429));
         let status = peer_status.clone();
@@ -1786,6 +1792,7 @@ mod queue_response_tests {
             cold_start: AtomicBool::new(false),
             authority_epoch: AtomicU64::new(0),
             new_run: AtomicBool::new(false),
+            readiness: Mutex::new(None),
         });
         let request = |body: Body, length: usize| {
             Request::builder()
