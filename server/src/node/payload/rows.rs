@@ -59,18 +59,38 @@ pub(crate) fn validate(
     job: &JobEnvelope,
 ) -> Result<(), JobError> {
     let (count, bytes) = bounds(result, job)?;
+    let table = job.retained_rows_table();
+    validate_decoded(rows, result, job, &table, count, bytes)
+}
+
+fn validate_decoded(
+    rows: &[Row],
+    result: &ResultEnvelope,
+    job: &JobEnvelope,
+    table: &TableDescriptor,
+    count: usize,
+    bytes: usize,
+) -> Result<(), JobError> {
     check(rows.len() == count)?;
-    let payload = snapshot::validate_rows(&job.table, rows).map_err(|_| invalid())?;
+    let payload = snapshot::validate_rows(table, rows).map_err(|_| invalid())?;
     check(payload <= bytes)?;
     match &job.task {
         Task::Get { .. } => {
             validate_get_rows(result, job, rows).map_err(|_| invalid())?;
         }
         Task::Collect { query, .. } => {
-            check(rows.iter().all(|r| matches_filter(query, r)))?;
+            // The worker filters full rows before projection. Recheck
+            // the predicate when all its columns survived projection.
+            if query
+                .filter
+                .as_ref()
+                .is_some_and(|filter| filter.validate(&table.schema).is_ok())
+            {
+                check(rows.iter().all(|r| matches_filter(query, r)))?;
+            }
             check(
                 rows.windows(2)
-                    .all(|pair| compare_rows(&job.table, query, &pair[0], &pair[1]).is_le()),
+                    .all(|pair| compare_rows(table, query, &pair[0], &pair[1]).is_le()),
             )?;
         }
         _ => return Err(invalid()),
@@ -79,17 +99,19 @@ pub(crate) fn validate(
 }
 
 /// Decode a borrowed immutable spool for a matching validated Get/Collect.
-/// Returns full local rows, without projection, limit or public response caps.
+/// Get returns a complete row. Collect returns bounded ordered candidates
+/// with the key and sort columns needed to finish reduction.
 pub fn decode_rows(
     payload: &SpoolPayload,
     result: &ResultEnvelope,
     job: &JobEnvelope,
 ) -> Result<Vec<Row>, JobError> {
     let (count, bytes) = bounds(result, job)?;
+    let table = job.retained_rows_table();
     check(payload.len() <= MAX_INTERNAL_ROW_BYTES as u64)?;
     guard(
         BufReader::new(payload.open().map_err(|_| invalid())?),
-        &job.table,
+        &table,
         count,
         bytes,
     )?;
@@ -97,13 +119,13 @@ pub fn decode_rows(
         payload.open().map_err(|_| invalid())?,
     ));
     let rows = RowsSeed {
-        table: &job.table,
+        table: &table,
         count,
     }
     .deserialize(&mut decoder)
     .map_err(|_| invalid())?;
     decoder.end().map_err(|_| invalid())?;
-    validate(&rows, result, job)?;
+    validate_decoded(&rows, result, job, &table, count, bytes)?;
     Ok(rows)
 }
 

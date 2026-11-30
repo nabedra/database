@@ -5,6 +5,7 @@ pub(crate) mod admission;
 use crate::protocol::{self, ProtocolError};
 use crate::storage::context::{RequestContext, StorageKey};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "olap")]
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -158,16 +159,24 @@ pub struct QueueSnapshot {
     pub members: BTreeSet<Uuid>,
     pub records: Vec<RequestRecord>,
 }
+/// The JSON data payload of an observed result.
+#[cfg(feature = "olap")]
+pub type ReceiptData = Box<RawValue>;
+#[cfg(not(feature = "olap"))]
+pub type ReceiptData = serde_json::Value;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "olap"), derive(PartialEq))]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub request_id: Uuid,
     pub run_id: Uuid,
     pub state: RequestState,
     // Preserve result field order across receipt observation and forwarding.
-    pub result: Option<Box<RawValue>>,
+    pub result: Option<ReceiptData>,
     pub error: Option<ProtocolError>,
 }
+#[cfg(feature = "olap")]
 impl PartialEq for Receipt {
     fn eq(&self, other: &Self) -> bool {
         self.request_id == other.request_id
@@ -189,7 +198,7 @@ impl Receipt {
         #[serde(deny_unknown_fields)]
         struct Response {
             request_id: Uuid,
-            data: Option<Box<RawValue>>,
+            data: Option<ReceiptData>,
             error: Option<ProtocolError>,
         }
         let response: Response = serde_json::from_slice(body).map_err(|_| QueueError::Invalid)?;

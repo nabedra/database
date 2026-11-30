@@ -20,8 +20,10 @@ pub use aggregate::AggregateRow;
 pub use mutation::MutationResult;
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
+pub(crate) use query::{
+    collect_candidate_limit, explain as explain_query, reduce_collect, retained_collect_table,
+};
 pub(crate) use query::{compare_rows, matches_filter};
-pub(crate) use query::{explain as explain_query, reduce_collect};
 use serde::Serialize;
 use std::sync::Arc;
 

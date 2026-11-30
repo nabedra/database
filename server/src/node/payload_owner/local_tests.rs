@@ -313,12 +313,41 @@ async fn captured_aggregate_transfers_groups_with_their_memory_charge() {
         .await;
         send.await.map_err(|_| OwnerError::Invalid)??;
         let mut accepted = received?;
-        let part = accepted.lease.command(Command::TakeAggregate).await;
-        accepted.lease.dispose().await?;
-        let Reply::Aggregate(groups, charge) = part? else {
+        let part = accepted.lease.command(Command::TakeAggregate).await?;
+        let Reply::Aggregate(groups, charge) = part else {
             return Err(OwnerError::Invalid);
         };
         let charged = charge.bytes();
+        let pool = &receiver.owners.shared.pool;
+        let resources = pool.resources();
+        // Model prior partitions held by this reduction. The group charge
+        // makes a full task reservation impossible until reduction releases it.
+        let prior = pool
+            .scheduler()
+            .charge_memory(
+                0,
+                resources.working_bytes() - resources.task_memory_limit_bytes + 1 - charged,
+            )
+            .map_err(|_| OwnerError::Invalid)?;
+        let watchdog = std::time::Duration::from_secs(3);
+        let dispose = accepted.lease.dispose();
+        tokio::pin!(dispose);
+        if let Ok(disposed) = nabedra_rt::time::timeout(watchdog, &mut dispose).await {
+            disposed?;
+        } else {
+            drop(prior);
+            dispose.await?;
+            return Err(OwnerError::LimitExceeded);
+        }
+        let mut next = receiver.owners.try_admit(
+            &receiver.operation,
+            Role::Dependency,
+            receiver.guard.clone(),
+        )?;
+        let initialized = nabedra_rt::time::timeout(watchdog, next.ready()).await;
+        drop(prior);
+        next.dispose().await?;
+        initialized.map_err(|_| OwnerError::LimitExceeded)??;
         let rows =
             crate::engine::aggregate::reduce_collect(&job.table, &query, [groups], 1024 * 1024)
                 .map_err(|_| OwnerError::Invalid)?;
