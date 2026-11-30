@@ -953,6 +953,72 @@ mod tests {
         threads.shutdown().await.unwrap();
     }
     #[tokio::test]
+    async fn q01_local_retirement_survives_a_long_run_of_expired_failures() {
+        let (engine, _, _, threads) = local_fixture("long-retirement/").await;
+        let queue = LocalQueue::new(
+            &engine,
+            crate::config::ExecutionConfig {
+                max_queue_bytes_per_replica: 8 << 10,
+                result_retention_ms: 1_000,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        let fence = queue.initialize(&engine).await.unwrap();
+        let request = |id, operation, payload| {
+            serde_json::to_vec(&serde_json::json!({
+                "request_id": id, "operation": operation, "payload": payload
+            }))
+            .unwrap()
+        };
+        let mutation = nabedra_rt::ids::uuid_v4();
+        let missing_table = nabedra_rt::ids::uuid_v4();
+        let mutation_body = request(
+            mutation,
+            "table.drop",
+            serde_json::json!({"table_id":missing_table}),
+        );
+        let first = queue.submit(engine.clone(), mutation_body.clone()).await.unwrap();
+        assert_eq!(queue.wait(&engine, &first).await.unwrap().status, 404);
+        let durable_revision = engine.storage().load_cluster_catalog().await.unwrap().catalog().revision;
+
+        for round in 0..256 {
+            {
+                let mut state = queue.state.lock().unwrap();
+                let q = state.as_mut().unwrap();
+                let id = nabedra_rt::ids::uuid_v4();
+                let proposal = q.propose(request(id, "table.list", serde_json::json!({})), 0).unwrap();
+                q.acknowledge_version(id, proposal.version, queue.member).unwrap();
+                let failure = super::super::response::encode_error(
+                    Some(id),
+                    ProtocolError::new(ErrorCode::StorageUnavailable, "fixture failure", Outcome::NotApplied),
+                );
+                q.finish(id, failure.status, failure.body, 0).unwrap();
+                // A concurrent completion may expire results before the next
+                // admission wakes up. Use an explicit time instead of sleep.
+                q.expire(u64::MAX);
+            }
+            let id = nabedra_rt::ids::uuid_v4();
+            let record = queue.submit(engine.clone(), request(id, "table.list", serde_json::json!({}))).await
+                .unwrap_or_else(|error| panic!("round {round}: {error:?}"));
+            assert_eq!(queue.wait(&engine, &record).await.unwrap().status, 200);
+            let retained = queue.state.lock().unwrap().as_ref().unwrap().records().count();
+            assert_eq!(retained, 1, "round {round}: completed history must retire");
+        }
+        let receipt = queue.receipt(&engine, fence.run_id, mutation).await.unwrap();
+        assert_eq!(receipt.error.unwrap().status_code(), 404);
+        let replay = queue.submit(engine.clone(), mutation_body).await.unwrap();
+        assert!(replay.sequence > first.sequence, "replay must reach durable history");
+        assert_eq!(queue.wait(&engine, &replay).await.unwrap().status, 404);
+        assert_eq!(
+            engine.storage().load_cluster_catalog().await.unwrap().catalog().revision,
+            durable_revision,
+            "replay must not publish another decision"
+        );
+        threads.shutdown().await.unwrap();
+    }
+    #[tokio::test]
     async fn q01_f02_f03_actor_unwind_settles_unknown_and_releases_original_memory() {
         nabedra_rt::time::timeout(Duration::from_secs(10), async {
             let (pool, threads) = crate::worker_pool::WorkerPool::start(

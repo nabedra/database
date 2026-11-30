@@ -3095,6 +3095,56 @@ mod join_tests {
     }
 
     #[test]
+    fn q02_default_result_cap_never_drops_an_accepted_read() {
+        use crate::request_queue::QueueError;
+
+        let config = crate::config::ExecutionConfig::default();
+        let limits = QueueLimits {
+            max_pending_requests: config.max_pending_requests as usize,
+            max_queue_bytes_per_replica: config.max_queue_bytes_per_replica as usize,
+            max_retained_result_bytes_per_worker: config.max_retained_result_bytes_per_worker as usize,
+            result_retention_ms: config.result_retention_ms,
+        };
+        let run = id(50);
+        let member = id(10);
+        let mut q = RequestQueue::new(run, 1, 1, limits, [member].into()).unwrap();
+        let mut running = Vec::new();
+        let mut refused = 0;
+        for request in 100..120 {
+            match q.propose(body(request), 0) {
+                Ok(record) => {
+                    let key = record.identity();
+                    q.acknowledge(key.clone(), member).unwrap();
+                    let started = q.start(key.clone(), Some(b"pin".to_vec())).unwrap();
+                    q.acknowledge_version(key.clone(), started.version, member).unwrap();
+                    running.push(key);
+                }
+                Err(QueueError::Overloaded) => {
+                    let error = QueueError::Overloaded.protocol();
+                    assert_eq!(error.status_code(), 429);
+                    assert_eq!(error.outcome, crate::protocol::Outcome::NotApplied);
+                    assert!(q.record(id(request)).is_none(), "rejected before installing work");
+                    refused += 1;
+                }
+                Err(error) => panic!("unexpected admission error: {error:?}"),
+            }
+        }
+        assert!(!running.is_empty());
+        assert_eq!(q.pending(), running.len());
+        let data = "x".repeat((4 << 20) - 64);
+        for key in running {
+            let response = crate::api::response::encode_success(key.request_id, &data, false);
+            assert_eq!(response.body.len(), 4 << 20);
+            let finished = q.finish(key.clone(), response.status, response.body, 1).unwrap();
+            q.acknowledge_version(key.clone(), finished.version, member).unwrap();
+            let receipt = q.lookup(run, key, 1).expect("accepted result must be observable");
+            assert_eq!(receipt.state, RequestState::Succeeded);
+            assert_eq!(receipt.result.as_ref().and_then(|v| v.as_str()), Some(data.as_str()));
+        }
+        assert!(refused > 0, "overload must be decided before the read runs");
+    }
+
+    #[test]
     fn q01_expired_failed_read_releases_its_retry_state() {
         let runtime = QueueRuntime::new();
         let (mut q, _) = queues();
@@ -3105,6 +3155,9 @@ mod join_tests {
         );
         q.finish(key.clone(), response.status, response.body, 0)
             .unwrap();
+        // Another admission or settlement can expire the result before this
+        // worker's pump wakes. Its failure still belongs to a read.
+        q.expire(1_000_000);
         runtime.install_fixture_queue(q);
         runtime
             .retries
