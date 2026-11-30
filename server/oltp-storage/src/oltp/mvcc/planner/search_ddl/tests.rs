@@ -46,7 +46,7 @@ fn ids(search: &CatalogSearch) -> Vec<(String, ColumnId)> {
 
 #[tokio::test]
 async fn vs14_search_status_sums_current_incarnations_across_ranges_without_ready_reports() {
-    struct Counts(bool);
+    struct Counts(Option<ErrorCode>);
     impl SearchReadiness for Counts {
         fn readiness(&self, _: Uuid) -> ResolveFuture<'_, Vec<RangeReadiness>> {
             Box::pin(async { Ok(Vec::new()) })
@@ -62,8 +62,10 @@ async fn vs14_search_status_sums_current_incarnations_across_ranges_without_read
                 let range = group.group_id.as_u128() as u64;
                 assert_eq!(routing_epoch, range);
                 assert_eq!(columns, [2, 8]);
-                if self.0 && range == 2 {
-                    return Err(crate::oltp::failure(ErrorCode::SearchUnavailable, "Data leader unavailable"));
+                if let Some(code) = self.0
+                    && range == 2
+                {
+                    return Err(crate::oltp::failure(code, "Data leader count failed"));
                 }
                 Ok(BTreeMap::from([
                     (
@@ -107,14 +109,14 @@ async fn vs14_search_status_sums_current_incarnations_across_ranges_without_read
         )
     });
     assert!(
-        embedding_totals(&Counts(false), &routes, &[])
+        embedding_totals(&Counts(None), &routes, &[])
             .await
             .unwrap()
             .counts
             .is_empty()
     );
     assert_eq!(
-        embedding_totals(&Counts(false), &routes, &[2, 8]).await.unwrap().counts,
+        embedding_totals(&Counts(None), &routes, &[2, 8]).await.unwrap().counts,
         BTreeMap::from([
             (
                 2,
@@ -132,10 +134,14 @@ async fn vs14_search_status_sums_current_incarnations_across_ranges_without_read
             ),
         ]),
     );
-    let partial = embedding_totals(&Counts(true), &routes, &[2, 8]).await.unwrap();
+    let partial = embedding_totals(&Counts(Some(ErrorCode::SearchUnavailable)), &routes, &[2, 8]).await.unwrap();
     assert_eq!(partial.unavailable, [routes[1].0.group_id]);
     assert_eq!(partial.counts[&2], EmbedCounts { pending: 1, failed: 11 });
     assert_eq!(partial.counts[&8], EmbedCounts { pending: 0, failed: 1 });
+    let Err(error) = embedding_totals(&Counts(Some(ErrorCode::ValidationError)), &routes, &[2, 8]).await else {
+        panic!("a malformed count request must fail the whole reply");
+    };
+    assert_eq!(error.code, ErrorCode::ValidationError);
 }
 
 /// `table.create`: ids 1, 2, ... in name order, vector columns first, all
@@ -621,4 +627,271 @@ async fn vs14_search_publication_requires_backfill_on_every_current_range() {
     probed.reprobe().await.unwrap();
     assert_eq!(fence_search(&mut probed, table, 1, step).await.unwrap(), (2, ()));
     assert_eq!(child.holds().unwrap().serving, vec![1]);
+}
+
+#[test]
+fn vs14_c2b_catalog_adopts_fenced_names_and_keeps_nonvector_columns() {
+    let descriptor = descriptor();
+    let current = CatalogSearch::of_descriptor(&descriptor).unwrap().unwrap();
+    let old_id = current.named("v", false).unwrap().id;
+    let embedded_id = current.named("e", false).unwrap().id;
+    let table = TableRecord {
+        descriptor: descriptor.clone(),
+        schema_epoch: 3,
+        routing_epoch: 4,
+        lifecycle_id: Uuid::from_u128(1),
+        search: Some(current.clone()),
+    };
+    let mut next = current.drop_named("v", false).unwrap();
+    next = next
+        .add_vector("replacement", dense(4), ColumnLife::Building)
+        .unwrap();
+    next.epoch = 8;
+    let replacement = next.named("replacement", false).unwrap().id;
+    assert!(replacement > old_id);
+    let mut schema = next.schema();
+    assert_eq!(schema.columns.last().unwrap().id, replacement);
+    // New columns come from the fence. The existing embedded column may use
+    // the old Catalog record for its name and model.
+    schema.names.push(VectorName {
+        id: replacement,
+        name: Text::try_from("replacement").unwrap(),
+        model: None,
+    });
+    let lifecycle = Uuid::from_u128(2);
+    let record = adopted_record(&table, &schema, Some(lifecycle), next.high).unwrap();
+    assert_eq!(record.lifecycle_id, lifecycle);
+    assert!(!record.descriptor.schema.contains_key("v"));
+    assert_eq!(
+        record.descriptor.schema["replacement"],
+        ColumnType::Vector(4)
+    );
+    assert_eq!(record.descriptor.schema["body"], ColumnType::Utf8);
+    assert_eq!(record.descriptor.search.embed, descriptor.search.embed);
+    let adopted = record.search.unwrap();
+    assert_eq!(adopted, next);
+    assert_eq!(adopted.building().collect::<Vec<_>>(), vec![replacement]);
+    assert_ne!(embedded_id, replacement);
+}
+
+#[tokio::test]
+async fn vs14_c2b_search_group_checks_bind_ids_templates_and_backfill() {
+    let id = Uuid::from_u128(1);
+    let other = Uuid::from_u128(2);
+    let targets = [FakeGroup::new(), FakeGroup::new()];
+    let mut groups = SearchGroups::probe(targets.to_vec()).await.unwrap();
+    assert_eq!(
+        groups.ids(),
+        targets.iter().map(|g| g.id).collect::<Vec<_>>()
+    );
+    assert!(!groups.any_search());
+
+    let mut schema = CatalogSearch::of_descriptor(&descriptor())
+        .unwrap()
+        .unwrap()
+        .schema();
+    schema.epoch = 3;
+    let embedded = schema
+        .columns
+        .iter()
+        .find(|column| column.source.is_some())
+        .unwrap()
+        .id;
+    groups.groups[0].1.schema = Some(schema.clone());
+    assert!(groups.any_search());
+    assert!(groups.require_backfilled(embedded).is_err());
+    groups.groups[1].1.schema = Some(schema.clone());
+    assert!(groups.require_backfilled(embedded).is_ok());
+    let plain = schema
+        .columns
+        .iter()
+        .find(|column| column.source.is_none())
+        .unwrap()
+        .id;
+    assert!(groups.require_backfilled(plain).is_err());
+
+    for (_, probe) in &mut groups.groups {
+        probe.lifecycle = Some(id);
+    }
+    assert!(groups.ahead(2).unwrap().is_some());
+    let probe = &mut groups.groups[1].1;
+    probe.lifecycle = Some(other);
+    assert!(groups.ahead(2).is_err());
+    for different in [
+        SearchSchema {
+            columns: Vec::new(),
+            ..schema.clone()
+        },
+        SearchSchema {
+            serving: Vec::new(),
+            ..schema.clone()
+        },
+        SearchSchema {
+            text: Vec::new(),
+            ..schema.clone()
+        },
+        SearchSchema {
+            names: vec![VectorName {
+                id: embedded,
+                name: Text::try_from("e").unwrap(),
+                model: None,
+            }],
+            ..schema.clone()
+        },
+    ] {
+        let probe = &mut groups.groups[1].1;
+        probe.lifecycle = Some(id);
+        probe.schema = Some(different);
+        assert!(groups.ahead(2).is_err());
+    }
+}
+
+struct ScriptedFence {
+    probe: SearchProbe,
+    replies: std::sync::Mutex<std::collections::VecDeque<SearchReply>>,
+    calls: std::sync::Mutex<Vec<nabedra_rt::time::Instant>>,
+}
+impl ScriptedFence {
+    fn new(probe: SearchProbe, replies: Vec<SearchReply>) -> Self {
+        Self {
+            probe,
+            replies: std::sync::Mutex::new(replies.into()),
+            calls: Default::default(),
+        }
+    }
+}
+impl FenceTarget for &ScriptedFence {
+    fn group_id(&self) -> Uuid {
+        Uuid::nil()
+    }
+    fn fence(&self, _: SearchFence) -> ResolveFuture<'_, SearchReply> {
+        self.calls.lock().unwrap().push(nabedra_rt::time::now());
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected extra fence");
+        Box::pin(async move { Ok(reply) })
+    }
+    fn probe(&self) -> ResolveFuture<'_, SearchProbe> {
+        Box::pin(async { Ok(self.probe.clone()) })
+    }
+}
+
+fn fence_failure(result: Result<(), FenceStop>) -> ProtocolError {
+    let Err(FenceStop::Failed(error)) = result else {
+        panic!("the fence should have failed");
+    };
+    let PlanError::Protocol(error) = *error else {
+        panic!("{error:?}");
+    };
+    error
+}
+
+#[tokio::test(start_paused = true)]
+async fn vs14_c2b_search_fence_has_bounded_conflicts_and_split_backoff() {
+    use crate::oltp::mvcc::store::Fault;
+
+    let template = template(vec![1], Uuid::from_u128(1));
+    let probe = SearchProbe {
+        schema: None,
+        lifecycle: None,
+        unfinished_backfill: Vec::new(),
+    };
+    for (fault, guards, code) in [
+        (Fault::Conflict, FENCE_TRIES, ErrorCode::Conflict),
+        (
+            Fault::SplitInProgress,
+            SPLIT_RETRIES,
+            ErrorCode::StorageUnavailable,
+        ),
+    ] {
+        let rejected: Vec<_> = (0..=guards + 1)
+            .map(|_| SearchReply::Rejected(fault))
+            .collect();
+        let target = ScriptedFence::new(probe.clone(), rejected);
+        let mut groups = SearchGroups::probe(vec![&target]).await.unwrap();
+        let error = fence_failure(fence_all(&mut groups, Uuid::nil(), 1, &template).await);
+        assert_eq!(error.code, code);
+        let attempts = target.calls.lock().unwrap();
+        assert_eq!(attempts.len(), guards as usize + 1);
+        if fault == Fault::SplitInProgress {
+            for (retry, pair) in attempts.windows(2).enumerate() {
+                let expected = Duration::from_millis((50u64 << retry.min(5)).min(1000));
+                assert_eq!(pair[1] - pair[0], expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn vs14_c2b_search_fence_checks_the_acknowledged_epoch_and_lifecycle() {
+    use crate::oltp::mvcc::store::direct::DirectSchema;
+
+    let lifecycle = Uuid::from_u128(1);
+    let template = template(vec![1], lifecycle);
+    let probe = SearchProbe {
+        schema: None,
+        lifecycle: None,
+        unfinished_backfill: Vec::new(),
+    };
+    let direct = |lifecycle| {
+        Some(DirectSchema {
+            epoch: 1,
+            lifecycle,
+        })
+    };
+    for (applied, reply, valid) in [
+        (4, direct(Some(lifecycle)), true),
+        (5, direct(Some(lifecycle)), false),
+        (4, direct(Some(Uuid::from_u128(2))), false),
+        (4, None, false),
+    ] {
+        let target = ScriptedFence::new(
+            probe.clone(),
+            vec![
+                SearchReply::Fenced {
+                    epoch: applied,
+                    direct: reply
+                };
+                2
+            ],
+        );
+        let mut groups = SearchGroups::probe(vec![&target]).await.unwrap();
+        groups.groups.push((
+            &target,
+            SearchProbe {
+                schema: Some(SearchSchema {
+                    high: 9,
+                    ..CatalogSearch::empty().schema()
+                }),
+                ..probe.clone()
+            },
+        ));
+        let result = fence_groups(&mut groups, Uuid::nil(), 4, &template, false).await;
+        if valid {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(fence_failure(result).code, ErrorCode::ValidationError);
+        }
+    }
+}
+
+#[tokio::test]
+async fn vs14_c2b_publish_tick_counts_success_despite_another_tables_failure() {
+    let (a, b, group) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    let port = FakePort::default();
+    *port.tables.lock().unwrap() = [a, b]
+        .map(|table_id| BuildingTable {
+            table_id,
+            groups: vec![group],
+            building: vec![4],
+        })
+        .into();
+    port.report(a, group, vec![4]);
+    port.report(b, group, vec![4]);
+    port.fail.lock().unwrap().push(a);
+    assert_eq!(publish_tick(&port).await.unwrap(), 1);
+    assert_eq!(*port.published.lock().unwrap(), vec![(b, 4)]);
 }

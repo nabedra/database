@@ -18,6 +18,8 @@ use crate::protocol::{
 };
 use serde_json::{Value, json};
 
+mod ddl;
+
 #[tokio::test]
 async fn vs17_search_row_reads_admit_the_exact_row_and_request_budgets() {
     let mut s = S::new().await;
@@ -119,7 +121,13 @@ impl Consensus<ParticipantCommand, ParticipantReply> for ReadOnly {
     }
 }
 
-async fn planner(s: &S, index: Option<IndexRecord>) -> (CatalogHandle, NativePlanner) {
+async fn catalog_fixture(
+    s: &S,
+    record: TableRecord,
+    routes: Vec<ShardRoute>,
+    index: Option<IndexRecord>,
+    writable: bool,
+) -> CatalogHandle {
     let table_id = s.f.table;
     let group = GroupIdentity {
         group_id: s.f.catalog_group_id,
@@ -140,52 +148,30 @@ async fn planner(s: &S, index: Option<IndexRecord>) -> (CatalogHandle, NativePla
         apply_at(&machine, s.f.shared(), 0, fence).await,
         ParticipantReply::Fenced(_)
     ));
-    let descriptor = serde_json::from_value(json!({
-        "id": table_id, "name": "docs", "key": "id", "format": "parquet",
-        "schema": {"id": "int64", "body": "utf8", "tag": "utf8", "v": {"type": "vector", "dim": 2},
-            "e": {"type": "vector", "dim": 2}, "s": {"type": "vector", "sparse": true},
-            "m": {"type": "list", "item": {"type": "vector", "dim": 1}}},
-        "embed": {"e": {"source": "body", "model": "small"}}
-    }))
-    .unwrap();
-    let record = TableRecord {
-        descriptor,
-        schema_epoch: 1,
-        routing_epoch: 1,
-        lifecycle_id: table_id,
-        search: Some(CatalogSearch {
-            epoch: 1,
-            high: MULTI,
-            columns: columns()
-                .into_iter()
-                .zip(["v", "e", "s", "m"])
-                .map(|(definition, name)| CatalogSearchColumn {
-                    id: definition.id,
-                    name: Text::try_from(name).unwrap(),
-                    kind: CatalogSearchKind::Vector(definition),
-                    state: ColumnLife::Ready,
-                })
-                .collect(),
-        }),
-    };
-    let page_id = nabedra_rt::ids::uuid_v4();
+    let mut next = None;
+    let mut values = Vec::new();
+    for (page_number, shards) in routes
+        .chunks(64)
+        .enumerate()
+        .rev()
+    {
+        let page_id = Uuid::from_u128(page_number as u128 + 1);
+        let page = RoutingPage {
+            shards: Page::new(shards.to_vec()).unwrap(),
+            next_page: next,
+        };
+        values.push((
+            MvccKey::CatalogRoutingPage { table_id, page_id },
+            serde_json::value::to_raw_value(&page).unwrap(),
+        ));
+        next = Some(page_id);
+    }
     let root = RoutingRoot {
-        first_page: Some(page_id),
+        first_page: next,
         schema_epoch: 1,
         routing_epoch: 1,
     };
-    let page = RoutingPage {
-        shards: Page::new(vec![ShardRoute {
-            group: s.f.group.clone(),
-            span: full_span(),
-            schema_epoch: 1,
-            routing_epoch: 1,
-        }])
-        .unwrap(),
-        next_page: None,
-    };
-    // Seed the pinned catalog metadata the DDL coordinator will publish.
-    let mut values = vec![
+    values.extend([
         (
             MvccKey::CatalogTable { table_id },
             serde_json::value::to_raw_value(&record).unwrap(),
@@ -194,11 +180,7 @@ async fn planner(s: &S, index: Option<IndexRecord>) -> (CatalogHandle, NativePla
             MvccKey::CatalogRoutingRoot { table_id },
             serde_json::value::to_raw_value(&root).unwrap(),
         ),
-        (
-            MvccKey::CatalogRoutingPage { table_id, page_id },
-            serde_json::value::to_raw_value(&page).unwrap(),
-        ),
-    ];
+    ]);
     if let Some(index) = index {
         let index_id = index.definition.index_id;
         let page_id = nabedra_rt::ids::uuid_v4();
@@ -226,14 +208,66 @@ async fn planner(s: &S, index: Option<IndexRecord>) -> (CatalogHandle, NativePla
             ),
         ]);
     }
-    row::seed_catalog_records_for_test(machine.store(), position(1), ts(2), values)
-        .await
-        .unwrap();
-    let catalog = CatalogHandle::new(Arc::new(ParticipantHandle::new(
-        machine,
-        Arc::new(ReadOnly),
-    )))
+    let mut values = values.into_iter().peekable();
+    let mut next = 1;
+    while values.peek().is_some() {
+        let batch = values.by_ref().take(8).collect();
+        row::seed_catalog_records_for_test(machine.store(), position(next), ts(2), batch)
+            .await
+            .unwrap();
+        next += 1;
+    }
+    let consensus: Arc<dyn Consensus<ParticipantCommand, ParticipantReply>> = if writable {
+        Arc::new(ddl::TestApply::new(machine.clone(), next))
+    } else {
+        Arc::new(ReadOnly)
+    };
+    CatalogHandle::new(Arc::new(ParticipantHandle::new(machine, consensus))).unwrap()
+}
+
+fn table_record(s: &S) -> TableRecord {
+    let table_id = s.f.table;
+    let descriptor = serde_json::from_value(json!({
+        "id": table_id, "name": "docs", "key": "id", "format": "parquet",
+        "schema": {"id": "int64", "body": "utf8", "tag": "utf8", "v": {"type": "vector", "dim": 2},
+            "e": {"type": "vector", "dim": 2}, "s": {"type": "vector", "sparse": true},
+            "m": {"type": "list", "item": {"type": "vector", "dim": 1}}},
+        "embed": {"e": {"source": "body", "model": "small"}}
+    }))
     .unwrap();
+    TableRecord {
+        descriptor,
+        schema_epoch: 1,
+        routing_epoch: 1,
+        lifecycle_id: table_id,
+        search: Some(CatalogSearch {
+            epoch: 1,
+            high: MULTI,
+            columns: columns()
+                .into_iter()
+                .zip(["v", "e", "s", "m"])
+                .map(|(definition, name)| CatalogSearchColumn {
+                    id: definition.id,
+                    name: Text::try_from(name).unwrap(),
+                    kind: CatalogSearchKind::Vector(definition),
+                    state: ColumnLife::Ready,
+                })
+                .collect(),
+        }),
+    }
+}
+
+fn fixture_route(s: &S) -> ShardRoute {
+    ShardRoute {
+        group: s.f.group.clone(),
+        span: full_span(),
+        schema_epoch: 1,
+        routing_epoch: 1,
+    }
+}
+
+async fn planner(s: &S, index: Option<IndexRecord>) -> (CatalogHandle, NativePlanner) {
+    let catalog = catalog_fixture(s, table_record(s), vec![fixture_route(s)], index, false).await;
     let data = Arc::new(ParticipantHandle::new(
         s.f.machine().clone(),
         Arc::new(ReadOnly),
