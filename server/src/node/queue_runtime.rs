@@ -452,10 +452,6 @@ impl QueueRuntime {
         self.first_seen.lock().unwrap().remove(key);
     }
 
-    /// Discard unaccepted proposals that no owner promoted within
-    /// `UNACCEPTED_TTL_MS`. Their submitter saw `outcome_unknown` or nothing;
-    /// a retry proposes them again. They would otherwise hold a pending slot
-    /// on this replica until a join accepted and ran them (SCHED-9).
     /// Retire terminal records whose results expired (see `retirable`). Every
     /// member applies the same rule to its own copy, so no extra message is
     /// needed and a replica's tombstones cannot fill its queue bytes either.
@@ -464,13 +460,16 @@ impl QueueRuntime {
         let Some(q) = lock.as_mut() else {
             return;
         };
-        let active = self.active.lock().unwrap().clone();
+        let active = self.active.lock().unwrap();
         if retire_expired(q, now_ms(), retention_ms, |key| active.contains(key)) > 0 {
-            let mut first = self.first_seen.lock().unwrap();
-            first.retain(|key, _| q.record(key.clone()).is_some());
+            let present = |key: &RequestKey| q.record(key.clone()).is_some();
+            self.first_seen.lock().unwrap().retain(|key, _| present(key));
+            self.retries.lock().unwrap().retain(|key, _| present(key));
+            self.retained_data.lock().unwrap().retain(|key, _| present(key));
         }
     }
 
+    /// Discard proposals that were never promoted (SCHED-9).
     fn discard_stale_proposals(&self) {
         let cutoff = now_ms().saturating_sub(UNACCEPTED_TTL_MS);
         let mut lock = self.queue.lock().unwrap();
@@ -3093,6 +3092,37 @@ mod join_tests {
             retire_expired(&mut q, u64::MAX, 1, |key| active.contains(key)),
             0
         );
+    }
+
+    #[test]
+    fn q01_expired_failed_read_releases_its_retry_state() {
+        let runtime = QueueRuntime::new();
+        let (mut q, _) = queues();
+        let key = accept(&mut q, 1).identity();
+        let response = crate::api::response::encode_error(
+            Some(id(1)),
+            http::failure(crate::protocol::ErrorCode::Overloaded),
+        );
+        q.finish(key.clone(), response.status, response.body, 0)
+            .unwrap();
+        runtime.install_fixture_queue(q);
+        runtime
+            .retries
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (3, nabedra_rt::time::now()));
+        runtime.retire_expired_records(1);
+        assert!(
+            runtime
+                .queue
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .record(key.clone())
+                .is_none()
+        );
+        assert!(!runtime.retries.lock().unwrap().contains_key(&key));
     }
 
     /// SCHED-6 measurement: copying a queue of `n` records page by page.
