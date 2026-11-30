@@ -281,6 +281,19 @@ def run(binary):
             assert status == 200 and value["data"] == rows, value
             status, value = call(api_door.url, "query.count", query, auth["data_token"])
             assert status == 200 and value["data"] == len(rows), value
+            # A partition worker detects an existing primary key. A stale
+            # table ID is detected by the coordinator. Both must preserve
+            # their own diagnostics through queued settlement and public HTTP.
+            status, value = call(api_door.url, "table.insert", {
+                "table_id": table, "row": rows[17]}, auth["data_token"])
+            assert (status, value["error"]) == (409, {
+                "code": "conflict", "message": "primary key already exists",
+                "outcome": "not_applied"}), value
+            status, value = call(api_door.url, "table.get", {
+                "table_id": str(uuid.uuid4()), "key": 17}, auth["data_token"])
+            assert (status, value["error"]) == (404, {
+                "code": "not_found", "message": "table not found",
+                "outcome": "not_applied"}), value
             # Two accepted mutations capture the same table. The fenced queue
             # owner runs both concurrently; their CAS loser must recompute
             # instead of dropping the winning rows.

@@ -218,7 +218,8 @@ impl WorkerPool {
             .map_err(|_| PoolStartError { worker_index: 0 })?;
         let count = NonZeroUsize::new(resources.max_threads as usize)
             .ok_or(PoolStartError { worker_index: 0 })?;
-        let scheduler = ResourceScheduler::new(vec![(0, resources)])
+        let memory_wait = cfg!(feature = "olap").then_some(std::time::Duration::from_secs(5));
+        let scheduler = ResourceScheduler::with_memory_wait(vec![(0, resources)], memory_wait)
             .map_err(|_| PoolStartError { worker_index: 0 })?;
         // Grow only as threads actually start, never allocate from the requested
         // count eagerly. A failed startup closes and joins all partial workers.

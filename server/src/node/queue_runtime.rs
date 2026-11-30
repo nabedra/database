@@ -2526,32 +2526,14 @@ impl Worker {
             .await
             .map_err(|_| unavailable())?
             .to_vec();
-        // The coordinator answers 429 when a partition job was refused for
-        // memory and not executed. The record retries with backoff instead
-        // of settling a transient overload as its terminal result.
-        if status == 429 {
-            return Err(http::failure(crate::protocol::ErrorCode::Overloaded));
-        }
-        if status == 503 {
-            let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
-            let error = value
-                .get("error")
-                .cloned()
-                .and_then(|error| {
-                    serde_json::from_value::<crate::protocol::ProtocolError>(error).ok()
-                })
-                .ok_or_else(invalid)?;
-            if matches!(
-                error.code,
-                crate::protocol::ErrorCode::StorageUnavailable
-                    | crate::protocol::ErrorCode::OutcomeUnknown
-            ) {
-                return Err(crate::protocol::ProtocolError::new(
-                    error.code,
-                    error.message,
-                    crate::protocol::Outcome::Unknown,
-                ));
+        // Retry a refused job with its original diagnostic. A 503 after
+        // acceptance still has unknown outcome until settlement.
+        if matches!(status, 429 | 503) {
+            let mut error = http::decode_operation_error(id.request_id, status, &body)?;
+            if status == 503 {
+                error.outcome = crate::protocol::Outcome::Unknown;
             }
+            return Err(error);
         }
         if self.queue.fence()? != attempt_fence
             || storage

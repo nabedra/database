@@ -353,10 +353,7 @@ async fn receipt_request<B: ObjectStore + 'static>(
     }
     match state.queue.receipt(&state.engine, run_id, id).await {
         Ok(receipt) => complete(
-            EncodedResponse {
-                status: 200,
-                body: serde_json::to_vec(&receipt).unwrap(),
-            },
+            response::encode_receipt(&receipt),
             Some(id),
             None,
             started,

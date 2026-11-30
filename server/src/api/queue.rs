@@ -301,7 +301,8 @@ impl LocalQueue {
             let encoded = if mutation {
                 self.settle_mutation(&engine, bytes, fence, id).await?
             } else {
-                engine.execute_identified(bytes, fence, pinned).await?
+                retry_read(|| engine.execute_identified(bytes.clone(), fence, pinned.clone()))
+                    .await?
             };
             if !mutation
                 && engine
@@ -632,11 +633,7 @@ impl LocalQueue {
                 ));
             }
             if receipt.state.terminal() {
-                return Ok(if let Some(e) = receipt.error {
-                    super::response::encode_error(Some(record.request_id), e)
-                } else {
-                    EncodedResponse{status:200,body:serde_json::to_vec(&serde_json::json!({"request_id":record.request_id,"data":receipt.result})).map_err(|_|unavailable())?}
-                });
+                return Ok(super::response::encode_synchronous_receipt(receipt));
             }
             changed.await;
         }
@@ -648,6 +645,36 @@ impl LocalQueue {
 /// Attempts of one local mutation before its actor leaves it reconciling.
 /// About five minutes at the capped backoff.
 const MAX_LOCAL_SETTLE_ATTEMPTS: u32 = 16;
+
+/// Retrying a read reuses its accepted identity and pinned catalog. The previous
+/// attempt has released its buffers before the delay, so peers can keep making progress.
+async fn retry_read<F, Fut>(mut execute: F) -> Result<EncodedResponse, ProtocolError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<EncodedResponse, ProtocolError>>,
+{
+    let overload = ErrorCode::Overloaded.status_code();
+    let deadline = nabedra_rt::time::now() + Duration::from_secs(5);
+    let mut delays = [25, 50, 100, 200, 400, 800]
+        .map(Duration::from_millis)
+        .into_iter();
+    loop {
+        let result = execute().await;
+        let busy = match &result {
+            Ok(encoded) => encoded.status == overload,
+            Err(error) => error.code == ErrorCode::Overloaded,
+        };
+        if busy
+            && let Some(delay) = delays.next()
+            && nabedra_rt::time::now() + delay < deadline
+        {
+            drop(result);
+            nabedra_rt::time::sleep(delay).await;
+        } else {
+            return result;
+        }
+    }
+}
 
 fn unavailable() -> ProtocolError {
     ProtocolError::new(
@@ -691,6 +718,41 @@ mod tests {
     use super::*;
     use crate::storage::{Download, Namespace, Storage, StorageError, WriteCondition};
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[tokio::test(start_paused = true)]
+    async fn m03_local_read_retries_overload_and_keeps_definite_exhaustion() {
+        for (available_on, expected_attempts, expected_status) in [(2, 2, 200), (8, 7, 429)] {
+            let mut attempts = 0;
+            let encoded = retry_read(|| {
+                attempts += 1;
+                std::future::ready(Ok(if attempts >= available_on {
+                    EncodedResponse {
+                        status: 200,
+                        body: Vec::new(),
+                    }
+                } else {
+                    super::super::response::encode_error(
+                        None,
+                        ProtocolError::new(
+                            ErrorCode::Overloaded,
+                            "worker memory is temporarily unavailable",
+                            Outcome::NotApplied,
+                        ),
+                    )
+                }))
+            })
+            .await
+            .unwrap();
+            assert_eq!(attempts, expected_attempts);
+            assert_eq!(encoded.status, expected_status);
+            if encoded.status == 429 {
+                let error: crate::protocol::ErrorResponse =
+                    serde_json::from_slice(&encoded.body).unwrap();
+                assert_eq!(error.error.code, ErrorCode::Overloaded);
+                assert_eq!(error.error.outcome, Outcome::NotApplied);
+            }
+        }
+    }
+
     #[derive(Default)]
     struct PanicOnce {
         store: crate::test_storage::Fake,

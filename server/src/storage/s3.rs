@@ -1,15 +1,64 @@
-//! Legacy S3 adapter. Provider setup and SDK types stay behind the `s3` feature.
+//! OLAP S3 adapter. Provider setup and SDK types stay behind the `s3` feature.
 use super::{
     Download, Namespace, ObjectAccessError, ObjectKey, ObjectStore, Storage, StorageError,
     WriteCondition,
 };
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::{Client, config::retry::RetryConfig, primitives::ByteStream};
+use aws_types::service_config::ServiceConfigKey;
+
+#[derive(Clone)]
+struct Addressing {
+    endpoint: Option<String>,
+    path_style: bool,
+}
+impl Addressing {
+    fn load(config: &aws_config::SdkConfig) -> Result<Self, StorageError> {
+        let key = ServiceConfigKey::builder()
+            .service_id("S3")
+            .env("AWS_ENDPOINT_URL")
+            .profile("endpoint_url")
+            .build()
+            .expect("S3 endpoint configuration key");
+        let endpoint = config
+            .service_config()
+            .and_then(|service| service.load_config(key))
+            .or_else(|| config.endpoint_url().map(str::to_owned));
+        let path_style = match std::env::var("NABEDRA_S3_FORCE_PATH_STYLE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("false") => false,
+            Ok("true") => true,
+            _ => return Err(StorageError::Configuration),
+        };
+        Ok(Self {
+            endpoint,
+            path_style,
+        })
+    }
+
+    /// The first S3 client of the process fixes the addressing for all later
+    /// clients. A running process never moves to another store after a profile
+    /// edit, and serverless request clients reuse the startup addressing without
+    /// reading AWS profile files per request.
+    async fn process<F, Fut>(load: F) -> Result<Self, StorageError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Self, StorageError>>,
+    {
+        static PROCESS: tokio::sync::OnceCell<Addressing> = tokio::sync::OnceCell::const_new();
+        PROCESS.get_or_try_init(load).await.cloned()
+    }
+
+    fn configure(&self, builder: &mut aws_sdk_s3::config::Builder) {
+        builder.set_endpoint_url(self.endpoint.clone());
+        builder.set_force_path_style(Some(self.path_style));
+    }
+}
 
 #[derive(Clone)]
 pub struct S3Store {
     namespace: Namespace,
     bucket: String,
+    addressing: Addressing,
     reads: Client,
     writes: Client,
     #[cfg(test)]
@@ -60,7 +109,8 @@ impl S3Store {
                     .build(),
             )
             .retry_config(RetryConfig::disabled());
-        builder.set_endpoint_url(None);
+        let addressing = Addressing::process(|| async { Addressing::load(&config) }).await?;
+        addressing.configure(&mut builder);
         let writes = Client::from_conf(builder.build());
         Ok(Self {
             #[cfg(test)]
@@ -68,6 +118,7 @@ impl S3Store {
             reservation: None,
             namespace,
             bucket: bucket.into(),
+            addressing,
             reads: writes.clone(),
             writes,
         })
@@ -90,12 +141,23 @@ impl S3Store {
             None,
             "nabedra-gateway-snapshot",
         );
-        // Starting from an empty SDK builder deliberately excludes operator
-        // identity, profile/process resolution and endpoint environment settings.
-        let config = aws_sdk_s3::config::Builder::new()
+        // Load only operator addressing settings. The request context supplies
+        // the identity and region and has no endpoint field.
+        let region = aws_sdk_s3::config::Region::new(context.region().to_owned());
+        let addressing = Addressing::process(|| async {
+            let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(crate::aws_http::https_client())
+                .region(region.clone())
+                .no_credentials()
+                .load()
+                .await;
+            Addressing::load(&config)
+        })
+        .await?;
+        let mut builder = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .http_client(crate::aws_http::https_client())
-            .region(aws_sdk_s3::config::Region::new(context.region().to_owned()))
+            .region(region)
             .credentials_provider(credentials.clone())
             .timeout_config(
                 aws_sdk_s3::config::timeout::TimeoutConfig::builder()
@@ -104,15 +166,16 @@ impl S3Store {
                     .operation_timeout(std::time::Duration::from_secs(30))
                     .build(),
             )
-            .retry_config(RetryConfig::disabled())
-            .build();
-        let writes = Client::from_conf(config);
+            .retry_config(RetryConfig::disabled());
+        addressing.configure(&mut builder);
+        let writes = Client::from_conf(builder.build());
         Ok(Self {
             #[cfg(test)]
             snapshot: Some(credentials),
             reservation: None,
             namespace: context.namespace()?,
             bucket: context.bucket().into(),
+            addressing,
             reads: writes.clone(),
             writes,
         })
@@ -126,6 +189,12 @@ impl S3Store {
             .region()
             .expect("validated region")
             .as_ref()
+    }
+    pub(crate) fn endpoint_override(&self) -> Option<&str> {
+        self.addressing.endpoint.as_deref()
+    }
+    pub(crate) fn force_path_style(&self) -> bool {
+        self.addressing.path_style
     }
     fn check_key(&self, key: &str) -> Result<(), StorageError> {
         let relative = key
@@ -320,6 +389,64 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DeadlineReader<R>
             )));
         }
         std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+#[cfg(test)]
+mod addressing_tests {
+    use super::*;
+    const NAME: &str =
+        "storage::s3::addressing_tests::serverless_clients_keep_the_process_endpoint";
+
+    // The child runs this test alone, so the process addressing starts empty.
+    #[tokio::test]
+    async fn serverless_clients_keep_the_process_endpoint() {
+        if let Some(profile) = std::env::var_os("NABEDRA_TEST_S3_ADDRESSING_CHILD") {
+            let context: super::super::context::RequestContext =
+                serde_json::from_value(serde_json::json!({
+                    "version": 1, "bucket": "fixture-bucket", "region": "us-east-1",
+                    "prefix": "fixture/", "credentials": {"access_key_id": "fixture-key",
+                    "secret_access_key": "fixture-secret", "session_token": null,
+                    "expires_at": null}
+                }))
+                .unwrap();
+            let first = S3Store::from_context(&context).await.unwrap();
+            assert_eq!(first.endpoint_override(), Some("http://localhost:9000"));
+            std::fs::write(
+                &profile,
+                "[profile fixture]\nendpoint_url = http://localhost:9001\n",
+            )
+            .unwrap();
+            let second = S3Store::from_context(&context).await.unwrap();
+            assert_eq!(second.endpoint_override(), Some("http://localhost:9000"));
+            return;
+        }
+        let profile = std::env::temp_dir().join(format!(
+            "nabedra-s3-addressing-{}.ini",
+            nabedra_rt::ids::uuid_v4()
+        ));
+        std::fs::write(
+            &profile,
+            "[profile fixture]\nendpoint_url = http://localhost:9000\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env_clear()
+            .env("NABEDRA_TEST_S3_ADDRESSING_CHILD", &profile)
+            .env("AWS_CONFIG_FILE", &profile)
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .env("AWS_PROFILE", "fixture")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .output()
+            .unwrap();
+        std::fs::remove_file(&profile).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 

@@ -83,6 +83,10 @@ struct S3<'a> {
     bucket: &'a str,
     driver: &'a str,
     endpoint_policy: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    force_path_style: Option<bool>,
     namespace: &'a str,
     region: &'a str,
 }
@@ -175,11 +179,13 @@ pub(crate) fn http(
         },
     )
 }
-#[allow(dead_code)] // C08b2c must independently prove the standard endpoint policy before calling.
+#[cfg_attr(not(feature = "s3"), allow(dead_code))]
 pub(crate) fn s3(
     bucket: &str,
     namespace: &Namespace,
     region: &str,
+    endpoint_url: Option<&str>,
+    force_path_style: bool,
 ) -> Result<Fingerprint, ConfigurationError> {
     hash(
         STORAGE,
@@ -187,6 +193,8 @@ pub(crate) fn s3(
             bucket,
             driver: "s3",
             endpoint_policy: "aws-s3-standard.v1",
+            endpoint_url,
+            force_path_style: force_path_style.then_some(true),
             namespace: namespace.as_str(),
             region,
         },

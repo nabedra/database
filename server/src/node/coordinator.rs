@@ -309,12 +309,12 @@ impl Peers<'_> {
             return Err(invalid());
         };
         *verified_settled = true;
-        if let JobResult::Error { code, .. } = result.result {
+        if let JobResult::Error { code, message } = result.result {
             lease
                 .command(Command::ClearReceived)
                 .await
                 .map_err(|_| unavailable())?;
-            return Err(error(code));
+            return Err(http::operation_error(code, message));
         }
         self.current().await?;
         Ok(*result)
@@ -514,7 +514,12 @@ async fn execute_inner(
         };
         match replay {
             Some(HistoryLookup::Found(d)) => return Ok(terminal(d)),
-            Some(HistoryLookup::IdentityConflict) => return Err(error(ErrorCode::Conflict)),
+            Some(HistoryLookup::IdentityConflict) => {
+                return Err(http::operation_error(
+                    ErrorCode::Conflict,
+                    "request identity has a different body",
+                ));
+            }
             _ => {}
         }
         let commit = nabedra_rt::ids::uuid_v4();
@@ -648,7 +653,12 @@ async fn execute_inner(
             .map_err(|_| unavailable())?;
         match outcome {
             PublicationOutcome::Terminal(d) => return Ok(terminal(d)),
-            PublicationOutcome::IdentityConflict => return Err(error(ErrorCode::Conflict)),
+            PublicationOutcome::IdentityConflict => {
+                return Err(http::operation_error(
+                    ErrorCode::Conflict,
+                    "request identity has a different body",
+                ));
+            }
             PublicationOutcome::Unknown => {
                 return Err(ProtocolError::new(
                     ErrorCode::OutcomeUnknown,
@@ -678,7 +688,7 @@ fn resolve(root: &ClusterCatalog, id: Uuid) -> Result<(TableDescriptor, CatalogE
         .iter()
         .find(|(_, e)| e.id == id)
         .map(|(name, e)| (e.descriptor(name), e.clone()))
-        .ok_or_else(|| error(ErrorCode::NotFound))
+        .ok_or_else(|| http::operation_error(ErrorCode::NotFound, "table not found"))
 }
 fn inputs(entry: &CatalogEntry) -> Vec<FileInput> {
     match &entry.data {
@@ -726,7 +736,10 @@ async fn calculate(
         Operation::Create(p) => {
             protocol::validate_schema(&p.name, &p.schema, &p.key)?;
             if tables.contains_key(&p.name) {
-                return Err(error(ErrorCode::Conflict));
+                return Err(http::operation_error(
+                    ErrorCode::Conflict,
+                    "table name already exists",
+                ));
             }
             let table = TableDescriptor {
                 id: nabedra_rt::ids::uuid_v4(),
@@ -751,7 +764,7 @@ async fn calculate(
         Operation::Describe(p) => {
             let e = tables
                 .get(&p.name)
-                .ok_or_else(|| error(ErrorCode::NotFound))?;
+                .ok_or_else(|| http::operation_error(ErrorCode::NotFound, "table not found"))?;
             let value = ExecuteResult::Descriptor(e.descriptor(&p.name));
             Ok((tables, value))
         }
@@ -1135,10 +1148,17 @@ async fn calculate(
                 if let Some(last) = files.last_mut() {
                     last.range.upper = None;
                 }
-                if row_count > protocol::MAX_TABLE_ROWS as u64
-                    || payload > protocol::MAX_DECODED_PAYLOAD_BYTES as u64
-                {
-                    return Err(error(ErrorCode::LimitExceeded));
+                if row_count > protocol::MAX_TABLE_ROWS as u64 {
+                    return Err(http::operation_error(
+                        ErrorCode::LimitExceeded,
+                        format!("table exceeds {} rows", protocol::MAX_TABLE_ROWS),
+                    ));
+                }
+                if payload > protocol::MAX_DECODED_PAYLOAD_BYTES as u64 {
+                    return Err(http::operation_error(
+                        ErrorCode::LimitExceeded,
+                        "table exceeds 64 MiB of decoded data",
+                    ));
                 }
                 let entry = tables.get_mut(&table.name).ok_or_else(invalid)?;
                 entry.row_count = row_count;
@@ -1165,7 +1185,10 @@ fn plan(
             let key = serde_json::to_string(&crate::engine::row_key(table, row))
                 .map_err(|_| invalid())?;
             if !keys.insert(key) {
-                return Err(error(ErrorCode::Conflict));
+                return Err(http::operation_error(
+                    ErrorCode::Conflict,
+                    "duplicate primary key",
+                ));
             }
         }
     }

@@ -977,10 +977,7 @@ async fn receipt_request(
         return response(encode_error(Some(request_id), invalid()));
     }
     response(match api.lookup(run_id, request_id, context).await {
-        Ok(receipt) => EncodedResponse {
-            status: 200,
-            body: serde_json::to_vec(&receipt).unwrap(),
-        },
+        Ok(receipt) => crate::api::response::encode_receipt(&receipt),
         Err(error) => encode_error(Some(request_id), error),
     })
 }
