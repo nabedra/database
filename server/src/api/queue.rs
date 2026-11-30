@@ -255,7 +255,7 @@ impl LocalQueue {
         fence: CatalogFence,
         id: Uuid,
     ) -> Result<(), ProtocolError> {
-        let execution = engine
+        let _execution = engine
             .worker_pool()
             .scheduler()
             .reserve_coordinator_memory(
@@ -264,11 +264,8 @@ impl LocalQueue {
                 execution_working_bytes(),
                 self.execution_headroom,
             )
-            .await;
+            .await?;
         let result = async {
-            // Keep the stage charge through queue settlement. A timeout before
-            // execution still settles as a definite overload.
-            let _execution = execution.as_ref().map_err(Clone::clone)?;
             let loaded = engine
                 .storage()
                 .load_cluster_catalog()

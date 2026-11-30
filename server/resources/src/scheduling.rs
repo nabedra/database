@@ -180,7 +180,7 @@ impl ResourceScheduler {
         Self::with_memory_wait(nodes, None)
     }
 
-    /// Bound waits for fixed-node working memory on schedulers serving OLAP.
+    /// Bound waits for fixed-node task memory on schedulers serving OLAP.
     pub fn with_memory_wait(
         nodes: Vec<(u64, WorkerResources)>,
         memory_wait: Option<Duration>,
@@ -407,8 +407,11 @@ impl ResourceScheduler {
             token,
             armed: true,
         };
+        // Coordinator stage grants protect queue and child progress through
+        // their headroom. Once work is accepted it waits for a fair stage grant.
         let grant = if !compute
             && fixed_node.is_some()
+            && headroom == 0
             && let Some(wait) = self.shared.memory_wait
         {
             nabedra_rt::time::timeout(wait, rx)
@@ -1265,6 +1268,27 @@ mod tests {
         ));
         drop(blocker);
         drop(scheduler.reserve_memory(4, 0, 20).await.unwrap());
+        assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m03_coordinator_admission_survives_the_task_memory_deadline() {
+        let timeout = Duration::from_secs(5);
+        let scheduler =
+            ResourceScheduler::with_memory_wait(vec![(0, limits(1, 1000))], Some(timeout)).unwrap();
+        let other_stage = scheduler
+            .reserve_coordinator_memory(1, 0, 700, 100)
+            .await
+            .unwrap();
+        let mut queued = Box::pin(scheduler.reserve_coordinator_memory(2, 0, 700, 100));
+        assert!(poll_once(queued.as_mut()).is_pending());
+        tokio::time::advance(timeout + Duration::from_millis(1)).await;
+        assert!(
+            poll_once(queued.as_mut()).is_pending(),
+            "accepted work waits for a stage"
+        );
+        drop(other_stage);
+        drop(queued.await.unwrap());
         assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
     }
 
