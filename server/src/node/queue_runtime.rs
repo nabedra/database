@@ -3147,7 +3147,8 @@ mod join_tests {
     fn q02_scheduler_keeps_capacity_until_replicas_install_terminal() {
         use crate::request_queue::QueueError;
         let limits = QueueLimits {
-            max_retained_result_bytes_per_worker: 32 << 10,
+            // Two initial slots plus space for the retained terminal receipt.
+            max_retained_result_bytes_per_worker: 33 << 10,
             ..default_queue_limits()
         };
         let members = BTreeSet::from([id(10), id(11)]);
