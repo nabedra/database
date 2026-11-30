@@ -443,7 +443,7 @@ fn newest_heads(
         })?;
         visited += progress.visited;
         after = progress.last_key.map(|key| key.as_slice().to_vec());
-        if progress.exhausted || after.is_none() {
+        if after.is_none() {
             return Ok((high, None));
         }
         if visited >= BOUND_HEADS {
@@ -533,7 +533,7 @@ fn read_rows(
             rows.push(image);
         }
         cursor = progress.last_key.map(|key| key.as_slice().to_vec());
-        let done = progress.exhausted || cursor.is_none();
+        let done = cursor.is_none();
         if done || visited >= usize::from(max_items) {
             owner.shrink_unused(
                 (max_bytes - left)

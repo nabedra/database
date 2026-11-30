@@ -696,10 +696,10 @@ impl NativePlanner {
         table_id: Uuid,
     ) -> Result<Option<BuildingTable>, PlanError> {
         let (_, table) = value(self.catalog.describe(pin, table_id).await?)?;
-        let building: Vec<_> = table.iter().filter_map(|table| table.search.as_ref())
-            .flat_map(|search| &search.columns)
-            .filter(|column| column.state == ColumnLife::Building)
-            .map(|column| column.id)
+        let building: Vec<_> = table
+            .iter()
+            .filter_map(|table| table.search.as_ref())
+            .flat_map(CatalogSearch::building)
             .collect();
         if building.is_empty() {
             return Ok(None);
