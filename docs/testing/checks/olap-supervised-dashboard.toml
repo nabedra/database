@@ -1,0 +1,16 @@
+id = "olap-supervised-dashboard"
+module = "olap"
+kinds = ["P"]
+guarantees = ["OLAP-G10"]
+scenarios = ["B02"]
+tiers = ["T1"]
+command = ["bash", "-ec", '''
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap --bin nabedra-db
+python3 -u scripts/testing/realenv/supervised_dashboard_check.py --binary server/target/release/nabedra-db --directory "$trial/cluster"
+''']
+cwd = "."
+timeout_s = 2400
+needs = ["python-orm"]
+result_parser = "exit-code"

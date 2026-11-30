@@ -1,0 +1,14 @@
+id = "REL-REVIEW-197-DISCONNECT"
+title = "A disconnected supervised client continues competing for queue exchanges"
+class = "resource-release-order"
+module = "olap"
+guarantees = ["OLAP-G07", "OLAP-G10"]
+scenarios = ["Q02", "Q04"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/cluster/receipt_observation.rs q04_disconnect_stops_observing_the_accepted_request"
+seed = "unknown"
+why_not_caught = "The dashboard gate keeps its clients connected. The previous timeout checks never closed the caller while a lookup or admission wait was pending."
+invariant_added = "Closing the caller drops the pending lookup and unsent admission wait. A submitted operation remains owned by the worker."
+fix_commits = ["49300c67a7251a324ecef70e498b8de954b41ade", "0809b7e274a3bd1aa96e48e0b4d2f087ca2bf866"]
+revert_patch_ok = true
