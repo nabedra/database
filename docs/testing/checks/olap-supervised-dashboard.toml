@@ -5,11 +5,10 @@ guarantees = ["OLAP-G10"]
 scenarios = ["B02"]
 tiers = ["T1"]
 command = ["bash", "-ec", '''
-baseline=$(mktemp -d)
-trap 'rm -rf "$baseline"' EXIT
-git archive b362f9f953fcdd9fc10003ef16fd66eeadd81db9 | tar -x -C "$baseline"
-cargo build --manifest-path "$baseline/server/Cargo.toml" --locked --release --jobs 4 --no-default-features --features olap --bin nabedra-db
-python3 -u scripts/testing/realenv/rel_e2e_olap.py dashboard --binary "$baseline/server/target/release/nabedra-db" --directory "$baseline/cluster" --workers 1 --rows 10000 --readers 24 --writers 3 --seconds 120
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap --bin nabedra-db
+python3 -u scripts/testing/realenv/supervised_dashboard_check.py --binary server/target/release/nabedra-db --directory "$trial/cluster"
 ''']
 cwd = "."
 timeout_s = 2400
