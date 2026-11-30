@@ -1,0 +1,14 @@
+id = "REL-E2E-06"
+title = "Supervised OLAP dropped diagnostic text from typed operation errors"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G05", "OLAP-G08"]
+scenarios = ["T06", "U01", "U02"]
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "scripts/acceptance_nodes.py supervised duplicate-key and stale table diagnostics"
+seed = "unknown"
+why_not_caught = "The tests covered status and result replay without asserting the message produced by an authenticated partition worker."
+invariant_added = "For a correlated operation failure the cluster retains its typed diagnostic and certainty. A table-size refusal identifies the applicable table boundary."
+fix_commits = ["9b37cbd1fa4a8071f2c0788f34440c26fe254e1e"]
+revert_patch_ok = true
