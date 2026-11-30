@@ -12,7 +12,7 @@ import tempfile
 import time
 from uuid import uuid4
 
-from ._cli_config import ConfigError, protected_write, read_json
+from ._cli_config import ConfigError, IncompatibleCluster, protected_write, read_json
 from ._serve_process import _Owner, _Interrupted, _message, _STARTUP_SECONDS
 from .validation import validate_identifier
 
@@ -125,6 +125,8 @@ def supervise(binary, config, count, *, cold_start=False, cluster_name='Nabedra'
                 owner.close()
         if owner.signals:
             return -owner.signals[0]
+        if getattr(failure, 'code', None) == 'incompatible_cluster':
+            raise IncompatibleCluster()
         if owner.worker_failure is not None:
             return owner.worker_failure
         if owner.child and owner.child.returncode:
