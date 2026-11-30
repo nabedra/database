@@ -3196,7 +3196,7 @@ mod join_tests {
             match receipt.state {
                 RequestState::Succeeded => {
                     assert_eq!(
-                        receipt.result.as_ref().and_then(|v| v.as_str()),
+                        receipt.result.as_ref().and_then(|v| serde_json::from_str::<String>(v.get()).ok()).as_deref(),
                         Some(data.as_str())
                     );
                     succeeded += 1;
@@ -3331,7 +3331,7 @@ mod join_tests {
             let receipt = queue.lookup(id(50), key.clone(), 2).unwrap();
             assert_eq!(receipt.state, RequestState::Succeeded);
             assert_eq!(
-                receipt.result.as_ref().and_then(|v| v.as_str()),
+                receipt.result.as_ref().and_then(|v| serde_json::from_str::<String>(v.get()).ok()).as_deref(),
                 Some(data.as_str())
             );
         }
