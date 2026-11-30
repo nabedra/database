@@ -6,6 +6,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
@@ -20,6 +21,7 @@ pub struct ResourceScheduler {
 }
 struct Shared {
     state: Mutex<State>,
+    memory_wait: Option<Duration>,
 }
 struct State {
     closed: bool,
@@ -48,7 +50,7 @@ struct Pending {
     fixed_node: Option<u64>,
     headroom: u64,
     bypass: u32,
-    notify: oneshot::Sender<u64>,
+    notify: oneshot::Sender<Result<u64, ProtocolError>>,
 }
 /// Rebuilt from allocation owners for one dispatch pass, never retained as state.
 #[derive(Default)]
@@ -175,6 +177,14 @@ impl Drop for MemoryCharge {
 }
 impl ResourceScheduler {
     pub fn new(nodes: Vec<(u64, WorkerResources)>) -> Result<Self, ProtocolError> {
+        Self::with_memory_wait(nodes, None)
+    }
+
+    /// Bound waits for fixed-node working memory on schedulers serving OLAP.
+    pub fn with_memory_wait(
+        nodes: Vec<(u64, WorkerResources)>,
+        memory_wait: Option<Duration>,
+    ) -> Result<Self, ProtocolError> {
         let mut members = BTreeMap::new();
         for (id, limits) in nodes {
             limits.validate().map_err(|_| resource())?;
@@ -201,6 +211,7 @@ impl ResourceScheduler {
         }
         Ok(Self {
             shared: Arc::new(Shared {
+                memory_wait,
                 state: Mutex::new(State {
                     closed: false,
                     nodes: members,
@@ -351,16 +362,14 @@ impl ResourceScheduler {
             }
             // A bounded operator may retain earlier output while requesting its next
             // input. Waiting for more memory then permits cycles between operators.
-            // Reject that growth, while a fresh request may still wait and age normally.
-            if !compute && let Some(node_id) = fixed_node {
-                // An available buffer cannot form a retained-memory cycle.
-                // Avoid scanning every queue/body owner on the common path.
-                if state.check_available_memory(node_id, bytes).is_err() {
-                    state.check_buffered_growth(request, node_id, bytes)?;
-                }
-            }
-            if buffered_growth {
-                state.check_available_memory(fixed_node.ok_or_else(resource)?, bytes)?;
+            // Return retryable overload for that growth so the caller can drop
+            // its retained buffers. Fresh requests can wait and age normally.
+            if !compute
+                && let Some(node_id) = fixed_node
+                && !state.has_available_memory(node_id, bytes, headroom)
+                && (buffered_growth || state.has_retained_output(request, node_id))
+            {
+                return Err(memory_busy());
             }
             let token = state.next;
             state.next = state.next.checked_add(1).ok_or_else(resource)?;
@@ -384,15 +393,11 @@ impl ResourceScheduler {
                 // is unchanged by dispatch. A granted waiter needs no owner scan.
                 let must_grant = buffered_growth
                     || (!compute
-                        && fixed_node.is_some_and(|node| {
-                            state.allocated.values().any(|a| {
-                                a.request == request && a.node == node && a.bytes > 0 && a.retained
-                            })
-                        }));
+                        && fixed_node.is_some_and(|node| state.has_retained_output(request, node)));
                 if must_grant {
                     state.pending.remove(&token);
                     state.forget_if_idle(request);
-                    return Err(resource());
+                    return Err(memory_busy());
                 }
             }
             token
@@ -402,7 +407,17 @@ impl ResourceScheduler {
             token,
             armed: true,
         };
-        let node = rx.await.map_err(|_| resource())?;
+        let grant = if !compute
+            && fixed_node.is_some()
+            && let Some(wait) = self.shared.memory_wait
+        {
+            nabedra_rt::time::timeout(wait, rx)
+                .await
+                .map_err(|_| memory_busy())?
+        } else {
+            rx.await
+        };
+        let node = grant.map_err(|_| resource())??;
         waiting.armed = false;
         Ok(Reservation {
             scheduler: self.clone(),
@@ -588,36 +603,19 @@ impl ResourceScheduler {
     }
 }
 impl State {
-    fn check_available_memory(&self, node: u64, bytes: u64) -> Result<(), ProtocolError> {
-        let node = self.nodes.get(&node).ok_or_else(resource)?;
-        if node
-            .bytes
-            .checked_add(node.retained)
-            .and_then(|used| used.checked_add(bytes))
-            .is_none_or(|used| used > node.limits.working_bytes())
-        {
-            return Err(ProtocolError::new(
-                ErrorCode::LimitExceeded,
-                "bounded operator cannot retain output while awaiting more memory",
-                Outcome::NotApplied,
-            ));
-        }
-        Ok(())
+    fn has_available_memory(&self, node: u64, bytes: u64, headroom: u64) -> bool {
+        self.nodes.get(&node).is_some_and(|node| {
+            node.bytes
+                .checked_add(node.retained)
+                .and_then(|used| used.checked_add(bytes))
+                .and_then(|used| used.checked_add(headroom))
+                .is_some_and(|used| used <= node.limits.working_bytes())
+        })
     }
-    fn check_buffered_growth(
-        &self,
-        request: u64,
-        node: u64,
-        bytes: u64,
-    ) -> Result<(), ProtocolError> {
-        if self
-            .allocated
+    fn has_retained_output(&self, request: u64, node: u64) -> bool {
+        self.allocated
             .values()
             .any(|a| a.request == request && a.node == node && a.bytes > 0 && a.retained)
-        {
-            self.check_available_memory(node, bytes)?;
-        }
-        Ok(())
     }
     fn release(&mut self, token: u64) {
         if let Some(grant) = self.allocated.remove(&token) {
@@ -677,29 +675,32 @@ impl State {
         let impossible: Vec<_> = self
             .pending
             .iter()
-            .filter(|(_, p)| {
+            .filter_map(|(&token, p)| {
+                let feasible = self.nodes.iter().any(|(&id, n)| {
+                    n.enabled
+                        && p.fixed_node.is_none_or(|wanted| wanted == id)
+                        && (p.headroom > 0 || p.bytes <= n.limits.task_memory_limit_bytes)
+                        && p.bytes
+                            .checked_add(p.headroom)
+                            .is_some_and(|total| total <= n.limits.working_bytes())
+                });
+                if !feasible {
+                    return Some((token, resource()));
+                }
                 let retained_cycle = !p.compute
                     && p.fixed_node.is_some_and(|node| {
                         usages
                             .get(&p.request)
                             .is_some_and(|usage| usage.retained_nodes.contains(&node))
-                            && self.check_available_memory(node, p.bytes).is_err()
+                            && !self.has_available_memory(node, p.bytes, p.headroom)
                     });
-                retained_cycle
-                    || !self.nodes.iter().any(|(&id, n)| {
-                        n.enabled
-                            && p.fixed_node.is_none_or(|wanted| wanted == id)
-                            && (p.headroom > 0 || p.bytes <= n.limits.task_memory_limit_bytes)
-                            && p.bytes
-                                .checked_add(p.headroom)
-                                .is_some_and(|total| total <= n.limits.working_bytes())
-                    })
+                retained_cycle.then(|| (token, memory_busy()))
             })
-            .map(|(&token, _)| token)
             .collect();
-        for token in impossible {
+        for (token, error) in impossible {
             if let Some(pending) = self.pending.remove(&token) {
                 self.forget_if_idle(pending.request);
+                let _ = pending.notify.send(Err(error));
             }
         }
     }
@@ -849,12 +850,20 @@ impl State {
                 retained: false,
             },
         );
-        if pending.notify.send(node).is_err() {
+        if pending.notify.send(Ok(node)).is_err() {
             self.release(token);
         }
         true
     }
 }
+fn memory_busy() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Overloaded,
+        "worker memory is temporarily unavailable",
+        Outcome::NotApplied,
+    )
+}
+
 fn resource() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::LimitExceeded,
@@ -1208,6 +1217,58 @@ mod tests {
         assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
     }
     #[tokio::test]
+    async fn m03_concurrent_small_queries_retry_retained_growth_when_memory_is_busy() {
+        let scheduler = ResourceScheduler::new(vec![(0, limits(20, 1000))]).unwrap();
+        // Each query retains 40 bytes and needs 120 for its next input. Twenty
+        // overlapping queries leave only 100 bytes of free working memory.
+        let mut retained = Vec::new();
+        for request in 0..20 {
+            retained.push(
+                scheduler
+                    .reserve(request, 1, 40)
+                    .await
+                    .unwrap()
+                    .into_memory(),
+            );
+        }
+        let error = match scheduler.reserve_memory(0, 0, 120).await {
+            Err(error) => error,
+            Ok(_) => panic!("retained output must prevent a blocking allocation"),
+        };
+        assert_eq!(error.code, ErrorCode::Overloaded);
+        assert_eq!(error.outcome, Outcome::NotApplied);
+
+        // A retry drops its prior retained bytes and can take a fresh grant.
+        drop(retained.remove(0));
+        let grant = scheduler.reserve(0, 1, 120).await.unwrap();
+        assert_eq!(scheduler.usage(), vec![(0, 1, 880)]);
+        drop((grant, retained));
+        assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn m03_memory_wait_times_out_as_overload_and_cancels_the_waiter() {
+        let timeout = Duration::from_secs(5);
+        let scheduler =
+            ResourceScheduler::with_memory_wait(vec![(0, limits(1, 1000))], Some(timeout)).unwrap();
+        let blocker = scheduler.reserve_memory(1, 0, 900).await.unwrap();
+        let start = nabedra_rt::time::now();
+        assert!(matches!(
+            scheduler.reserve_memory(2, 0, 20).await,
+            Err(error) if error.code == ErrorCode::Overloaded && error.outcome == Outcome::NotApplied
+        ));
+        assert!(nabedra_rt::time::now() >= start + timeout);
+        assert!(scheduler.shared.state.lock().unwrap().pending.is_empty());
+        assert!(matches!(
+            scheduler.reserve_memory(3, 0, 901).await,
+            Err(error) if error.code == ErrorCode::LimitExceeded
+        ));
+        drop(blocker);
+        drop(scheduler.reserve_memory(4, 0, 20).await.unwrap());
+        assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    }
+
+    #[tokio::test]
     async fn m03_waiters_registered_before_first_grant_cannot_form_a_cycle() {
         let scheduler = ResourceScheduler::new(vec![(0, limits(2, 1000))]).unwrap();
         let blocker = scheduler.reserve_memory(99, 0, 900).await.unwrap();
@@ -1225,7 +1286,10 @@ mod tests {
             .await
             .unwrap()
             .into_memory();
-        assert!(b.await.is_err());
+        assert!(matches!(
+            b.await,
+            Err(error) if error.code == ErrorCode::Overloaded
+        ));
         drop(a);
         assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
     }
