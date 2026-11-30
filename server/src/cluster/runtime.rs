@@ -660,7 +660,7 @@ impl Api {
         context: Option<crate::storage::context::RequestContext>,
         disconnected: impl Future + Send,
     ) -> Result<crate::request_queue::RequestRecord> {
-        protocol::parse_request(&bytes)?;
+        let mutation = protocol::parse_request(&bytes)?.operation.is_mutation();
         // A caller can withdraw while queued. Once admitted, keep the signed
         // submission independent of its socket so the worker can finish it.
         let _permit = tokio::select! {
@@ -668,16 +668,23 @@ impl Api {
             _ = disconnected => return Err(unavailable()),
             permit = self.queue_exchanges.acquire(true) => permit?,
         };
-        match self
+        let error = match self
             .queue_call(crate::node::queue_runtime::Command::Submit {
                 body: bytes,
                 context,
             })
-            .await?
+            .await
         {
-            crate::node::queue_runtime::Reply::Record { record } => Ok(record),
-            _ => Err(unknown()),
-        }
+            Ok(crate::node::queue_runtime::Reply::Record { record }) => return Ok(record),
+            Ok(_) => unknown(),
+            Err(error) => error,
+        };
+        // A missing read acknowledgement leaves no mutation to reconcile.
+        Err(if !mutation && error.outcome == protocol::Outcome::Unknown {
+            unavailable()
+        } else {
+            error
+        })
     }
     async fn lookup(
         &self,
@@ -1500,7 +1507,7 @@ mod queue_response_tests {
     #[tokio::test]
     async fn u02_q02_preadmission_overload_is_definite_on_api_and_worker() {
         use super::super::attachment::tests::{Fixture, candidate, store};
-        use std::sync::atomic::AtomicU16;
+        use std::sync::atomic::{AtomicU16, AtomicUsize};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1526,6 +1533,8 @@ mod queue_response_tests {
         let root_bytes = root.encode().unwrap();
         let peer_status = Arc::new(AtomicU16::new(429));
         let status = peer_status.clone();
+        let peer_requests = Arc::new(AtomicUsize::new(0));
+        let requests = peer_requests.clone();
         let peer = Router::new()
             .route(
                 "/v1/objects/owned/cluster/control.json",
@@ -1542,6 +1551,7 @@ mod queue_response_tests {
             .route(
                 "/internal/v1/queue",
                 post(move || {
+                    requests.fetch_add(1, Ordering::SeqCst);
                     let status = status.load(Ordering::SeqCst);
                     async move {
                         Response::builder()
@@ -1640,6 +1650,27 @@ mod queue_response_tests {
         )
         .await;
         peer_status.store(503, Ordering::SeqCst);
+        let lost_read = error(
+            operations(
+                State(api.clone()),
+                request(Body::from(read.clone()), read.len()),
+            )
+            .await,
+        )
+        .await;
+        let mut receipt_submit = request(Body::from(read.clone()), read.len());
+        *receipt_submit.uri_mut() = "/v1/requests".parse().unwrap();
+        let lost_receipt = error(submit_request(State(api.clone()), receipt_submit).await).await;
+        let rejected_read = (
+            503,
+            json!(id),
+            json!("storage_unavailable"),
+            json!("not_applied"),
+        );
+        assert_eq!(
+            (lost_read, lost_receipt),
+            (rejected_read.clone(), rejected_read)
+        );
         let lost_reply = error(
             operations(
                 State(api.clone()),
@@ -1661,6 +1692,7 @@ mod queue_response_tests {
         drop(lookups);
 
         let submits = api.queue_exchanges.submits.try_acquire_many(8).unwrap();
+        let requests_before = peer_requests.load(Ordering::SeqCst);
         let (client, disconnected) = oneshot::channel::<()>();
         let submitting = api.submit(read, None, disconnected);
         let mut submitting = std::pin::pin!(submitting);
@@ -1670,6 +1702,7 @@ mod queue_response_tests {
             panic!("disconnected submission acquired a permit");
         };
         assert_eq!(canceled.code, ErrorCode::StorageUnavailable);
+        assert_eq!(peer_requests.load(Ordering::SeqCst), requests_before);
         drop(submits);
 
         peer.abort();
