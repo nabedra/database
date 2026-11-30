@@ -21,10 +21,19 @@ from pathlib import Path
 if sys.argv[1:] == ['--version']:
     print('nabedra-db 0.1.1 olap')
     sys.exit(0)
-assert sys.argv[1:3] == ['api', '--config']
+assert sys.argv[1:3] in (['api', '--config'], ['doctor', '--config'])
 config = json.loads(Path(sys.argv[3]).read_text())
 auth = json.loads(Path(config['auth_file']).read_text())
 store = Path(os.environ['FIXTURE_STORE'])
+root = store / 'control.json'
+if sys.argv[1] == 'doctor':
+    # Like nabedra-db doctor: a read-only probe of the control object.
+    mode = os.environ.get('FIXTURE_DOCTOR')
+    if mode == 'fail':
+        sys.exit(1)
+    read = 'object_absent' if mode == 'absent' or not root.exists() else 'verified'
+    print(json.dumps(dict(ok=True, storage_read=read, storage_write='unverified')))
+    sys.exit(0)
 s = socket.socket(fileno=int(os.environ['NABEDRA_SUPERVISOR_FD']))
 def receive():
     h = s.recv(4)
@@ -39,11 +48,11 @@ identity = json.dumps(dict(cluster_id=config['cluster_id'], name=init['name'], a
                            storage=config['storage'], worker=config['worker']), sort_keys=True)
 with (store / 'launches.jsonl').open('a') as log:
     log.write(json.dumps(dict(cold_start='--cold-start' in sys.argv)) + '\\n')
-root = store / 'control.json'
 if not root.exists():
     root.write_text(identity)
 elif root.read_text() != identity:
-    send(dict(version=1, type='fatal', code='incompatible_cluster'))
+    # Today's server reports startup_failed here; incompatible_cluster is the intended code.
+    send(dict(version=1, type='fatal', code=os.environ.get('FIXTURE_REFUSAL', 'incompatible_cluster')))
     receive()
     sys.exit(1)
 r = dict(version=1, type='prepared', cluster_id=config['cluster_id'],
@@ -83,7 +92,11 @@ class FixedRestartTests(unittest.TestCase):
 
     def finished(self, cwd, *args, env=None):
         child = self.cli(cwd, *args, env=env)
-        out, err = child.communicate(timeout=15)
+        try:
+            out, err = child.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            out, err = child.communicate()
         return child.returncode, out.decode(), err.decode()
 
     def serve_until_launched(self, cwd, *args, env=None):
@@ -104,7 +117,7 @@ class FixedRestartTests(unittest.TestCase):
         err = self.serve_until_launched(app, *self.shortcut())
         config_path, auth_path = app / 'nabedra-database.json', app / 'nabedra-database.auth.json'
         self.assertIn('saved the database setup in ' + str(config_path), err)
-        self.assertIn('nabedra database serve --config ' + str(config_path), err)
+        self.assertIn('nabedra database serve --config ' + str(config_path) + ' --cold-start', err)
         self.assertNotIn(TOKEN, err)
         for path in (config_path, auth_path):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -127,18 +140,29 @@ class FixedRestartTests(unittest.TestCase):
         self.serve_until_launched(self.directory(), *self.shortcut())
         control = (self.store / 'control.json').read_bytes()
         other = self.directory('other')
+        launches = len(self.launches())
+        # The read-only doctor probe finds the control object before anything is written or launched.
         status, out, err = self.finished(other, *self.shortcut())
         self.assertEqual(status, 2, err)
-        self.assertIn(STORAGE + ' already holds a database that a new setup cannot open', err)
+        self.assertIn(STORAGE + ' already holds a database. Nothing was saved.', err)
         self.assertIn('nabedra database serve --config /path/to/nabedra-database.json', err)
+        self.assertEqual((list(other.iterdir()), len(self.launches())), ([], launches))
+        # If storage is created between the probe and the launch, the refused setup is removed.
+        status, out, err = self.finished(other, *self.shortcut(), env=dict(self.env, FIXTURE_DOCTOR='absent'))
+        self.assertEqual(status, 2, err)
+        self.assertIn(STORAGE + ' already holds a database that a new setup cannot open', err)
         self.assertEqual(list(other.iterdir()), [])
         self.assertEqual((self.store / 'control.json').read_bytes(), control)
+        # An unreadable store saves nothing and is a runtime failure.
+        status, out, err = self.finished(other, *self.shortcut(), env=dict(self.env, FIXTURE_DOCTOR='fail'))
+        self.assertEqual(status, 1, err)
+        self.assertIn('Cannot read ' + STORAGE + ' to check for an existing database', err)
+        self.assertEqual((list(other.iterdir()), len(self.launches())), ([], launches + 1))
         # Cold start never runs with a fresh identity.
-        launches = len(self.launches())
         status, out, err = self.finished(other, *self.shortcut('--cold-start'))
         self.assertEqual(status, 2, err)
         self.assertIn('--cold-start reopens an existing database', err)
-        self.assertEqual((list(other.iterdir()), len(self.launches())), ([], launches))
+        self.assertEqual((list(other.iterdir()), len(self.launches())), ([], launches + 1))
 
     def test_reuse_refuses_mismatched_settings(self):
         app = self.directory()
@@ -171,6 +195,10 @@ class FixedRestartTests(unittest.TestCase):
         status, out, err = self.finished(other, '--config', 'nabedra-database.json')
         self.assertEqual(status, 2, err)
         self.assertIn('The storage holds a database this setup cannot open', err)
+        status, out, err = self.finished(other, '--config', 'nabedra-database.json',
+                                         env=dict(self.env, FIXTURE_REFUSAL='startup_failed'))
+        self.assertEqual(status, 1, err)
+        self.assertIn('server failed to start (startup_failed). If the storage already holds a database', err)
 
     def test_tokens_follow_the_client_bearer_rule(self):
         punctuated = '!' * 43  # printable, accepted before, rejected by Database(token=...)

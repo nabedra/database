@@ -69,7 +69,7 @@ test("DR-11 fixed shortcut restarts reuse the saved identity", { timeout: 60_000
   const authPath = join(app, "nabedra-database.auth.json")
   const stderr = await launched(app, shortcut())
   assert.match(stderr, new RegExp("saved the database setup in " + configPath))
-  assert(stderr.includes("nabedra database serve --config " + configPath))
+  assert(stderr.includes("nabedra database serve --config " + configPath + " --cold-start"))
   assert(!stderr.includes(dataToken))
   for (const path of [configPath, authPath]) assert.equal((await stat(path)).mode & 0o777, 0o600)
   const config = JSON.parse(await readFile(configPath, "utf8"))
@@ -91,25 +91,41 @@ test("DR-11 a new setup over existing storage fails with the commands to run", {
   await launched(await directory(), shortcut())
   const control = await readFile(join(store, "control.json"))
   const other = await directory("other")
+  const count = (await launches()).length
+  // The read-only doctor probe finds the control object before anything is written or launched.
   let result = await finished(other, shortcut())
   assert.equal(result.code, 2, result.stderr)
-  assert(result.stderr.includes(storage + " already holds a database that a new setup cannot open"), result.stderr)
+  assert(result.stderr.includes(storage + " already holds a database. Nothing was saved."), result.stderr)
   assert(result.stderr.includes("nabedra database serve --config /path/to/nabedra-database.json"))
   assert.deepEqual(await readdir(other), [])
+  assert.equal((await launches()).length, count)
+  // If storage is created between the probe and the launch, the refused setup is removed.
+  result = await finished(other, shortcut(), { FIXTURE_DOCTOR: "absent" })
+  assert.equal(result.code, 2, result.stderr)
+  assert(result.stderr.includes(storage + " already holds a database that a new setup cannot open"), result.stderr)
+  assert.deepEqual(await readdir(other), [])
   assert.deepEqual(await readFile(join(store, "control.json")), control)
-  const count = (await launches()).length
+  // An unreadable store saves nothing and is a runtime failure.
+  result = await finished(other, shortcut(), { FIXTURE_DOCTOR: "fail" })
+  assert.equal(result.code, 1, result.stderr)
+  assert.match(result.stderr, /Cannot read s3:\/\/test-bucket\/fixed\/ to check for an existing database/)
+  assert.deepEqual(await readdir(other), [])
+  assert.equal((await launches()).length, count + 1)
   result = await finished(other, shortcut("--cold-start"))
   assert.equal(result.code, 2, result.stderr)
   assert.match(result.stderr, /--cold-start reopens an existing database/)
   assert.deepEqual(await readdir(other), [])
-  assert.equal((await launches()).length, count)
+  assert.equal((await launches()).length, count + 1)
 
-  // The recommended init + serve --config path reports the same refusal clearly.
+  // The recommended init + serve --config path reports the refusal clearly.
   await run(process.execPath, [cli, "database", "init", "--mode", "fixed", "--storage", storage,
     "--region", "eu-west-1", "--non-interactive"], { cwd: other })
   result = await finished(other, ["--config", "nabedra-database.json"])
   assert.equal(result.code, 2, result.stderr)
   assert.match(result.stderr, /The storage holds a database this setup cannot open/)
+  result = await finished(other, ["--config", "nabedra-database.json"], { FIXTURE_REFUSAL: "startup_failed" })
+  assert.equal(result.code, 1, result.stderr)
+  assert.match(result.stderr, /server failed to start \(startup_failed\)\. If the storage already holds a database/)
 })
 
 test("DR-11 reuse refuses mismatched storage, token and threads", { timeout: 60_000 }, async t => {

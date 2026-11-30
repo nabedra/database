@@ -9,7 +9,9 @@ from pathlib import Path
 import secrets
 import shlex
 import signal
+import subprocess
 import sys
+import tempfile
 
 from ._binary import (BINARY_FAILURE, CLI_VERSION, CONFIG_VERSION, PROTOCOL_VERSION,
                       binary_version, resolve_server_binary)
@@ -198,6 +200,33 @@ def _same_storage(configured, requested):
     return key(configured) == key(requested)
 
 
+class _StorageCheckError(SetupError):
+    """The storage could not be read before a first launch; a runtime failure."""
+    status = 1
+
+
+def _storage_has_database(binary, storage, auth, threads, uri):
+    """Ask the server's read-only doctor whether the storage already has a control object."""
+    state = None
+    with tempfile.TemporaryDirectory(prefix='nabedra-check-') as directory:
+        auth_path = Path(directory) / 'auth.json'
+        config_path = Path(directory) / 'config.json'
+        protected_write(auth_path, auth)
+        protected_write(config_path, validate(example('fixed', storage, auth_path, threads)))
+        try:
+            result = subprocess.run([binary, 'doctor', '--config', str(config_path), '--json'],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=60)
+            if result.returncode == 0:
+                state = json.loads(result.stdout.splitlines()[0])['storage_read']
+        except (subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError):
+            pass
+    if state in ('verified', 'object_absent'):
+        return state == 'verified'
+    raise _StorageCheckError('Cannot read ' + uri + ' to check for an existing database. Check the '
+                             'AWS credentials, region and bucket. Nothing was saved.')
+
+
 def _serve_fixed(args, binary):
     """Serve S3 storage directly, keeping its setup in the working directory.
 
@@ -221,12 +250,17 @@ def _serve_fixed(args, binary):
                              '/path/to/nabedra-database.json --cold-start')
         if not valid_token(token):
             raise SetupError('Set NABEDRA_TOKEN to the data token for the new database. ' + TOKEN_FORMAT)
+        auth = dict(admin_token=secrets.token_urlsafe(32), data_token=token,
+                    enrollment_token=secrets.token_urlsafe(32))
+        if _storage_has_database(binary, storage, auth, args.threads_per_worker or 4, args.storage):
+            raise SetupError(args.storage + ' already holds a database. Nothing was saved. Start it '
+                             'with the files from its first launch: nabedra database serve --config '
+                             '/path/to/nabedra-database.json (add --cold-start after a full stop)')
         config = validate(example('fixed', storage, auth_path, args.threads_per_worker or 4))
-        _write_setup(output, auth_path, config, dict(
-            admin_token=secrets.token_urlsafe(32), data_token=token,
-            enrollment_token=secrets.token_urlsafe(32)))
+        _write_setup(output, auth_path, config, auth)
         print('nabedra: saved the database setup in ' + str(output) + ' and ' + str(auth_path)
-              + '. Keep both files; the database opens only with them. Next time, run: ' + restart,
+              + '. Keep both files; the database opens only with them. After a stop, restart with: '
+              + restart + ' --cold-start',
               file=sys.stderr, flush=True)
     else:
         if not output.exists():
@@ -328,7 +362,7 @@ def main(argv=None):
         os.execv(binary, [binary, *command])
     except SetupError as error:
         print('nabedra: ' + str(error), file=sys.stderr)
-        return 2
+        return getattr(error, 'status', 2)
     except (ConfigError, ValueError, TypeError, KeyError, FileNotFoundError):
         print('nabedra: invalid configuration or arguments; see --help', file=sys.stderr)
         return 2

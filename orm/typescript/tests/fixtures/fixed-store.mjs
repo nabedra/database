@@ -12,6 +12,16 @@ if (args[0] === "--version") {
 const config = JSON.parse(readFileSync(args[2], "utf8"))
 const auth = JSON.parse(readFileSync(config.auth_file, "utf8"))
 const store = process.env.FIXTURE_STORE
+const root = join(store, "control.json")
+if (args[0] === "doctor") {
+  // Like nabedra-db doctor: a read-only probe of the control object.
+  appendFileSync(join(store, "doctor.jsonl"), "{}\n")
+  const mode = process.env.FIXTURE_DOCTOR
+  if (mode === "fail") process.exit(1)
+  const read = mode === "absent" || !existsSync(root) ? "object_absent" : "verified"
+  process.stdout.write(JSON.stringify({ ok: true, storage_read: read, storage_write: "unverified" }) + "\n")
+  process.exit(0)
+}
 const channel = new Socket({ fd: Number(process.env.NABEDRA_SUPERVISOR_FD), readable: true, writable: true })
 const messages = channel[Symbol.asyncIterator]()
 let buffer = Buffer.alloc(0)
@@ -39,10 +49,10 @@ const init = await receive()
 const identity = JSON.stringify([config.cluster_id, init.name, auth.admin_token, auth.data_token,
   auth.enrollment_token, config.storage, config.worker])
 appendFileSync(join(store, "launches.jsonl"), JSON.stringify({ cold_start: args.includes("--cold-start") }) + "\n")
-const root = join(store, "control.json")
 if (!existsSync(root)) writeFileSync(root, identity)
 else if (readFileSync(root, "utf8") !== identity) {
-  send({ version: 1, type: "fatal", code: "incompatible_cluster" })
+  // Today's server reports startup_failed here; incompatible_cluster is the intended code.
+  send({ version: 1, type: "fatal", code: process.env.FIXTURE_REFUSAL ?? "incompatible_cluster" })
   await receive()
   process.exit(1)
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { existsSync, mkdtempSync, realpathSync, rmSync, unlinkSync } from "node:fs"
@@ -21,6 +21,8 @@ import { validateIdentifier } from "./validation.js"
 const configName = "nabedra-database.json"
 const cliVersion = "0.2.2"
 const binaryFailure = "Cannot launch compatible nabedra-db. Set NABEDRA_SERVER_BINARY to an executable file path or put nabedra-db on PATH."
+const startupFailed = "nabedra: the server failed to start (startup_failed). If the storage already holds a "
+  + "database, use the config and auth file from its first launch, unchanged. After a full stop, add --cold-start."
 const tokenKeys = ["admin_token", "data_token", "enrollment_token"] as const
 const signaled = ["SIGINT", "SIGTERM"] as const
 const commandNames = ["init", "serve", "doctor", "worker", "cluster"] as const
@@ -223,6 +225,10 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
   } catch (error) {
     if (workerExit !== undefined) return workerExit
     if (error instanceof NabedraError && error.code === "incompatible_cluster") throw new IncompatibleCluster()
+    if (error instanceof NabedraError && error.code === "startup_failed") {
+      process.stderr.write(startupFailed + "\n")
+      return 1
+    }
     throw error
   } finally {
     stopping = true
@@ -253,6 +259,32 @@ function sameStorage(configured: unknown, requested: JsonObject): boolean {
   return isJsonObject(configured) && key(configured) === key(requested)
 }
 
+/** Asks the server's read-only doctor whether the storage already has a database control object. */
+function storageHasDatabase(binary: string, storage: JsonObject, credentials: Auth, threads: number, uri: string): boolean {
+  const directory = mkdtempSync(join(tmpdir(), "nabedra-check-"))
+  let state: unknown
+  try {
+    const authFile = join(directory, "auth.json")
+    const config = join(directory, "config.json")
+    protectedWrite(authFile, credentials)
+    protectedWrite(config, validate(example("fixed", storage, authFile, threads)))
+    const result = spawnSync(binary, ["doctor", "--config", config, "--json"],
+      { stdio: ["ignore", "pipe", "ignore"], timeout: 60_000, encoding: "utf8" })
+    if (result.status === 0) state = (JSON.parse(result.stdout.split("\n")[0]) as JsonObject).storage_read
+  } catch {
+    state = undefined
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+  if (state === "verified") return true
+  if (state === "object_absent") return false
+  throw new StorageCheckError(`Cannot read ${uri} to check for an existing database. Check the AWS `
+    + "credentials, region and bucket. Nothing was saved.")
+}
+
+/** The storage could not be read before a first launch; a runtime failure. */
+class StorageCheckError extends SetupError {}
+
 /**
  * Serves S3 storage directly and keeps its setup in the working directory.
  * The first launch writes the same files as `init`. Later launches reuse them,
@@ -278,11 +310,17 @@ async function serveFixed(storage: string, region: string | undefined, workers: 
     if (!validToken(dataToken)) {
       throw new SetupError("Set NABEDRA_TOKEN to the data token for the new database. " + tokenFormat)
     }
+    const credentials = { admin_token: randomBytes(32).toString("base64url"),
+      data_token: dataToken, enrollment_token: randomBytes(32).toString("base64url") }
+    if (storageHasDatabase(binary, settings, credentials, threads ?? 4, storage)) {
+      throw new SetupError(`${storage} already holds a database. Nothing was saved. Start it with the files `
+        + "from its first launch: nabedra database serve --config /path/to/nabedra-database.json "
+        + "(add --cold-start after a full stop)")
+    }
     config = validate(example("fixed", settings, authFile, threads ?? 4))
-    writeSetup(output, authFile, config, { admin_token: randomBytes(32).toString("base64url"),
-      data_token: dataToken, enrollment_token: randomBytes(32).toString("base64url") })
+    writeSetup(output, authFile, config, credentials)
     process.stderr.write(`nabedra: saved the database setup in ${output} and ${authFile}. Keep both files; `
-      + `the database opens only with them. Next time, run: ${restart}\n`)
+      + `the database opens only with them. After a stop, restart with: ${restart} --cold-start\n`)
   } else {
     if (!existsSync(output)) {
       throw new SetupError(`${authFile} exists without ${configName}. Restore ${configName} `
@@ -434,7 +472,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   } catch (error) {
     if (error instanceof SetupError) {
       process.stderr.write("nabedra: " + error.message + "\n")
-      return 2
+      return error instanceof StorageCheckError ? 1 : 2
     }
     if (error instanceof ConfigError || error instanceof ValidationError || error instanceof TypeError
       || (error as NodeJS.ErrnoException | null)?.code === "ENOENT") {

@@ -8,6 +8,7 @@ import selectors
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from uuid import uuid4
@@ -15,6 +16,10 @@ from uuid import uuid4
 from ._cli_config import ConfigError, IncompatibleCluster, protected_write, read_json
 from ._serve_process import _Owner, _Interrupted, _message, _STARTUP_SECONDS
 from .validation import validate_identifier
+
+STARTUP_FAILED = ('nabedra: the server failed to start (startup_failed). If the storage already holds a '
+                  'database, use the config and auth file from its first launch, unchanged. After a '
+                  'full stop, add --cold-start.')
 
 
 class _Children(_Owner):
@@ -127,6 +132,8 @@ def supervise(binary, config, count, *, cold_start=False, cluster_name='Nabedra'
             return -owner.signals[0]
         if getattr(failure, 'code', None) == 'incompatible_cluster':
             raise IncompatibleCluster()
+        if getattr(failure, 'code', None) == 'startup_failed':
+            print(STARTUP_FAILED, file=sys.stderr, flush=True)
         if owner.worker_failure is not None:
             return owner.worker_failure
         if owner.child and owner.child.returncode:
