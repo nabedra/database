@@ -3355,7 +3355,8 @@ mod join_tests {
         let rows = serde_json::to_value(rows).unwrap();
         let query = serde_json::json!({
             "table_id": id(51),
-            "query": {"select": null, "filter": null, "order_by": null, "limit": 20},
+            "query": {"select": null, "filter": null, "group_by": null, "aggregates": null,
+                "order_by": null, "limit": 20},
         });
         let get = serde_json::json!({"table_id": id(51), "key": 0});
         let count = serde_json::json!(100_000);
