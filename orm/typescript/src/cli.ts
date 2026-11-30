@@ -19,7 +19,7 @@ import { encodeJson, isJsonObject, type JsonObject } from "./transport.js"
 import { validateIdentifier } from "./validation.js"
 
 const configName = "nabedra-database.json"
-const cliVersion = "0.2.2"
+const cliVersion = "0.3.0"
 const binaryFailure = "Cannot launch compatible nabedra-db. Set NABEDRA_SERVER_BINARY to an executable file path or put nabedra-db on PATH."
 const startupFailed = "nabedra: the server failed to start (startup_failed). If the storage already holds a "
   + "database, use the config and auth file from its first launch, unchanged. After a full stop, add --cold-start."
@@ -339,7 +339,7 @@ function controlState(binary: string, configPath: string, uri: string): "verifie
 async function serveFixed(storage: string, region: string | undefined, workers: number,
   threads: number | undefined, name: string, coldStart: boolean): Promise<number> {
   const settings = s3Storage(storage, region)
-  const binary = resolveServerBinary({ check: true })
+  const binary = resolveServerBinary({ compatibleWith: cliVersion })
   const output = resolve(configName)
   const start = ["nabedra database serve --config", shellQuote(output),
     ...(name === "Nabedra" ? [] : ["--cluster-name", name])].join(" ")
@@ -415,11 +415,11 @@ async function start(values: Values): Promise<number> {
     validate(config)
   }
   auth(config)
-  return supervise(resolveServerBinary({ check: true }), config, workers, name, coldStart)
+  return supervise(resolveServerBinary({ compatibleWith: cliVersion }), config, workers, name, coldStart)
 }
 
 async function forward(args: string[]): Promise<number> {
-  const child = spawn(resolveServerBinary({ check: true }), args, { stdio: "inherit" })
+  const child = spawn(resolveServerBinary({ compatibleWith: cliVersion }), args, { stdio: "inherit" })
   const listeners = signaled.map(signal => {
     const handler = () => { child.kill(signal) }
     process.on(signal, handler)
@@ -460,7 +460,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     const json = group.json || global.json
     if (global.version || group.version) {
       if (commandArgument !== undefined) throw new ConfigError("Version does not accept a command")
-      const server = binaryVersion(resolveServerBinary())
+      const server = binaryVersion(resolveServerBinary(), cliVersion)
       const report = { cli: cliVersion, binary: server, config: 2, protocol: 1 }
       if (json) printJson(report)
       else process.stdout.write(`nabedra ${cliVersion} (binary ${server}, config 2, protocol 1)\n`)

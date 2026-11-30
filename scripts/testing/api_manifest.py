@@ -17,7 +17,7 @@ import tomllib
 import typing
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = ("", "cache", "client", "errors", "events", "events.sink",
+MODULES = ("", "agg", "cache", "client", "errors", "events", "events.sink",
            "expr", "query", "stream", "table", "validation")
 # The root also re-exports management and gateway APIs, outside this snapshot.
 ROOT_EXCLUSIONS = {
@@ -156,7 +156,10 @@ def python_symbols(source):
             for symbol in sorted(set(names) - (ROOT_EXCLUSIONS if not suffix else set())):
                 name, value = camel_case(symbol), getattr(module, symbol)
                 native = native_name(symbol, name)
-                if inspect.isclass(value) and value.__name__ == symbol:
+                if inspect.ismodule(value):
+                    # A submodule exported as a namespace, such as nabedra.agg.
+                    yield entry(module.__name__, name, "namespace", returns=value.__name__, **native)
+                elif inspect.isclass(value) and value.__name__ == symbol:
                     yield from python_class(module.__name__, symbol, value)
                 elif inspect.isfunction(value):
                     yield from python_signatures(module.__name__, name, "function", value, **native)

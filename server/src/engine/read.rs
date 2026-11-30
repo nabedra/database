@@ -1,6 +1,6 @@
 //! Fresh, unlocked reads of one captured immutable snapshot per operation.
 use super::partition::storage_failure;
-use super::{Engine, partition, query};
+use super::{AggregateRow, Engine, aggregate, partition, query};
 use crate::{
     protocol::{
         ErrorCode, KeyPayload, Operation, Outcome, ProtocolError, QueryPayload, Row,
@@ -52,6 +52,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             table,
             selected,
             |file| Some(file.clone()),
+            None,
             move |_, loaded| {
                 let row = loaded
                     .rows
@@ -75,6 +76,12 @@ impl<B: ObjectStore + 'static> Engine<B> {
 
     pub async fn collect(&self, payload: QueryPayload) -> Result<Vec<Row>, ProtocolError> {
         let (table, entry, payload) = self.read_query_context(payload).await?;
+        if payload.query.is_aggregate() {
+            return Err(failure(
+                ErrorCode::ValidationError,
+                "use collect_aggregates for aggregate rows",
+            ));
+        }
         let worker_table = table.clone();
         let worker_query = payload.query.clone();
         let parts = partition::map_prepared(
@@ -83,11 +90,13 @@ impl<B: ObjectStore + 'static> Engine<B> {
             table.clone(),
             partition::files(&entry),
             |file| Some(file.clone()),
+            None,
             move |_, loaded| {
                 let count = loaded.rows.len();
                 let payload = loaded.payload_bytes;
                 let rows = query::local_collect(&worker_table, &worker_query, loaded.rows);
-                let retained = snapshot_retained(&worker_table, &rows)?;
+                let output_table = query::retained_collect_table(&worker_table, &worker_query);
+                let retained = snapshot_retained(&output_table, &rows)?;
                 Ok(((count, payload, rows), retained))
             },
         )
@@ -130,8 +139,25 @@ impl<B: ObjectStore + 'static> Engine<B> {
         Ok(result)
     }
 
+    pub async fn collect_aggregates(
+        &self,
+        payload: QueryPayload,
+    ) -> Result<Vec<AggregateRow>, ProtocolError> {
+        let (table, entry, payload) = self.read_query_context(payload).await?;
+        if !payload.query.is_aggregate() {
+            return Err(failure(ErrorCode::ValidationError, "expected an aggregate query"));
+        }
+        self.reduce_aggregates(table, entry, payload.query, aggregate::reduce_collect)
+            .await
+    }
+
     pub async fn count(&self, payload: QueryPayload) -> Result<u64, ProtocolError> {
         let (table, entry, payload) = self.read_query_context(payload).await?;
+        if payload.query.is_aggregate() {
+            return self
+                .reduce_aggregates(table, entry, payload.query, aggregate::reduce_count)
+                .await;
+        }
         let query = payload.query.clone();
         let parts = partition::map_prepared(
             self.worker_pool(),
@@ -139,6 +165,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             table,
             partition::files(&entry),
             |file| Some(file.clone()),
+            None,
             move |_, loaded| {
                 Ok((
                     (
@@ -157,6 +184,62 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 .ok_or_else(|| failure(ErrorCode::LimitExceeded, "count exceeds limit"))
         })?;
         Ok(total.min(payload.query.limit.unwrap_or(u64::MAX)))
+    }
+
+    async fn reduce_aggregates<T: Send + 'static>(
+        &self,
+        table: TableDescriptor,
+        entry: CatalogEntry,
+        query: crate::protocol::Query,
+        reduce: fn(
+            &TableDescriptor,
+            &crate::protocol::Query,
+            Vec<aggregate::Groups>,
+            u64,
+        ) -> Result<T, ProtocolError>,
+    ) -> Result<T, ProtocolError> {
+        let pool = self.worker_pool();
+        let budget = pool.resources().task_memory_limit_bytes;
+        let worker_table = table.clone();
+        let worker_query = query.clone();
+        let parts = partition::map_prepared(
+            pool,
+            self.storage(),
+            table.clone(),
+            partition::files(&entry),
+            |file| Some(file.clone()),
+            Some(budget),
+            move |_, loaded| {
+                let count = loaded.rows.len();
+                let payload_bytes = loaded.payload_bytes;
+                let input = crate::snapshot::memory_shape(&worker_table, count, payload_bytes, 0)?;
+                let groups = aggregate::fold(
+                    &worker_table,
+                    &worker_query,
+                    loaded.rows,
+                    budget.saturating_sub(input),
+                )?;
+                let retained = groups.memory_bytes();
+                Ok(((count, payload_bytes, groups), retained))
+            },
+        )
+        .await?;
+        check_totals(parts.iter().map(|part| (part.value.0, part.value.1)))?;
+        if parts.is_empty() {
+            return reduce(&table, &query, Vec::new(), budget);
+        }
+        let (charges, groups) = parts
+            .into_iter()
+            .map(|part| (part.charge, part.value.2))
+            .unzip();
+        let (result, _charge) = pool
+            .submit_buffered(pool.request_id(), 1, charges, budget, move |_, _| {
+                reduce(&table, &query, groups, budget)
+            })
+            .await?
+            .receive()
+            .await?;
+        Ok(result)
     }
 
     /// Metadata only: never downloads or decodes referenced files.

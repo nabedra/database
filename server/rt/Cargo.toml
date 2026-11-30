@@ -1,12 +1,13 @@
 [package]
 name = "nabedra-rt"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.94.1"
 description = "Nabedra's runtime seam: clock, task spawning, ids and the filesystem, with a deterministic simulation mode"
 license = "MIT"
 repository = "https://github.com/nabedra/database"
-publish = ["crates-io"]
+readme.workspace = true
+publish = true
 
 [lib]
 name = "nabedra_rt"

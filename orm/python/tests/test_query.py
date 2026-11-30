@@ -29,6 +29,7 @@ class QueryTests(unittest.TestCase):
                 {"op": "ge", "column": "age", "value": 18},
                 {"op": "eq", "column": "active", "value": True},
             ]},
+            "group_by": None, "aggregates": None,
             "order_by": {"column": "age", "desc": True}, "limit": 100,
         }
         self.assertEqual(query._to_wire(), expected)
@@ -43,7 +44,7 @@ class QueryTests(unittest.TestCase):
                 setattr(obj, attr, value)
 
     def test_branching_replacement_and_where_combination(self):
-        defaults = dict.fromkeys(("select", "filter", "order_by", "limit"))
+        defaults = dict.fromkeys(("select", "filter", "group_by", "aggregates", "order_by", "limit"))
         self.assertEqual(self.query._to_wire(), defaults)
         first = self.query.where(col("age") > 10).select("id").order_by("id").limit(5)
         branch = first.where(col("age") < 30, active=True).select("age").order_by("age").limit(0)
@@ -70,7 +71,7 @@ class QueryTests(unittest.TestCase):
         invalid = [
             lambda: self.query.select(), lambda: self.query.select("id", "id"),
             lambda: self.query.select("missing"), lambda: self.query.select(1),
-            lambda: self.query.order_by("missing"), lambda: self.query.order_by("age", desc=1),
+            lambda: self.query.order_by("missing")._to_wire(), lambda: self.query.order_by("age", desc=1),
             lambda: self.query.limit(True), lambda: self.query.limit(-1), lambda: self.query.limit(1.0),
             lambda: self.query.where(col("missing") == 1), lambda: self.query.where(age=True),
             lambda: self.query.where(age=1.0), lambda: self.query.where(score=1),

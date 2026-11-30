@@ -519,23 +519,17 @@ impl LocalQueue {
                     .await
                     .map_err(|_| unavailable())?
                 {
-                    let value: serde_json::Value =
-                        serde_json::from_str(&d.response_body).map_err(|_| unavailable())?;
-                    return Ok(Receipt {
-                        run_id: run,
-                        request_id: id,
-                        state: if d.response_status == 200 {
+                    return Receipt::from_response(
+                        run,
+                        id,
+                        if d.response_status == 200 {
                             crate::request_queue::RequestState::Succeeded
                         } else {
                             crate::request_queue::RequestState::Failed
                         },
-                        result: value.get("data").filter(|v| !v.is_null()).cloned(),
-                        error: value
-                            .get("error")
-                            .map(|v| serde_json::from_value(v.clone()))
-                            .transpose()
-                            .map_err(|_| unavailable())?,
-                    });
+                        d.response_body.as_bytes(),
+                    )
+                    .map_err(|_| unavailable());
                 }
                 if run != current.run_id {
                     // A serve process that outlived a newer run's cold start
@@ -608,22 +602,17 @@ impl LocalQueue {
             }
         }
         self.changed.notify_waiters();
-        let value: serde_json::Value =
-            serde_json::from_str(&decision.response_body).map_err(|_| unavailable())?;
-        Ok(Receipt {
-            state: if decision.response_status == 200 {
+        Receipt::from_response(
+            receipt.run_id,
+            receipt.request_id,
+            if decision.response_status == 200 {
                 crate::request_queue::RequestState::Succeeded
             } else {
                 crate::request_queue::RequestState::Failed
             },
-            result: value.get("data").filter(|v| !v.is_null()).cloned(),
-            error: value
-                .get("error")
-                .map(|v| serde_json::from_value(v.clone()))
-                .transpose()
-                .map_err(|_| unavailable())?,
-            ..receipt
-        })
+            decision.response_body.as_bytes(),
+        )
+        .map_err(|_| unavailable())
     }
     pub(super) async fn wait<B: ObjectStore + 'static>(
         &self,

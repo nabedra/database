@@ -129,7 +129,7 @@ def ordinary_work(cluster, table, rows, rate, first_batch, stop):
             expected = rows[index]
         else:
             payload = {'table_id': table.id,
-                       'query': {'select': None, 'filter': None, 'order_by': None, 'limit': None}}
+                       'query': {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}}
             expected = len(rows)
         submitted = time.monotonic()
         identity = str(uuid.uuid4())

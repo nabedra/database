@@ -515,7 +515,7 @@ def run(binary):
             rows = [{'id': n, 'text': 'row-' + str(n) + 'x' * 160} for n in range(1000)]
             status, inserted = cluster.operation('table.insert_many', {'table_id': table, 'rows': rows})
             assert status == 200 and inserted['data'] == len(rows), inserted
-            query = {'table_id': table, 'query': {'select': None, 'filter': None, 'order_by': None, 'limit': None}}
+            query = {'table_id': table, 'query': {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}}
             # C05/C07: legacy operation_slots=1 does not serialize coordinator actors.
             large_a_id, large_b_id = str(uuid.uuid4()), str(uuid.uuid4())
             gate_a, gate_b = cluster.gate(large_a_id), cluster.gate(large_b_id)
@@ -765,7 +765,8 @@ def check_snapshot_overlap(binary):
             identity = str(uuid.uuid4())
             job = cluster.gate(identity)
             accepted = cluster.submit('query.collect', {'table_id': table, 'query': {
-                'select': None, 'filter': None, 'order_by': None, 'limit': None,
+                'select': None, 'filter': None, 'group_by': None, 'aggregates': None,
+                'order_by': None, 'limit': None,
             }}, identity)
             assert job.entered.wait(10)
 

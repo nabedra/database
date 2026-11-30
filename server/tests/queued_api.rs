@@ -528,6 +528,7 @@ async fn q06_collect_must_fit_the_same_receipt_budget_on_both_routes() {
     let query = |request_id| {
         json!({"request_id":request_id,"operation":"query.collect",
         "payload":{"table_id":table_id,"query":{"select":["payload"],"filter":null,
+                                               "group_by":null,"aggregates":null,
                                                "order_by":null,"limit":null}}})
     };
     let write = |operation, row, bytes| {

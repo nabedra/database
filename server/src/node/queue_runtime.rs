@@ -123,23 +123,17 @@ fn decision_receipt(
     request_id: Uuid,
     decision: &crate::storage::Decision,
 ) -> Result<Receipt> {
-    let value: serde_json::Value =
-        serde_json::from_str(&decision.response_body).map_err(|_| invalid())?;
-    Ok(Receipt {
+    Receipt::from_response(
         run_id,
         request_id,
-        state: if decision.response_status == 200 {
+        if decision.response_status == 200 {
             RequestState::Succeeded
         } else {
             RequestState::Failed
         },
-        result: value.get("data").filter(|v| !v.is_null()).cloned(),
-        error: value
-            .get("error")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|_| invalid())?,
-    })
+        decision.response_body.as_bytes(),
+    )
+    .map_err(|_| invalid())
 }
 fn reconcile_attempt_error(
     mutation: bool,
@@ -231,6 +225,7 @@ pub(crate) enum Reply {
     Record {
         record: RequestRecord,
     },
+    #[serde(skip_deserializing)]
     Receipt {
         receipt: Receipt,
     },
@@ -254,6 +249,33 @@ pub(crate) enum Reply {
     Error {
         error: crate::protocol::ProtocolError,
     },
+}
+impl Reply {
+    pub(crate) fn decode(bytes: &[u8], lookup: bool) -> Result<Self> {
+        if !lookup {
+            return serde_json::from_slice(bytes).map_err(|_| invalid());
+        }
+        #[derive(Deserialize)]
+        struct Tag {
+            kind: String,
+        }
+        let tag: Tag = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if tag.kind == "receipt" {
+            // An internally tagged enum buffers its fields through Serde
+            // content, which cannot retain the receipt's raw JSON result.
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct WireReceipt {
+                #[serde(rename = "kind")]
+                _kind: String,
+                receipt: Receipt,
+            }
+            let wire: WireReceipt = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+            Ok(Self::Receipt { receipt: wire.receipt })
+        } else {
+            serde_json::from_slice(bytes).map_err(|_| invalid())
+        }
+    }
 }
 pub(super) struct QueueRuntime {
     pub(super) streams: Arc<super::stream::Registry>,
@@ -1343,7 +1365,7 @@ impl Worker {
             },
         )
         .await?;
-        serde_json::from_slice(&bytes).map_err(|_| invalid())
+        Reply::decode(&bytes, matches!(command, Command::Lookup { .. }))
     }
     async fn refresh_queue(&self, root: &Control) -> Result<()> {
         let catalog = self
@@ -2180,24 +2202,8 @@ impl Worker {
                             .await
                             .map_err(|_| unavailable())?
                         {
-                            let value: serde_json::Value =
-                                serde_json::from_str(&d.response_body).map_err(|_| invalid())?;
                             return Ok(Reply::Receipt {
-                                receipt: Receipt {
-                                    run_id,
-                                    request_id,
-                                    state: if d.response_status == 200 {
-                                        RequestState::Succeeded
-                                    } else {
-                                        RequestState::Failed
-                                    },
-                                    result: value.get("data").filter(|v| !v.is_null()).cloned(),
-                                    error: value
-                                        .get("error")
-                                        .map(|v| serde_json::from_value(v.clone()))
-                                        .transpose()
-                                        .map_err(|_| invalid())?,
-                                },
+                                receipt: decision_receipt(run_id, request_id, &d)?,
                             });
                         }
                         if error == crate::request_queue::QueueError::Abandoned {
@@ -3190,7 +3196,7 @@ mod join_tests {
             match receipt.state {
                 RequestState::Succeeded => {
                     assert_eq!(
-                        receipt.result.as_ref().and_then(|v| v.as_str()),
+                        receipt.result.as_ref().and_then(|v| serde_json::from_str::<String>(v.get()).ok()).as_deref(),
                         Some(data.as_str())
                     );
                     succeeded += 1;
@@ -3325,7 +3331,7 @@ mod join_tests {
             let receipt = queue.lookup(id(50), key.clone(), 2).unwrap();
             assert_eq!(receipt.state, RequestState::Succeeded);
             assert_eq!(
-                receipt.result.as_ref().and_then(|v| v.as_str()),
+                receipt.result.as_ref().and_then(|v| serde_json::from_str::<String>(v.get()).ok()).as_deref(),
                 Some(data.as_str())
             );
         }
@@ -3349,7 +3355,8 @@ mod join_tests {
         let rows = serde_json::to_value(rows).unwrap();
         let query = serde_json::json!({
             "table_id": id(51),
-            "query": {"select": null, "filter": null, "order_by": null, "limit": 20},
+            "query": {"select": null, "filter": null, "group_by": null, "aggregates": null,
+                "order_by": null, "limit": 20},
         });
         let get = serde_json::json!({"table_id": id(51), "key": 0});
         let count = serde_json::json!(100_000);

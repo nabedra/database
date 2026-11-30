@@ -218,6 +218,7 @@ pub(super) async fn map_prepared<B, I, T, S, F>(
     table: TableDescriptor,
     inputs: Vec<(usize, I)>,
     select: S,
+    retained_limit: Option<u64>,
     work: F,
 ) -> Result<Vec<Buffered<T>>, ProtocolError>
 where
@@ -234,6 +235,7 @@ where
     let mut running = FuturesUnordered::new();
     let mut output = Vec::new();
     let mut error = None;
+    let mut retained = 0u64;
     loop {
         while error.is_none() && running.len() < pool.worker_count().get() {
             let Some((index, input)) = pending.next() else {
@@ -287,7 +289,19 @@ where
             break;
         };
         match result {
-            Ok(value) => output.push(value),
+            Ok(value) if error.is_none() => {
+                retained = retained.saturating_add(value.1.charge.bytes());
+                if retained_limit.is_some_and(|limit| retained > limit) {
+                    error = Some(ProtocolError::new(
+                        ErrorCode::LimitExceeded,
+                        "aggregate groups exceed task memory limit",
+                        Outcome::NotApplied,
+                    ));
+                } else {
+                    output.push(value);
+                }
+            }
+            Ok(_) => {}
             Err(e) => {
                 if error.is_none() {
                     error = Some(e)

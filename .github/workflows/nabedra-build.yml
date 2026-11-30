@@ -9,7 +9,7 @@
 # `revision` job resolves the list and writes it to the run summary:
 #   direct      D01-D12, ORM suites, library suite off, acceptance, one leg per mode; implies rep1, growth, o02
 #   acceptance  Linux OLTP acceptance in the default mode; implies growth, o02
-#   o02         O01 ORM parity and O02 engine identity with an OLAP server and the engine matrix, per mode (+ T02)
+#   o02         O01 ORM parity and O02 engine identity with an OLAP server and the engine matrix, per mode (+ T02), and OLAP aggregates through the Python ORM
 #   growth      O16 and O26 on the shared build, O21 and O28 on one opt-level-1 build, per mode
 #   rep1        REP1-REP5 process suites: scale, rollback, restart, replacement check, abandon, wipe, data trust
 #   rep4-mixed  builds the pre-execution worker and tests mixed-version enrollment
@@ -1698,6 +1698,11 @@ jobs:
             done
           done
           exit "$status"
+      - name: OLAP aggregates through the Python ORM (end to end and seeded differential)
+        if: ${{ !cancelled() }}
+        run: |
+          python scripts/acceptance_olap_aggregates.py --binary o02-inputs/nabedra-db-olap --queries 200 \
+            --evidence artifacts/olap-aggregates/results.json
       - if: always()
         uses: actions/upload-artifact@v4
         with:

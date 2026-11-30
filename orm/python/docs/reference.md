@@ -29,14 +29,13 @@ The Python package does not bundle the Rust server. To run a server locally,
 install the published crate separately with Cargo:
 
 ```sh
-cargo install nabedra-database --version 0.1.1 --locked
+cargo install nabedra-database --version 0.3.0 --locked
 nabedra-db --version
 ```
 
-The published Python 0.1.0 CLI expects the previous server executable name.
-To use `nabedra database serve` with `nabedra-db`, install the updated CLI
-from this checkout with the [repository installer](../../../scripts/install_nabedra.py).
-The Python ORM can connect to the renamed server without a CLI update.
+The CLI requires a `nabedra-db` binary with the same major and minor version.
+Use `nabedra database serve` to start the installed server, or connect the
+ORM to a running server.
 
 For development, run `python3.11 -m pip install -e ./orm/python` from the repository
 root instead of installing from PyPI.
@@ -75,7 +74,7 @@ tables = db.tables()  # handles sorted by name
 deleted = users.delete("bob")  # True; a second delete returns False
 ```
 
-`Database(url, token=None, *, mode="oltp", timeout=30.0, ca_file=None, database=None)` validates configuration
+`Database(url, token=None, *, mode="oltp", timeout=30.0, ca_file=None, database=None, read_retries=0)` validates configuration
 without sending a request. Supply an absolute HTTP or HTTPS base URL without
 embedded credentials, query or fragment. The client appends `/v1/operations` to
 its base path. If omitted, `token` comes from `NABEDRA_TOKEN`. Construction is
@@ -90,6 +89,19 @@ the same server API and execution engine. `DB` remains a convenience alias for
 An optional `database` selector accompanies operations and receipt polling.
 The application gateway treats it as untrusted input and authorizes access;
 the selector itself grants no storage permissions.
+
+`read_retries` (0 to 10, default 0) lets the client send a failed read again.
+It covers the ordinary read requests: table discovery (`db.table()`,
+`db.tables()`), `get`, and a query's `collect`, `count` and `explain`. It
+retries them only after `TransportError`, `OverloadedError` or `StorageError`.
+Each retry is a new request with a new request ID, after a random backoff that
+doubles up to 2 seconds. All attempts share one deadline, `timeout` seconds
+after the first one starts: each attempt's socket timeout is the time left,
+and when the deadline passes the client raises the last error. Writes are
+never sent twice. `submit()`, `receipt()`, `poll()` and `wait()` make their
+own exchanges without these retries, and streams keep their own retries,
+which resend the same stream request. With the default of 0, every failure
+reaches your code.
 
 HTTPS verifies certificates and hostnames using the system trust roots. For a
 private CA, supply an additional PEM CA file:
@@ -237,18 +249,20 @@ oldest = adults.order_by("age", desc=True).limit(5)
 
 Repeated `where(expr=None, **filters)` calls combine the existing predicate,
 the expression and keyword equalities with AND. `where()` with no arguments
-returns an equivalent query. Repeated `select`, `order_by` and `limit` calls
-replace their respective settings.
+returns an equivalent query. Repeated `select`, `group_by`, `aggregate`,
+`order_by` and `limit` calls replace their respective settings.
 
 | Query method | Result and behavior |
 | --- | --- |
 | `select(*columns)` | New query projecting nonempty, unique, existing columns. The key need not be selected. |
 | `where(expr=None, **filters)` | New query with additional AND conditions. |
-| `order_by(column, desc=False)` | New query ordering by one column; `desc` must be an exact `bool`. |
+| `order_by(column, desc=False)` | New query ordering by one column; `desc` must be an exact `bool`. An unknown column raises `ValidationError` at the terminal call. |
 | `limit(n)` | New query with a nonnegative exact `int` limit; `bool` is invalid. |
 | `collect()` | `list[Row]` containing exactly the selected columns, or all columns by default; `[]` for no matches. |
 | `count()` | Integer count of matching rows after the explicit limit. |
 | `explain()` | Textual plan using metadata only; no data scan or timing measurements. |
+
+`group_by` and `aggregate` are described in [Aggregates](#aggregates).
 
 Each terminal call sends a fresh request. `collect` and `count` observe a fresh
 committed snapshot each time; a query does not pin data across calls. The server
@@ -263,30 +277,135 @@ for an oversized result; use an explicit smaller limit or projection. `count()`
 returns a scalar and can count more than 10,000 matches. Pagination and streaming
 results are not available in v0.
 
+## Aggregates
+
+Aggregates compute dashboard numbers on the server, such as revenue by country,
+orders per status or the average basket, without collecting the rows. They run
+on the OLAP engine only. An OLTP server rejects an aggregate query with
+`ValidationError`.
+
+```python
+from nabedra import Database, agg, col
+
+db = Database(url="http://127.0.0.1:8000", mode="olap")
+orders = db.table("orders")
+
+top_markets = (
+    orders.where(col("amount") > 0.0)
+    .group_by("country", "status")
+    .aggregate(
+        revenue=agg.sum("amount"),
+        orders=agg.count(),
+        avg_amount=agg.avg("amount"),
+    )
+    .order_by("revenue", desc=True)
+    .limit(20)
+    .collect()
+)
+# [{"country": "ES", "status": "paid", "revenue": 1234.5, "orders": 10, "avg_amount": 123.45}, ...]
+
+totals = orders.aggregate(orders=agg.count(), revenue=agg.sum("amount")).collect()[0]
+```
+
+Import `agg` from `nabedra`. Each keyword of `aggregate()` names one output
+column. The functions build immutable `agg.Aggregate` values and make no
+requests:
+
+| Function | Column types | Result type | No matching rows, without `group_by` |
+| --- | --- | --- | --- |
+| `agg.count()` | none | `int` | `0` |
+| `agg.sum(column)` | `int`, `float` | the column's type | `0` or `0.0` |
+| `agg.avg(column)` | `int`, `float` | `float` | `None` |
+| `agg.min(column)` | `int`, `float`, `str` | the column's type | `None` |
+| `agg.max(column)` | `int`, `float`, `str` | the column's type | `None` |
+
+An `int` sum is exact. If a group's sum leaves the signed 64-bit range, the
+query fails with `LimitExceededError` ("sum exceeds int64"). An `int` average
+divides the exact sum by the row count and rounds once. A `float` sum or average
+that overflows to infinity fails with `LimitExceededError`. `bool` columns can
+be group columns but cannot be aggregated.
+
+| Query method | Result and behavior |
+| --- | --- |
+| `group_by(*columns)` | New query grouping by 1 to 16 unique, existing columns of any type. It needs `aggregate()`. |
+| `aggregate(**aggregates)` | New query with 1 to 64 named aggregates: per group with `group_by`, otherwise over all matching rows. |
+
+`Table.group_by()` and `Table.aggregate()` start a query the same way
+`Table.where()` does. Like the other builders, the two calls can come in any
+order, and a repeated call replaces the previous setting.
+
+- `where` filters rows before grouping. `limit` and `order_by` apply to groups.
+- Each result row is a `dict` with the group columns first, then the
+  aggregates, in the order you passed them.
+- Without `group_by`, the result is exactly one row, also when no row matches.
+  That row is the only place a value can be `None`: `avg`, `min` and `max` of
+  no rows. Grouped rows never hold `None`. The `AggregateRow` type alias,
+  `dict[str, Scalar | None]`, describes these rows.
+- Without `order_by`, groups come in ascending order of the group columns, in
+  `group_by` order. With `order_by`, ties break by that same ascending order,
+  also when `desc=True`. Strings compare by Unicode code point, so `"Z"` sorts
+  before `"a"` and `"é"` after `"z"`; `False` sorts before `True`.
+- Rows with equal group values form one group. `-0.0` and `0.0` are one group,
+  returned as `0.0`.
+- A float sum or average is reproducible for the same data and partition
+  layout. Another summation order can differ in the last bits.
+- `count()` returns the number of groups after `limit`. `explain()` shows the
+  aggregate step. `stream()` and `stream_snapshot()` raise `ValidationError` for
+  an aggregate query; use `collect()`.
+
+The collect limits apply to the aggregated result: at most 10,000 groups within
+an 8 MiB response. A query with more groups fails with `LimitExceededError`;
+add a smaller `limit` or group by fewer columns. The group table counts towards
+the request's memory budget on the server.
+
+The client checks the query before it sends it and raises `ValidationError`
+with a message that names the problem:
+
+| Mistake | When it is raised |
+| --- | --- |
+| Unknown column, duplicate group column, more than 16 group columns | `group_by()` |
+| No aggregate, more than 64, a value that isn't from `agg`, an invalid name | `aggregate()` |
+| `sum` or `avg` of a `str` or `bool` column, `min` or `max` of a `bool` column | `aggregate()` |
+| `group_by` without `aggregate`, `select` together with `aggregate` | `collect()`, `count()` or `explain()` |
+| An aggregate name that is also a group column | `collect()`, `count()` or `explain()` |
+| `order_by` naming a column that is neither a group column nor an aggregate name | `collect()`, `count()` or `explain()` |
+
+Checks that involve two builders wait for the terminal call, because builders
+can come in any order. The server repeats every check. It reports its own
+validation failures with the code `validation_error`, which the client raises
+as `ValidationError`.
+
+Joins, `HAVING`, expressions inside aggregates, distinct counts and time
+bucketing are not available. For a per-day chart, store the day in its own
+column, such as `"2026-12-01"`, and group by it.
+
 ## Errors and uncertain writes
 
 All client errors below derive from `NabedraError`, exported by `nabedra`.
 
 | Exception | Meaning |
 | --- | --- |
-| `ValidationError` | Invalid local input or server validation failure. |
+| `ValidationError` | Invalid local input or server validation failure (code `validation_error`). |
 | `AuthenticationError` | Credentials are missing locally or the server rejected authentication. |
 | `NotFoundError` | Table does not exist, including a stale table ID. |
 | `ConflictError` | Duplicate table/key or a server commit conflict. |
 | `LimitExceededError` | Local input or a valid server error exceeds a limit. |
 | `OverloadedError` | Server cannot accept more work. |
 | `StorageError` | Server storage failed with outcome `not_applied`. |
-| `TransportError` | Read-side network failure. |
+| `TransportError` | A read did not complete: its response was lost, the server could not finish it (HTTP 503 with code `outcome_unknown`), or a receipt wait timed out. A read changes nothing, so retry it. |
 | `ProtocolError` | Malformed or invalid read response, including an oversized response. |
-| `UnknownOutcomeError` | Mutation may have committed despite an unknown server outcome or a lost/invalid response. |
+| `UnknownOutcomeError` | A mutation may have committed despite an unknown server outcome or a lost/invalid response. Raised only for mutations. |
 | `NabedraError` | Other valid server error. |
 
 Errors expose `code`, `request_id`, `status_code` and `outcome`. Local errors may
 have no request ID or HTTP status. Server errors preserve their diagnostics;
 `outcome` can be `"not_applied"` or `"unknown"`, while some local/read failures
-have `None`. A request UUID identifies one logical queued operation. Submitting the same UUID
+have `None`. Only a mutation reports `"unknown"`: a read, a receipt poll or a
+stream that the server could not finish raises `TransportError` with code
+`outcome_unknown` and outcome `"not_applied"`, because reading changes nothing. A request UUID identifies one logical queued operation. Submitting the same UUID
 and exact body attaches to that request; a different body conflicts. The client
-does not automatically resubmit operations.
+does not automatically resubmit operations; with `read_retries`, it sends a
+failed read again as a new request, and never a write.
 
 After `UnknownOutcomeError`, keep the original identity. A request can still
 commit after its response disappears. Use its receipt or durable mutation
@@ -304,7 +423,8 @@ from nabedra import Database
 client = Database(url="http://127.0.0.1:8000", token="data-token", mode="olap")
 receipt = client.submit("query.count", {
     "table_id": table.id,
-    "query": {"select": None, "filter": None, "order_by": None, "limit": None},
+    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None,
+              "order_by": None, "limit": None},
 })
 print(receipt.run_id, receipt.request_id, receipt.state)
 terminal = receipt.wait(timeout=30)
@@ -317,8 +437,16 @@ receipt = client.receipt(receipt.run_id, receipt.request_id)
 
 `RequestReceipt` has `request_id`, `run_id`, `state`, `result`, `error`, and the
 `terminal` property. `poll()` returns a fresh receipt. `wait()` polls until a
-terminal state or its deadline. A wait timeout releases the client transport and
-does not cancel accepted work. To retry an uncertain submission, preserve the
+terminal state or until `timeout` seconds have passed, then raises
+`TransportError`. The timeout bounds the sleeps between polls and is each
+poll's socket inactivity budget, not the total time: a poll whose response
+keeps arriving can finish after the timeout, and `wait()` then returns that
+receipt. A failed poll (`TransportError`, `OverloadedError`, `StorageError`)
+ends the wait early. Neither cancels the accepted work. A `not_applied`
+outcome on a polling error describes that observation only; it says nothing
+about the original operation. To learn what happened to a mutation, poll or
+wait again with the same run and request ID. A terminal receipt's `error` is
+returned as the server reported it. To retry an uncertain submission, preserve the
 original UUID and operation payload and pass `request_id=` to `submit()`.
 
 Receipt states are `queued`, `running`, `committing`, `reconciling`, `succeeded`,

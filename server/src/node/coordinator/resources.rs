@@ -165,7 +165,7 @@ mod tests {
             "cluster_id":Uuid::from_u128(3),"operation_id":Uuid::from_u128(4),"job_id":Uuid::from_u128(5),"attempt_id":Uuid::from_u128(6),"request_digest":"a".repeat(64),
             "snapshot":{"catalog_revision":1,"catalog_commit_id":Uuid::from_u128(2),"catalog_etag":"token"},"ordinal":0,
             "table":{"id":table,"name":"items","schema":{"id":"int64","payload":"utf8"},"key":"id","format":"parquet"},
-            "task":{"kind":"collect","payload":{"file":file,"query":{"select":null,"filter":null,"order_by":null,"limit":null}}}})).unwrap()).unwrap()
+            "task":{"kind":"collect","payload":{"file":file,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}}})).unwrap()).unwrap()
     }
 
     /// The bench's one-thread worker: before the fix every partition read

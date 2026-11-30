@@ -1,21 +1,22 @@
 [package]
 name = "nabedra-oltp-types"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.94.1"
 description = "Shared OLTP metadata, identities and wire records"
 license = "MIT"
 repository = "https://github.com/nabedra/database"
-publish = ["crates-io"]
+readme.workspace = true
+publish = true
 
 [features]
 # Simulation-only protocol probes (the `sim_probe` module). No product build enables it.
 sim = ["dep:nabedra-rt", "nabedra-rt/sim"]
 
 [dependencies]
-nabedra-rt = { path = "../rt", version = "0.1.0", optional = true }
-nabedra-protocol = { path = "../protocol", version = "0.1.0" }
-nabedra-resources = { path = "../resources", version = "0.1.0" }
+nabedra-rt = { workspace = true, optional = true }
+nabedra-protocol = { workspace = true }
+nabedra-resources = { workspace = true }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha2 = "=0.11.1"

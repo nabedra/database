@@ -14,6 +14,7 @@ pub(super) type Reader = FrameReader<Box<dyn AsyncRead + Unpin + Send>>;
 pub(super) enum ReceiveKind {
     Control,
     Rows,
+    Aggregate,
     Prepared(u32),
 }
 pub(crate) struct AcceptedRequest {
@@ -121,9 +122,26 @@ pub(super) async fn drive_checked(
             ReceiveKind::Control
         }
     };
+    let commit = if matches!(kind, ReceiveKind::Aggregate) {
+        Command::CommitAggregateEof
+    } else {
+        Command::CommitEof
+    };
     match kind {
         ReceiveKind::Control => {}
-        ReceiveKind::Rows => payload(&mut reader, pool, slot, Command::CloseRows).await?,
+        ReceiveKind::Rows => {
+            payload(&mut reader, pool, slot, Command::CloseRows, Command::Append).await?
+        }
+        ReceiveKind::Aggregate => {
+            payload(
+                &mut reader,
+                pool,
+                slot,
+                Command::CloseAggregate,
+                Command::AppendAggregate,
+            )
+            .await?
+        }
         ReceiveKind::Prepared(count) => {
             for _ in 0..count {
                 let meta = slot
@@ -134,7 +152,7 @@ pub(super) async fn drive_checked(
                     return Err(OwnerError::Invalid);
                 }
                 run_command(pool, slot, Command::BeginPart(meta.payload)).await?;
-                payload(&mut reader, pool, slot, Command::ClosePart).await?;
+                payload(&mut reader, pool, slot, Command::ClosePart, Command::Append).await?;
             }
             run_command(pool, slot, Command::CompletePrepared).await?;
         }
@@ -142,7 +160,7 @@ pub(super) async fn drive_checked(
     if slot.next_frame(&mut reader).await?.is_some() {
         return Err(OwnerError::Invalid);
     }
-    let result = run_command(pool, slot, Command::CommitEof).await;
+    let result = run_command(pool, slot, commit).await;
     drop(retention);
     drop(reply_retention);
     result
@@ -152,12 +170,13 @@ async fn payload(
     pool: &WorkerPool,
     slot: &Arc<Slot>,
     close: Command,
+    append: fn(Vec<u8>) -> Command,
 ) -> Result<(), OwnerError> {
     loop {
         let frame = slot.next_frame(reader).await?.ok_or(OwnerError::Invalid)?;
         match frame.kind {
             FrameKind::Data => {
-                run_command(pool, slot, Command::Append(frame.payload)).await?;
+                run_command(pool, slot, append(frame.payload)).await?;
             }
             FrameKind::PayloadEnd => {
                 run_command(pool, slot, close).await?;
@@ -206,7 +225,10 @@ pub(super) async fn drive_send(
         .await?;
     match kind {
         ReceiveKind::Control => {}
-        ReceiveKind::Rows => send_payload(&mut writer, pool, slot).await?,
+        ReceiveKind::Rows => send_payload(&mut writer, pool, slot, || Command::ReadNext).await?,
+        ReceiveKind::Aggregate => {
+            send_payload(&mut writer, pool, slot, || Command::ReadAggregate).await?
+        }
         ReceiveKind::Prepared(count) => {
             for _ in 0..count {
                 let Reply::Bytes(meta) = run_command(pool, slot, Command::NextPart).await? else {
@@ -214,7 +236,7 @@ pub(super) async fn drive_send(
                 };
                 slot.output(writer.write_frame(FrameKind::PartMeta, &meta))
                     .await?;
-                send_payload(&mut writer, pool, slot).await?;
+                send_payload(&mut writer, pool, slot, || Command::ReadNext).await?;
             }
         }
     }
@@ -225,9 +247,10 @@ async fn send_payload(
     writer: &mut Writer,
     pool: &WorkerPool,
     slot: &Arc<Slot>,
+    next: fn() -> Command,
 ) -> Result<(), OwnerError> {
     loop {
-        let Reply::Bytes(bytes) = run_command(pool, slot, Command::ReadNext).await? else {
+        let Reply::Bytes(bytes) = run_command(pool, slot, next()).await? else {
             return Err(OwnerError::Invalid);
         };
         if bytes.is_empty() {

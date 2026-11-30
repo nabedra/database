@@ -145,7 +145,7 @@ async fn exercise_case(case: &str) {
     nabedra_rt::time::timeout(std::time::Duration::from_secs(30), gate.entered.notified())
         .await
         .unwrap();
-    let query:protocol::Query=serde_json::from_value(serde_json::json!({"select":null,"filter":{"column":"category","op":"eq","value":0},"order_by":{"column":"price","desc":true},"limit":10})).unwrap();
+    let query:protocol::Query=serde_json::from_value(serde_json::json!({"select":null,"filter":{"column":"category","op":"eq","value":0},"group_by":null,"aggregates":null,"order_by":{"column":"price","desc":true},"limit":10})).unwrap();
     let explain = super::tests::call(
         &app,
         "query.explain",

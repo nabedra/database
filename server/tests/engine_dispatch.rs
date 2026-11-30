@@ -76,7 +76,7 @@ async fn parsed_workflow_dispatches_all_thirteen_wire_shapes() {
         Value::Null
     );
     let empty_query =
-        json!({"table_id":id,"query":{"select":null,"filter":null,"order_by":null,"limit":null}});
+        json!({"table_id":id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}});
     assert_eq!(
         data(&engine, "query.collect", empty_query.clone()).await,
         json!([])
@@ -149,7 +149,7 @@ async fn parsed_workflow_dispatches_all_thirteen_wire_shapes() {
         json!(false)
     );
     let query =
-        json!({"table_id":id,"query":{"select":null,"filter":null,"order_by":null,"limit":null}});
+        json!({"table_id":id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}});
     assert_eq!(
         data(&engine, "query.collect", query.clone()).await,
         json!([{"id":1,"text":"updated"},{"id":2,"text":"two"}])

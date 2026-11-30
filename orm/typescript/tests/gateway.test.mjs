@@ -204,6 +204,31 @@ test("SL06 and U02 reject malformed bodies, spoofed identities, and oversize req
   assert.throws(() => new Gateway({ clusterUrl: "http://localhost", token: "private" }), TypeError)
 })
 
+test("the gateway checks the shape of aggregate queries", async () => {
+  const { operationPayload } = await import(new URL("../dist/gatewayProtocol.js", import.meta.url).href)
+  const tableId = "12345678-1234-4234-8234-123456789abc"
+  const query = {
+    select: null, filter: null, group_by: ["country", "paid"],
+    aggregates: [{ name: "orders", fn: "count", column: null }, { name: "revenue", fn: "sum", column: "amount" }],
+    order_by: { column: "revenue", desc: true }, limit: 20n,
+  }
+  operationPayload("query.collect", { table_id: tableId, query })
+  const many = Array.from({ length: 65 }, (_, index) => ({ name: `a${index}`, fn: "min", column: "x" }))
+  const changes = [
+    { group_by: [] }, { group_by: ["x", "x"] }, { group_by: Array.from({ length: 17 }, (_, index) => `k${index}`) },
+    { group_by: "x" }, { aggregates: [] }, { aggregates: many },
+    { aggregates: [{ name: "n", fn: "count", column: "x" }] }, { aggregates: [{ name: "n", fn: "sum", column: null }] },
+    { aggregates: [{ name: "n", fn: "median", column: "x" }] },
+    { aggregates: [{ name: "bad name", fn: "count", column: null }] }, { aggregates: [{ name: "n", fn: "count" }] },
+    { aggregates: [{ name: "n", fn: "count", column: null, extra: 1 }] },
+  ]
+  for (const change of changes) {
+    assert.throws(() => operationPayload("query.collect", { table_id: tableId, query: { ...query, ...change } }))
+  }
+  const { group_by: _, ...bare } = query
+  assert.throws(() => operationPayload("query.collect", { table_id: tableId, query: bare }))
+})
+
 test("GW03 bounds waiting middleware and retains capacity until its callback settles", async t => {
   const { gateway, received } = await fixture(t, response => send(response), { maxConcurrency: 1, middlewareTimeout: 0.05 })
   let entered

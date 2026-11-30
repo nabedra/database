@@ -276,7 +276,7 @@ def run(binary):
             status, value = call(api_door.url, "table.get", {"table_id": table, "key": 17}, auth["data_token"])
             assert status == 200 and value["data"] == rows[17], value
             query = {"table_id": table, "query": {"select": None, "filter": None,
-                                                  "order_by": None, "limit": None}}
+                                                  "group_by": None, "aggregates": None, "order_by": None, "limit": None}}
             status, value = call(api_door.url, "query.collect", query, auth["data_token"])
             assert status == 200 and value["data"] == rows, value
             status, value = call(api_door.url, "query.count", query, auth["data_token"])
@@ -348,7 +348,7 @@ def run(binary):
             assert replay == expected, (replay, expected)
             ordered = {"table_id": table, "query": {
                 "select": ["id"], "filter": {"op": "ge", "column": "id", "value": 110},
-                "order_by": {"column": "id", "desc": True}, "limit": 7}}
+                "group_by": None, "aggregates": None, "order_by": {"column": "id", "desc": True}, "limit": 7}}
             status, value = call(api_door.url, "query.collect", ordered, auth["data_token"])
             assert status == 200 and value["data"] == [{"id": n} for n in range(122, 115, -1)], value
             rows.append(lost_payload["row"])

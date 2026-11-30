@@ -1077,7 +1077,7 @@ def load_conservation(test_executable):
             output = db.create_table('writes', {'id': int, 'value': int}, key='id')
             rows = [dict(id=index, value=index * 2) for index in range(256)]
             assert source.insert_many(rows) == len(rows)
-            query = dict(select=None, filter=None, order_by=None, limit=None)
+            query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
             jobs = []
             for index in range(1000):
                 if index % 8 == 0:
@@ -1326,7 +1326,7 @@ def reservation_reply_loss(cluster, owner, table):
 
 
 def transient_receipt_observation(cluster, owner, table, *, exhaust=False):
-    query = dict(select=None, filter=None, order_by=None, limit=None)
+    query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
     request = operation('query.count', dict(table_id=table.id, query=query))
     request_id = request['request_id']
     gates(owner, [(request, 'observation-refused')])

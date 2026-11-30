@@ -13,6 +13,7 @@ import { promisify } from "node:util"
 // DR-11/DR-13: the fixed shortcut never creates a database and restarts safely.
 // The fixture's doctor sees only the control object, like nabedra-db doctor.
 const run = promisify(execFile)
+const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url))
 const storage = "s3://test-bucket/fixed/"
 const shortcut = (...extra) => ["serve", "--mode", "fixed", "--storage", storage, "--region", "eu-west-1", ...extra]
@@ -21,7 +22,9 @@ async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "nabedra-ts-fixed-"))
   t.after(() => rm(root, { force: true, recursive: true }))
   const binary = join(root, "nabedra-db")
-  const source = await readFile(new URL("./fixtures/fixed-store.mjs", import.meta.url))
+  // The CLI accepts only a server with its own major.minor; report the package version.
+  const source = Buffer.from((await readFile(new URL("./fixtures/fixed-store.mjs", import.meta.url), "utf8"))
+    .replace("nabedra-db 0.1.1 olap", `nabedra-db ${version} olap`))
   await writeFile(binary, Buffer.concat([Buffer.from("#!/usr/bin/env node\n"), source]), { mode: 0o700 })
   const store = join(root, "store")
   await mkdir(store)

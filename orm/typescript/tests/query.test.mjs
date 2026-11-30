@@ -121,12 +121,13 @@ assert users.drop() is None
   await base.explain()
   await branch.explain()
   assert.deepEqual(requests.splice(0).map(({ payload }) => payload.query), [
-    { select: null, filter: { op: "eq", column: "active", value: true }, order_by: null, limit: null },
+    { select: null, filter: { op: "eq", column: "active", value: true }, group_by: null, aggregates: null,
+      order_by: null, limit: null },
     { select: ["age"], filter: { op: "and", args: [
       { op: "eq", column: "active", value: true },
       { op: "ge", column: "age", value: 0n },
       { op: "eq", column: "id", value: "é" },
-    ] }, order_by: null, limit: null },
+    ] }, group_by: null, aggregates: null, order_by: null, limit: null },
   ])
   let deep = col("active").eq(true)
   for (let i = 0; i < 31; ++i) deep = deep.not()

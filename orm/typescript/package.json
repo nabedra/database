@@ -1,6 +1,6 @@
 {
   "name": "nabedra",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Asynchronous TypeScript client for Nabedra Database and Cache",
   "license": "MIT",
   "type": "module",
@@ -17,6 +17,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./agg": {
+      "types": "./dist/public/agg.d.ts",
+      "default": "./dist/public/agg.js"
     },
     "./aws": {
       "types": "./dist/aws.d.ts",

@@ -594,6 +594,7 @@ impl Api {
         let node = crate::node::queue_runtime::scheduler(root)?;
         let bytes = serde_json::to_vec(&command).map_err(|_| invalid())?;
         let submission = matches!(command, crate::node::queue_runtime::Command::Submit { .. });
+        let lookup = matches!(command, crate::node::queue_runtime::Command::Lookup { .. });
         let bytes =
             crate::node::queue_transport::exchange(&self.client, &self.signer, root, node, bytes)
                 .await
@@ -605,8 +606,8 @@ impl Api {
                         error
                     }
                 })?;
-        let reply = serde_json::from_slice(&bytes)
-            .map_err(|_| if submission { unknown() } else { invalid() })?;
+        let reply = crate::node::queue_runtime::Reply::decode(&bytes, lookup)
+            .map_err(|error| if submission { unknown() } else { error })?;
         match reply {
             crate::node::queue_runtime::Reply::Error { error } => Err(error),
             other => Ok(other),

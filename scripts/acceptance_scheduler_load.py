@@ -386,7 +386,7 @@ def setup(cluster, seed, many=True, row_count=None):
     rows = [dict(id=n, text=''.join(rng.choices('abcdefghijklmnopqrstuvwxyz0123456789', k=256))) for n in range(row_count if row_count is not None else 1200 if many else 8)]
     status, result = cluster.operation('table.insert_many', dict(table_id=table, rows=rows))
     assert status == 200 and result['data'] == len(rows), (status, result)
-    query = dict(table_id=table, query=dict(select=None, filter=None, order_by=None, limit=None))
+    query = dict(table_id=table, query=dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None))
     return table, rows, query, limits
 
 
@@ -668,7 +668,7 @@ def overflow(cluster, table, rows, kind):
             # pinned catalog. Wait for its actual job gate before the next
             # admission so overflow is the replica budget, not pin-start races.
             operation = 'query.count'
-            payload = dict(table_id=table, query=dict(select=None, order_by=None, limit=None,
+            payload = dict(table_id=table, query=dict(select=None, group_by=None, aggregates=None, order_by=None, limit=None,
                            filter=dict(op='eq', column='text', value='q' * 9000)))
             oracle = 0
         else:
@@ -811,7 +811,7 @@ def benchmark(cluster, observer, table, rows, requests_per_run=16, rates=(2, 8, 
     descriptor_status, descriptor = cluster.operation('table.describe', dict(name='items'))
     assert descriptor_status == 200, descriptor
     descriptor = descriptor['data']
-    query = dict(table_id=table, query=dict(select=None, filter=None, order_by=None, limit=None))
+    query = dict(table_id=table, query=dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None))
     repetitions = []
     result = dict(contract='B02 real HTTP/storage measurements; complement with resource/pool benchmark for exact scheduler metrics',
                   requests_per_run=requests_per_run, workload='25% collect, 25% count, 25% get, 25% describe', row_count=len(rows),

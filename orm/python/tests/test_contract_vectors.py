@@ -7,7 +7,7 @@ from threading import Thread
 import unittest
 from uuid import UUID
 
-from nabedra import Database, NabedraError, col
+from nabedra import Database, NabedraError, agg, col
 from nabedra.events import Events, EventsError
 
 
@@ -56,6 +56,16 @@ def run_olap(url, action, inputs):
             # Omitted optional arguments pin each ORM's runtime defaults on the wire.
             rows = table.where().select("id", "age").order_by("age").collect()
             return [{**row, "age": integer_text(row["age"])} for row in rows]
+        if action == "aggregate":
+            rows = (table.where(col("age") >= int(inputs["minimum_age"])).group_by("active")
+                    .aggregate(people=agg.count(), total_age=agg.sum("age"), mean_age=agg.avg("age"),
+                               first_id=agg.min("id"), oldest=agg.max("age"))
+                    .order_by("total_age", True).limit(inputs["limit"]).collect())
+            return [aggregate_result(row) for row in rows]
+        if action == "aggregate_empty":
+            rows = table.aggregate(people=agg.count(), total_age=agg.sum("age"), mean_age=agg.avg("age"),
+                                   first_id=agg.min("id")).collect()
+            return [aggregate_result(row) for row in rows]
         query = (table.where(col("age") >= int(inputs["minimum_age"]), active=True)
                  .select("id", "age").order_by("age", True).limit(inputs["limit"]))
         if action == "collect":
@@ -65,6 +75,11 @@ def run_olap(url, action, inputs):
         if action == "explain":
             return query.explain()
         raise AssertionError(f"Unknown OLAP operation {action}")
+
+
+def aggregate_result(row):
+    # Ints become decimal text so both ORMs compare int64 values exactly.
+    return {name: integer_text(value) if type(value) is int else value for name, value in row.items()}
 
 
 def event_result(event):

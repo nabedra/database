@@ -66,7 +66,7 @@ and gateway middleware.
 For direct native deployment, install the S3-enabled server from crates.io:
 
 ```sh
-cargo install nabedra-database --version 0.1.1 --locked
+cargo install nabedra-database --version 0.3.0 --locked
 nabedra-db --version
 ```
 
@@ -190,7 +190,7 @@ connection while work runs, submit an operation and retain its receipt:
 ```python
 receipt = db.submit("query.count", {
     "table_id": users.id,
-    "query": {"select": None, "filter": None, "order_by": None, "limit": None},
+    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None},
 })
 print(receipt.run_id, receipt.request_id)
 terminal = receipt.wait(timeout=30)

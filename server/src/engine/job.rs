@@ -1,6 +1,6 @@
 //! Execute exactly one coordinator-captured input on an admitted partition worker.
 use super::{
-    mutation,
+    aggregate, mutation,
     partition::{self, ReadFile},
     query,
 };
@@ -12,12 +12,14 @@ use crate::{
             Effect, FileInput, JobEnvelope, JobError, JobResult, ResultEnvelope, RowMutation, Task,
             encode_job,
         },
+        payload::aggregate::IO_BUFFER_BYTES,
     },
     partition_size::PartitionSize,
-    protocol::{ErrorCode, Key, Outcome, ProtocolError},
+    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError},
     snapshot,
     storage::{ObjectStore, PartitionFile, Storage},
 };
+use std::collections::BTreeMap;
 
 pub(crate) fn run_captured<B: ObjectStore>(
     runtime: &WorkerRuntime,
@@ -165,13 +167,45 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
                 .ok_or_else(limit)?;
         }
     }
-    snapshot::memory_shape(
+    let input = snapshot::memory_shape(
         &job.table,
         usize::try_from(count).map_err(|_| limit())?,
         usize::try_from(payload).map_err(|_| limit())?,
         usize::try_from(encoded).map_err(|_| limit())?,
-    )
-    .map(|n| n.max(4096))
+    )?;
+    let Some(query) = job.task.aggregate_query() else {
+        return Ok(input.max(4096));
+    };
+    let mut string_copies = BTreeMap::new();
+    for column in query.group_by.iter().flatten().chain(
+        query
+            .aggregates
+            .iter()
+            .flatten()
+            .filter_map(|spec| spec.column.as_ref()),
+    ) {
+        if job.table.schema[column] == ColumnType::Utf8 {
+            *string_copies.entry(column).or_insert(0u64) += 1;
+        }
+    }
+    // A group can retain each requested key and each string extreme. Even
+    // repeated aggregates on the same column can own separate strings.
+    let copies = string_copies.into_values().max().unwrap_or_default();
+    let groups = if query.group_by.is_some() {
+        count
+    } else {
+        count.min(1)
+    };
+    let group_bytes = aggregate::group_fixed_bytes(query)
+        .checked_mul(groups)
+        .and_then(|bytes| bytes.checked_add(payload.checked_mul(copies)?))
+        .ok_or_else(limit)?;
+    let decoded = snapshot::memory_shape(&job.table, count as usize, payload as usize, 0)?;
+    let fold = decoded
+        .max(IO_BUFFER_BYTES)
+        .checked_add(group_bytes)
+        .ok_or_else(limit)?;
+    Ok(input.max(fold))
 }
 
 /// What a captured job reserves on its worker. A read (get, collect, count)
@@ -179,7 +213,8 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
 /// its decoded input. Reserving the whole budget for every partition read let
 /// two small reads refuse each other on a small worker, although the
 /// coordinator's ledger, which charges the estimate, had placed both there.
-/// A mutation also encodes replacement partitions up to their target size,
+/// An aggregate's estimate includes the group table. A mutation also encodes
+/// replacement partitions up to their target size,
 /// and a legacy file has no byte counts: both reserve the whole budget.
 fn captured_reservation(job: &JobEnvelope, task_limit: u64) -> u64 {
     if matches!(job.task, Task::Prepare { .. })
@@ -275,6 +310,21 @@ fn run_loaded(
         loaded.map_or((Vec::new(), 0), |v| (v.rows, v.payload_bytes as u64));
     let source_rows = rows.len() as u64;
     output.check(job)?;
+    if let Some(query) = job.task.aggregate_query() {
+        let input =
+            snapshot::memory_shape(&job.table, rows.len(), source_payload_bytes as usize, 0)
+                .map_err(|e| failure(e.code))?;
+        let budget = crate::scheduling::task_memory_limit().unwrap_or(u64::MAX);
+        let group_budget = budget
+            .checked_sub(input.max(IO_BUFFER_BYTES))
+            .ok_or_else(|| failure(ErrorCode::LimitExceeded))?;
+        let groups =
+            aggregate::fold(&job.table, query, rows, group_budget).map_err(|e| JobError {
+                code: e.code,
+                message: e.message,
+            })?;
+        return output.accept_aggregate(job, source_rows, source_payload_bytes, groups);
+    }
     let (result, rows) = match &job.task {
         Task::Get { key, .. } => {
             let rows: Vec<_> = rows
@@ -292,6 +342,8 @@ fn run_loaded(
             )
         }
         Task::Collect { query: q, .. } => {
+            // Filtering and top-N use the full scanned rows. Transmit only
+            // the columns needed for final ordering and projection.
             let rows = query::local_collect(&job.table, q, rows);
             (
                 JobResult::Collect {
