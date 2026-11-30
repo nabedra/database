@@ -32,7 +32,13 @@ in seconds.
 
 The client never retries a write. When it can't authenticate or validate a
 write's response, it throws `UnknownOutcomeError`, which carries the request
-identity so you can find out what happened. To track accepted work yourself,
+identity so you can find out what happened. Reads never throw
+`UnknownOutcomeError`: a read whose response is lost, or that the server could
+not finish (HTTP 503 with code `outcome_unknown`), throws `TransportError`. A
+read changes nothing, so you can retry it. With `readRetries` (0 to 10, default
+0) the client resends a read that failed with `TransportError`,
+`OverloadedError` or `StorageError`, with a random backoff, until the
+`timeout` has passed; it never resends a write. To track accepted work yourself,
 use `submit` and `receipt` with the run and request ID.
 
 ## Aggregates

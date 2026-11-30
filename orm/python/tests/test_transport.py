@@ -93,8 +93,12 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual((error.code, error.status_code, error.outcome), (code, status, 'not_applied'))
                 self.assertEqual(error.request_id, self.seen[-1][3]['request_id'])
         self.set_reply(lambda r: {'request_id': r['request_id'], 'error': {'code': 'storage_unavailable', 'message': 'lost', 'outcome': 'unknown'}}, 503)
-        with self.assertRaises(errors.UnknownOutcomeError):
+        # Only a mutation has an unknown outcome; a read changed nothing.
+        with self.assertRaises(errors.StorageError) as caught:
             self.transport.request('table.get', {})
+        self.assertEqual(caught.exception.outcome, 'not_applied')
+        with self.assertRaises(errors.UnknownOutcomeError):
+            self.transport.request('table.insert', {})
 
     def test_invalid_responses_respect_mutation_boundary(self):
         cases = [(b'not json', 200, 'application/json'),

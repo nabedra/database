@@ -54,6 +54,8 @@ interface ConnectionOptions {
   timeout?: number
   caFile?: string | null
   database?: string | null
+  /** Resend a failed read up to this many times (0 to 10). Mutations are never resent. */
+  readRetries?: number
   /** Agent for exchanges that pass none. Default: a keep-alive agent; false opens one connection per call. */
   agent?: http.Agent | false
 }
@@ -97,6 +99,41 @@ export const errorMappings: ReadonlyMap<string, { status: number; type: typeof N
   ["storage_unavailable", { status: 503, type: StorageError }],
   ["outcome_unknown", { status: 503, type: UnknownOutcomeError }],
 ])
+const maxReadRetries = 10
+const retryBaseSeconds = 0.1
+const retryCapSeconds = 2
+
+/** Transient read failures that a fresh attempt can fix. Reads change nothing. */
+function retryableRead(error: unknown): boolean {
+  return error instanceof TransportError || error instanceof OverloadedError || error instanceof StorageError
+}
+
+/**
+ * Build the exception for a valid server error envelope. Only a mutation can have an unknown outcome. A read
+ * changes nothing, so a read the server could not finish (503 outcome_unknown) is a TransportError: the read did
+ * not complete and can be retried.
+ */
+export function serverError(
+  code: string, message: string, outcome: string,
+  { read, requestId, statusCode, types = errorMappings }: {
+    read: boolean
+    requestId?: string | null
+    statusCode: number
+    types?: ReadonlyMap<string, { status: number; type: typeof NabedraError }>
+  },
+): NabedraError {
+  if (outcome === "unknown") {
+    if (!read) return new UnknownOutcomeError(message, { code, outcome, requestId, statusCode })
+    outcome = "not_applied"
+    if (code === "outcome_unknown") {
+      return new TransportError(`Read did not complete; it changed nothing, so retry it (${message})`,
+        { code, outcome, requestId, statusCode })
+    }
+  }
+  const type = types.get(code)?.type ?? NabedraError
+  return new type(message, { code, outcome, requestId, statusCode })
+}
+
 const receiptStates: ReadonlySet<string> = new Set<ReceiptState>([
   "queued", "running", "committing", "reconciling", "succeeded", "failed", "abandoned",
 ])
@@ -362,6 +399,7 @@ function validateServerError(
   requestId: string,
   statusCode: number,
   failure: (message: string) => NabedraError,
+  read: boolean,
 ): never {
   if (statusCode < 400 || statusCode > 599
       || !hasFields(value, "request_id", "error")
@@ -375,8 +413,7 @@ function validateServerError(
       || (error.code === "outcome_unknown" && error.outcome !== "unknown")) {
     throw failure("Error code/status/outcome mismatch")
   }
-  const kind = error.outcome === "unknown" ? UnknownOutcomeError : (known?.type ?? NabedraError)
-  throw new kind(error.message, { code: error.code, outcome: error.outcome, requestId, statusCode })
+  throw serverError(error.code, error.message, error.outcome, { read, requestId, statusCode })
 }
 
 async function readBoundedResponse(response: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -406,6 +443,7 @@ export function exchangeMayHaveSent(error: unknown): boolean {
 
 export class Transport {
   readonly timeout: number
+  readonly #readRetries: number
   readonly #url: URL
   readonly #path: string
   readonly #token: string | null
@@ -428,8 +466,12 @@ export class Transport {
     if (token != null && (typeof token !== "string" || !/^[A-Za-z0-9._~+/\-]+=*(?![\s\S])/.test(token))) {
       throw new ValidationError("Token must be a nonempty safe bearer token")
     }
-    const { timeout = 30, caFile = null, database = null, agent } = options
+    const { timeout = 30, caFile = null, database = null, agent, readRetries = 0 } = options
     if (!validDuration(timeout)) throw new ValidationError("Timeout must be positive and finite")
+    if (!Number.isInteger(readRetries) || readRetries < 0 || readRetries > maxReadRetries) {
+      throw new ValidationError(`readRetries must be an integer from 0 to ${maxReadRetries}`)
+    }
+    this.#readRetries = readRetries
     if (caFile !== null) {
       if (typeof caFile !== "string" || !caFile || caFile.includes("\0")) {
         throw new ValidationError("CA file must be a nonempty path string")
@@ -627,7 +669,32 @@ export class Transport {
     }
   }
 
+  /**
+   * POST one operation. With readRetries, a read that fails with TransportError, OverloadedError or StorageError
+   * is sent again with a new request ID, after a jittered exponential backoff, while the attempts and the
+   * timeout allow. Mutations are never resent.
+   */
   async request<T = unknown>(
+    operation: string,
+    payload: JsonObject,
+    decode?: (data: unknown) => T,
+  ): Promise<T> {
+    if (mutations.has(operation) || this.#readRetries === 0) return this.#requestOnce(operation, payload, decode)
+    const deadline = performance.now() + this.timeout * 1000
+    for (let attempt = 0; ; ++attempt) {
+      try {
+        return await this.#requestOnce(operation, payload, decode)
+      } catch (error) {
+        const delayMs = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt) * 1000
+        if (!retryableRead(error) || attempt === this.#readRetries || performance.now() + delayMs >= deadline) {
+          throw error
+        }
+        await new Promise(resolve => setTimeout(resolve, delayMs))
+      }
+    }
+  }
+
+  async #requestOnce<T>(
     operation: string,
     payload: JsonObject,
     decode?: (data: unknown) => T,
@@ -646,7 +713,7 @@ export class Transport {
       const kind = mutation ? UnknownOutcomeError : ProtocolError
       return new kind(message, { requestId, statusCode: status })
     }
-    if (status !== 200) validateServerError(value, requestId, status, failure)
+    if (status !== 200) validateServerError(value, requestId, status, failure, !mutation)
     if (!hasFields(value, "request_id", "data") || value.request_id !== requestId) {
       throw failure("Invalid success envelope or request ID")
     }
@@ -671,7 +738,7 @@ export class Transport {
       const kind = mutation ? UnknownOutcomeError : ProtocolError
       return new kind(message, { requestId, statusCode: status })
     }
-    if (status !== 200 && status !== 202) validateServerError(value, requestId, status, failure)
+    if (status !== 200 && status !== 202) validateServerError(value, requestId, status, failure, !mutation)
     if (status !== 202 || !hasFields(value, "request_id", "run_id", "state")
         || value.request_id !== requestId || value.state !== "queued") {
       throw failure("Invalid acceptance receipt")
@@ -692,7 +759,7 @@ export class Transport {
       requestId, mutation: false, timeout: timeout === undefined ? undefined : Math.min(timeout, this.timeout),
     })
     const failure = (message: string): ProtocolError => new ProtocolError(message, { requestId, statusCode: status })
-    if (status !== 200 && status !== 202) validateServerError(value, requestId, status, failure)
+    if (status !== 200 && status !== 202) validateServerError(value, requestId, status, failure, true)
     if (status !== 200 || !hasFields(value, "request_id", "run_id", "state", "result", "error")
         || value.request_id !== requestId || value.run_id !== runId
         || typeof value.state !== "string" || !receiptStates.has(value.state)) {
