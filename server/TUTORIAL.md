@@ -200,12 +200,16 @@ batch; there is no transaction spanning multiple calls.
 ## 7 Restart and reopen the table
 
 Leave Python running in terminal 2. In terminal 1, press Ctrl+C and wait for the
-server to exit. It stops accepting work and drains admitted operations. Restart
-it in that same terminal, retaining the bucket, prefix, and token:
+server to exit. It stops accepting work and drains admitted operations. Once
+the server has exited, restart it in the same terminal with the original
+bucket, prefix, and token:
 
 ```sh
-server/target/debug/nabedra-db serve --workers 4 --partition_size '64 KB'
+server/target/debug/nabedra-db serve --workers 4 --partition_size '64 KB' --cold-start
 ```
+
+`--cold-start` opens the committed data with a fresh request queue and
+abandons any requests still outstanding from the previous run.
 
 Do not rerun the prefix generation command, since that would select a different
 database. Back in your existing Python session:
