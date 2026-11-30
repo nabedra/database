@@ -169,12 +169,19 @@ impl LocalQueue {
         // No await occurs while this short admission transition is serialized.
         let _submission = self.submissions.lock().unwrap();
         {
-            let state = self.state.lock().unwrap();
-            let q = state.as_ref().ok_or_else(unavailable)?;
+            let mut state = self.state.lock().unwrap();
+            let q = state.as_mut().ok_or_else(unavailable)?;
+            let active = self.active.lock().unwrap();
+            crate::node::queue_runtime::retire_expired(
+                q,
+                now(),
+                self.config.result_retention_ms,
+                |key| active.contains(&key.request_id),
+            );
             if q.record(id).is_some_and(|record| {
-                record.accepted
-                    && (record.state.terminal() || self.active.lock().unwrap().contains(&id))
+                record.accepted && (record.state.terminal() || active.contains(&id))
             }) {
+                drop(active);
                 drop(state);
                 return self
                     .state
@@ -548,10 +555,11 @@ impl LocalQueue {
         {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
-            if q.record(receipt.request_id).is_some_and(|record| {
-                record.state == crate::request_queue::RequestState::Reconciling
-                    && crate::node::http::digest(decision.request_body.as_bytes()) == record.digest
-            }) {
+            let record = q.record(receipt.request_id).ok_or_else(unavailable)?;
+            if crate::node::http::digest(decision.request_body.as_bytes()) != record.digest {
+                return Err(crate::request_queue::QueueError::Conflict.protocol());
+            }
+            if record.state == crate::request_queue::RequestState::Reconciling {
                 let record = q
                     .finish(
                         receipt.request_id,
@@ -891,6 +899,57 @@ mod tests {
             "an unknown mutation must not settle as terminal failed"
         );
         assert!(queue.active.lock().unwrap().is_empty());
+        threads.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn q05_local_receipt_refuses_decision_for_conflicting_body() {
+        let (engine, queue, fence, threads) = local_fixture("receipt-conflict/").await;
+        let id = nabedra_rt::ids::uuid_v4();
+        let body = |table_id| {
+            serde_json::to_vec(&serde_json::json!({
+                "request_id": id, "operation": "table.drop", "payload": {"table_id": table_id}
+            }))
+            .unwrap()
+        };
+        let original = body(nabedra_rt::ids::uuid_v4());
+        assert_eq!(
+            engine.execute_identified(original, fence, None).await.unwrap().status,
+            404
+        );
+        {
+            let mut state = queue.state.lock().unwrap();
+            let q = state.as_mut().unwrap();
+            let proposal = q.propose(body(nabedra_rt::ids::uuid_v4()), 0).unwrap();
+            q.acknowledge_version(id, proposal.version, queue.member)
+                .unwrap();
+            q.transition(id, crate::request_queue::RequestState::Reconciling)
+                .unwrap();
+        }
+        let receipt = queue.receipt(&engine, fence.run_id, id).await;
+        assert!(matches!(receipt, Err(error) if error.code == ErrorCode::Conflict));
+        threads.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn q01_local_admission_retires_an_expired_read() {
+        let (engine, queue, _fence, threads) = local_fixture("local-retirement/").await;
+        let id = nabedra_rt::ids::uuid_v4();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "request_id": id, "operation": "table.list", "payload": {}
+        }))
+        .unwrap();
+        let first = {
+            let mut state = queue.state.lock().unwrap();
+            let q = state.as_mut().unwrap();
+            let proposal = q.propose(body.clone(), 0).unwrap();
+            q.acknowledge_version(id, proposal.version, queue.member)
+                .unwrap();
+            let response = crate::api::response::encode_success(id, &serde_json::json!([]), false);
+            q.finish(id, response.status, response.body, 0).unwrap();
+            proposal.sequence
+        };
+        let record = queue.submit(engine.clone(), body).await.unwrap();
+        assert!(record.sequence > first);
+        assert_eq!(queue.wait(&engine, &record).await.unwrap().status, 200);
         threads.shutdown().await.unwrap();
     }
     #[tokio::test]

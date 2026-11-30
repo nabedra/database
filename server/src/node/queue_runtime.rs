@@ -430,16 +430,28 @@ impl QueueRuntime {
         Ok(applied)
     }
 
+    fn install_join_queue(&self, base: JoinBase, root: &Control, q: RequestQueue) -> Result<()> {
+        self.admit_join_reset(JoinReset::Queue, base, root, || {
+            let mut current = self.queue.lock().unwrap();
+            // A first enrollment can become Ready without another reset.
+            // A newer queue may have started after the last control read.
+            if current.as_ref().is_some_and(|installed| {
+                installed.scheduler_term() > q.scheduler_term()
+                    || installed.membership_revision() > base.revision
+            }) {
+                return Err(unavailable());
+            }
+            *current = Some(q);
+            Ok(())
+        })
+    }
+
     /// Drop the side state of a discarded, never-accepted proposal.
     fn forget_proposal(&self, key: &RequestKey) {
         self.retained_data.lock().unwrap().remove(key);
         self.first_seen.lock().unwrap().remove(key);
     }
 
-    /// Discard unaccepted proposals that no owner promoted within
-    /// `UNACCEPTED_TTL_MS`. Their submitter saw `outcome_unknown` or nothing;
-    /// a retry proposes them again. They would otherwise hold a pending slot
-    /// on this replica until a join accepted and ran them (SCHED-9).
     /// Retire terminal records whose results expired (see `retirable`). Every
     /// member applies the same rule to its own copy, so no extra message is
     /// needed and a replica's tombstones cannot fill its queue bytes either.
@@ -448,13 +460,16 @@ impl QueueRuntime {
         let Some(q) = lock.as_mut() else {
             return;
         };
-        let active = self.active.lock().unwrap().clone();
-        if retire_expired(q, &active, now_ms(), retention_ms) > 0 {
-            let mut first = self.first_seen.lock().unwrap();
-            first.retain(|key, _| q.record(key.clone()).is_some());
+        let active = self.active.lock().unwrap();
+        if retire_expired(q, now_ms(), retention_ms, |key| active.contains(key)) > 0 {
+            let present = |key: &RequestKey| q.record(key.clone()).is_some();
+            self.first_seen.lock().unwrap().retain(|key, _| present(key));
+            self.retries.lock().unwrap().retain(|key, _| present(key));
+            self.retained_data.lock().unwrap().retain(|key, _| present(key));
         }
     }
 
+    /// Discard proposals that were never promoted (SCHED-9).
     fn discard_stale_proposals(&self) {
         let cutoff = now_ms().saturating_sub(UNACCEPTED_TTL_MS);
         let mut lock = self.queue.lock().unwrap();
@@ -724,15 +739,15 @@ fn retirable(record: &RequestRecord, now_ms: u64, retention_ms: u64) -> bool {
 }
 
 /// Remove every retirable record except `active` ones. Returns how many.
-fn retire_expired(
+pub(crate) fn retire_expired(
     q: &mut RequestQueue,
-    active: &BTreeSet<RequestKey>,
     now_ms: u64,
     retention_ms: u64,
+    is_active: impl Fn(&RequestKey) -> bool,
 ) -> usize {
     let due = q
         .records()
-        .filter(|r| !active.contains(&r.identity()) && retirable(r, now_ms, retention_ms))
+        .filter(|r| retirable(r, now_ms, retention_ms) && !is_active(&r.identity()))
         .map(|r| (r.identity(), r.version))
         .collect::<Vec<_>>();
     due.into_iter()
@@ -1798,11 +1813,8 @@ impl Worker {
                 .map_err(|e| e.protocol())?;
                 q.install_snapshot(snapshot).map_err(|e| e.protocol())?;
                 let snapshot = q.snapshot();
-                self.queue
-                    .admit_join_reset(JoinReset::Queue, base, root, || {
-                        *self.queue.queue.lock().unwrap() = Some(q);
-                        Ok(())
-                    })?;
+                let current = self.root().await?;
+                self.queue.install_join_queue(base, &current, q)?;
                 Ok(Reply::Snapshot {
                     snapshot,
                     done: true,
@@ -2736,6 +2748,27 @@ mod join_tests {
     }
 
     #[test]
+    fn r03_delayed_bootstrap_cannot_clear_work_in_a_new_term() {
+        let runtime = QueueRuntime::new();
+        let authenticated = fixture_root(1);
+        let base = JoinBase::of(&authenticated);
+        let (old_copy, mut new_owner) = queues();
+        new_owner.takeover_in_place(2, 2, [id(11)].into()).unwrap();
+        let record = new_owner.propose(body(1), 0).unwrap();
+        new_owner.acknowledge(record.identity(), id(11)).unwrap();
+        runtime.install_fixture_queue(new_owner);
+
+        // The last holder disappeared during ingress. The recipient enrolled
+        // with no second reset and acknowledged work in the successor term.
+        assert!(
+            runtime
+                .install_join_queue(base, &authenticated, old_copy)
+                .is_err()
+        );
+        assert!(runtime.record(record.identity()).unwrap().accepted);
+    }
+
+    #[test]
     fn r01_r03_new_owner_merges_accepted_records_missing_from_its_own_copy() {
         // The old owner accepted r1 and r2 on both copies, then r3 and a
         // finished r1 reached only the peer: the new owner's copy lacks them,
@@ -3031,7 +3064,7 @@ mod join_tests {
             finish(&mut q, request + 1, true, 200, now);
             request += 2;
             now += 1_000;
-            retire_expired(&mut q, &BTreeSet::new(), now, limits.result_retention_ms);
+            retire_expired(&mut q, now, limits.result_retention_ms, |_| false);
         }
         assert!(
             q.records().count() <= 2,
@@ -3046,16 +3079,50 @@ mod join_tests {
         assert_eq!(
             retire_expired(
                 &mut q,
-                &BTreeSet::new(),
                 now + 1,
-                limits.result_retention_ms
+                limits.result_retention_ms,
+                |_| false,
             ),
             0
         );
         assert!(q.record(id(request)).is_some_and(|r| r.result_expired));
         // An active record is never retired under its runner.
         let active: BTreeSet<RequestKey> = [RequestKey::from(id(request))].into();
-        assert_eq!(retire_expired(&mut q, &active, u64::MAX, 1), 0);
+        assert_eq!(
+            retire_expired(&mut q, u64::MAX, 1, |key| active.contains(key)),
+            0
+        );
+    }
+
+    #[test]
+    fn q01_expired_failed_read_releases_its_retry_state() {
+        let runtime = QueueRuntime::new();
+        let (mut q, _) = queues();
+        let key = accept(&mut q, 1).identity();
+        let response = crate::api::response::encode_error(
+            Some(id(1)),
+            http::failure(crate::protocol::ErrorCode::Overloaded),
+        );
+        q.finish(key.clone(), response.status, response.body, 0)
+            .unwrap();
+        runtime.install_fixture_queue(q);
+        runtime
+            .retries
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (3, nabedra_rt::time::now()));
+        runtime.retire_expired_records(1);
+        assert!(
+            runtime
+                .queue
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .record(key.clone())
+                .is_none()
+        );
+        assert!(!runtime.retries.lock().unwrap().contains_key(&key));
     }
 
     /// SCHED-6 measurement: copying a queue of `n` records page by page.
