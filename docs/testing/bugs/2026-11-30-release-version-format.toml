@@ -1,0 +1,14 @@
+id = "RELEASE-version-format"
+title = "The version writer accepts SemVer forms that PyPI or the CLIs do not support"
+class = "other"
+module = "misc"
+guarantees = []
+scenarios = []
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "scripts/release/tests/test_version.py::VersionTests.test_set_rejects_versions_that_cannot_ship_together"
+seed = "unknown"
+why_not_caught = "Version rehearsals covered the stable and release-candidate paths only."
+invariant_added = "The version reader and writer accept the stable and release-candidate formats shared by Cargo, the Python builder, and the CLIs."
+fix_commits = ["$(git rev-parse 9c93d823)"]
+revert_patch_ok = true
