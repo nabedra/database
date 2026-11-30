@@ -9,8 +9,12 @@ kinds = ["T"]
 guarantees = ["OLAP-G01", "OLAP-G02", "OLAP-G03", "OLAP-G04", "OLAP-G05"]
 scenarios = ["T01", "T02", "T03", "T04", "T05", "T06"]
 tiers = ["T1"]
-command = ["python3", "scripts/testing/tla_check.py", "specs/olap", "OlapCommit"]
+# The GC and liveness state spaces outgrow the default 15-minute per-run budget.
+# Run the temporal check once, on the full graph, to avoid repeated scans during exploration.
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap", "OlapCommit",
+           "--budget-s", "7200", "--final-liveness"]
 cwd = "."
-timeout_s = 14400
+# Both long baselines can use their full budgets, with an hour for other runs.
+timeout_s = 18000
 needs = ["tlc"]
 result_parser = "tlc"

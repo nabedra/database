@@ -976,7 +976,7 @@ def run_mutant(rep: Report, spec_dir: Path, model: str, cfg: Path, out: Path, bu
 
 
 def design_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, budget: int,
-                 workers: str) -> dict:
+                 workers: str, *, final_liveness: bool = False) -> dict:
     facts: dict = {"mode": "exhaustive"}
     main_cfg = spec_dir / f"{name}.cfg"
     if not main_cfg.exists():
@@ -990,8 +990,9 @@ def design_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, 
     coverage: dict[str, int] = {}
     unparsed: list[str] = []
     distinct = depth = None
+    extra = ["-lncheck", "final"] if final_liveness else []
     for cfg in baselines:
-        res = run_baseline(rep, spec_dir, model, cfg, out, budget, workers, runs)
+        res = run_baseline(rep, spec_dir, model, cfg, out, budget, workers, runs, extra=extra)
         if cfg == main_cfg:
             distinct, depth = res.distinct, res.depth
         if res.complete and not res.violations and not res.errors:
@@ -1083,6 +1084,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--module")
     p.add_argument("--budget-s", type=int)
     p.add_argument("--workers")
+    p.add_argument("--final-liveness", action="store_true",
+                   help="T0/T1 only: check baseline liveness once, after state exploration")
     p.add_argument("--out", type=Path)
     p.add_argument("--simulate", action="store_true", help="T2 only: TLC simulation mode")
     p.add_argument("--seed", type=int, default=1)
@@ -1091,6 +1094,8 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if args.simulate and args.tier != "T2":
         p.error("--simulate applies only to --tier T2")
+    if args.final_liveness and args.tier == "T2":
+        p.error("--final-liveness applies only to --tier T0 or T1")
 
     rep = Report()
     spec_dir = args.spec_dir.resolve()
@@ -1119,7 +1124,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.tier == "T2":
             tla.update(large_check(rep, spec_dir, args.name, model, out, budget, workers, args))
         else:
-            tla.update(design_check(rep, spec_dir, args.name, model, out, budget, workers))
+            tla.update(design_check(rep, spec_dir, args.name, model, out, budget, workers,
+                                    final_liveness=args.final_liveness))
     except (tc.TlaError, OSError) as exc:
         rep.error("setup", str(exc))
         tla.setdefault("mode", "simulation" if args.simulate else "exhaustive")

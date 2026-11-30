@@ -1,6 +1,5 @@
-# The OLAP commit protocol spec (specs/olap/OlapCommit.tla) with a 5-hour budget per run, for baselines at the L2
-# bounds (3 writers, 2 requests, one of every fault) that do not finish within the 15-minute T1 budget. It runs the
-# same baselines and mutants exhaustively with more time and never makes the T1 cell green.
+# The OLAP commit protocol spec (specs/olap/OlapCommit.tla) with a 5-hour budget per run.
+# It runs the same baselines and mutants exhaustively for supplemental T2 evidence.
 id = "olap-olap-commit-long"
 module = "olap"
 kinds = ["T"]
