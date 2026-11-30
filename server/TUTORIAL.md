@@ -279,7 +279,9 @@ A singleton can exceed the configured soft file target but never the hard cap;
 an impossible file fails the whole mutation. Byte limits may be reached before
 row limits. Oversized results fail instead of truncating. Use an explicit limit or fewer selected columns for smaller
 results. Count returns a scalar and can count more than 10,000 matching rows.
-v0 has no pagination, streaming, SQL, joins, indexes, or schema migrations.
+Use [OLAP query streaming](../orm/python/docs/streaming.md) to read larger
+results in batches in primary-key order. The query API has no pagination,
+SQL, joins, indexes, or schema migrations.
 
 ## 9 Finish the tutorial
 

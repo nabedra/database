@@ -241,8 +241,9 @@ descending order. `limit(0).collect()` returns `[]` and `limit(0).count()` retur
 `collect()` may return at most 10,000 rows within an 8 MiB response. There is no
 implicit limit or automatic truncation. The server returns `LimitExceededError`
 for an oversized result; use an explicit smaller limit or projection. `count()`
-returns a scalar and can count more than 10,000 matches. Pagination and streaming
-results are not available in v0.
+returns a scalar and can count more than 10,000 matches. Use
+[OLAP query streaming](https://github.com/nabedra/database/blob/main/orm/python/docs/streaming.md)
+to read larger results in primary-key order.
 
 ## Errors and uncertain writes
 
