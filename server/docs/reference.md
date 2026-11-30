@@ -68,6 +68,10 @@ capacity. Worker listeners reserve separate connection classes for job data,
 16 submissions, 8 receipts, 8 ordinary replicas, 4 bootstrap transfers,
 8 control requests, and 24 unclassified header handshakes. Signed queue metadata
 binds the command to its connection class, which the decoded body must match.
+Synchronize API and worker host clocks with NTP or equivalent so any two hosts
+differ by at most two seconds. Signed queue and stream control requests expire
+30 seconds after signing on the sender's clock. Receivers allow two seconds of
+skew in either direction and retain used nonces through the expiration allowance.
 Bootstrap copies and small control replies have reserved memory independent of
 request staging and ordinary replica traffic. Startup announcements report these
 network bounds and the derived outgoing stream limit.
