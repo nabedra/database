@@ -66,6 +66,10 @@ impl ObjectKey {
     pub fn control() -> Self {
         Self("cluster/control.json".into())
     }
+    /// Immutable record of a supervised cluster creation, written before its catalog.
+    pub fn bootstrap() -> Self {
+        Self("cluster/bootstrap.json".into())
+    }
     pub fn heartbeat(incarnation: Uuid) -> Self {
         Self(format!("cluster/heartbeats/{incarnation}.json"))
     }
@@ -104,6 +108,9 @@ impl ObjectKey {
         }
         if path == "cluster/control.json" {
             return Ok(Self::control());
+        }
+        if path == "cluster/bootstrap.json" {
+            return Ok(Self::bootstrap());
         }
         if let Some(hash) = path
             .strip_prefix("decision-index/")

@@ -8,7 +8,8 @@ use super::{
     state::{Control, Provisioning},
     store::LoadedControl,
 };
-use crate::storage::{CatalogFence, ObjectStore, Storage, StorageError};
+use crate::storage::{CatalogFence, ObjectKey, ObjectStore, Storage, StorageError, WriteCondition};
+use nabedra_rt::time::timeout_at;
 
 /// Keeps the exact observed base/token and actual local client/material alive.
 /// This value grants no readiness, controller or callback authority.
@@ -87,13 +88,102 @@ pub(crate) fn check_attach(
     Ok(AttachedConfig { loaded, local })
 }
 
-/// Startup over a storage prefix. Both roots are read first, and nothing is
-/// written until the stored control root matches this identity, or until the
-/// catalog and the control root are both definitely absent. A catalog without
-/// a control root is an existing standalone database: it is refused, never
-/// adopted. A cold start fences only later, after this check passed. Returns
-/// the attachment and whether this call created the catalog.
+/// Immutable record of one supervised cluster creation. It is created before
+/// the catalog and names the cluster and the exact catalog fence it proposes,
+/// so an interrupted creation can resume, while a catalog that any other
+/// server created (a native database, or a concurrent create winner) cannot
+/// match it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bootstrap {
+    version: u64,
+    cluster_id: uuid::Uuid,
+    fence: CatalogFence,
+}
+const MAX_BOOTSTRAP_BYTES: usize = 4096;
+
+fn optional<T>(result: Result<T, StorageError>) -> Result<Option<T>, StartupError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(StorageError::NotFound) => Ok(None),
+        Err(error) => Err(control_result(Err(error)).unwrap_err()),
+    }
+}
+async fn load_bootstrap<B: ObjectStore>(
+    storage: &Storage<B>,
+) -> Result<Option<Bootstrap>, StartupError> {
+    let Some(object) = optional(
+        storage
+            .read(&ObjectKey::bootstrap(), MAX_BOOTSTRAP_BYTES)
+            .await,
+    )?
+    else {
+        return Ok(None);
+    };
+    let record: Bootstrap =
+        serde_json::from_slice(&object.bytes).map_err(|_| StartupError::IncompatibleCluster)?;
+    if record.version != 1 || record.fence.validate().is_err() {
+        return Err(StartupError::IncompatibleCluster);
+    }
+    Ok(Some(record))
+}
+/// One conditional Create; a conflict or lost reply is settled by one read.
+async fn create_bootstrap<B: ObjectStore>(
+    storage: &Storage<B>,
+    record: Bootstrap,
+) -> Result<Bootstrap, StartupError> {
+    let bytes = serde_json::to_vec(&record).map_err(|_| StartupError::InvalidConfig)?;
+    match storage
+        .put(&ObjectKey::bootstrap(), bytes, WriteCondition::Create)
+        .await
+    {
+        Ok(_) => Ok(record),
+        Err(StorageError::Conflict | StorageError::Ambiguous) => load_bootstrap(storage)
+            .await?
+            .ok_or(StartupError::StorageUnavailable),
+        Err(error) => Err(control_result(Err(error)).unwrap_err()),
+    }
+}
+
+/// Startup over a storage prefix, bounded by `deadline`. The roots are read
+/// first, and nothing is written until the stored control root matches this
+/// identity, or until the prefix provably holds no database:
+///
+/// 1. `cluster/bootstrap.json` (cluster ID and proposed catalog fence),
+/// 2. the catalog with exactly that fence,
+/// 3. the control root, then the identity check.
+///
+/// Each step is one conditional Create. A failure or crash between steps
+/// leaves a state that the same identity resumes, and that any other identity
+/// is refused on without a write. A catalog without a control root and without
+/// a matching bootstrap record is an existing (standalone) database: it is
+/// refused, never adopted. A cold start fences only later, after this check.
+/// Returns the attachment and whether this cluster is still in its creation.
 pub(crate) async fn attach_storage<B: ObjectStore>(
+    storage: &Storage<B>,
+    initial: &Control,
+    fence: CatalogFence,
+    deadline: tokio::time::Instant,
+    local: ApiReady,
+    expected_name: &str,
+    expected_provisioning: Provisioning,
+) -> Result<(AttachedConfig, bool), StartupError> {
+    timeout_at(
+        deadline,
+        attach_inner(
+            storage,
+            initial,
+            fence,
+            deadline,
+            local,
+            expected_name,
+            expected_provisioning,
+        ),
+    )
+    .await
+    .unwrap_or(Err(StartupError::StorageUnavailable))
+}
+async fn attach_inner<B: ObjectStore>(
     storage: &Storage<B>,
     initial: &Control,
     fence: CatalogFence,
@@ -106,71 +196,85 @@ pub(crate) async fn attach_storage<B: ObjectStore>(
         eprintln!("nabedra-db: {message}");
         StartupError::IncompatibleCluster
     };
-    let catalog = match storage.load_cluster_catalog().await {
-        Ok(loaded) if loaded.catalog().owner_cluster.is_some() => {
+    let catalog = optional(storage.load_cluster_catalog().await)?;
+    if catalog
+        .as_ref()
+        .is_some_and(|c| c.catalog().owner_cluster.is_some())
+    {
+        return Err(refused(
+            "the storage prefix holds a catalog owned by another cluster",
+        ));
+    }
+    if let Some(control) = optional(storage.load_control(deadline).await)? {
+        let attached = check_attach(control, local, expected_name, expected_provisioning)
+            .inspect_err(|_| {
+                eprintln!(
+                    "nabedra-db: the storage prefix holds a different cluster; use the \
+                     config and auth files from its first launch, unchanged"
+                );
+            })?;
+        // Creation writes the catalog before the control root, so a control
+        // root without a catalog means the catalog was lost: never recreate it.
+        if catalog.is_none() {
             return Err(refused(
-                "the storage prefix holds a catalog owned by another cluster",
+                "the cluster control root exists but catalog.json is missing; restore the \
+                 catalog instead of starting an empty database",
             ));
         }
-        Ok(loaded) => Some(loaded),
-        Err(StorageError::NotFound) => None,
-        Err(error) => return Err(control_result(Err(error)).unwrap_err()),
-    };
-    let control = match storage.load_control(deadline).await {
-        Ok(loaded) => Some(loaded),
-        Err(StorageError::NotFound) => None,
-        Err(error) => return Err(control_result(Err(error)).unwrap_err()),
-    };
-    let created = |loaded: crate::storage::LoadedClusterCatalog| {
-        if loaded.catalog().fence == Some(fence) {
-            Ok(true)
-        } else {
-            Err(refused(
-                "another server created a database in this storage prefix during startup",
-            ))
+        return Ok((attached, false));
+    }
+    let cluster_id = initial.cluster_id;
+    let record = match load_bootstrap(storage).await? {
+        Some(record) => record,
+        None if catalog.is_some() => {
+            return Err(refused(
+                "the storage prefix holds an existing database without a cluster control \
+                 root (a standalone database); open it with `nabedra-db serve`, or choose \
+                 an empty storage prefix",
+            ));
+        }
+        None => {
+            create_bootstrap(
+                storage,
+                Bootstrap {
+                    version: 1,
+                    cluster_id,
+                    fence,
+                },
+            )
+            .await?
         }
     };
-    let create_catalog = || async {
-        match storage
-            .initialize_fenced_cluster_catalog(fence, false)
+    if record.cluster_id != cluster_id {
+        return Err(refused(
+            "the storage prefix holds an unfinished creation of a different cluster; \
+             start it with that cluster's config and auth files to finish it",
+        ));
+    }
+    let created = match catalog {
+        Some(catalog) => catalog,
+        None => match storage
+            .initialize_fenced_cluster_catalog(record.fence, false)
             .await
         {
-            Ok(loaded) => created(loaded),
-            Err(StorageError::Conflict) => Err(refused(
-                "another server created a database in this storage prefix during startup",
-            )),
-            Err(error) => Err(control_result(Err(error)).unwrap_err()),
-        }
+            Ok(loaded) => loaded,
+            Err(StorageError::Conflict) => storage
+                .load_cluster_catalog()
+                .await
+                .map_err(|error| control_result(Err(error)).unwrap_err())?,
+            Err(error) => return Err(control_result(Err(error)).unwrap_err()),
+        },
     };
-    match (control, catalog) {
-        (Some(control), catalog) => {
-            let attached = check_attach(control, local, expected_name, expected_provisioning)
-                .inspect_err(|_| {
-                    eprintln!(
-                        "nabedra-db: the storage prefix holds a different cluster; use the \
-                         config and auth files from its first launch, unchanged"
-                    );
-                })?;
-            let new = match catalog {
-                Some(_) => false,
-                None => create_catalog().await?,
-            };
-            Ok((attached, new))
-        }
-        (None, Some(_)) => Err(refused(
-            "the storage prefix holds an existing database without a cluster control \
-             root (a standalone database); open it with `nabedra-db serve`, or choose an \
-             empty storage prefix",
-        )),
-        (None, None) => {
-            let new = create_catalog().await?;
-            let loaded = control_result(storage.initialize_control(initial, deadline).await)?;
-            Ok((
-                check_attach(loaded, local, expected_name, expected_provisioning)?,
-                new,
-            ))
-        }
+    if created.catalog().fence != Some(record.fence) || created.catalog().owner_cluster.is_some() {
+        return Err(refused(
+            "another server created a database in this storage prefix; it is not adopted",
+        ));
     }
+    let loaded = control_result(storage.initialize_control(initial, deadline).await)?;
+    Ok((
+        check_attach(loaded, local, expected_name, expected_provisioning)?,
+        true,
+    ))
 }
 #[cfg(test)]
 pub(super) mod tests;
