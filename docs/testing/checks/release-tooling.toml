@@ -1,0 +1,9 @@
+id = "release-tooling"
+module = "misc"
+kinds = ["U"]
+guarantees = []
+tiers = ["T0", "T1"]
+command = ["python3", "-m", "unittest", "discover", "-s", "scripts/release/tests", "-v"]
+cwd = "."
+timeout_s = 90
+result_parser = "unittest"

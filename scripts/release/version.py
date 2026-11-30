@@ -15,11 +15,9 @@ SERVER = ROOT / "server"
 WORKSPACES = (SERVER, SERVER / "events", SERVER / "fuzz")
 API_MANIFEST = ROOT / "orm/api-manifest.json"
 NUMBER = r"(?:0|[1-9][0-9]*)"
-IDENTIFIER = rf"(?:{NUMBER}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
-SEMVER = re.compile(
-    rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-{IDENTIFIER}(?:\.{IDENTIFIER})*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-)
+# Limit shared releases to the formats supported by PyPI and both CLIs.
+RELEASE_VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-rc\.{NUMBER})?")
+VERSION_FORMAT = "MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rc.N"
 ORM_FIELDS = {
     "orm/python/pyproject.toml": r'(?m)^version = "([^"\n]+)"$',
     "orm/python/src/nabedra/_binary.py": r"(?m)^CLI_VERSION = '([^'\n]+)'$",
@@ -109,8 +107,8 @@ def check():
     checks.append((str(API_MANIFEST.relative_to(ROOT)), manifest_version, version))
     errors = [f"{name}: {actual!r} (expected {expected!r})"
               for name, actual, expected in checks if actual != expected]
-    if not SEMVER.fullmatch(version):
-        errors.insert(0, f"server/Cargo.toml: invalid SemVer {version!r}")
+    if not RELEASE_VERSION.fullmatch(version):
+        errors.insert(0, f"server/Cargo.toml: expected {VERSION_FORMAT}, got {version!r}")
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
@@ -159,10 +157,10 @@ def main():
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("check")
     setter = subcommands.add_parser("set")
-    setter.add_argument("version")
+    setter.add_argument("version", help=VERSION_FORMAT)
     args = parser.parse_args()
-    if args.command == "set" and not SEMVER.fullmatch(args.version):
-        parser.error(f"invalid SemVer: {args.version!r}")
+    if args.command == "set" and not RELEASE_VERSION.fullmatch(args.version):
+        parser.error(f"expected {VERSION_FORMAT}, got {args.version!r}")
     try:
         return check() if args.command == "check" else set_version(args.version)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
