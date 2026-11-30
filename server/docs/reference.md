@@ -381,8 +381,9 @@ One partition file is decoded within one task's memory budget
 256 bytes per row, four times the decoded payload and four times the encoded file. A partition
 larger than that fails with `limit_exceeded`, so a wide table reaches fewer rows than the table
 limit: at the default budget, about 95,000 rows of 7 columns or 67,000 rows of 10 columns, fewer
-with large values. A collect is charged by the rows it retains for its result, not by the rows it
-scans, so a filtered collect over a large table is bounded by its matches.
+with large values. A limited row collect keeps at most the requested number of candidates per
+partition. With `select`, it retains the selected columns, the sort column and the primary key
+used to break ties. The reducer charges those candidates to the request memory budget.
 
 Partitioning does not multiply table, request, batch or result limits.
 Limits produce `limit_exceeded`, without truncation. Only server-generated

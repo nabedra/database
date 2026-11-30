@@ -803,6 +803,12 @@ async fn calculate(
             };
             let (table, entry) = resolve(loaded.catalog(), id)?;
             op.validate_for_table(&table)?;
+            let retained_table = match &op {
+                Operation::Collect(p) if !p.query.is_aggregate() => {
+                    crate::engine::retained_collect_table(&table, &p.query)
+                }
+                _ => std::borrow::Cow::Borrowed(&table),
+            };
             let mut selected = inputs(&entry);
             if let Operation::Get(p) = &op
                 && matches!(entry.data, TableData::Partitioned { .. })
@@ -895,7 +901,7 @@ async fn calculate(
                             };
                             // Charge the rows this coordinator retains for the
                             // reduction, not every row the job scanned (OLAP-7).
-                            let charge_bytes = retained_charge(&table, &part)?;
+                            let charge_bytes = retained_charge(&retained_table, &part)?;
                             retained = retained
                                 .checked_add(charge_bytes)
                                 .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
@@ -992,6 +998,7 @@ async fn calculate(
                 .scheduler
                 .reserve_on(peers.sequence, peers.cap, local, budget)
                 .await?;
+            drop(retained_table);
             let work = move |_, _: &crate::worker_pool::WorkerRuntime| match op {
                 Operation::Get(_) => Ok(ExecuteResult::Row(rows.pop())),
                 Operation::Collect(p) if p.query.is_aggregate() => aggregate::reduce_collect(

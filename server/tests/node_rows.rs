@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
 use nabedra_database_server::{
     node::{
-        job::{JobEnvelope, ResultEnvelope},
+        job::{JobEnvelope, ResultEnvelope, Task},
         payload::{decode_rows, encode_rows},
         spool::{Spool, SpoolLimits, SpoolOperation, SpoolPayload},
     },
@@ -38,7 +38,7 @@ impl Drop for Scratch {
 fn controls(collect: bool, count: u64, bytes: u64) -> (JobEnvelope, ResultEnvelope) {
     let file = json!({"kind":"legacy","payload":{"object":"tables/00000000-0000-0000-0000-000000000006/00000000-0000-0000-0000-000000000007.parquet","row_count":count.max(1)}});
     let task = if collect {
-        json!({"kind":"collect","payload":{"file":file,"query":{"select":["text"],"limit":0,"filter":{"column":"id","op":"ge","value":1},"group_by":null,"aggregates":null,"order_by":{"column":"score","desc":true}}}})
+        json!({"kind":"collect","payload":{"file":file,"query":{"select":["text"],"limit":count,"filter":{"column":"id","op":"ge","value":1},"group_by":null,"aggregates":null,"order_by":{"column":"score","desc":true}}}})
     } else {
         json!({"kind":"get","payload":{"file":file,"key":1}})
     };
@@ -64,15 +64,17 @@ fn raw(op: &SpoolOperation, text: &str) -> SpoolPayload {
     w.finish().unwrap()
 }
 #[test]
-fn full_rows_roundtrip_and_empty_results() {
+fn get_and_collect_rows_roundtrip_with_empty_results() {
     let s = Scratch::new();
     let op = s.op();
     for collect in [false, true] {
         let (j, r) = controls(collect, 1, 1024);
-        let p = raw(
-            &op,
-            r#"[{"id":1,"score":-0.0,"text":"a\u0000\ud83d\ude00","ok":true}]"#,
-        );
+        let text = if collect {
+            r#"[{"id":1,"score":-0.0,"text":"a\u0000\ud83d\ude00"}]"#
+        } else {
+            r#"[{"id":1,"score":-0.0,"text":"a\u0000\ud83d\ude00","ok":true}]"#
+        };
+        let p = raw(&op, text);
         let rows = decode_rows(&p, &r, &j).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows[0]["score"],Scalar::Float64(v) if v.to_bits()==(-0.0f64).to_bits()));
@@ -146,10 +148,21 @@ fn collect_checks_local_order_filter_keys_counts_and_constructed_controls() {
     let s = Scratch::new();
     let op = s.op();
     let (j, r) = controls(true, 3, 1024);
-    let text = r#"[{"id":2,"score":5.0,"text":"first","ok":true},{"id":1,"score":0.0,"text":"second","ok":false},{"id":3,"score":-0.0,"text":"third","ok":true}]"#;
+    let text = r#"[{"id":2,"score":5.0,"text":"first"},{"id":1,"score":0.0,"text":"second"},{"id":3,"score":-0.0,"text":"third"}]"#;
     let rows = decode_rows(&raw(&op, text), &r, &j).unwrap();
-    assert_eq!(rows.len(), 3); // select and limit=0 are global reduction only.
-    assert_eq!(rows[0].len(), 4);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].len(), 3); // Selected text, ordering score and primary key.
+    let mut limited_job = j.clone();
+    let Task::Collect { query, .. } = &mut limited_job.task else {
+        unreachable!()
+    };
+    query.limit = Some(2);
+    assert!(r.validate_for(&limited_job).is_err());
+    let mut unexpected = rows.clone();
+    unexpected[0].insert("ok".into(), Scalar::Bool(true));
+    assert!(encode_rows(&op, &unexpected, &r, &j).is_err());
+    let unexpected = serde_json::to_string(&unexpected).unwrap();
+    assert!(decode_rows(&raw(&op, &unexpected), &r, &j).is_err());
     for bad in [
         vec![rows[1].clone(), rows[0].clone(), rows[2].clone()],
         vec![rows[0].clone(), rows[2].clone(), rows[1].clone()],
@@ -193,7 +206,7 @@ fn collect_checks_local_order_filter_keys_counts_and_constructed_controls() {
 
 #[test]
 fn empty_source_scalar_edges_and_scratch_capacity() {
-    use nabedra_database_server::node::job::{FileInput, JobResult, Task};
+    use nabedra_database_server::node::job::{FileInput, JobResult};
     let scratch = Scratch::new();
     let op = scratch.op();
     let (mut job, mut result) = controls(true, 0, 0);
@@ -216,8 +229,9 @@ fn empty_source_scalar_edges_and_scratch_capacity() {
     if let Task::Collect { query, .. } = &mut job.task {
         query.filter = None;
         query.order_by = None;
+        query.select = Some(vec!["score".into(), "text".into()]);
     }
-    let rows = decode_rows(&raw(&op, r#"[{"id":-9223372036854775808,"score":-0e0,"text":"","ok":false},{"id":9223372036854775807,"score":1.0e10,"text":"","ok":true}]"#), &result, &job).unwrap();
+    let rows = decode_rows(&raw(&op, r#"[{"id":-9223372036854775808,"score":-0e0,"text":""},{"id":9223372036854775807,"score":1.0e10,"text":""}]"#), &result, &job).unwrap();
     assert!(matches!(rows[0]["score"], Scalar::Float64(v) if v.to_bits() == (-0.0f64).to_bits()));
     let tiny = scratch
         .spool

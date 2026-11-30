@@ -95,7 +95,8 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 let count = loaded.rows.len();
                 let payload = loaded.payload_bytes;
                 let rows = query::local_collect(&worker_table, &worker_query, loaded.rows);
-                let retained = snapshot_retained(&worker_table, &rows)?;
+                let output_table = query::retained_collect_table(&worker_table, &worker_query);
+                let retained = snapshot_retained(&output_table, &rows)?;
                 Ok(((count, payload, rows), retained))
             },
         )

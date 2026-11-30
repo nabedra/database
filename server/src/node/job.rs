@@ -12,7 +12,7 @@ use crate::{
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
-use std::{collections::BTreeSet, fmt};
+use std::{borrow::Cow, collections::BTreeSet, fmt};
 use uuid::Uuid;
 
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
@@ -432,6 +432,15 @@ impl JobEnvelope {
         }
         Ok(())
     }
+    pub(super) fn retained_rows_table(&self) -> Cow<'_, TableDescriptor> {
+        match &self.task {
+            Task::Collect { query, .. } => {
+                crate::engine::retained_collect_table(&self.table, query)
+            }
+            _ => Cow::Borrowed(&self.table),
+        }
+    }
+
     pub(super) fn file(&self) -> Option<&FileInput> {
         match &self.task {
             Task::Get { file, .. } | Task::Collect { file, .. } | Task::Count { file, .. } => {
@@ -548,6 +557,9 @@ impl ResultEnvelope {
                 check(!query.is_aggregate())?;
                 source(*source_rows, *source_payload_bytes)?;
                 check(*matched_rows <= *source_rows)?;
+                if matches!(j.task, Task::Collect { .. }) {
+                    check(*matched_rows <= crate::engine::collect_candidate_limit(query) as u64)?;
+                }
             }
             (
                 Task::Collect { query, .. } | Task::Count { query, .. },

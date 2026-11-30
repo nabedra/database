@@ -342,6 +342,8 @@ fn run_loaded(
             )
         }
         Task::Collect { query: q, .. } => {
+            // Filtering and top-N use the full scanned rows. Transmit only
+            // the columns needed for final ordering and projection.
             let rows = query::local_collect(&job.table, q, rows);
             (
                 JobResult::Collect {

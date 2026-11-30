@@ -1556,8 +1556,13 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
                 match &disk.as_ref().ok_or(OwnerError::Invalid)?.processor {
                     Processor::Accepted(rows, _) => {
                         let payload = rows.iter().map(crate::snapshot::row_payload).sum::<usize>();
-                        crate::snapshot::memory_shape(&job.table, rows.len(), payload, 0)
-                            .map_err(|_| OwnerError::Invalid)?
+                        crate::snapshot::memory_shape(
+                            &job.retained_rows_table(),
+                            rows.len(),
+                            payload,
+                            0,
+                        )
+                        .map_err(|_| OwnerError::Invalid)?
                     }
                     _ => 4096,
                 }
@@ -2520,8 +2525,13 @@ impl PayloadOwners {
                         match &disk.as_ref().ok_or(OwnerError::Invalid)?.processor {
                             Processor::Accepted(rows, _) => {
                                 let payload = rows.iter().map(crate::snapshot::row_payload).sum();
-                                crate::snapshot::memory_shape(&job.table, rows.len(), payload, 0)
-                                    .map_err(|_| OwnerError::Invalid)?
+                                crate::snapshot::memory_shape(
+                                    &job.retained_rows_table(),
+                                    rows.len(),
+                                    payload,
+                                    0,
+                                )
+                                .map_err(|_| OwnerError::Invalid)?
                             }
                             _ => 4096,
                         }

@@ -722,3 +722,68 @@ async fn grouped_aggregates_match_a_reference_over_four_partitions() {
     );
     workers.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn dr10_top_n_at_the_table_row_limit() {
+    let (engine, _, _, workers) = fixture().await;
+    let columns = ["id", "c0", "c1", "c2", "c3", "c4", "c5"];
+    let table = engine
+        .create(CreatePayload {
+            name: "wide".into(),
+            schema: columns
+                .into_iter()
+                .map(|name| (name.into(), ColumnType::Int64))
+                .collect(),
+            key: "id".into(),
+            format: TableFormat::Parquet,
+        })
+        .await
+        .unwrap();
+    let rows: Vec<Row> = (0..MAX_TABLE_ROWS as i64)
+        .map(|id| {
+            columns
+                .into_iter()
+                .zip([id, id % 17, id * 2, id, id, id, id % 2])
+                .map(|(name, value)| (name.into(), Scalar::Int64(value)))
+                .collect()
+        })
+        .collect();
+    publish_ranges(&engine, &table, &rows, &[MAX_TABLE_ROWS as i64 / 2]).await;
+    drop(rows);
+
+    let mut payload = all(&table);
+    payload.query.select = Some(vec!["id".into()]);
+    payload.query.limit = Some(100);
+    assert_eq!(engine.count(payload.clone()).await.unwrap(), 100);
+    let result = engine
+        .collect(payload.clone())
+        .await
+        .expect("the limited projection fits at the documented table row limit");
+    assert_eq!(
+        result,
+        (0..100)
+            .map(|id| [("id".into(), Scalar::Int64(id))].into())
+            .collect::<Vec<Row>>()
+    );
+
+    payload.query.select = Some(vec!["c1".into()]);
+    payload.query.filter = Some(Predicate::Comparison(Comparison {
+        op: ComparisonOp::Eq,
+        column: "c5".into(),
+        value: Scalar::Int64(0),
+    }));
+    payload.query.order_by = Some(OrderBy {
+        column: "c0".into(),
+        desc: true,
+    });
+    payload.query.limit = Some(10);
+    let expected: Vec<Row> = (0..MAX_TABLE_ROWS as i64)
+        .filter(|id| id % 17 == 16 && id % 2 == 0)
+        .take(10)
+        .map(|id| [("c1".into(), Scalar::Int64(id * 2))].into())
+        .collect();
+    assert_eq!(engine.collect(payload.clone()).await.unwrap(), expected);
+    payload.query.limit = Some(0);
+    assert!(engine.collect(payload).await.unwrap().is_empty());
+    workers.shutdown().await.unwrap();
+}
