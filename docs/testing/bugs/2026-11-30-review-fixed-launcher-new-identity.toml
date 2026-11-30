@@ -10,5 +10,5 @@ lowest_regression = "orm/python/tests/test_cli_fixed_restart.py test_fresh_direc
 seed = "unknown"
 why_not_caught = "CLI tests launched each fixed setup once against a fixture binary that accepted any identity; no test restarted a database through the shortcut."
 invariant_added = "The fixed shortcut never creates a database: it reuses the cluster ID and tokens that init saved, or stops with the init and serve --config commands. A restart of a database that has run needs an explicit --cold-start."
-fix_commits = ["8a43d23199e7a7ac03fef368f9d13b1b2f57079c", "304ed86b6e16778fffa3c50bd134dbe0ca119e4f", "fcf1bdc71a587f78f1557aae17bbed58f6702463", "a9acb06f98d705ecdbb4875b8203816e35e8e191"]
+fix_commits = ["8a43d23199e7a7ac03fef368f9d13b1b2f57079c", "304ed86b6e16778fffa3c50bd134dbe0ca119e4f", "fcf1bdc71a587f78f1557aae17bbed58f6702463", "a9acb06f98d705ecdbb4875b8203816e35e8e191", "45e13d9030184204e289b8fe45424858946d678c"]
 revert_patch_ok = true
