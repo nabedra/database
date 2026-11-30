@@ -1,7 +1,7 @@
 id = "RELEASE-version-format"
 title = "The version writer accepts SemVer forms that PyPI or the CLIs do not support"
 class = "other"
-module = "misc"
+module = "testing"
 guarantees = []
 scenarios = []
 found_by = "review"

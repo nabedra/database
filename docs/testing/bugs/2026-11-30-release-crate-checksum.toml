@@ -1,7 +1,7 @@
 id = "RELEASE-crate-checksum"
 title = "A publish rerun skips a crates.io archive without comparing its SHA-256"
 class = "other"
-module = "misc"
+module = "testing"
 guarantees = []
 scenarios = []
 found_by = "review"

@@ -1,7 +1,7 @@
 id = "RELEASE-python-sdist-tests"
 title = "The Python sdist ships checkout tests with missing fixtures"
 class = "other"
-module = "misc"
+module = "testing"
 guarantees = []
 scenarios = []
 found_by = "review"

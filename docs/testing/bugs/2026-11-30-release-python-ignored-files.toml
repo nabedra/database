@@ -1,7 +1,7 @@
 id = "RELEASE-python-ignored-files"
 title = "Python publishing can bundle ignored files from the working checkout"
 class = "other"
-module = "misc"
+module = "testing"
 guarantees = []
 scenarios = []
 found_by = "review"

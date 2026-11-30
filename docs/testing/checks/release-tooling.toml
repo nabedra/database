@@ -1,5 +1,5 @@
 id = "release-tooling"
-module = "misc"
+module = "testing"
 kinds = ["U"]
 guarantees = []
 tiers = ["T0", "T1"]
