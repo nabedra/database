@@ -1,6 +1,6 @@
 [package]
 name = "nabedra-fuzz"
-version = "0.0.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94.1"
 license = "MIT"
@@ -22,8 +22,8 @@ libfuzzer = ["dep:libfuzzer-sys"]
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
-nabedra-database = { path = "..", default-features = false, optional = true }
-nabedra-events = { path = "../events", optional = true }
+nabedra-database = { path = "..", version = "=0.3.0", default-features = false, optional = true }
+nabedra-events = { path = "../events", version = "=0.3.0", optional = true }
 
 # These are already in the product graph and provide the types used by the
 # production decoder APIs and by the in-process Events router.

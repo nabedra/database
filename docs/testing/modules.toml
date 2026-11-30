@@ -402,6 +402,7 @@ hot_paths = []
 name = "testing"
 level = "L1"
 paths = [
+  "scripts/release/**",
   "scripts/testing/**",
   "docs/testing/**",
 ]

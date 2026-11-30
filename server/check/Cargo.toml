@@ -1,12 +1,13 @@
 [package]
 name = "nabedra-check"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.94.1"
-description = "Nabedra's in-tree test harness: seeded generators, shrinking, config randomizer, evidence records"
+description = "Nabedra's in-tree test harness: seeded generators, shrinking, config randomizer, evidence records (internal, no stability promise)"
 license = "MIT"
 repository = "https://github.com/nabedra/database"
-publish = false
+readme = "README.md"
+publish = true
 
 [lib]
 name = "nabedra_check"

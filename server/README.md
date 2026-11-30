@@ -14,7 +14,7 @@ with conditional writes. The server never creates buckets.
 Install the published server:
 
 ```sh
-cargo install nabedra-database --version 0.1.1 --locked
+cargo install nabedra-database --version 0.3.0 --locked
 nabedra-db --version
 ```
 
