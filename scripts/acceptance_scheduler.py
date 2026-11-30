@@ -65,6 +65,23 @@ class InstallAckGate:
             return True
 
 
+class SnapshotProbe:
+    def __init__(self, *, unblock=None, release=None, disconnect=False):
+        self.entered = threading.Event()
+        self.unblock, self.release, self.disconnect = unblock, release, disconnect
+        self.statuses = []
+
+    def before(self):
+        self.entered.set()
+        return not self.disconnect and (self.unblock is None or self.unblock.wait(20))
+
+    def after(self, reply, _):
+        self.statuses.append(int(reply.split(b' ', 2)[1]))
+        if self.release is not None:
+            self.release.set()
+        return True
+
+
 def read_http_message(peer, initial=b'', cap=128 * 1024 * 1024):
     data = bytearray(initial)
     while b'\r\n\r\n' not in data:
@@ -158,16 +175,22 @@ class GateForward:
                         ack_gate = candidate
             exchange = None
             stream_exchange = self.server.stream_exchange
+            reply_cap = 128 * 1024 * 1024
             if path == '/internal/v1/streams' and stream_exchange is not None:
-                header, body = read_http_message(self.request, header, cap=3 * 1024 * 1024)
+                reply_cap = 3 * 1024 * 1024
+                header, body = read_http_message(self.request, header, cap=reply_cap)
                 exchange = stream_exchange(json.loads(body), self.trace, header)
-                if exchange is not None and not exchange.before():
-                    return
+            if self.trace and self.trace['command'] == 'snapshot' and self.server.snapshot_exchange:
+                exchange = self.server.snapshot_exchange(self.trace)
+                if exchange is not None:
+                    header, _ = read_http_message(self.request, header)
+            if exchange is not None and not exchange.before():
+                return
             with socket.create_connection(self.server.target, timeout=5) as upstream:
                 upstream.sendall(header)
                 if exchange is not None:
                     upstream.settimeout(20)
-                    reply, reply_body = read_http_message(upstream, cap=3 * 1024 * 1024)
+                    reply, reply_body = read_http_message(upstream, cap=reply_cap)
                     if exchange.after(reply, reply_body):
                         self.request.sendall(reply)
                     return
@@ -199,6 +222,7 @@ class WorkerDoor(FrontDoor):
         self.gates = {}
         self.install_gates = {}
         self.stream_exchange = None
+        self.snapshot_exchange = None
         self.queue_requests = []
         self.refuse_snapshot_from = None
         super().__init__()
@@ -723,7 +747,84 @@ def run(binary):
             cluster.close()
 
 
+def check_snapshot_overlap(binary):
+    with tempfile.TemporaryDirectory(prefix='nabedra-snapshot-overlap-') as directory:
+        cluster = Cluster(binary, directory)
+        release = threading.Event()
+        try:
+            peers = [cluster.start_worker(node, 1) for node in (10, 20, 30)]
+            old = cluster.control()['scheduler']['coordinator_node']
+            owner, other = sorted(set(peers) - {old})
+            status, created = cluster.operation('table.create', {
+                'name': 'sales', 'schema': {'id': 'int64'}, 'key': 'id', 'format': 'parquet',
+            })
+            assert status == 200
+            table = created['data']['id']
+            rows = [{'id': 42}]
+            assert cluster.operation('table.insert_many', {'table_id': table, 'rows': rows})[0] == 200
+            identity = str(uuid.uuid4())
+            job = cluster.gate(identity)
+            accepted = cluster.submit('query.collect', {'table_id': table, 'query': {
+                'select': None, 'filter': None, 'order_by': None, 'limit': None,
+            }}, identity)
+            assert job.entered.wait(10)
+
+            outgoing = SnapshotProbe(unblock=release)
+            incoming = SnapshotProbe(release=release)
+            cluster.workers[other][1].snapshot_exchange = (
+                lambda trace: outgoing if trace['sender'] == owner else None
+            )
+            cluster.workers[owner][1].snapshot_exchange = (
+                lambda trace: incoming if trace['sender'] == old else None
+            )
+            cluster.stop_worker(old)
+            assert outgoing.entered.wait(10), 'new scheduler never started snapshot recovery'
+            assert cluster.control()['scheduler']['coordinator_node'] == owner
+            assert cluster.start_worker(uuid.UUID(old).int, 1) == old
+            assert incoming.statuses[:1] == [200], incoming.statuses
+            job.release.set()
+            terminal = cluster.terminal(accepted)
+            assert terminal['state'] == 'succeeded' and terminal['result'] == rows, terminal
+            assert terminal['run_id'] == accepted['run_id']
+            print('R03: the new scheduler served an inbound snapshot while its outbound snapshot was paused')
+        finally:
+            release.set()
+            cluster.close()
+
+
+def check_snapshot_timeout(binary):
+    with tempfile.TemporaryDirectory(prefix='nabedra-snapshot-timeout-') as directory:
+        cluster = Cluster(binary, directory)
+        try:
+            peer = cluster.start_worker(10, 1)
+            joining = str(uuid.UUID(int=20))
+            disconnected = SnapshotProbe(disconnect=True)
+            door = cluster.workers[peer][1]
+            door.snapshot_exchange = (
+                lambda trace: disconnected if trace['sender'] == joining else None
+            )
+            try:
+                cluster.start_worker(20, 1)
+            except AssertionError as error:
+                assert 'exited 1 before readiness' in str(error), error
+            else:
+                raise AssertionError('replacement became ready without a complete copy')
+            with door.lock:
+                snapshots = sum(trace['command'] == 'snapshot' and trace['sender'] == joining
+                                for trace in door.queue_requests)
+            assert snapshots > 1, 'worker exited without retrying its snapshot'
+            diagnostics = (Path(directory) / 'diagnostics').read_text()
+            assert 'worker queue copy timed out before readiness' in diagnostics, diagnostics
+            assert cluster.operation('table.list', {})[0] == 200
+            print('R03: a failed replacement reported that the worker queue copy timed out before readiness')
+        finally:
+            cluster.close()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
-    run(parser.parse_args().binary.resolve())
+    checks = {'snapshot-overlap': check_snapshot_overlap, 'snapshot-timeout': check_snapshot_timeout}
+    parser.add_argument('--join-check', choices=checks)
+    args = parser.parse_args()
+    checks.get(args.join_check, run)(args.binary.resolve())
