@@ -29,7 +29,7 @@ The Python package does not bundle the Rust server. To run a server locally,
 install the published crate separately with Cargo:
 
 ```sh
-cargo install nabedra-database --version 0.1.1 --locked
+cargo install nabedra-database --version 0.3.0 --locked
 nabedra-db --version
 ```
 

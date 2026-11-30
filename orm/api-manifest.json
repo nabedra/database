@@ -131,7 +131,7 @@
     }
   },
   "schema": 1,
-  "version": "0.2.2",
+  "version": "0.3.0",
   "python": [
     {"module": "nabedra.cache", "symbol": "Cache", "kind": "class", "params": [], "returns": null, "bases": []},
     {"module": "nabedra.cache", "symbol": "Cache.close", "kind": "method", "params": [], "returns": "None"},
