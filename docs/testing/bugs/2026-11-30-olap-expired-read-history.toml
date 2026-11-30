@@ -1,0 +1,14 @@
+id = "RELEASE-DR9-expired-read-history"
+title = "Expired failed OLAP reads remain in RAM and exhaust the queue byte budget"
+class = "resource-release-order"
+module = "scheduler"
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["Q01", "Q02", "Q06", "U01"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/api/queue.rs q01_local_retirement_survives_a_long_run_of_expired_failures"
+seed = "unknown"
+why_not_caught = "Standalone retirement covered one successful read. The distributed failure fixture called retirement before another transition could expire the read's result and clear its operation."
+invariant_added = "Both runtimes retire due reads even if the result was expired earlier, remove the associated charges, and leave durable decisions and their identical replay observable."
+fix_commits = ["855c02b6de521d7bddf4ef9c1d64f2b31e04739c"]
+revert_patch_ok = true
