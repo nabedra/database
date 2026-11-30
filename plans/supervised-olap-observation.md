@@ -93,5 +93,7 @@ The local exhaustive run reached 65,595 distinct states at depth 30.
 All 16 actions were reached, with minimum coverage 1,236. The six
 seeded mutants failed on their intended properties in 2, 3, 4, 9, 9,
 and 14 states. The 14-state counterexample was a deadline liveness
-lasso. No baseline counterexample changed the plan. The local run is
-unattested until the hosted check executes on the plan revision.
+lasso. No baseline counterexample changed the plan. The hosted model check repeated the
+same exhaustive search and attested 17/17 assertions on
+8f034e84559999aa0e49d21015a10e70d3834005.
+[Hosted design check](https://github.com/nabedra/database/actions/runs/46486043178/job/142089167594)
