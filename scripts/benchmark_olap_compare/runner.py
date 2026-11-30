@@ -475,10 +475,20 @@ def prepare_engines(args, env, s3, binary, stack, results):
     return prepared
 
 
+def isolate_aws_environment():
+    # The fixture and every S3 engine use local endpoints and credentials.
+    for name in tuple(os.environ):
+        if name.startswith("AWS_"):
+            del os.environ[name]
+    os.environ.update(AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+                      AWS_EC2_METADATA_DISABLED="true", BOTO_CONFIG=os.devnull)
+
+
 def run(args, root):
     cpus = choose_cpus(args.cpus)
     sha, binary, nabedra_versions = nabedra_build(args)
     os.sched_setaffinity(0, cpus)
+    isolate_aws_environment()
     os.environ.update(POLARS_MAX_THREADS=str(len(cpus)), OMP_NUM_THREADS=str(len(cpus)),
                       OPENBLAS_NUM_THREADS=str(len(cpus)), MKL_NUM_THREADS=str(len(cpus)))
     if args.keep_working_data:
