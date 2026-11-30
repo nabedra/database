@@ -391,7 +391,7 @@ impl RequestQueue {
             0,
         )
     }
-    /// Reserve a full encoded response on every copy before admitting a read.
+    /// Reserve an initial receipt slot on every copy before admitting a read.
     /// This policy belongs to the OLAP queue. Other queue callers retain their
     /// existing accounting and can provide their own execution reservations.
     #[cfg(feature = "olap")]

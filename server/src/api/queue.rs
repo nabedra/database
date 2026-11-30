@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use uuid::Uuid;
 
 pub(crate) struct LocalQueue {
@@ -23,6 +23,7 @@ pub(crate) struct LocalQueue {
     fence: Mutex<Option<CatalogFence>>,
     active: Mutex<std::collections::BTreeSet<Uuid>>,
     tasks: Executor,
+    read_slots: Semaphore,
     config: crate::config::ExecutionConfig,
     cold_start: bool,
     execution_headroom: u64,
@@ -71,6 +72,14 @@ impl LocalQueue {
                 Outcome::NotApplied,
             ));
         }
+        // Accepted reads can wait before holding a coordinator or child
+        // buffer. Limit the active frontier to compute threads and leave
+        // room for one child per active read in addition to ingress.
+        let child = resources.task_memory_limit_bytes;
+        let non_read_headroom = execution_headroom - child;
+        let per_read = execution_working_bytes() + child;
+        let read_slots = ((resources.working_bytes() - bytes - non_read_headroom) / per_read)
+            .min(resources.max_threads) as usize;
         let charge = engine.worker_pool().scheduler().charge_memory(0, bytes)?;
         Ok(Arc::new(Self {
             state: Mutex::new(None),
@@ -81,6 +90,7 @@ impl LocalQueue {
             fence: Mutex::new(None),
             active: Mutex::new(std::collections::BTreeSet::new()),
             tasks: Executor::new(config.max_pending_requests as usize, 0)?,
+            read_slots: Semaphore::new(read_slots),
             config,
             cold_start,
             execution_headroom,
@@ -165,6 +175,7 @@ impl LocalQueue {
             })?;
         let parsed = crate::protocol::parse_request(&body)?;
         let id = parsed.request_id;
+        let mutation = parsed.operation.is_mutation();
         drop(parsed);
         // No await occurs while this short admission transition is serialized.
         let _submission = self.submissions.lock().unwrap();
@@ -213,7 +224,9 @@ impl LocalQueue {
         let task = admitted.spawn(move || async move {
             let _actor = actor;
             let bytes = start_rx.await.map_err(|_| unavailable())?;
-            owner.execute_record(engine, bytes, fence, id).await
+            owner
+                .execute_record(engine, bytes, fence, id, mutation)
+                .await
         });
         if let Err(error) = task {
             let _ = self
@@ -249,7 +262,13 @@ impl LocalQueue {
         bytes: Vec<u8>,
         fence: CatalogFence,
         id: Uuid,
+        mutation: bool,
     ) -> Result<(), ProtocolError> {
+        let _read_slot = if mutation {
+            None
+        } else {
+            Some(self.read_slots.acquire().await.map_err(|_| unavailable())?)
+        };
         let _execution = engine
             .worker_pool()
             .scheduler()
@@ -266,9 +285,6 @@ impl LocalQueue {
                 .load_cluster_catalog()
                 .await
                 .map_err(|_| unavailable())?;
-            let mutation = crate::protocol::parse_request(&bytes)?
-                .operation
-                .is_mutation();
             let pinned = if mutation { None } else { Some(loaded) };
             let pin = pinned
                 .as_ref()
