@@ -23,9 +23,10 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -34,7 +35,7 @@ from acceptance_nodes import announcement, receive, send, write
 from acceptance_scheduler import wait_for
 from nabedra import (
     AuthenticationError, ConflictError, Database, LimitExceededError, NabedraError,
-    NotFoundError, OverloadedError, TransportError, UnknownOutcomeError,
+    NotFoundError, TransportError, UnknownOutcomeError,
     ValidationError, col,
 )
 
@@ -242,7 +243,9 @@ def docs_static(revision):
     readme = document("README.md", revision)
     tutorial = document("server/TUTORIAL.md", revision)
     reference = document("orm/python/docs/reference.md", revision)
+    cluster = document("server/docs/reference.md", revision).split("## Cluster process acceptance")[1]
     checks = {
+        "cluster-engine": "--no-default-features --features olap" in cluster.split("```")[1],
         "manual-ci": "manually dispatch" in readme and "on every push" not in readme,
         "cold-restart": "--cold-start" in tutorial.split("## 7 Restart")[1].split("## 8")[0],
         "streaming-links": all("docs/streaming.md" in source for source in (tutorial, reference)),
@@ -452,6 +455,38 @@ def wire(db, url, token):
             report("schema-boundary", columns=columns, verdict="pass")
 
 
+def receipt_wire(db, url, token):
+    table = fresh(db, "receipt_wire_limit", {"id": int, "payload": str})
+    fields = {"request_id": str(uuid.uuid4()), "data": [{"payload": ""}, {"payload": ""}]}
+    overhead = len(json.dumps(fields, separators=(",", ":")).encode())
+    half = 4 << 20
+    table.insert({"id": 1, "payload": "x" * half})
+    table.insert({"id": 2, "payload": "x" * (half - overhead)})
+    rows = table.query().select("payload").collect()
+    assert sum(len(row["payload"]) for row in rows) + overhead == 8 << 20
+    report("receipt-wire-sync", bytes=8 << 20, verdict="pass")
+
+    receipt = db.submit("query.collect", {"table_id": table.id,
+                        "query": QUERY | {"select": ["payload"]}})
+    try:
+        terminal = receipt.wait(timeout=20)
+    except NabedraError as error:
+        report("receipt-wire-sdk", error=type(error).__name__, message=str(error),
+               status=error.status_code, request_id=receipt.request_id)
+    else:
+        report("receipt-wire-sdk", state=terminal.state, error=terminal.error)
+    path = f"/v1/requests/{receipt.run_id}/{receipt.request_id}"
+    request = Request(f"{url}{path}", headers={"Authorization": "Bearer " + token})
+    try:
+        response = urlopen(request, timeout=10)
+    except HTTPError as error:
+        response = error
+    with response:
+        actual = len(response.read((8 << 20) + 4096))
+        report("receipt-wire-http", status=response.status, bytes=actual)
+    table.drop()
+
+
 def stream(db):
     table = fresh(db, "stream_events")
     rows = [sample_row(i) for i in range(107)]
@@ -591,6 +626,7 @@ def dashboard(db, url, token, cluster, args):
     uncertain = [dict() for _ in range(args.writers)]
     write_counts = Counter()
     recent_receipts = deque(maxlen=24)
+    receipts_at_restart = []
 
     def open_client():
         client = Database(url, token, mode="olap", timeout=12)
@@ -708,7 +744,7 @@ def dashboard(db, url, token, cluster, args):
                     states = Counter()
                     for accepted in receipts_at_restart:
                         try:
-                            terminal = accepted.poll().wait(timeout=10, poll_interval=0.05)
+                            terminal = accepted.wait(timeout=10, poll_interval=0.05)
                         except NabedraError as error:
                             fail("restart-receipt", error)
                         else:
@@ -733,6 +769,23 @@ def dashboard(db, url, token, cluster, args):
             stop.set()
         for future in futures:
             future.result(timeout=35)
+
+    if receipts_at_restart:
+        states = Counter()
+        settle_deadline = time.monotonic() + 40
+        for accepted in receipts_at_restart:
+            remaining = settle_deadline - time.monotonic()
+            if remaining <= 0:
+                states["verification-deadline"] += 1
+                continue
+            try:
+                terminal = accepted.wait(timeout=remaining, poll_interval=0.05)
+            except NabedraError as error:
+                states[type(error).__name__] += 1
+                fail("post-load-receipt", error)
+            else:
+                states[terminal.state] += 1
+        report("dashboard-quiescent-receipts", terminal_states=dict(states))
 
     for name, table in handles.items():
         model = {row["id"]: row for row in stable[name]}
@@ -770,7 +823,8 @@ def dashboard(db, url, token, cluster, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=("docs-static", "docs", "edge", "rows", "bytes", "stream",
-                                         "receipts", "wire", "health", "dashboard", "all-smoke"))
+                                         "receipts", "wire", "receipt-wire", "health",
+                                         "dashboard", "all-smoke"))
     parser.add_argument("--binary", type=Path, default=ROOT / "server/target/release/nabedra-db")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--doc-revision", help="verify docs-static against a Git revision")
@@ -800,6 +854,7 @@ def main():
                  "rows": lambda: row_limits(client), "bytes": lambda: byte_limits(client),
                  "stream": lambda: stream(client), "receipts": lambda: receipts(client),
                  "wire": lambda: wire(client, url, token),
+                 "receipt-wire": lambda: receipt_wire(client, url, token),
                  "health": lambda: health(cluster),
                  "dashboard": lambda: dashboard(client, url, token, cluster, args)}
         selected = [args.case] if args.case != "all-smoke" else list(cases)[:-1]
@@ -810,7 +865,6 @@ def main():
                 cases[case]()
             except Exception as error:
                 report("case-error", check=case, error=type(error).__name__, message=str(error))
-                import traceback
                 traceback.print_exc()
                 failures += 1
     sys.exit(bool(failures))
