@@ -824,6 +824,97 @@ mod tests {
     use crate::oltp::mvcc::store::search::TextColumn;
     use nabedra_oltp_types::types::Text;
 
+    #[test]
+    fn vs02_c2b_feed_ignores_index_changes_and_disabled_rows() {
+        let ts = CommitTs::new(9).unwrap();
+        for on in [false, true] {
+            let mut changes = Changes {
+                on,
+                items: Vec::new(),
+                oldest_row: None,
+            };
+            changes.row(&[2, 0], ts, true).unwrap();
+            assert!(changes.items.is_empty());
+            assert!(changes.oldest_row.is_none());
+            changes.row(&[1, 0], ts, false).unwrap();
+            assert_eq!(changes.oldest_row, on.then_some(ts));
+            assert_eq!(changes.items.first(), on.then_some(&DELETE));
+        }
+    }
+
+    #[test]
+    fn vs02_c2b_feed_charges_page_buffers_and_attaches_each_live_row() {
+        let mut entries = Vec::with_capacity(3);
+        let mut changes = Vec::with_capacity(5);
+        let key = MvccKey::Row {
+            table_id: Uuid::from_u128(1),
+            primary_key: crate::protocol::Key::Utf8("alpha".into()),
+        };
+        let value: CanonicalJson = serde_json::from_str(r#"{"v":1}"#).unwrap();
+        let search = RowImage {
+            blobs: Default::default(),
+            vectors: Vec::new(),
+            source: Default::default(),
+            records: Vec::new(),
+        };
+        let serving = vec![1, 2];
+        let text = vec![3];
+        let fenced = vec![1, 2, 3, 4];
+        let expected = entries.capacity() * std::mem::size_of::<EntryChanges>()
+            + changes.capacity() * std::mem::size_of::<RowChange>()
+            + (serving.capacity() + text.capacity() + fenced.capacity())
+                * std::mem::size_of::<ColumnId>()
+            + key.heap_bytes()
+            + value.heap_bytes().unwrap()
+            + search.heap_bytes().unwrap();
+        changes.push(RowChange::Schema {
+            epoch: 1,
+            serving,
+            text,
+            fenced,
+        });
+        changes.push(RowChange::Row {
+            key,
+            commit_ts: CommitTs::new(5).unwrap(),
+            row: Some(ChangedRow {
+                value,
+                search: Some(Box::new(search)),
+            }),
+        });
+        let through = AppliedPosition {
+            term: 1,
+            node_id: 2,
+            index: 3,
+        };
+        entries.push(EntryChanges {
+            at: through,
+            changes,
+        });
+        let tail = TailPage {
+            page: ChangePage::Changes { entries, through },
+            start: 1,
+            frozen_at: None,
+        };
+        assert_eq!(tail.page.rows().count(), 1);
+        assert_eq!(tail.page.heap_bytes().unwrap(), expected);
+        assert_eq!(tail.heap_bytes().unwrap(), expected);
+        assert!(!tail.page.fields_attached());
+        assert!(!tail.fields_attached());
+
+        let shared = crate::oltp::pool::WorkerSharedResources::new(
+            0,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let lease = Arc::new(shared.reserve_scratch(ByteClass::Data, 64 << 10).unwrap());
+        let owned = OwnedCommand::new_with_owner(tail, lease).unwrap();
+        let tail = owned.payload().unwrap();
+        assert!(tail.page.fields_attached());
+        assert!(tail.fields_attached());
+        assert!(tail.page.rows().next().unwrap().value.is_charged());
+    }
+
     /// A `Schema` item names the served vector columns and the published
     /// full-text ones, and decodes back; a cut or padded item is damage.
     #[test]
@@ -869,6 +960,18 @@ mod tests {
         );
         assert!(decode_schema(&bytes[..bytes.len() - 1]).is_err());
         assert!(decode_schema(&[bytes, &[0]].concat()).is_err());
+        // A full-text-only fence has more served text columns than served vectors.
+        let text_only = SearchSchema {
+            serving: Vec::new(),
+            ..schema.clone()
+        };
+        changes.items.clear();
+        changes.schema(&text_only).unwrap();
+        assert!(matches!(
+            decode_schema(&changes.items[13..]).unwrap(),
+            RowChange::Schema { serving, text, .. } if serving.is_empty() && text == [5, 9],
+        ));
+
         let mut off = Changes {
             on: false,
             items: Vec::new(),

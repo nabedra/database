@@ -377,3 +377,233 @@ fn check_counts(vectors: usize, backfill: usize) -> Result<(), ProtocolError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oltp::{
+        mvcc::{CanonicalJson, MvccKey},
+        pool::{ByteClass, SharedResourceConfig, WorkerSharedResources},
+    };
+    use crate::protocol::Key;
+    use nabedra_oltp_types::types::{Authority, CommitTs, Digest};
+    use nabedra_resources::config::WorkerResources;
+    use uuid::Uuid;
+
+    fn resources() -> Arc<WorkerSharedResources> {
+        WorkerSharedResources::new(
+            0,
+            WorkerResources::default(),
+            SharedResourceConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn commit(shared: &WorkerSharedResources) -> DirectCommit {
+        let table_id = Uuid::from_u128(2);
+        let key = |id| MvccKey::Row {
+            table_id,
+            primary_key: Key::Int64(id),
+        };
+        let json = |n| CanonicalJson::from_serializable(shared, &n, 128).unwrap();
+        DirectCommit {
+            authority: Authority {
+                run_id: Uuid::from_u128(1),
+                owner_term: 1,
+            },
+            table_id,
+            schema_epoch: 2,
+            routing_epoch: 3,
+            request_id: Uuid::from_u128(4),
+            digest: Digest::from_bytes([9; 32]),
+            commit_ts: CommitTs::new(5).unwrap(),
+            writes: vec![
+                DirectWrite {
+                    key: key(6),
+                    expected_version: None,
+                    value: Some(json(10)),
+                    index: vec![IndexChange {
+                        key: key(7),
+                        expected_version: Some(CommitTs::new(4).unwrap()),
+                        value: Some(json(11)),
+                    }],
+                    search: None,
+                },
+                DirectWrite {
+                    key: key(8),
+                    expected_version: None,
+                    value: Some(json(12)),
+                    index: Vec::new(),
+                    search: Some(Box::new(RowSearch {
+                        vectors: vec![
+                            VectorChange {
+                                column: 1,
+                                value: None,
+                            },
+                            VectorChange {
+                                column: 3,
+                                value: Some(
+                                    VectorValue::new(shared, VectorKind::Dense, &[1, 2, 3, 4])
+                                        .unwrap(),
+                                ),
+                            },
+                        ],
+                        backfill: vec![5, 6, 7],
+                    })),
+                },
+            ],
+            result: json(13),
+            applied_unix_ms: 14,
+        }
+    }
+
+    fn owner(shared: &WorkerSharedResources) -> Arc<ScratchLease> {
+        Arc::new(shared.reserve_scratch(ByteClass::Data, 4 << 20).unwrap())
+    }
+
+    fn frame(metadata: &[u8], section: &[u8]) -> Vec<u8> {
+        [&(metadata.len() as u32).to_le_bytes(), metadata, section].concat()
+    }
+
+    #[test]
+    fn vs02_c2b_direct_binary_wire_names_every_write_and_index() {
+        let shared = resources();
+        let searched = commit(&shared);
+        let mut plain = searched.clone();
+        plain.writes[1].search = None;
+        assert!(!required(&ParticipantCommand::Direct(plain.clone())));
+        assert_eq!(
+            plain.entry_bytes(4096).unwrap(),
+            serde_json::to_vec(&plain).unwrap().len()
+        );
+
+        let search = [
+            0, 1, 2, 3, // absent write, then present with two vectors and three backfill ids
+            1, 0, 0, // null column
+            3, 0, 1, 4, 0, 0, 0, 1, 2, 3, 4, // dense column and its bytes
+            5, 0, 6, 0, 7, 0,
+        ];
+        let single = frame(
+            &serde_json::to_vec(&Header::Direct(CommitRef(&plain))).unwrap(),
+            &search,
+        );
+        assert_eq!(searched.entry_bytes(single.len()).unwrap(), single.len());
+        assert!(searched.entry_bytes(single.len() - 1).is_err());
+        let batch = frame(
+            &serde_json::to_vec(&Header::DirectBatch {
+                members: Members(&[plain.clone(), plain.clone()]),
+            })
+            .unwrap(),
+            &[&[0, 0], search.as_slice()].concat(),
+        );
+        for (command, expected) in [
+            (ParticipantCommand::Direct(searched.clone()), single),
+            (
+                ParticipantCommand::DirectBatch(DirectBatch {
+                    members: vec![plain, searched],
+                }),
+                batch,
+            ),
+        ] {
+            assert!(required(&command));
+            assert_eq!(command_len(&command).unwrap(), expected.len());
+            let mut out = vec![0; expected.len()];
+            encode(&command, &mut out).unwrap();
+            assert_eq!(out, expected);
+            assert!(encode(&command, &mut out[..expected.len() - 1]).is_err());
+            out.push(0);
+            assert!(encode(&command, &mut out).is_err());
+            let (metadata, section) = split(&expected).unwrap();
+            assert_eq!(
+                decode_budget(&expected).unwrap(),
+                json_decode_budget(metadata).unwrap() + section.len() + 4096
+            );
+            let decoded = decode(&expected, owner(&shared)).unwrap();
+            let (actual, actual_batch) = members(decoded.payload().unwrap()).unwrap();
+            let (wanted, wanted_batch) = members(&command).unwrap();
+            assert_eq!((actual, actual_batch), (wanted, wanted_batch));
+        }
+    }
+
+    #[test]
+    fn vs02_c2b_direct_binary_rejects_extra_missing_and_noncanonical_sections() {
+        let shared = resources();
+        let searched = commit(&shared);
+        let command = ParticipantCommand::Direct(searched);
+        let mut wire = vec![0; command_len(&command).unwrap()];
+        encode(&command, &mut wire).unwrap();
+        let (metadata, section) = split(&wire).unwrap();
+        for bad in [
+            frame(metadata, &[0, 0]),
+            frame(metadata, &section[..section.len() - 1]),
+            frame(metadata, &[section, &[0]].concat()),
+            frame(&[b" ", metadata].concat(), section),
+        ] {
+            assert!(decode(&bad, owner(&shared)).is_err(), "{bad:?}");
+        }
+        let mut limit = vec![0; MAX_FIXED_COMMAND_BYTES];
+        assert_eq!(
+            split(&limit).unwrap().1.len(),
+            MAX_FIXED_COMMAND_BYTES - HEADER_LENGTH_BYTES
+        );
+        limit.push(0);
+        assert!(split(&limit).is_err());
+    }
+
+    #[test]
+    fn vs02_c2b_direct_binary_caps_vector_lengths_and_counts() {
+        let shared = resources();
+        let owner = owner(&shared);
+        let section = |length: usize| {
+            let mut input = vec![1, 1, 0, 1, 0, VectorKind::Dense.code()];
+            input.extend_from_slice(&(length as u32).to_le_bytes());
+            input.resize(input.len() + length, 3);
+            input
+        };
+        for length in [4, MAX_VECTOR_BYTES] {
+            let data = section(length);
+            let mut input = data.as_slice();
+            let search = decode_search(&mut input, &owner).unwrap().unwrap();
+            assert_eq!(
+                search.vectors[0].value.as_ref().unwrap().byte_len(),
+                Some(length)
+            );
+            assert!(input.is_empty());
+        }
+        for length in [3, MAX_VECTOR_BYTES + 4] {
+            assert!(decode_search(&mut section(length).as_slice(), &owner).is_err());
+        }
+        assert!(check_counts(3, MAX_SEARCH_COLUMNS - 3).is_ok());
+        assert!(check_counts(3, MAX_SEARCH_COLUMNS - 2).is_err());
+    }
+
+    #[test]
+    fn vs02_c2b_direct_binary_caps_members_writes_and_header_lists() {
+        let shared = resources();
+        let commit = commit(&shared);
+        assert!(check_members(&[]).is_err());
+        for len in [1, MAX_DIRECT_BATCH_MEMBERS, MAX_DIRECT_BATCH_MEMBERS + 1] {
+            assert_eq!(
+                check_members(&vec![commit.clone(); len]).is_ok(),
+                len <= MAX_DIRECT_BATCH_MEMBERS
+            );
+        }
+        for len in [0, 1, MAX_DIRECT_WRITES, MAX_DIRECT_WRITES + 1] {
+            let mut member = commit.clone();
+            member.writes.resize(len, commit.writes[0].clone());
+            assert_eq!(
+                check_members(&[member]).is_ok(),
+                (1..=MAX_DIRECT_WRITES).contains(&len)
+            );
+        }
+        for len in [0, 1, 2, 3] {
+            let json = serde_json::to_vec(&vec![7; len]).unwrap();
+            let result = serde_json::from_slice::<Bounded<u8, 2>>(&json);
+            if len <= 2 {
+                assert_eq!(result.unwrap().0, vec![7; len]);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+}

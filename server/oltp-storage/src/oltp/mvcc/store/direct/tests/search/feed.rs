@@ -352,3 +352,130 @@ async fn vs02_random_logs_feed_exactly_what_applied() {
         }
     }
 }
+
+#[tokio::test]
+async fn vs02_c2b_feed_keeps_the_applied_frontier_and_validates_page_limits() {
+    use crate::oltp::mvcc::store::feed::FeedFrom;
+
+    let mut s = S::new().await;
+    s.close(10).await;
+    let recorded = s.last();
+    s.close(9).await; // Advances apply but leaves no feed record.
+    let applied = s.last();
+    for (entries, bytes) in [(0, 64 << 10), (1025, 64 << 10), (1, (64 << 10) - 1)] {
+        assert!(
+            s.f.machine()
+                .change_page(START, entries, bytes)
+                .await
+                .is_err()
+        );
+        assert!(
+            s.f.machine()
+                .tail_page(1, FeedFrom::Start, entries, bytes)
+                .await
+                .is_err()
+        );
+    }
+    let plain = S::plain(Some(&FaultFs::new())).await;
+    let inactive = plain.f.machine().change_page(0, 1, 64 << 10).await.unwrap();
+    assert!(matches!(inactive.payload().unwrap(), ChangePage::Inactive));
+    assert_eq!(inactive.decode_owner().unwrap().bytes(), 384 << 10);
+    for after in [START, recorded, applied] {
+        let page =
+            s.f.machine()
+                .tail_page(1, FeedFrom::After(after), 1, 64 << 10)
+                .await
+                .unwrap();
+        let ChangePage::Changes { entries, through } = &page.payload().unwrap().page else {
+            panic!("{page:?}");
+        };
+        assert_eq!(through.index, applied);
+        assert_eq!(entries.len(), usize::from(after < recorded));
+        let consumed = if after < recorded { 1024 + 8 } else { 0 };
+        assert_eq!(page.decode_owner().unwrap().bytes(), (192 << 10) + consumed);
+    }
+    let page =
+        s.f.machine()
+            .tail_page(1, FeedFrom::After(applied + 2), 1, 64 << 10)
+            .await
+            .unwrap();
+    assert!(
+        matches!(page.payload().unwrap().page, ChangePage::Behind { applied: at } if at.index == applied)
+    );
+}
+
+#[tokio::test]
+async fn vs02_c2b_feed_checks_the_stored_metadata_size() {
+    let mut s = S::new().await;
+    let machine = s.f.machine();
+    let config = machine
+        .store()
+        .read(BUDGET, |view| {
+            let raw = view.pinned(CONFIG)?.unwrap();
+            view.copy_output(&raw)
+        })
+        .await
+        .unwrap();
+    for size in [METADATA_BYTES, METADATA_BYTES + 1] {
+        let mut padded = config.as_slice().to_vec();
+        padded.resize(size, b' ');
+        s.tamper(move |tx| tx.put(CONFIG, &padded)).await;
+        let result = s.f.machine().change_page(START, 1, 64 << 10).await;
+        assert_eq!(result.is_ok(), size == METADATA_BYTES);
+    }
+}
+
+#[tokio::test]
+async fn vs16_c2b_feed_collection_keeps_the_oldest_row_and_releases_a_sampled_cut() {
+    use crate::oltp::mvcc::store::feed::collection_cut;
+
+    let mut s = S::new().await;
+    s.direct(15, s.write(1, None, Some(row(1, 1)), Vec::new()))
+        .await;
+    s.direct(11, s.write(2, None, Some(row(2, 2)), Vec::new()))
+        .await;
+    let store = s.f.machine().store();
+    let log = collection_log(store).await.unwrap();
+    assert_eq!(log.oldest, Some(ts(11)));
+    let first = log.through + 1;
+    s.tamper(move |tx| {
+        assert_eq!(
+            collection_cut(tx, position(first), log.through, ts(15))?,
+            ts(15)
+        );
+        Ok(())
+    })
+    .await;
+    s.tamper(move |tx| {
+        assert_eq!(
+            collection_cut(tx, position(first + 1), first, ts(20))?,
+            ts(20)
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn vs02_c2b_feed_floor_wall_clock_matches_the_requested_close() {
+    use crate::oltp::mvcc::store::feed::floor_unix_ms;
+
+    let mut s = S::new().await;
+    s.close(10).await;
+    s.close(20).await;
+    for (floor, expected) in [(10, 100), (20, 200), (15, 0)] {
+        let result =
+            s.f.machine()
+                .store()
+                .read(BUDGET, move |view| {
+                    let wall = floor_unix_ms(view, ts(floor))?;
+                    view.encode(&wall)
+                })
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<u64>(result.as_slice()).unwrap(),
+            expected
+        );
+    }
+}
