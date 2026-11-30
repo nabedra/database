@@ -146,3 +146,25 @@ The 100,000-row dataset is the largest size supported by Nabedra. Cells show the
 | Polars local | 2.058 / 3.465 | 2.189 / 2.772 | 4.857 / 6.290 | 2.445 / 3.706 | 3.581 / 4.423 |
 
 ![Warm query median and p95 latency by path and row count](results/2026-11-30-cdfc6763344f/query-ingest/latency.png)
+
+### 10,000-row concurrency checkpoint
+
+This checkpoint preserves all eight 10,000-row paths from the separate 60-second run. The larger
+concurrency tiers continue on the same standalone build. Each cell gives correct in-window queries
+per second and the error count. The report includes p50, p95 and p99 and the sampled system load.
+Nabedra's 32-client setup failed before any timed queries, so the table records the setup failure.
+
+| Path | 1 client | 8 clients | 32 clients |
+| --- | --- | --- | --- |
+| Nabedra OLAP | 18.08 / 0 | 53.62 / 2,139 | setup failed |
+| PySpark local | 28.68 / 0 | 100.78 / 0 | 82.73 / 0 |
+| PySpark S3 | 15.18 / 0 | 68.93 / 0 | 66.23 / 0 |
+| DuckDB local | 415.57 / 0 | 1,643.13 / 0 | 1,362.52 / 0 |
+| DuckDB S3 | 178.57 / 0 | 761.82 / 0 | 983.23 / 0 |
+| ClickHouse MergeTree | 197.33 / 0 | 675.90 / 0 | 633.43 / 0 |
+| ClickHouse S3 | 76.35 / 0 | 353.07 / 0 | 459.13 / 0 |
+| Polars local | 320.32 / 0 | 2,298.27 / 0 | 1,718.67 / 0 |
+
+[10k concurrency report](results/2026-11-30-cdfc6763344f/concurrency-10k/report.md)
+
+![Correct queries per second by client count at 10,000 rows](results/2026-11-30-cdfc6763344f/concurrency-10k/throughput.png)
