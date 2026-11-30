@@ -7,10 +7,11 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-from .workload import query_sql
+from .workload import COLUMNS, INT_COLUMNS, query_sql
 
 
 SPARK_VERSION = "4.1.3"
@@ -124,6 +125,7 @@ def prepare(env, stack, names):
         "java_vendor": jvm.java.lang.System.getProperty("java.vendor"),
         "master": context.master,
         "scheduler": "FIFO",
+        "source_binding": "shared schema and uncached global temporary view per dataset",
         "driver_heap_bytes": jvm.java.lang.Runtime.getRuntime().maxMemory(),
         "task_parallelism": context.defaultParallelism,
     }
@@ -146,14 +148,21 @@ def prepare(env, stack, names):
 
 
 class SparkEngine:
-    def __init__(self, runtime, parquet_path):
+    def __init__(self, runtime, parquet_path, stack):
         self.runtime = runtime
         self.versions = runtime.versions
-        self.source = "parquet.`" + parquet_path.replace("`", "``") + "`"
+        schema = ", ".join(f"{name} " + ("BIGINT" if name in INT_COLUMNS else
+                                       "DOUBLE" if name == "amount" else "STRING")
+                           for name in COLUMNS)
+        started = time.perf_counter()
+        runtime.session.read.schema(schema).parquet(parquet_path).createGlobalTempView("events")
+        self.source_prepare_seconds = time.perf_counter() - started
+        stack.callback(runtime.session.catalog.dropGlobalTempView, "events")
+        self.source = "global_temp.events"
 
     def client(self, stack):
         # Independent SQL sessions in one application use the same local
-        # executor and Spark's default FIFO scheduler. There is no cached view.
+        # executor, a metadata-only view, and Spark's default FIFO scheduler.
         session = self.runtime.session.newSession()
 
         def execute(query_name, key):
@@ -178,4 +187,4 @@ def open_engine(name, env, dataset, stack, prepared=None):
         path = f"s3a://{env.bucket}/{dataset.s3_prefix}"
     else:
         path = str(dataset.directory.resolve())
-    return SparkEngine(runtime, path)
+    return SparkEngine(runtime, path, stack)

@@ -364,6 +364,8 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                 else:
                     engine = alternative_engines.open_engine(name, env, dataset, cell_stack, prepared["alternatives"])
                 results["versions"][name] = engine.versions
+                if hasattr(engine, "source_prepare_seconds"):
+                    record["source_prepare_seconds"] = engine.source_prepare_seconds
                 record["ingest_load_before"] = wait_for_load(args.load_limit)
                 record["ingest"] = engine.ingest()
                 record["query_load_before"] = wait_for_load(args.load_limit)

@@ -130,9 +130,11 @@ def render_report(results, artifact_prefix=""):
     ))
     lines.append("")
     lines.extend(table(
-        ("Rows", "Path", "Ingest (s)", "Boundary", "Run order", "Load before", "Load after", "Status"),
+        ("Rows", "Path", "Ingest (s)", "Boundary", "Source registration (s)",
+         "Run order", "Load before", "Load after", "Status"),
         ((f"{r['rows']:,}", run_label(r), (r.get("ingest") or {}).get("seconds"),
-          (r.get("ingest") or {}).get("boundary"), r.get("order"), r.get("load_before"),
+          (r.get("ingest") or {}).get("boundary"), r.get("source_prepare_seconds"),
+          r.get("order"), r.get("load_before"),
           r.get("load_after"), status(r)) for r in runs),
     ))
 
