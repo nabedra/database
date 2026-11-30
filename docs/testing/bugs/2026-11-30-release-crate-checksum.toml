@@ -1,0 +1,14 @@
+id = "RELEASE-crate-checksum"
+title = "A publish rerun skips a crates.io archive without comparing its SHA-256"
+class = "other"
+module = "testing"
+guarantees = []
+scenarios = []
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "scripts/release/tests/test_publish.py::PublishTests.test_wrong_checksum_stops_before_any_upload"
+seed = "unknown"
+why_not_caught = "The rehearsal exercised version presence but supplied no conflicting archives."
+invariant_added = "A version is skipped only after a locked Cargo package matches the indexed SHA-256. Yanked versions fail and newly published versions are checked before the next upload."
+fix_commits = ["6c49a41662c2072ac4da5383cdda3e316c097d19"]
+revert_patch_ok = true

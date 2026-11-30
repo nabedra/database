@@ -82,7 +82,7 @@ establish AWS or Kubernetes behavior.
 Install the native server from crates.io with Rust 1.94.1 or newer and Cargo:
 
 ```sh
-cargo install nabedra-database --version 0.1.1 --locked
+cargo install nabedra-database --version 0.3.0 --locked
 nabedra-db --version
 ```
 

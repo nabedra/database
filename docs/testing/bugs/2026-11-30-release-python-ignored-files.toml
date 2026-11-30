@@ -1,0 +1,14 @@
+id = "RELEASE-python-ignored-files"
+title = "Python publishing can bundle ignored files from the working checkout"
+class = "other"
+module = "testing"
+guarantees = []
+scenarios = []
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "scripts/release/tests/test_publish.py::PublishTests.test_python_build_excludes_ignored_checkout_files"
+seed = "unknown"
+why_not_caught = "The clean-tree check ignores build directories that setuptools can still discover as Python packages."
+invariant_added = "The driver builds Python distributions from the files in the release commit and runs Twine check before uploading any artifact."
+fix_commits = ["74923c762fa86a44a692737cd59eaca397e1d463"]
+revert_patch_ok = true

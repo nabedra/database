@@ -51,7 +51,7 @@ configuration, protected token files, shared compute and gateway middleware.
 For direct native deployment, install the S3-enabled server from crates.io:
 
 ```sh
-cargo install nabedra-database --version 0.1.1 --locked
+cargo install nabedra-database --version 0.3.0 --locked
 nabedra-db --version
 ```
 
