@@ -263,6 +263,8 @@ def _terminate(process):
 def start_nabedra(env, s3, binary, stack, rows, task_memory_mib):
     from acceptance_nodes import announcement, receive, send, write
     from botocore.exceptions import ClientError
+    from nabedra import Database
+    from nabedra.errors import NabedraError
 
     directory = env.run_dir / f"nabedra-{rows}-{task_memory_mib}"
     namespace = directory.name + "/"
@@ -336,7 +338,23 @@ def start_nabedra(env, s3, binary, stack, rows, task_memory_mib):
                        for node in json.load(stream)["nodes"])
 
     until_ready(registered, "Nabedra worker did not register")
-    return api_url, auth["data_token"]
+    probes = 0
+    last_error = None
+    with Database(api_url, token=auth["data_token"], mode="olap", timeout=3) as database:
+        def queryable():
+            nonlocal probes, last_error
+            probes += 1
+            try:
+                return database.tables() == []
+            except NabedraError as error:
+                last_error = type(error).__name__
+                return False
+
+        try:
+            until_ready(queryable, "Nabedra empty catalog did not become queryable")
+        except RuntimeError as error:
+            raise RuntimeError(f"{error} ({probes} read-only probes; last error {last_error})") from None
+    return api_url, auth["data_token"], probes
 
 
 
@@ -361,7 +379,10 @@ class NabedraEngine:
         inserted = 0
         with self._database() as database:
             started = time.perf_counter()
-            table = database.create_table(self.dataset.s3_prefix, schema, key="id")
+            try:
+                table = database.create_table(self.dataset.s3_prefix, schema, key="id")
+            except Exception as error:
+                raise RuntimeError(f"table creation failed: {type(error).__name__}: {error}") from None
             for path in self.dataset.paths:
                 for batch in pq.ParquetFile(path).iter_batches(batch_size=INSERT_BATCH_ROWS):
                     try:

@@ -363,8 +363,9 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                 record["load_samples"] = samples
                 if name in NABEDRA_ENGINES:
                     task_memory_mib = NABEDRA_ENGINES[name]
-                    server = start_nabedra(env, s3, binary, cell_stack, rows, task_memory_mib)
-                    engine = NabedraEngine(*server, dataset, {
+                    url, token, probes = start_nabedra(env, s3, binary, cell_stack, rows, task_memory_mib)
+                    record["readiness_probes"] = probes
+                    engine = NabedraEngine(url, token, dataset, {
                         **versions, "task_memory_mib": task_memory_mib, "partition_mib": 64,
                     })
                 elif name.startswith("spark-"):
