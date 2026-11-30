@@ -1,0 +1,12 @@
+# Crate                       Direct in-tree dependencies (including optional and development)
+nabedra-check                 # None.
+nabedra-rt                    # None.
+nabedra-kv                    # nabedra-rt.
+nabedra-protocol              # None.
+nabedra-resources             # nabedra-protocol, nabedra-rt, and nabedra-check for tests.
+nabedra-oltp-types            # nabedra-protocol, nabedra-resources, and optional nabedra-rt.
+nabedra-sim                   # nabedra-check and nabedra-rt.
+nabedra-oltp-storage          # nabedra-kv, nabedra-oltp-types, nabedra-protocol, nabedra-resources, nabedra-rt, and optional nabedra-sim.
+nabedra-transport             # nabedra-oltp-types, nabedra-protocol, nabedra-resources, and nabedra-rt.
+nabedra-oltp-replication      # nabedra-kv, nabedra-oltp-storage, nabedra-oltp-types, nabedra-protocol, nabedra-resources, nabedra-rt, and nabedra-transport.
+nabedra-database              # nabedra-check for tests, nabedra-rt, and optional nabedra-kv, nabedra-oltp-replication, nabedra-oltp-storage, nabedra-oltp-types, nabedra-protocol, nabedra-resources, nabedra-sim, and nabedra-transport.
