@@ -1,0 +1,14 @@
+id = "REVIEW-supervised-restart-without-cold-start"
+title = "A supervised restart without --cold-start after a full stop reported ready while no request could be served"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G07"]
+scenarios = ["R04"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/cluster/runtime.rs restart_without_cold_start_needs_a_worker_of_the_previous_run; readiness_requires_live_authority_fenced_catalog_and_coordinator; scripts/acceptance_scheduler_restart.py S01"
+seed = "unknown"
+why_not_caught = "Restart tests always used --cold-start after a full stop, and supervised /health/ready returned a constant true."
+invariant_added = "A non-cold supervised start over an existing run proceeds only while a worker of that run answers; otherwise it refuses before readiness and writes nothing. Supervised readiness requires a bounded control and catalog read, a live fenced scheduler and an answering coordinator."
+fix_commits = ["e05b65fd1bd4db921cdb29c54343142b262abc15"]
+revert_patch_ok = true

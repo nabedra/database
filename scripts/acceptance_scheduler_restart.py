@@ -1,0 +1,148 @@
+"""Supervised restarts against the local CAS store: identity before any write, no
+adoption of a standalone catalog, honest readiness, and --cold-start after a full stop.
+
+Requires Python 3.11 and a supplied nabedra-db binary. No AWS/provider claim.
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from acceptance_nodes import exact, write, send
+from acceptance_scheduler import Cluster, Evidence, wait_for
+
+
+def objects(cluster, prefix):
+    with sqlite3.connect(cluster.database) as db:
+        return {key: hashlib.sha256(body).hexdigest() for key, body in db.execute(
+            'SELECT key, body FROM objects WHERE key LIKE ?', (prefix + '%',))}
+
+
+def document(cluster, key):
+    with sqlite3.connect(cluster.database) as db:
+        row = db.execute('SELECT body FROM objects WHERE key=?', (key,)).fetchone()
+    return None if row is None else json.loads(row[0])
+
+
+def refused(cluster, config, cold):
+    """Start one API process that must refuse before readiness. Returns its fatal code."""
+    channel, child_channel = socket.socketpair()
+    channel.settimeout(40)
+    args = [str(cluster.binary), 'api', '--config', str(config)] + (['--cold-start'] if cold else [])
+    began = time.monotonic()
+    process = subprocess.Popen(args, env=dict(cluster.env, NABEDRA_SUPERVISOR_FD=str(child_channel.fileno())),
+                               pass_fds=(child_channel.fileno(),), stdout=cluster.diagnostics,
+                               stderr=cluster.diagnostics)
+    child_channel.close()
+    try:
+        send(channel, {'version': 1, 'type': 'init', 'name': 'Scheduler', 'initial_policy': {
+             'mode': 'fixed', 'desired': 3, 'min_nodes': 3, 'max_nodes': 3},
+             'provisioning': 'external', 'bridge': None})
+        message = json.loads(exact(channel, struct.unpack(">I", exact(channel, 4))[0]))
+        assert message['type'] == 'fatal', message
+        assert process.wait(20) != 0
+        return message['code'], time.monotonic() - began
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        channel.close()
+
+
+def ready(cluster):
+    connection = http.client.HTTPConnection(cluster.api_door.url.split('://')[1], timeout=10)
+    try:
+        connection.request('GET', '/health/ready')
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def run(binary):
+    evidence = Evidence(binary)
+    with tempfile.TemporaryDirectory(prefix='nabedra-restart-') as directory:
+        cluster = Cluster(binary, directory)
+        try:
+            config = json.loads((cluster.root / 'api.json').read_text())
+            cluster.start_worker(10, 1)
+            status, result = cluster.operation('table.create', {
+                'name': 'items', 'schema': {'id': 'int64'}, 'key': 'id', 'format': 'parquet'})
+            assert status == 200, result
+            table = result['data']['id']
+            status, _ = cluster.operation('table.insert', {'table_id': table, 'row': {'id': 1}})
+            assert status == 200
+            query = {'table_id': table, 'query': {'select': None, 'filter': None, 'order_by': None, 'limit': None}}
+            assert ready(cluster) == (200, b'true')
+            # Wrong identity with --cold-start, while the real cluster serves.
+            other = dict(config, cluster_id=str(uuid.uuid4()))
+            write(cluster.root / 'other.json', other)
+            fence = document(cluster, 'scheduler/catalog.json')['fence']
+            code, _ = refused(cluster, cluster.root / 'other.json', cold=True)
+            assert code == 'incompatible_cluster', code
+            assert document(cluster, 'scheduler/catalog.json')['fence'] == fence
+            status, count = cluster.operation('query.count', query)
+            assert status == 200 and count['data'] == 1, count
+            evidence.append('S02: a wrong-identity cold start is refused as incompatible_cluster and never fences the live catalog')
+            # Full stop. Nothing holds the previous run's queue any more.
+            for process, _, _ in cluster.workers.values():
+                process.kill()
+                process.wait(10)
+            cluster.stop_api()
+            stopped = objects(cluster, 'scheduler/')
+            code, _ = refused(cluster, cluster.root / 'other.json', cold=True)
+            assert code == 'incompatible_cluster', code
+            assert objects(cluster, 'scheduler/') == stopped
+            evidence.append('S02: after a full stop a wrong-identity cold start leaves storage byte-for-byte unchanged')
+            code, elapsed = refused(cluster, cluster.root / 'api.json', cold=False)
+            assert code == 'startup_failed' and elapsed < 10, (code, elapsed)
+            assert objects(cluster, 'scheduler/') == stopped
+            evidence.append('S01: a restart without --cold-start after a full stop is refused before readiness, without writes')
+            cluster.start_api(cold=True)
+            # Readiness stays false until a worker of the new run coordinates.
+            status, body = ready(cluster)
+            assert (status, body) == (503, b'false'), (status, body)
+            cluster.start_worker(40, 1)
+            wait_for(lambda: ready(cluster)[0] == 200, 'readiness did not follow the new coordinator', 60)
+            status, count = cluster.operation('query.count', query)
+            assert status == 200 and count['data'] == 1, count
+            evidence.append('S01/DR-5: the cold start reports ready only when its coordinator answers, then serves the row')
+            # A standalone database: a catalog and no cluster control root.
+            standalone = dict(config, storage=dict(config['storage'], options=dict(
+                config['storage']['options'], namespace='native/')))
+            write(cluster.root / 'native.json', standalone)
+            with sqlite3.connect(cluster.database) as db:
+                body = db.execute("SELECT body FROM objects WHERE key='scheduler/catalog.json'").fetchone()[0]
+                columns = [row[1] for row in db.execute('PRAGMA table_info(objects)')]
+                row = db.execute('SELECT * FROM objects WHERE key=?', ('scheduler/catalog.json',)).fetchone()
+                values = dict(zip(columns, row), key='native/catalog.json', body=body)
+                db.execute(f"INSERT INTO objects ({','.join(columns)}) VALUES ({','.join('?' * len(columns))})",
+                           [values[c] for c in columns])
+            native = objects(cluster, 'native/')
+            for cold in (False, True):
+                code, _ = refused(cluster, cluster.root / 'native.json', cold=cold)
+                assert code == 'incompatible_cluster', (cold, code)
+                assert objects(cluster, 'native/') == native
+            evidence.append('S03: a supervised start never adopts a standalone catalog and writes nothing under its prefix')
+            print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))
+        except BaseException:
+            cluster.diagnostics.flush()
+            sys.stderr.write((Path(directory) / 'diagnostics').read_text(errors='replace')[-20000:])
+            raise
+        finally:
+            cluster.close()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, required=True)
+    run(parser.parse_args().binary.resolve())

@@ -1,0 +1,14 @@
+id = "REVIEW-attach-refusal-code"
+title = "A supervised identity mismatch was reported as startup_failed instead of incompatible_cluster"
+class = "other"
+module = "olap"
+guarantees = []
+scenarios = []
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/cluster/attachment/tests.rs wrong_identity_startup_leaves_an_existing_cluster_byte_for_byte_unchanged; scripts/acceptance_scheduler_restart.py S02"
+seed = "unknown"
+why_not_caught = "Attachment unit tests checked the StartupError value; the process boundary mapped every error to startup_failed and no process test asserted the fatal code."
+invariant_added = "Attach refusals reach the supervisor as incompatible_cluster, and a wrong-identity start, cold or not, writes nothing."
+fix_commits = ["3d06bc7061af73951b0f2f30671cead0677d93d9"]
+revert_patch_ok = true

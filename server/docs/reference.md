@@ -228,6 +228,22 @@ readable supported catalog and `503` on failure or timeout. Readiness does not
 scan snapshots or prove write access. Both routes are unauthenticated, bypass
 operation admission, return empty bodies and expose no configuration.
 
+A supervised (fixed or autoscale) API answers `GET /health/ready` with `200`
+only when a bounded read of the control root and the catalog succeeds within
+two seconds, a live controller holds the scheduler, the catalog is fenced at
+that scheduler term, and, once workers are ready, the coordinating worker
+answers. It returns `503` otherwise, for example while a cold start waits for
+its first worker to join. With no ready workers it stays ready for
+administration.
+
+A supervised API started without `--cold-start` joins the run of live workers.
+When no worker of the previous run answers (after a full stop), it refuses to
+start with `startup_failed` and writes nothing; start it again with
+`--cold-start` once every old worker and API process has stopped. A storage
+prefix holding a standalone database (a catalog without `cluster/control.json`)
+or another cluster's control root is refused with `incompatible_cluster`, also
+without any write.
+
 `POST /v1/operations` requires `Authorization: Bearer <token>` and
 `Content-Type: application/json`. This lists table descriptors sorted by name:
 
