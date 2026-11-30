@@ -1,18 +1,18 @@
 #!/usr/bin/env node
-import { spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { existsSync, mkdtempSync, realpathSync, rmSync, unlinkSync } from "node:fs"
+import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs"
 import { createServer } from "node:net"
 import { constants, tmpdir } from "node:os"
-import { extname, join, resolve } from "node:path"
+import { dirname, extname, join, resolve } from "node:path"
 import { createInterface } from "node:readline/promises"
 import { fileURLToPath } from "node:url"
 import { parseArgs, type ParseArgsConfig } from "node:util"
 import { binaryVersion, resolveServerBinary } from "./binary.js"
 import { ControlTransport } from "./controlTransport.js"
-import { ConfigError, defaultResources, example, fields, load, origin, protectedWrite,
-  readFile, readJson, resolvePaths, s3Storage, validate } from "./cliConfig.js"
+import { ConfigError, IncompatibleCluster, SetupError, defaultResources, example, fields, load, origin,
+  protectedWrite, readFile, readJson, resolvePaths, s3Storage, tokenFormat, validToken, validate } from "./cliConfig.js"
 import { NabedraError, ValidationError } from "./errors.js"
 import { superviseApi } from "./serveProcess.js"
 import { encodeJson, isJsonObject, type JsonObject } from "./transport.js"
@@ -21,6 +21,8 @@ import { validateIdentifier } from "./validation.js"
 const configName = "nabedra-database.json"
 const cliVersion = "0.2.2"
 const binaryFailure = "Cannot launch compatible nabedra-db. Set NABEDRA_SERVER_BINARY to an executable file path or put nabedra-db on PATH."
+const startupFailed = "nabedra: the server failed to start (startup_failed). If the storage already holds a "
+  + "database, use the config and auth file from its first launch, unchanged. After a full stop, add --cold-start."
 const tokenKeys = ["admin_token", "data_token", "enrollment_token"] as const
 const signaled = ["SIGINT", "SIGTERM"] as const
 const commandNames = ["init", "serve", "doctor", "worker", "cluster"] as const
@@ -63,25 +65,69 @@ function count(value: string | undefined, defaultValue: number, minimum: number,
   return parsed
 }
 
-function token(value: unknown): string {
-  if (typeof value !== "string" || !/^[!-~]{43,4096}(?![\s\S])/.test(value)) {
-    throw new ConfigError("Invalid protected token file")
-  }
+function token(value: unknown, message: string, suffix = ""): string {
+  if (!validToken(value)) throw new SetupError(message + " " + tokenFormat + (suffix ? "." + suffix : ""))
   return value
 }
 
 function readToken(path: string, key?: keyof Auth): string {
-  const bytes = readFile(path, { secret: true, limit: key ? 16_384 : 4096 })
-  if (bytes.some(byte => byte > 127)) throw new ConfigError("Invalid protected token file")
-  const data = bytes.toString("ascii").trim()
-  return token(key && data.startsWith("{") ? fields(readJson(path, true), tokenKeys)[key] : data)
+  const message = `The token in ${path} is not valid.`
+  let bytes = readFile(path, { secret: true, limit: 16_384 })
+  const text = bytes.toString("latin1")
+  if (key && text.trimStart().startsWith("{")) {
+    return token(fields(readJson(path, true), tokenKeys)[key], message)
+  }
+  // Only a final line ending is removed; other bytes are part of the token.
+  if (text.endsWith("\r\n")) bytes = bytes.subarray(0, bytes.length - 2)
+  else if (text.endsWith("\n")) bytes = bytes.subarray(0, bytes.length - 1)
+  if (bytes.some(byte => byte > 127)) throw new SetupError(message + " " + tokenFormat)
+  return token(bytes.toString("ascii"), message)
 }
 
 function auth(config: JsonObject): Auth {
-  const record = fields(readJson(String(config.auth_file), true), tokenKeys)
-  const parsed = Object.fromEntries(tokenKeys.map(key => [key, token(record[key])])) as Auth
-  if (new Set(Object.values(parsed)).size !== 3) throw new ConfigError("Admin, data and enrollment tokens must differ")
+  const path = String(config.auth_file)
+  const restore = " Restore the original auth file from this database's first setup. A new file with "
+    + "new tokens cannot open a database that has already run."
+  let mode: number
+  try {
+    mode = statSync(path).mode
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new SetupError(`The auth file ${path} is missing.` + restore)
+    }
+    throw error
+  }
+  if (mode & 0o077) throw new SetupError(`The auth file ${path} is readable by other users. Run: chmod 600 ${shellQuote(path)}`)
+  let record: JsonObject
+  try {
+    record = fields(readJson(path, true), tokenKeys)
+  } catch (error) {
+    if (error instanceof ConfigError || (error as NodeJS.ErrnoException).code !== undefined) {
+      throw new SetupError(`The auth file ${path} is not a valid auth file.` + restore)
+    }
+    throw error
+  }
+  const parsed = Object.fromEntries(tokenKeys.map(key =>
+    [key, token(record[key], `A token in ${path} is not valid.`, restore)])) as Auth
+  if (new Set(Object.values(parsed)).size !== 3) {
+    throw new SetupError(`The admin, data and enrollment tokens in ${path} must differ.` + restore)
+  }
   return parsed
+}
+
+/** Writes new auth material, then the config that names it. */
+function writeSetup(output: string, authFile: string, config: JsonObject, credentials?: Auth): void {
+  if (credentials) protectedWrite(authFile, credentials)
+  try {
+    protectedWrite(output, config)
+  } catch (error) {
+    if (credentials) unlinkSync(authFile)
+    throw error
+  }
+}
+
+function shellQuote(value: string): string {
+  return /^[A-Za-z0-9_./:@%+=-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'"
 }
 
 function printJson(value: unknown, pretty = false): void {
@@ -118,23 +164,18 @@ async function init(values: Values): Promise<number> {
     if (existsSync(output) || (!authFlag && existsSync(authFile))) throw new ConfigError("Refusing to overwrite configuration or credentials")
     const config = validate(example(mode, storage, authFile, count(string(values, "threads-per-worker"), 4, 1, 256)))
     const flags = ["admin-token-file", "data-token-file", "enrollment-token-file"]
+    let credentials: Auth | undefined
     if (authFlag) {
       if (flags.some(flag => values[flag])) throw new ConfigError("Use auth-file or individual token files")
       auth(config)
     } else {
-      const credentials = Object.fromEntries(tokenKeys.map((key, index) => {
+      credentials = Object.fromEntries(tokenKeys.map((key, index) => {
         const path = string(values, flags[index])
         return [key, path ? readToken(path) : randomBytes(32).toString("base64url")]
-      }))
+      })) as Auth
       if (new Set(Object.values(credentials)).size !== 3) throw new ConfigError("Admin, data and enrollment tokens must differ")
-      protectedWrite(authFile, credentials)
     }
-    try {
-      protectedWrite(output, config)
-    } catch (error) {
-      if (!authFlag) unlinkSync(authFile)
-      throw error
-    }
+    writeSetup(output, authFile, config, credentials)
     printJson({ config: output, auth_file: authFile })
     return 0
   } finally {
@@ -170,6 +211,8 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
   const workerFailure = new AbortController()
   let workerExit: number | undefined
   let stopping = false
+  const diagnostics: Buffer[] = []
+  let diagnosticBytes = 0
   try {
     protectedWrite(path, config)
     const state = await superviseApi(path, {
@@ -178,6 +221,10 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
       provisioning: "external", bridge: null,
     }, {
       binary, coldStart, announcement: "nabedra.serve.launched", failureSignal: workerFailure.signal,
+      onDiagnostics(chunk) {
+        if (diagnosticBytes < 1 << 20) diagnostics.push(chunk.subarray(0, (1 << 20) - diagnosticBytes))
+        diagnosticBytes += chunk.length
+      },
       async onReady() {
         for (let index = 0; index < (embeddedOltp ? 0 : workers); ++index) {
           const id = randomUUID()
@@ -212,12 +259,30 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
     return state.signal ? 128 + constants.signals[state.signal] : workerExit ?? 0
   } catch (error) {
     if (workerExit !== undefined) return workerExit
+    if (error instanceof NabedraError && (error.code === "incompatible_cluster" || error.code === "startup_failed")) {
+      for (const line of serverReason(Buffer.concat(diagnostics), credentials)) process.stderr.write(line + "\n")
+    }
+    if (error instanceof NabedraError && error.code === "incompatible_cluster") throw new IncompatibleCluster()
+    if (error instanceof NabedraError && error.code === "startup_failed") {
+      process.stderr.write(startupFailed + "\n")
+      return 1
+    }
     throw error
   } finally {
     stopping = true
     await drainChildren(children, "SIGKILL", 1_000)
     rmSync(directory, { recursive: true, force: true })
   }
+}
+
+/** The server's own `nabedra-db: ...` refusal lines, with any token redacted; the last `limit` of them. */
+function serverReason(data: Buffer, credentials: Auth, limit = 8): string[] {
+  const secrets = [...Object.values(credentials), process.env.NABEDRA_TOKEN ?? ""].filter(secret => secret.length >= 8)
+  return data.toString("utf8").split(/\r?\n/).filter(line => line.startsWith("nabedra-db: ")).map(line => {
+    for (const secret of secrets) line = line.replaceAll(secret, "<redacted>")
+    // Like Python's str.isprintable: drop control, format and separator characters except space.
+    return line.replace(/(?! )[\p{C}\p{Z}]/gu, "").slice(0, 2000)
+  }).slice(-limit)
 }
 
 async function drainChildren(children: { process: ChildProcess; exited: ReturnType<typeof observe> }[],
@@ -233,6 +298,98 @@ async function drainChildren(children: { process: ChildProcess; exited: ReturnTy
   }
 }
 
+function sameStorage(configured: unknown, requested: JsonObject): boolean {
+  const key = (storage: JsonObject) => {
+    const options = storage.options as JsonObject
+    return JSON.stringify([storage.driver, options.bucket ?? null,
+      String(options.namespace).replace(/^\/+|\/+$/g, ""), options.region ?? null])
+  }
+  return isJsonObject(configured) && key(configured) === key(requested)
+}
+
+/** The storage could not be read before a launch; a runtime failure. */
+class StorageCheckError extends SetupError {}
+
+/**
+ * Asks the read-only doctor whether this database's control object exists.
+ * The doctor reads the saved config and auth file in place and writes nothing.
+ */
+function controlState(binary: string, configPath: string, uri: string): "verified" | "object_absent" {
+  let state: unknown
+  try {
+    const result = spawnSync(binary, ["doctor", "--config", configPath, "--json"],
+      { stdio: ["ignore", "pipe", "ignore"], timeout: 60_000, encoding: "utf8" })
+    if (result.status === 0) {
+      const record = JSON.parse(result.stdout.split("\n")[0]) as JsonObject
+      if (record.ok === true) state = record.storage_read
+    }
+  } catch {
+    state = undefined
+  }
+  if (state === "verified" || state === "object_absent") return state
+  throw new StorageCheckError(`Cannot read ${uri} to check the database. Check the AWS credentials, `
+    + "region and bucket. Nothing was started.")
+}
+
+/**
+ * Serves the fixed database whose setup `init` saved in the working directory.
+ * The shortcut never creates a database: an empty or unknown prefix may hold
+ * data it cannot see, so new databases come only from `init`.
+ */
+async function serveFixed(storage: string, region: string | undefined, workers: number,
+  threads: number | undefined, name: string, coldStart: boolean): Promise<number> {
+  const settings = s3Storage(storage, region)
+  const binary = resolveServerBinary({ check: true })
+  const output = resolve(configName)
+  const start = ["nabedra database serve --config", shellQuote(output),
+    ...(name === "Nabedra" ? [] : ["--cluster-name", name])].join(" ")
+  if (!existsSync(output)) {
+    // Relative --config works both here after init and in the original directory.
+    const here = ["nabedra database serve --config nabedra-database.json",
+      ...(name === "Nabedra" ? [] : ["--cluster-name", name])].join(" ")
+    const init = ["nabedra database init --mode fixed --storage", shellQuote(storage), "--region",
+      shellQuote(String(region)), "--non-interactive"].join(" ")
+    throw new SetupError(`There is no nabedra-database.json in ${dirname(output)}. For a new database on `
+      + `an empty prefix, run here: ${init} and then: ${here}. For a database that already exists, change `
+      + `to the directory that holds its nabedra-database.json and run: ${here} --cold-start (only once `
+      + "its previous server has stopped; leave out --cold-start if it has never run).")
+  }
+  const config = resolvePaths(load(output), output)
+  if (config.mode !== "fixed" || !sameStorage(config.storage, settings)) {
+    throw new SetupError(`${output} belongs to a different database. Start it with: ${start}. `
+      + "Run this command in another directory for other storage.")
+  }
+  const credentials = auth(config)
+  const dataToken = process.env.NABEDRA_TOKEN
+  if (dataToken && dataToken !== credentials.data_token) {
+    throw new SetupError(`NABEDRA_TOKEN does not match the data token in ${String(config.auth_file)}. `
+      + "Unset NABEDRA_TOKEN or set it to that token.")
+  }
+  const resources = isJsonObject(config.worker) && isJsonObject(config.worker.resources) ? config.worker.resources : {}
+  if (threads !== undefined && threads !== Number(resources.max_threads)) {
+    throw new SetupError(`${output} was created with --threads-per-worker ${String(resources.max_threads)}. `
+      + "Pass the same value or leave the flag out.")
+  }
+  const state = controlState(binary, output, storage)
+  if (state === "object_absent" && coldStart) {
+    throw new SetupError(`This database has not run yet, so --cold-start does not apply. Start it with: ${start}`)
+  }
+  if (state === "verified" && !coldStart) {
+    throw new SetupError("This database has run before. A restart needs --cold-start, which fences any server "
+      + "still using this storage. Once its previous server has stopped, start it with: "
+      + `${start} --cold-start`)
+  }
+  try {
+    return await supervise(binary, config, workers, name, coldStart)
+  } catch (error) {
+    if (!(error instanceof IncompatibleCluster) || state !== "object_absent") throw error
+    throw new SetupError(`${storage} already holds data that this new setup cannot open, for example a `
+      + "database served by nabedra-db serve. The server refused it. Reopen that database the way it was "
+      + `created, or create a new one on an empty prefix: move ${configName} and `
+      + `${configName.replace(/\.json$/, ".auth.json")} away, then run init with the new prefix.`)
+  }
+}
+
 async function start(values: Values): Promise<number> {
   const workers = count(string(values, "local-workers"), 1, 0, 1_024)
   const threads = values["threads-per-worker"] === undefined ? undefined
@@ -245,18 +402,7 @@ async function start(values: Values): Promise<number> {
   const coldStart = values["cold-start"] === true
   if (storage) {
     if (path || (mode && mode !== "fixed")) throw new ConfigError("Direct storage requires fixed mode and no config")
-    const settings = s3Storage(storage, region)
-    const dataToken = token(process.env.NABEDRA_TOKEN)
-    const directory = mkdtempSync(join(tmpdir(), "nabedra-fixed-"))
-    const authFile = join(directory, "auth.json")
-    try {
-      protectedWrite(authFile, { data_token: dataToken, admin_token: randomBytes(32).toString("base64url"),
-        enrollment_token: randomBytes(32).toString("base64url") })
-      const config = validate(example("fixed", settings, authFile, threads ?? 4))
-      return await supervise(resolveServerBinary({ check: true }), config, workers, name, coldStart)
-    } finally {
-      rmSync(directory, { recursive: true, force: true })
-    }
+    return await serveFixed(storage, region, workers, threads, name, coldStart)
   }
   if (mode || region) throw new ConfigError("Mode and region require storage")
   const source = path ?? configName
@@ -359,6 +505,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     return await forward(["doctor", "--config", resolve(source), ...(values.json || json ? ["--json"] : [])])
   } catch (error) {
+    if (error instanceof SetupError) {
+      process.stderr.write("nabedra: " + error.message + "\n")
+      return error instanceof StorageCheckError ? 1 : 2
+    }
     if (error instanceof ConfigError || error instanceof ValidationError || error instanceof TypeError
       || (error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
       process.stderr.write("nabedra: invalid configuration or arguments; see --help\n")
