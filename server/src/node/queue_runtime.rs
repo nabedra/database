@@ -1108,7 +1108,13 @@ impl Worker {
             }
         })
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| {
+            crate::protocol::ProtocolError::new(
+                crate::protocol::ErrorCode::StorageUnavailable,
+                "worker queue copy timed out before readiness",
+                crate::protocol::Outcome::NotApplied,
+            )
+        })?
     }
 
     async fn try_initialize_queue(&self) -> Result<bool> {
@@ -1331,11 +1337,9 @@ impl Worker {
             _ => 64 << 10,
         }
         .min(queue_transport::MAX_BYTES);
-        let budget = if matches!(command, Command::Snapshot { .. }) {
-            encoded as u64 + 2 * response_cap as u64 + 128 * 1024
-        } else {
-            encoded as u64 + response_cap as u64 + 2 * logical as u64 + 128 * 1024
-        };
+        let is_snapshot = matches!(command, Command::Snapshot { .. });
+        let eager_reply_bytes = if is_snapshot { 0 } else { response_cap as u64 };
+        let budget = encoded as u64 + eager_reply_bytes + 2 * logical as u64 + 128 * 1024;
         let _staging = if class == "bootstrap" {
             self.control_budget.charge_memory(0, budget)?
         } else if class == "progress" || class == "receipt" && budget <= 256 << 10 {
@@ -1344,7 +1348,7 @@ impl Worker {
             self.cpu.scheduler().charge_memory(0, budget)?
         };
         let body = queue_transport::encode_exact(command, encoded)?;
-        let bytes = queue_transport::exchange_class(
+        let (bytes, _reply_charge) = queue_transport::exchange_accounted(
             &self.client,
             &self.signer,
             root,
@@ -1352,6 +1356,18 @@ impl Worker {
             body,
             response_cap,
             Some(class),
+            |length| {
+                if is_snapshot {
+                    // Keep the control budget available to inbound bootstrap
+                    // while the peer prepares its snapshot page. Reserve both
+                    // the wire buffer and decoded page before reading the body.
+                    self.control_budget
+                        .charge_memory(0, 2 * length as u64)
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
         )
         .await?;
         serde_json::from_slice(&bytes).map_err(|_| invalid())
