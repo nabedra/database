@@ -542,7 +542,12 @@ fn read_rows(
             )?;
             return Ok(ImagePage {
                 rows,
-                next: if done { None } else { next },
+                // A head with only an intent still consumes an item. Resume
+                // after the last head visited even when it has no image row.
+                next: cursor
+                    .as_deref()
+                    .map(|key| archive::decode_logical(&key[1..]))
+                    .transpose()?,
                 done,
             });
         }
