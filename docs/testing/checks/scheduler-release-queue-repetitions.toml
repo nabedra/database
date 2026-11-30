@@ -1,0 +1,11 @@
+id = "scheduler-release-queue-repetitions"
+module = "scheduler"
+kinds = ["U"]
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["Q01", "Q02", "Q06", "U01"]
+tiers = ["T0"]
+command = ["bash", "-euo", "pipefail", "-c", "python3 scripts/testing/catalog.py new --base b362f9f953fcdd9fc10003ef16fd66eeadd81db9 --head HEAD --json | python3 scripts/testing/repeat_gate.py"]
+cwd = "."
+timeout_s = 1500
+needs = []
+result_parser = "exit-code"
