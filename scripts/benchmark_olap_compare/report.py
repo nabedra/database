@@ -129,10 +129,12 @@ def render_report(results, artifact_prefix=""):
     datasets = sorted(results.get("datasets", []), key=lambda dataset: dataset["rows"])
     lines.extend(table(
         ("Rows", "Parquet bytes", "Files", "Dataset SHA-256", "Generate (s)", "Upload (s)",
-         "Count matches", "Projection rows", "Aggregate groups"),
+         "Generation start load", "Upload start load", "Count matches", "Projection rows",
+         "Aggregate groups"),
         ((f"{d['rows']:,}", d.get("parquet_bytes"),
           len(d["files"]) if isinstance(d.get("files"), list) else d.get("files"),
           d.get("sha256"), d.get("generation_seconds"), d.get("upload_seconds"),
+          d.get("generation_load_before"), d.get("upload_load_before"),
           d.get("filter_count_rows"), d.get("projection_rows"), d.get("aggregate_groups"))
          for d in datasets),
     ))

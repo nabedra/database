@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import math
 import os
 from pathlib import Path
 import shutil
@@ -45,7 +46,9 @@ def parse_args():
     parser.add_argument("--latency-only", action="store_true", help="skip the concurrency trials")
     parser.add_argument("--keep-working-data", action="store_true", help="keep private fixture data and logs in scratch")
     args = parser.parse_args()
-    if not (args.cpus > 0 and args.warm_runs >= 10 and args.seconds > 0 and args.load_limit > 0
+    if not (args.cpus > 0 and args.warm_runs >= 10
+            and math.isfinite(args.seconds) and args.seconds > 0
+            and math.isfinite(args.load_limit) and args.load_limit > 0
             and args.concurrency_repeats > 0 and all(clients > 0 for clients in args.clients)
             and 0 <= args.seed < 2**32):
         parser.error("requires positive budgets, at least 10 warm runs and a uint32 seed")

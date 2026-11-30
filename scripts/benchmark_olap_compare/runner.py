@@ -35,6 +35,7 @@ MADRID = ZoneInfo("Europe/Madrid")
 NABEDRA_MAX_ROWS = 100_000
 NABEDRA_MAX_TABLE_BYTES = 64 << 20
 NABEDRA_MAX_COLLECT_ROWS = 10_000
+LOAD_POLL_SECONDS = 3
 NABEDRA_ENGINES = {"nabedra": 512, "nabedra-1gib": 1024}
 S3_ENGINES = {*NABEDRA_ENGINES, "spark-s3", "duckdb-s3", "clickhouse-s3", "clickhouse-mergetree"}
 
@@ -65,7 +66,7 @@ def wait_for_load(limit):
         if not waiting:
             announce(f"waiting for one-minute load < {limit:g} (currently {observed[0]:.2f})")
             waiting = True
-        time.sleep(10)
+        time.sleep(LOAD_POLL_SECONDS)
     return observed
 
 
@@ -324,14 +325,21 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
     random.Random(args.seed + rows).shuffle(selected)
     announce(f"preparing {rows:,} events")
     if s3 is not None or any(name not in S3_ENGINES for name in selected):
-        dataset, oracle, dataset_info = build_dataset(env, rows, args.seed)
+        generation_load = wait_for_load(args.load_limit)
+        with LoadTrace() as generation_samples:
+            dataset, oracle, dataset_info = build_dataset(env, rows, args.seed)
+        dataset_info.update(generation_load_before=generation_load, generation_load_samples=generation_samples)
         results["datasets"].append(dataset_info)
         if s3 is not None:
             try:
-                dataset_info["upload_seconds"] = upload(s3, env.bucket, dataset)
+                dataset_info["upload_load_before"] = wait_for_load(args.load_limit)
+                with LoadTrace() as upload_samples:
+                    dataset_info["upload_load_samples"] = upload_samples
+                    dataset_info["upload_seconds"] = upload(s3, env.bucket, dataset)
             except Exception as error:
                 dataset_info["upload_error"] = error_label(error, env)
         points = point_keys(oracle, args.seed)
+        checkpoint(results, output)
     else:
         dataset_info = {}
     for name in selected:
@@ -470,6 +478,7 @@ def run(args, root):
             "warm_runs": args.warm_runs, "parquet_compression": "snappy",
             "parquet_max_file_rows": FILE_ROWS, "parquet_row_group_rows": ROW_GROUP_ROWS,
             "projection_rows": PROJECTION_ROWS, "load_limit_1m_at_start": args.load_limit,
+            "load_poll_seconds": LOAD_POLL_SECONDS, "load_gate_for_parquet_preparation": True,
             "concurrency_seconds": args.seconds, "concurrency_repeats": args.concurrency_repeats,
             "concurrent_clients": args.clients, "mix": args.mix, "query_group": args.query_group,
             "latency_only": args.latency_only, "nabedra_max_rows": NABEDRA_MAX_ROWS,
