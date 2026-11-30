@@ -82,3 +82,67 @@ identify the same input source.
 - The concurrency test uses closed-loop clients and no think time. Queueing inside each engine counts toward latency, and the offered rate falls when responses slow. Validation is outside the latency timer and still consumes client time before the next request. Python validation and result conversion can limit measured throughput for fast paths. These results characterize this query mix at the chosen client counts only.
 - Request deadlines and cancellation differ between network clients and embedded or local JVM readers. Inspect error, drain and sample counts alongside latency and throughput. The latency percentiles summarize correct in-window queries. The 60-second window ends submissions. Waiting for in-flight queries can extend total runtime.
 - A short run at each load point and a single first execution are sensitive to background work and cache state. Treat a single pass as an observation for its exact source revisions, machine and configuration.
+
+## First-pass results
+
+The tables and latency chart below come from the query-and-ingest sweep. The 60-second dashboard windows run separately on the same standalone server and ORM revisions.
+
+Nabedra revision `cdfc6763344f5c90dc7e8b0d897cf763a25fc81c`. Started `2026-11-30T20:19:07+01:00` and finished `2026-11-30T20:35:12+01:00`.
+
+[Full tables at every size](results/2026-11-30-cdfc6763344f/query-ingest/report.md) · [Machine-readable results](results/2026-11-30-cdfc6763344f/query-ingest/results.json)
+
+### Hardware
+
+| Field | Recorded value |
+| --- | --- |
+| Model name | AMD Ryzen 9 8945HS w/ Radeon 780M Graphics |
+| CPU(s) | 16 |
+| Thread(s) per core | 2 |
+| Core(s) per socket | 8 |
+| Socket(s) | 1 |
+| affinity | [0, 2, 4, 6, 8, 10, 12, 14] |
+| linux | Ubuntu 26.04.1 LTS |
+| kernel | 6.18.58.1-microsoft-standard-WSL2 |
+| wsl | True |
+| architecture | x86_64 |
+| visible_ram_bytes | 25201336320 |
+| guest block devices | {"blockdevices": [{"model": "Virtual Disk", "name": "sda", "rota": true, "size": "722.9M", "type": "disk"}, {"model": "Virtual Disk", "name": "sdb", "rota": true, "size": "97.4M", "type": "disk"}, {"model": "Virtual Disk", "name": "sdc", "rota": true, "size": "8G", "type": "disk"}, {"model": "Virtual Disk", "name": "sdd", "rota": true, "size": "1T", "type": "disk"}]} |
+| scratch filesystem | {"filesystems": [{"fstype": "ext4", "source": "/dev/sdd", "target": "/"}]} |
+
+### Versions
+
+| Field | Recorded value |
+| --- | --- |
+| python | 3.14.4 |
+| python_packages | {"boto3": "1.41.5", "botocore": "1.41.6", "contourpy": "1.4.0", "cycler": "0.12.1", "duckdb": "2.0.1", "fonttools": "4.69.1", "jmespath": "1.1.0", "kiwisolver": "1.5.1", "matplotlib": "3.10.7", "numpy": "2.3.5", "packaging": "26.4", "pillow": "13.0.0", "pip": "25.1.1", "polars": "2.2.0", "polars-runtime-32": "2.2.0", "py4j": "0.10.9.9", "pyarrow": "22.0.0", "pyparsing": "3.3.3", "pyspark": "4.1.3", "python-dateutil": "2.9.0.post0", "s3transfer": "0.15.0", "six": "1.17.0", "urllib3": "2.8.0"} |
+| object_store | {"image": "rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774", "version": "1.0.7"} |
+| nabedra | {"binary_sha256": "83852d89ee79fd96e183fe7e3e1c89a76edfa60df4ccd31190f16091c58437d7", "build": "external binary supplied", "features": "external binary; inspect build provenance", "orm": "0.2.2", "orm_git_sha": "cdfc6763344f5c90dc7e8b0d897cf763a25fc81c", "orm_python_tree_sha256": "83874b72d4ffef8c55baf95c6fadd4921f1f36f861a7319dde53fe29aeb60731", "partition_mib": 64, "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)", "server": "nabedra-db 0.1.1 olap", "source_parents": ["b362f9f953fcdd9fc10003ef16fd66eeadd81db9", "0f557a7f2fea8e3a1659c06ecd5fa29b8c6223ab"], "source_tree": "89bf1fabb638dc94eb539816ac9687b0ba3a2031", "task_memory_mib": 512} |
+| docker_server | 29.1.3 |
+| clickhouse-s3 | {"clickhouse": "26.8.51.4", "clickhouse_client": "Python stdlib http.client (HTTP, JSONCompactEachRow)", "clickhouse_image": "clickhouse/clickhouse-server@sha256:a809e1bbf326ccc5fed77bf5ff3de1dbef3e7c2af9f9fbb3fbdca0a38455adc9"} |
+| duckdb-local | {"duckdb": "2.0.1"} |
+| polars-local | {"polars": "2.2.0"} |
+| duckdb-s3 | {"duckdb": "2.0.1", "duckdb_httpfs_sha256": "b66f800b84197768a9cc4d65c293d824c94f37f04b3d640c970d2e79aad8f7b0"} |
+| clickhouse-mergetree | {"clickhouse": "26.8.51.4", "clickhouse_client": "Python stdlib http.client (HTTP, JSONCompactEachRow)", "clickhouse_image": "clickhouse/clickhouse-server@sha256:a809e1bbf326ccc5fed77bf5ff3de1dbef3e7c2af9f9fbb3fbdca0a38455adc9"} |
+| spark-s3 | {"aws_sdk": "2.29.52", "driver_heap_bytes": 1073741824, "hadoop": "3.4.2", "hadoop_aws": "3.4.2", "hadoop_native": false, "java": "17.0.21.1+2-1-26.04.1-Ubuntu", "java_vendor": "Ubuntu", "master": "local[*]", "py4j": "0.10.9.9", "s3_analytics_accelerator": "1.2.1", "scheduler": "FIFO", "source_binding": "shared schema and uncached global temporary view per dataset", "spark": "4.1.3", "task_parallelism": 8} |
+| spark-local | {"aws_sdk": "2.29.52", "driver_heap_bytes": 1073741824, "hadoop": "3.4.2", "hadoop_aws": "3.4.2", "hadoop_native": false, "java": "17.0.21.1+2-1-26.04.1-Ubuntu", "java_vendor": "Ubuntu", "master": "local[*]", "py4j": "0.10.9.9", "s3_analytics_accelerator": "1.2.1", "scheduler": "FIFO", "source_binding": "shared schema and uncached global temporary view per dataset", "spark": "4.1.3", "task_parallelism": 8} |
+| nabedra-1gib | {"binary_sha256": "83852d89ee79fd96e183fe7e3e1c89a76edfa60df4ccd31190f16091c58437d7", "build": "external binary supplied", "features": "external binary; inspect build provenance", "orm": "0.2.2", "orm_git_sha": "cdfc6763344f5c90dc7e8b0d897cf763a25fc81c", "orm_python_tree_sha256": "83874b72d4ffef8c55baf95c6fadd4921f1f36f861a7319dde53fe29aeb60731", "partition_mib": 64, "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)", "server": "nabedra-db 0.1.1 olap", "source_parents": ["b362f9f953fcdd9fc10003ef16fd66eeadd81db9", "0f557a7f2fea8e3a1659c06ecd5fa29b8c6223ab"], "source_tree": "89bf1fabb638dc94eb539816ac9687b0ba3a2031", "task_memory_mib": 1024} |
+
+### 100,000-row summary
+
+The stock 512 MiB task budget acknowledged 70,000 rows and returned snapshot limit exceeded on the next batch. The separately labeled 1 GiB profile ingested the complete fixture and passed all four Group A checks.
+
+The 100,000-row dataset is the largest size supported by Nabedra. Cells show the warm median and p95 in milliseconds. The full tables include first execution, smaller datasets and the 1 million and 10 million row scale tests.
+
+| Path | Point lookup | Filter + count | Filter + top N | Filter + projection | Grouped aggregates |
+| --- | --- | --- | --- | --- | --- |
+| Nabedra OLAP | error | error | error | error | error |
+| Nabedra OLAP (1 GiB task) | 284.934 / 324.350 | 292.465 / 321.140 | 473.031 / 525.540 | 290.823 / 335.642 | pending |
+| PySpark local | 63.610 / 70.050 | 61.570 / 70.037 | 52.441 / 61.591 | 54.266 / 59.217 | 94.663 / 101.869 |
+| PySpark S3 | 83.755 / 124.996 | 122.705 / 207.421 | 124.648 / 180.487 | 119.900 / 178.870 | 155.497 / 164.009 |
+| DuckDB local | 3.355 / 5.136 | 2.546 / 3.877 | 5.794 / 7.585 | 3.359 / 10.953 | 4.973 / 7.721 |
+| DuckDB S3 | 6.260 / 9.472 | 4.356 / 6.272 | 7.563 / 9.466 | 5.321 / 7.553 | 5.329 / 7.398 |
+| ClickHouse MergeTree | 4.400 / 5.715 | 5.749 / 6.722 | 3.566 / 4.833 | 8.151 / 9.014 | 8.777 / 10.244 |
+| ClickHouse S3 | 20.878 / 29.859 | 22.828 / 24.646 | 29.802 / 34.392 | 24.863 / 32.613 | 26.993 / 33.285 |
+| Polars local | 2.058 / 3.465 | 2.189 / 2.772 | 4.857 / 6.290 | 2.445 / 3.706 | 3.581 / 4.423 |
+
+![Warm query median and p95 latency by path and row count](results/2026-11-30-cdfc6763344f/query-ingest/latency.png)

@@ -1,0 +1,7216 @@
+{
+  "schema_version": 1,
+  "status": "complete with errors",
+  "started_at": "2026-11-30T20:19:07+01:00",
+  "finished_at": "2026-11-30T20:35:12+01:00",
+  "nabedra_sha": "cdfc6763344f5c90dc7e8b0d897cf763a25fc81c",
+  "harness_sha": "003627e1e7f178b0782f40f4483ef6f7b0499dca",
+  "hardware": {
+    "Model name": "AMD Ryzen 9 8945HS w/ Radeon 780M Graphics",
+    "CPU(s)": "16",
+    "Thread(s) per core": "2",
+    "Core(s) per socket": "8",
+    "Socket(s)": "1",
+    "affinity": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14
+    ],
+    "linux": "Ubuntu 26.04.1 LTS",
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "wsl": true,
+    "architecture": "x86_64",
+    "visible_ram_bytes": 25201336320,
+    "guest block devices": {
+      "blockdevices": [
+        {
+          "name": "sda",
+          "type": "disk",
+          "size": "722.9M",
+          "rota": true,
+          "model": "Virtual Disk"
+        },
+        {
+          "name": "sdb",
+          "type": "disk",
+          "size": "97.4M",
+          "rota": true,
+          "model": "Virtual Disk"
+        },
+        {
+          "name": "sdc",
+          "type": "disk",
+          "size": "8G",
+          "rota": true,
+          "model": "Virtual Disk"
+        },
+        {
+          "name": "sdd",
+          "type": "disk",
+          "size": "1T",
+          "rota": true,
+          "model": "Virtual Disk"
+        }
+      ]
+    },
+    "scratch filesystem": {
+      "filesystems": [
+        {
+          "source": "/dev/sdd",
+          "fstype": "ext4",
+          "target": "/"
+        }
+      ]
+    }
+  },
+  "versions": {
+    "python": "3.14.4",
+    "python_packages": {
+      "boto3": "1.41.5",
+      "botocore": "1.41.6",
+      "contourpy": "1.4.0",
+      "cycler": "0.12.1",
+      "duckdb": "2.0.1",
+      "fonttools": "4.69.1",
+      "jmespath": "1.1.0",
+      "kiwisolver": "1.5.1",
+      "matplotlib": "3.10.7",
+      "numpy": "2.3.5",
+      "packaging": "26.4",
+      "pillow": "13.0.0",
+      "pip": "25.1.1",
+      "polars": "2.2.0",
+      "polars-runtime-32": "2.2.0",
+      "py4j": "0.10.9.9",
+      "pyarrow": "22.0.0",
+      "pyparsing": "3.3.3",
+      "pyspark": "4.1.3",
+      "python-dateutil": "2.9.0.post0",
+      "s3transfer": "0.15.0",
+      "six": "1.17.0",
+      "urllib3": "2.8.0"
+    },
+    "object_store": {
+      "version": "1.0.7",
+      "image": "rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774"
+    },
+    "nabedra": {
+      "server": "nabedra-db 0.1.1 olap",
+      "source_tree": "89bf1fabb638dc94eb539816ac9687b0ba3a2031",
+      "source_parents": [
+        "b362f9f953fcdd9fc10003ef16fd66eeadd81db9",
+        "0f557a7f2fea8e3a1659c06ecd5fa29b8c6223ab"
+      ],
+      "binary_sha256": "83852d89ee79fd96e183fe7e3e1c89a76edfa60df4ccd31190f16091c58437d7",
+      "orm": "0.2.2",
+      "orm_git_sha": "cdfc6763344f5c90dc7e8b0d897cf763a25fc81c",
+      "orm_python_tree_sha256": "83874b72d4ffef8c55baf95c6fadd4921f1f36f861a7319dde53fe29aeb60731",
+      "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
+      "build": "external binary supplied",
+      "features": "external binary; inspect build provenance",
+      "task_memory_mib": 512,
+      "partition_mib": 64
+    },
+    "docker_server": "29.1.3",
+    "clickhouse-s3": {
+      "clickhouse": "26.8.51.4",
+      "clickhouse_image": "clickhouse/clickhouse-server@sha256:a809e1bbf326ccc5fed77bf5ff3de1dbef3e7c2af9f9fbb3fbdca0a38455adc9",
+      "clickhouse_client": "Python stdlib http.client (HTTP, JSONCompactEachRow)"
+    },
+    "duckdb-local": {
+      "duckdb": "2.0.1"
+    },
+    "polars-local": {
+      "polars": "2.2.0"
+    },
+    "duckdb-s3": {
+      "duckdb": "2.0.1",
+      "duckdb_httpfs_sha256": "b66f800b84197768a9cc4d65c293d824c94f37f04b3d640c970d2e79aad8f7b0"
+    },
+    "clickhouse-mergetree": {
+      "clickhouse": "26.8.51.4",
+      "clickhouse_image": "clickhouse/clickhouse-server@sha256:a809e1bbf326ccc5fed77bf5ff3de1dbef3e7c2af9f9fbb3fbdca0a38455adc9",
+      "clickhouse_client": "Python stdlib http.client (HTTP, JSONCompactEachRow)"
+    },
+    "spark-s3": {
+      "spark": "4.1.3",
+      "py4j": "0.10.9.9",
+      "hadoop": "3.4.2",
+      "hadoop_native": false,
+      "java": "17.0.21.1+2-1-26.04.1-Ubuntu",
+      "java_vendor": "Ubuntu",
+      "master": "local[*]",
+      "scheduler": "FIFO",
+      "source_binding": "shared schema and uncached global temporary view per dataset",
+      "driver_heap_bytes": 1073741824,
+      "task_parallelism": 8,
+      "hadoop_aws": "3.4.2",
+      "aws_sdk": "2.29.52",
+      "s3_analytics_accelerator": "1.2.1"
+    },
+    "spark-local": {
+      "spark": "4.1.3",
+      "py4j": "0.10.9.9",
+      "hadoop": "3.4.2",
+      "hadoop_native": false,
+      "java": "17.0.21.1+2-1-26.04.1-Ubuntu",
+      "java_vendor": "Ubuntu",
+      "master": "local[*]",
+      "scheduler": "FIFO",
+      "source_binding": "shared schema and uncached global temporary view per dataset",
+      "driver_heap_bytes": 1073741824,
+      "task_parallelism": 8,
+      "hadoop_aws": "3.4.2",
+      "aws_sdk": "2.29.52",
+      "s3_analytics_accelerator": "1.2.1"
+    },
+    "nabedra-1gib": {
+      "server": "nabedra-db 0.1.1 olap",
+      "source_tree": "89bf1fabb638dc94eb539816ac9687b0ba3a2031",
+      "source_parents": [
+        "b362f9f953fcdd9fc10003ef16fd66eeadd81db9",
+        "0f557a7f2fea8e3a1659c06ecd5fa29b8c6223ab"
+      ],
+      "binary_sha256": "83852d89ee79fd96e183fe7e3e1c89a76edfa60df4ccd31190f16091c58437d7",
+      "orm": "0.2.2",
+      "orm_git_sha": "cdfc6763344f5c90dc7e8b0d897cf763a25fc81c",
+      "orm_python_tree_sha256": "83874b72d4ffef8c55baf95c6fadd4921f1f36f861a7319dde53fe29aeb60731",
+      "rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
+      "build": "external binary supplied",
+      "features": "external binary; inspect build provenance",
+      "task_memory_mib": 1024,
+      "partition_mib": 64
+    }
+  },
+  "configuration": {
+    "engines": [
+      "nabedra",
+      "spark-local",
+      "spark-s3",
+      "duckdb-local",
+      "duckdb-s3",
+      "clickhouse-mergetree",
+      "clickhouse-s3",
+      "polars-local",
+      "nabedra-1gib"
+    ],
+    "sizes": [
+      10000,
+      50000,
+      100000,
+      1000000,
+      10000000
+    ],
+    "seed": 20261130,
+    "cpus": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14
+    ],
+    "warm_runs": 12,
+    "parquet_compression": "snappy",
+    "parquet_max_file_rows": 250000,
+    "parquet_row_group_rows": 25000,
+    "projection_rows": 1000,
+    "load_limit_1m_at_start": 6.0,
+    "load_poll_seconds": 3,
+    "load_gate_for_parquet_preparation": true,
+    "concurrency_seconds": 60,
+    "concurrency_repeats": 1,
+    "concurrent_clients": [
+      1,
+      8,
+      32
+    ],
+    "client_setup": "serial before window",
+    "mix": "a",
+    "query_group": "all",
+    "latency_only": true,
+    "nabedra_max_rows": 100000,
+    "nabedra_max_table_bytes": 67108864,
+    "nabedra_max_collect_rows": 10000,
+    "nabedra_insert_batch_rows": 10000,
+    "nabedra_task_memory_mib": {
+      "nabedra": 512,
+      "nabedra-1gib": 1024
+    },
+    "nabedra_http_timeout_seconds": 30,
+    "object_store_topology": "local RustFS; standalone Nabedra serve with direct path-style S3",
+    "latency_boundary": "query construction to full materialization as Python tuples",
+    "cold_boundary": "first observed execution after setup, without cache flushing"
+  },
+  "datasets": [
+    {
+      "rows": 10000,
+      "seed": 20261130,
+      "parquet_bytes": 237502,
+      "files": [
+        {
+          "name": "part-000.parquet",
+          "bytes": 237502,
+          "sha256": "3f2cb7d26528defa0ec68c7b7c67acef24beed21fcca4f68efd69287ad8009b5"
+        }
+      ],
+      "sha256": "90674e7e81477651218996c13e75f277d447a4a3865107f6a80ee93d9d65712e",
+      "generation_seconds": 0.04611223699976108,
+      "upload_seconds": 0.05084517499926733,
+      "filter_count_rows": 2602,
+      "projection_rows": 1000,
+      "aggregate_groups": 24,
+      "generation_load_before": [
+        5.70947265625,
+        9.11669921875,
+        9.232421875
+      ],
+      "generation_load_samples": [
+        [
+          0.0,
+          5.70947265625,
+          9.11669921875,
+          9.232421875
+        ],
+        [
+          0.06,
+          5.70947265625,
+          9.11669921875,
+          9.232421875
+        ]
+      ],
+      "upload_load_before": [
+        5.70947265625,
+        9.11669921875,
+        9.232421875
+      ],
+      "upload_load_samples": [
+        [
+          0.0,
+          5.70947265625,
+          9.11669921875,
+          9.232421875
+        ],
+        [
+          0.055,
+          5.70947265625,
+          9.11669921875,
+          9.232421875
+        ]
+      ]
+    },
+    {
+      "rows": 50000,
+      "seed": 20261130,
+      "parquet_bytes": 1211952,
+      "files": [
+        {
+          "name": "part-000.parquet",
+          "bytes": 1211952,
+          "sha256": "e24629e7377550a5fd7cd68ce0d8c6460184ff467bd0a7db7dbd2e7027117618"
+        }
+      ],
+      "sha256": "04c0d50818df18059a771d0a7f497388d1d2ae52751334b17a426a06836704f9",
+      "generation_seconds": 0.03971513700162177,
+      "upload_seconds": 0.026703043000452453,
+      "filter_count_rows": 13273,
+      "projection_rows": 1000,
+      "aggregate_groups": 24,
+      "generation_load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "generation_load_samples": [
+        [
+          0.0,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ],
+        [
+          0.041,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ]
+      ],
+      "upload_load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "upload_load_samples": [
+        [
+          0.0,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ],
+        [
+          0.029,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ]
+      ]
+    },
+    {
+      "rows": 100000,
+      "seed": 20261130,
+      "parquet_bytes": 2518234,
+      "files": [
+        {
+          "name": "part-000.parquet",
+          "bytes": 2518234,
+          "sha256": "62a006ae594f060bb969a989016043c014f4df1757ca28ad0b5f95651d0246d9"
+        }
+      ],
+      "sha256": "e9881f1e94f305719b8c1a22209f9451056d79a703fcd4d293053b6b806cc0ca",
+      "generation_seconds": 0.05862934899778338,
+      "upload_seconds": 0.11817065499781165,
+      "filter_count_rows": 26870,
+      "projection_rows": 1000,
+      "aggregate_groups": 24,
+      "generation_load_before": [
+        5.716796875,
+        8.275390625,
+        8.92626953125
+      ],
+      "generation_load_samples": [
+        [
+          0.0,
+          5.716796875,
+          8.275390625,
+          8.92626953125
+        ],
+        [
+          0.062,
+          5.716796875,
+          8.275390625,
+          8.92626953125
+        ]
+      ],
+      "upload_load_before": [
+        5.716796875,
+        8.275390625,
+        8.92626953125
+      ],
+      "upload_load_samples": [
+        [
+          0.0,
+          5.716796875,
+          8.275390625,
+          8.92626953125
+        ],
+        [
+          0.123,
+          5.716796875,
+          8.275390625,
+          8.92626953125
+        ]
+      ]
+    },
+    {
+      "rows": 1000000,
+      "seed": 20261130,
+      "parquet_bytes": 27777915,
+      "files": [
+        {
+          "name": "part-000.parquet",
+          "bytes": 6943903,
+          "sha256": "d1823c5759e67489ca4c884360ab5d7d34b401b37f58d020ad6717f96f1821da"
+        },
+        {
+          "name": "part-001.parquet",
+          "bytes": 6945478,
+          "sha256": "d2cad467aaec2c5c4fd2ddf582d947fe62ab173109c8a09e1195310184c479f1"
+        },
+        {
+          "name": "part-002.parquet",
+          "bytes": 6945629,
+          "sha256": "2bce008b0e55f1d57d7775971939e4d38cbd0b511d59540830c9b37a8eab41bc"
+        },
+        {
+          "name": "part-003.parquet",
+          "bytes": 6942905,
+          "sha256": "6e8d497e60c4e3ca2f7d6d62fb8883862735690dd6658bae956d0f60f198dfba"
+        }
+      ],
+      "sha256": "3ac26413a8cb3153074960fed302bd62444236c061cc023900fa390c2e970763",
+      "generation_seconds": 0.650093685999309,
+      "upload_seconds": 0.31214711099892156,
+      "filter_count_rows": 269109,
+      "projection_rows": 1000,
+      "aggregate_groups": 24,
+      "generation_load_before": [
+        4.26220703125,
+        7.39599609375,
+        8.583984375
+      ],
+      "generation_load_samples": [
+        [
+          0.0,
+          4.26220703125,
+          7.39599609375,
+          8.583984375
+        ],
+        [
+          0.674,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ]
+      ],
+      "upload_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "upload_load_samples": [
+        [
+          0.0,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ],
+        [
+          0.325,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ]
+      ]
+    },
+    {
+      "rows": 10000000,
+      "seed": 20261130,
+      "parquet_bytes": 312311967,
+      "files": [
+        {
+          "name": "part-000.parquet",
+          "bytes": 7808300,
+          "sha256": "9372399b6cd35db0dacae2808b987599cdc918a151c60c86a9d60d23fb3c9a7e"
+        },
+        {
+          "name": "part-001.parquet",
+          "bytes": 7808084,
+          "sha256": "66608bd3e1e96fdc65d9f6614fdd876cb9d272ce17ee366cff7e89a806ef4612"
+        },
+        {
+          "name": "part-002.parquet",
+          "bytes": 7808230,
+          "sha256": "f9c036d1e275308537ecfd78b0914742ed5188636753e65fb24a6ecc97eb4f5b"
+        },
+        {
+          "name": "part-003.parquet",
+          "bytes": 7807841,
+          "sha256": "e7aa53feaa6a4c3e8a1ce1c640f1c1506ae7be4c725799ffc058adb06b5716f2"
+        },
+        {
+          "name": "part-004.parquet",
+          "bytes": 7808904,
+          "sha256": "6fce88d4399a53d4a18c5184f1690667e08300a037538713fc346aa01520965d"
+        },
+        {
+          "name": "part-005.parquet",
+          "bytes": 7808583,
+          "sha256": "0bb82bed1f81e56b77a5f37a067635ebb1a582e439e10c34a2564d718c2fc620"
+        },
+        {
+          "name": "part-006.parquet",
+          "bytes": 7807969,
+          "sha256": "23da8a39cef1cc8f773422489d341f65673929f0d3c68656ad54602dd2e7a97f"
+        },
+        {
+          "name": "part-007.parquet",
+          "bytes": 7806219,
+          "sha256": "c6047837ff64ddc9de2785301a5df6e8cbf032bcb8b8a5df28db6794fd737afd"
+        },
+        {
+          "name": "part-008.parquet",
+          "bytes": 7808318,
+          "sha256": "a795413303f674f555320bd29d6971671f7470cd4392d47ae4a4abab59b753de"
+        },
+        {
+          "name": "part-009.parquet",
+          "bytes": 7806563,
+          "sha256": "b6f9646f45744177ed211e5074350c9d79460ff8efaaaa6d58b37a927fbdba8d"
+        },
+        {
+          "name": "part-010.parquet",
+          "bytes": 7806415,
+          "sha256": "e1a0fbf979aa20908e73a6c4f8cb4969e4bb9568891094b07fa7ecddf32bfa9e"
+        },
+        {
+          "name": "part-011.parquet",
+          "bytes": 7806791,
+          "sha256": "a5b099ab56ec743a0d479829e2c69ea7ed91951d98bd3572eeba479496a25612"
+        },
+        {
+          "name": "part-012.parquet",
+          "bytes": 7808402,
+          "sha256": "99dc1af21b916bf4d43b3a018fc0aeeade514ec155bbc399b807f82ddf5b3a48"
+        },
+        {
+          "name": "part-013.parquet",
+          "bytes": 7806305,
+          "sha256": "5db54d174e8e97b6a58f342b21c7bcad13e3735e8380666e95aea07fe488ec40"
+        },
+        {
+          "name": "part-014.parquet",
+          "bytes": 7806500,
+          "sha256": "7a93b10285b6293baccea5d4dec7579d33f9f9e7ecd7687cc0235682a99fe3d9"
+        },
+        {
+          "name": "part-015.parquet",
+          "bytes": 7807156,
+          "sha256": "f3fc16194478eb7a16fdebadef0e399761f865d3bca1ccd9ff110d886e89ca3c"
+        },
+        {
+          "name": "part-016.parquet",
+          "bytes": 7809193,
+          "sha256": "b8d965ad5478909206c59c582c46f91fb7363c76a67794a14b3af4824459cbda"
+        },
+        {
+          "name": "part-017.parquet",
+          "bytes": 7807222,
+          "sha256": "a3d14966937c5aad22b33942ffb7d6fb9f756565729d1d04cda810c0aa3d460c"
+        },
+        {
+          "name": "part-018.parquet",
+          "bytes": 7806797,
+          "sha256": "0634bdc097e43cc240fc061ba6d62e01ef8d61f0a1c010872b1e7e52d4516ae3"
+        },
+        {
+          "name": "part-019.parquet",
+          "bytes": 7809020,
+          "sha256": "e58f1c2eb20662c1e921ac079776a5b50dfb9b2be10028fa7d7e173701d6e3c4"
+        },
+        {
+          "name": "part-020.parquet",
+          "bytes": 7808614,
+          "sha256": "c118e63cfc590adfad2582c3bdf343b31ffa1cd14f2e27c9109121ffbc3dccc8"
+        },
+        {
+          "name": "part-021.parquet",
+          "bytes": 7806790,
+          "sha256": "453d3da17b0b4dc5b799127bd11430e90a4988cb06945128a24f19dff011703a"
+        },
+        {
+          "name": "part-022.parquet",
+          "bytes": 7808841,
+          "sha256": "32b35eeb606eb59fd4e81ac650e08db5bf35c23c90e19d6b05837d569791b054"
+        },
+        {
+          "name": "part-023.parquet",
+          "bytes": 7806247,
+          "sha256": "e4016fd7cad8c971c73455cb610e661ce2aa0a20439868e89618daaa16f8ff7f"
+        },
+        {
+          "name": "part-024.parquet",
+          "bytes": 7807715,
+          "sha256": "e1bce2f5f60d26c7baefcf71c91919b48e9cede9ab7d2d44a574956cb78ae5f5"
+        },
+        {
+          "name": "part-025.parquet",
+          "bytes": 7808673,
+          "sha256": "a9ce3c82ca2436176fa717b77d60bda6f3196fd36bf1cc9d092442de6ed7b971"
+        },
+        {
+          "name": "part-026.parquet",
+          "bytes": 7807899,
+          "sha256": "5775cec13b3fcb89012bc3fbd37dcf092c1bcc4c39337cf9615c0cebf87e1e15"
+        },
+        {
+          "name": "part-027.parquet",
+          "bytes": 7807490,
+          "sha256": "828cb69476e8486657e2fc6739434993e0b15ad05b9c9bcc6b84fefd27446081"
+        },
+        {
+          "name": "part-028.parquet",
+          "bytes": 7810087,
+          "sha256": "714fb7c176ab5001168d5c399713171e4bd2d9ff4599798816e59f9cf06ef0ac"
+        },
+        {
+          "name": "part-029.parquet",
+          "bytes": 7806929,
+          "sha256": "742818d77deef698f062980ce611e581494508231d0f336b1ca23bab1d3e1dac"
+        },
+        {
+          "name": "part-030.parquet",
+          "bytes": 7808777,
+          "sha256": "9100985e460eb75c193c18abbf009b81e833a6fb99bb340231a10a415085726d"
+        },
+        {
+          "name": "part-031.parquet",
+          "bytes": 7807971,
+          "sha256": "392cae72097c165289515fff14a7f5095390813b186e1f37e6373dd75f35ff32"
+        },
+        {
+          "name": "part-032.parquet",
+          "bytes": 7807385,
+          "sha256": "7ffe0b14fa077f24542b5517873fbdf778503d126a59d7777f13c8d43c691da2"
+        },
+        {
+          "name": "part-033.parquet",
+          "bytes": 7806515,
+          "sha256": "53f1708344d17ae51738c26050a743f42ac9e10086a32e26b85bd0a7c5ef791a"
+        },
+        {
+          "name": "part-034.parquet",
+          "bytes": 7807883,
+          "sha256": "e5b44b458208d9c3d261be48893d52e722519450edd27021060661262fae62e1"
+        },
+        {
+          "name": "part-035.parquet",
+          "bytes": 7808508,
+          "sha256": "ae983163e3384e51735ddb71babe44c6c60845fa9bebe574f0718a0693231dfa"
+        },
+        {
+          "name": "part-036.parquet",
+          "bytes": 7808707,
+          "sha256": "0e013990dc367f9d99a588176661080e4da4ededc1f008649810b41409a898d0"
+        },
+        {
+          "name": "part-037.parquet",
+          "bytes": 7808791,
+          "sha256": "2b4b8358e44448fcdae818338ed609ba282f088e7fda601e0a207b1b862bba35"
+        },
+        {
+          "name": "part-038.parquet",
+          "bytes": 7808375,
+          "sha256": "dbd74f1d4c59dc1fb9ac864850b8666efc9a9824df7de9f14643a91acc51bcef"
+        },
+        {
+          "name": "part-039.parquet",
+          "bytes": 7806958,
+          "sha256": "72fceb62bd588aade3748c921cbc95859ebd41eaf02d2e3576eecaaac31527aa"
+        }
+      ],
+      "sha256": "ebc5affba7f08d052bac34c1973f53a2a13d509f52f649883cbb3988b626d318",
+      "generation_seconds": 6.380802023999422,
+      "upload_seconds": 3.606797372998699,
+      "filter_count_rows": 2683204,
+      "projection_rows": 1000,
+      "aggregate_groups": 24,
+      "generation_load_before": [
+        4.4609375,
+        7.162109375,
+        8.47314453125
+      ],
+      "generation_load_samples": [
+        [
+          0.0,
+          4.4609375,
+          7.162109375,
+          8.47314453125
+        ],
+        [
+          5.0,
+          4.18359375,
+          7.0595703125,
+          8.4326171875
+        ],
+        [
+          6.623,
+          4.18359375,
+          7.0595703125,
+          8.4326171875
+        ]
+      ],
+      "upload_load_before": [
+        4.18359375,
+        7.0595703125,
+        8.4326171875
+      ],
+      "upload_load_samples": [
+        [
+          0.0,
+          4.18359375,
+          7.0595703125,
+          8.4326171875
+        ],
+        [
+          3.669,
+          4.00830078125,
+          6.97509765625,
+          8.39794921875
+        ]
+      ]
+    }
+  ],
+  "runs": [
+    {
+      "engine": "nabedra",
+      "rows": 10000,
+      "status": "ok",
+      "order": 1,
+      "ingest": {
+        "seconds": 0.8110356590004812,
+        "boundary": "ORM create + read/decode local Parquet + acknowledged inserts",
+        "batch_rows": 10000
+      },
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            58.02899,
+            69.63204,
+            62.835111,
+            64.43623,
+            65.712175,
+            57.575627,
+            56.648129,
+            67.456312,
+            68.663233,
+            70.496042,
+            72.9902,
+            64.229577
+          ],
+          "point_keys": [
+            8470,
+            1544,
+            5568,
+            9945,
+            3523,
+            4909,
+            4594,
+            1476,
+            8103,
+            7465,
+            9798,
+            5069,
+            4720
+          ],
+          "first_ms": 68.197293,
+          "median_ms": 65.0742025,
+          "p95_ms": 71.6184131
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            68.865116,
+            60.453832,
+            59.632501,
+            61.317125,
+            63.073064,
+            66.422369,
+            63.839857,
+            75.780166,
+            70.390167,
+            71.012008,
+            54.556426,
+            73.936434
+          ],
+          "point_keys": [],
+          "first_ms": 67.28088,
+          "median_ms": 65.131113,
+          "p95_ms": 74.7661134
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            60.171341,
+            63.367036,
+            72.113835,
+            66.902102,
+            68.235259,
+            92.43205,
+            73.001493,
+            63.231833,
+            63.71302,
+            79.051768,
+            71.11611,
+            73.098863
+          ],
+          "point_keys": [],
+          "first_ms": 62.609953,
+          "median_ms": 69.6756845,
+          "p95_ms": 85.0728949
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            71.702242,
+            66.208391,
+            64.677138,
+            70.328215,
+            65.866245,
+            75.936269,
+            82.290798,
+            77.955241,
+            72.499716,
+            70.511283,
+            74.766561,
+            63.059438
+          ],
+          "point_keys": [],
+          "first_ms": 78.778716,
+          "median_ms": 71.1067625,
+          "p95_ms": 79.90624165
+        },
+        "grouped_aggregates": {
+          "status": "pending",
+          "warm_ms": [],
+          "point_keys": [],
+          "error": "aggregate API absent at tested SHA"
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.70947265625,
+        9.11669921875,
+        9.232421875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.70947265625,
+          9.11669921875,
+          9.232421875
+        ],
+        [
+          4.716,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ]
+      ],
+      "readiness_probes": 1,
+      "ingest_load_before": [
+        5.70947265625,
+        9.11669921875,
+        9.232421875
+      ],
+      "query_load_before": [
+        5.70947265625,
+        9.11669921875,
+        9.232421875
+      ],
+      "load_after": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ]
+    },
+    {
+      "engine": "clickhouse-s3",
+      "rows": 10000,
+      "status": "ok",
+      "order": 2,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            15.460105,
+            16.72573,
+            14.669132,
+            13.363734,
+            19.572624,
+            15.412069,
+            13.761475,
+            15.062532,
+            15.570608,
+            14.450341,
+            18.762667,
+            14.28287
+          ],
+          "point_keys": [
+            8470,
+            1544,
+            5568,
+            9945,
+            3523,
+            4909,
+            4594,
+            1476,
+            8103,
+            7465,
+            9798,
+            5069,
+            4720
+          ],
+          "first_ms": 16.698946,
+          "median_ms": 15.2373005,
+          "p95_ms": 19.12714765
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            11.934946,
+            14.686828,
+            15.849308,
+            17.874778,
+            15.127746,
+            14.507697,
+            17.649669,
+            13.596632,
+            17.299658,
+            17.573629,
+            18.061715,
+            15.587546
+          ],
+          "point_keys": [],
+          "first_ms": 13.901928,
+          "median_ms": 15.718427,
+          "p95_ms": 17.95889965
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            16.461844,
+            15.980265,
+            20.68761,
+            16.234762,
+            17.215314,
+            18.226272,
+            20.230314,
+            20.482556,
+            19.680253,
+            19.993518,
+            18.257191,
+            16.872624
+          ],
+          "point_keys": [],
+          "first_ms": 39.579568,
+          "median_ms": 18.2417315,
+          "p95_ms": 20.5748303
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            20.187622,
+            16.503505,
+            15.482536,
+            19.81432,
+            15.508307,
+            15.40188,
+            15.902645,
+            21.310619,
+            17.142359,
+            15.255922,
+            16.644636,
+            20.116674
+          ],
+          "point_keys": [],
+          "first_ms": 17.705903,
+          "median_ms": 16.574070499999998,
+          "p95_ms": 20.69297065
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            19.996764,
+            32.984148,
+            102.552041,
+            20.492555,
+            24.411777,
+            20.591882,
+            23.036431,
+            21.328814,
+            20.279861,
+            19.437842,
+            20.352032,
+            16.446645
+          ],
+          "point_keys": [],
+          "first_ms": 21.374553,
+          "median_ms": 20.542218499999997,
+          "p95_ms": 64.28969984999995
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ],
+        [
+          1.261,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ]
+      ],
+      "ingest_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "query_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_after": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ]
+    },
+    {
+      "engine": "duckdb-local",
+      "rows": 10000,
+      "status": "ok",
+      "order": 3,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            2.349469,
+            3.214732,
+            2.161309,
+            2.092592,
+            2.418632,
+            2.474288,
+            2.304973,
+            1.984886,
+            2.006978,
+            3.495048,
+            2.764284,
+            3.063177
+          ],
+          "point_keys": [
+            8470,
+            1544,
+            5568,
+            9945,
+            3523,
+            4909,
+            4594,
+            1476,
+            8103,
+            7465,
+            9798,
+            5069,
+            4720
+          ],
+          "first_ms": 2.704494,
+          "median_ms": 2.3840505,
+          "p95_ms": 3.3408742
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            1.88217,
+            1.644063,
+            2.063876,
+            1.517028,
+            2.694518,
+            2.275779,
+            1.766701,
+            1.699487,
+            1.59099,
+            1.809725,
+            1.835875,
+            2.208106
+          ],
+          "point_keys": [],
+          "first_ms": 2.525323,
+          "median_ms": 1.8228,
+          "p95_ms": 2.46421155
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            4.368097,
+            4.91816,
+            4.202459,
+            4.120626,
+            5.111106,
+            4.733029,
+            6.053472,
+            3.583153,
+            3.866517,
+            5.041159,
+            3.659477,
+            4.691308
+          ],
+          "point_keys": [],
+          "first_ms": 10.287856,
+          "median_ms": 4.5297025,
+          "p95_ms": 5.535170699999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            2.223087,
+            4.223918,
+            1.98285,
+            2.265152,
+            3.580723,
+            2.345558,
+            2.875828,
+            2.123486,
+            1.595869,
+            1.756496,
+            2.563373,
+            2.08949
+          ],
+          "point_keys": [],
+          "first_ms": 3.007829,
+          "median_ms": 2.2441195,
+          "p95_ms": 3.8701607499999997
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            3.310223,
+            2.787624,
+            2.98024,
+            3.211921,
+            3.021325,
+            2.969422,
+            2.928229,
+            3.219015,
+            4.487722,
+            3.529896,
+            3.200314,
+            3.326338
+          ],
+          "point_keys": [],
+          "first_ms": 6.560342,
+          "median_ms": 3.2061175,
+          "p95_ms": 3.960917699999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ],
+        [
+          0.285,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ]
+      ],
+      "ingest_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "query_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_after": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ]
+    },
+    {
+      "engine": "polars-local",
+      "rows": 10000,
+      "status": "ok",
+      "order": 4,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            2.372761,
+            2.237538,
+            2.63911,
+            4.100242,
+            2.366349,
+            2.254912,
+            2.215235,
+            2.521391,
+            2.264501,
+            1.874553,
+            2.819791,
+            2.344066
+          ],
+          "point_keys": [
+            8470,
+            1544,
+            5568,
+            9945,
+            3523,
+            4909,
+            4594,
+            1476,
+            8103,
+            7465,
+            9798,
+            5069,
+            4720
+          ],
+          "first_ms": 2.508546,
+          "median_ms": 2.3552075,
+          "p95_ms": 3.395993949999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            3.85036,
+            2.55659,
+            2.426486,
+            2.442593,
+            2.715359,
+            2.346501,
+            2.899708,
+            2.572289,
+            2.181506,
+            2.062898,
+            3.141138,
+            2.568924
+          ],
+          "point_keys": [],
+          "first_ms": 5.306346,
+          "median_ms": 2.562757,
+          "p95_ms": 3.4602878999999995
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            5.399337,
+            5.315664,
+            5.043244,
+            4.619087,
+            4.864977,
+            4.585852,
+            6.700929,
+            4.996152,
+            6.678638,
+            4.636105,
+            5.401999,
+            6.220611
+          ],
+          "point_keys": [],
+          "first_ms": 44.408861,
+          "median_ms": 5.179454,
+          "p95_ms": 6.68866895
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            4.514001,
+            2.533074,
+            2.627468,
+            3.084828,
+            2.527972,
+            2.660571,
+            4.246833,
+            3.189637,
+            2.819252,
+            2.169474,
+            2.553734,
+            2.415445
+          ],
+          "point_keys": [],
+          "first_ms": 3.314535,
+          "median_ms": 2.6440194999999997,
+          "p95_ms": 4.3670586
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            4.27138,
+            4.578218,
+            4.427323,
+            3.68598,
+            3.629509,
+            4.330516,
+            4.205141,
+            4.318742,
+            4.237424,
+            5.601189,
+            3.729635,
+            3.828137
+          ],
+          "point_keys": [],
+          "first_ms": 11.357481,
+          "median_ms": 4.254402,
+          "p95_ms": 5.038554949999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ],
+        [
+          0.526,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ]
+      ],
+      "ingest_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "query_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_after": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ]
+    },
+    {
+      "engine": "duckdb-s3",
+      "rows": 10000,
+      "status": "ok",
+      "order": 5,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            7.401016,
+            5.4881,
+            6.258571,
+            7.199518,
+            5.64705,
+            8.251493,
+            5.766538,
+            5.552632,
+            7.979285,
+            5.83691,
+            7.474669,
+            5.071853
+          ],
+          "point_keys": [
+            8470,
+            1544,
+            5568,
+            9945,
+            3523,
+            4909,
+            4594,
+            1476,
+            8103,
+            7465,
+            9798,
+            5069,
+            4720
+          ],
+          "first_ms": 5.609971,
+          "median_ms": 6.0477405,
+          "p95_ms": 8.1017786
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            4.577991,
+            5.083536,
+            5.117362,
+            4.406217,
+            4.50241,
+            4.970342,
+            4.931045,
+            5.016953,
+            4.921356,
+            4.612304,
+            4.628911,
+            5.182839
+          ],
+          "point_keys": [],
+          "first_ms": 4.73586,
+          "median_ms": 4.9262005,
+          "p95_ms": 5.14682665
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            7.929616,
+            7.338765,
+            7.048534,
+            6.931696,
+            9.373196,
+            7.889652,
+            10.947284,
+            7.882364,
+            7.554126,
+            7.962314,
+            7.707623,
+            7.920678
+          ],
+          "point_keys": [],
+          "first_ms": 13.703729,
+          "median_ms": 7.886008,
+          "p95_ms": 10.081535599999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            5.096101,
+            5.20083,
+            8.241548,
+            5.248919,
+            5.378216,
+            6.015662,
+            5.893454,
+            6.034342,
+            5.344016,
+            7.536851,
+            4.890712,
+            5.499297
+          ],
+          "point_keys": [],
+          "first_ms": 4.987498,
+          "median_ms": 5.4387565,
+          "p95_ms": 7.85396465
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            8.634341,
+            6.601624,
+            6.150466,
+            6.872814,
+            6.380786,
+            12.557526,
+            6.351643,
+            6.311311,
+            10.872489,
+            7.385334,
+            6.283168,
+            6.516123
+          ],
+          "point_keys": [],
+          "first_ms": 6.436494,
+          "median_ms": 6.558873500000001,
+          "p95_ms": 11.630755649999998
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ],
+        [
+          0.481,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ]
+      ],
+      "ingest_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "query_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_after": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ]
+    },
+    {
+      "engine": "clickhouse-mergetree",
+      "rows": 10000,
+      "status": "ok",
+      "order": 6,
+      "ingest": {
+        "seconds": 0.035242456000560196,
+        "boundary": "CREATE TABLE and synchronous INSERT SELECT from shared S3 Parquet"
+      },
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            4.934791,
+            4.07368,
+            10.267318,
+            4.528097,
+            4.332169,
+            6.739378,
+            3.874958,
+            4.075918,
+            4.168098,
+            4.369882,
+            5.275707,
+            3.930034
+          ],
+          "point_keys": [
+            8470,
+            1544,
+            5568,
+            9945,
+            3523,
+            4909,
+            4594,
+            1476,
+            8103,
+            7465,
+            9798,
+            5069,
+            4720
+          ],
+          "first_ms": 6.012642,
+          "median_ms": 4.3510255,
+          "p95_ms": 8.326950999999998
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            4.174738,
+            4.108994,
+            7.783692,
+            6.669235,
+            4.35064,
+            3.770484,
+            3.619259,
+            4.367558,
+            6.086546,
+            4.640297,
+            5.592623,
+            6.240941
+          ],
+          "point_keys": [],
+          "first_ms": 4.777716,
+          "median_ms": 4.5039275,
+          "p95_ms": 7.170740649999999
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            3.663917,
+            6.851195,
+            5.86282,
+            4.171746,
+            4.325922,
+            4.385781,
+            4.172277,
+            3.851152,
+            3.919665,
+            4.043286,
+            4.064016,
+            4.036412
+          ],
+          "point_keys": [],
+          "first_ms": 6.713715,
+          "median_ms": 4.117881,
+          "p95_ms": 6.307588749999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            4.954871,
+            5.93051,
+            5.474474,
+            6.06926,
+            6.717584,
+            5.550842,
+            4.915463,
+            5.081578,
+            6.259172,
+            4.690006,
+            5.352025,
+            5.479899
+          ],
+          "point_keys": [],
+          "first_ms": 5.65257,
+          "median_ms": 5.4771865,
+          "p95_ms": 6.4654574
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            3.689156,
+            5.143237,
+            5.561322,
+            6.019796,
+            4.791994,
+            6.264992,
+            5.649144,
+            4.40462,
+            4.244928,
+            8.40494,
+            5.769018,
+            5.741043
+          ],
+          "point_keys": [],
+          "first_ms": 4.334313,
+          "median_ms": 5.605233,
+          "p95_ms": 7.227968599999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ],
+        [
+          0.378,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ]
+      ],
+      "ingest_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "query_load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_after": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ]
+    },
+    {
+      "engine": "spark-s3",
+      "rows": 10000,
+      "status": "ok",
+      "order": 7,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            250.858414,
+            194.950697,
+            175.802014,
+            151.468503,
+            156.419164,
+            136.261738,
+            133.50661,
+            121.776468,
+            102.347213,
+            121.293966,
+            102.236218,
+            121.540055
+          ],
+          "point_keys": [
+            8470,
+            1544,
+            5568,
+            9945,
+            3523,
+            4909,
+            4594,
+            1476,
+            8103,
+            7465,
+            9798,
+            5069,
+            4720
+          ],
+          "first_ms": 246.877961,
+          "median_ms": 134.884174,
+          "p95_ms": 220.10916964999996
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            230.929585,
+            246.486379,
+            194.553954,
+            184.713787,
+            186.713104,
+            193.596306,
+            138.227391,
+            132.075274,
+            125.02336,
+            125.365416,
+            107.548801,
+            155.588031
+          ],
+          "point_keys": [],
+          "first_ms": 751.560537,
+          "median_ms": 170.150909,
+          "p95_ms": 237.9301423
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            222.24968,
+            146.124923,
+            170.336763,
+            117.2016,
+            157.829948,
+            133.471915,
+            113.55811,
+            108.466261,
+            93.347104,
+            84.343467,
+            90.875272,
+            105.106238
+          ],
+          "point_keys": [],
+          "first_ms": 2353.735497,
+          "median_ms": 115.37985499999999,
+          "p95_ms": 193.69757564999998
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            210.061199,
+            161.687165,
+            155.746008,
+            135.353031,
+            122.26166,
+            104.898183,
+            100.891818,
+            99.528023,
+            90.138013,
+            93.404735,
+            113.627774,
+            107.168213
+          ],
+          "point_keys": [],
+          "first_ms": 329.748437,
+          "median_ms": 110.3979935,
+          "p95_ms": 183.45548029999995
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            264.114119,
+            276.887608,
+            282.947599,
+            280.874614,
+            251.111858,
+            225.148735,
+            198.883568,
+            186.91626,
+            204.933041,
+            253.345775,
+            249.417164,
+            207.471856
+          ],
+          "point_keys": [],
+          "first_ms": 827.520384,
+          "median_ms": 250.26451100000003,
+          "p95_ms": 281.80745725
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.4921875,
+        9.01513671875,
+        9.19873046875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.4921875,
+          9.01513671875,
+          9.19873046875
+        ],
+        [
+          5.0,
+          5.853515625,
+          9.03173828125,
+          9.203125
+        ],
+        [
+          10.001,
+          6.02587890625,
+          9.01416015625,
+          9.1962890625
+        ],
+        [
+          15.002,
+          6.58447265625,
+          9.08056640625,
+          9.216796875
+        ],
+        [
+          18.183,
+          7.0185546875,
+          9.12939453125,
+          9.23193359375
+        ]
+      ],
+      "source_prepare_seconds": 3.95348524399742,
+      "ingest_load_before": [
+        5.853515625,
+        9.03173828125,
+        9.203125
+      ],
+      "query_load_before": [
+        5.853515625,
+        9.03173828125,
+        9.203125
+      ],
+      "load_after": [
+        7.0185546875,
+        9.12939453125,
+        9.23193359375
+      ]
+    },
+    {
+      "engine": "spark-local",
+      "rows": 10000,
+      "status": "ok",
+      "order": 8,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            56.329029,
+            51.386055,
+            61.149998,
+            54.360223,
+            55.820869,
+            49.449699,
+            54.737869,
+            54.491009,
+            47.365439,
+            50.468041,
+            55.027534,
+            57.82659
+          ],
+          "point_keys": [
+            8470,
+            1544,
+            5568,
+            9945,
+            3523,
+            4909,
+            4594,
+            1476,
+            8103,
+            7465,
+            9798,
+            5069,
+            4720
+          ],
+          "first_ms": 52.696863,
+          "median_ms": 54.614439000000004,
+          "p95_ms": 59.3221236
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            79.564102,
+            75.0015,
+            66.974846,
+            85.207239,
+            69.187366,
+            68.207926,
+            88.498639,
+            81.820071,
+            76.719935,
+            71.268047,
+            92.910277,
+            69.768346
+          ],
+          "point_keys": [],
+          "first_ms": 77.506149,
+          "median_ms": 75.86071749999999,
+          "p95_ms": 90.48387609999999
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            51.980449,
+            60.932233,
+            50.681984,
+            54.383139,
+            53.877261,
+            60.680115,
+            52.037149,
+            50.300025,
+            57.25434,
+            58.155291,
+            55.324162,
+            63.109501
+          ],
+          "point_keys": [],
+          "first_ms": 84.657757,
+          "median_ms": 54.8536505,
+          "p95_ms": 61.9120036
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            59.807824,
+            50.429327,
+            57.546711,
+            50.810393,
+            54.555613,
+            51.021311,
+            44.266342,
+            45.569611,
+            43.543806,
+            49.025053,
+            50.586523,
+            48.489068
+          ],
+          "point_keys": [],
+          "first_ms": 47.692987,
+          "median_ms": 50.507925,
+          "p95_ms": 58.56421185
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            107.421879,
+            111.711734,
+            113.45567,
+            105.840528,
+            120.163697,
+            126.043069,
+            108.056745,
+            107.846364,
+            118.042356,
+            124.38544,
+            105.381163,
+            105.012335
+          ],
+          "point_keys": [],
+          "first_ms": 100.347027,
+          "median_ms": 109.8842395,
+          "p95_ms": 125.13137305000001
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.95703125,
+        8.67578125,
+        9.078125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.95703125,
+          8.67578125,
+          9.078125
+        ],
+        [
+          4.602,
+          6.201171875,
+          8.681640625,
+          9.07763671875
+        ]
+      ],
+      "source_prepare_seconds": 0.03260548999969615,
+      "ingest_load_before": [
+        5.95703125,
+        8.67578125,
+        9.078125
+      ],
+      "query_load_before": [
+        5.95703125,
+        8.67578125,
+        9.078125
+      ],
+      "load_after": [
+        6.201171875,
+        8.681640625,
+        9.07763671875
+      ]
+    },
+    {
+      "engine": "duckdb-s3",
+      "rows": 50000,
+      "status": "ok",
+      "order": 9,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            6.686204,
+            6.360309,
+            5.383446,
+            6.118392,
+            6.943185,
+            6.317294,
+            5.971761,
+            5.576361,
+            5.782884,
+            8.52166,
+            5.27999,
+            5.884201
+          ],
+          "point_keys": [
+            2926,
+            234,
+            45492,
+            29456,
+            18205,
+            29770,
+            47749,
+            37223,
+            1854,
+            37178,
+            35535,
+            48165,
+            11384
+          ],
+          "first_ms": 6.51508,
+          "median_ms": 6.0450765,
+          "p95_ms": 7.653498749999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            6.95722,
+            5.158297,
+            5.768807,
+            4.821562,
+            4.520465,
+            6.584645,
+            5.986691,
+            6.137794,
+            6.761711,
+            5.108922,
+            6.933414,
+            4.946665
+          ],
+          "point_keys": [],
+          "first_ms": 4.74377,
+          "median_ms": 5.877749,
+          "p95_ms": 6.9441267
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            9.455849,
+            10.532346,
+            8.736466,
+            8.08022,
+            9.836348,
+            8.70699,
+            6.929624,
+            10.507728,
+            8.677371,
+            8.007916,
+            8.62482,
+            8.938902
+          ],
+          "point_keys": [],
+          "first_ms": 16.805058,
+          "median_ms": 8.721727999999999,
+          "p95_ms": 10.5188061
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            6.934518,
+            6.075563,
+            9.660538,
+            6.0602,
+            6.734919,
+            7.534115,
+            7.677949,
+            5.251931,
+            4.494705,
+            4.396294,
+            6.797536,
+            6.277397
+          ],
+          "point_keys": [],
+          "first_ms": 8.642484,
+          "median_ms": 6.506157999999999,
+          "p95_ms": 8.570114049999999
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            7.389333,
+            8.242877,
+            6.697955,
+            7.721109,
+            8.103444,
+            8.580692,
+            12.081288,
+            8.873019,
+            9.425287,
+            7.466484,
+            9.16901,
+            7.163547
+          ],
+          "point_keys": [],
+          "first_ms": 7.550656,
+          "median_ms": 8.1731605,
+          "p95_ms": 10.620487449999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ],
+        [
+          0.529,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ]
+      ],
+      "ingest_load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "query_load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "load_after": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ]
+    },
+    {
+      "engine": "clickhouse-s3",
+      "rows": 50000,
+      "status": "ok",
+      "order": 10,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            21.696681,
+            21.913232,
+            21.230252,
+            19.487254,
+            21.167781,
+            31.705057,
+            24.206741,
+            23.740232,
+            26.733401,
+            21.28517,
+            20.943124,
+            15.816436
+          ],
+          "point_keys": [
+            2926,
+            234,
+            45492,
+            29456,
+            18205,
+            29770,
+            47749,
+            37223,
+            1854,
+            37178,
+            35535,
+            48165,
+            11384
+          ],
+          "first_ms": 16.138013,
+          "median_ms": 21.490925500000003,
+          "p95_ms": 28.970646199999997
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            19.341624,
+            16.598461,
+            22.243618,
+            22.031569,
+            21.859548,
+            21.39876,
+            23.527337,
+            17.802034,
+            24.788934,
+            17.21561,
+            19.813092,
+            18.710223
+          ],
+          "point_keys": [],
+          "first_ms": 21.16148,
+          "median_ms": 20.605926,
+          "p95_ms": 24.09505565
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            30.364124,
+            29.691242,
+            26.41929,
+            25.307804,
+            30.746328,
+            28.126015,
+            26.888268,
+            31.481341,
+            41.062723,
+            28.098782,
+            26.800207,
+            21.641644
+          ],
+          "point_keys": [],
+          "first_ms": 30.156097,
+          "median_ms": 28.112398499999998,
+          "p95_ms": 35.79296289999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            24.03724,
+            24.871285,
+            28.914144,
+            23.859058,
+            19.663373,
+            35.530676,
+            22.925369,
+            25.489268,
+            25.240463,
+            24.079182,
+            24.889851,
+            23.026694
+          ],
+          "point_keys": [],
+          "first_ms": 26.789291,
+          "median_ms": 24.4752335,
+          "p95_ms": 31.891583399999995
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            25.083685,
+            22.507143,
+            22.253385,
+            23.546992,
+            24.172567,
+            22.505848,
+            20.950758,
+            25.936309,
+            24.750199,
+            21.901439,
+            24.467398,
+            22.950032
+          ],
+          "point_keys": [],
+          "first_ms": 23.947476,
+          "median_ms": 23.248511999999998,
+          "p95_ms": 25.4673658
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ],
+        [
+          1.568,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ]
+      ],
+      "ingest_load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "query_load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "load_after": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ]
+    },
+    {
+      "engine": "spark-local",
+      "rows": 50000,
+      "status": "ok",
+      "order": 11,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            104.39843,
+            87.771883,
+            89.461433,
+            71.895309,
+            66.697804,
+            66.423031,
+            70.548505,
+            78.177355,
+            74.223874,
+            84.775001,
+            69.870474,
+            78.374737
+          ],
+          "point_keys": [
+            2926,
+            234,
+            45492,
+            29456,
+            18205,
+            29770,
+            47749,
+            37223,
+            1854,
+            37178,
+            35535,
+            48165,
+            11384
+          ],
+          "first_ms": 80.759854,
+          "median_ms": 76.2006145,
+          "p95_ms": 96.18308164999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            85.236451,
+            107.7781,
+            70.75104,
+            82.704172,
+            72.102504,
+            71.208862,
+            63.976374,
+            76.475351,
+            88.52004,
+            78.787343,
+            75.674901,
+            85.624542
+          ],
+          "point_keys": [],
+          "first_ms": 91.246721,
+          "median_ms": 77.631347,
+          "p95_ms": 97.18616699999998
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            77.884866,
+            71.011397,
+            52.192205,
+            58.514567,
+            58.560293,
+            55.212725,
+            54.063125,
+            55.521516,
+            56.358377,
+            69.02619,
+            53.509847,
+            65.586361
+          ],
+          "point_keys": [],
+          "first_ms": 65.297198,
+          "median_ms": 57.436471999999995,
+          "p95_ms": 74.10445804999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            60.800922,
+            65.745121,
+            53.217207,
+            56.47905,
+            55.618195,
+            51.585838,
+            65.398343,
+            70.0735,
+            50.473548,
+            64.495004,
+            53.073668,
+            63.100767
+          ],
+          "point_keys": [],
+          "first_ms": 59.177909,
+          "median_ms": 58.639986,
+          "p95_ms": 67.69289155
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            110.567476,
+            107.697314,
+            108.589343,
+            123.760953,
+            109.156727,
+            120.558917,
+            108.930306,
+            110.702559,
+            109.493352,
+            105.644066,
+            125.899709,
+            124.794006
+          ],
+          "point_keys": [],
+          "first_ms": 106.758024,
+          "median_ms": 110.03041400000001,
+          "p95_ms": 125.29157235
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.86474609375,
+          8.5703125,
+          9.03955078125
+        ],
+        [
+          5.0,
+          6.0361328125,
+          8.560546875,
+          9.03369140625
+        ],
+        [
+          5.134,
+          6.0361328125,
+          8.560546875,
+          9.03369140625
+        ]
+      ],
+      "source_prepare_seconds": 0.019175710000126855,
+      "ingest_load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "query_load_before": [
+        5.86474609375,
+        8.5703125,
+        9.03955078125
+      ],
+      "load_after": [
+        6.0361328125,
+        8.560546875,
+        9.03369140625
+      ]
+    },
+    {
+      "engine": "spark-s3",
+      "rows": 50000,
+      "status": "ok",
+      "order": 12,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            84.061407,
+            83.644475,
+            89.272777,
+            76.223871,
+            83.719882,
+            82.124173,
+            92.172842,
+            105.705245,
+            84.06827,
+            102.952042,
+            82.818645,
+            78.728158
+          ],
+          "point_keys": [
+            2926,
+            234,
+            45492,
+            29456,
+            18205,
+            29770,
+            47749,
+            37223,
+            1854,
+            37178,
+            35535,
+            48165,
+            11384
+          ],
+          "first_ms": 93.985826,
+          "median_ms": 83.89064450000001,
+          "p95_ms": 104.19098335000001
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            114.257132,
+            107.923265,
+            106.656872,
+            104.396345,
+            121.783792,
+            130.411528,
+            141.65609,
+            109.456531,
+            125.056868,
+            98.640855,
+            107.632108,
+            95.027095
+          ],
+          "point_keys": [],
+          "first_ms": 116.212821,
+          "median_ms": 108.689898,
+          "p95_ms": 135.4715809
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            95.794249,
+            86.598588,
+            78.985785,
+            94.671041,
+            86.63545,
+            91.394038,
+            123.832684,
+            108.746497,
+            90.740725,
+            95.397867,
+            86.42041,
+            97.424224
+          ],
+          "point_keys": [],
+          "first_ms": 94.199844,
+          "median_ms": 93.0325395,
+          "p95_ms": 115.53528114999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            98.136462,
+            84.383694,
+            84.142976,
+            89.89609,
+            84.307816,
+            94.047758,
+            118.348674,
+            95.092252,
+            98.393613,
+            99.459458,
+            80.403851,
+            83.196071
+          ],
+          "point_keys": [],
+          "first_ms": 93.401589,
+          "median_ms": 91.971924,
+          "p95_ms": 107.95960519999998
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            134.016478,
+            129.736804,
+            124.923839,
+            128.419804,
+            126.394788,
+            126.427135,
+            139.955519,
+            159.970292,
+            136.561478,
+            150.231544,
+            135.078036,
+            120.455194
+          ],
+          "point_keys": [],
+          "first_ms": 150.236844,
+          "median_ms": 131.876641,
+          "p95_ms": 154.6139806
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.712890625,
+        8.451171875,
+        8.99560546875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.712890625,
+          8.451171875,
+          8.99560546875
+        ],
+        [
+          5.0,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ],
+        [
+          6.886,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ]
+      ],
+      "source_prepare_seconds": 0.0650375309996889,
+      "ingest_load_before": [
+        5.712890625,
+        8.451171875,
+        8.99560546875
+      ],
+      "query_load_before": [
+        5.712890625,
+        8.451171875,
+        8.99560546875
+      ],
+      "load_after": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ]
+    },
+    {
+      "engine": "duckdb-local",
+      "rows": 50000,
+      "status": "ok",
+      "order": 13,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            4.089194,
+            3.009963,
+            2.38178,
+            3.00329,
+            2.957821,
+            2.837909,
+            4.277071,
+            2.70067,
+            5.222272,
+            2.379033,
+            2.407951,
+            3.730427
+          ],
+          "point_keys": [
+            2926,
+            234,
+            45492,
+            29456,
+            18205,
+            29770,
+            47749,
+            37223,
+            1854,
+            37178,
+            35535,
+            48165,
+            11384
+          ],
+          "first_ms": 3.993499,
+          "median_ms": 2.9805555,
+          "p95_ms": 4.70241145
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            2.332403,
+            2.50543,
+            2.176079,
+            1.719529,
+            1.606569,
+            2.112796,
+            1.854653,
+            1.477498,
+            1.51909,
+            1.983083,
+            1.79164,
+            1.625116
+          ],
+          "point_keys": [],
+          "first_ms": 2.247528,
+          "median_ms": 1.8231465,
+          "p95_ms": 2.41026515
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            5.038955,
+            3.946696,
+            5.225468,
+            6.627418,
+            5.430618,
+            5.375129,
+            5.846188,
+            4.719503,
+            4.408517,
+            5.546674,
+            4.86689,
+            4.306759
+          ],
+          "point_keys": [],
+          "first_ms": 7.184094,
+          "median_ms": 5.1322115,
+          "p95_ms": 6.197741499999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            3.100639,
+            4.220882,
+            3.238889,
+            2.378273,
+            2.043139,
+            2.251816,
+            2.776729,
+            1.995997,
+            3.543933,
+            2.578643,
+            4.036521,
+            1.779055
+          ],
+          "point_keys": [],
+          "first_ms": 3.067675,
+          "median_ms": 2.677686,
+          "p95_ms": 4.11948345
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            3.682863,
+            3.804911,
+            3.176226,
+            4.306137,
+            4.190532,
+            2.721431,
+            2.351381,
+            3.396416,
+            3.32667,
+            2.877805,
+            2.967429,
+            2.827117
+          ],
+          "point_keys": [],
+          "first_ms": 3.880539,
+          "median_ms": 3.251448,
+          "p95_ms": 4.2425542499999995
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ],
+        [
+          0.242,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ]
+      ],
+      "ingest_load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "query_load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "load_after": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ]
+    },
+    {
+      "engine": "clickhouse-mergetree",
+      "rows": 50000,
+      "status": "ok",
+      "order": 14,
+      "ingest": {
+        "seconds": 0.0760156830001506,
+        "boundary": "CREATE TABLE and synchronous INSERT SELECT from shared S3 Parquet"
+      },
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            4.290227,
+            3.21978,
+            3.943451,
+            4.414387,
+            4.468333,
+            4.331977,
+            3.485299,
+            4.825088,
+            3.189102,
+            4.400472,
+            4.478749,
+            3.54757
+          ],
+          "point_keys": [
+            2926,
+            234,
+            45492,
+            29456,
+            18205,
+            29770,
+            47749,
+            37223,
+            1854,
+            37178,
+            35535,
+            48165,
+            11384
+          ],
+          "first_ms": 4.081961,
+          "median_ms": 4.311102,
+          "p95_ms": 4.634601549999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            4.891478,
+            4.724002,
+            4.598778,
+            4.727228,
+            4.214179,
+            3.983749,
+            7.616797,
+            6.22713,
+            4.66239,
+            6.469512,
+            4.96452,
+            3.827836
+          ],
+          "point_keys": [],
+          "first_ms": 5.777293,
+          "median_ms": 4.7256149999999995,
+          "p95_ms": 6.985790249999999
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            3.598459,
+            3.524605,
+            2.707293,
+            4.355074,
+            3.793358,
+            4.99995,
+            3.305779,
+            3.327411,
+            3.90151,
+            4.776053,
+            3.273897,
+            4.541626
+          ],
+          "point_keys": [],
+          "first_ms": 7.57243,
+          "median_ms": 3.6959085,
+          "p95_ms": 4.87680665
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            6.644663,
+            7.986326,
+            6.724518,
+            7.543384,
+            9.870596,
+            5.533479,
+            5.868771,
+            6.078661,
+            6.578885,
+            6.545489,
+            7.193065,
+            5.569428
+          ],
+          "point_keys": [],
+          "first_ms": 7.389181,
+          "median_ms": 6.6117740000000005,
+          "p95_ms": 8.834247499999998
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            9.090918,
+            8.232616,
+            8.164923,
+            11.917754,
+            6.893516,
+            10.373376,
+            16.241484,
+            8.492933,
+            6.404786,
+            7.592087,
+            8.065881,
+            8.40909
+          ],
+          "point_keys": [],
+          "first_ms": 6.911371,
+          "median_ms": 8.320853,
+          "p95_ms": 13.863432499999996
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ],
+        [
+          0.468,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ]
+      ],
+      "ingest_load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "query_load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "load_after": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ]
+    },
+    {
+      "engine": "polars-local",
+      "rows": 50000,
+      "status": "ok",
+      "order": 15,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            2.314028,
+            2.103116,
+            2.191739,
+            3.266713,
+            2.251015,
+            2.174151,
+            2.40474,
+            1.966537,
+            2.525059,
+            2.35663,
+            2.314398,
+            5.281989
+          ],
+          "point_keys": [
+            2926,
+            234,
+            45492,
+            29456,
+            18205,
+            29770,
+            47749,
+            37223,
+            1854,
+            37178,
+            35535,
+            48165,
+            11384
+          ],
+          "first_ms": 2.384424,
+          "median_ms": 2.314213,
+          "p95_ms": 4.173587199999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            3.263507,
+            1.783955,
+            1.75042,
+            2.051075,
+            1.773995,
+            2.499818,
+            1.987415,
+            1.966611,
+            3.368411,
+            2.585936,
+            2.219313,
+            2.374444
+          ],
+          "point_keys": [],
+          "first_ms": 1.984807,
+          "median_ms": 2.1351940000000003,
+          "p95_ms": 3.3107138
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            5.265665,
+            5.151715,
+            4.809627,
+            5.105335,
+            5.249815,
+            7.616927,
+            5.564813,
+            5.815946,
+            4.788367,
+            5.451395,
+            5.620879,
+            5.310565
+          ],
+          "point_keys": [],
+          "first_ms": 7.93161,
+          "median_ms": 5.288115,
+          "p95_ms": 6.626387449999998
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            2.882205,
+            1.782352,
+            2.547884,
+            5.453593,
+            2.473669,
+            2.180397,
+            2.446836,
+            2.68782,
+            2.811276,
+            3.426929,
+            2.492515,
+            2.237648
+          ],
+          "point_keys": [],
+          "first_ms": 2.582309,
+          "median_ms": 2.5201995,
+          "p95_ms": 4.338927799999999
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            4.289175,
+            3.505668,
+            3.963339,
+            4.034859,
+            3.705318,
+            3.546989,
+            3.181287,
+            3.259439,
+            3.589702,
+            3.600352,
+            2.979704,
+            5.814006
+          ],
+          "point_keys": [],
+          "first_ms": 6.209055,
+          "median_ms": 3.595027,
+          "p95_ms": 4.975348949999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ],
+        [
+          0.234,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ]
+      ],
+      "ingest_load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "query_load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "load_after": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ]
+    },
+    {
+      "engine": "nabedra",
+      "rows": 50000,
+      "status": "ok",
+      "order": 16,
+      "ingest": {
+        "seconds": 5.025349513001856,
+        "boundary": "ORM create + read/decode local Parquet + acknowledged inserts",
+        "batch_rows": 10000
+      },
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            182.186787,
+            165.779918,
+            148.790827,
+            142.165332,
+            143.669892,
+            153.590697,
+            144.1723,
+            155.948719,
+            175.336764,
+            141.054738,
+            133.089805,
+            136.966664
+          ],
+          "point_keys": [
+            2926,
+            234,
+            45492,
+            29456,
+            18205,
+            29770,
+            47749,
+            37223,
+            1854,
+            37178,
+            35535,
+            48165,
+            11384
+          ],
+          "first_ms": 157.794905,
+          "median_ms": 146.4815635,
+          "p95_ms": 178.41927435
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            165.51283,
+            186.089259,
+            161.445245,
+            182.070531,
+            171.81826,
+            168.659528,
+            163.9316,
+            137.886047,
+            143.906663,
+            158.302394,
+            141.464677,
+            146.5336
+          ],
+          "point_keys": [],
+          "first_ms": 210.299215,
+          "median_ms": 162.6884225,
+          "p95_ms": 183.87895859999998
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            276.097286,
+            246.272794,
+            225.24214,
+            222.085417,
+            252.959562,
+            231.968972,
+            223.667333,
+            224.068514,
+            226.950669,
+            203.832399,
+            204.742591,
+            214.125657
+          ],
+          "point_keys": [],
+          "first_ms": 279.032412,
+          "median_ms": 224.655327,
+          "p95_ms": 263.3715378
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            164.608076,
+            194.822258,
+            161.900101,
+            160.454166,
+            168.997628,
+            176.209233,
+            153.914156,
+            148.752092,
+            198.808362,
+            137.038315,
+            149.509968,
+            140.954725
+          ],
+          "point_keys": [],
+          "first_ms": 181.511751,
+          "median_ms": 161.1771335,
+          "p95_ms": 196.61600479999998
+        },
+        "grouped_aggregates": {
+          "status": "pending",
+          "warm_ms": [],
+          "point_keys": [],
+          "error": "aggregate API absent at tested SHA"
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.9765625,
+        8.46044921875,
+        8.99609375
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.9765625,
+          8.46044921875,
+          8.99609375
+        ],
+        [
+          5.0,
+          5.57763671875,
+          8.33642578125,
+          8.953125
+        ],
+        [
+          10.001,
+          5.69189453125,
+          8.31396484375,
+          8.9423828125
+        ],
+        [
+          14.781,
+          5.716796875,
+          8.275390625,
+          8.92626953125
+        ]
+      ],
+      "readiness_probes": 1,
+      "ingest_load_before": [
+        5.57763671875,
+        8.33642578125,
+        8.953125
+      ],
+      "query_load_before": [
+        5.69189453125,
+        8.31396484375,
+        8.9423828125
+      ],
+      "load_after": [
+        5.716796875,
+        8.275390625,
+        8.92626953125
+      ]
+    },
+    {
+      "engine": "nabedra-1gib",
+      "rows": 100000,
+      "status": "ok",
+      "order": 17,
+      "ingest": {
+        "seconds": 11.749268825999025,
+        "boundary": "ORM create + read/decode local Parquet + acknowledged inserts",
+        "batch_rows": 10000
+      },
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            287.784312,
+            304.968423,
+            267.780428,
+            310.044821,
+            282.083828,
+            258.491374,
+            325.017815,
+            277.775007,
+            262.748867,
+            323.803029,
+            303.629016,
+            268.134009
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "first_ms": 275.618184,
+          "median_ms": 284.93407,
+          "p95_ms": 324.34968269999996
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            313.580017,
+            310.361248,
+            267.535239,
+            330.37921,
+            298.998275,
+            297.382306,
+            281.383695,
+            286.769385,
+            274.551858,
+            301.565096,
+            264.196329,
+            287.548284
+          ],
+          "point_keys": [],
+          "first_ms": 323.884517,
+          "median_ms": 292.465295,
+          "p95_ms": 321.13965385
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            485.658024,
+            529.926572,
+            413.014919,
+            510.838852,
+            472.63149,
+            521.951358,
+            442.287546,
+            439.50184,
+            473.429796,
+            436.174258,
+            484.472248,
+            401.549098
+          ],
+          "point_keys": [],
+          "first_ms": 466.589857,
+          "median_ms": 473.030643,
+          "p95_ms": 525.5402043
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            324.597367,
+            349.141646,
+            287.844529,
+            304.193053,
+            319.973772,
+            284.400861,
+            284.81557,
+            285.050186,
+            293.800761,
+            260.725486,
+            315.558432,
+            286.680163
+          ],
+          "point_keys": [],
+          "first_ms": 319.870821,
+          "median_ms": 290.822645,
+          "p95_ms": 335.64229255
+        },
+        "grouped_aggregates": {
+          "status": "pending",
+          "warm_ms": [],
+          "point_keys": [],
+          "error": "aggregate API absent at tested SHA"
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.716796875,
+        8.275390625,
+        8.92626953125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.716796875,
+          8.275390625,
+          8.92626953125
+        ],
+        [
+          5.0,
+          5.4189453125,
+          8.1708984375,
+          8.888671875
+        ],
+        [
+          10.001,
+          5.06494140625,
+          8.0517578125,
+          8.84619140625
+        ],
+        [
+          15.001,
+          4.8193359375,
+          7.951171875,
+          8.80908203125
+        ],
+        [
+          20.002,
+          4.59326171875,
+          7.85205078125,
+          8.7724609375
+        ],
+        [
+          25.002,
+          4.46533203125,
+          7.771484375,
+          8.7412109375
+        ],
+        [
+          29.966,
+          4.267578125,
+          7.67529296875,
+          8.70458984375
+        ]
+      ],
+      "readiness_probes": 1,
+      "ingest_load_before": [
+        5.4189453125,
+        8.1708984375,
+        8.888671875
+      ],
+      "query_load_before": [
+        4.8193359375,
+        7.951171875,
+        8.80908203125
+      ],
+      "load_after": [
+        4.267578125,
+        7.67529296875,
+        8.70458984375
+      ]
+    },
+    {
+      "engine": "nabedra",
+      "rows": 100000,
+      "status": "error",
+      "order": 18,
+      "ingest": null,
+      "queries": {},
+      "concurrency": [],
+      "load_before": [
+        4.267578125,
+        7.67529296875,
+        8.70458984375
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.267578125,
+          7.67529296875,
+          8.70458984375
+        ],
+        [
+          5.015,
+          4.24609375,
+          7.6142578125,
+          8.67919921875
+        ],
+        [
+          8.161,
+          4.14599609375,
+          7.53759765625,
+          8.6484375
+        ]
+      ],
+      "readiness_probes": 1,
+      "ingest_load_before": [
+        4.24609375,
+        7.6142578125,
+        8.67919921875
+      ],
+      "error": "RuntimeError: ingest stopped after 70,000 acknowledged rows: LimitExceededError: snapshot limit exceeded",
+      "load_after": [
+        4.14599609375,
+        7.53759765625,
+        8.6484375
+      ]
+    },
+    {
+      "engine": "spark-local",
+      "rows": 100000,
+      "status": "ok",
+      "order": 19,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            59.583326,
+            65.793985,
+            54.370173,
+            56.477238,
+            57.69556,
+            70.082881,
+            64.874834,
+            67.896632,
+            68.143861,
+            62.345628,
+            70.023262,
+            52.158535
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "first_ms": 60.886335,
+          "median_ms": 63.610231,
+          "p95_ms": 70.05009055000001
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            66.348975,
+            63.049761,
+            60.844904,
+            56.312316,
+            60.686065,
+            56.075025,
+            71.060608,
+            62.295305,
+            60.407834,
+            63.092582,
+            59.996133,
+            69.19874
+          ],
+          "point_keys": [],
+          "first_ms": 61.020989,
+          "median_ms": 61.5701045,
+          "p95_ms": 70.0365806
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            50.924664,
+            55.704031,
+            51.946582,
+            63.232386,
+            51.6475,
+            60.247417,
+            51.440907,
+            50.252642,
+            58.83474,
+            52.935348,
+            50.032835,
+            55.05649
+          ],
+          "point_keys": [],
+          "first_ms": 63.178722,
+          "median_ms": 52.440965,
+          "p95_ms": 61.59065304999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            42.276626,
+            55.087582,
+            52.250374,
+            50.091549,
+            56.266618,
+            52.793823,
+            54.635971,
+            47.916017,
+            57.11466,
+            61.78657,
+            53.895328,
+            56.628159
+          ],
+          "point_keys": [],
+          "first_ms": 48.337674,
+          "median_ms": 54.265649499999995,
+          "p95_ms": 59.2170195
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            95.374472,
+            99.671699,
+            91.898596,
+            100.162097,
+            103.954314,
+            85.283698,
+            97.509522,
+            92.018043,
+            93.95079,
+            93.146752,
+            95.611845,
+            91.247294
+          ],
+          "point_keys": [],
+          "first_ms": 91.518111,
+          "median_ms": 94.662631,
+          "p95_ms": 101.86859464999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.14599609375,
+        7.53759765625,
+        8.6484375
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.14599609375,
+          7.53759765625,
+          8.6484375
+        ],
+        [
+          4.281,
+          4.294921875,
+          7.51171875,
+          8.6337890625
+        ]
+      ],
+      "source_prepare_seconds": 0.018496558001061203,
+      "ingest_load_before": [
+        4.14599609375,
+        7.53759765625,
+        8.6484375
+      ],
+      "query_load_before": [
+        4.14599609375,
+        7.53759765625,
+        8.6484375
+      ],
+      "load_after": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ]
+    },
+    {
+      "engine": "clickhouse-mergetree",
+      "rows": 100000,
+      "status": "ok",
+      "order": 20,
+      "ingest": {
+        "seconds": 0.0774225250024756,
+        "boundary": "CREATE TABLE and synchronous INSERT SELECT from shared S3 Parquet"
+      },
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            4.45609,
+            4.245779,
+            3.700719,
+            5.540602,
+            4.128021,
+            3.975574,
+            5.089698,
+            4.459818,
+            4.342919,
+            4.754701,
+            5.928058,
+            3.859718
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "first_ms": 7.404523,
+          "median_ms": 4.3995045,
+          "p95_ms": 5.7149572
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            5.768536,
+            5.933308,
+            5.729712,
+            6.421108,
+            5.193456,
+            5.27772,
+            4.764405,
+            5.816109,
+            5.263382,
+            6.096194,
+            5.501496,
+            7.089349
+          ],
+          "point_keys": [],
+          "first_ms": 5.707907,
+          "median_ms": 5.749124,
+          "p95_ms": 6.7218164499999995
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            4.207193,
+            3.560335,
+            4.423055,
+            3.217767,
+            3.078036,
+            3.391221,
+            5.048438,
+            4.65623,
+            3.572439,
+            3.078116,
+            3.438608,
+            3.848256
+          ],
+          "point_keys": [],
+          "first_ms": 4.137719,
+          "median_ms": 3.5663869999999998,
+          "p95_ms": 4.8327236
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            8.317782,
+            7.790875,
+            8.217214,
+            8.318924,
+            9.487271,
+            8.626872,
+            7.18185,
+            8.288744,
+            7.1161,
+            8.084978,
+            7.70134,
+            7.300909
+          ],
+          "point_keys": [],
+          "first_ms": 7.934175,
+          "median_ms": 8.151095999999999,
+          "p95_ms": 9.01405155
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            8.147119,
+            8.899596,
+            8.123244,
+            8.905305,
+            7.937842,
+            9.637653,
+            8.407326,
+            8.738743,
+            9.515274,
+            8.047995,
+            8.815441,
+            10.986039
+          ],
+          "point_keys": [],
+          "first_ms": 8.193479,
+          "median_ms": 8.777092,
+          "p95_ms": 10.244426699999998
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.294921875,
+          7.51171875,
+          8.6337890625
+        ],
+        [
+          0.492,
+          4.294921875,
+          7.51171875,
+          8.6337890625
+        ]
+      ],
+      "ingest_load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "query_load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "load_after": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ]
+    },
+    {
+      "engine": "duckdb-local",
+      "rows": 100000,
+      "status": "ok",
+      "order": 21,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            4.927854,
+            3.029191,
+            4.296739,
+            2.693266,
+            2.817698,
+            4.582416,
+            3.305728,
+            3.585534,
+            3.142882,
+            3.403518,
+            3.047887,
+            5.389944
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "first_ms": 3.879166,
+          "median_ms": 3.354623,
+          "p95_ms": 5.135794499999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            3.165826,
+            2.523135,
+            2.200095,
+            2.636375,
+            2.562842,
+            2.529757,
+            4.109344,
+            2.424367,
+            3.687251,
+            2.389865,
+            1.949338,
+            3.000945
+          ],
+          "point_keys": [],
+          "first_ms": 3.50177,
+          "median_ms": 2.5462995,
+          "p95_ms": 3.8771928499999997
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            6.827563,
+            5.998063,
+            4.614947,
+            5.352366,
+            6.906103,
+            8.414902,
+            6.001179,
+            5.974907,
+            5.196222,
+            5.612232,
+            4.778438,
+            4.787108
+          ],
+          "point_keys": [],
+          "first_ms": 7.548852,
+          "median_ms": 5.7935695,
+          "p95_ms": 7.585062549999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            4.084837,
+            3.143784,
+            2.65928,
+            18.579259,
+            2.854661,
+            3.355206,
+            4.588528,
+            3.888821,
+            3.363111,
+            2.638409,
+            4.713992,
+            3.148974
+          ],
+          "point_keys": [],
+          "first_ms": 4.800821,
+          "median_ms": 3.3591585,
+          "p95_ms": 10.95336214999999
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            7.295026,
+            5.859212,
+            6.571214,
+            8.241823,
+            5.9961,
+            6.004185,
+            3.869656,
+            3.719234,
+            4.014249,
+            3.637856,
+            4.087051,
+            3.888936
+          ],
+          "point_keys": [],
+          "first_ms": 9.106709,
+          "median_ms": 4.9731315,
+          "p95_ms": 7.721084649999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.294921875,
+          7.51171875,
+          8.6337890625
+        ],
+        [
+          0.322,
+          4.294921875,
+          7.51171875,
+          8.6337890625
+        ]
+      ],
+      "ingest_load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "query_load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "load_after": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ]
+    },
+    {
+      "engine": "duckdb-s3",
+      "rows": 100000,
+      "status": "ok",
+      "order": 22,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            8.597325,
+            6.869351,
+            5.649944,
+            8.344038,
+            10.540436,
+            8.525696,
+            4.668954,
+            7.111631,
+            3.842535,
+            4.859264,
+            4.317951,
+            4.78518
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "first_ms": 8.615201,
+          "median_ms": 6.2596475,
+          "p95_ms": 9.471724949999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            4.347864,
+            5.730331,
+            4.859486,
+            5.085912,
+            5.98648,
+            6.621579,
+            4.019851,
+            3.585434,
+            3.558021,
+            3.651623,
+            3.985574,
+            4.363479
+          ],
+          "point_keys": [],
+          "first_ms": 7.564224,
+          "median_ms": 4.3556715,
+          "p95_ms": 6.27227455
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            7.746194,
+            7.519746,
+            7.605665,
+            10.076577,
+            7.391358,
+            8.599269,
+            6.758575,
+            5.596,
+            8.860428,
+            6.024505,
+            8.966404,
+            6.389846
+          ],
+          "point_keys": [],
+          "first_ms": 19.938105,
+          "median_ms": 7.5627055,
+          "p95_ms": 9.46598185
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            5.475386,
+            5.479704,
+            7.348684,
+            6.611108,
+            7.746039,
+            7.394188,
+            4.920435,
+            4.633115,
+            4.578388,
+            4.052945,
+            5.166443,
+            4.766024
+          ],
+          "point_keys": [],
+          "first_ms": 10.175089,
+          "median_ms": 5.320914500000001,
+          "p95_ms": 7.55252095
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            7.197499,
+            6.487156,
+            5.420238,
+            4.916185,
+            4.878292,
+            5.067741,
+            7.643028,
+            5.588766,
+            5.23721,
+            4.937948,
+            5.137878,
+            5.606511
+          ],
+          "point_keys": [],
+          "first_ms": 5.304313,
+          "median_ms": 5.328724,
+          "p95_ms": 7.397987049999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.294921875,
+          7.51171875,
+          8.6337890625
+        ],
+        [
+          0.459,
+          4.294921875,
+          7.51171875,
+          8.6337890625
+        ]
+      ],
+      "ingest_load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "query_load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "load_after": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ]
+    },
+    {
+      "engine": "clickhouse-s3",
+      "rows": 100000,
+      "status": "ok",
+      "order": 23,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            19.753828,
+            22.147028,
+            19.295083,
+            26.343332,
+            20.88981,
+            20.867055,
+            21.434091,
+            21.319907,
+            16.553895,
+            20.295462,
+            34.156241,
+            20.639542
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "first_ms": 19.900613,
+          "median_ms": 20.878432500000002,
+          "p95_ms": 29.859141049999995
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            20.620795,
+            21.846185,
+            23.624646,
+            22.936617,
+            21.911799,
+            22.176356,
+            23.080025,
+            22.719754,
+            21.700719,
+            24.012972,
+            23.770441,
+            25.419583
+          ],
+          "point_keys": [],
+          "first_ms": 22.940075,
+          "median_ms": 22.828185499999996,
+          "p95_ms": 24.64594695
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            31.841913,
+            27.843053,
+            29.633931,
+            29.804184,
+            33.404616,
+            28.804005,
+            26.949553,
+            30.642937,
+            29.372402,
+            31.093084,
+            29.799555,
+            35.599603
+          ],
+          "point_keys": [],
+          "first_ms": 30.917984,
+          "median_ms": 29.801869500000002,
+          "p95_ms": 34.392360149999995
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            23.439977,
+            39.948404,
+            22.321069,
+            25.127003,
+            26.611315,
+            24.599767,
+            25.608631,
+            20.401179,
+            25.788912,
+            21.009414,
+            20.959185,
+            25.807569
+          ],
+          "point_keys": [],
+          "first_ms": 28.325533,
+          "median_ms": 24.863385,
+          "p95_ms": 32.61300504999999
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            24.971139,
+            23.515714,
+            22.42527,
+            23.268653,
+            23.048305,
+            30.955126,
+            31.292332,
+            28.64223,
+            26.977057,
+            34.867536,
+            31.98984,
+            27.008508
+          ],
+          "point_keys": [],
+          "first_ms": 25.051507,
+          "median_ms": 26.992782499999997,
+          "p95_ms": 33.2848032
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.294921875,
+          7.51171875,
+          8.6337890625
+        ],
+        [
+          1.665,
+          4.11083984375,
+          7.419921875,
+          8.59814453125
+        ]
+      ],
+      "ingest_load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "query_load_before": [
+        4.294921875,
+        7.51171875,
+        8.6337890625
+      ],
+      "load_after": [
+        4.11083984375,
+        7.419921875,
+        8.59814453125
+      ]
+    },
+    {
+      "engine": "spark-s3",
+      "rows": 100000,
+      "status": "ok",
+      "order": 24,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            60.75989,
+            119.435906,
+            131.791346,
+            105.08642,
+            86.206306,
+            86.33713,
+            84.279572,
+            77.229361,
+            70.446168,
+            71.36655,
+            82.12611,
+            83.230038
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "first_ms": 71.884318,
+          "median_ms": 83.754805,
+          "p95_ms": 124.995854
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            175.227883,
+            196.511902,
+            220.755088,
+            165.849287,
+            142.294114,
+            114.633506,
+            114.815034,
+            105.609851,
+            119.40997,
+            105.8204,
+            118.487914,
+            126.000077
+          ],
+          "point_keys": [],
+          "first_ms": 135.916432,
+          "median_ms": 122.70502350000001,
+          "p95_ms": 207.4213357
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            179.996613,
+            181.085437,
+            152.458064,
+            152.537247,
+            131.806402,
+            123.113812,
+            124.31765,
+            116.477007,
+            99.077687,
+            98.853911,
+            124.979199,
+            115.119324
+          ],
+          "point_keys": [],
+          "first_ms": 117.04796,
+          "median_ms": 124.6484245,
+          "p95_ms": 180.4865838
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            180.793002,
+            177.297405,
+            133.005342,
+            135.73554,
+            141.139942,
+            120.942496,
+            103.757283,
+            109.002948,
+            99.818469,
+            105.285739,
+            118.857093,
+            97.242833
+          ],
+          "point_keys": [],
+          "first_ms": 86.886309,
+          "median_ms": 119.89979450000001,
+          "p95_ms": 178.87042365
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            151.97942,
+            162.639826,
+            142.463415,
+            157.319001,
+            164.876923,
+            163.298589,
+            162.832481,
+            148.074265,
+            141.670882,
+            154.148555,
+            138.681429,
+            156.846341
+          ],
+          "point_keys": [],
+          "first_ms": 165.170325,
+          "median_ms": 155.497448,
+          "p95_ms": 164.0088393
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.11083984375,
+        7.419921875,
+        8.59814453125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.11083984375,
+          7.419921875,
+          8.59814453125
+        ],
+        [
+          5.001,
+          4.26220703125,
+          7.39599609375,
+          8.583984375
+        ],
+        [
+          8.361,
+          4.26220703125,
+          7.39599609375,
+          8.583984375
+        ]
+      ],
+      "source_prepare_seconds": 0.04532623900013277,
+      "ingest_load_before": [
+        4.11083984375,
+        7.419921875,
+        8.59814453125
+      ],
+      "query_load_before": [
+        4.11083984375,
+        7.419921875,
+        8.59814453125
+      ],
+      "load_after": [
+        4.26220703125,
+        7.39599609375,
+        8.583984375
+      ]
+    },
+    {
+      "engine": "polars-local",
+      "rows": 100000,
+      "status": "ok",
+      "order": 25,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            2.296744,
+            2.054783,
+            2.036076,
+            1.83299,
+            1.965658,
+            4.760813,
+            2.061409,
+            2.404975,
+            1.872979,
+            2.122174,
+            1.84825,
+            2.285853
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "first_ms": 2.275792,
+          "median_ms": 2.058096,
+          "p95_ms": 3.4651020999999984
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            2.727747,
+            2.233541,
+            1.642509,
+            2.111964,
+            2.53133,
+            2.825795,
+            1.882924,
+            1.943615,
+            2.726902,
+            2.143585,
+            2.424543,
+            1.962232
+          ],
+          "point_keys": [],
+          "first_ms": 2.128777,
+          "median_ms": 2.1885630000000003,
+          "p95_ms": 2.7718686
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            5.315681,
+            4.643905,
+            4.643223,
+            4.863263,
+            4.85143,
+            4.547919,
+            4.961585,
+            5.739638,
+            4.8362,
+            5.247933,
+            6.96234,
+            4.644898
+          ],
+          "point_keys": [],
+          "first_ms": 6.295954,
+          "median_ms": 4.8573465,
+          "p95_ms": 6.289853899999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            2.183594,
+            2.457848,
+            3.529044,
+            3.921369,
+            2.949114,
+            2.431395,
+            2.913234,
+            2.421397,
+            3.015183,
+            2.350028,
+            2.062196,
+            1.98166
+          ],
+          "point_keys": [],
+          "first_ms": 2.859418,
+          "median_ms": 2.4446215000000002,
+          "p95_ms": 3.7055902499999998
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            3.266322,
+            3.698844,
+            3.296771,
+            3.518042,
+            3.436513,
+            3.67594,
+            4.546266,
+            4.321818,
+            3.253357,
+            3.691921,
+            3.366257,
+            3.643917
+          ],
+          "point_keys": [],
+          "first_ms": 3.650501,
+          "median_ms": 3.5809794999999998,
+          "p95_ms": 4.4228196
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.26220703125,
+        7.39599609375,
+        8.583984375
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.26220703125,
+          7.39599609375,
+          8.583984375
+        ],
+        [
+          0.216,
+          4.26220703125,
+          7.39599609375,
+          8.583984375
+        ]
+      ],
+      "ingest_load_before": [
+        4.26220703125,
+        7.39599609375,
+        8.583984375
+      ],
+      "query_load_before": [
+        4.26220703125,
+        7.39599609375,
+        8.583984375
+      ],
+      "load_after": [
+        4.26220703125,
+        7.39599609375,
+        8.583984375
+      ]
+    },
+    {
+      "engine": "duckdb-s3",
+      "rows": 1000000,
+      "status": "ok",
+      "order": 26,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            6.495953,
+            9.518962,
+            10.744287,
+            7.725378,
+            11.203363,
+            7.903655,
+            10.150302,
+            9.346666,
+            11.666033,
+            10.679954,
+            9.619518,
+            10.314672
+          ],
+          "point_keys": [
+            736698,
+            747797,
+            414187,
+            937401,
+            735297,
+            282441,
+            89108,
+            961191,
+            240183,
+            319877,
+            328695,
+            558409,
+            392067
+          ],
+          "first_ms": 19.224958,
+          "median_ms": 9.88491,
+          "p95_ms": 11.411564499999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            7.695961,
+            8.318173,
+            6.783152,
+            7.945968,
+            6.568585,
+            7.077125,
+            6.800236,
+            6.173483,
+            7.984942,
+            10.026082,
+            6.443331,
+            8.288625
+          ],
+          "point_keys": [],
+          "first_ms": 21.409942,
+          "median_ms": 7.386543,
+          "p95_ms": 9.086732049999998
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            18.411922,
+            11.984634,
+            14.089345,
+            12.078067,
+            11.940527,
+            11.205415,
+            14.042013,
+            10.856627,
+            12.102454,
+            12.966708,
+            12.816885,
+            10.534398
+          ],
+          "point_keys": [],
+          "first_ms": 39.250383,
+          "median_ms": 12.0902605,
+          "p95_ms": 16.034504649999995
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            15.306686,
+            11.081724,
+            13.523052,
+            11.024332,
+            10.695893,
+            14.481288,
+            14.468572,
+            12.140789,
+            11.379725,
+            29.828227,
+            21.17667,
+            12.343183
+          ],
+          "point_keys": [],
+          "first_ms": 70.064394,
+          "median_ms": 12.9331175,
+          "p95_ms": 25.069870649999995
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            10.038224,
+            10.30459,
+            12.557287,
+            10.538011,
+            10.719359,
+            9.857742,
+            14.300946,
+            9.87305,
+            46.832102,
+            11.612749,
+            10.993534,
+            13.490348
+          ],
+          "point_keys": [],
+          "first_ms": 21.640191,
+          "median_ms": 10.8564465,
+          "p95_ms": 28.939966199999972
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ],
+        [
+          0.926,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ]
+      ],
+      "ingest_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "query_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "load_after": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ]
+    },
+    {
+      "engine": "polars-local",
+      "rows": 1000000,
+      "status": "ok",
+      "order": 27,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            4.438777,
+            3.34711,
+            3.018289,
+            3.587508,
+            3.091531,
+            3.355286,
+            3.057946,
+            2.977189,
+            4.166349,
+            3.230514,
+            2.996185,
+            2.791347
+          ],
+          "point_keys": [
+            736698,
+            747797,
+            414187,
+            937401,
+            735297,
+            282441,
+            89108,
+            961191,
+            240183,
+            319877,
+            328695,
+            558409,
+            392067
+          ],
+          "first_ms": 4.38909,
+          "median_ms": 3.1610224999999996,
+          "p95_ms": 4.2889416
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            4.28122,
+            4.462222,
+            4.710996,
+            4.986774,
+            3.443838,
+            5.872409,
+            5.916254,
+            6.083279,
+            3.993038,
+            4.293935,
+            5.357925,
+            5.320143
+          ],
+          "point_keys": [],
+          "first_ms": 3.869828,
+          "median_ms": 4.848884999999999,
+          "p95_ms": 5.99141525
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            12.289479,
+            10.367284,
+            14.530653,
+            10.261557,
+            9.991509,
+            10.922354,
+            14.607797,
+            16.846158,
+            11.134216,
+            12.142713,
+            12.177159,
+            10.633052
+          ],
+          "point_keys": [],
+          "first_ms": 12.314375,
+          "median_ms": 11.638464500000001,
+          "p95_ms": 15.615059449999997
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            7.053257,
+            7.186998,
+            8.054369,
+            8.205123,
+            8.129485,
+            10.285338,
+            9.804829,
+            7.909668,
+            7.828637,
+            9.432191,
+            7.734335,
+            10.455425
+          ],
+          "point_keys": [],
+          "first_ms": 7.415304,
+          "median_ms": 8.091927,
+          "p95_ms": 10.36187715
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            7.568092,
+            8.118645,
+            10.35035,
+            7.634261,
+            8.190124,
+            8.418779,
+            9.978395,
+            7.427793,
+            8.272098,
+            8.902251,
+            8.269713,
+            8.033432
+          ],
+          "point_keys": [],
+          "first_ms": 9.258745,
+          "median_ms": 8.2299185,
+          "p95_ms": 10.145774750000001
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ],
+        [
+          0.492,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ]
+      ],
+      "ingest_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "query_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "load_after": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ]
+    },
+    {
+      "engine": "duckdb-local",
+      "rows": 1000000,
+      "status": "ok",
+      "order": 28,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            3.961086,
+            3.197799,
+            4.830939,
+            3.549434,
+            3.842475,
+            3.363932,
+            5.829675,
+            3.796005,
+            5.072852,
+            3.510438,
+            2.819031,
+            3.918552
+          ],
+          "point_keys": [
+            736698,
+            747797,
+            414187,
+            937401,
+            735297,
+            282441,
+            89108,
+            961191,
+            240183,
+            319877,
+            328695,
+            558409,
+            392067
+          ],
+          "first_ms": 4.262383,
+          "median_ms": 3.8192399999999997,
+          "p95_ms": 5.413422349999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            4.366295,
+            5.752275,
+            5.20566,
+            5.617692,
+            3.422387,
+            4.737677,
+            3.326099,
+            5.108028,
+            3.87614,
+            3.970042,
+            3.199823,
+            5.501727
+          ],
+          "point_keys": [],
+          "first_ms": 3.554424,
+          "median_ms": 4.551985999999999,
+          "p95_ms": 5.67825435
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            9.619838,
+            9.774087,
+            9.615901,
+            7.958202,
+            11.503926,
+            8.899045,
+            7.535929,
+            9.501949,
+            8.369671,
+            8.161758,
+            9.905515,
+            9.120826
+          ],
+          "point_keys": [],
+          "first_ms": 10.486787,
+          "median_ms": 9.311387499999999,
+          "p95_ms": 10.624799949999998
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            10.595269,
+            8.933111,
+            7.83883,
+            8.382837,
+            8.425322,
+            8.613067,
+            8.483044,
+            7.636466,
+            7.885119,
+            8.420883,
+            9.896787,
+            8.808127
+          ],
+          "point_keys": [],
+          "first_ms": 11.671383,
+          "median_ms": 8.454183,
+          "p95_ms": 10.2111039
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            10.504209,
+            9.365904,
+            7.419643,
+            7.981897,
+            10.554137,
+            7.266384,
+            7.267176,
+            6.679791,
+            12.226895,
+            7.76774,
+            7.924957,
+            7.367199
+          ],
+          "point_keys": [],
+          "first_ms": 8.299236,
+          "median_ms": 7.8463484999999995,
+          "p95_ms": 11.306878099999999
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ],
+        [
+          0.481,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ]
+      ],
+      "ingest_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "query_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "load_after": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ]
+    },
+    {
+      "engine": "spark-local",
+      "rows": 1000000,
+      "status": "ok",
+      "order": 29,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            75.823471,
+            58.50531,
+            63.635392,
+            60.524544,
+            54.837416,
+            55.534163,
+            66.766129,
+            61.375019,
+            57.548272,
+            58.867584,
+            68.963588,
+            58.395113
+          ],
+          "point_keys": [
+            736698,
+            747797,
+            414187,
+            937401,
+            735297,
+            282441,
+            89108,
+            961191,
+            240183,
+            319877,
+            328695,
+            558409,
+            392067
+          ],
+          "first_ms": 69.009489,
+          "median_ms": 59.696064,
+          "p95_ms": 72.05053534999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            75.753556,
+            78.044447,
+            70.432552,
+            71.508775,
+            64.137349,
+            57.135031,
+            71.553724,
+            71.385054,
+            59.380652,
+            73.193237,
+            67.130888,
+            56.999756
+          ],
+          "point_keys": [],
+          "first_ms": 68.241864,
+          "median_ms": 70.908803,
+          "p95_ms": 76.78445695
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            88.366984,
+            95.370446,
+            87.16314,
+            91.876711,
+            70.981921,
+            78.096528,
+            101.455967,
+            79.665323,
+            89.749025,
+            75.732674,
+            80.528715,
+            72.318563
+          ],
+          "point_keys": [],
+          "first_ms": 111.647352,
+          "median_ms": 83.8459275,
+          "p95_ms": 98.10893045
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            77.955635,
+            67.239009,
+            97.432713,
+            78.334422,
+            71.083117,
+            72.488464,
+            91.612265,
+            71.30031,
+            67.396235,
+            70.143216,
+            76.884064,
+            66.325639
+          ],
+          "point_keys": [],
+          "first_ms": 87.935593,
+          "median_ms": 71.894387,
+          "p95_ms": 94.23146659999999
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            129.081437,
+            236.799411,
+            125.585508,
+            149.376147,
+            145.152029,
+            100.658954,
+            118.637604,
+            129.759448,
+            104.944013,
+            120.97714,
+            94.90659,
+            131.241283
+          ],
+          "point_keys": [],
+          "first_ms": 112.857685,
+          "median_ms": 127.3334725,
+          "p95_ms": 188.71661579999994
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.00048828125,
+          7.28955078125,
+          8.54296875
+        ],
+        [
+          5.0,
+          3.83984375,
+          7.20166015625,
+          8.5078125
+        ],
+        [
+          5.536,
+          3.83984375,
+          7.20166015625,
+          8.5078125
+        ]
+      ],
+      "source_prepare_seconds": 0.015222008998534875,
+      "ingest_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "query_load_before": [
+        4.00048828125,
+        7.28955078125,
+        8.54296875
+      ],
+      "load_after": [
+        3.83984375,
+        7.20166015625,
+        8.5078125
+      ]
+    },
+    {
+      "engine": "nabedra",
+      "rows": 1000000,
+      "status": "not supported at this size",
+      "order": 30,
+      "ingest": null,
+      "queries": {},
+      "concurrency": []
+    },
+    {
+      "engine": "spark-s3",
+      "rows": 1000000,
+      "status": "ok",
+      "order": 31,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            71.395696,
+            76.318986,
+            62.479477,
+            64.158488,
+            65.512958,
+            75.816948,
+            60.493331,
+            56.993383,
+            61.630145,
+            63.557129,
+            92.221413,
+            76.44492
+          ],
+          "point_keys": [
+            736698,
+            747797,
+            414187,
+            937401,
+            735297,
+            282441,
+            89108,
+            961191,
+            240183,
+            319877,
+            328695,
+            558409,
+            392067
+          ],
+          "first_ms": 73.120655,
+          "median_ms": 64.835723,
+          "p95_ms": 83.54434184999998
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            145.264027,
+            156.845415,
+            168.910416,
+            153.001519,
+            135.295629,
+            125.635294,
+            146.748519,
+            147.146905,
+            264.591958,
+            135.215964,
+            159.865276,
+            163.403651
+          ],
+          "point_keys": [],
+          "first_ms": 136.594953,
+          "median_ms": 150.074212,
+          "p95_ms": 211.9671098999999
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            177.730306,
+            190.521821,
+            164.331376,
+            145.323282,
+            229.073834,
+            161.225678,
+            149.004854,
+            161.745991,
+            166.397761,
+            170.46271,
+            161.285856,
+            178.879456
+          ],
+          "point_keys": [],
+          "first_ms": 190.826755,
+          "median_ms": 165.36456850000002,
+          "p95_ms": 207.87022684999997
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            195.286913,
+            171.784164,
+            160.023426,
+            172.175625,
+            164.214178,
+            150.606643,
+            140.368361,
+            160.141067,
+            150.687031,
+            168.067646,
+            162.43808,
+            189.496956
+          ],
+          "point_keys": [],
+          "first_ms": 161.655153,
+          "median_ms": 163.326129,
+          "p95_ms": 192.10243665000002
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            213.460773,
+            231.294018,
+            180.808623,
+            188.001413,
+            168.723493,
+            227.660622,
+            221.029114,
+            169.450971,
+            186.076504,
+            167.708264,
+            229.647202,
+            221.85804
+          ],
+          "point_keys": [],
+          "first_ms": 195.831885,
+          "median_ms": 200.731093,
+          "p95_ms": 230.3882692
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        3.83984375,
+        7.20166015625,
+        8.5078125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          3.83984375,
+          7.20166015625,
+          8.5078125
+        ],
+        [
+          5.0,
+          3.6923828125,
+          7.115234375,
+          8.47265625
+        ],
+        [
+          9.995,
+          3.71728515625,
+          7.0634765625,
+          8.4482421875
+        ]
+      ],
+      "source_prepare_seconds": 0.05455958099992131,
+      "ingest_load_before": [
+        3.83984375,
+        7.20166015625,
+        8.5078125
+      ],
+      "query_load_before": [
+        3.83984375,
+        7.20166015625,
+        8.5078125
+      ],
+      "load_after": [
+        3.71728515625,
+        7.0634765625,
+        8.4482421875
+      ]
+    },
+    {
+      "engine": "clickhouse-mergetree",
+      "rows": 1000000,
+      "status": "ok",
+      "order": 32,
+      "ingest": {
+        "seconds": 0.5101882840026519,
+        "boundary": "CREATE TABLE and synchronous INSERT SELECT from shared S3 Parquet"
+      },
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            3.945436,
+            8.060108,
+            4.447091,
+            3.588349,
+            4.407435,
+            6.660664,
+            4.075809,
+            3.82997,
+            5.982603,
+            3.635322,
+            3.733993,
+            3.639048
+          ],
+          "point_keys": [
+            736698,
+            747797,
+            414187,
+            937401,
+            735297,
+            282441,
+            89108,
+            961191,
+            240183,
+            319877,
+            328695,
+            558409,
+            392067
+          ],
+          "first_ms": 4.9129,
+          "median_ms": 4.0106225,
+          "p95_ms": 7.290413799999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            6.867637,
+            8.947959,
+            6.994023,
+            8.758381,
+            8.935305,
+            7.766536,
+            7.466472,
+            7.039842,
+            8.99419,
+            7.566248,
+            6.845344,
+            7.258498
+          ],
+          "point_keys": [],
+          "first_ms": 8.222366,
+          "median_ms": 7.516360000000001,
+          "p95_ms": 8.96876295
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            3.852966,
+            3.129186,
+            5.721674,
+            4.057564,
+            3.662202,
+            4.174011,
+            3.736308,
+            6.066417,
+            3.269317,
+            5.234686,
+            4.874264,
+            3.121259
+          ],
+          "point_keys": [],
+          "first_ms": 3.666692,
+          "median_ms": 3.955265,
+          "p95_ms": 5.87680835
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            11.93212,
+            10.948887,
+            11.230105,
+            12.735305,
+            10.932084,
+            11.668307,
+            10.835356,
+            12.169312,
+            11.414033,
+            11.38246,
+            13.373168,
+            13.510196
+          ],
+          "point_keys": [],
+          "first_ms": 12.691951,
+          "median_ms": 11.541170000000001,
+          "p95_ms": 13.4348306
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            15.211959,
+            17.620052,
+            14.938567,
+            14.544942,
+            18.012705,
+            15.345099,
+            17.904897,
+            15.102796,
+            17.203559,
+            23.117304,
+            22.348897,
+            18.959409
+          ],
+          "point_keys": [],
+          "first_ms": 17.569231,
+          "median_ms": 17.4118055,
+          "p95_ms": 22.69468015
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        3.71728515625,
+        7.0634765625,
+        8.4482421875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          3.71728515625,
+          7.0634765625,
+          8.4482421875
+        ],
+        [
+          1.124,
+          3.71728515625,
+          7.0634765625,
+          8.4482421875
+        ]
+      ],
+      "ingest_load_before": [
+        3.71728515625,
+        7.0634765625,
+        8.4482421875
+      ],
+      "query_load_before": [
+        3.71728515625,
+        7.0634765625,
+        8.4482421875
+      ],
+      "load_after": [
+        3.71728515625,
+        7.0634765625,
+        8.4482421875
+      ]
+    },
+    {
+      "engine": "clickhouse-s3",
+      "rows": 1000000,
+      "status": "ok",
+      "order": 33,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            25.113036,
+            31.426213,
+            28.05207,
+            30.58781,
+            27.139736,
+            27.811995,
+            29.534598,
+            23.795402,
+            27.635149,
+            34.285773,
+            29.345751,
+            30.399475
+          ],
+          "point_keys": [
+            736698,
+            747797,
+            414187,
+            937401,
+            735297,
+            282441,
+            89108,
+            961191,
+            240183,
+            319877,
+            328695,
+            558409,
+            392067
+          ],
+          "first_ms": 26.942839,
+          "median_ms": 28.6989105,
+          "p95_ms": 32.713015
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            47.985166,
+            55.980219,
+            47.422039,
+            53.574904,
+            54.994901,
+            51.386293,
+            49.899146,
+            47.332976,
+            58.843799,
+            57.23694,
+            53.159777,
+            52.463982
+          ],
+          "point_keys": [],
+          "first_ms": 55.460377,
+          "median_ms": 52.8118795,
+          "p95_ms": 57.960026549999995
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            59.526026,
+            61.405187,
+            57.726131,
+            58.457636,
+            67.396338,
+            63.546949,
+            66.398173,
+            60.752237,
+            76.647989,
+            94.195577,
+            73.129676,
+            64.720235
+          ],
+          "point_keys": [],
+          "first_ms": 62.390304,
+          "median_ms": 64.133592,
+          "p95_ms": 84.54440359999998
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            46.889252,
+            44.172339,
+            48.426746,
+            48.014563,
+            63.981063,
+            51.491777,
+            53.235716,
+            47.995318,
+            49.007348,
+            62.968634,
+            54.883894,
+            58.96817
+          ],
+          "point_keys": [],
+          "first_ms": 46.155252,
+          "median_ms": 50.249562499999996,
+          "p95_ms": 63.42422705
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            63.673568,
+            53.421345,
+            56.256861,
+            60.585029,
+            80.747294,
+            68.006847,
+            62.994623,
+            60.355994,
+            57.563384,
+            60.153421,
+            60.082021,
+            58.554033
+          ],
+          "point_keys": [],
+          "first_ms": 57.047701,
+          "median_ms": 60.2547075,
+          "p95_ms": 73.74004814999998
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        3.71728515625,
+        7.0634765625,
+        8.4482421875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          3.71728515625,
+          7.0634765625,
+          8.4482421875
+        ],
+        [
+          3.406,
+          4.4609375,
+          7.162109375,
+          8.47314453125
+        ]
+      ],
+      "ingest_load_before": [
+        3.71728515625,
+        7.0634765625,
+        8.4482421875
+      ],
+      "query_load_before": [
+        3.71728515625,
+        7.0634765625,
+        8.4482421875
+      ],
+      "load_after": [
+        4.4609375,
+        7.162109375,
+        8.47314453125
+      ]
+    },
+    {
+      "engine": "duckdb-local",
+      "rows": 10000000,
+      "status": "ok",
+      "order": 34,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            12.188563,
+            9.865577,
+            8.360345,
+            8.037106,
+            9.831471,
+            10.070476,
+            9.377636,
+            9.094275,
+            7.662726,
+            11.392471,
+            8.670368,
+            11.144639
+          ],
+          "point_keys": [
+            4637777,
+            5053868,
+            3279736,
+            784523,
+            5465748,
+            6204106,
+            4094799,
+            6767745,
+            2906362,
+            4018427,
+            8228226,
+            6788324,
+            6258681
+          ],
+          "first_ms": 10.263963,
+          "median_ms": 9.604553500000002,
+          "p95_ms": 11.7507124
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            22.261092,
+            23.384771,
+            21.253109,
+            18.67654,
+            19.150965,
+            20.23697,
+            21.830834,
+            20.940058,
+            22.921288,
+            22.958711,
+            25.908627,
+            21.601898
+          ],
+          "point_keys": [],
+          "first_ms": 22.90195,
+          "median_ms": 21.716366,
+          "p95_ms": 24.5205062
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            45.817768,
+            46.121009,
+            45.404884,
+            48.65756,
+            42.252852,
+            47.269746,
+            52.073063,
+            54.24815,
+            52.240319,
+            56.209921,
+            49.870982,
+            44.006129
+          ],
+          "point_keys": [],
+          "first_ms": 49.393724,
+          "median_ms": 47.963652999999994,
+          "p95_ms": 55.13094695
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            76.850204,
+            68.738313,
+            67.033845,
+            73.508885,
+            75.412656,
+            71.875907,
+            89.60049,
+            65.472462,
+            74.664286,
+            71.167006,
+            71.592875,
+            66.70437
+          ],
+          "point_keys": [],
+          "first_ms": 71.153709,
+          "median_ms": 71.734391,
+          "p95_ms": 82.58783269999999
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            55.858426,
+            61.16985,
+            55.908152,
+            55.089168,
+            59.017499,
+            54.192129,
+            51.935535,
+            58.629053,
+            52.355293,
+            56.783577,
+            64.986908,
+            55.381117
+          ],
+          "point_keys": [],
+          "first_ms": 56.829718,
+          "median_ms": 55.883289000000005,
+          "p95_ms": 62.887526099999995
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.00830078125,
+        6.97509765625,
+        8.39794921875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.00830078125,
+          6.97509765625,
+          8.39794921875
+        ],
+        [
+          2.758,
+          4.80859375,
+          7.091796875,
+          8.42822265625
+        ]
+      ],
+      "ingest_load_before": [
+        4.00830078125,
+        6.97509765625,
+        8.39794921875
+      ],
+      "query_load_before": [
+        4.00830078125,
+        6.97509765625,
+        8.39794921875
+      ],
+      "load_after": [
+        4.80859375,
+        7.091796875,
+        8.42822265625
+      ]
+    },
+    {
+      "engine": "clickhouse-s3",
+      "rows": 10000000,
+      "status": "ok",
+      "order": 35,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            119.343235,
+            112.545664,
+            105.986956,
+            113.099492,
+            103.724369,
+            109.693256,
+            105.78995,
+            119.573972,
+            95.996707,
+            111.001143,
+            95.106904,
+            97.365822
+          ],
+          "point_keys": [
+            4637777,
+            5053868,
+            3279736,
+            784523,
+            5465748,
+            6204106,
+            4094799,
+            6767745,
+            2906362,
+            4018427,
+            8228226,
+            6788324,
+            6258681
+          ],
+          "first_ms": 258.315008,
+          "median_ms": 107.840106,
+          "p95_ms": 119.44706665
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            411.970353,
+            343.56135,
+            349.52099,
+            342.760248,
+            374.750026,
+            359.494879,
+            377.27604,
+            395.927175,
+            332.499679,
+            326.16538,
+            349.440247,
+            365.418388
+          ],
+          "point_keys": [],
+          "first_ms": 394.673853,
+          "median_ms": 354.50793450000003,
+          "p95_ms": 403.1466051
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            412.244887,
+            405.781937,
+            345.946185,
+            367.255157,
+            360.565304,
+            396.078335,
+            401.413451,
+            390.662381,
+            358.94477,
+            351.03815,
+            352.637645,
+            362.279186
+          ],
+          "point_keys": [],
+          "first_ms": 354.909085,
+          "median_ms": 364.7671715,
+          "p95_ms": 408.6902645
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            358.015547,
+            420.730938,
+            395.337942,
+            372.96008,
+            363.995065,
+            403.345667,
+            388.462635,
+            386.867859,
+            403.722108,
+            361.029569,
+            370.751307,
+            371.179761
+          ],
+          "point_keys": [],
+          "first_ms": 405.461543,
+          "median_ms": 379.9139695,
+          "p95_ms": 411.3760815
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            482.551607,
+            449.968276,
+            429.947748,
+            437.24926,
+            469.388606,
+            449.740031,
+            444.062712,
+            425.358949,
+            453.247052,
+            482.315016,
+            522.849923,
+            534.866069
+          ],
+          "point_keys": [],
+          "first_ms": 460.203503,
+          "median_ms": 451.607664,
+          "p95_ms": 528.2571887
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        4.80859375,
+        7.091796875,
+        8.42822265625
+      ],
+      "load_samples": [
+        [
+          0.0,
+          4.80859375,
+          7.091796875,
+          8.42822265625
+        ],
+        [
+          5.001,
+          6.5859375,
+          7.42236328125,
+          8.5283203125
+        ],
+        [
+          10.001,
+          8.140625,
+          7.73095703125,
+          8.62255859375
+        ],
+        [
+          15.001,
+          8.77001953125,
+          7.86865234375,
+          8.66259765625
+        ],
+        [
+          20.001,
+          9.90966796875,
+          8.1201171875,
+          8.73974609375
+        ],
+        [
+          22.182,
+          9.90966796875,
+          8.1201171875,
+          8.73974609375
+        ]
+      ],
+      "ingest_load_before": [
+        4.80859375,
+        7.091796875,
+        8.42822265625
+      ],
+      "query_load_before": [
+        4.80859375,
+        7.091796875,
+        8.42822265625
+      ],
+      "load_after": [
+        9.90966796875,
+        8.1201171875,
+        8.73974609375
+      ]
+    },
+    {
+      "engine": "polars-local",
+      "rows": 10000000,
+      "status": "ok",
+      "order": 36,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            7.119128,
+            10.281253,
+            7.824105,
+            7.705353,
+            8.121495,
+            9.317568,
+            7.810975,
+            9.656859,
+            8.492592,
+            7.346801,
+            7.09515,
+            6.677924
+          ],
+          "point_keys": [
+            4637777,
+            5053868,
+            3279736,
+            784523,
+            5465748,
+            6204106,
+            4094799,
+            6767745,
+            2906362,
+            4018427,
+            8228226,
+            6788324,
+            6258681
+          ],
+          "first_ms": 16.995024,
+          "median_ms": 7.81754,
+          "p95_ms": 9.937836299999999
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            16.231967,
+            16.104485,
+            28.804982,
+            25.968489,
+            18.889106,
+            20.217431,
+            16.288937,
+            14.400831,
+            16.755599,
+            22.653367,
+            14.553486,
+            17.728523
+          ],
+          "point_keys": [],
+          "first_ms": 15.968485,
+          "median_ms": 17.242061,
+          "p95_ms": 27.24491085
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            70.018507,
+            76.480237,
+            106.058222,
+            87.378145,
+            92.707401,
+            92.478817,
+            68.997838,
+            63.072647,
+            63.853267,
+            87.405943,
+            62.564627,
+            60.02747
+          ],
+          "point_keys": [],
+          "first_ms": 66.060647,
+          "median_ms": 73.249372,
+          "p95_ms": 98.71527044999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            54.751919,
+            57.094361,
+            60.817698,
+            67.31476,
+            66.229965,
+            66.462269,
+            59.330046,
+            55.714043,
+            53.783703,
+            53.336131,
+            61.193236,
+            63.386689
+          ],
+          "point_keys": [],
+          "first_ms": 58.3055,
+          "median_ms": 60.073872,
+          "p95_ms": 66.84588995
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            66.763951,
+            52.501306,
+            69.957718,
+            51.734572,
+            49.997808,
+            55.040481,
+            86.362292,
+            53.626317,
+            55.16315,
+            51.629987,
+            54.910468,
+            53.106154
+          ],
+          "point_keys": [],
+          "first_ms": 59.383674,
+          "median_ms": 54.268392500000004,
+          "p95_ms": 77.33977629999998
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.984375,
+        7.3349609375,
+        8.4482421875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.984375,
+          7.3349609375,
+          8.4482421875
+        ],
+        [
+          2.902,
+          6.30615234375,
+          7.37939453125,
+          8.45703125
+        ]
+      ],
+      "ingest_load_before": [
+        5.984375,
+        7.3349609375,
+        8.4482421875
+      ],
+      "query_load_before": [
+        5.984375,
+        7.3349609375,
+        8.4482421875
+      ],
+      "load_after": [
+        6.30615234375,
+        7.37939453125,
+        8.45703125
+      ]
+    },
+    {
+      "engine": "nabedra",
+      "rows": 10000000,
+      "status": "not supported at this size",
+      "order": 37,
+      "ingest": null,
+      "queries": {},
+      "concurrency": []
+    },
+    {
+      "engine": "spark-local",
+      "rows": 10000000,
+      "status": "ok",
+      "order": 38,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            71.806287,
+            67.478639,
+            61.49393,
+            65.859033,
+            57.093881,
+            68.468025,
+            60.077923,
+            53.545097,
+            73.75841,
+            53.533015,
+            59.216192,
+            61.971062
+          ],
+          "point_keys": [
+            4637777,
+            5053868,
+            3279736,
+            784523,
+            5465748,
+            6204106,
+            4094799,
+            6767745,
+            2906362,
+            4018427,
+            8228226,
+            6788324,
+            6258681
+          ],
+          "first_ms": 59.682994,
+          "median_ms": 61.732496,
+          "p95_ms": 72.68474235
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            143.107911,
+            115.643966,
+            110.63004,
+            130.512719,
+            119.467442,
+            115.647584,
+            124.396005,
+            139.823103,
+            135.946753,
+            159.599915,
+            127.111663,
+            143.12687
+          ],
+          "point_keys": [],
+          "first_ms": 125.237403,
+          "median_ms": 128.81219099999998,
+          "p95_ms": 150.53974025
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            326.859602,
+            351.240992,
+            349.353456,
+            350.171299,
+            348.442241,
+            281.155006,
+            275.389701,
+            318.008985,
+            294.619684,
+            357.764438,
+            368.585348,
+            284.755407
+          ],
+          "point_keys": [],
+          "first_ms": 357.846558,
+          "median_ms": 337.6509215,
+          "p95_ms": 362.6338475
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            377.095593,
+            343.497309,
+            342.11172,
+            319.437926,
+            309.712471,
+            285.954915,
+            331.055594,
+            308.590758,
+            289.868349,
+            319.643697,
+            285.100731,
+            352.153889
+          ],
+          "point_keys": [],
+          "first_ms": 345.057418,
+          "median_ms": 319.5408115,
+          "p95_ms": 363.37765579999996
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            310.16888,
+            294.135799,
+            324.555169,
+            304.806518,
+            310.56936,
+            345.083266,
+            300.508744,
+            302.520242,
+            307.666827,
+            333.241781,
+            314.365264,
+            340.506913
+          ],
+          "point_keys": [],
+          "first_ms": 316.369326,
+          "median_ms": 310.36912,
+          "p95_ms": 342.56627184999996
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.80078125,
+        7.2568359375,
+        8.4111328125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.80078125,
+          7.2568359375,
+          8.4111328125
+        ],
+        [
+          5.002,
+          5.576171875,
+          7.18603515625,
+          8.3818359375
+        ],
+        [
+          10.004,
+          6.0908203125,
+          7.26611328125,
+          8.4013671875
+        ],
+        [
+          15.004,
+          6.244140625,
+          7.2783203125,
+          8.39892578125
+        ],
+        [
+          15.115,
+          6.244140625,
+          7.2783203125,
+          8.39892578125
+        ]
+      ],
+      "source_prepare_seconds": 0.02192144400032703,
+      "ingest_load_before": [
+        5.80078125,
+        7.2568359375,
+        8.4111328125
+      ],
+      "query_load_before": [
+        5.80078125,
+        7.2568359375,
+        8.4111328125
+      ],
+      "load_after": [
+        6.244140625,
+        7.2783203125,
+        8.39892578125
+      ]
+    },
+    {
+      "engine": "spark-s3",
+      "rows": 10000000,
+      "status": "ok",
+      "order": 39,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            88.724741,
+            101.093283,
+            129.360062,
+            109.433534,
+            154.011178,
+            264.821508,
+            179.398388,
+            223.625567,
+            251.948594,
+            218.556964,
+            158.663333,
+            107.930852
+          ],
+          "point_keys": [
+            4637777,
+            5053868,
+            3279736,
+            784523,
+            5465748,
+            6204106,
+            4094799,
+            6767745,
+            2906362,
+            4018427,
+            8228226,
+            6788324,
+            6258681
+          ],
+          "first_ms": 103.446918,
+          "median_ms": 156.3372555,
+          "p95_ms": 257.7414053
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            533.690211,
+            500.249032,
+            475.366637,
+            456.887721,
+            791.903729,
+            1206.879487,
+            1100.777735,
+            1162.735447,
+            1060.178799,
+            984.149106,
+            670.937435,
+            649.111722
+          ],
+          "point_keys": [],
+          "first_ms": 610.822593,
+          "median_ms": 731.420582,
+          "p95_ms": 1182.600265
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            1003.180212,
+            912.298879,
+            901.442672,
+            906.435518,
+            980.634917,
+            1621.128899,
+            1982.088193,
+            2091.193908,
+            2030.283287,
+            1741.951907,
+            1355.597702,
+            1261.850215
+          ],
+          "point_keys": [],
+          "first_ms": 953.955249,
+          "median_ms": 1308.7239585,
+          "p95_ms": 2057.69306645
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            935.536362,
+            863.480748,
+            907.129519,
+            881.830016,
+            1063.933247,
+            1904.681487,
+            1892.05367,
+            2055.677305,
+            1825.406087,
+            1888.001886,
+            1221.810543,
+            1209.483452
+          ],
+          "point_keys": [],
+          "first_ms": 938.737797,
+          "median_ms": 1215.6469975,
+          "p95_ms": 1972.6296051
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            956.61148,
+            994.031428,
+            1048.521576,
+            1069.82545,
+            1024.038823,
+            1061.653686,
+            1061.997734,
+            1130.505355,
+            1074.42494,
+            1118.757661,
+            1053.397391,
+            1032.518109
+          ],
+          "point_keys": [],
+          "first_ms": 1036.107626,
+          "median_ms": 1057.5255385,
+          "p95_ms": 1124.0441233000001
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.578125,
+        7.103515625,
+        8.32958984375
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.578125,
+          7.103515625,
+          8.32958984375
+        ],
+        [
+          5.001,
+          6.1728515625,
+          7.20166015625,
+          8.35498046875
+        ],
+        [
+          10.001,
+          6.7197265625,
+          7.29833984375,
+          8.38037109375
+        ],
+        [
+          15.001,
+          7.0625,
+          7.35986328125,
+          8.39453125
+        ],
+        [
+          20.003,
+          8.4189453125,
+          7.63623046875,
+          8.478515625
+        ],
+        [
+          25.003,
+          8.8662109375,
+          7.7421875,
+          8.50830078125
+        ],
+        [
+          30.003,
+          10.798828125,
+          8.16162109375,
+          8.64013671875
+        ],
+        [
+          35.003,
+          11.53564453125,
+          8.3583984375,
+          8.701171875
+        ],
+        [
+          40.008,
+          12.3740234375,
+          8.5849609375,
+          8.77294921875
+        ],
+        [
+          45.008,
+          13.06494140625,
+          8.79150390625,
+          8.8388671875
+        ],
+        [
+          50.008,
+          13.22021484375,
+          8.89501953125,
+          8.8720703125
+        ],
+        [
+          55.008,
+          13.0419921875,
+          8.93017578125,
+          8.8837890625
+        ],
+        [
+          60.012,
+          13.759765625,
+          9.1474609375,
+          8.95458984375
+        ],
+        [
+          61.36,
+          13.759765625,
+          9.1474609375,
+          8.95458984375
+        ]
+      ],
+      "source_prepare_seconds": 0.06325196400212008,
+      "ingest_load_before": [
+        5.578125,
+        7.103515625,
+        8.32958984375
+      ],
+      "query_load_before": [
+        5.578125,
+        7.103515625,
+        8.32958984375
+      ],
+      "load_after": [
+        13.759765625,
+        9.1474609375,
+        8.95458984375
+      ]
+    },
+    {
+      "engine": "clickhouse-mergetree",
+      "rows": 10000000,
+      "status": "ok",
+      "order": 40,
+      "ingest": {
+        "seconds": 2.1007349460014666,
+        "boundary": "CREATE TABLE and synchronous INSERT SELECT from shared S3 Parquet"
+      },
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            6.50415,
+            6.225849,
+            7.374003,
+            6.692246,
+            6.656802,
+            7.330895,
+            5.537909,
+            8.466061,
+            7.502775,
+            9.771957,
+            6.399515,
+            7.357632
+          ],
+          "point_keys": [
+            4637777,
+            5053868,
+            3279736,
+            784523,
+            5465748,
+            6204106,
+            4094799,
+            6767745,
+            2906362,
+            4018427,
+            8228226,
+            6788324,
+            6258681
+          ],
+          "first_ms": 7.239141,
+          "median_ms": 7.0115704999999995,
+          "p95_ms": 9.0537142
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            55.330552,
+            41.977291,
+            51.727636,
+            46.070344,
+            49.82513,
+            49.932229,
+            49.874103,
+            47.795766,
+            54.627622,
+            48.844708,
+            43.49819,
+            59.277352
+          ],
+          "point_keys": [],
+          "first_ms": 41.500342,
+          "median_ms": 49.849616499999996,
+          "p95_ms": 57.106612
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            6.988253,
+            6.724902,
+            7.235955,
+            6.906173,
+            6.801735,
+            6.575699,
+            6.640866,
+            7.498338,
+            7.845734,
+            8.62478,
+            7.052899,
+            6.598048
+          ],
+          "point_keys": [],
+          "first_ms": 6.753827,
+          "median_ms": 6.947213,
+          "p95_ms": 8.196304699999999
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            91.871743,
+            95.735259,
+            90.054534,
+            98.604551,
+            83.359132,
+            94.734135,
+            105.642329,
+            102.054169,
+            109.683593,
+            102.066374,
+            94.067221,
+            108.555573
+          ],
+          "point_keys": [],
+          "first_ms": 92.58299,
+          "median_ms": 97.169905,
+          "p95_ms": 109.063182
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            136.291515,
+            133.238315,
+            150.647178,
+            158.803267,
+            168.059908,
+            148.347599,
+            148.879705,
+            128.749777,
+            138.283194,
+            127.757635,
+            136.2544,
+            129.569411
+          ],
+          "point_keys": [],
+          "first_ms": 174.617661,
+          "median_ms": 137.2873545,
+          "p95_ms": 162.96875545
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.96630859375,
+        7.84814453125,
+        8.4970703125
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.96630859375,
+          7.84814453125,
+          8.4970703125
+        ],
+        [
+          5.0,
+          6.52978515625,
+          7.93408203125,
+          8.521484375
+        ],
+        [
+          6.093,
+          6.52978515625,
+          7.93408203125,
+          8.521484375
+        ]
+      ],
+      "ingest_load_before": [
+        5.96630859375,
+        7.84814453125,
+        8.4970703125
+      ],
+      "query_load_before": [
+        5.96630859375,
+        7.84814453125,
+        8.4970703125
+      ],
+      "load_after": [
+        6.52978515625,
+        7.93408203125,
+        8.521484375
+      ]
+    },
+    {
+      "engine": "duckdb-s3",
+      "rows": 10000000,
+      "status": "ok",
+      "order": 41,
+      "ingest": null,
+      "queries": {
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            15.740451,
+            16.51537,
+            18.555323,
+            22.337278,
+            14.767115,
+            23.279265,
+            15.183845,
+            17.144004,
+            18.4309,
+            20.074472,
+            21.922322,
+            23.139372
+          ],
+          "point_keys": [
+            4637777,
+            5053868,
+            3279736,
+            784523,
+            5465748,
+            6204106,
+            4094799,
+            6767745,
+            2906362,
+            4018427,
+            8228226,
+            6788324,
+            6258681
+          ],
+          "first_ms": 31.714219,
+          "median_ms": 18.4931115,
+          "p95_ms": 23.20232385
+        },
+        "filter_count": {
+          "status": "ok",
+          "warm_ms": [
+            33.496666,
+            27.878913,
+            28.253253,
+            42.350868,
+            56.547035,
+            32.462542,
+            35.035571,
+            30.445353,
+            28.095953,
+            29.703774,
+            34.413312,
+            36.396965
+          ],
+          "point_keys": [],
+          "first_ms": 188.748282,
+          "median_ms": 32.979603999999995,
+          "p95_ms": 48.73914314999999
+        },
+        "filter_top_n": {
+          "status": "ok",
+          "warm_ms": [
+            62.069861,
+            65.023917,
+            61.827261,
+            86.162076,
+            64.565172,
+            70.781782,
+            66.371925,
+            79.210632,
+            66.274875,
+            63.621456,
+            119.667444,
+            64.058658
+          ],
+          "point_keys": [],
+          "first_ms": 64.959355,
+          "median_ms": 65.649396,
+          "p95_ms": 101.23949159999998
+        },
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            80.76112,
+            73.053788,
+            70.039156,
+            161.172952,
+            79.130446,
+            80.814094,
+            81.348696,
+            71.875301,
+            82.137005,
+            77.70365,
+            87.279928,
+            84.646659
+          ],
+          "point_keys": [],
+          "first_ms": 650.498628,
+          "median_ms": 80.78760700000001,
+          "p95_ms": 120.53178879999996
+        },
+        "grouped_aggregates": {
+          "status": "ok",
+          "warm_ms": [
+            81.37677,
+            76.663147,
+            79.666645,
+            148.002933,
+            73.161737,
+            78.432885,
+            84.365633,
+            72.022809,
+            72.912043,
+            72.036836,
+            87.020573,
+            72.754416
+          ],
+          "point_keys": [],
+          "first_ms": 212.847626,
+          "median_ms": 77.54801599999999,
+          "p95_ms": 114.46263499999996
+        }
+      },
+      "concurrency": [],
+      "load_before": [
+        5.9130859375,
+        7.7548828125,
+        8.45654296875
+      ],
+      "load_samples": [
+        [
+          0.0,
+          5.9130859375,
+          7.7548828125,
+          8.45654296875
+        ],
+        [
+          4.738,
+          6.32080078125,
+          7.80908203125,
+          8.47021484375
+        ]
+      ],
+      "ingest_load_before": [
+        5.9130859375,
+        7.7548828125,
+        8.45654296875
+      ],
+      "query_load_before": [
+        5.9130859375,
+        7.7548828125,
+        8.45654296875
+      ],
+      "load_after": [
+        6.32080078125,
+        7.80908203125,
+        8.47021484375
+      ]
+    }
+  ],
+  "setup_errors": {}
+}
