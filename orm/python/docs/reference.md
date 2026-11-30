@@ -33,10 +33,9 @@ cargo install nabedra-database --version 0.3.0 --locked
 nabedra-db --version
 ```
 
-The published Python 0.1.0 CLI expects the previous server executable name.
-To use `nabedra database serve` with `nabedra-db`, install the updated CLI
-from this checkout with the [repository installer](../../../scripts/install_nabedra.py).
-The Python ORM can connect to the renamed server without a CLI update.
+The CLI requires a `nabedra-db` binary with the same major and minor version.
+Use `nabedra database serve` to start the installed server, or connect the
+ORM to a running server.
 
 For development, run `python3.11 -m pip install -e ./orm/python` from the repository
 root instead of installing from PyPI.
