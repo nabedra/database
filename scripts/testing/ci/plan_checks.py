@@ -19,7 +19,12 @@ def check_matrix(requested, directory):
     if not requested.strip():
         return []
     checks = []
-    for check_id in dict.fromkeys(item.strip() for item in requested.split(",")):
+    pending = [item.strip() for item in requested.split(",")]
+    seen = set()
+    for check_id in pending:
+        if check_id in seen:
+            continue
+        seen.add(check_id)
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", check_id):
             raise ValueError(f"invalid check ID {check_id!r}")
         manifest = directory / f"{check_id}.toml"
@@ -29,6 +34,10 @@ def check_matrix(requested, directory):
             check = tomllib.load(source)
         if check.get("id") != check_id:
             raise ValueError(f"{manifest}: id must match the filename")
+        companions = check.get("companion_checks", [])
+        if not isinstance(companions, list) or not all(isinstance(item, str) for item in companions):
+            raise ValueError(f"{manifest}: companion_checks must be a list of check IDs")
+        pending.extend(companions)
         needs = check.get("needs", [])
         if not isinstance(needs, list) or any(
             not isinstance(need, str) or need not in NEEDS for need in needs

@@ -1,13 +1,15 @@
-# The OLAP commit protocol spec (specs/olap/OlapCommit.tla) with a 5-hour budget per run.
-# It runs the same baselines and mutants exhaustively for supplemental T2 evidence.
+# Full GC baseline and all action coverage. Dispatch this ID to run the full commit group.
+# GC took up to 4h12m on four hosted cores.
 id = "olap-olap-commit-long"
 module = "olap"
 kinds = ["T"]
 guarantees = ["OLAP-G01", "OLAP-G02", "OLAP-G03", "OLAP-G04", "OLAP-G05"]
 scenarios = ["T01", "T02", "T03", "T04", "T05", "T06"]
 tiers = ["T2"]
-command = ["python3", "scripts/testing/tla_check.py", "specs/olap", "OlapCommit", "--budget-s", "18000"]
+companion_checks = ["olap-olap-commit-live", "olap-olap-commit"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap", "OlapCommit",
+           "--tier", "T2", "--baseline", "OlapCommit.gc.cfg", "--budget-s", "18000"]
 cwd = "."
-timeout_s = 21000
+timeout_s = 18600
 needs = ["tlc"]
 result_parser = "tlc"

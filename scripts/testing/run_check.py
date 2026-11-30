@@ -48,7 +48,7 @@ ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 FIELDS = {
     "id": str, "module": str, "kinds": list, "guarantees": list, "scenarios": list, "tiers": list,
     "command": list, "cwd": str, "timeout_s": int, "needs": list, "result_parser": str, "env": dict,
-    "not_run_marker": str,
+    "not_run_marker": str, "companion_checks": list,
 }
 REQUIRED = ("id", "module", "kinds", "guarantees", "tiers", "command", "cwd", "timeout_s", "result_parser")
 
@@ -131,6 +131,8 @@ def parse_check(data: dict, path: Path | None = None, modules: set[str] | None =
             problems.append(f"guarantee {g!r} is not a guarantee ID")
     if not check.tiers or any(t not in TIERS for t in check.tiers):
         problems.append(f"tiers must be a non-empty list of {list(TIERS)}")
+    if any(not ID_RE.fullmatch(companion) or companion == check.id for companion in str_list("companion_checks")):
+        problems.append("companion_checks must contain other registered check IDs")
     if not check.command:
         problems.append("command is empty")
     if Path(check.cwd).is_absolute() or ".." in Path(check.cwd).parts:

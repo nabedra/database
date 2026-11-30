@@ -975,8 +975,38 @@ def run_mutant(rep: Report, spec_dir: Path, model: str, cfg: Path, out: Path, bu
     return fact
 
 
+def coverage_check(rep: Report, results: list[tc.TlcResult], deferred: list[str]) -> dict:
+    coverage: dict[str, int] = {}
+    unparsed: list[str] = []
+    for res in results:
+        if res.complete and not res.violations and not res.errors:
+            for action, (_, generated) in res.coverage.items():
+                coverage[action] = max(coverage.get(action, 0), generated)
+            unparsed.extend(res.coverage_unparsed)
+
+    required = {action: count for action, count in coverage.items() if action not in deferred}
+    uncovered = sorted(action for action, count in required.items() if count == 0)
+    if not any(res.complete and not res.violations and not res.errors for res in results):
+        rep.skip("coverage", "no baseline completed, so coverage was not evaluated")
+    elif unparsed:
+        rep.check(False, "coverage", f"unreadable action coverage lines: {'; '.join(unparsed[:3])}")
+    elif missing := sorted(set(deferred) - coverage.keys()):
+        rep.check(False, "coverage", f"unknown deferred actions: {', '.join(missing)}")
+    elif not required:
+        rep.check(False, "coverage", "no required action coverage in any completed baseline")
+    else:
+        rep.check(not uncovered, "coverage",
+                  f"zero coverage: {', '.join(uncovered)}" if uncovered
+                  else f"{len(required)} actions, minimum {min(required.values())}")
+    facts = {"actions": len(required), "min_action_coverage": min(required.values(), default=None),
+             "uncovered": uncovered}
+    if deferred:
+        facts["deferred_coverage"] = sorted(deferred)
+    return facts
+
+
 def design_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, budget: int,
-                 workers: str, *, final_liveness: bool = False) -> dict:
+                 workers: str, args: argparse.Namespace) -> dict:
     facts: dict = {"mode": "exhaustive"}
     main_cfg = spec_dir / f"{name}.cfg"
     if not main_cfg.exists():
@@ -984,34 +1014,21 @@ def design_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, 
     baselines = [main_cfg] + sorted(
         p for p in spec_dir.glob(f"{name}.*.cfg") if p.name != f"{name}.large.cfg"
     )
+    if unknown := sorted(set(args.defer_baseline) - {cfg.name for cfg in baselines}):
+        raise tc.TlaError(f"unknown deferred baselines: {', '.join(unknown)}")
+    selected = [cfg for cfg in baselines if cfg.name not in args.defer_baseline]
+    if not selected:
+        raise tc.TlaError("at least one design baseline must run")
+    if args.defer_baseline:
+        facts["deferred_baselines"] = sorted(args.defer_baseline)
     modules = Model(spec_dir, model)
     limits = search_check(rep, modules, baselines)
     runs: list[dict] = []
-    coverage: dict[str, int] = {}
-    unparsed: list[str] = []
-    distinct = depth = None
-    extra = ["-lncheck", "final"] if final_liveness else []
-    for cfg in baselines:
-        res = run_baseline(rep, spec_dir, model, cfg, out, budget, workers, runs, extra=extra)
-        if cfg == main_cfg:
-            distinct, depth = res.distinct, res.depth
-        if res.complete and not res.violations and not res.errors:
-            for action, (_, generated) in res.coverage.items():
-                coverage[action] = max(coverage.get(action, 0), generated)
-            unparsed.extend(res.coverage_unparsed)
-
-    uncovered = sorted(a for a, n in coverage.items() if n == 0)
-    if any(r["verdict"] == "pass" for r in runs):
-        if not coverage:
-            rep.check(False, "coverage", "no coverage report in any completed baseline")
-        elif unparsed:
-            rep.check(False, "coverage", f"unreadable action coverage lines: {'; '.join(unparsed[:3])}")
-        else:
-            rep.check(not uncovered, "coverage",
-                      f"zero coverage: {', '.join(uncovered)}" if uncovered
-                      else f"{len(coverage)} actions, minimum {min(coverage.values())}")
-    else:
-        rep.skip("coverage", "no baseline completed, so coverage was not evaluated")
+    extra = ["-lncheck", "final"] if args.final_liveness else []
+    results = [run_baseline(rep, spec_dir, model, cfg, out, budget, workers, runs, extra=extra)
+               for cfg in selected]
+    facts.update(coverage_check(rep, results, args.defer_coverage))
+    distinct, depth = results[0].distinct, results[0].depth
 
     cfgs = [tc.parse_cfg(c) for c in baselines]
     props = list(dict.fromkeys(p for c in cfgs for p in (*c.invariants, *c.properties)))
@@ -1035,14 +1052,11 @@ def design_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, 
         rep.check(prop in expects, f"mutant rule {prop}",
                   "named by a mutant" if prop in expects else "no mutant expects it, and no `no-mutant` line exempts it")
 
-    controls = Controls(spec_dir, model, out, budget, workers, baselines, runs)
+    controls = Controls(spec_dir, model, out, budget, workers, selected, runs)
     mutants = [run_mutant(rep, spec_dir, model, m, out, budget, workers, modules, baselines, controls)
                for m in mutant_cfgs]
-    covered = [n for n in coverage.values()]
     facts.update({
-        "distinct_states": distinct, "depth": depth,
-        "actions": len(coverage), "min_action_coverage": min(covered) if covered else None,
-        "uncovered": uncovered, "unmutated": sorted(exempt), "runs": runs, "mutants": mutants,
+        "distinct_states": distinct, "depth": depth, "unmutated": sorted(exempt), "runs": runs, "mutants": mutants,
     })
     if controls.facts:
         facts["controls"] = controls.facts
@@ -1054,13 +1068,17 @@ def design_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, 
 
 def large_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, budget: int, workers: str,
                 args: argparse.Namespace) -> dict:
-    cfg = spec_dir / f"{name}.large.cfg"
+    cfg = spec_dir / (args.baseline or f"{name}.large.cfg")
+    if args.baseline and not (
+        cfg.parent == spec_dir and (cfg.name == f"{name}.cfg" or cfg.match(f"{name}.*.cfg"))
+    ):
+        raise tc.TlaError(f"{args.baseline} is not a baseline of {name}")
     if not cfg.exists():
         raise tc.TlaError(f"{_rel(cfg)} does not exist")
     modules = Model(spec_dir, model)
     limits = search_check(rep, modules, [cfg])
     runs: list[dict] = []
-    extra: list[str] = []
+    extra = ["-lncheck", "final"] if args.final_liveness else []
     if args.simulate:
         extra = ["-simulate", f"num={args.num}", "-seed", str(args.seed), "-depth", str(args.depth)]
     label = f"{'simulation' if args.simulate else 'exhaustive'} {cfg.name}"
@@ -1068,6 +1086,8 @@ def large_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, b
                        simulate=args.simulate)
     facts = {"mode": "simulation" if args.simulate else "exhaustive", "distinct_states": res.distinct,
              "depth": res.depth, "runs": runs}
+    if args.baseline:
+        facts.update(coverage_check(rep, [res], args.defer_coverage))
     if limits:
         facts["limits"] = describe_limits(limits, out)
     facts.update(settings_facts(modules, [cfg], []))
@@ -1085,7 +1105,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--budget-s", type=int)
     p.add_argument("--workers")
     p.add_argument("--final-liveness", action="store_true",
-                   help="T0/T1 only: check baseline liveness once, after state exploration")
+                   help="check baseline liveness once, after state exploration")
+    p.add_argument("--baseline", help="T2 only: run one named design baseline exhaustively")
+    p.add_argument("--defer-baseline", action="append", default=[],
+                   help="run this named design baseline in a companion T2 check")
+    p.add_argument("--defer-coverage", action="append", default=[],
+                   help="require positive coverage of this named action in a companion check")
     p.add_argument("--out", type=Path)
     p.add_argument("--simulate", action="store_true", help="T2 only: TLC simulation mode")
     p.add_argument("--seed", type=int, default=1)
@@ -1094,8 +1119,12 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if args.simulate and args.tier != "T2":
         p.error("--simulate applies only to --tier T2")
-    if args.final_liveness and args.tier == "T2":
-        p.error("--final-liveness applies only to --tier T0 or T1")
+    if args.final_liveness and args.simulate:
+        p.error("--final-liveness requires an exhaustive run")
+    if args.baseline and (args.tier != "T2" or args.simulate):
+        p.error("--baseline requires an exhaustive --tier T2 run")
+    if args.tier == "T2" and (args.defer_baseline or (args.defer_coverage and not args.baseline)):
+        p.error("T2 defers coverage only when an explicit baseline is selected")
 
     rep = Report()
     spec_dir = args.spec_dir.resolve()
@@ -1124,8 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.tier == "T2":
             tla.update(large_check(rep, spec_dir, args.name, model, out, budget, workers, args))
         else:
-            tla.update(design_check(rep, spec_dir, args.name, model, out, budget, workers,
-                                    final_liveness=args.final_liveness))
+            tla.update(design_check(rep, spec_dir, args.name, model, out, budget, workers, args))
     except (tc.TlaError, OSError) as exc:
         rep.error("setup", str(exc))
         tla.setdefault("mode", "simulation" if args.simulate else "exhaustive")
