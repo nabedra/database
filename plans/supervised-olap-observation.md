@@ -89,6 +89,8 @@ authority, authorization, retention and durable decision checks apply.
 
 ### Design check results
 
+Approved by the release lead on 2026-11-30 at 19:58 Madrid under delegated authority.
+
 The local exhaustive run reached 65,595 distinct states at depth 30.
 All 16 actions were reached, with minimum coverage 1,236. The six
 seeded mutants failed on their intended properties in 2, 3, 4, 9, 9,

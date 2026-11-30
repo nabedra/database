@@ -27,10 +27,13 @@ pub(super) trait QueueAccess {
 }
 
 // The operation budget starts before submission and covers every observation.
-// Healthy pending receipts reset only the shorter failure recovery window.
+// Healthy pending receipts reset only the shorter mutation recovery window.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
-const MAX_TRANSIENT_FAILURES: usize = 3;
+const MAX_MUTATION_TRANSIENT_FAILURES: usize = 3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+const MIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
 fn transient(code: protocol::ErrorCode) -> bool {
     matches!(
         code,
@@ -78,6 +81,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
     drop(staging);
     let mut failures = 0usize;
     let mut recovery_end = None;
+    let mut poll_interval = MIN_POLL_INTERVAL;
     loop {
         // QueueAccess::lookup reloads authority and signs a new exchange each
         // time. This helper has no path back to Submit after acceptance.
@@ -93,21 +97,26 @@ pub(super) async fn route<Q: QueueAccess, S>(
         let receipt = match observation {
             Ok(receipt) => receipt,
             Err(error) => {
-                if !mutation && error.code == protocol::ErrorCode::Unauthorized {
-                    // The accepted context can lose object access before its
-                    // receipt is delivered. Report the unreadable result.
-                    return Ok(unobserved(id, mutation));
-                }
                 if !transient(error.code) {
-                    return Ok(route_failure(id, true, error));
+                    return Ok(if mutation {
+                        route_failure(id, true, error)
+                    } else if error.code == protocol::ErrorCode::NotFound {
+                        encode_error(Some(id), error)
+                    } else {
+                        unobserved(id, false)
+                    });
                 }
                 failures += 1;
-                if failures >= MAX_TRANSIENT_FAILURES {
-                    return Ok(unobserved(id, mutation));
-                }
-                let end = *recovery_end
-                    .get_or_insert_with(|| (time::now() + RECOVERY_WINDOW).min(completion_end));
-                let backoff = Duration::from_millis(50 * (1u64 << (failures - 1)));
+                let end = if mutation {
+                    if failures >= MAX_MUTATION_TRANSIENT_FAILURES {
+                        return Ok(unobserved(id, true));
+                    }
+                    *recovery_end
+                        .get_or_insert_with(|| (time::now() + RECOVERY_WINDOW).min(completion_end))
+                } else {
+                    completion_end
+                };
+                let backoff = Duration::from_millis(50 << (failures - 1).min(3));
                 if time::now() + backoff >= end {
                     return Ok(unobserved(id, mutation));
                 }
@@ -116,12 +125,12 @@ pub(super) async fn route<Q: QueueAccess, S>(
             }
         };
         if receipt.run_id != run_id || receipt.request_id != request_id {
-            return Ok(route_failure(id, true, invalid()));
+            return Ok(unobserved(id, mutation));
         }
         failures = 0;
         recovery_end = None;
         if receipt.state == RequestState::Abandoned {
-            return Ok(encode_error(Some(id), unknown()));
+            return Ok(unobserved(id, mutation));
         }
         if receipt.state.terminal() {
             return Ok(if let Some(error) = receipt.error {
@@ -133,7 +142,8 @@ pub(super) async fn route<Q: QueueAccess, S>(
                 EncodedResponse { status: 200, body }
             });
         }
-        time::sleep_until((time::now() + Duration::from_millis(25)).min(completion_end)).await;
+        time::sleep_until((time::now() + poll_interval).min(completion_end)).await;
+        poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
     }
 }
 
@@ -314,6 +324,36 @@ mod tests {
             assert_eq!(calls[2].3 - began, Duration::from_millis(150));
         }
     }
+    #[tokio::test(start_paused = true)]
+    async fn q04_read_recovers_after_four_overloaded_observations() {
+        let (script, body, context) = fixture_for(false);
+        let original = terminal(&script);
+        let began = time::now();
+        {
+            let mut replies = script.replies.lock().unwrap();
+            replies.extend((0..4).map(|_| (Duration::ZERO, Err(failure(ErrorCode::Overloaded)))));
+            replies.push_back((Duration::ZERO, Ok(original.clone())));
+        }
+
+        let response = route(
+            &script,
+            body.clone(),
+            Some(context.clone()),
+            IngressCharge(script.released.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status, 200);
+        let decoded: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(decoded["data"], original.result.unwrap());
+        assert_once(&script, &body, &context, 5);
+        let calls = script.observations.lock().unwrap();
+        for (call, elapsed_ms) in calls.iter().zip([0, 50, 150, 350, 750]) {
+            assert_eq!(call.3 - began, Duration::from_millis(elapsed_ms));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn q04_observation_deadline_cancels_slow_recovery_without_resubmission() {
         let (script, body, context) = fixture();
