@@ -625,11 +625,7 @@ impl LocalQueue {
                 ));
             }
             if receipt.state.terminal() {
-                return Ok(if let Some(e) = receipt.error {
-                    super::response::encode_error(Some(record.request_id), e)
-                } else {
-                    EncodedResponse{status:200,body:serde_json::to_vec(&serde_json::json!({"request_id":record.request_id,"data":receipt.result})).map_err(|_|unavailable())?}
-                });
+                return Ok(super::response::encode_synchronous_receipt(receipt));
             }
             changed.await;
         }

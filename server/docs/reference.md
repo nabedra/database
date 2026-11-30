@@ -336,7 +336,7 @@ duplicate-key validation.
 
 | Limit | Maximum |
 | --- | --- |
-| Encoded JSON request or response, including envelope | 8 MiB each |
+| Encoded JSON request or response, including envelope | 8 MiB each. A collected result must fit inside a receipt, including its metadata, on both synchronous and queued routes. |
 | Catalog document | 1 MiB |
 | Insert batch or collected row result | 10,000 rows |
 | Table | 100,000 rows |

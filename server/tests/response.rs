@@ -1,7 +1,5 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
-use nabedra_database_server::protocol;
-#[path = "../src/api/response.rs"]
-mod response;
+use nabedra_database_server::{api::response, protocol};
 
 use protocol::{ErrorCode, MAX_BODY_BYTES, Outcome, ProtocolError};
 use response::{encode_error, encode_success};

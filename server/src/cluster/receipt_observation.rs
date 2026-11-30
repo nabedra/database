@@ -1,7 +1,7 @@
 //! Synchronous API routing observes accepted work without submitting it again.
 use super::{Result, route_failure, unknown};
 use crate::{
-    api::response::{EncodedResponse, encode_error},
+    api::response::{EncodedResponse, encode_error, encode_synchronous_receipt},
     node::http::invalid,
     protocol,
     request_queue::{Receipt, RequestRecord, RequestState},
@@ -101,14 +101,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
             return Ok(encode_error(Some(id), unknown()));
         }
         if receipt.state.terminal() {
-            return Ok(if let Some(error) = receipt.error {
-                encode_error(Some(id), error)
-            } else {
-                let body =
-                    serde_json::to_vec(&serde_json::json!({"request_id":id,"data":receipt.result}))
-                        .map_err(|_| invalid())?;
-                EncodedResponse { status: 200, body }
-            });
+            return Ok(encode_synchronous_receipt(receipt));
         }
         time::sleep(Duration::from_millis(25)).await;
     }
