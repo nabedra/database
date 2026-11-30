@@ -46,7 +46,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, UnixStream},
-    sync::{Semaphore, SemaphorePermit, watch},
+    sync::{Semaphore, SemaphorePermit, oneshot, watch},
     time::Instant,
 };
 use uuid::Uuid;
@@ -696,8 +696,9 @@ impl Api {
         bytes: Vec<u8>,
         context: Option<crate::storage::context::RequestContext>,
         staging: crate::scheduling::MemoryCharge,
+        disconnected: oneshot::Receiver<()>,
     ) -> Result<EncodedResponse> {
-        receipt_observation::route(self, bytes, context, staging).await
+        receipt_observation::route(self, bytes, context, staging, disconnected).await
     }
 }
 impl crate::api::stream::Backend for Api {
@@ -904,6 +905,9 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
         Ok(v) => v,
         Err(error) => return response(encode_error(None, error)),
     };
+    // Dropping the HTTP future signals the detached operation to stop observing
+    // once submission resolves.
+    let (_client, disconnected) = oneshot::channel();
     let work = admitted.spawn(move || async move {
         let result = async {
             let _staging = api.pool.scheduler().charge_memory(
@@ -918,7 +922,7 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
                 time::now() + Duration::from_secs(30),
             )
             .await?;
-            api.route(bytes, context, _staging).await
+            api.route(bytes, context, _staging, disconnected).await
         }
         .await;
         Ok(response(result.unwrap_or_else(|e| encode_error(None, e))))

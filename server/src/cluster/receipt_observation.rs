@@ -61,6 +61,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
     bytes: Vec<u8>,
     context: Option<RequestContext>,
     staging: S,
+    disconnect: impl Future + Send,
 ) -> Result<EncodedResponse> {
     let parsed = protocol::parse_request(&bytes)?;
     let id = parsed.request_id;
@@ -79,6 +80,23 @@ pub(super) async fn route<Q: QueueAccess, S>(
     let request_id = record.request_id;
     drop(record);
     drop(staging);
+    // The worker owns accepted work. The client only owns observation.
+    tokio::select! {
+        biased;
+        _ = disconnect => Ok(unobserved(id, mutation)),
+        response = observe(queue, id, mutation, run_id, request_id, context, completion_end) => response,
+    }
+}
+
+async fn observe(
+    queue: &impl QueueAccess,
+    id: Uuid,
+    mutation: bool,
+    run_id: Uuid,
+    request_id: Uuid,
+    context: Option<RequestContext>,
+    completion_end: tokio::time::Instant,
+) -> Result<EncodedResponse> {
     let mut failures = 0usize;
     let mut recovery_end = None;
     let mut poll_interval = MIN_POLL_INTERVAL;
@@ -262,6 +280,41 @@ mod tests {
             context,
         )
     }
+    async fn route(
+        queue: &Script,
+        body: Vec<u8>,
+        context: Option<RequestContext>,
+        staging: IngressCharge,
+    ) -> Result<EncodedResponse> {
+        super::route(queue, body, context, staging, std::future::pending::<()>()).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn q04_disconnect_stops_observing_the_accepted_request() {
+        let (script, body, context) = fixture_for(false);
+        script
+            .replies
+            .lock()
+            .unwrap()
+            .push_back((Duration::from_secs(30), Ok(terminal(&script))));
+        let (client, disconnected) = tokio::sync::oneshot::channel::<()>();
+        let observation = super::route(
+            &script,
+            body.clone(),
+            Some(context.clone()),
+            IngressCharge(script.released.clone()),
+            disconnected,
+        );
+        let mut observation = std::pin::pin!(observation);
+        assert!(futures_util::poll!(&mut observation).is_pending());
+        assert_eq!(script.active.load(Ordering::SeqCst), 1);
+        drop(client);
+        let closed = time::now();
+        observation.await.unwrap();
+        assert_eq!(time::now(), closed);
+        assert_once(&script, &body, &context, 1);
+    }
+
     fn terminal(script: &Script) -> Receipt {
         Receipt {
             run_id: script.accepted.run_id,
