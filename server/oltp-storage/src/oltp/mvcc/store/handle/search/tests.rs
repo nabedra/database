@@ -109,22 +109,37 @@ impl Model {
     }
     /// Rewrites the group's config as one applied entry.
     async fn tamper(&self, change: impl FnOnce(&mut Config) + Send + 'static) {
+        self.write_raw(move |tx| {
+            let raw = tx.pinned(CONFIG)?.unwrap();
+            let mut config: Config = serde_json::from_slice(&raw).unwrap();
+            change(&mut config);
+            tx.put_serialized(CONFIG, &config)
+        })
+        .await;
+    }
+    async fn write_raw(
+        &self,
+        change: impl FnOnce(&mut GroupTransaction<'_>) -> Result<(), ProtocolError> + Send + 'static,
+    ) {
         let _gate = self.gate.lock().await;
         let index = self.index.fetch_add(1, Ordering::SeqCst) + 1;
-        let meta = ApplyMeta {
-            position: self.position(index),
-            command_digest: digest(99),
-            membership: None,
-        };
         self.machine
             .store()
-            .transaction(meta, BUDGET, move |tx| {
-                let raw = tx.pinned(CONFIG)?.unwrap();
-                let mut config: Config = serde_json::from_slice(&raw).unwrap();
-                change(&mut config);
-                tx.put_serialized(CONFIG, &config)?;
-                Ok(Transition::Commit(tx.copy_output(b"null")?))
-            })
+            .transaction(
+                ApplyMeta {
+                    position: self.position(index),
+                    command_digest: digest(99),
+                    membership: None,
+                },
+                TransactionBudget {
+                    output_bytes: BUDGET.output_bytes,
+                    ..APPLY
+                },
+                move |tx| {
+                    change(tx)?;
+                    Ok(Transition::Commit(tx.copy_output(b"null")?))
+                },
+            )
             .await
             .unwrap();
     }
@@ -946,4 +961,307 @@ fn vs04_close_interest_is_capped_and_expires() {
     assert_eq!(leader.floor(a), None);
     drop(leader);
     assert!(SearchLeader::of(shared.worker_id().unwrap()).is_none());
+}
+
+#[test]
+fn vs16_c2b_collection_envelopes_carry_only_their_nested_owner() {
+    let probe = CollectionProbe {
+        eligible: false,
+        next: None,
+    };
+    let continuation = CollectionContinuation(None);
+    assert_eq!(probe.heap_bytes().unwrap(), 0);
+    assert_eq!(continuation.heap_bytes().unwrap(), 0);
+    assert!(probe.fields_attached());
+    assert!(continuation.fields_attached());
+}
+
+#[test]
+fn vs04_c2b_search_leader_replacement_keeps_other_workers_registered() {
+    fn worker() -> Arc<WorkerSharedResources> {
+        let shared = WorkerSharedResources::new(
+            1,
+            WorkerResources::default(),
+            SharedResourceConfig::default(),
+        )
+        .unwrap();
+        shared.bind_worker(nabedra_rt::ids::uuid_v4()).unwrap();
+        shared
+    }
+
+    let primary = worker();
+    let other = worker();
+    let primary_id = primary.worker_id().unwrap();
+    let other_id = other.worker_id().unwrap();
+    let services = Arc::new(Services::default());
+    let first = SearchLeader::install(&primary, services.clone()).unwrap();
+    let independent = SearchLeader::install(&other, services.clone()).unwrap();
+    let replacement = SearchLeader::install(&primary, services).unwrap();
+    assert!(Arc::ptr_eq(&replacement.resources().unwrap(), &primary));
+    assert!(Arc::ptr_eq(
+        &SearchLeader::of(primary_id).unwrap(),
+        &replacement
+    ));
+    assert!(Arc::ptr_eq(
+        &SearchLeader::of(other_id).unwrap(),
+        &independent
+    ));
+    first.uninstall();
+    assert!(Arc::ptr_eq(
+        &SearchLeader::of(primary_id).unwrap(),
+        &replacement
+    ));
+    replacement.uninstall();
+    assert!(SearchLeader::of(primary_id).is_none());
+    assert!(Arc::ptr_eq(
+        &SearchLeader::of(other_id).unwrap(),
+        &independent
+    ));
+    drop(other);
+    assert!(independent.resources().is_none());
+    independent.uninstall();
+}
+
+#[tokio::test]
+async fn vs01_c2b_search_barrier_and_collection_authority_require_a_data_range() {
+    let range = Range::new().await;
+    assert_eq!(
+        range.handle.search_worker(),
+        Some(range._pool.identity().worker_id)
+    );
+    assert_eq!(
+        range.handle.collection_authority().await.unwrap(),
+        Some(range.authority)
+    );
+    let group = GroupIdentity {
+        group_id: range.catalog_group_id,
+        kind: GroupKind::Catalog,
+        ..range.group.clone()
+    };
+    let machine = ParticipantMachine::new(range._pool.group(group).await.unwrap()).unwrap();
+    let catalog = ParticipantHandle::new(machine, range.model.clone());
+    assert!(
+        catalog
+            .search_barrier(1, &[1], Confirm::ReadIndex, range.services.as_ref(), far())
+            .await
+            .is_err()
+    );
+    assert_eq!(catalog.collection_authority().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn vs08_c2b_search_barrier_and_collection_observe_the_copy_state() {
+    use crate::oltp::mvcc::store::lineage::SplitChildVisibility;
+
+    let range = Range::new().await;
+    for complete in [false, true] {
+        range
+            .model
+            .tamper(move |config| {
+                config.split_child = Some(SplitChildVisibility {
+                    read_ts: ts(10),
+                    complete,
+                    published_at: None,
+                });
+            })
+            .await;
+        let expected = if complete {
+            SearchBarrier::At(range.model.position(range.model.applied()))
+        } else {
+            SearchBarrier::Unavailable
+        };
+        assert_eq!(range.barrier(1, &[1]).await, expected);
+        assert_eq!(
+            range.handle.collection_authority().await.unwrap(),
+            complete.then_some(range.authority)
+        );
+    }
+    range
+        .model
+        .tamper(|config| {
+            config.search = None;
+            config.split_child = None;
+        })
+        .await;
+    assert_eq!(range.handle.collection_authority().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn vs01_c2b_search_handles_validate_stored_config_at_the_metadata_limit() {
+    let range = Range::new().await;
+    for size in [METADATA_BYTES, METADATA_BYTES + 1] {
+        range
+            .model
+            .write_raw(move |tx| {
+                let mut bytes = tx.pinned(CONFIG)?.unwrap().to_vec();
+                bytes.resize(size, b' ');
+                tx.put(CONFIG, &bytes)
+            })
+            .await;
+        assert_eq!(
+            range.handle.barrier_state().await.is_ok(),
+            size == METADATA_BYTES
+        );
+        assert_eq!(
+            range.handle.collection_authority().await.is_ok(),
+            size == METADATA_BYTES
+        );
+    }
+}
+
+#[tokio::test]
+async fn vs01_c2b_barrier_intent_records_honour_the_exact_decode_limit() {
+    use crate::oltp::mvcc::MAX_FIXED_COMMAND_BYTES;
+
+    let range = Range::new().await;
+    let prepared = range.prepare(1).await;
+    for size in [MAX_FIXED_COMMAND_BYTES, MAX_FIXED_COMMAND_BYTES + 1] {
+        let bytes =
+            serde_json::json!({"txn": prepared.txn, "manifest": prepared.manifest}).to_string();
+        range
+            .model
+            .write_raw(move |tx| {
+                let index = tx.first_from(&[INTENT], &[INTENT])?.unwrap().key().to_vec();
+                let mut raw = bytes.into_bytes();
+                raw.resize(size, b' ');
+                tx.put(&index, &raw)
+            })
+            .await;
+        let page = range.handle.intent_page(None).await;
+        if size == MAX_FIXED_COMMAND_BYTES {
+            assert_eq!(page.unwrap().txns, vec![(prepared.txn, prepared.manifest)]);
+        } else {
+            assert!(page.is_err());
+        }
+    }
+}
+
+fn continuation(command: &OwnedCommand<ParticipantCommand>) -> &schema::CollectVersions {
+    let ParticipantCommand::CollectVersions(command) = command.payload().unwrap() else {
+        panic!("expected a collection command")
+    };
+    command
+}
+
+#[tokio::test]
+async fn vs16_c2b_collection_handle_admits_only_matching_bounded_page_requests() {
+    let range = Range::new().await;
+    let command = schema::CollectVersions {
+        authority: range.authority,
+        table_id: range.table,
+        safe_ts: ts(20),
+        through: range.model.applied(),
+        after: None,
+        vector_after: None,
+        max_rows: 1,
+    };
+    let wrong = schema::CollectVersions {
+        table_id: Uuid::from_u128(42),
+        ..command.clone()
+    };
+    for bad in [
+        wrong.clone(),
+        schema::CollectVersions {
+            max_rows: 0,
+            ..command.clone()
+        },
+        schema::CollectVersions {
+            max_rows: schema::COLLECT_ROWS + 1,
+            ..command.clone()
+        },
+    ] {
+        assert!(range.handle.probe_collection(bad).await.is_err());
+    }
+    assert!(
+        range
+            .handle
+            .wide_collection_command(wrong, 0, digest(0))
+            .await
+            .is_err()
+    );
+    assert!(
+        range
+            .handle
+            .wide_collection_command(command.clone(), schema::COLLECT_ROWS + 1, digest(0))
+            .await
+            .is_err()
+    );
+
+    let table_id = range.table;
+    range
+        .model
+        .write_raw(move |tx| {
+            let value = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+            for id in 0..=i64::from(schema::COLLECT_ROWS) {
+                let key = MvccKey::Row {
+                    table_id,
+                    primary_key: Key::Int64(id),
+                };
+                row::put_version(
+                    tx,
+                    &row::logical_key(&key)?,
+                    ts(10),
+                    &row::Version::plain(Some(&value)),
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+    let result = range
+        .handle
+        .probe_collection(command.clone())
+        .await
+        .unwrap();
+    assert!(!result.eligible);
+    let probe_next = result.next.unwrap();
+    assert_eq!(continuation(&probe_next).after, Some(Key::Int64(1)));
+    let owner_bytes = crate::protocol::MAX_BODY_BYTES + 4096;
+    assert_eq!(probe_next.decode_owner().unwrap().bytes(), owner_bytes);
+
+    let anchor = Key::Int64(i64::from(schema::COLLECT_ROWS));
+    let same = hash(b"nabedra/row-collection-cursor/v1\0", &anchor).unwrap();
+    let vector_after = Some(schema::CollectionVectorCursor { column: 1, at: 10 });
+    let command = schema::CollectVersions {
+        after: Some(Key::Int64(0)),
+        vector_after,
+        ..command
+    };
+    for (digest, resume) in [(same, vector_after), (digest(0), None)] {
+        let wide = range
+            .handle
+            .wide_collection_command(command.clone(), schema::COLLECT_ROWS, digest)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(continuation(&wide).after, Some(anchor.clone()));
+        assert_eq!(continuation(&wide).vector_after, resume);
+        assert_eq!(wide.decode_owner().unwrap().bytes(), owner_bytes);
+    }
+
+    range
+        .model
+        .write_raw(move |tx| {
+            let value = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+            let key = MvccKey::Row {
+                table_id,
+                primary_key: Key::Int64(0),
+            };
+            row::put_version(
+                tx,
+                &row::logical_key(&key)?,
+                ts(11),
+                &row::Version::plain(Some(&value)),
+            )
+        })
+        .await;
+    let result = range
+        .handle
+        .probe_collection(schema::CollectVersions {
+            vector_after: None,
+            ..command
+        })
+        .await
+        .unwrap();
+    assert!(result.eligible);
+    assert!(result.next.is_none());
 }
