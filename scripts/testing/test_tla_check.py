@@ -399,6 +399,14 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assertIn("zero coverage: Never", text)
         self.assertEqual(list(self.fake.ran), ["TwoPhase.cfg"])
 
+    def test_long_baseline_can_use_coverage_from_a_required_companion(self):
+        code, summary, _ = self.run_fake(
+            GOOD, extra=("--tier", "T2", "--baseline", "TwoPhase.cfg", "--coverage-in-companion", "fast"),
+        )
+        self.assertEqual((code, summary["verdict"]), (0, "pass"))
+        self.assertEqual(summary["tla"]["coverage_companion"], "fast")
+        self.assertNotIn("-coverage", self.fake.args["TwoPhase.cfg"])
+
     def test_state_cap_and_budget_are_not_run_never_pass(self):
         for fx in ("state_cap", "time_budget"):
             with self.subTest(fx=fx):

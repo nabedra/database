@@ -92,7 +92,8 @@ dispatches include the T1 job on the same revision and run the deferred
 baselines in parallel jobs. Use `olap-olap-commit-long` for the commit group
 and `olap-stream-olap-stream-long` for the stream group. The commit group's
 GC job requires positive coverage of both reader actions and `GcDelete`.
-The stream group's T1 job requires `ColdStart` coverage. The workflow
+The stream group's T1 job checks coverage of all 14 actions, so the T2 safety
+job can run without profiling those same actions a second time. The workflow
 succeeds only when every required job passes.
 
 `tla_trace.py check` lints each trace, then runs `<Name>Trace.tla` once per

@@ -845,10 +845,12 @@ def run_cfg(spec_dir: Path, model: str, cfg: Path, config: str, out: Path, budge
 
 def run_baseline(rep: Report, spec_dir: Path, model: str, cfg: Path, out: Path, budget: int,
                  workers: str, facts: list[dict], cex_dump: bool = True,
-                 extra: list[str] | None = None, label: str | None = None, simulate: bool = False) -> tc.TlcResult:
+                 extra: list[str] | None = None, label: str | None = None, simulate: bool = False,
+                 coverage: bool = True) -> tc.TlcResult:
     stem = cfg.name[: -len(".cfg")]
     label = label or f"baseline {cfg.name}"
-    args = ["-workers", workers, "-coverage", "1", *(extra or [])]
+    coverage_args = ["-coverage", "1"] if coverage else []
+    args = ["-workers", workers, *coverage_args, *(extra or [])]
     if cex_dump:
         args += ["-dumpTrace", "json", f"/out/{stem}.cex.json"]
     res, fact, why = run_cfg(spec_dir, model, cfg, cfg.relative_to(spec_dir).as_posix(), out, budget, args, simulate)
@@ -1083,10 +1085,12 @@ def large_check(rep: Report, spec_dir: Path, name: str, model: str, out: Path, b
         extra = ["-simulate", f"num={args.num}", "-seed", str(args.seed), "-depth", str(args.depth)]
     label = f"{'simulation' if args.simulate else 'exhaustive'} {cfg.name}"
     res = run_baseline(rep, spec_dir, model, cfg, out, budget, workers, runs, extra=extra, label=label,
-                       simulate=args.simulate)
+                       simulate=args.simulate, coverage=not args.coverage_in_companion)
     facts = {"mode": "simulation" if args.simulate else "exhaustive", "distinct_states": res.distinct,
              "depth": res.depth, "runs": runs}
-    if args.baseline:
+    if args.coverage_in_companion:
+        facts["coverage_companion"] = args.coverage_in_companion
+    elif args.baseline:
         facts.update(coverage_check(rep, [res], args.defer_coverage))
     if limits:
         facts["limits"] = describe_limits(limits, out)
@@ -1111,6 +1115,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="run this named design baseline in a companion T2 check")
     p.add_argument("--defer-coverage", action="append", default=[],
                    help="require positive coverage of this named action in a companion check")
+    p.add_argument("--coverage-in-companion", metavar="CHECK_ID",
+                   help="T2 only: the named companion requires coverage of the same actions")
     p.add_argument("--out", type=Path)
     p.add_argument("--simulate", action="store_true", help="T2 only: TLC simulation mode")
     p.add_argument("--seed", type=int, default=1)
@@ -1123,6 +1129,8 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--final-liveness requires an exhaustive run")
     if args.baseline and (args.tier != "T2" or args.simulate):
         p.error("--baseline requires an exhaustive --tier T2 run")
+    if args.coverage_in_companion and (not args.baseline or args.defer_coverage):
+        p.error("--coverage-in-companion requires an explicit baseline and cannot defer individual actions")
     if args.tier == "T2" and (args.defer_baseline or (args.defer_coverage and not args.baseline)):
         p.error("T2 defers coverage only when an explicit baseline is selected")
 

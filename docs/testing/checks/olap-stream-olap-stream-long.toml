@@ -1,4 +1,5 @@
-# Full L2 safety baseline (3 workers, 2 clients). T1 covers ColdStart and runs the mutants.
+# Full L2 safety baseline (3 workers, 2 clients). T1 covers the same 14 actions and runs the mutants.
+# The earlier instrumented run left over 8 million states queued after five hours.
 id = "olap-stream-olap-stream-long"
 module = "olap-stream"
 kinds = ["T"]
@@ -7,8 +8,9 @@ scenarios = ["ST01", "ST03", "ST04"]
 tiers = ["T2"]
 companion_checks = ["olap-stream-olap-stream"]
 command = ["python3", "scripts/testing/tla_check.py", "specs/olap-stream", "OlapStream",
-           "--tier", "T2", "--baseline", "OlapStream.cfg", "--budget-s", "18000", "--defer-coverage", "ColdStart"]
+           "--tier", "T2", "--baseline", "OlapStream.cfg", "--budget-s", "21000",
+           "--coverage-in-companion", "olap-stream-olap-stream"]
 cwd = "."
-timeout_s = 18600
+timeout_s = 21300
 needs = ["tlc"]
 result_parser = "tlc"

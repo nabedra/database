@@ -1,4 +1,4 @@
-{"schema":"nabedra.catalog/1","count":3519,"tests":[
+{"schema":"nabedra.catalog/1","count":3520,"tests":[
 {"file":"orm/python/tests/events/test_client.py","hash":"202d453fc9458842","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_ack_uses_exact_offset_and_rejects_foreign_delivery_before_request","lang":"python"},
 {"file":"orm/python/tests/events/test_client.py","hash":"1c426c67dd348a60","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_claim_reuses_uuid_after_missing_response","lang":"python"},
 {"file":"orm/python/tests/events/test_client.py","hash":"b8d2b5c0d984c70e","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_error_metadata_and_duplicate_fields","lang":"python"},
@@ -977,6 +977,7 @@
 {"file":"scripts/testing/test_tla_check.py","hash":"8a86b3995a02579c","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_kill_without_docker_is_still_not_run","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"8e724cbf38b987ba","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_killed_at_the_budget_is_not_run","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"6b675c6760346ddf","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_liveness_under_a_constraint_or_symmetry_fails","lang":"python"},
+{"file":"scripts/testing/test_tla_check.py","hash":"49788fe416ab021d","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_long_baseline_can_use_coverage_from_a_required_companion","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"33c0fba6fabc6f57","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_long_baseline_still_requires_its_action_coverage","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"d5d96478e31b92c7","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_message_without_its_end_before_the_success_is_error","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"21662b066afbbd8a","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_missing_spec_is_error","lang":"python"},
