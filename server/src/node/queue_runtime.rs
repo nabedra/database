@@ -698,6 +698,14 @@ fn retry_backoff(attempts: u32) -> Duration {
     Duration::from_millis(half + jitter)
 }
 
+/// Failed attempts before an accepted read settles with its definite error.
+/// Each attempt already retries object GETs (`storage::common::READ_ATTEMPTS`).
+/// The backoff before the last attempt totals 1.55-3.1 s, so a short object
+/// store or network interruption does not fail a dashboard read, and a
+/// persistent fault still settles well inside the 25 s synchronous deadline
+/// (DR-3). Mutations never settle here: their failed attempts reconcile.
+const READ_SETTLE_ATTEMPTS: u32 = 6;
+
 /// Records the pump may start now, in acceptance order. Records in backoff
 /// are filtered before the slot budget is applied, so neither a failing
 /// tenant nor a low storage key can occupy every slot (SCHED-3, SCHED-4).
@@ -2358,7 +2366,7 @@ impl Worker {
                                 if q.record(id.clone()).is_some_and(|r| r.state.terminal()) {
                                     None
                                 } else if error.outcome == crate::protocol::Outcome::NotApplied
-                                    && attempts >= 3
+                                    && attempts >= READ_SETTLE_ATTEMPTS
                                 {
                                     let encoded = crate::api::response::encode_error(
                                         Some(id.request_id),
@@ -2967,6 +2975,23 @@ mod join_tests {
             assert!(wait <= MAX_RETRY_BACKOFF && wait >= Duration::from_millis(50));
         }
         assert!(retry_backoff(30) >= MAX_RETRY_BACKOFF / 2);
+    }
+
+    #[test]
+    fn f02_failing_read_backs_off_for_seconds_before_settling() {
+        // A backoff follows every failed attempt except the settling one.
+        let (mut shortest, mut longest) = (Duration::ZERO, Duration::ZERO);
+        for attempts in 1..READ_SETTLE_ATTEMPTS {
+            let base = Duration::from_millis(100) * (1 << (attempts - 1));
+            for _ in 0..64 {
+                let wait = retry_backoff(attempts);
+                assert!(wait >= base / 2 && wait <= base, "{attempts}: {wait:?}");
+            }
+            shortest += base / 2;
+            longest += base;
+        }
+        assert!(shortest >= Duration::from_millis(1_500), "{shortest:?}");
+        assert!(longest <= Duration::from_secs(5), "{longest:?}");
     }
 
     #[test]
