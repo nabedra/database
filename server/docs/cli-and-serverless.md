@@ -27,6 +27,7 @@ nabedra database serve --config nabedra-database.json
 Run `init` once. It writes version 2 JSON and a protected
 `nabedra-database.auth.json` file with admin, data and enrollment tokens.
 It refuses to overwrite saved files. Keep both files to reopen the database.
+The CLI can also read existing version 1 configuration files.
 Use the auth file's `data_token` as the client's `NABEDRA_TOKEN`. To supply
 your own token, use `init --data-token-file`. Supervised data tokens must have
 43 to 4,096 characters drawn from letters, digits and `._~+/-`, with optional

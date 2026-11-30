@@ -79,7 +79,7 @@ two required, nullable fields, next to `select`, `filter`, `order_by` and `limit
 
 This is a breaking wire change (allowed: no users yet). Clients always send both fields; `null` means absent.
 
-Validation (server, `Query::validate_structure` and `Query::validate`, error code `invalid` unless stated):
+Validation (server, `Query::validate_structure` and `Query::validate`, error code `validation_error`, HTTP 400, unless stated):
 
 | Rule | |
 | --- | --- |
@@ -119,7 +119,7 @@ Partials, not rows, travel to where results are combined today (the coordinator 
 combiner merges partials in partition order, finalizes the values, sorts, applies `limit`, and returns rows.
 `count()` returns the number of finalized groups after `limit`.
 
-OLTP shares the protocol type. It rejects any query with `aggregates` or `group_by` set with `invalid`
+OLTP shares the protocol type. It rejects any query with `aggregates` or `group_by` set with `validation_error`
 ("aggregates are only supported by the OLAP engine"), and its ORM docs say so.
 
 ## Tests

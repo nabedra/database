@@ -109,21 +109,44 @@ impl LocalQueue {
             run_id: nabedra_rt::ids::uuid_v4(),
             scheduler_term: 1,
         };
-        let loaded = engine
-            .storage()
-            .initialize_fenced_cluster_catalog(proposed, self.cold_start)
-            .await
-            .map_err(|error| {
-                ProtocolError::new(
-                    ErrorCode::StorageUnavailable,
-                    if error == crate::storage::StorageError::UnsupportedCatalog {
-                        "catalog has an unsupported format; only format 6 is read"
-                    } else {
-                        "request queue initialization unavailable"
-                    },
-                    Outcome::Unknown,
-                )
-            })?;
+        // Never open, create in, or cold-fence a prefix that holds a supervised
+        // cluster, including one whose first setup was interrupted. The check
+        // runs after the catalog observation and the write is conditional on
+        // that observation. A supervised setup writes its record before its
+        // catalog, so a setup that finishes in between either shows here or
+        // changes the catalog and fails the conditional write.
+        let refusal = std::sync::Mutex::new(None);
+        let storage = engine.storage();
+        let loaded = storage
+            .initialize_fenced_cluster_catalog_guarded(proposed, self.cold_start, || async {
+                match crate::cluster::attachment::supervised_prefix(storage).await? {
+                    None => Ok(()),
+                    Some(message) => {
+                        *refusal.lock().unwrap() = Some(message);
+                        Err(crate::storage::StorageError::Conflict)
+                    }
+                }
+            })
+            .await;
+        if let Some(message) = *refusal.lock().unwrap() {
+            eprintln!("nabedra-db: {message}");
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                message,
+                Outcome::NotApplied,
+            ));
+        }
+        let loaded = loaded.map_err(|error| {
+            ProtocolError::new(
+                ErrorCode::StorageUnavailable,
+                if error == crate::storage::StorageError::UnsupportedCatalog {
+                    "catalog has an unsupported format; only format 6 is read"
+                } else {
+                    "request queue initialization unavailable"
+                },
+                Outcome::Unknown,
+            )
+        })?;
         let fence = loaded.catalog().fence.ok_or_else(unavailable)?;
         if fence != proposed && !self.cold_start {
             return Err(ProtocolError::new(
@@ -975,7 +998,11 @@ mod tests {
         };
         let original = body(nabedra_rt::ids::uuid_v4());
         assert_eq!(
-            engine.execute_identified(original, fence, None).await.unwrap().status,
+            engine
+                .execute_identified(original, fence, None)
+                .await
+                .unwrap()
+                .status,
             404
         );
         {

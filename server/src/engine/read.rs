@@ -78,7 +78,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let (table, entry, payload) = self.read_query_context(payload).await?;
         if payload.query.is_aggregate() {
             return Err(failure(
-                ErrorCode::Invalid,
+                ErrorCode::ValidationError,
                 "use collect_aggregates for aggregate rows",
             ));
         }
@@ -145,7 +145,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
     ) -> Result<Vec<AggregateRow>, ProtocolError> {
         let (table, entry, payload) = self.read_query_context(payload).await?;
         if !payload.query.is_aggregate() {
-            return Err(failure(ErrorCode::Invalid, "expected an aggregate query"));
+            return Err(failure(ErrorCode::ValidationError, "expected an aggregate query"));
         }
         self.reduce_aggregates(table, entry, payload.query, aggregate::reduce_collect)
             .await

@@ -296,9 +296,9 @@ routes are unauthenticated and bypass operation admission.
   control root and catalog, the scheduler is held by a live controller, the
   catalog matches the scheduler's term, and the coordinating worker answers
   an authenticated probe when workers are ready. Failed or stale samples
-  return 503 with `false`. A sample is current for up to five seconds. Without
-  workers, the controller process alone
-  can report ready for administration.
+  return 503 with `false`. A sample is current for up to five seconds.
+  Without workers, the controller process alone can report ready for
+  administration.
 
 Readiness does not scan table objects or verify write permissions. A cold
 start while an old process is alive can report ready while requests fail.
@@ -579,6 +579,13 @@ configuration, auth file, cluster name and worker template settings for a
 supervised deployment. Reopen native data with native `nabedra-db serve`.
 Use a fresh prefix for data from older catalog formats and reload it from
 your source. There is no in-place migration.
+
+First setup records its progress in `cluster/bootstrap.json` before writing
+the catalog and the control root. Run only one setup or server against a
+new prefix at a time. If setup is interrupted, startup can refuse the prefix
+with `incompatible_cluster`. If storage cannot be read, it retries until
+the startup deadline and returns `storage_unavailable`. Keep the prefix intact
+and contact support for an interrupted setup.
 
 The earlier MeshDB rename changed the default native prefix from `meshdb-v0/`
 to `nabedra-v0/`. Specify the original prefix when reopening compatible data.

@@ -271,8 +271,8 @@ test("the single row without groupBy may hold null avg, min and max", async t =>
 test("server errors keep their meaning", async t => {
   const { orders, reply } = await fixture(t)
   const query = designQuery(orders)
-  reply('{"code":"invalid","message":"order_by must name an aggregate output column","outcome":"not_applied"}', 400)
-  await assert.rejects(query.collect(), error => error instanceof ValidationError && error.code === "invalid"
+  reply('{"code":"validation_error","message":"order_by must name an aggregate output column","outcome":"not_applied"}', 400)
+  await assert.rejects(query.collect(), error => error instanceof ValidationError && error.code === "validation_error"
     && error.statusCode === 400)
   reply('{"code":"limit_exceeded","message":"sum exceeds int64","outcome":"not_applied"}', 413)
   await assert.rejects(query.collect(), error => error instanceof LimitExceededError && error.message === "sum exceeds int64")

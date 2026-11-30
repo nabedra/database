@@ -8,13 +8,18 @@ import selectors
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from uuid import uuid4
 
-from ._cli_config import ConfigError, protected_write, read_json
-from ._serve_process import _Owner, _Interrupted, _message, _STARTUP_SECONDS
+from ._cli_config import ConfigError, IncompatibleCluster, protected_write, read_json
+from ._serve_process import _DIAGNOSTIC_BYTES, _Owner, _Interrupted, _message, _STARTUP_SECONDS
 from .validation import validate_identifier
+
+STARTUP_FAILED = ('nabedra: the server failed to start (startup_failed). If the storage already holds a '
+                  'database, use the config and auth file from its first launch, unchanged. After a '
+                  'full stop, add --cold-start.')
 
 
 class _Children(_Owner):
@@ -61,6 +66,37 @@ def _port():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         return sock.getsockname()[1]
+
+
+def server_reason(owner, config, *, limit=8):
+    """The server's own `nabedra-db: ...` refusal lines, with any token redacted.
+
+    Only lines the server marks as its messages are kept, the last `limit` of them.
+    """
+    data = bytes(owner._diagnostics[1])
+    try:
+        while len(data) < _DIAGNOSTIC_BYTES:
+            chunk = os.read(owner.child.stderr.fileno(), 65536)
+            if not chunk:
+                break
+            data += chunk
+    except (OSError, ValueError, AttributeError):
+        pass
+    secrets = [os.environ.get('NABEDRA_TOKEN', '')]
+    try:
+        secrets += [str(v) for v in read_json(config['auth_file'], secret=True).values()]
+    except Exception:
+        pass
+    lines = []
+    for line in data.decode('utf-8', 'replace').split('\n'):
+        line = line.removesuffix('\r')
+        if not line.startswith('nabedra-db: '):
+            continue
+        for secret in secrets:
+            if len(secret) >= 8:
+                line = line.replace(secret, '<redacted>')
+        lines.append(''.join(c for c in line if c.isprintable())[:2000])
+    return lines[-limit:]
 
 
 def supervise(binary, config, count, *, cold_start=False, cluster_name='Nabedra'):
@@ -122,9 +158,18 @@ def supervise(binary, config, count, *, cold_start=False, cluster_name='Nabedra'
                     status = 1
             finally:
                 owner.reap()
+                code = getattr(failure, 'code', None)
+                reason = (server_reason(owner, config) if code in ('incompatible_cluster', 'startup_failed')
+                          and not owner.signals else [])
                 owner.close()
         if owner.signals:
             return -owner.signals[0]
+        for line in reason:
+            print(line, file=sys.stderr, flush=True)
+        if code == 'incompatible_cluster':
+            raise IncompatibleCluster()
+        if code == 'startup_failed':
+            print(STARTUP_FAILED, file=sys.stderr, flush=True)
         if owner.worker_failure is not None:
             return owner.worker_failure
         if owner.child and owner.child.returncode:

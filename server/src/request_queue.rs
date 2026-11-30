@@ -327,16 +327,26 @@ fn initial_read_reservation(operation: &protocol::Operation) -> Option<usize> {
         protocol::Operation::Collect(payload) => {
             // Column count and row limit estimate the typical size. Variable
             // values can exceed this estimate and must obtain more capacity.
+            // An aggregate row has its group keys and aggregates as columns.
+            // A global aggregate returns at most one row; a grouped one
+            // returns up to `limit` groups (unknown without a limit).
+            let query = &payload.query;
+            let rows = match (&query.aggregates, &query.group_by) {
+                (Some(_), None) => Some(query.limit.map_or(1, |limit| limit.min(1))),
+                _ => query.limit,
+            };
             Some(
-                payload
-                    .query
-                    .limit
+                rows
                     .map_or(protocol::MAX_BODY_BYTES, |rows| {
-                        let columns = payload
-                            .query
-                            .select
-                            .as_ref()
-                            .map_or(UNPROJECTED_COLUMNS, |fields| fields.len() as u64);
+                        let columns = match &query.aggregates {
+                            Some(aggregates) => (aggregates.len()
+                                + query.group_by.as_ref().map_or(0, Vec::len))
+                                as u64,
+                            None => query
+                                .select
+                                .as_ref()
+                                .map_or(UNPROJECTED_COLUMNS, |fields| fields.len() as u64),
+                        };
                         (rows
                             .saturating_mul(columns)
                             .saturating_mul(ESTIMATED_CELL_BYTES)

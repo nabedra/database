@@ -765,7 +765,8 @@ def check_snapshot_overlap(binary):
             identity = str(uuid.uuid4())
             job = cluster.gate(identity)
             accepted = cluster.submit('query.collect', {'table_id': table, 'query': {
-                'select': None, 'filter': None, 'order_by': None, 'limit': None,
+                'select': None, 'filter': None, 'group_by': None, 'aggregates': None,
+                'order_by': None, 'limit': None,
             }}, identity)
             assert job.entered.wait(10)
 

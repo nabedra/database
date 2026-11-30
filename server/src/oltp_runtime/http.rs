@@ -876,7 +876,7 @@ mod tests {
                 serde_json::json!({
                     "request_id": request_id,
                     "error": {
-                        "code":"invalid", "outcome":"not_applied",
+                        "code":"validation_error", "outcome":"not_applied",
                         "message":"aggregates are only supported by the OLAP engine"
                     }
                 })

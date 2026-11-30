@@ -20,7 +20,6 @@ pub const MAX_PREDICATE_DEPTH: usize = 32;
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     ValidationError,
-    Invalid,
     UnsupportedOperation,
     Unauthorized,
     NotFound,
@@ -36,7 +35,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     pub fn status_code(self) -> u16 {
         match self {
-            Self::ValidationError | Self::Invalid | Self::UnsupportedOperation => 400,
+            Self::ValidationError | Self::UnsupportedOperation => 400,
             Self::Unauthorized => 401,
             Self::NotFound => 404,
             Self::Conflict => 409,
@@ -747,21 +746,12 @@ impl Query {
     /// Check the OLTP engine restriction on aggregate fields before other validation.
     pub fn validate_oltp(&self) -> Result<(), ProtocolError> {
         if self.is_aggregate() {
-            return Err(ProtocolError::new(
-                ErrorCode::Invalid,
-                "aggregates are only supported by the OLAP engine",
-                Outcome::NotApplied,
-            ));
+            return Err(invalid("aggregates are only supported by the OLAP engine"));
         }
         Ok(())
     }
 
     pub fn validate_structure(&self) -> Result<(), ProtocolError> {
-        self.validate_query_structure()
-            .map_err(|error| self.query_error(error))
-    }
-
-    fn validate_query_structure(&self) -> Result<(), ProtocolError> {
         if self.is_aggregate() {
             let aggregates = self
                 .aggregates
@@ -828,7 +818,6 @@ impl Query {
     pub fn validate(&self, schema: &Schema) -> Result<(), ProtocolError> {
         self.validate_structure()?;
         self.validate_query_columns(schema)
-            .map_err(|error| self.query_error(error))
     }
 
     fn validate_query_columns(&self, schema: &Schema) -> Result<(), ProtocolError> {
@@ -868,13 +857,6 @@ impl Query {
             filter.validate_at(Some(schema), 1)?;
         }
         Ok(())
-    }
-
-    fn query_error(&self, mut error: ProtocolError) -> ProtocolError {
-        if self.is_aggregate() && error.code == ErrorCode::ValidationError {
-            error.code = ErrorCode::Invalid;
-        }
-        error
     }
 }
 fn column_type(schema: &Schema, column: &str) -> Result<ColumnType, ProtocolError> {
