@@ -802,7 +802,7 @@ impl RequestQueue {
     pub(crate) fn accept_payload(&mut self, id: Uuid) -> Result<(), QueueError> {
         let record = &mut self
             .records
-            .get_mut(&id.into())
+            .get_mut(&RequestKey::from(id))
             .ok_or(QueueError::NotFound)?
             .record;
         if record.accepted {
