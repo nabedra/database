@@ -348,7 +348,12 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
     queries = (*A_QUERIES, *B_QUERIES) if args.query_group == "all" else B_QUERIES
     mix = (*A_QUERIES, *B_QUERIES) if args.mix == "a+b" else A_QUERIES
     selected = [name for name in args.engines if name != "nabedra-1gib" or rows == NABEDRA_MAX_ROWS]
+    conditional_supplement = "nabedra" in selected and "nabedra-1gib" in selected
+    if conditional_supplement:
+        selected.remove("nabedra-1gib")
     random.Random(args.seed + rows).shuffle(selected)
+    if conditional_supplement:
+        selected.append("nabedra-1gib")
     announce(f"preparing {rows:,} events")
     if s3 is not None or any(name not in S3_ENGINES for name in selected):
         generation_load = wait_for_load(args.load_limit)
@@ -368,7 +373,10 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
         checkpoint(results, output)
     else:
         dataset_info = {}
+    stock_ingest_failed = False
     for name in selected:
+        if name == "nabedra-1gib" and conditional_supplement and not stock_ingest_failed:
+            continue
         record = {"engine": name, "rows": rows, "status": "not run",
                   "order": len(results["runs"]) + 1, "ingest": None, "queries": {}, "concurrency": []}
         results["runs"].append(record)
@@ -439,6 +447,8 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                                 record["status"] = "error"
                             checkpoint(results, output)
         except Exception as error:
+            if name == "nabedra":
+                stock_ingest_failed = "ingest_load_before" in record and record["ingest"] is None
             record.update(status="error", error=error_label(error, env))
             announce(f"{rows:,} {name} {record['error']}")
         finally:
@@ -522,6 +532,7 @@ def run(args, root):
             "latency_only": args.latency_only, "nabedra_max_rows": NABEDRA_MAX_ROWS,
             "nabedra_max_table_bytes": NABEDRA_MAX_TABLE_BYTES, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
             "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
+            "nabedra_1gib_policy": "only after stock ingest fails when both profiles are selected",
             "object_store_topology": "local RustFS; standalone Nabedra serve with direct path-style S3",
             "http_proxy_configured": bool(getproxies().get("http")),
             "latency_boundary": "query construction to full materialization as Python tuples",

@@ -163,12 +163,38 @@ def plot_results(results, output_dir):
     return [path for path in paths if path is not None]
 
 
+def combine_results(inputs):
+    first, *others = inputs
+    settings = ("seed", "cpus", "mix", "warm_runs", "concurrent_clients",
+                "concurrency_seconds", "projection_rows")
+    runs = []
+    seen = set()
+    datasets = {}
+    for data in (first, *others):
+        if any(data["configuration"].get(key) != first["configuration"].get(key) for key in settings):
+            raise ValueError("chart inputs use different workload settings")
+        for dataset in data["datasets"]:
+            rows, digest = dataset["rows"], dataset["sha256"]
+            if datasets.setdefault(rows, digest) != digest:
+                raise ValueError(f"chart inputs use different fixtures at {rows:,} rows")
+        for run in data["runs"]:
+            key = (run["engine"], run["rows"])
+            if key in seen:
+                raise ValueError(f"chart inputs repeat engine and size: {key}")
+            seen.add(key)
+            runs.append(run)
+    return {**first, "runs": runs}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
+    parser.add_argument("--also", action="append", type=Path, default=[],
+                        help="include a result file from the same workload with other engine/size pairs")
     parser.add_argument("--output-dir", type=Path, help="defaults to the JSON file's directory")
     args = parser.parse_args()
-    results = json.loads(args.results.read_text(encoding="utf-8"))
+    inputs = [json.loads(path.read_text(encoding="utf-8")) for path in (args.results, *args.also)]
+    results = combine_results(inputs) if args.also else inputs[0]
     for path in plot_results(results, args.output_dir or args.results.parent):
         print(path)
 

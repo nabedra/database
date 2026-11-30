@@ -105,11 +105,12 @@ def render_report(results, artifact_prefix=""):
     runs = ordered_runs(results)
     threshold = results.get("configuration", {}).get("load_limit_1m_at_start")
     sizes = sorted({r["rows"] for r in runs} | {d["rows"] for d in results.get("datasets", [])})
+    revision = results.get("nabedra_sha")
     lines = [
         "# OLAP dashboard benchmark results", "",
         f"Started `{results.get('started_at') or 'unrecorded'}`. "
         f"Finished `{results.get('finished_at') or 'incomplete'}`.", "",
-        f"Nabedra source revision `{results.get('nabedra_sha') or 'unrecorded'}`. "
+        (f"Nabedra source revision `{revision}`. " if revision else "") +
         f"Run status **{cell(results.get('status', 'unrecorded'))}**.", "",
         f"[Machine-readable results]({artifact_prefix}results.json)", "",
         "## Hardware, versions and configuration", "",
