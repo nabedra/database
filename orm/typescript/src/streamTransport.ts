@@ -2,12 +2,12 @@ import type { IncomingMessage } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
-  LimitExceededError, NabedraError, OverloadedError, ProtocolError, StorageError,
+  LimitExceededError, OverloadedError, ProtocolError, StorageError,
   StreamAbandonedError, StreamExpiredError,
-  StreamUnsupportedError, TransportError, UnknownOutcomeError, ValidationError,
+  StreamUnsupportedError, TransportError, ValidationError,
 } from './errors.js'
 import {
-  encodeJson, errorMappings, hasFields, isJsonObject, parseJson, type JsonObject, type Transport,
+  encodeJson, errorMappings, hasFields, serverError, isJsonObject, parseJson, type JsonObject, type Transport,
 } from './transport.js'
 
 const requestBytes = 128 * 1024
@@ -193,7 +193,7 @@ function hasErrorEnvelope(contentType: string, raw: Buffer): boolean {
   }
 }
 
-function raiseResponseError(status: number, contentType: string, raw: Buffer, requestId?: string): never {
+export function raiseResponseError(status: number, contentType: string, raw: Buffer, requestId?: string): never {
   const malformed = (message: string) => new ProtocolError(message, { requestId, statusCode: status })
   if (status < 400 || status > 599 || contentType !== 'application/json') {
     throw malformed('Unexpected stream response status or content type')
@@ -217,13 +217,13 @@ function raiseResponseError(status: number, contentType: string, raw: Buffer, re
     throw malformed('Invalid stream error details')
   }
   const { code, message, outcome } = error
-  const { status: expectedStatus, type: ErrorType } = streamErrors.get(code) ?? { status: 500, type: NabedraError }
+  const expectedStatus = streamErrors.get(code)?.status ?? 500
   if (expectedStatus !== status || (code === 'outcome_unknown' && outcome !== 'unknown')) {
     throw malformed('Stream error code/status/outcome mismatch')
   }
   if ((code === 'stream_expired' || code === 'stream_abandoned') && outcome !== 'not_applied') {
     throw malformed('Invalid stream lease error outcome')
   }
-  const ErrorClass = outcome === 'unknown' ? UnknownOutcomeError : ErrorType
-  throw new ErrorClass(message, { code, outcome, requestId, statusCode: status })
+  // Streams only read, so an unknown outcome is a retryable TransportError.
+  throw serverError(code, message, outcome, { read: true, requestId, statusCode: status, types: streamErrors })
 }

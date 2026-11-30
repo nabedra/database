@@ -14,11 +14,11 @@ from urllib.parse import urlsplit
 import uuid
 
 from .client import (
-    _Transport, _ERROR_STATUS, _ERROR_TYPES, _unique_object,
+    _Transport, _ERROR_STATUS, _ERROR_TYPES, _server_error, _unique_object,
     _invalid_constant, _finite_float,
 )
 from .errors import (
-    LimitExceededError, NabedraError, ProtocolError, TransportError,
+    LimitExceededError, ProtocolError, TransportError,
     UnknownOutcomeError, ValidationError,
 )
 
@@ -286,7 +286,6 @@ class _ControlTransport(_Transport):
         if ((expected_status is not None and status != expected_status)
                 or (code == 'outcome_unknown' and outcome != 'unknown')):
             raise failure('Control error code/status/outcome mismatch')
-        error_type = UnknownOutcomeError if outcome == 'unknown' else _ERROR_TYPES.get(code, NabedraError)
         # Error messages are untrusted and may echo credentials or request data.
-        raise error_type('Control operation rejected', code=code, request_id=request_id,
-                         status_code=status, outcome=outcome)
+        raise _server_error(code, 'Control operation rejected', outcome, read=operation not in self._mutations,
+                            request_id=request_id, status_code=status)

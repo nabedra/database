@@ -32,7 +32,21 @@ in seconds.
 
 The client never retries a write. When it can't authenticate or validate a
 write's response, it throws `UnknownOutcomeError`, which carries the request
-identity so you can find out what happened. To track accepted work yourself,
+identity so you can find out what happened. Reads never throw
+`UnknownOutcomeError`: a read whose response is lost, or that the server could
+not finish (HTTP 503 with code `outcome_unknown`), throws `TransportError`. A
+read changes nothing, so you can retry it. With `readRetries` (0 to 10, default
+0) the client sends table discovery, `get`, `collect`, `count` and `explain`
+again after `TransportError`, `OverloadedError` or `StorageError`, each time
+as a new request with a new ID and after a random backoff. All attempts share
+one deadline, `timeout` seconds after the first one starts; then the last
+error is thrown. It never resends a write. `submit`, `receipt` and
+`RequestReceipt.poll`/`wait` make their own exchanges without these retries,
+and streams keep their own retries of the same stream request. A
+`not_applied` outcome on a failed receipt poll describes that observation
+only: poll or wait again with the same run and request ID to learn what
+happened to the original operation. `RequestReceipt.wait`'s timeout bounds the
+sleeps between polls and each poll's inactivity budget, not the total time. To track accepted work yourself,
 use `submit` and `receipt` with the run and request ID.
 
 ## Aggregates

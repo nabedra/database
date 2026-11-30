@@ -6,6 +6,7 @@ from http.client import HTTPException, IncompleteRead
 import json
 import math
 import os
+import random
 import re
 import ssl
 from typing import TYPE_CHECKING, Literal, TypeVar
@@ -51,6 +52,31 @@ _ERROR_TYPES = {
     'storage_unavailable': StorageError,
 }
 _T = TypeVar('_T')
+_MAX_READ_RETRIES = 10
+_RETRY_BASE = 0.1
+_RETRY_CAP = 2.0
+# Transient read failures that a fresh attempt can fix. Reads change nothing.
+_RETRYABLE_READ_ERRORS = (TransportError, OverloadedError, StorageError)
+
+
+def _server_error(code: str, message: str, outcome: str, *, read: bool, request_id: str | None,
+                  status_code: int | None, types: dict = _ERROR_TYPES) -> NabedraError:
+    """Build the exception for a valid server error envelope.
+
+    Only a mutation can have an unknown outcome. A read changes nothing, so a
+    read the server could not finish (503 outcome_unknown) is a TransportError:
+    the read did not complete and can be retried.
+    """
+    if outcome == 'unknown':
+        if not read:
+            return UnknownOutcomeError(message, code=code, outcome=outcome,
+                                       request_id=request_id, status_code=status_code)
+        outcome = 'not_applied'
+        if code == 'outcome_unknown':
+            return TransportError(f'Read did not complete; it changed nothing, so retry it ({message})',
+                                  code=code, outcome=outcome, request_id=request_id, status_code=status_code)
+    return types.get(code, NabedraError)(message, code=code, outcome=outcome,
+                                         request_id=request_id, status_code=status_code)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -91,7 +117,7 @@ class _Transport:
     """
 
     def __init__(self, api_url: str, token: str | None, *, timeout: float = 30.0,
-                 ca_file: str | None = None, database: str | None = None) -> None:
+                 ca_file: str | None = None, database: str | None = None, read_retries: int = 0) -> None:
         try:
             if (not isinstance(api_url, str) or not api_url
                     or any(ord(c) <= 32 or ord(c) >= 127 for c in api_url)
@@ -125,6 +151,9 @@ class _Transport:
             raise ValidationError('Could not load TLS trust configuration') from None
         if database is not None and (not isinstance(database, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', database) is None):
             raise ValidationError('Invalid database selector')
+        if type(read_retries) is not int or not 0 <= read_retries <= _MAX_READ_RETRIES:
+            raise ValidationError(f'read_retries must be an integer from 0 to {_MAX_READ_RETRIES}')
+        self._read_retries = read_retries
         self._database_headers = {'X-Nabedra-Database': database} if database is not None else {}
         self._url = urlunsplit((url.scheme, url.netloc, url.path.rstrip('/') + '/v1/operations', '', ''))
         self._token = token
@@ -148,6 +177,34 @@ class _Transport:
     def request(self, operation: str, payload: dict, *,
                 decode: Callable[[object], _T] | None = None) -> _T | object:
         """POST one v0 operation and return data, or the exact decode(data) result.
+
+        With read_retries, a read that fails with TransportError,
+        OverloadedError or StorageError is sent again with a new request ID,
+        after a jittered exponential backoff. All attempts share one deadline,
+        the transport timeout from the first attempt: each attempt's socket
+        timeout is the time left, and once the deadline passes the last error
+        is raised. Mutations are never resent.
+        """
+        if operation in _MUTATIONS or not self._read_retries:
+            return self._request_once(operation, payload, decode=decode)
+        deadline = time.monotonic() + self._timeout
+        for attempt in range(self._read_retries + 1):
+            try:
+                return self._request_once(operation, payload, decode=decode,
+                                          timeout=max(deadline - time.monotonic(), 0.001))
+            except _RETRYABLE_READ_ERRORS:
+                delay = random.uniform(0, min(_RETRY_CAP, _RETRY_BASE * 2 ** attempt))
+                if attempt == self._read_retries or time.monotonic() + delay >= deadline:
+                    raise
+                time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    raise
+        raise AssertionError('A read makes at least one attempt')
+
+    def _request_once(self, operation: str, payload: dict, *,
+                      decode: Callable[[object], _T] | None = None,
+                      timeout: float | None = None) -> _T | object:
+        """POST one v0 operation once and return data, or the exact decode(data) result.
 
         Decoders must validate server data and raise ValidationError,
         LimitExceededError or ProtocolError for invalid results. Those failures
@@ -185,7 +242,7 @@ class _Transport:
 
         try:
             try:
-                response = self._opener.open(request, timeout=self._timeout)
+                response = self._opener.open(request, timeout=self._timeout if timeout is None else timeout)
             except HTTPError as error:
                 # HTTPError is also a response stream and must always be closed.
                 response = error
@@ -247,9 +304,8 @@ class _Transport:
         code, outcome = error['code'], error['outcome']
         if _ERROR_STATUS.get(code, 500) != status or (code == 'outcome_unknown' and outcome != 'unknown'):
             raise failure('Error code/status/outcome mismatch')
-        error_type = UnknownOutcomeError if outcome == 'unknown' else _ERROR_TYPES.get(code, NabedraError)
-        raise error_type(error['message'], code=code, request_id=request_id,
-                         status_code=status, outcome=outcome)
+        raise _server_error(code, error['message'], outcome, read=not mutation,
+                            request_id=request_id, status_code=status)
 
     def _receipt_exchange(self, method: str, suffix: str, body: bytes | None,
                           request_id: str, *, mutation: bool, timeout: float | None = None) -> tuple[int, dict]:
@@ -303,9 +359,8 @@ class _Transport:
                 or _ERROR_STATUS.get(error['code'], 500) != status
                 or error['code'] == 'outcome_unknown' and error['outcome'] != 'unknown'):
             raise failure('Invalid receipt error details')
-        kind = UnknownOutcomeError if error['outcome'] == 'unknown' else _ERROR_TYPES.get(error['code'], NabedraError)
-        raise kind(error['message'], code=error['code'], outcome=error['outcome'],
-                   request_id=request_id, status_code=status)
+        raise _server_error(error['code'], error['message'], error['outcome'], read=not mutation,
+                            request_id=request_id, status_code=status)
 
     def submit(self, operation: str, payload: dict, *, request_id: str | None = None) -> RequestReceipt:
         if not isinstance(operation, str) or operation not in _READS | _MUTATIONS:
@@ -417,7 +472,13 @@ class Database:
     def __init__(self, url: str | None = None, token: str | None = None, *,
                  mode: Literal['olap', 'oltp'] = 'oltp', timeout: float = 30.0,
                  ca_file: str | None = None, database: str | None = None,
-                 api_url: str | None = None) -> None:
+                 api_url: str | None = None, read_retries: int = 0) -> None:
+        """read_retries (0 to 10, default 0) sends table discovery, get,
+        collect, count and explain again, as new requests, after TransportError,
+        OverloadedError or StorageError, with jittered backoff. All attempts
+        share one deadline, timeout seconds after the first one starts. Writes,
+        submit, receipt polls and streams are never retried by this option.
+        """
         if not isinstance(mode, str) or mode not in ('olap', 'oltp'):
             raise ValidationError('Mode must be olap or oltp')
         if api_url is not None:
@@ -426,7 +487,8 @@ class Database:
             url = api_url
         if token is None:
             token = os.environ.get('NABEDRA_TOKEN')
-        self._transport = _Transport(url, token, timeout=timeout, ca_file=ca_file, database=database)
+        self._transport = _Transport(url, token, timeout=timeout, ca_file=ca_file, database=database,
+                                     read_retries=read_retries)
         self._mode = mode
 
     @property

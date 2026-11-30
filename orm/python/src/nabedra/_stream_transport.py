@@ -7,12 +7,12 @@ import time
 from typing import Never
 from urllib.parse import urlsplit
 
-from .client import _ERROR_STATUS, _ERROR_TYPES, _Transport
+from .client import _ERROR_STATUS, _ERROR_TYPES, _Transport, _server_error
 from .client import _finite_float, _invalid_constant, _unique_object
 from .errors import (
-    LimitExceededError, NabedraError, OverloadedError, ProtocolError,
+    LimitExceededError, OverloadedError, ProtocolError,
     StorageError, StreamAbandonedError, StreamExpiredError, StreamUnsupportedError,
-    TransportError, UnknownOutcomeError, ValidationError,
+    TransportError, ValidationError,
 )
 
 _REQUEST_BYTES = 128 * 1024
@@ -238,6 +238,6 @@ def _raise_response_error(status: int, content_type: str, raw: bytes, request_id
         raise malformed('Stream error code/status/outcome mismatch')
     if code in ('stream_expired', 'stream_abandoned') and outcome != 'not_applied':
         raise malformed('Invalid stream lease error outcome')
-    kind = UnknownOutcomeError if outcome == 'unknown' else _STREAM_ERRORS.get(code, NabedraError)
-    raise kind(error['message'], code=code, outcome=outcome,
-               request_id=request_id, status_code=status)
+    # Streams only read, so an unknown outcome is a retryable TransportError.
+    raise _server_error(code, error['message'], outcome, read=True, request_id=request_id,
+                        status_code=status, types=_STREAM_ERRORS)

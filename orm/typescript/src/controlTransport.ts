@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { LimitExceededError, NabedraError, ProtocolError, TransportError, UnknownOutcomeError, ValidationError } from "./errors.js"
-import { encodeJson, errorMappings, exchangeMayHaveSent, hasFields, integerNumberToken, isJsonObject, parseJson, Transport,
+import { encodeJson, errorMappings, exchangeMayHaveSent, hasFields, integerNumberToken, isJsonObject, parseJson, serverError, Transport,
   type HttpResponse, type JsonObject } from "./transport.js"
 
 const maxBody = 1024 * 1024
@@ -88,7 +88,6 @@ export class ControlTransport {
     if ((known && status !== known.status) || (code === "outcome_unknown" && outcome !== "unknown")) {
       throw failure("Control error code/status/outcome mismatch")
     }
-    const type = outcome === "unknown" ? UnknownOutcomeError : known?.type ?? NabedraError
-    throw new type("Control operation rejected", { code, outcome, requestId, statusCode: status })
+    throw serverError(code, "Control operation rejected", outcome, { read: !mutation, requestId, statusCode: status })
   }
 }

@@ -75,7 +75,7 @@ tables = db.tables()  # handles sorted by name
 deleted = users.delete("bob")  # True; a second delete returns False
 ```
 
-`Database(url, token=None, *, mode="oltp", timeout=30.0, ca_file=None, database=None)` validates configuration
+`Database(url, token=None, *, mode="oltp", timeout=30.0, ca_file=None, database=None, read_retries=0)` validates configuration
 without sending a request. Supply an absolute HTTP or HTTPS base URL without
 embedded credentials, query or fragment. The client appends `/v1/operations` to
 its base path. If omitted, `token` comes from `NABEDRA_TOKEN`. Construction is
@@ -90,6 +90,19 @@ the same server API and execution engine. `DB` remains a convenience alias for
 An optional `database` selector accompanies operations and receipt polling.
 The application gateway treats it as untrusted input and authorizes access;
 the selector itself grants no storage permissions.
+
+`read_retries` (0 to 10, default 0) lets the client send a failed read again.
+It covers the ordinary read requests: table discovery (`db.table()`,
+`db.tables()`), `get`, and a query's `collect`, `count` and `explain`. It
+retries them only after `TransportError`, `OverloadedError` or `StorageError`.
+Each retry is a new request with a new request ID, after a random backoff that
+doubles up to 2 seconds. All attempts share one deadline, `timeout` seconds
+after the first one starts: each attempt's socket timeout is the time left,
+and when the deadline passes the client raises the last error. Writes are
+never sent twice. `submit()`, `receipt()`, `poll()` and `wait()` make their
+own exchanges without these retries, and streams keep their own retries,
+which resend the same stream request. With the default of 0, every failure
+reaches your code.
 
 HTTPS verifies certificates and hostnames using the system trust roots. For a
 private CA, supply an additional PEM CA file:
@@ -361,17 +374,20 @@ All client errors below derive from `NabedraError`, exported by `nabedra`.
 | `LimitExceededError` | Local input or a valid server error exceeds a limit. |
 | `OverloadedError` | Server cannot accept more work. |
 | `StorageError` | Server storage failed with outcome `not_applied`. |
-| `TransportError` | Read-side network failure. |
+| `TransportError` | A read did not complete: its response was lost, the server could not finish it (HTTP 503 with code `outcome_unknown`), or a receipt wait timed out. A read changes nothing, so retry it. |
 | `ProtocolError` | Malformed or invalid read response, including an oversized response. |
-| `UnknownOutcomeError` | Mutation may have committed despite an unknown server outcome or a lost/invalid response. |
+| `UnknownOutcomeError` | A mutation may have committed despite an unknown server outcome or a lost/invalid response. Raised only for mutations. |
 | `NabedraError` | Other valid server error. |
 
 Errors expose `code`, `request_id`, `status_code` and `outcome`. Local errors may
 have no request ID or HTTP status. Server errors preserve their diagnostics;
 `outcome` can be `"not_applied"` or `"unknown"`, while some local/read failures
-have `None`. A request UUID identifies one logical queued operation. Submitting the same UUID
+have `None`. Only a mutation reports `"unknown"`: a read, a receipt poll or a
+stream that the server could not finish raises `TransportError` with code
+`outcome_unknown` and outcome `"not_applied"`, because reading changes nothing. A request UUID identifies one logical queued operation. Submitting the same UUID
 and exact body attaches to that request; a different body conflicts. The client
-does not automatically resubmit operations.
+does not automatically resubmit operations; with `read_retries`, it sends a
+failed read again as a new request, and never a write.
 
 After `UnknownOutcomeError`, keep the original identity. A request can still
 commit after its response disappears. Use its receipt or durable mutation
@@ -403,8 +419,16 @@ receipt = client.receipt(receipt.run_id, receipt.request_id)
 
 `RequestReceipt` has `request_id`, `run_id`, `state`, `result`, `error`, and the
 `terminal` property. `poll()` returns a fresh receipt. `wait()` polls until a
-terminal state or its deadline. A wait timeout releases the client transport and
-does not cancel accepted work. To retry an uncertain submission, preserve the
+terminal state or until `timeout` seconds have passed, then raises
+`TransportError`. The timeout bounds the sleeps between polls and is each
+poll's socket inactivity budget, not the total time: a poll whose response
+keeps arriving can finish after the timeout, and `wait()` then returns that
+receipt. A failed poll (`TransportError`, `OverloadedError`, `StorageError`)
+ends the wait early. Neither cancels the accepted work. A `not_applied`
+outcome on a polling error describes that observation only; it says nothing
+about the original operation. To learn what happened to a mutation, poll or
+wait again with the same run and request ID. A terminal receipt's `error` is
+returned as the server reported it. To retry an uncertain submission, preserve the
 original UUID and operation payload and pass `request_id=` to `submit()`.
 
 Receipt states are `queued`, `running`, `committing`, `reconciling`, `succeeded`,

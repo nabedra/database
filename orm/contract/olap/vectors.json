@@ -259,6 +259,34 @@
       }
     },
     {
+      "name": "a read the server could not finish is a retryable transport error",
+      "operation": "count",
+      "response": {
+        "status": 503,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"outcome_unknown\",\"message\":\"result unavailable\",\"outcome\":\"unknown\"}}"
+      },
+      "error": {
+        "type": "TransportError",
+        "status_code": 503,
+        "code": "outcome_unknown",
+        "outcome": "not_applied"
+      }
+    },
+    {
+      "name": "a collect the server could not finish is a retryable transport error",
+      "operation": "collect",
+      "response": {
+        "status": 503,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"outcome_unknown\",\"message\":\"result unavailable\",\"outcome\":\"unknown\"}}"
+      },
+      "error": {
+        "type": "TransportError",
+        "status_code": 503,
+        "code": "outcome_unknown",
+        "outcome": "not_applied"
+      }
+    },
+    {
       "name": "duplicate JSON fields",
       "operation": "count",
       "response": {
