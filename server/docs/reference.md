@@ -294,13 +294,20 @@ native starts, plain or `--cold-start`. The error states the recovery:
   not to delete the prefix. If that database is yours, delete only
   `cluster/bootstrap.json` and keep opening it with `nabedra-db serve`.
   Otherwise use a new prefix for the cluster.
+- If the record is unreadable, or the server cannot read the prefix, it does
+  not advise deleting anything. Read failures are retried until the startup
+  deadline and then end with `storage_unavailable` and "could not verify what
+  this storage prefix holds, so do not delete anything in it".
 
 An established cluster (catalog and control root) starts only with its own
 config and auth files. Another cluster ID, or the same ID with changed
 credentials, is refused with `incompatible_cluster` and nothing is written.
 A catalog without `cluster/control.json` or a bootstrap record is a standalone
 database and is never adopted. `nabedra-db serve` likewise refuses any prefix
-that holds `cluster/control.json` or `cluster/bootstrap.json`.
+that holds `cluster/control.json` or `cluster/bootstrap.json`. It checks
+them after reading the catalog and writes the catalog only if it is unchanged
+since that read. Still, never run a first setup and a `--cold-start` against
+the same prefix at the same time.
 
 `POST /v1/operations` requires `Authorization: Bearer <token>` and
 `Content-Type: application/json`. This lists table descriptors sorted by name:
