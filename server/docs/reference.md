@@ -240,7 +240,8 @@ sample from the last five seconds found the following:
   probe addressed to its registered incarnation.
 
 It answers `503` otherwise, for example while a cold start waits for its first
-worker. With no ready workers it stays ready for administration.
+worker. With no ready workers it stays ready for administration in the API
+process that holds the controller lease.
 
 A supervised API started without `--cold-start` joins the run of live workers.
 When no worker of the previous run proves it is alive within three seconds
@@ -248,7 +249,10 @@ When no worker of the previous run proves it is alive within three seconds
 `startup_failed` and writes nothing. Start it again with `--cold-start` only
 once every worker and API process of the previous run has stopped. A worker of
 the previous run that is still alive during a cold start can keep readiness
-at `200` while requests fail.
+at `200` while requests fail. A plain restart is accepted when no worker of
+the previous run ever became ready, for example after a stop right after the
+first launch. It serves once the stopped API's controller lease expires (about
+15 seconds), and readiness answers `503` until then.
 
 A new cluster is created in three conditional steps: `cluster/bootstrap.json`
 (the cluster ID and the catalog fence it proposes), `catalog.json`, then

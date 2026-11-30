@@ -1506,7 +1506,10 @@ impl Api {
                 )
                 .await
                 .then_some(()),
-                Err(_) => Some(()),
+                // No coordinator to probe. Ready for administration only in the
+                // process that holds the controller lease: a lease left by a
+                // stopped API is not a live controller.
+                Err(_) => (root.controller.owner_id == Some(self.process)).then_some(()),
             }
         };
         time::timeout_at(end, check).await.ok().flatten().is_some()
