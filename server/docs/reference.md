@@ -281,23 +281,20 @@ first launch. It serves once the stopped API's controller lease expires (about
 
 A new cluster is created in three conditional steps: `cluster/bootstrap.json`
 (the cluster ID and the catalog fence it proposes), `catalog.json`, then
-`cluster/control.json`. If the first setup is interrupted before the control
-root is written, every later start refuses the prefix with
-`incompatible_cluster` and writes nothing. This applies to supervised and
-native starts, plain or `--cold-start`. The error states the recovery:
+`cluster/control.json`. If the first setup does not complete, or another
+server is setting up the same prefix, every other start refuses the prefix.
+This applies to supervised and native starts, plain or `--cold-start`. The
+refusal is `incompatible_cluster`, writes nothing, and says:
 
-- When the prefix holds only the bootstrap record, or the record and the empty
-  catalog the same setup created, it holds no customer data. Delete every object
-  under the prefix and run `nabedra database init` again, or use a new, empty
-  prefix.
-- When another server created a catalog there in the meantime, the error says
-  not to delete the prefix. If that database is yours, delete only
-  `cluster/bootstrap.json` and keep opening it with `nabedra-db serve`.
-  Otherwise use a new prefix for the cluster.
-- If the record is unreadable, or the server cannot read the prefix, it does
-  not advise deleting anything. Read failures are retried until the startup
-  deadline and then end with `storage_unavailable` and "could not verify what
-  this storage prefix holds, so do not delete anything in it".
+> The first setup of this storage prefix did not complete, or another server is
+> setting it up right now. Nothing was changed. If you are setting up a new
+> database, run `nabedra database init` with a new, empty prefix. If a server is
+> already running on this prefix, use its saved configuration.
+
+The server never advises removing objects from a prefix. If it cannot read the
+prefix, it retries until the startup deadline and then exits with
+`storage_unavailable` ("could not read this storage prefix, so nothing was
+changed").
 
 An established cluster (catalog and control root) starts only with its own
 config and auth files. Another cluster ID, or the same ID with changed

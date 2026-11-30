@@ -627,30 +627,97 @@ async fn every_interrupted_first_setup_is_refused_and_only_the_last_cut_starts()
 }
 
 #[test]
-fn interrupted_setup_recovery_says_delete_only_when_no_data_can_exist() {
-    let record: Bootstrap =
-        serde_json::from_value(json!({"version":1,"cluster_id":ids::uuid_v4(),"fence":fence()}))
-            .unwrap();
-    let present = Marker::Present(record);
-    let safe = interrupted_setup(&present, None);
-    assert!(safe.contains("Delete every object"), "{safe}");
-    let ours = crate::storage::ClusterCatalog::empty(record.fence, None).unwrap();
-    assert_eq!(interrupted_setup(&present, Some(&ours)), safe);
-    // Another server's catalog (another fence), or ours with a table in it.
-    let native = crate::storage::ClusterCatalog::empty(fence(), None).unwrap();
-    let foreign = interrupted_setup(&present, Some(&native));
-    assert!(foreign.contains("Do not delete"), "{foreign}");
-    let mut used = ours.clone();
-    used.tables.insert(
-        "items".into(),
-        serde_json::from_value(json!({"id":ids::uuid_v4(),"schema":{"id":"int64"},"key":"id","format":"parquet","data":{"layout":"partitioned","files":[]},"row_count":1})).unwrap(),
-    );
-    assert_eq!(interrupted_setup(&present, Some(&used)), foreign);
-    // An unreadable record proves nothing about the prefix.
-    for catalog in [None, Some(&ours), Some(&native)] {
-        let message = interrupted_setup(&Marker::Unreadable, catalog);
-        assert!(message.contains("Do not delete"), "{message}");
-        assert!(!message.contains("Delete every object"), "{message}");
+fn refusal_messages_never_advise_deleting_or_removing_anything() {
+    for message in [INCOMPLETE_SETUP, UNVERIFIED] {
+        let lower = message.to_lowercase();
+        for word in ["delete", "remove", "rm ", "erase", "wipe", "clear"] {
+            assert!(!lower.contains(word), "{word}: {message}");
+        }
+        assert!(lower.contains("nothing was changed"), "{message}");
+    }
+    assert!(INCOMPLETE_SETUP.contains("new, empty prefix"));
+    assert!(INCOMPLETE_SETUP.contains("saved configuration"));
+}
+
+type Objects = std::collections::BTreeMap<String, (Vec<u8>, String)>;
+/// Startup A reads the catalog and the control root as absent; setup B then
+/// completes on the same prefix before A reads the bootstrap record.
+struct Interleave {
+    fake: Fake,
+    completed_by_b: std::sync::Mutex<Option<Objects>>,
+}
+impl crate::storage::ObjectStore for Interleave {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> Result<crate::storage::Download, crate::storage::StorageError> {
+        if key.ends_with("cluster/bootstrap.json")
+            && let Some(objects) = self.completed_by_b.lock().unwrap().take()
+        {
+            self.fake.state.lock().unwrap().objects.extend(objects);
+        }
+        self.fake.get(key).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: crate::storage::WriteCondition<'_>,
+    ) -> Result<String, crate::storage::StorageError> {
+        self.fake.put(key, bytes, condition).await
+    }
+}
+
+#[tokio::test]
+async fn a_setup_completed_during_another_start_gets_a_non_destructive_refusal() {
+    let b = Fixture::new();
+    let completed = store(None);
+    attach(&completed, &b, &b.input(), fence()).await.unwrap();
+    let objects_of_b = objects(&completed);
+    for a_input in [b.input(), {
+        let mut other = b.input();
+        other["cluster_id"] = ids::uuid_v4().to_string().into();
+        other
+    }] {
+        let s = Storage::new(
+            Interleave {
+                fake: Fake::default(),
+                completed_by_b: std::sync::Mutex::new(Some(objects_of_b.clone())),
+            },
+            Namespace::new("test").unwrap(),
+        );
+        let local = b.ready(&a_input);
+        let initial = candidate(&local, false);
+        let refusal = attach_storage(
+            &s,
+            &initial,
+            fence(),
+            deadline(),
+            local,
+            "Fleet_1",
+            Provisioning::External,
+        )
+        .await
+        .unwrap_err();
+        // Refused with the non-destructive message and the same code; A wrote nothing.
+        assert_eq!(refusal, StartupError::IncompatibleCluster);
+        assert_eq!(s.backend().fake.state.lock().unwrap().puts, 0);
+        assert_eq!(s.backend().fake.state.lock().unwrap().objects, objects_of_b);
+        // B's cluster is untouched and keeps attaching.
+        let local = b.ready(&b.input());
+        let initial = candidate(&local, false);
+        let (_, created) = attach_storage(
+            &s,
+            &initial,
+            fence(),
+            deadline(),
+            local,
+            "Fleet_1",
+            Provisioning::External,
+        )
+        .await
+        .unwrap();
+        assert!(!created);
     }
 }
 
@@ -713,11 +780,10 @@ async fn an_unreadable_marker_never_blocks_an_established_cluster() {
 }
 
 #[tokio::test]
-async fn a_lost_catalog_race_without_a_readable_winner_is_storage_unavailable() {
+async fn a_lost_catalog_race_is_refused_without_writes() {
     let f = Fixture::new();
     let s = store(None);
-    // Our catalog Create conflicts, but no catalog can be read back: the state
-    // is unproven, so the start fails as transient and advises nothing.
+    // Our catalog Create conflicts: refused, nothing written after the record.
     s.backend().state.lock().unwrap().put_faults.insert(
         "test/catalog.json".into(),
         (crate::storage::StorageError::Conflict, false),
@@ -734,7 +800,7 @@ async fn a_lost_catalog_race_without_a_readable_winner_is_storage_unavailable() 
         Provisioning::External,
     )
     .await;
-    assert_eq!(result.unwrap_err(), StartupError::StorageUnavailable);
+    assert_eq!(result.unwrap_err(), StartupError::IncompatibleCluster);
     assert_eq!(
         s.load_control(deadline()).await.unwrap_err(),
         crate::storage::StorageError::NotFound
@@ -795,7 +861,7 @@ async fn native_serve_refuses_supervised_and_interrupted_prefixes() {
         if cut == KEY {
             assert!(message.contains("supervised cluster"), "{message}");
         } else {
-            assert!(message.contains("Delete every object"), "{message}");
+            assert_eq!(message, INCOMPLETE_SETUP);
         }
     }
 }

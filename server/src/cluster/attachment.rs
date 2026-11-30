@@ -102,10 +102,16 @@ pub(crate) struct Bootstrap {
 }
 const MAX_BOOTSTRAP_BYTES: usize = 4096;
 
-/// Said whenever the server could not prove what the prefix holds.
-const UNVERIFIED: &str = "could not verify what this storage prefix holds, so do not delete \
-     anything in it. Check that storage is reachable and the credentials allow reads, then \
-     retry; if it keeps failing, contact support";
+/// Said when storage could not be read within the startup deadline.
+pub(crate) const UNVERIFIED: &str = "could not read this storage prefix, so nothing was \
+     changed. Check that storage is reachable and the credentials allow reads, then retry; \
+     if it keeps failing, contact support";
+/// Said for any prefix whose first setup is not complete. It never advises
+/// removing anything: a setup may be in progress or have just completed.
+pub(crate) const INCOMPLETE_SETUP: &str = "the first setup of this storage prefix did not \
+     complete, or another server is setting it up right now. Nothing was changed. If you \
+     are setting up a new database, run `nabedra database init` with a new, empty prefix. \
+     If a server is already running on this prefix, use its saved configuration";
 
 fn optional<T>(result: Result<T, StorageError>) -> Result<Option<T>, StartupError> {
     match result {
@@ -116,7 +122,7 @@ fn optional<T>(result: Result<T, StorageError>) -> Result<Option<T>, StartupErro
 }
 /// One read that only definite answers end: a value, definite absence, or an
 /// invalid object. Transient failures retry until `deadline`, then fail as
-/// `storage_unavailable` with advice never to delete anything.
+/// `storage_unavailable`, changing nothing and advising nothing about the prefix.
 async fn settled<T, F, Fut>(
     deadline: tokio::time::Instant,
     mut read: F,
@@ -173,39 +179,6 @@ async fn load_bootstrap<B: ObjectStore>(
     })
 }
 
-/// The refusal for an interrupted first setup. It tells the user to delete the
-/// prefix only when this check positively read both objects that could hold
-/// data and proved there is none: a readable record of this setup, and either
-/// definitely no catalog or the empty catalog with the recorded fence. A
-/// catalog with another fence or with tables belongs to another server,
-/// possibly a live standalone database. Anything unreadable is unverified.
-pub(crate) fn interrupted_setup(
-    marker: &Marker,
-    catalog: Option<&crate::storage::ClusterCatalog>,
-) -> &'static str {
-    match marker {
-        Marker::Present(record)
-            if catalog.is_none_or(|c| c.fence == Some(record.fence) && c.tables.is_empty()) =>
-        {
-            "the first setup of this storage prefix was interrupted before it finished, \
-             and the prefix holds no customer data yet. Delete every object under this \
-             storage prefix, then run `nabedra database init` again (or use a new, empty \
-             prefix)"
-        }
-        Marker::Present(_) => {
-            "the first setup of this storage prefix was interrupted, and another server \
-             has since created a database there. Do not delete the prefix. If that \
-             database is yours, delete only cluster/bootstrap.json and keep opening it \
-             with `nabedra-db serve`; otherwise use a new, empty prefix for the cluster"
-        }
-        _ => {
-            "cluster/bootstrap.json in this storage prefix is not readable, so what the \
-             prefix holds could not be verified. Do not delete anything in it; use a new, \
-             empty prefix, or contact support"
-        }
-    }
-}
-
 /// For native `serve`: the refusal when the prefix belongs to a supervised
 /// cluster, complete or interrupted. Read-only; the control root is checked by
 /// existence only. Any read failure is an error, never a verdict.
@@ -223,29 +196,11 @@ pub(crate) async fn supervised_prefix<B: ObjectStore>(
         Err(StorageError::NotFound) => {}
         Err(error) => return Err(error),
     }
-    let marker = match storage
-        .read(&ObjectKey::bootstrap(), MAX_BOOTSTRAP_BYTES)
-        .await
-    {
-        Ok(object) => match serde_json::from_slice::<Bootstrap>(&object.bytes) {
-            Ok(record) if record.version == 1 && record.fence.validate().is_ok() => {
-                Marker::Present(record)
-            }
-            _ => Marker::Unreadable,
-        },
-        Err(StorageError::NotFound) => return Ok(None),
-        Err(StorageError::LimitExceeded) => Marker::Unreadable,
-        Err(error) => return Err(error),
-    };
-    let catalog = match storage.load_cluster_catalog().await {
-        Ok(loaded) => Some(loaded),
-        Err(StorageError::NotFound) => None,
-        Err(error) => return Err(error),
-    };
-    Ok(Some(interrupted_setup(
-        &marker,
-        catalog.as_ref().map(|c| c.catalog()),
-    )))
+    match storage.read(&ObjectKey::bootstrap(), 0).await {
+        Ok(_) | Err(StorageError::LimitExceeded) => Ok(Some(INCOMPLETE_SETUP)),
+        Err(StorageError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Startup over a storage prefix, bounded by `deadline`. The roots are read
@@ -351,10 +306,7 @@ async fn attach_inner<B: ObjectStore>(
                 )
                 .await
             }
-            marker => Err(refused(interrupted_setup(
-                &marker,
-                catalog.as_ref().map(|c| c.catalog()),
-            ))),
+            Marker::Present(_) | Marker::Unreadable => Err(refused(INCOMPLETE_SETUP)),
         },
     }
 }
@@ -386,11 +338,7 @@ async fn create<B: ObjectStore>(
         // A lost reply is settled by a read; only our exact record continues.
         Err(StorageError::Conflict | StorageError::Ambiguous) => {
             if load_bootstrap(storage, deadline).await? != Marker::Present(mine) {
-                return Err(refused(
-                    "another server started a first setup of this storage prefix at the \
-                     same time. Do not delete anything; stop the other setup and use an \
-                     empty prefix",
-                ));
+                return Err(refused(INCOMPLETE_SETUP));
             }
         }
         Err(error) => return Err(control_result(Err(error)).unwrap_err()),
@@ -407,18 +355,8 @@ async fn create<B: ObjectStore>(
         .as_ref()
         .is_none_or(|c| c.catalog().fence != Some(fence))
     {
-        // Another server created a catalog first. Advise only from a catalog
-        // read in this check; an unreadable or vanished one proves nothing.
-        return match settled(deadline, || storage.load_cluster_catalog()).await? {
-            Some(current) => Err(refused(interrupted_setup(
-                &Marker::Present(mine),
-                Some(current.catalog()),
-            ))),
-            None => {
-                eprintln!("nabedra-db: {UNVERIFIED}");
-                Err(StartupError::StorageUnavailable)
-            }
-        };
+        // Another server created a catalog first: refuse, change nothing.
+        return Err(refused(INCOMPLETE_SETUP));
     }
     let loaded = control_result(storage.initialize_control(initial, deadline).await)?;
     Ok((
