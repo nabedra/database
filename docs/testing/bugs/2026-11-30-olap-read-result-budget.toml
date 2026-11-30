@@ -1,0 +1,14 @@
+id = "RELEASE-DR2-read-result-budget"
+title = "An accepted OLAP read loses a successful result when the retained-result budget fills"
+class = "resource-release-order"
+module = "scheduler"
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["M02", "Q01", "Q02", "Q06", "U01"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/node/queue_runtime.rs q02_default_result_cap_never_drops_an_accepted_read"
+seed = "unknown"
+why_not_caught = "Queue saturation fixtures filled pending-request and queue-payload limits but did not finish overlapping reads beyond the default receipt byte budget."
+invariant_added = "Both OLAP runtimes reserve a receipt slot at admission. A success holds its actual bytes on every ready copy through the receipt TTL. A read whose response cannot fit settles with a definite retryable overload."
+fix_commits = ["855c02b6de521d7bddf4ef9c1d64f2b31e04739c", "697441e59092005e3d2fe6eea0fae12bfee7f56e"]
+revert_patch_ok = true

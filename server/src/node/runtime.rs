@@ -793,7 +793,9 @@ async fn worker_process(path: PathBuf, cpu_pool: WorkerPool) -> Result<()> {
         receiver.lock().unwrap().complete_initialization(process_ready,configured).map_err(|_|invalid())?;
         let tls=crate::runtime::retained_tls(ready.prepared.tls.as_ref())?;
         let worker=Arc::new(Worker{#[cfg(test)] test_job_barrier:Mutex::new(None),#[cfg(test)] test_terminal_replication_barrier:Mutex::new(None),ready,storage,registry,cpu:partition_pool.clone(),control_cpu:cpu_pool.clone(),control_budget,progress_budget,coordination_slots,signer,client,initialization,owners:owners.clone(),receiver,pin,process:Arc::new(process),operations:Executor::new(coordination_slots,0)?,partitions:Executor::new(partition_slots,0)?,controls:Executor::new(8,0)?,sending:Executor::new(partition_slots,0)?,operation_transport:Arc::new(Semaphore::new(coordination_slots)),partition_transport:Arc::new(Semaphore::new(partition_slots)),control_transport:Arc::new(Semaphore::new(8)),accepting:AtomicBool::new(true),queue:super::queue_runtime::QueueRuntime::new(),remote_scheduler:super::coordinator::RemoteScheduler::new()});
-        worker.initialize_queue().await?;
+        worker.initialize_queue().await.inspect_err(|error| {
+            eprintln!("nabedra-db: worker queue initialization failed: {error}");
+        })?;
         let root=worker.root().await?;
         let node=root.nodes.iter().find(|n|Some(n.node_id)==worker.signer.sender().node_id()).ok_or_else(unavailable)?;
         let writer=worker.owners.heartbeat_writer();

@@ -1,0 +1,14 @@
+id = "RELEASE-olap-queue-clock-skew"
+title = "A signed queue or stream request is refused when its sender is slightly ahead of the receiver"
+class = "other"
+module = "scheduler"
+guarantees = ["OLAP-G07", "OLAP-G08", "OLAP-STR-G04"]
+scenarios = ["U02", "ST04"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/node/queue_transport.rs u02_signed_queue_and_stream_requests_accept_bounded_clock_skew"
+seed = "unknown"
+why_not_caught = "The nonce-capacity and expiry tests used one shared clock."
+invariant_added = "Signed requests admit pairwise skew up to two seconds in either direction. Expiry remains bounded by the signed TTL and the skew allowance, and a used nonce remains blocked through the last admissible millisecond."
+fix_commits = ["7445310965d9c9a77e241138e0c01364195f58db"]
+revert_patch_ok = true

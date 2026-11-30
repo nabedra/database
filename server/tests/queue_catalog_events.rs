@@ -1031,7 +1031,9 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
     let config = ExecutionConfig {
         max_pending_requests: 1000,
         max_queue_bytes_per_replica: 16 << 20,
-        max_retained_result_bytes_per_worker: 16 << 20,
+        // Keep the result budget independent of the 1,000-request limit:
+        // 500 collects can each return 8 MiB and 500 counts have small envelopes.
+        max_retained_result_bytes_per_worker: 4096 << 20,
         ..ExecutionConfig::default()
     };
     let base = config.max_queue_bytes_per_replica + config.max_retained_result_bytes_per_worker;
