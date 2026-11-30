@@ -1,0 +1,17 @@
+id = "RELEASE-olap-supervised-dashboard-saturation"
+title = "Receipt polling and submission bursts saturate a supervised OLAP worker under dashboard load"
+class = "uncertain-outcome"
+module = "olap"
+guarantees = ["OLAP-G07", "OLAP-G10"]
+scenarios = ["Q02", "Q04", "B02"]
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "scripts/testing/realenv/supervised_dashboard_check.py --rows 500 --seconds 30"
+seed = "unknown"
+why_not_caught = "Short queue acceptance tests did not sustain concurrent synchronous and explicit receipt reads alongside writers or enforce a minimum read success rate."
+invariant_added = "The mixed workload verifies the final row model, succeeds for at least 99 percent of dashboard reads, has zero unknown read outcomes, and returns each read kind below ten seconds at p95."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "zPy52"
+expires = "2026-12-14"
