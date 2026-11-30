@@ -364,11 +364,11 @@ FenceClusterCatalog ==
 -----------------------------------------------------------------------------
 (* Readers pin one root (OLAP-G01). Each reader runs one query.            *)
 
-ReaderPin(rd) ==
+PinReader(rd) ==
     /\ pins[rd] = NoObj /\ \A p \in Parts : seen[rd][p] = NotRead
     /\ pins' = [pins EXCEPT ![rd] = root]
     /\ UNCHANGED <<store, curFence, fenceBase, att, queue, seen, ghost, budget>>
-ReaderGet(rd) ==
+GetReader(rd) ==
     /\ pins[rd] # NoObj
     /\ LET p == MinOf({x \in Parts : seen[rd][x] = NotRead})
            src == IF Mutant = "unpinned_read" THEN root ELSE pins[rd]
@@ -378,6 +378,13 @@ ReaderGet(rd) ==
        IN /\ seen' = [seen EXCEPT ![rd] = IF whole THEN [x \in Parts |-> {}] ELSE now]
           /\ pins' = IF p = NumParts THEN [pins EXCEPT ![rd] = NoObj] ELSE pins
     /\ UNCHANGED <<store, curFence, fenceBase, att, queue, ghost, budget>>
+
+\* The conjunction gives both quantified actions stable TLC coverage labels,
+\* including in configurations with no readers.
+ReaderPin == /\ \E rd \in Readers : PinReader(rd)
+             /\ TRUE
+ReaderGet == /\ \E rd \in Readers : GetReader(rd)
+             /\ TRUE
 
 -----------------------------------------------------------------------------
 (* Garbage collection. The shipped design deletes nothing (Gc = "none").   *)
@@ -419,7 +426,7 @@ Next ==
     \/ \E w \in Writers : \/ LoadAndLookup(w) \/ UploadStaged(w) \/ PutRoot(w) \/ ReceivePutReply(w)
                           \/ PutTimeout(w) \/ PutDelayTimeout(w) \/ RecoverPublication(w) \/ CrashWriter(w)
     \/ StoreApply \/ LoseReply \/ SchedulerTakeover \/ ColdStart \/ FenceClusterCatalog
-    \/ \E rd \in Readers : ReaderPin(rd) \/ ReaderGet(rd)
+    \/ ReaderPin \/ ReaderGet
     \/ GcDelete
     \/ Quiescent
 

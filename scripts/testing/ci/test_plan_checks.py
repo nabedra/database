@@ -21,6 +21,21 @@ class CheckMatrixTests(unittest.TestCase):
             ])
             self.assertEqual(check_matrix(" ", directory), [])
 
+    def test_expands_required_companions_into_parallel_jobs(self):
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            (directory / "long-one.toml").write_text(
+                'id = "long-one"\ncompanion_checks = ["live", "fast"]\ntimeout_s = 18600\n'
+            )
+            (directory / "live.toml").write_text('id = "live"\ncompanion_checks = ["long-one"]\n')
+            (directory / "fast.toml").write_text('id = "fast"\n')
+            planned = check_matrix("live,fast", directory)
+            self.assertEqual([job["id"] for job in planned], ["live", "fast", "long-one"])
+            self.assertEqual(planned[-1]["timeout_minutes"], 340)
+            (directory / "fast.toml").unlink()
+            with self.assertRaisesRegex(ValueError, "unknown check 'fast'"):
+                check_matrix("long-one", directory)
+
     def test_rejects_unregistered_ids_and_invalid_manifests(self):
         with TemporaryDirectory() as folder:
             directory = Path(folder)

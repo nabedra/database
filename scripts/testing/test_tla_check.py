@@ -378,6 +378,37 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assertEqual(summary["tla"]["uncovered"], ["Never"])
         self.assertIn("zero coverage: Never", text)
 
+    def test_short_leg_records_deferred_baseline_and_coverage(self):
+        code, summary, _ = self.run_fake(
+            dict(GOOD, **{"TwoPhase.cfg": ["coverage_gap", 0], "TwoPhase.spare.cfg": ["time_budget", 0]}),
+            extra=("--defer-baseline", "TwoPhase.spare.cfg", "--defer-coverage", "Never"),
+            spare=True,
+        )
+        self.assertEqual((code, summary["verdict"]), (0, "pass"))
+        self.assertEqual(summary["tla"]["deferred_baselines"], ["TwoPhase.spare.cfg"])
+        self.assertEqual(summary["tla"]["deferred_coverage"], ["Never"])
+        self.assertIsNone(run_check_errors(summary))
+        self.assertNotIn("TwoPhase.spare.cfg", self.fake.ran)
+        self.assertTrue(all(mutant["ok"] for mutant in summary["tla"]["mutants"]))
+
+    def test_long_baseline_still_requires_its_action_coverage(self):
+        code, summary, text = self.run_fake(
+            dict(GOOD, **{"TwoPhase.cfg": ["coverage_gap", 0]}),
+            extra=("--tier", "T2", "--baseline", "TwoPhase.cfg"),
+        )
+        self.assertEqual((code, summary["verdict"]), (1, "fail"))
+        self.assertIn("zero coverage: Never", text)
+        self.assertEqual(list(self.fake.ran), ["TwoPhase.cfg"])
+
+    def test_long_baseline_can_use_coverage_from_a_required_companion(self):
+        code, summary, _ = self.run_fake(
+            GOOD, extra=("--tier", "T2", "--baseline", "TwoPhase.cfg", "--coverage-in-companion", "fast"),
+        )
+        self.assertEqual((code, summary["verdict"]), (0, "pass"))
+        self.assertEqual(summary["tla"]["coverage_companion"], "fast")
+        self.assertIsNone(run_check_errors(summary))
+        self.assertNotIn("-coverage", self.fake.args["TwoPhase.cfg"])
+
     def test_state_cap_and_budget_are_not_run_never_pass(self):
         for fx in ("state_cap", "time_budget"):
             with self.subTest(fx=fx):
