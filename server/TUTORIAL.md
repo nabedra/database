@@ -200,12 +200,16 @@ batch; there is no transaction spanning multiple calls.
 ## 7 Restart and reopen the table
 
 Leave Python running in terminal 2. In terminal 1, press Ctrl+C and wait for the
-server to exit. It stops accepting work and drains admitted operations. Restart
-it in that same terminal, retaining the bucket, prefix, and token:
+server to exit. It stops accepting work and drains admitted operations. Once
+the server has exited, restart it in the same terminal with the original
+bucket, prefix, and token:
 
 ```sh
-server/target/debug/nabedra-db serve --workers 4 --partition_size '64 KB'
+server/target/debug/nabedra-db serve --workers 4 --partition_size '64 KB' --cold-start
 ```
+
+`--cold-start` opens the committed data with a fresh request queue and
+abandons any requests still outstanding from the previous run.
 
 Do not rerun the prefix generation command, since that would select a different
 database. Back in your existing Python session:
@@ -254,9 +258,11 @@ carry a code, request ID, HTTP status, and outcome when available.
 If a mutation raises `UnknownOutcomeError`, it may already have committed or
 may still commit. Inspect and reconcile the intended change before deciding
 whether to write again. An immediate read showing old data does not prove
-rollback. The client never retries automatically, and request IDs do not
-deduplicate writes. See [errors and uncertain
-writes](../orm/python/docs/reference.md#errors-and-uncertain-writes).
+rollback. Each call to a table method generates a new request ID. For a queued
+submission, replay the original request ID and exact operation payload to
+attach to the same request. See [errors and uncertain
+writes](../orm/python/docs/reference.md#errors-and-uncertain-writes) and
+[queue receipts](../orm/python/docs/reference.md#queue-receipts).
 
 Keyed operations route to one partition. Queries scan partitions on the workers
 and combine results with global ordering, key tie-breaking, limit, projection
@@ -275,7 +281,9 @@ A singleton can exceed the configured soft file target but never the hard cap;
 an impossible file fails the whole mutation. Byte limits may be reached before
 row limits. Oversized results fail instead of truncating. Use an explicit limit or fewer selected columns for smaller
 results. Count returns a scalar and can count more than 10,000 matching rows.
-v0 has no pagination, streaming, SQL, joins, indexes, or schema migrations.
+Use [OLAP query streaming](../orm/python/docs/streaming.md) to read larger
+results in batches in primary-key order. The query API has no pagination,
+SQL, joins, indexes, or schema migrations.
 
 ## 9 Finish the tutorial
 

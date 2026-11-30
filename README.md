@@ -48,9 +48,9 @@ ORM code works against both.
 
 Focused checks run locally, usually through Codex or Claude Code agents with
 fixed CPU and memory limits. They use the scripts in `scripts/` and the
-contracts in `docs/testing/`. GitHub Actions runs the full Rust builds and test
-suites on every push to `main` and every PR, and maintainers can also start the
-Docker image, crash campaign and acceptance jobs there.
+contracts in `docs/testing/`. Maintainers manually dispatch GitHub Actions
+for Rust builds, test suites, Docker images, crash campaigns, and acceptance
+checks against a specific commit.
 
 ## Contributing
 
