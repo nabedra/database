@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync } from "node:fs"
 import { Socket } from "node:net"
 import { join } from "node:path"
 
@@ -45,18 +45,25 @@ function send(value) {
   channel.write(Buffer.concat([prefix, bytes]))
 }
 
+function explain(reason) {
+  // Server-style refusal text, one unrelated line, and a token that must not leak.
+  writeSync(2, `unrelated diagnostic\nnabedra-db: ${reason}\nnabedra-db: token ${auth.data_token} was configured\n`)
+}
+
 const init = await receive()
 const identity = JSON.stringify([config.cluster_id, init.name, auth.admin_token, auth.data_token,
   auth.enrollment_token, config.storage, config.worker])
 appendFileSync(join(store, "launches.jsonl"), JSON.stringify({ cold_start: args.includes("--cold-start") }) + "\n")
 if (!existsSync(root) && existsSync(join(store, "catalog.json"))) {
   // Like the server with #198: no control state over an existing catalog.
+  explain("the storage prefix holds a standalone catalog; reopen it with nabedra-db serve")
   send({ version: 1, type: "fatal", code: "incompatible_cluster" })
   await receive()
   process.exit(1)
 }
 if (!existsSync(root)) writeFileSync(root, identity)
 else if (readFileSync(root, "utf8") !== identity) {
+  explain("the storage prefix holds a different cluster, or the same cluster with other credentials")
   // Today's server reports startup_failed here; incompatible_cluster is the intended code.
   send({ version: 1, type: "fatal", code: process.env.FIXTURE_REFUSAL ?? "incompatible_cluster" })
   await receive()

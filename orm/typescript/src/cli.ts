@@ -211,6 +211,8 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
   const workerFailure = new AbortController()
   let workerExit: number | undefined
   let stopping = false
+  const diagnostics: Buffer[] = []
+  let diagnosticBytes = 0
   try {
     protectedWrite(path, config)
     const state = await superviseApi(path, {
@@ -219,6 +221,10 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
       provisioning: "external", bridge: null,
     }, {
       binary, coldStart, announcement: "nabedra.serve.launched", failureSignal: workerFailure.signal,
+      onDiagnostics(chunk) {
+        if (diagnosticBytes < 1 << 20) diagnostics.push(chunk.subarray(0, (1 << 20) - diagnosticBytes))
+        diagnosticBytes += chunk.length
+      },
       async onReady() {
         for (let index = 0; index < (embeddedOltp ? 0 : workers); ++index) {
           const id = randomUUID()
@@ -253,6 +259,9 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
     return state.signal ? 128 + constants.signals[state.signal] : workerExit ?? 0
   } catch (error) {
     if (workerExit !== undefined) return workerExit
+    if (error instanceof NabedraError && (error.code === "incompatible_cluster" || error.code === "startup_failed")) {
+      for (const line of serverReason(Buffer.concat(diagnostics), credentials)) process.stderr.write(line + "\n")
+    }
     if (error instanceof NabedraError && error.code === "incompatible_cluster") throw new IncompatibleCluster()
     if (error instanceof NabedraError && error.code === "startup_failed") {
       process.stderr.write(startupFailed + "\n")
@@ -264,6 +273,16 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
     await drainChildren(children, "SIGKILL", 1_000)
     rmSync(directory, { recursive: true, force: true })
   }
+}
+
+/** The server's own `nabedra-db: ...` refusal lines, with any token redacted; the last `limit` of them. */
+function serverReason(data: Buffer, credentials: Auth, limit = 8): string[] {
+  const secrets = [...Object.values(credentials), process.env.NABEDRA_TOKEN ?? ""].filter(secret => secret.length >= 8)
+  return data.toString("utf8").split(/\r?\n/).filter(line => line.startsWith("nabedra-db: ")).map(line => {
+    for (const secret of secrets) line = line.replaceAll(secret, "<redacted>")
+    // Like Python's str.isprintable: drop control, format and separator characters except space.
+    return line.replace(/(?! )[\p{C}\p{Z}]/gu, "").slice(0, 2000)
+  }).slice(-limit)
 }
 
 async function drainChildren(children: { process: ChildProcess; exited: ReturnType<typeof observe> }[],

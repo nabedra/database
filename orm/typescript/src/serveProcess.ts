@@ -37,6 +37,8 @@ export interface SuperviseOptions {
   onReady?: (message: ReadyMessage) => void | Promise<void>
   onStop?: (signal: NodeJS.Signals | null) => void | Promise<void>
   failureSignal?: AbortSignal
+  /** Receives the API process's stderr; without it, stderr is discarded. */
+  onDiagnostics?: (chunk: Buffer) => void
 }
 
 type Exit = { code: number | null; signal: NodeJS.Signals | null }
@@ -242,7 +244,7 @@ export async function superviseApi(configPath: string, startup: ServeStartup, op
   Promise<{ signal: NodeJS.Signals | null }> {
   const {
     binary, coldStart = false, announcement = "nabedra.serve.ready",
-    onPrepared, onReady, onStop, failureSignal,
+    onPrepared, onReady, onStop, failureSignal, onDiagnostics,
   } = options
   ensureSupervisorAvailable()
   running = true
@@ -297,7 +299,8 @@ export async function superviseApi(configPath: string, startup: ServeStartup, op
     channel = child.stdio[3] as Duplex
     channel.on("error", () => interrupt.abort(failure(child?.pid === undefined ? "startup_failed" : "protocol_error")))
     child.stdout?.resume()
-    child.stderr?.resume()
+    if (onDiagnostics) child.stderr?.on("data", onDiagnostics)
+    else child.stderr?.resume()
 
     const managed = startup.provisioning === "managed"
     await bounded(write(channel, frame(startup)), deadline, failure("startup_timeout"), interrupt.signal)
@@ -354,6 +357,14 @@ export async function superviseApi(configPath: string, startup: ServeStartup, op
       // Keep the original process observable even if bounded cleanup timed out.
       channel?.destroy()
       child?.stdout?.destroy()
+      if (onDiagnostics && exitProof && child?.stderr && !child.stderr.readableEnded) {
+        // An exited child's last stderr bytes can still be in the pipe.
+        const stream = child.stderr
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 500)
+          stream.once("end", () => { clearTimeout(timer); resolve() })
+        })
+      }
       child?.stderr?.destroy()
       for (const signal of signals) process.off(signal, receiveSignal)
       failureSignal?.removeEventListener("abort", handleFailure)

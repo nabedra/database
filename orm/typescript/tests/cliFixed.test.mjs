@@ -134,6 +134,7 @@ test("DR-11 an init-only setup over a native prefix is refused", { timeout: 60_0
   assert.equal(result.code, 2, result.stderr)
   assert.match(result.stderr, /A prefix served by nabedra-db serve opens only with nabedra-db serve/)
   assert.deepEqual(await snapshot(), before)
+  assert(result.stderr.includes("nabedra-db: the storage prefix holds a standalone catalog; reopen it with nabedra-db serve\n"))
 })
 
 test("DR-11 the wrong-directory recovery command runs from the original directory", { timeout: 60_000 }, async t => {
@@ -190,6 +191,12 @@ test("DR-11 serve --config reports refusals", { timeout: 60_000 }, async t => {
   result = await finished(other, ["serve", "--config", "nabedra-database.json"], { FIXTURE_REFUSAL: "startup_failed" })
   assert.equal(result.code, 1, result.stderr)
   assert.match(result.stderr, /server failed to start \(startup_failed\)\. If the storage already holds a database/)
+  // The server's own reason comes first, verbatim, without unrelated lines or tokens.
+  const token = JSON.parse(await readFile(join(other, "nabedra-database.auth.json"), "utf8")).data_token
+  assert(result.stderr.startsWith("nabedra-db: the storage prefix holds a different cluster, or the same cluster "
+    + "with other credentials\nnabedra-db: token <redacted> was configured\nnabedra: the server failed"), result.stderr)
+  assert(!result.stderr.includes(token))
+  assert(!result.stderr.includes("unrelated diagnostic"))
 })
 
 test("DR-11 auth file errors name the file", { timeout: 60_000 }, async t => {

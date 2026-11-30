@@ -34,6 +34,11 @@ if sys.argv[1] == 'doctor':
     print(json.dumps(dict(ok=True, storage_read=read, storage_write='unverified')))
     sys.exit(0)
 s = socket.socket(fileno=int(os.environ['NABEDRA_SUPERVISOR_FD']))
+def explain(reason):
+    # Server-style refusal text, one unrelated line, and a token that must not leak.
+    sys.stderr.write('unrelated diagnostic\\nnabedra-db: ' + reason + '\\n'
+                     'nabedra-db: token ' + auth['data_token'] + ' was configured\\n')
+    sys.stderr.flush()
 def receive():
     h = s.recv(4)
     if len(h) != 4: sys.exit(1)
@@ -49,12 +54,14 @@ with (store / 'launches.jsonl').open('a') as log:
     log.write(json.dumps(dict(cold_start='--cold-start' in sys.argv)) + '\\n')
 if not root.exists() and (store / 'catalog.json').exists():
     # Like the server with #198: no control state over an existing catalog.
+    explain('the storage prefix holds a standalone catalog; reopen it with nabedra-db serve')
     send(dict(version=1, type='fatal', code='incompatible_cluster'))
     receive()
     sys.exit(1)
 if not root.exists():
     root.write_text(identity)
 elif root.read_text() != identity:
+    explain('the storage prefix holds a different cluster, or the same cluster with other credentials')
     send(dict(version=1, type='fatal', code=os.environ.get('FIXTURE_REFUSAL', 'incompatible_cluster')))
     receive()
     sys.exit(1)
@@ -190,6 +197,7 @@ class FixedRestartTests(unittest.TestCase):
         self.assertEqual(status, 2, err)
         self.assertIn('A prefix served by nabedra-db serve opens only with nabedra-db serve', err)
         self.assertEqual(self.snapshot(), before)
+        self.assertIn('nabedra-db: the storage prefix holds a standalone catalog; reopen it with nabedra-db serve\n', err)
 
     def test_wrong_directory_recovery_command_runs_from_the_original_directory(self):
         import re
@@ -242,6 +250,13 @@ class FixedRestartTests(unittest.TestCase):
                                          env=dict(self.env, FIXTURE_REFUSAL='startup_failed'))
         self.assertEqual(status, 1, err)
         self.assertIn('server failed to start (startup_failed). If the storage already holds a database', err)
+        # The server's own reason comes first, verbatim, without unrelated lines or tokens.
+        token = json.loads((other / 'nabedra-database.auth.json').read_text())['data_token']
+        self.assertTrue(err.startswith(
+            'nabedra-db: the storage prefix holds a different cluster, or the same cluster with other '
+            'credentials\nnabedra-db: token <redacted> was configured\nnabedra: the server failed'), err)
+        self.assertNotIn(token, err)
+        self.assertNotIn('unrelated diagnostic', err)
 
     def test_auth_file_errors_name_the_file(self):
         app = self.directory()
