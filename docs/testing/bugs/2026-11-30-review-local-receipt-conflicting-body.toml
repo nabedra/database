@@ -1,0 +1,14 @@
+id = "REVIEW-local-receipt-conflicting-body"
+title = "Local reconciliation can return another body's result for the same request UUID"
+class = "uncertain-outcome"
+module = "scheduler"
+guarantees = ["OLAP-G03", "OLAP-G05"]
+scenarios = ["Q05", "T04", "U01"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/api/queue.rs q05_local_receipt_refuses_decision_for_conflicting_body"
+seed = "unknown"
+why_not_caught = "The local reconciling receipt regression used a UUID with no decision."
+invariant_added = "A reconciling receipt requires the durable decision to match the accepted request body."
+fix_commits = ["ad22645229480feed766c6a25ef222d195b8ad84"]
+revert_patch_ok = true
