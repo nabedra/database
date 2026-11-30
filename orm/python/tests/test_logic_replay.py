@@ -203,7 +203,7 @@ class Translator:
         if op in ('table.create', 'table.describe') and isinstance(payload.get('name'), str):
             payload['name'] = self.physical(payload['name'])
         if op.startswith('query.') and 'query' not in payload:
-            payload['query'] = {k: payload.pop(k, None) for k in ('select', 'filter', 'order_by', 'limit')}
+            payload['query'] = {k: payload.pop(k, None) for k in ('select', 'filter', 'group_by', 'aggregates', 'order_by', 'limit')}
         return op, payload
 
     def observe(self, op, data):
@@ -380,7 +380,8 @@ class LogicFormatTests(unittest.TestCase):
         tr.observe('table.create', {'name': 'p_t', 'id': 'abc'})
         self.assertEqual(tr.translate('{"op":"query.count","table":"t","limit":3}'),
                          ('query.count', {'table_id': 'abc', 'query': {
-                             'select': None, 'filter': None, 'order_by': None, 'limit': 3}}))
+                             'select': None, 'filter': None, 'group_by': None, 'aggregates': None,
+                             'order_by': None, 'limit': 3}}))
         self.assertEqual(tr.translate('{"op":"table.get","table":"x","key":1}')[1]['table_id'], MISSING_TABLE_ID)
         self.assertEqual(tr.translate('{"op":"table.describe","name":"t"}')[1]['name'], 'p_t')
         self.assertEqual(tr.render('query.explain', {}, 'scan p_t (11111111-1111-4111-8111-111111111111)'),
