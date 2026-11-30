@@ -8,13 +8,16 @@ newer.
 
 To install from this checkout, run `npm ci` and `npm pack` in this directory,
 then install the resulting tarball in your application. Set
-`NABEDRA_TOKEN` to the server's data token before you connect.
+`NABEDRA_TOKEN` to the server's data token before you connect. The examples
+create new tables and keep them in the database.
 
 ```typescript
+import { randomUUID } from "node:crypto"
 import { Database, col } from "nabedra"
 
 const db = new Database({ url: "http://127.0.0.1:8000" })
-const users = await db.createTable("users", { id: String, age: BigInt }, "id")
+const suffix = randomUUID().replaceAll("-", "")
+const users = await db.createTable(`users_${suffix}`, { id: String, age: BigInt }, "id")
 await users.insertMany([{ id: "alice", age: 24n }, { id: "bob", age: 17n }])
 const adults = await users.where(col("age").ge(18n)).select("id", "age").collect()
 ```
@@ -44,10 +47,12 @@ error is thrown. It never resends a write. `submit`, `receipt` and
 `RequestReceipt.poll`/`wait` make their own exchanges without these retries,
 and streams keep their own retries of the same stream request. A
 `not_applied` outcome on a failed receipt poll describes that observation
-only: poll or wait again with the same run and request ID to learn what
-happened to the original operation. `RequestReceipt.wait`'s timeout bounds the
-sleeps between polls and each poll's inactivity budget, not the total time. To track accepted work yourself,
-use `submit` and `receipt` with the run and request ID.
+only. Poll or wait again with the same run and request ID to learn what
+happened to the original operation. `RequestReceipt.wait` starts polls within
+its timeout budget and uses the remaining time as a socket timeout. A
+response that keeps arriving can finish later. To track accepted work, use
+`submit` and save both IDs for later calls to `receipt`. HTTP 429 on submission is retryable and means
+the operation was not applied.
 
 ## Aggregates
 
@@ -58,8 +63,12 @@ rows. They run on the OLAP engine only; an OLTP server rejects them with
 ```typescript
 import { agg, col } from "nabedra"
 
-const orders = await db.createTable("orders",
+const orders = await db.createTable(`orders_${suffix}`,
   { id: String, country: String, status: String, amount: Number, quantity: BigInt }, "id")
+await orders.insertMany([
+  { id: "a", country: "ES", status: "paid", amount: 25, quantity: 2n },
+  { id: "b", country: "ES", status: "paid", amount: 15, quantity: 1n },
+])
 const topMarkets = await orders
   .where(col("amount").gt(0))
   .groupBy("country", "status")
@@ -67,7 +76,7 @@ const topMarkets = await orders
   .orderBy("revenue", true)
   .limit(20)
   .collect()
-// [{ country: "ES", status: "paid", revenue: 1234.5, orders: 10n, avgAmount: 123.45 }, ...]
+// [{ country: "ES", status: "paid", revenue: 40, orders: 2n, avgAmount: 20 }]
 
 const [totals] = await orders.aggregate({ orders: agg.count(), units: agg.sum("quantity") }).collect()
 ```
@@ -97,7 +106,7 @@ aggregates.
 
 - `where` filters rows before grouping. `limit` and `orderBy` apply to groups.
   `orderBy` takes a group column or an aggregate name.
-- Without `groupBy`, the result is exactly one row, also when no row matches.
+- Without `groupBy`, the result is one row before applying `limit`, even when no row matches.
   That row is the only place a value can be `null`: `avg`, `min` and `max` of no
   rows. The row types say so. `AggregateRow` is the untyped row type.
 - Without `orderBy`, groups come in ascending order of the group columns. With
@@ -110,11 +119,11 @@ aggregates.
   response, or the query fails with `LimitExceededError`. Add a smaller
   `limit`.
 
-The client throws `ValidationError` before it sends an invalid query: unknown
-or duplicate columns and bad types when you call `groupBy` or `aggregate`, and,
-at `collect`, `count` or `explain`, `groupBy` without `aggregate`, `select`
-together with `aggregate`, an aggregate named like a group column, or an
-`orderBy` column that is neither a group column nor an aggregate name. The
+The client throws `ValidationError` with code `validation_error` before
+sending an invalid query. `groupBy` and `aggregate` check columns and types.
+When you call `collect`, `count` or `explain`, the client checks that grouping
+has aggregates, `select` is absent, output names are unique, and `orderBy`
+names a group column or an aggregate. The
 [Python reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
 describes the same rules in full. Joins, `HAVING`, expressions inside
 aggregates, distinct counts and time bucketing are not available; for a per-day
@@ -178,12 +187,12 @@ await main()
 
 `nabedra/deployment` has the growth and drain adapters, and the Docker, EC2
 and EKS adapters. The `nabedra database` CLI runs an installed `nabedra-db`
-binary, which must be a compatible version. For a fixed database, run
-`nabedra database init --mode fixed --storage s3://... --region ...` once, keep
-the config and auth files it writes, and start it with
-`nabedra database serve --config nabedra-database.json`. The
+binary with the same major and minor version. For a new fixed database,
+run `nabedra database init --mode fixed --storage s3://... --region ...` once.
+Keep the config and auth files and start with
+`nabedra database serve --config nabedra-database.json`. See the
 [CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
-covers restarts and tokens.
+for restarts and tokens.
 
 ### EC2 client settings
 

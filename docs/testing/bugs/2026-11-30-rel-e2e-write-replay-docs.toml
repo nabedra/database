@@ -1,0 +1,14 @@
+id = "REL-E2E-08"
+title = "The tutorial rules out exact replay with the original request ID"
+class = "uncertain-outcome"
+module = "docs"
+guarantees = []
+scenarios = []
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "scripts/testing/realenv/rel_e2e_olap.py docs-static"
+seed = "unknown"
+why_not_caught = "The exact-replay tests check publication and receipts without checking the tutorial prose."
+invariant_added = "The tutorial explains that an exact queued replay attaches to the existing logical operation."
+fix_commits = ["ba087db038a9fe1e0dd3ffcbd45976ff795ea77a"]
+revert_patch_ok = true

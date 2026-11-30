@@ -1,0 +1,14 @@
+id = "REL-E2E-12"
+title = "Documented local cluster build selects no engine"
+class = "other"
+module = "docs"
+guarantees = []
+scenarios = []
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "scripts/testing/realenv/rel_e2e_olap.py docs-static"
+seed = "unknown"
+why_not_caught = "Feature checks build explicit feature sets without executing the cluster documentation command."
+invariant_added = "The documented HTTP-backed cluster build selects OLAP when disabling default features."
+fix_commits = ["1ea1c9b9335b01414ee1ab551129d22c9c8e3f0d"]
+revert_patch_ok = true

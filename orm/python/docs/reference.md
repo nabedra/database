@@ -1,7 +1,7 @@
 # Nabedra Database Python ORM
 
 Nabedra Database's synchronous Python client creates tables, reads and writes rows, and
-builds queries for a separately running Nabedra Database v0 server. It requires Python
+builds queries for a separately running Nabedra Database server. It requires Python
 3.11+ and has no runtime dependencies beyond the standard library. The client
 does not start the server or need AWS credentials; the server owns S3 access.
 
@@ -15,7 +15,7 @@ credentials supplied by server middleware.
 Install from PyPI with Python 3.11+:
 
 ```sh
-python3.11 -m pip install "nabedra[database]"
+python3.11 -m pip install 'nabedra[database]==0.3.0'
 export NABEDRA_TOKEN='<same-token-configured-on-your-server>'
 ```
 
@@ -34,8 +34,8 @@ nabedra-db --version
 ```
 
 The CLI requires a `nabedra-db` binary with the same major and minor version.
-Use `nabedra database serve` to start the installed server, or connect the
-ORM to a running server.
+Use the [fixed database setup](#command-line) to start the installed server,
+or connect the ORM to a running server.
 
 For development, run `python3.11 -m pip install -e ./orm/python` from the repository
 root instead of installing from PyPI.
@@ -80,11 +80,12 @@ embedded credentials, query or fragment. The client appends `/v1/operations` to
 its base path. If omitted, `token` comes from `NABEDRA_TOKEN`. Construction is
 allowed without a token, but an operation raises `AuthenticationError` locally
 until credentials are supplied through a new client. An explicit token must be
-a nonempty safe bearer token string.
+a nonempty string of letters, digits and `._~+/-`, with optional `=` padding
+at the end. A supervised data token must have 43 to 4,096 characters.
 
 `mode` accepts `"olap"` and `"oltp"` and defaults to `"oltp"`. The read-only
-`db.mode` property records this workload preference. Both modes currently use
-the same server API and execution engine. `DB` remains a convenience alias for
+`db.mode` property records this workload preference. The endpoint and its
+server build determine the engine. `DB` remains a convenience alias for
 `Database` within `nabedra`.
 An optional `database` selector accompanies operations and receipt polling.
 The application gateway treats it as untrusted input and authorizes access;
@@ -95,10 +96,10 @@ It covers the ordinary read requests: table discovery (`db.table()`,
 `db.tables()`), `get`, and a query's `collect`, `count` and `explain`. It
 retries them only after `TransportError`, `OverloadedError` or `StorageError`.
 Each retry is a new request with a new request ID, after a random backoff that
-doubles up to 2 seconds. All attempts share one deadline, `timeout` seconds
-after the first one starts: each attempt's socket timeout is the time left,
-and when the deadline passes the client raises the last error. Writes are
-never sent twice. `submit()`, `receipt()`, `poll()` and `wait()` make their
+doubles up to 2 seconds. The client starts each attempt within the shared
+`timeout` budget and gives it the remaining time as a socket timeout.
+A response that keeps arriving can finish after the budget. The client
+sends each write once. `submit()`, `receipt()`, `poll()` and `wait()` make their
 own exchanges without these retries, and streams keep their own retries,
 which resend the same stream request. With the default of 0, every failure
 reaches your code.
@@ -113,7 +114,7 @@ from nabedra import Database
 db = Database(
     url="https://nabedra.example.com",
     token=os.environ["NABEDRA_TOKEN"],
-    mode="oltp",
+    mode="olap",
     timeout=10.0,
     ca_file="/path/to/nabedra-ca.pem",
 )
@@ -121,9 +122,9 @@ db = Database(
 
 `ca_file` adds trust roots and does not disable verification. It defaults to
 `None`. `timeout` accepts a positive finite `int` or `float`, excluding `bool`,
-and defaults to 30 seconds. It applies to blocking socket I/O, not a whole
-operation deadline, cancellation or a server transaction deadline. The client
-follows no redirects and performs no automatic retries.
+and defaults to 30 seconds. It bounds each blocking socket wait. A slowly
+arriving response can exceed that time and accepted work can continue after
+the caller stops waiting. The client follows no redirects.
 
 ## Command line
 
@@ -139,24 +140,20 @@ nabedra --version
 
 `python -m nabedra database <command>` uses the same command parser.
 
-To run a fixed database, set it up once and serve it from the saved files:
+For a new fixed database, run `init` once with an empty S3 prefix.
 
 ```sh
 nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
-  --region eu-west-1 --non-interactive
+  --region eu-west-1 --output nabedra-database.json --non-interactive
 nabedra database serve --config nabedra-database.json
 ```
 
-`init` writes `nabedra-database.json` and the protected
-`nabedra-database.auth.json`. Keep both files; the database opens only with
-them. Use an empty prefix. Use the `data_token` from the auth file as
-`NABEDRA_TOKEN`. After the first run, restart with
-`nabedra database serve --config nabedra-database.json --cold-start`, but only
-once the previous `serve` process has stopped. The shortcut
-`nabedra database serve --mode fixed --storage ... --region ...` serves the files
-`init` saved in the current directory and never makes a new setup. `Database`
-accepts letters, digits and `._~+/-`, with optional `=` at the end. The CLI
-also requires the supervised server's 43 to 4096 characters.
+Keep `nabedra-database.json` and the protected `nabedra-database.auth.json`.
+Set `NABEDRA_TOKEN` to the auth file's `data_token` for client requests.
+After every process from the previous run has stopped, restart with
+`nabedra database serve --config nabedra-database.json --cold-start`.
+See the [CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
+for S3 setup and supervised restarts.
 
 The CLI uses `Nabedra` as the persisted cluster identifier for new clusters.
 To attach to a cluster created by the earlier CLI, preserve its existing name
@@ -257,7 +254,7 @@ returns an equivalent query. Repeated `select`, `group_by`, `aggregate`,
 | `select(*columns)` | New query projecting nonempty, unique, existing columns. The key need not be selected. |
 | `where(expr=None, **filters)` | New query with additional AND conditions. |
 | `order_by(column, desc=False)` | New query ordering by one column; `desc` must be an exact `bool`. An unknown column raises `ValidationError` at the terminal call. |
-| `limit(n)` | New query with a nonnegative exact `int` limit; `bool` is invalid. |
+| `limit(n)` | New query with a nonnegative exact `int` limit. `bool` is invalid. The server treats values above `2**64 - 1` as that maximum. |
 | `collect()` | `list[Row]` containing exactly the selected columns, or all columns by default; `[]` for no matches. |
 | `count()` | Integer count of matching rows after the explicit limit. |
 | `explain()` | Textual plan using metadata only; no data scan or timing measurements. |
@@ -272,10 +269,100 @@ descending order. `limit(0).collect()` returns `[]` and `limit(0).count()` retur
 `0`. Projection does not change the count.
 
 `collect()` may return at most 10,000 rows within an 8 MiB response. There is no
-implicit limit or automatic truncation. The server returns `LimitExceededError`
-for an oversized result; use an explicit smaller limit or projection. `count()`
-returns a scalar and can count more than 10,000 matches. Pagination and streaming
-results are not available in v0.
+implicit limit or automatic truncation. An oversized result returns HTTP 413
+`limit_exceeded`, which raises `LimitExceededError`. Use a smaller limit or
+projection to reduce the result and a selective filter to reduce working
+memory. The server still reads whole touched partitions. `count()` returns a
+scalar and can count more than 10,000 matches. `collect()` has no cursor.
+Use [OLAP query streaming](https://github.com/nabedra/database/blob/main/orm/python/docs/streaming.md)
+on a direct server connection to read larger results in primary-key order.
+
+## Errors and uncertain writes
+
+All client errors below derive from `NabedraError`, exported by `nabedra`.
+
+| Exception | Meaning |
+| --- | --- |
+| `ValidationError` | Invalid local input or server validation failure (code `validation_error`). |
+| `AuthenticationError` | Credentials are missing locally or the server rejected authentication. |
+| `NotFoundError` | Table does not exist, including a stale table ID. |
+| `ConflictError` | Duplicate table/key or a server commit conflict. |
+| `LimitExceededError` | Local input or a valid server error exceeds a limit. |
+| `OverloadedError` | HTTP 429 `overloaded`. A submission rejected this way was not applied and can be retried with backoff. |
+| `StorageError` | Server storage failed with outcome `not_applied`. Reads that repeatedly fail to fetch a partition settle with a storage error. |
+| `TransportError` | A read did not complete: its response was lost, the server could not finish it (HTTP 503 with code `outcome_unknown`), or a receipt wait timed out. A read changes nothing, so retry it. |
+| `ProtocolError` | Malformed or invalid read response, including an oversized response. |
+| `UnknownOutcomeError` | A mutation may have committed despite an unknown server outcome or a lost/invalid response. Raised only for mutations. |
+| `NabedraError` | Other valid server error, including HTTP 500 `internal_error`. |
+
+Errors expose `code`, `request_id`, `status_code` and `outcome`. Local errors may
+have no request ID or HTTP status. Server errors preserve their diagnostics.
+`outcome` can be `"not_applied"` or `"unknown"`, while some local/read failures
+have `None`. Only a mutation reports `"unknown"`: a read, a receipt poll or a
+stream that the server could not finish raises `TransportError` with code
+`outcome_unknown` and outcome `"not_applied"`, because reading changes nothing. A request UUID identifies one logical queued operation. While its record is
+retained, repeat the same UUID and exact body to attach to it. A different body
+conflicts. A read may run on a fresh snapshot after its record is retired.
+Use `read_retries` to retry eligible reads with fresh request IDs.
+
+After an uncertain write, keep the original UUID and exact body. A request can
+still commit after its response disappears. A synchronous error may carry the
+request ID alone. Use `submit()` for writes whose receipts you need and save
+both IDs when it returns. Reconcile the original write before issuing a new
+logical write.
+
+## Queue receipts
+
+Table and query methods wait for a result through the same worker queue as
+the receipt interface. The wait can fail after acceptance. An acceptance
+confirms the queue identity. A successful terminal receipt confirms commit
+for a mutation. This example uses the `guide_users`
+table from the first example and reads the bearer token from `NABEDRA_TOKEN`.
+
+```python
+from nabedra import Database
+
+client = Database(url="http://127.0.0.1:8000", mode="olap")
+table = client.table("guide_users")
+receipt = client.submit("query.count", {
+    "table_id": table.id,
+    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None,
+              "order_by": None, "limit": None},
+})
+print(receipt.run_id, receipt.request_id, receipt.state)
+terminal = receipt.wait(timeout=30)
+assert terminal.state == "succeeded", terminal.error
+print(terminal.result)
+
+# Reconnect through another API using the same database credentials.
+receipt = client.receipt(receipt.run_id, receipt.request_id)
+```
+
+`RequestReceipt` has `request_id`, `run_id`, `state`, `result`, `error`, and the
+`terminal` property. `poll()` returns a fresh receipt. `wait()` starts polls
+within its timeout budget and returns a terminal receipt when observed. A poll
+uses the remaining time as a socket timeout. A response that keeps arriving
+can finish later. Storage, overload and transport errors can end the wait
+early. Accepted work continues independently. A `not_applied`
+outcome on a polling error describes that observation only; it says nothing
+about the original operation. To learn what happened to a mutation, poll or
+wait again with the same run and request ID. A terminal receipt's `error` is
+returned as the server reported it. To retry an uncertain submission, preserve the
+original UUID and operation payload and pass `request_id=` to `submit()`.
+
+Receipt states are `queued`, `running`, `committing`, `reconciling`, `succeeded`,
+`failed`, and `abandoned`. Query results expire after the configured retention window. A later observation may return
+`NotFoundError`. Durable mutation decisions remain reconcilable after result
+expiration or a run change with the original identity and valid storage access.
+
+Every ready worker holds complete request records in RAM. An API restart or an
+individual worker failure can recover accepted work from another holder. A
+joining worker copies the queue before readiness. Shutdown attempts to drain
+accepted work. After every process stops, `--cold-start` fences the previous
+run and starts an empty queue. An old mutation receipt can still reconcile
+a durable success or failure, or report abandonment once the server can prove
+there was no publication. A storage outage can make that check fail temporarily.
+Losing the only worker loses its in-memory queue.
 
 ## Aggregates
 
@@ -283,6 +370,9 @@ Aggregates compute dashboard numbers on the server, such as revenue by country,
 orders per status or the average basket, without collecting the rows. They run
 on the OLAP engine only. An OLTP server rejects an aggregate query with
 `ValidationError`.
+
+This example uses an existing `orders` table with string columns `country`
+and `status`, and a float column `amount`.
 
 ```python
 from nabedra import Database, agg, col
@@ -337,7 +427,7 @@ order, and a repeated call replaces the previous setting.
 - `where` filters rows before grouping. `limit` and `order_by` apply to groups.
 - Each result row is a `dict` with the group columns first, then the
   aggregates, in the order you passed them.
-- Without `group_by`, the result is exactly one row, also when no row matches.
+- Without `group_by`, the result is one row before applying `limit`, even when no row matches.
   That row is the only place a value can be `None`: `avg`, `min` and `max` of
   no rows. Grouped rows never hold `None`. The `AggregateRow` type alias,
   `dict[str, Scalar | None]`, describes these rows.
@@ -358,8 +448,8 @@ an 8 MiB response. A query with more groups fails with `LimitExceededError`;
 add a smaller `limit` or group by fewer columns. The group table counts towards
 the request's memory budget on the server.
 
-The client checks the query before it sends it and raises `ValidationError`
-with a message that names the problem:
+The client checks the query before sending it. Misuse raises
+`ValidationError` with code `validation_error` and a message that names the problem.
 
 | Mistake | When it is raised |
 | --- | --- |
@@ -372,103 +462,19 @@ with a message that names the problem:
 
 Checks that involve two builders wait for the terminal call, because builders
 can come in any order. The server repeats every check. It reports its own
-validation failures with the code `validation_error`, which the client raises
-as `ValidationError`.
+validation failures with the code `validation_error`, which the client
+raises as `ValidationError`.
 
 Joins, `HAVING`, expressions inside aggregates, distinct counts and time
 bucketing are not available. For a per-day chart, store the day in its own
 column, such as `"2026-12-01"`, and group by it.
 
-## Errors and uncertain writes
-
-All client errors below derive from `NabedraError`, exported by `nabedra`.
-
-| Exception | Meaning |
-| --- | --- |
-| `ValidationError` | Invalid local input or server validation failure (code `validation_error`). |
-| `AuthenticationError` | Credentials are missing locally or the server rejected authentication. |
-| `NotFoundError` | Table does not exist, including a stale table ID. |
-| `ConflictError` | Duplicate table/key or a server commit conflict. |
-| `LimitExceededError` | Local input or a valid server error exceeds a limit. |
-| `OverloadedError` | Server cannot accept more work. |
-| `StorageError` | Server storage failed with outcome `not_applied`. |
-| `TransportError` | A read did not complete: its response was lost, the server could not finish it (HTTP 503 with code `outcome_unknown`), or a receipt wait timed out. A read changes nothing, so retry it. |
-| `ProtocolError` | Malformed or invalid read response, including an oversized response. |
-| `UnknownOutcomeError` | A mutation may have committed despite an unknown server outcome or a lost/invalid response. Raised only for mutations. |
-| `NabedraError` | Other valid server error. |
-
-Errors expose `code`, `request_id`, `status_code` and `outcome`. Local errors may
-have no request ID or HTTP status. Server errors preserve their diagnostics;
-`outcome` can be `"not_applied"` or `"unknown"`, while some local/read failures
-have `None`. Only a mutation reports `"unknown"`: a read, a receipt poll or a
-stream that the server could not finish raises `TransportError` with code
-`outcome_unknown` and outcome `"not_applied"`, because reading changes nothing. A request UUID identifies one logical queued operation. Submitting the same UUID
-and exact body attaches to that request; a different body conflicts. The client
-does not automatically resubmit operations; with `read_retries`, it sends a
-failed read again as a new request, and never a write.
-
-After `UnknownOutcomeError`, keep the original identity. A request can still
-commit after its response disappears. Use its receipt or durable mutation
-decision to reconcile the outcome before submitting another logical mutation.
-
-## Queue receipts
-
-Existing table/query methods remain synchronous. They submit through the same
-worker queue as the receipt interface. Acceptance returns a queue identity and
-does not mean a mutation has committed.
-
-```python
-from nabedra import Database
-
-client = Database(url="http://127.0.0.1:8000", token="data-token", mode="olap")
-receipt = client.submit("query.count", {
-    "table_id": table.id,
-    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None,
-              "order_by": None, "limit": None},
-})
-print(receipt.run_id, receipt.request_id, receipt.state)
-terminal = receipt.wait(timeout=30)
-assert terminal.state == "succeeded", terminal.error
-print(terminal.result)
-
-# Reconnect through another API using the same database credentials.
-receipt = client.receipt(receipt.run_id, receipt.request_id)
-```
-
-`RequestReceipt` has `request_id`, `run_id`, `state`, `result`, `error`, and the
-`terminal` property. `poll()` returns a fresh receipt. `wait()` polls until a
-terminal state or until `timeout` seconds have passed, then raises
-`TransportError`. The timeout bounds the sleeps between polls and is each
-poll's socket inactivity budget, not the total time: a poll whose response
-keeps arriving can finish after the timeout, and `wait()` then returns that
-receipt. A failed poll (`TransportError`, `OverloadedError`, `StorageError`)
-ends the wait early. Neither cancels the accepted work. A `not_applied`
-outcome on a polling error describes that observation only; it says nothing
-about the original operation. To learn what happened to a mutation, poll or
-wait again with the same run and request ID. A terminal receipt's `error` is
-returned as the server reported it. To retry an uncertain submission, preserve the
-original UUID and operation payload and pass `request_id=` to `submit()`.
-
-Receipt states are `queued`, `running`, `committing`, `reconciling`, `succeeded`,
-`failed`, and `abandoned`. Query results expire at the configured retention
-interval and then return explicit `NotFoundError`. Durable mutation decisions
-remain reconcilable after result expiration or a run change.
-
-Every ready worker holds complete request records in RAM. An API restart or an
-individual worker failure can recover accepted work from another holder. A
-joining worker copies the queue before readiness. Stopping every worker abandons
-outstanding requests. An explicit `--cold-start` fences prior attempts and starts
-a new run without reconstructing pending requests from storage. Committed rows
-and mutation decisions remain durable. A one-worker deployment has one queue
-copy and cannot survive losing that process.
-
 ## Limits and scope
 
 Requests and responses are capped at 8 MiB of encoded JSON, including envelopes.
 Batches and collected results are capped at 10,000 rows, schemas at 128 columns,
-and OLAP tables at 100,000 rows and 64 MiB of decoded row payload. OLTP does
-not apply these logical-table limits. Byte limits can be reached before row
-limits for bounded requests and results. The server remains authoritative for
+and OLAP tables at 100,000 rows and 64 MiB of decoded row payload. A result must fit the receipt envelope on
+both routes. Byte and memory limits can be reached before row limits. The server remains authoritative for
 stored data and commit validation. `count()` accepts nonnegative counts above
 100,000 and still enforces the query's explicit limit. Older ORM releases reject
 larger counts and need an upgrade.
@@ -487,15 +493,14 @@ Partitions do not multiply the limits above. New closed Parquet files, including
 metadata, have a 64 MiB hard cap of 67,108,864 bytes. A singleton may exceed a
 smaller configured target but never the cap; an impossible file fails the whole
 mutation. Empty tables have no files. A new target affects new or rewritten
-ranges without repacking unchanged files. Version 1 remains readable; version 2
-can mix Legacy and Partitioned tables. Only an actual data change migrates a
-legacy table. The shared request runtime uses catalog format 6, the only catalog
-format: a catalog of an older format is refused, never migrated.
+ranges without repacking unchanged files. OLAP opens fenced catalog format 6.
+It supports both Legacy and Partitioned table layouts. A data change rewrites
+a Legacy table as Partitioned. The server refuses older catalog formats.
 Historical objects remain in S3 with no garbage collection.
 
-The API provides no general transactions across calls, joins, import/export,
-schema migrations, model decorators, relationships, indexes, or
-data-frame adapters. The atomic batch remains a single operation.
+The API provides atomic batches, basic aggregates and direct OLAP row
+and Arrow snapshot streaming. General transactions across calls, joins,
+schema migrations, model decorators, relationships and indexes are unavailable.
 
 See the [server guide](https://github.com/nabedra/database/blob/main/server/docs/reference.md#configuration)
 for size syntax and worker configuration, and the
