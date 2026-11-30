@@ -111,6 +111,10 @@ struct Api {
     new_run: AtomicBool,
     /// Latest readiness sample and when it was taken.
     readiness: Mutex<Option<(Instant, bool)>>,
+    /// When a readiness probe last asked; the sampler idles without probes.
+    readiness_asked: Mutex<Option<Instant>>,
+    readiness_kick: tokio::sync::Notify,
+    readiness_sampled: tokio::sync::Notify,
 }
 impl Api {
     async fn load(&self) -> Result<LoadedControl> {
@@ -1249,6 +1253,9 @@ async fn api_process(
         authority_epoch: AtomicU64::new(0),
         new_run: AtomicBool::new(initialization_new),
         readiness: Mutex::new(None),
+        readiness_asked: Mutex::new(None),
+        readiness_kick: tokio::sync::Notify::new(),
+        readiness_sampled: tokio::sync::Notify::new(),
     });
     let authorizer = if api.bridge.is_some() {
         Some(
@@ -1336,9 +1343,13 @@ async fn api_process(
     let mut readiness_stop = stop.subscribe();
     let sampler = task::spawn(async move {
         loop {
-            let ready = owner.sample_readiness().await;
-            *owner.readiness.lock().unwrap() = Some((time::now(), ready));
-            tokio::select! { _ = readiness_stop.changed() => break, _ = time::sleep(READINESS_INTERVAL) => {} }
+            let asked = *owner.readiness_asked.lock().unwrap();
+            if asked.is_some_and(|at| time::now() - at <= READINESS_IDLE) {
+                let ready = owner.sample_readiness().await;
+                *owner.readiness.lock().unwrap() = Some((time::now(), ready));
+                owner.readiness_sampled.notify_waiters();
+            }
+            tokio::select! { _ = readiness_stop.changed() => break, _ = time::sleep(READINESS_INTERVAL) => {}, _ = owner.readiness_kick.notified() => {} }
         }
     });
     api.accepting.store(true, Ordering::Release);
@@ -1453,6 +1464,8 @@ async fn previous_run_reachable(
 }
 const READINESS_INTERVAL: Duration = Duration::from_secs(2);
 const READINESS_MAX_AGE: Duration = Duration::from_secs(5);
+/// Sampling stops when no probe asked for this long, and resumes on the next probe.
+const READINESS_IDLE: Duration = Duration::from_secs(60);
 impl Api {
     /// One bounded, read-only readiness sample: the control root and the catalog
     /// load, a live controller holds the scheduler, the catalog is fenced at
@@ -1488,9 +1501,22 @@ impl Api {
 /// Probes read the latest background sample and never wait on storage or a
 /// worker, so frequent load-balancer probes hold no admission slot for long.
 async fn readiness(State(api): State<Arc<Api>>) -> Response {
-    let sampled = *api.readiness.lock().unwrap();
-    let ready = api.accepting.load(Ordering::Acquire)
-        && sampled.is_some_and(|(at, ready)| ready && time::now() - at <= READINESS_MAX_AGE);
+    let fresh = |sampled: Option<(Instant, bool)>| {
+        sampled.filter(|(at, _)| time::now() - *at <= READINESS_MAX_AGE)
+    };
+    *api.readiness_asked.lock().unwrap() = Some(time::now());
+    let mut sampled = fresh(*api.readiness.lock().unwrap());
+    if sampled.is_none() {
+        // The first probe after an idle period wakes the sampler and waits
+        // for its one bounded sample; concurrent probes share that sample.
+        let done = api.readiness_sampled.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        api.readiness_kick.notify_one();
+        let _ = time::timeout_at(time::now() + Duration::from_millis(2500), done).await;
+        sampled = fresh(*api.readiness.lock().unwrap());
+    }
+    let ready = api.accepting.load(Ordering::Acquire) && sampled.is_some_and(|(_, ready)| ready);
     let mut response = Response::new(Body::from(if ready { "true" } else { "false" }));
     if !ready {
         *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
