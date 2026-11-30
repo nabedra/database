@@ -6,7 +6,7 @@ rust-version = "1.94.1"
 license = "MIT"
 repository = "https://github.com/nabedra/database"
 readme.workspace = true
-publish = ["crates-io"]
+publish = true
 description = "Nabedra OLTP storage"
 
 [features]

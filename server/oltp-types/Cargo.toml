@@ -7,7 +7,7 @@ description = "Shared OLTP metadata, identities and wire records"
 license = "MIT"
 repository = "https://github.com/nabedra/database"
 readme.workspace = true
-publish = ["crates-io"]
+publish = true
 
 [features]
 # Simulation-only protocol probes (the `sim_probe` module). No product build enables it.

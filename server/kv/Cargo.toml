@@ -7,7 +7,7 @@ description = "Nabedra's in-tree storage engine: an LSM with a group-committed j
 license = "MIT"
 repository = "https://github.com/nabedra/database"
 readme.workspace = true
-publish = ["crates-io"]
+publish = true
 
 [features]
 # Deterministic simulation (phase 9): forwards to nabedra-rt/sim, so the journal, flush and

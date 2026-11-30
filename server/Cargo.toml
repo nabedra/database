@@ -9,7 +9,7 @@ repository = "https://github.com/nabedra/database"
 readme = "README.md"
 keywords = ["database", "olap", "oltp", "distributed", "storage"]
 categories = ["database", "command-line-utilities"]
-publish = ["crates-io"]
+publish = true
 include = ["/src/", "/tests/", "/examples/", "/Cargo.lock", "/README.md", "/LICENSE*"]
 
 [workspace]

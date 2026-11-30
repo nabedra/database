@@ -7,7 +7,7 @@ description = "Nabedra's runtime seam: clock, task spawning, ids and the filesys
 license = "MIT"
 repository = "https://github.com/nabedra/database"
 readme.workspace = true
-publish = ["crates-io"]
+publish = true
 
 [lib]
 name = "nabedra_rt"
