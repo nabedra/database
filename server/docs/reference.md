@@ -140,6 +140,9 @@ export NABEDRA_S3_PREFIX='nabedra-v0/'
 server/target/debug/nabedra-db serve
 ```
 
+After every process from the previous run stops, reuse the same environment
+and add `--cold-start` to the native `serve` command.
+
 For development in this shared checkout, keep Cargo commands sequential and
 reuse `server/target`. The disk-saving settings are
 `CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`.

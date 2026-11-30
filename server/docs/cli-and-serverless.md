@@ -186,5 +186,5 @@ docker run --rm -p 8000:8000 \
 Put the config and protected secret files under the mounted directory with container-readable paths. Configure a workload role for control storage, verified TLS for external API/worker links, and an explicit reachable bind/advertise address. Listeners default to loopback. Separate workers use `database worker --bootstrap /run/secrets/worker.json`. No daemonization, cloud provisioning or registry upload occurs automatically.
 
 The [historical CLI acceptance ledger](../../docs/testing/cli-serverless-evidence.md)
-records an earlier S3 run, including a catalog migration check for that
-version. The migration command is unavailable in 0.3.0.
+records the 2026-11-16 S3 run, including a catalog migration check for
+that version. The migration command is unavailable in 0.3.0.

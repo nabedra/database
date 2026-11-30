@@ -277,12 +277,102 @@ scalar and can count more than 10,000 matches. `collect()` has no cursor.
 Use [OLAP query streaming](https://github.com/nabedra/database/blob/main/orm/python/docs/streaming.md)
 on a direct server connection to read larger results in primary-key order.
 
+## Errors and uncertain writes
+
+All client errors below derive from `NabedraError`, exported by `nabedra`.
+
+| Exception | Meaning |
+| --- | --- |
+| `ValidationError` | Invalid local input or server validation failure (code `validation_error`). |
+| `AuthenticationError` | Credentials are missing locally or the server rejected authentication. |
+| `NotFoundError` | Table does not exist, including a stale table ID. |
+| `ConflictError` | Duplicate table/key or a server commit conflict. |
+| `LimitExceededError` | Local input or a valid server error exceeds a limit. |
+| `OverloadedError` | HTTP 429 `overloaded`. A submission rejected this way was not applied and can be retried with backoff. |
+| `StorageError` | Server storage failed with outcome `not_applied`. Reads that repeatedly fail to fetch a partition settle with a storage error. |
+| `TransportError` | A read did not complete: its response was lost, the server could not finish it (HTTP 503 with code `outcome_unknown`), or a receipt wait timed out. A read changes nothing, so retry it. |
+| `ProtocolError` | Malformed or invalid read response, including an oversized response. |
+| `UnknownOutcomeError` | A mutation may have committed despite an unknown server outcome or a lost/invalid response. Raised only for mutations. |
+| `NabedraError` | Other valid server error, including HTTP 500 `internal_error`. |
+
+Errors expose `code`, `request_id`, `status_code` and `outcome`. Local errors may
+have no request ID or HTTP status. Server errors preserve their diagnostics;
+`outcome` can be `"not_applied"` or `"unknown"`, while some local/read failures
+have `None`. Only a mutation reports `"unknown"`: a read, a receipt poll or a
+stream that the server could not finish raises `TransportError` with code
+`outcome_unknown` and outcome `"not_applied"`, because reading changes nothing. A request UUID identifies one logical queued operation. While its record is
+retained, repeat the same UUID and exact body to attach to it. A different body
+conflicts. A read may run on a fresh snapshot after its record is retired.
+Use `read_retries` to retry eligible reads with fresh request IDs.
+
+After an uncertain write, keep the original UUID and exact body. A request can
+still commit after its response disappears. A synchronous error may carry the
+request ID alone. Use `submit()` for writes whose receipts you need and save
+both IDs when it returns. Reconcile the original write before issuing a new
+logical write.
+
+## Queue receipts
+
+Table and query methods wait for a result through the same worker queue as
+the receipt interface. The wait can fail after acceptance. An acceptance
+confirms the queue identity. A successful terminal receipt confirms commit
+for a mutation. This example uses the `guide_users`
+table from the first example and reads the bearer token from `NABEDRA_TOKEN`.
+
+```python
+from nabedra import Database
+
+client = Database(url="http://127.0.0.1:8000", mode="olap")
+table = client.table("guide_users")
+receipt = client.submit("query.count", {
+    "table_id": table.id,
+    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None,
+              "order_by": None, "limit": None},
+})
+print(receipt.run_id, receipt.request_id, receipt.state)
+terminal = receipt.wait(timeout=30)
+assert terminal.state == "succeeded", terminal.error
+print(terminal.result)
+
+# Reconnect through another API using the same database credentials.
+receipt = client.receipt(receipt.run_id, receipt.request_id)
+```
+
+`RequestReceipt` has `request_id`, `run_id`, `state`, `result`, `error`, and the
+`terminal` property. `poll()` returns a fresh receipt. `wait()` starts polls
+within its timeout budget and returns a terminal receipt when observed. A poll
+uses the remaining time as a socket timeout. A response that keeps arriving
+can finish later. Storage, overload and transport errors can end the wait
+early. Accepted work continues independently. A `not_applied`
+outcome on a polling error describes that observation only; it says nothing
+about the original operation. To learn what happened to a mutation, poll or
+wait again with the same run and request ID. A terminal receipt's `error` is
+returned as the server reported it. To retry an uncertain submission, preserve the
+original UUID and operation payload and pass `request_id=` to `submit()`.
+
+Receipt states are `queued`, `running`, `committing`, `reconciling`, `succeeded`,
+`failed`, and `abandoned`. Query results expire after the configured retention window. A later observation may return
+`NotFoundError`. Durable mutation decisions remain reconcilable after result
+expiration or a run change with the original identity and valid storage access.
+
+Every ready worker holds complete request records in RAM. An API restart or an
+individual worker failure can recover accepted work from another holder. A
+joining worker copies the queue before readiness. Shutdown attempts to drain
+accepted work. After every process stops, `--cold-start` fences the previous
+run and starts an empty queue. An old mutation receipt can still reconcile
+a durable success or failure, or report abandonment once the server can prove
+there was no publication. A storage outage can make that check fail temporarily.
+Losing the only worker loses its in-memory queue.
+
 ## Aggregates
 
 Aggregates compute dashboard numbers on the server, such as revenue by country,
 orders per status or the average basket, without collecting the rows. They run
 on the OLAP engine only. An OLTP server rejects an aggregate query with
 `ValidationError`.
+
+This example uses an existing `orders` table with string columns `country`
+and `status`, and a float column `amount`.
 
 ```python
 from nabedra import Database, agg, col
@@ -378,93 +468,6 @@ raises as `ValidationError`.
 Joins, `HAVING`, expressions inside aggregates, distinct counts and time
 bucketing are not available. For a per-day chart, store the day in its own
 column, such as `"2026-12-01"`, and group by it.
-
-## Errors and uncertain writes
-
-All client errors below derive from `NabedraError`, exported by `nabedra`.
-
-| Exception | Meaning |
-| --- | --- |
-| `ValidationError` | Invalid local input or server validation failure (code `validation_error`). |
-| `AuthenticationError` | Credentials are missing locally or the server rejected authentication. |
-| `NotFoundError` | Table does not exist, including a stale table ID. |
-| `ConflictError` | Duplicate table/key or a server commit conflict. |
-| `LimitExceededError` | Local input or a valid server error exceeds a limit. |
-| `OverloadedError` | HTTP 429 `overloaded`. A submission rejected this way was not applied and can be retried with backoff. |
-| `StorageError` | Server storage failed with outcome `not_applied`. Reads that repeatedly fail to fetch a partition settle with a storage error. |
-| `TransportError` | A read did not complete: its response was lost, the server could not finish it (HTTP 503 with code `outcome_unknown`), or a receipt wait timed out. A read changes nothing, so retry it. |
-| `ProtocolError` | Malformed or invalid read response, including an oversized response. |
-| `UnknownOutcomeError` | A mutation may have committed despite an unknown server outcome or a lost/invalid response. Raised only for mutations. |
-| `NabedraError` | Other valid server error, including HTTP 500 `internal_error`. |
-
-Errors expose `code`, `request_id`, `status_code` and `outcome`. Local errors may
-have no request ID or HTTP status. Server errors preserve their diagnostics;
-`outcome` can be `"not_applied"` or `"unknown"`, while some local/read failures
-have `None`. Only a mutation reports `"unknown"`: a read, a receipt poll or a
-stream that the server could not finish raises `TransportError` with code
-`outcome_unknown` and outcome `"not_applied"`, because reading changes nothing. A request UUID identifies one logical queued operation. While its record is
-retained, repeat the same UUID and exact body to attach to it. A different body
-conflicts. A read may run on a fresh snapshot after its record is retired.
-Use `read_retries` to retry eligible reads with fresh request IDs.
-
-After an uncertain write, keep the original UUID and exact body. A request can
-still commit after its response disappears. A synchronous error may carry the
-request ID alone. Use `submit()` for writes whose receipts you need and save
-both IDs when it returns. Reconcile the original write before issuing a new
-logical write.
-
-## Queue receipts
-
-Table and query methods wait for a result through the same worker queue as
-the receipt interface. The wait can fail after acceptance. An acceptance
-confirms the queue identity. A successful terminal receipt confirms commit
-for a mutation. This example uses the `guide_users`
-table from the first example and reads the bearer token from `NABEDRA_TOKEN`.
-
-```python
-from nabedra import Database
-
-client = Database(url="http://127.0.0.1:8000", mode="olap")
-table = client.table("guide_users")
-receipt = client.submit("query.count", {
-    "table_id": table.id,
-    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None,
-              "order_by": None, "limit": None},
-})
-print(receipt.run_id, receipt.request_id, receipt.state)
-terminal = receipt.wait(timeout=30)
-assert terminal.state == "succeeded", terminal.error
-print(terminal.result)
-
-# Reconnect through another API using the same database credentials.
-receipt = client.receipt(receipt.run_id, receipt.request_id)
-```
-
-`RequestReceipt` has `request_id`, `run_id`, `state`, `result`, `error`, and the
-`terminal` property. `poll()` returns a fresh receipt. `wait()` starts polls
-within its timeout budget and returns a terminal receipt when observed. A poll
-uses the remaining time as a socket timeout. A response that keeps arriving
-can finish later. Storage, overload and transport errors can end the wait
-early. Accepted work continues independently. A `not_applied`
-outcome on a polling error describes that observation only; it says nothing
-about the original operation. To learn what happened to a mutation, poll or
-wait again with the same run and request ID. A terminal receipt's `error` is
-returned as the server reported it. To retry an uncertain submission, preserve the
-original UUID and operation payload and pass `request_id=` to `submit()`.
-
-Receipt states are `queued`, `running`, `committing`, `reconciling`, `succeeded`,
-`failed`, and `abandoned`. Query results expire after the configured retention window. A later observation may return
-`NotFoundError`. Durable mutation decisions remain reconcilable after result
-expiration or a run change with the original identity and valid storage access.
-
-Every ready worker holds complete request records in RAM. An API restart or an
-individual worker failure can recover accepted work from another holder. A
-joining worker copies the queue before readiness. Shutdown attempts to drain
-accepted work. After every process stops, `--cold-start` fences the previous
-run and starts an empty queue. An old mutation receipt can still reconcile
-a durable success or failure, or report abandonment once the server can prove
-there was no publication. A storage outage can make that check fail temporarily.
-Losing the only worker loses its in-memory queue.
 
 ## Limits and scope
 
