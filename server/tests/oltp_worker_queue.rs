@@ -533,7 +533,7 @@ async fn u02_real_transport_preserves_maximum_logical_predicate_depth_and_reject
             let mut predicate=serde_json::json!({"op":"eq","column":"id","value":"needle"});
             for _ in 1..depth {predicate=serde_json::json!({"op":"and","args":[predicate]});}
             serde_json::json!({"request_id":id,"operation":"query.count","payload":{
-                "table_id":Uuid::from_u128(99),"query":{"select":null,"filter":predicate,"order_by":null,"limit":null}}}).to_string()
+                "table_id":Uuid::from_u128(99),"query":{"select":null,"filter":predicate,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}}).to_string()
         };
         let valid=Uuid::new_v4();
         let raw=make(valid,nabedra_database_server::protocol::MAX_PREDICATE_DEPTH);

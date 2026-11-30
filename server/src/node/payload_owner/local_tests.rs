@@ -37,7 +37,7 @@ async fn captured_count_ignores_limit_and_writes_nothing() {
     job.task = Task::Count {
         file,
         query: serde_json::from_value(
-            serde_json::json!({"select":null,"filter":null,"order_by":null,"limit":0}),
+            serde_json::json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":0}),
         )
         .unwrap(),
     };
@@ -259,6 +259,116 @@ fn prepare(job: &JobEnvelope, mutation: serde_json::Value, input: bool) -> Box<J
     };
     Box::new(j)
 }
+
+#[tokio::test]
+async fn captured_aggregate_transfers_groups_with_their_memory_charge() {
+    use crate::node::{
+        frame::{FrameReader, FrameWriter},
+        payload_stream,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+    let sender = LocalFixture::new().await;
+    let receiver = LocalFixture::new().await;
+    let mut job = sender.job.clone();
+    let query: crate::protocol::Query = serde_json::from_value(serde_json::json!({
+        "select": null,
+        "filter": null,
+        "group_by": ["v"],
+        "aggregates": [
+            {"name": "total", "fn": "sum", "column": "id"},
+            {"name": "count", "fn": "count", "column": null}
+        ],
+        "order_by": null,
+        "limit": 1
+    }))
+    .unwrap();
+    job.task = Task::Collect {
+        file: file(&job),
+        query: query.clone(),
+    };
+    let observation = async {
+        let (result, outgoing) = sender.run(job.clone()).await?;
+        let incoming = receiver.owners.try_admit(
+            &receiver.operation,
+            Role::Dependency,
+            receiver.guard.clone(),
+        )?;
+        let (tx, rx) = tokio::io::duplex(31);
+        let send_job = job.clone();
+        let send = nabedra_rt::task::spawn(async move {
+            let mut tx = payload_stream::send_result(
+                FrameWriter::new(Box::new(tx) as Box<dyn AsyncWrite + Unpin + Send>),
+                outgoing,
+                send_job,
+            )
+            .await?;
+            tx.shutdown().await.map_err(|_| OwnerError::Invalid)
+        });
+        let received = payload_stream::receive_result(
+            FrameReader::new(Box::new(rx) as Box<dyn AsyncRead + Unpin + Send>),
+            incoming,
+            job.clone(),
+        )
+        .await;
+        send.await.map_err(|_| OwnerError::Invalid)??;
+        let mut accepted = received?;
+        let part = accepted.lease.command(Command::TakeAggregate).await?;
+        let Reply::Aggregate(groups, charge) = part else {
+            return Err(OwnerError::Invalid);
+        };
+        let charged = charge.bytes();
+        let pool = &receiver.owners.shared.pool;
+        let resources = pool.resources();
+        // Model prior partitions held by this reduction. The group charge
+        // makes a full task reservation impossible until reduction releases it.
+        let prior = pool
+            .scheduler()
+            .charge_memory(
+                0,
+                resources.working_bytes() - resources.task_memory_limit_bytes + 1 - charged,
+            )
+            .map_err(|_| OwnerError::Invalid)?;
+        let watchdog = std::time::Duration::from_secs(3);
+        let dispose = accepted.lease.dispose();
+        tokio::pin!(dispose);
+        if let Ok(disposed) = nabedra_rt::time::timeout(watchdog, &mut dispose).await {
+            disposed?;
+        } else {
+            drop(prior);
+            dispose.await?;
+            return Err(OwnerError::LimitExceeded);
+        }
+        let mut next = receiver.owners.try_admit(
+            &receiver.operation,
+            Role::Dependency,
+            receiver.guard.clone(),
+        )?;
+        let initialized = nabedra_rt::time::timeout(watchdog, next.ready()).await;
+        drop(prior);
+        next.dispose().await?;
+        initialized.map_err(|_| OwnerError::LimitExceeded)??;
+        let rows =
+            crate::engine::aggregate::reduce_collect(&job.table, &query, [groups], 1024 * 1024)
+                .map_err(|_| OwnerError::Invalid)?;
+        Ok((result, accepted.envelope, charged, rows))
+    }
+    .await;
+    sender.finish().await;
+    receiver.finish().await;
+    let (result, received, charged, rows) = observation.unwrap();
+    assert_eq!(result, received);
+    assert!(matches!(
+        result.result,
+        JobResult::Aggregate { source_rows: 3, groups: 1, memory_bytes, .. }
+            if memory_bytes == charged && charged > 0
+    ));
+    assert_eq!(
+        serde_json::to_value(rows).unwrap(),
+        serde_json::json!([{"v": true, "total": 6, "count": 3}]),
+    );
+}
+
 #[tokio::test]
 async fn local_candidate_cancel_panic_and_buffered_drop_reap_on_workers() {
     for mode in ["cancel", "panic", "buffered"] {

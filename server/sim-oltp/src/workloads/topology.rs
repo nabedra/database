@@ -812,7 +812,7 @@ fn scan_query() -> Value {
     json!({
         "select": ["id", "value"],
         "filter": {"column": "value", "op": "ge", "value": FLOOR},
-        "order_by": null, "limit": null,
+        "group_by": null, "aggregates": null, "order_by": null, "limit": null,
     })
 }
 
@@ -1575,7 +1575,7 @@ async fn recreate(t: &Topo, client: &mut Client, node: u64) -> Option<String> {
     };
     let query = json!({
         "table_id": table,
-        "query": {"select": null, "filter": null, "order_by": null, "limit": null},
+        "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null},
     });
     loop {
         let id = fresh_id(node).await;
@@ -2530,7 +2530,7 @@ async fn exact_count(t: &Topo, table: Table) -> Result<Option<String>, String> {
     }
     let payload = json!({
         "table_id": ctx.table,
-        "query": {"select": null, "filter": null, "order_by": null, "limit": null},
+        "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null},
     });
     let id = fresh_id(CLIENTS[1]).await;
     let answer = t

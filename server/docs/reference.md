@@ -278,6 +278,51 @@ completion logs contain request IDs, static parsed operation names, elapsed
 time, status and error codes. They omit tokens, request payloads, rows and
 configuration values.
 
+## HTTP queries
+
+`query.collect`, `query.count` and `query.explain` take `payload.table_id` and
+`payload.query`. Every query supplies the six fields below. Set `group_by`
+and `aggregates` to `null` for a row query.
+
+```json
+{
+  "select": null,
+  "filter": {"op": "gt", "column": "amount", "value": 0.0},
+  "group_by": ["country", "status"],
+  "aggregates": [
+    {"name": "revenue", "fn": "sum", "column": "amount"},
+    {"name": "orders", "fn": "count", "column": null},
+    {"name": "avg_amount", "fn": "avg", "column": "amount"}
+  ],
+  "order_by": {"column": "revenue", "desc": true},
+  "limit": 20
+}
+```
+
+OLAP applies `filter` before grouping and applies `order_by` and `limit` to
+the resulting groups. A grouped query has 1 to 16 distinct schema columns
+in `group_by` and 1 to 64 entries in `aggregates`. With aggregates, `select`
+must be `null` and `order_by.column` must name a group key or an aggregate
+output. Each aggregate `name` is an identifier unique among the output
+columns. Results use ascending group-key order by default and to break sort
+ties. Float group keys treat both signs of zero as `0.0`.
+
+`count` takes `column: null` and returns an `int64`. `sum` and `avg` take an
+`int64` or `float64` column. `sum` returns the column type and fails with
+`limit_exceeded` if the final integer sum is outside the `int64` range. `avg`
+returns `float64`. Float sums and averages that exceed the finite `float64`
+range also return `limit_exceeded`. `min` and `max` preserve the type of an
+`int64`, `float64` or `utf8` column. A global aggregate uses `group_by: null` and produces one
+row before `limit`, even when no rows match. Its empty result has zero for
+`count` and `sum`, and `null` for `avg`, `min` and `max`.
+
+`query.collect` returns group keys followed by aggregate fields in request
+order and applies the existing 10,000-row and 8 MiB result limits.
+`query.count` returns the number of groups after `limit`. `query.explain`
+shows the aggregate step without scanning rows. Group tables count against
+the per-request memory budget. Aggregate validation errors use `invalid`
+(HTTP 400). OLTP rejects aggregate queries with the same code.
+
 ## Storage behavior and limits
 
 Within the prefix, `catalog.json` is the conditional publication root. It uses
@@ -305,7 +350,9 @@ route to the owning partition. Changed mutations rewrite only affected files;
 unchanged files retain their object references. Queries scan partitions on the
 shared workers. The coordinator combines their results with one global ordering,
 ascending-primary-key tie-break, limit and projection; count sums matches and
-applies the global limit. Explain remains metadata-only.
+applies the global limit. For aggregate queries, the workers send partial groups
+and the coordinator merges them in partition order before finalizing. Explain
+remains metadata-only.
 
 Concurrent mutations prepare private candidates from captured catalogs. Every
 affected partition and aggregate limit must pass before one conditional catalog
@@ -359,14 +406,15 @@ One partition file is decoded within one task's memory budget
 256 bytes per row, four times the decoded payload and four times the encoded file. A partition
 larger than that fails with `limit_exceeded`, so a wide table reaches fewer rows than the table
 limit: at the default budget, about 95,000 rows of 7 columns or 67,000 rows of 10 columns, fewer
-with large values. A collect is charged by the rows it retains for its result, not by the rows it
-scans, so a filtered collect over a large table is bounded by its matches.
+with large values. A limited row collect keeps at most the requested number of candidates per
+partition. With `select`, it retains the selected columns, the sort column and the primary key
+used to break ties. The reducer charges those candidates to the request memory budget.
 
 Partitioning does not multiply table, request, batch or result limits.
 Limits produce `limit_exceeded`, without truncation. Only server-generated
 Parquet snapshots are supported; this is not a general Parquet file importer.
 The server has no garbage collection, general transactions across calls, SQL,
-joins, grouping/aggregations, indexes or public result-streaming interface.
+joins, indexes or public result-streaming interface.
 Partition jobs can execute on separate worker processes through the configured
 cluster runtime. Query `count` is supported as described in the ORM guide.
 

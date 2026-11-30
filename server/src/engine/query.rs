@@ -10,7 +10,12 @@ use crate::protocol::{
     ErrorCode, MAX_BODY_BYTES, MAX_RESULT_ROWS, Outcome, ProtocolError, Query, Row, TableDescriptor,
 };
 pub(crate) use crate::query_semantics::{compare_rows, matches_filter};
-use std::io::{self, Write};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::BinaryHeap,
+    io::{self, Write},
+};
 
 /// Filter, order, limit, then project. Oversized results fail without truncation.
 #[allow(dead_code)] // Retained pure evaluator API, exercised by query integration tests.
@@ -28,14 +33,98 @@ pub fn collect(
     finish_collect(table, query, matched)
 }
 
-/// Filter and locally order full rows; retain key/sort columns until reduction.
-pub(super) fn local_collect(table: &TableDescriptor, query: &Query, rows: Vec<Row>) -> Vec<Row> {
-    let mut matched: Vec<Row> = rows
-        .into_iter()
-        .filter(|row| matches_filter(query, row))
+/// Keep one extra candidate to detect the public result row limit after merging.
+pub(crate) fn collect_candidate_limit(query: &Query) -> usize {
+    limited_len(MAX_RESULT_ROWS + 1, query.limit)
+}
+
+/// Columns needed to combine partition results and project the final rows.
+pub(crate) fn retained_collect_table<'a>(
+    table: &'a TableDescriptor,
+    query: &Query,
+) -> Cow<'a, TableDescriptor> {
+    let Some(select) = &query.select else {
+        return Cow::Borrowed(table);
+    };
+    let schema = select
+        .iter()
+        .chain(std::iter::once(&table.key))
+        .chain(query.order_by.iter().map(|order| &order.column))
+        .map(|column| (column.clone(), table.schema[column]))
         .collect();
-    matched.sort_unstable_by(|a, b| compare_rows(table, query, a, b));
-    matched
+    Cow::Owned(TableDescriptor {
+        id: table.id,
+        name: table.name.clone(),
+        schema,
+        key: table.key.clone(),
+        format: table.format,
+    })
+}
+
+struct OrderedRow<'a> {
+    row: Row,
+    table: &'a TableDescriptor,
+    query: &'a Query,
+}
+
+impl Ord for OrderedRow<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_rows(self.table, self.query, &self.row, &other.row)
+    }
+}
+
+impl PartialOrd for OrderedRow<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for OrderedRow<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for OrderedRow<'_> {}
+
+/// Filter complete rows before dropping columns and retaining the partition's top rows.
+pub(super) fn local_collect(table: &TableDescriptor, query: &Query, rows: Vec<Row>) -> Vec<Row> {
+    let limit = collect_candidate_limit(query);
+    if limit == 0 {
+        return Vec::new();
+    }
+    let retained = retained_collect_table(table, query);
+    let retain = |mut row: Row| {
+        if let Cow::Owned(table) = &retained {
+            row.retain(|column, _| table.schema.contains_key(column));
+        }
+        row
+    };
+    let count = rows.len();
+    let matched = rows.into_iter().filter(|row| matches_filter(query, row));
+    if count <= limit {
+        let mut result: Vec<Row> = matched.map(retain).collect();
+        result.sort_unstable_by(|a, b| compare_rows(table, query, a, b));
+        return result;
+    }
+    let mut heap: BinaryHeap<OrderedRow<'_>> = BinaryHeap::new();
+    for row in matched {
+        if heap.len() < limit {
+            heap.push(OrderedRow {
+                row: retain(row),
+                table,
+                query,
+            });
+        } else if let Some(mut worst) = heap.peek_mut()
+            && compare_rows(table, query, &row, &worst.row).is_lt()
+        {
+            worst.row = retain(row);
+        }
+    }
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|entry| entry.row)
+        .collect()
 }
 
 pub(super) fn local_count(query: &Query, rows: &[Row]) -> u64 {
@@ -48,7 +137,8 @@ pub(crate) fn reduce_collect(
     query: &Query,
     rows: &[Row],
 ) -> Result<Vec<Row>, ProtocolError> {
-    crate::snapshot::check_rows_memory(table, rows, 0)?;
+    let retained = retained_collect_table(table, query);
+    crate::snapshot::check_rows_memory(&retained, rows, 0)?;
     finish_collect(table, query, rows.iter().collect())
 }
 
@@ -64,8 +154,12 @@ fn finish_collect(
     if result_len == 0 {
         return Ok(Vec::new());
     }
-    matched.sort_unstable_by(|a, b| compare_rows(table, query, a, b));
-    matched.truncate(result_len);
+    let compare = |a: &&Row, b: &&Row| compare_rows(table, query, a, b);
+    if result_len < matched.len() {
+        matched.select_nth_unstable_by(result_len, compare);
+        matched.truncate(result_len);
+    }
+    matched.sort_unstable_by(compare);
     let result: Vec<Row> = matched
         .into_iter()
         .map(|row| match &query.select {
@@ -109,6 +203,43 @@ pub fn explain(table: &TableDescriptor, query: &Query) -> Result<String, Protoco
             .map_err(|_| error(ErrorCode::InternalError, "filter serialization failed"))?,
         None => "none".into(),
     };
+    if let Some(aggregates) = &query.aggregates {
+        use crate::protocol::AggregateFn;
+        let groups = query.group_by.as_deref().unwrap_or_default().join(", ");
+        let grouping = if groups.is_empty() { "global" } else { &groups };
+        let specs = aggregates
+            .iter()
+            .map(|spec| {
+                let function = match spec.function {
+                    AggregateFn::Count => "count",
+                    AggregateFn::Sum => "sum",
+                    AggregateFn::Avg => "avg",
+                    AggregateFn::Min => "min",
+                    AggregateFn::Max => "max",
+                };
+                format!(
+                    "{}={function}({})",
+                    spec.name,
+                    spec.column.as_deref().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sort = match &query.order_by {
+            Some(order) => {
+                let direction = if order.desc { "DESC" } else { "ASC" };
+                format!("{} {direction}; tie-breaker {grouping} ASC", order.column)
+            }
+            None => format!("{grouping} ASC"),
+        };
+        let limit = query.limit.map_or_else(|| "none".into(), |n| n.to_string());
+        let explanation = format!(
+            "scan {} ({})\nfilter {filter}\naggregate group by {grouping}: {specs}\nsort {sort}\nlimit {limit}",
+            table.name, table.id,
+        );
+        check_body_budget(&explanation)?;
+        return Ok(explanation);
+    }
     let sort = match &query.order_by {
         Some(order) => format!(
             "{} {}; tie-breaker {} ASC",
@@ -139,7 +270,7 @@ fn validate(table: &TableDescriptor, query: &Query) -> Result<(), ProtocolError>
     query.validate(&table.schema)
 }
 
-fn limited_len(len: usize, limit: Option<u64>) -> usize {
+pub(super) fn limited_len(len: usize, limit: Option<u64>) -> usize {
     limit
         .and_then(|n| usize::try_from(n).ok())
         .map_or(len, |n| len.min(n))

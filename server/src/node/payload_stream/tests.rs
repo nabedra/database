@@ -223,7 +223,7 @@ async fn grouped_requests_prepared_and_grammar() {
     for kind in ["count", "collect", "error"] {
         let mut j = serde_json::to_value(&job).unwrap();
         if kind != "error" {
-            j["task"] = serde_json::json!({"kind":kind,"payload":{"file":j["task"]["payload"]["file"],"query":{"select":null,"filter":null,"order_by":null,"limit":null}}});
+            j["task"] = serde_json::json!({"kind":kind,"payload":{"file":j["task"]["payload"]["file"],"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});
         }
         let mut r = serde_json::to_value(&result).unwrap();
         r["result"] = if kind == "error" {

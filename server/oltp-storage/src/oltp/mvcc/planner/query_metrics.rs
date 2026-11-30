@@ -265,7 +265,7 @@ mod tests {
     fn query(column: &str, literal: &str, limit: u64) -> Query {
         serde_json::from_value(json!({
             "filter":{"column":column,"op":"eq","value":literal},
-            "select":["id"],"order_by":null,"limit":limit,
+            "select":["id"],"group_by":null,"aggregates":null,"order_by":null,"limit":limit,
         }))
         .unwrap()
     }

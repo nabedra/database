@@ -517,7 +517,7 @@ class Driver:
         point = self.point('table.get', 0)
         scan = envelope('query.collect', {'table_id': self.table.id,
                         'query': {'select': None, 'filter': {'op': 'eq', 'column': 'id', 'value': 0},
-                                  'order_by': None, 'limit': 1}})
+                                  'group_by': None, 'aggregates': None, 'order_by': None, 'limit': 1}})
         expected = {'id': 0, 'value': 17}
         for request, result in ((point, expected), (scan, [expected])):
             request_id = request['request_id']

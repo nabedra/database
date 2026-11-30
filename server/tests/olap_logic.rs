@@ -262,7 +262,7 @@ impl Translator {
         }
         if op.starts_with("query.") && !payload.contains_key("query") {
             let mut query = Map::new();
-            for key in ["select", "filter", "order_by", "limit"] {
+            for key in ["select", "filter", "group_by", "aggregates", "order_by", "limit"] {
                 query.insert(key.into(), payload.remove(key).unwrap_or(Value::Null));
             }
             payload.insert("query".into(), Value::Object(query));
@@ -977,7 +977,7 @@ fn rendering_and_translation() {
     assert_eq!(op, "query.count");
     assert_eq!(
         payload,
-        json!({"table_id":"abc","query":{"select":null,"filter":null,"order_by":null,"limit":3}})
+        json!({"table_id":"abc","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":3}})
     );
     let (_, payload) = tr
         .translate(r#"{"op":"table.get","table":"missing","key":1}"#)

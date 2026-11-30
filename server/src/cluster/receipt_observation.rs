@@ -250,7 +250,9 @@ mod tests {
             run_id: script.accepted.run_id,
             request_id: script.accepted.request_id,
             state: RequestState::Succeeded,
-            result: Some(serde_json::json!({"original":17})),
+            result: Some(
+                serde_json::value::to_raw_value(&serde_json::json!({"original":17})).unwrap(),
+            ),
             error: None,
         }
     }
@@ -511,7 +513,10 @@ mod tests {
                 "a transient receipt error must recover the accepted result"
             );
             let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(value["data"], original.result.unwrap());
+            assert_eq!(
+                value["data"],
+                serde_json::from_str::<serde_json::Value>(original.result.unwrap().get()).unwrap()
+            );
             assert_eq!(value["request_id"], original.request_id.to_string());
             assert_eq!(
                 *script.submissions.lock().unwrap(),

@@ -119,6 +119,14 @@ async fn publish(engine: &Engine<Backend>, table: &TableDescriptor, rows: &[Row]
         .unwrap();
 }
 async fn publish_partitioned(engine: &Engine<Backend>, table: &TableDescriptor, rows: &[Row]) {
+    publish_ranges(engine, table, rows, &[2]).await;
+}
+async fn publish_ranges(
+    engine: &Engine<Backend>,
+    table: &TableDescriptor,
+    rows: &[Row],
+    cuts: &[i64],
+) {
     use nabedra_database_server::{
         commit::PendingObject,
         storage::{KeyRange, PartitionFile, TableData},
@@ -127,31 +135,23 @@ async fn publish_partitioned(engine: &Engine<Backend>, table: &TableDescriptor, 
     let mut candidate = session.candidate();
     let mut files = Vec::new();
     let mut uploads = Vec::new();
-    for (index, (part, range)) in [
-        (
-            rows.iter()
-                .filter(|r| matches!(r["id"], Scalar::Int64(n) if n < 2))
-                .cloned()
-                .collect::<Vec<_>>(),
-            KeyRange {
-                lower: None,
-                upper: Some(Key::Int64(2)),
-            },
-        ),
-        (
-            rows.iter()
-                .filter(|r| matches!(r["id"], Scalar::Int64(n) if n >= 2))
-                .cloned()
-                .collect::<Vec<_>>(),
-            KeyRange {
-                lower: Some(Key::Int64(2)),
-                upper: None,
-            },
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let lower = std::iter::once(None).chain(cuts.iter().copied().map(Some));
+    let upper = cuts.iter().copied().map(Some).chain(std::iter::once(None));
+    for (index, (lower, upper)) in lower.zip(upper).enumerate() {
+        let part = rows
+            .iter()
+            .filter(|row| {
+                let Scalar::Int64(id) = row["id"] else {
+                    unreachable!()
+                };
+                lower.is_none_or(|lower| id >= lower) && upper.is_none_or(|upper| id < upper)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let range = KeyRange {
+            lower: lower.map(Key::Int64),
+            upper: upper.map(Key::Int64),
+        };
         let encoded =
             snapshot::encode_partition_range(table, part, range, PartitionSize::default())
                 .unwrap()
@@ -184,6 +184,8 @@ fn all(table: &TableDescriptor) -> QueryPayload {
         query: Query {
             select: None,
             filter: None,
+            group_by: None,
+            aggregates: None,
             order_by: None,
             limit: None,
         },
@@ -247,7 +249,7 @@ async fn mixed_get_composed_query_count_and_metadata_explain() {
     let mut payload = all(&table);
     payload.query = serde_json::from_value(serde_json::json!({
         "filter": {"op":"and", "args":[{"op":"eq", "column":"flag", "value":true}, {"op":"gt", "column":"number", "value":0.0}]},
-        "order_by":{"column":"number", "desc":true}, "select":["text"], "limit":1
+        "group_by":null,"aggregates":null,"order_by":{"column":"number", "desc":true}, "select":["text"], "limit":1
     })).unwrap();
     assert_eq!(
         engine.collect(payload.clone()).await.unwrap(),
@@ -630,4 +632,158 @@ async fn partition_workers_capture_across_drop_and_drain_after_error() {
         assert!(take_keys(&engine).is_empty());
         workers.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn grouped_aggregates_match_a_reference_over_four_partitions() {
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    let (engine, table, _, workers) = fixture().await;
+    let rows: Vec<_> = (0..16)
+        .map(|id| {
+            let text = ["ES", "FR", "JP"][id as usize % 3];
+            row(id, text, (id * id % 7) as f64 - 2.0, id % 2 == 0)
+        })
+        .collect();
+    publish_ranges(&engine, &table, &rows, &[4, 8, 12]).await;
+    let mut payload = QueryPayload {
+        table_id: table.id,
+        query: serde_json::from_value(json!({
+            "select": null,
+            "filter": {"op":"gt", "column":"number", "value":-2.0},
+            "group_by": ["text", "flag"],
+            "aggregates": [
+                {"name":"matched", "fn":"count", "column":null},
+                {"name":"net", "fn":"sum", "column":"number"},
+                {"name":"id_sum", "fn":"sum", "column":"id"},
+                {"name":"average", "fn":"avg", "column":"number"},
+                {"name":"first", "fn":"min", "column":"id"},
+                {"name":"last", "fn":"max", "column":"id"}
+            ],
+            "order_by": {"column":"matched", "desc":true},
+            "limit": null
+        }))
+        .unwrap(),
+    };
+    let mut groups = BTreeMap::<_, Vec<(i64, f64)>>::new();
+    for row in &rows {
+        let (Scalar::Int64(id), Scalar::Utf8(text), Scalar::Float64(number), Scalar::Bool(flag)) =
+            (&row["id"], &row["text"], &row["number"], &row["flag"])
+        else {
+            unreachable!()
+        };
+        if *number > -2.0 {
+            groups
+                .entry((text, *flag))
+                .or_default()
+                .push((*id, *number));
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(_, values)| std::cmp::Reverse(values.len()));
+    let expected: Vec<Value> = groups
+        .into_iter()
+        .map(|((text, flag), values)| {
+            let net = values.iter().map(|(_, number)| number).sum::<f64>();
+            json!({
+                "text": text, "flag": flag, "matched": values.len(), "net": net,
+                "id_sum": values.iter().map(|(id, _)| id).sum::<i64>(),
+                "average": net / values.len() as f64,
+                "first": values.iter().map(|(id, _)| id).min().unwrap(),
+                "last": values.iter().map(|(id, _)| id).max().unwrap(),
+            })
+        })
+        .collect();
+    assert!(expected.len() > 3);
+    let result = engine
+        .execute(Operation::Collect(payload.clone()))
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(result).unwrap(), json!(expected));
+    assert_eq!(
+        engine.count(payload.clone()).await.unwrap(),
+        expected.len() as u64
+    );
+    payload.query.limit = Some(3);
+    let result = engine
+        .execute(Operation::Collect(payload.clone()))
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(result).unwrap(), json!(expected[..3]));
+    assert_eq!(engine.count(payload.clone()).await.unwrap(), 3);
+    take_keys(&engine);
+    let explain = engine.explain(payload).await.unwrap();
+    assert!(explain.contains("aggregate group by text, flag: matched=count(), net=sum(number)"));
+    assert!(explain.contains("partitions 4; worker execution"));
+    assert!(
+        take_keys(&engine)
+            .iter()
+            .all(|key| !key.ends_with(".parquet"))
+    );
+    workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn dr10_top_n_at_the_table_row_limit() {
+    let (engine, _, _, workers) = fixture().await;
+    let columns = ["id", "c0", "c1", "c2", "c3", "c4", "c5"];
+    let table = engine
+        .create(CreatePayload {
+            name: "wide".into(),
+            schema: columns
+                .into_iter()
+                .map(|name| (name.into(), ColumnType::Int64))
+                .collect(),
+            key: "id".into(),
+            format: TableFormat::Parquet,
+        })
+        .await
+        .unwrap();
+    let rows: Vec<Row> = (0..MAX_TABLE_ROWS as i64)
+        .map(|id| {
+            columns
+                .into_iter()
+                .zip([id, id % 17, id * 2, id, id, id, id % 2])
+                .map(|(name, value)| (name.into(), Scalar::Int64(value)))
+                .collect()
+        })
+        .collect();
+    publish_ranges(&engine, &table, &rows, &[MAX_TABLE_ROWS as i64 / 2]).await;
+    drop(rows);
+
+    let mut payload = all(&table);
+    payload.query.select = Some(vec!["id".into()]);
+    payload.query.limit = Some(100);
+    assert_eq!(engine.count(payload.clone()).await.unwrap(), 100);
+    let result = engine
+        .collect(payload.clone())
+        .await
+        .expect("the limited projection fits at the documented table row limit");
+    assert_eq!(
+        result,
+        (0..100)
+            .map(|id| [("id".into(), Scalar::Int64(id))].into())
+            .collect::<Vec<Row>>()
+    );
+
+    payload.query.select = Some(vec!["c1".into()]);
+    payload.query.filter = Some(Predicate::Comparison(Comparison {
+        op: ComparisonOp::Eq,
+        column: "c5".into(),
+        value: Scalar::Int64(0),
+    }));
+    payload.query.order_by = Some(OrderBy {
+        column: "c0".into(),
+        desc: true,
+    });
+    payload.query.limit = Some(10);
+    let expected: Vec<Row> = (0..MAX_TABLE_ROWS as i64)
+        .filter(|id| id % 17 == 16 && id % 2 == 0)
+        .take(10)
+        .map(|id| [("c1".into(), Scalar::Int64(id * 2))].into())
+        .collect();
+    assert_eq!(engine.collect(payload.clone()).await.unwrap(), expected);
+    payload.query.limit = Some(0);
+    assert!(engine.collect(payload).await.unwrap().is_empty());
+    workers.shutdown().await.unwrap();
 }

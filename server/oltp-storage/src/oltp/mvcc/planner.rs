@@ -225,6 +225,10 @@ impl NativePlanner {
     ) -> Result<PlannedOperation, PlanError> {
         let operation = self
             .cpu(owner.clone(), move || {
+                if let Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) = &operation
+                {
+                    p.query.validate_oltp()?;
+                }
                 operation.validate()?;
                 Ok(operation)
             })
