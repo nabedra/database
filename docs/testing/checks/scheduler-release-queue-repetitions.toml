@@ -1,0 +1,14 @@
+id = "scheduler-release-queue-repetitions"
+module = "scheduler"
+kinds = ["U"]
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["Q01", "Q02", "Q06", "U01"]
+tiers = ["T0"]
+command = ["bash", "-euo", "pipefail", "-c", '''
+cargo test --locked --manifest-path server/Cargo.toml --test queue_catalog_events --test queued_api
+python3 scripts/testing/catalog.py new --base 8efc4f081520197ea8c17827c05a7aa58737d538 --head HEAD --json | python3 scripts/testing/repeat_gate.py
+''']
+cwd = "."
+timeout_s = 1500
+needs = []
+result_parser = "exit-code"
