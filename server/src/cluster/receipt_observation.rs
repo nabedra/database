@@ -93,6 +93,11 @@ pub(super) async fn route<Q: QueueAccess, S>(
         let receipt = match observation {
             Ok(receipt) => receipt,
             Err(error) => {
+                if !mutation && error.code == protocol::ErrorCode::Unauthorized {
+                    // The accepted context can lose object access before its
+                    // receipt is delivered. Report the unreadable result.
+                    return Ok(unobserved(id, mutation));
+                }
                 if !transient(error.code) {
                     return Ok(route_failure(id, true, error));
                 }
@@ -367,6 +372,28 @@ mod tests {
             );
             assert_once(&script, &body, &context, 3);
         }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn q04_read_losing_object_access_returns_storage_error() {
+        let (script, body, context) = fixture_for(false);
+        script
+            .replies
+            .lock()
+            .unwrap()
+            .push_back((Duration::ZERO, Err(failure(ErrorCode::Unauthorized))));
+        let response = route(
+            &script,
+            body.clone(),
+            Some(context.clone()),
+            IngressCharge(script.released.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 503);
+        let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(value["error"]["code"], "storage_unavailable");
+        assert_eq!(value["error"]["outcome"], "not_applied");
+        assert_once(&script, &body, &context, 1);
     }
     #[tokio::test(start_paused = true)]
     async fn u02_q06_nontransient_malformed_and_foreign_receipts_stop_immediately() {
