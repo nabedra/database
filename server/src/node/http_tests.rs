@@ -168,3 +168,33 @@ fn u02_unsigned_success_or_bad_signature_cannot_prove_open_or_closed() {
         assert!(checked_small_reply(&a, &"0".repeat(128), status, bytes, context, &root).is_err());
     }
 }
+
+#[test]
+fn u02_correlated_operation_errors_keep_the_worker_diagnostic() {
+    for (code, message, outcome) in [
+        (
+            ErrorCode::LimitExceeded,
+            "table exceeds 100000 rows",
+            Outcome::NotApplied,
+        ),
+        (
+            ErrorCode::Overloaded,
+            "worker memory is temporarily unavailable",
+            Outcome::NotApplied,
+        ),
+        (
+            ErrorCode::StorageUnavailable,
+            "catalog read unavailable",
+            Outcome::Unknown,
+        ),
+    ] {
+        let error = ProtocolError::new(code, message, outcome);
+        let response = crate::api::response::encode_error(Some(id(6)), error.clone());
+        assert_eq!(
+            decode_operation_error(id(6), response.status, &response.body).unwrap(),
+            error
+        );
+        assert!(decode_operation_error(id(7), response.status, &response.body).is_err());
+        assert!(decode_operation_error(id(6), 400, &response.body).is_err());
+    }
+}

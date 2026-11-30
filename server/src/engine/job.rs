@@ -85,7 +85,7 @@ pub(crate) fn run_captured<B: ObjectStore>(
                     payload_bytes: *payload_bytes,
                 }),
             };
-            partition::load_file(runtime, storage, &job.table, &file).map_err(|e| failure(e.code))
+            partition::load_file(runtime, storage, &job.table, &file).map_err(JobError::from)
         })
         .transpose()?;
     run_loaded(job, loaded, output)
@@ -202,7 +202,7 @@ pub(crate) async fn prepare_captured<B: ObjectStore>(
         let prepared =
             partition::download_file_reserving(storage, pool, request, &job.table, file, reserve)
                 .await
-                .map_err(|e| failure(e.code))?;
+                .map_err(JobError::from)?;
         let (file, bytes, charge) = prepared.into_parts();
         Ok((
             CapturedInput {
@@ -216,7 +216,7 @@ pub(crate) async fn prepare_captured<B: ObjectStore>(
             .scheduler()
             .reserve_memory(request, 0, reserve)
             .await
-            .map_err(|e| failure(e.code))?;
+            .map_err(JobError::from)?;
         Ok((
             CapturedInput {
                 file: None,
@@ -261,7 +261,7 @@ pub(crate) fn run_prepared(
         .file
         .map(|file| {
             partition::decode_downloaded(&job.table, &file, input.bytes)
-                .map_err(|e| failure(e.code))
+                .map_err(JobError::from)
         })
         .transpose()?;
     run_loaded(job, loaded, output)
@@ -317,7 +317,7 @@ fn run_loaded(
             ..
         } => {
             let changed =
-                mutation::apply(&job.table, &m.operation(), rows).map_err(|e| failure(e.code))?;
+                mutation::apply(&job.table, &m.operation(), rows).map_err(JobError::from)?;
             let effect = match changed.result {
                 mutation::MutationResult::Null => Effect::Null {},
                 mutation::MutationResult::Count(value) => Effect::Count {
@@ -350,7 +350,7 @@ fn run_loaded(
                             })
                     },
                 )
-                .map_err(|e| failure(e.code))?;
+                .map_err(JobError::from)?;
             }
             return output.accept_prepared(job, producer.finish()?);
         }
