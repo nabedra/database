@@ -97,7 +97,6 @@ struct QueueExchanges {
 impl QueueExchanges {
     fn new() -> Self {
         Self {
-            // Leave room in the worker's sixteen submission and eight receipt slots.
             submits: Semaphore::new(8),
             lookups: Semaphore::new(4),
         }
@@ -617,9 +616,15 @@ impl Api {
         &self,
         command: crate::node::queue_runtime::Command,
     ) -> Result<crate::node::queue_runtime::Reply> {
-        let submission = matches!(command, crate::node::queue_runtime::Command::Submit { .. });
+        use crate::node::queue_runtime::Command;
+        let submission = matches!(command, Command::Submit { .. });
         // Wait before loading authority. Expiry here precedes any signed exchange.
-        let _permit = self.queue_exchanges.acquire(submission).await?;
+        let _permit = match &command {
+            Command::Submit { .. } | Command::Lookup { .. } => {
+                Some(self.queue_exchanges.acquire(submission).await?)
+            }
+            _ => None,
+        };
         let loaded = self.load().await?;
         let root = loaded.root();
         let node = crate::node::queue_runtime::scheduler(root)?;
@@ -1640,6 +1645,17 @@ mod queue_response_tests {
             .await,
         )
         .await;
+
+        // A full user receipt lane must still let provider drain progress.
+        let lookups = api.queue_exchanges.lookups.try_acquire_many(4).unwrap();
+        let Err(control) = api
+            .queue_call(crate::node::queue_runtime::Command::Stats)
+            .await
+        else {
+            panic!("expected the peer's injected control failure");
+        };
+        assert_eq!(control.code, ErrorCode::StorageUnavailable);
+        drop(lookups);
 
         peer.abort();
         let _ = peer.await;
