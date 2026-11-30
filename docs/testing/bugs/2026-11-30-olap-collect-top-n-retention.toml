@@ -1,0 +1,14 @@
+id = "REVIEW-olap-collect-top-n-retention"
+title = "A limited OLAP projection can exceed memory before the collect reducer applies its limit"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-G08"]
+scenarios = ["U01", "M01", "M02"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/tests/engine_read.rs dr10_top_n_at_the_table_row_limit"
+seed = "unknown"
+why_not_caught = "Previous collect coverage used small tables or selective filters, so it did not retain enough wide matching rows to exhaust the reducer before projection and limit."
+invariant_added = "On a 100,000-row table in decodable partitions, a narrow ordered limit returns the expected rows and matches count even when holding every full matching row would exceed the reducer budget. Distributed candidates retain the primary key and sort column and obey the worker result cap."
+fix_commits = ["a161660429b30938464e15be9773e1396524ac04"]
+revert_patch_ok = true
