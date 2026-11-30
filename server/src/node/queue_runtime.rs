@@ -465,7 +465,7 @@ impl QueueRuntime {
             return;
         };
         let active = self.active.lock().unwrap().clone();
-        if retire_expired(q, &active, now_ms(), retention_ms) > 0 {
+        if retire_expired(q, now_ms(), retention_ms, |key| active.contains(key)) > 0 {
             let mut first = self.first_seen.lock().unwrap();
             first.retain(|key, _| q.record(key.clone()).is_some());
         }
@@ -740,15 +740,15 @@ fn retirable(record: &RequestRecord, now_ms: u64, retention_ms: u64) -> bool {
 }
 
 /// Remove every retirable record except `active` ones. Returns how many.
-fn retire_expired(
+pub(crate) fn retire_expired(
     q: &mut RequestQueue,
-    active: &BTreeSet<RequestKey>,
     now_ms: u64,
     retention_ms: u64,
+    is_active: impl Fn(&RequestKey) -> bool,
 ) -> usize {
     let due = q
         .records()
-        .filter(|r| !active.contains(&r.identity()) && retirable(r, now_ms, retention_ms))
+        .filter(|r| retirable(r, now_ms, retention_ms) && !is_active(&r.identity()))
         .map(|r| (r.identity(), r.version))
         .collect::<Vec<_>>();
     due.into_iter()
@@ -3065,7 +3065,7 @@ mod join_tests {
             finish(&mut q, request + 1, true, 200, now);
             request += 2;
             now += 1_000;
-            retire_expired(&mut q, &BTreeSet::new(), now, limits.result_retention_ms);
+            retire_expired(&mut q, now, limits.result_retention_ms, |_| false);
         }
         assert!(
             q.records().count() <= 2,
@@ -3080,16 +3080,19 @@ mod join_tests {
         assert_eq!(
             retire_expired(
                 &mut q,
-                &BTreeSet::new(),
                 now + 1,
-                limits.result_retention_ms
+                limits.result_retention_ms,
+                |_| false,
             ),
             0
         );
         assert!(q.record(id(request)).is_some_and(|r| r.result_expired));
         // An active record is never retired under its runner.
         let active: BTreeSet<RequestKey> = [RequestKey::from(id(request))].into();
-        assert_eq!(retire_expired(&mut q, &active, u64::MAX, 1), 0);
+        assert_eq!(
+            retire_expired(&mut q, u64::MAX, 1, |key| active.contains(key)),
+            0
+        );
     }
 
     /// SCHED-6 measurement: copying a queue of `n` records page by page.

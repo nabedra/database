@@ -169,12 +169,19 @@ impl LocalQueue {
         // No await occurs while this short admission transition is serialized.
         let _submission = self.submissions.lock().unwrap();
         {
-            let state = self.state.lock().unwrap();
-            let q = state.as_ref().ok_or_else(unavailable)?;
+            let mut state = self.state.lock().unwrap();
+            let q = state.as_mut().ok_or_else(unavailable)?;
+            let active = self.active.lock().unwrap();
+            crate::node::queue_runtime::retire_expired(
+                q,
+                now(),
+                self.config.result_retention_ms,
+                |key| active.contains(&key.request_id),
+            );
             if q.record(id).is_some_and(|record| {
-                record.accepted
-                    && (record.state.terminal() || self.active.lock().unwrap().contains(&id))
+                record.accepted && (record.state.terminal() || active.contains(&id))
             }) {
+                drop(active);
                 drop(state);
                 return self
                     .state
@@ -920,6 +927,29 @@ mod tests {
         }
         let receipt = queue.receipt(&engine, fence.run_id, id).await;
         assert!(matches!(receipt, Err(error) if error.code == ErrorCode::Conflict));
+        threads.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn q01_local_admission_retires_an_expired_read() {
+        let (engine, queue, _fence, threads) = local_fixture("local-retirement/").await;
+        let id = nabedra_rt::ids::uuid_v4();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "request_id": id, "operation": "table.list", "payload": {}
+        }))
+        .unwrap();
+        let first = {
+            let mut state = queue.state.lock().unwrap();
+            let q = state.as_mut().unwrap();
+            let proposal = q.propose(body.clone(), 0).unwrap();
+            q.acknowledge_version(id, proposal.version, queue.member)
+                .unwrap();
+            let response = crate::api::response::encode_success(id, &serde_json::json!([]), false);
+            q.finish(id, response.status, response.body, 0).unwrap();
+            proposal.sequence
+        };
+        let record = queue.submit(engine.clone(), body).await.unwrap();
+        assert!(record.sequence > first);
+        assert_eq!(queue.wait(&engine, &record).await.unwrap().status, 200);
         threads.shutdown().await.unwrap();
     }
     #[tokio::test]
