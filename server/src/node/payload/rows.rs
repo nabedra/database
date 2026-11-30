@@ -131,7 +131,7 @@ pub fn encode_rows(
         .finish()
         .map_err(|_| invalid())
 }
-struct Sink(SpoolWriter);
+pub(super) struct Sink(pub(super) SpoolWriter);
 impl Write for Sink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         for chunk in bytes.chunks(64 * 1024) {

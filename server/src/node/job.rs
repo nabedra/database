@@ -233,6 +233,16 @@ tagged!(Task {
     Count => "count" { file:FileInput, #[serde(deserialize_with="protocol::deserialize_object")] query:Query },
     Prepare => "prepare" { #[serde(deserialize_with="nullable")] file:Option<FileInput>, #[serde(deserialize_with="range")] range:KeyRange, mutation:RowMutation, target_bytes:u64 }
 });
+impl Task {
+    pub(crate) fn aggregate_query(&self) -> Option<&Query> {
+        match self {
+            Self::Collect { query, .. } | Self::Count { query, .. } if query.is_aggregate() => {
+                Some(query)
+            }
+            _ => None,
+        }
+    }
+}
 record!(QueueBinding {
     #[serde(default,skip_serializing_if="Option::is_none")]
     storage_digest: Option<[u8;32]>,
@@ -272,6 +282,7 @@ tagged!(JobResult {
     Get => "get" {source_rows:u64, source_payload_bytes:u64, found:bool},
     Collect => "collect" {source_rows:u64, source_payload_bytes:u64, matched_rows:u64},
     Count => "count" {source_rows:u64, source_payload_bytes:u64, matched_rows:u64},
+    Aggregate => "aggregate" {source_rows:u64, source_payload_bytes:u64, groups:u64, memory_bytes:u64},
     Prepared => "prepared" {effect:Effect, #[serde(deserialize_with="nullable")] replacement_count:Option<u32>},
     Error => "error" {#[serde(deserialize_with="error_code")] code:ErrorCode, message:String}
 });
@@ -421,7 +432,7 @@ impl JobEnvelope {
         }
         Ok(())
     }
-    fn file(&self) -> Option<&FileInput> {
+    pub(super) fn file(&self) -> Option<&FileInput> {
         match &self.task {
             Task::Get { file, .. } | Task::Collect { file, .. } | Task::Count { file, .. } => {
                 Some(file)
@@ -519,7 +530,7 @@ impl ResultEnvelope {
                 check(!found || *source_rows > 0)?;
             }
             (
-                Task::Collect { .. },
+                Task::Collect { query, .. },
                 JobResult::Collect {
                     source_rows,
                     source_payload_bytes,
@@ -527,15 +538,33 @@ impl ResultEnvelope {
                 },
             )
             | (
-                Task::Count { .. },
+                Task::Count { query, .. },
                 JobResult::Count {
                     source_rows,
                     source_payload_bytes,
                     matched_rows,
                 },
             ) => {
+                check(!query.is_aggregate())?;
                 source(*source_rows, *source_payload_bytes)?;
                 check(*matched_rows <= *source_rows)?;
+            }
+            (
+                Task::Collect { query, .. } | Task::Count { query, .. },
+                JobResult::Aggregate {
+                    source_rows,
+                    source_payload_bytes,
+                    groups,
+                    memory_bytes,
+                },
+            ) => {
+                source(*source_rows, *source_payload_bytes)?;
+                check(
+                    query.is_aggregate()
+                        && *groups <= *source_rows
+                        && (query.group_by.is_some() || *groups <= 1)
+                        && *memory_bytes >= *groups,
+                )?;
             }
             (
                 Task::Prepare { mutation, .. },

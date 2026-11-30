@@ -123,23 +123,17 @@ fn decision_receipt(
     request_id: Uuid,
     decision: &crate::storage::Decision,
 ) -> Result<Receipt> {
-    let value: serde_json::Value =
-        serde_json::from_str(&decision.response_body).map_err(|_| invalid())?;
-    Ok(Receipt {
+    Receipt::from_response(
         run_id,
         request_id,
-        state: if decision.response_status == 200 {
+        if decision.response_status == 200 {
             RequestState::Succeeded
         } else {
             RequestState::Failed
         },
-        result: value.get("data").filter(|v| !v.is_null()).cloned(),
-        error: value
-            .get("error")
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()
-            .map_err(|_| invalid())?,
-    })
+        decision.response_body.as_bytes(),
+    )
+    .map_err(|_| invalid())
 }
 fn reconcile_attempt_error(
     reconcile_mutation: bool,
@@ -221,6 +215,7 @@ pub(crate) enum Reply {
     Record {
         record: RequestRecord,
     },
+    #[serde(skip_deserializing)]
     Receipt {
         receipt: Receipt,
     },
@@ -244,6 +239,33 @@ pub(crate) enum Reply {
     Error {
         error: crate::protocol::ProtocolError,
     },
+}
+impl Reply {
+    pub(crate) fn decode(bytes: &[u8], lookup: bool) -> Result<Self> {
+        if !lookup {
+            return serde_json::from_slice(bytes).map_err(|_| invalid());
+        }
+        #[derive(Deserialize)]
+        struct Tag {
+            kind: String,
+        }
+        let tag: Tag = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        if tag.kind == "receipt" {
+            // An internally tagged enum buffers its fields through Serde
+            // content, which cannot retain the receipt's raw JSON result.
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct WireReceipt {
+                #[serde(rename = "kind")]
+                _kind: String,
+                receipt: Receipt,
+            }
+            let wire: WireReceipt = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+            Ok(Self::Receipt { receipt: wire.receipt })
+        } else {
+            serde_json::from_slice(bytes).map_err(|_| invalid())
+        }
+    }
 }
 pub(super) struct QueueRuntime {
     pub(super) streams: Arc<super::stream::Registry>,
@@ -1321,7 +1343,7 @@ impl Worker {
             Some(class),
         )
         .await?;
-        serde_json::from_slice(&bytes).map_err(|_| invalid())
+        Reply::decode(&bytes, matches!(command, Command::Lookup { .. }))
     }
     async fn refresh_queue(&self, root: &Control) -> Result<()> {
         let catalog = self
@@ -2146,24 +2168,8 @@ impl Worker {
                             .await
                             .map_err(|_| unavailable())?
                         {
-                            let value: serde_json::Value =
-                                serde_json::from_str(&d.response_body).map_err(|_| invalid())?;
                             return Ok(Reply::Receipt {
-                                receipt: Receipt {
-                                    run_id,
-                                    request_id,
-                                    state: if d.response_status == 200 {
-                                        RequestState::Succeeded
-                                    } else {
-                                        RequestState::Failed
-                                    },
-                                    result: value.get("data").filter(|v| !v.is_null()).cloned(),
-                                    error: value
-                                        .get("error")
-                                        .map(|v| serde_json::from_value(v.clone()))
-                                        .transpose()
-                                        .map_err(|_| invalid())?,
-                                },
+                                receipt: decision_receipt(run_id, request_id, &d)?,
                             });
                         }
                         if error == crate::request_queue::QueueError::Abandoned {

@@ -109,6 +109,43 @@ pub fn explain(table: &TableDescriptor, query: &Query) -> Result<String, Protoco
             .map_err(|_| error(ErrorCode::InternalError, "filter serialization failed"))?,
         None => "none".into(),
     };
+    if let Some(aggregates) = &query.aggregates {
+        use crate::protocol::AggregateFn;
+        let groups = query.group_by.as_deref().unwrap_or_default().join(", ");
+        let grouping = if groups.is_empty() { "global" } else { &groups };
+        let specs = aggregates
+            .iter()
+            .map(|spec| {
+                let function = match spec.function {
+                    AggregateFn::Count => "count",
+                    AggregateFn::Sum => "sum",
+                    AggregateFn::Avg => "avg",
+                    AggregateFn::Min => "min",
+                    AggregateFn::Max => "max",
+                };
+                format!(
+                    "{}={function}({})",
+                    spec.name,
+                    spec.column.as_deref().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sort = match &query.order_by {
+            Some(order) => {
+                let direction = if order.desc { "DESC" } else { "ASC" };
+                format!("{} {direction}; tie-breaker {grouping} ASC", order.column)
+            }
+            None => format!("{grouping} ASC"),
+        };
+        let limit = query.limit.map_or_else(|| "none".into(), |n| n.to_string());
+        let explanation = format!(
+            "scan {} ({})\nfilter {filter}\naggregate group by {grouping}: {specs}\nsort {sort}\nlimit {limit}",
+            table.name, table.id,
+        );
+        check_body_budget(&explanation)?;
+        return Ok(explanation);
+    }
     let sort = match &query.order_by {
         Some(order) => format!(
             "{} {}; tie-breaker {} ASC",
@@ -139,7 +176,7 @@ fn validate(table: &TableDescriptor, query: &Query) -> Result<(), ProtocolError>
     query.validate(&table.schema)
 }
 
-fn limited_len(len: usize, limit: Option<u64>) -> usize {
+pub(super) fn limited_len(len: usize, limit: Option<u64>) -> usize {
     limit
         .and_then(|n| usize::try_from(n).ok())
         .map_or(len, |n| len.min(n))

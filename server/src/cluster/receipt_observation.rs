@@ -1,7 +1,7 @@
 //! Synchronous API routing observes accepted work without submitting it again.
 use super::{Result, route_failure, unknown};
 use crate::{
-    api::response::{EncodedResponse, encode_error},
+    api::response::{EncodedResponse, encode_error, encode_success},
     node::http::invalid,
     protocol,
     request_queue::{Receipt, RequestRecord, RequestState},
@@ -104,10 +104,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
             return Ok(if let Some(error) = receipt.error {
                 encode_error(Some(id), error)
             } else {
-                let body =
-                    serde_json::to_vec(&serde_json::json!({"request_id":id,"data":receipt.result}))
-                        .map_err(|_| invalid())?;
-                EncodedResponse { status: 200, body }
+                encode_success(id, &receipt.result, mutation)
             });
         }
         time::sleep(Duration::from_millis(25)).await;
@@ -234,7 +231,9 @@ mod tests {
             run_id: script.accepted.run_id,
             request_id: script.accepted.request_id,
             state: RequestState::Succeeded,
-            result: Some(serde_json::json!({"original":17})),
+            result: Some(
+                serde_json::value::to_raw_value(&serde_json::json!({"original":17})).unwrap(),
+            ),
             error: None,
         }
     }
@@ -434,7 +433,10 @@ mod tests {
                 "a transient receipt error must recover the accepted result"
             );
             let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(value["data"], original.result.unwrap());
+            assert_eq!(
+                value["data"],
+                serde_json::from_str::<serde_json::Value>(original.result.unwrap().get()).unwrap()
+            );
             assert_eq!(value["request_id"], original.request_id.to_string());
             assert_eq!(
                 *script.submissions.lock().unwrap(),

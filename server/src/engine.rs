@@ -3,6 +3,7 @@
 //! No table or row cache.
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
+pub(crate) mod aggregate;
 mod identified;
 mod job;
 pub(crate) use job::{
@@ -15,6 +16,7 @@ mod read;
 pub(crate) mod stream;
 mod write;
 
+pub use aggregate::AggregateRow;
 pub use mutation::MutationResult;
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
@@ -37,7 +39,7 @@ use uuid::Uuid;
 /// Owned success data without an operation tag or response envelope.
 /// Descriptors serve create/describe, descriptors arrays serve list, and Null
 /// serves drop. Mutation preserves insert/upsert null, batch count and found bool.
-/// Row serves get, Rows collect, Count count, and Explain explain.
+/// Row serves get, Rows and AggregateRows serve collect, Count serves count, and Explain serves explain.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ExecuteResult {
@@ -47,6 +49,7 @@ pub enum ExecuteResult {
     Mutation(MutationResult),
     Row(Option<Row>),
     Rows(Vec<Row>),
+    AggregateRows(Vec<AggregateRow>),
     Count(u64),
     Explain(String),
 }
@@ -117,6 +120,10 @@ impl<B: ObjectStore> Engine<B> {
             | Operation::Upsert(_)
             | Operation::Delete(_)) => self.mutate(operation).await.map(ExecuteResult::Mutation),
             Operation::Get(payload) => self.get(payload).await.map(ExecuteResult::Row),
+            Operation::Collect(payload) if payload.query.is_aggregate() => self
+                .collect_aggregates(payload)
+                .await
+                .map(ExecuteResult::AggregateRows),
             Operation::Collect(payload) => self.collect(payload).await.map(ExecuteResult::Rows),
             Operation::Count(payload) => self.count(payload).await.map(ExecuteResult::Count),
             Operation::Explain(payload) => self.explain(payload).await.map(ExecuteResult::Explain),

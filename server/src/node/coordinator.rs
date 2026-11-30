@@ -4,12 +4,12 @@ use super::{
     auth::{self, RequestIds, Route},
     http::{self, Result, cpu, invalid, unavailable},
     job::{self, FileInput, JobEnvelope, JobResult, RowMutation, Task},
-    payload_owner::{Command, PayloadLease, Reply},
+    payload_owner::{Command, OwnerError, PayloadLease, Reply},
     runtime::Worker,
 };
 use crate::{
     api::response::{self, EncodedResponse},
-    engine::ExecuteResult,
+    engine::{ExecuteResult, aggregate},
     protocol::{self, ErrorCode, Operation, Outcome, ProtocolError, Request, TableDescriptor},
     storage::{
         CatalogEntry, ClusterCatalog, Decision, HistoryBudget, HistoryLookup, KeyRange,
@@ -304,7 +304,10 @@ impl Peers<'_> {
         let Reply::Accepted(result) = lease
             .receive_checked_reply(reader, handoff, Box::new(expected))
             .await
-            .map_err(|_| unavailable())?
+            .map_err(|err| match err {
+                OwnerError::LimitExceeded => error(ErrorCode::LimitExceeded),
+                _ => unavailable(),
+            })?
         else {
             return Err(invalid());
         };
@@ -349,9 +352,31 @@ impl Peers<'_> {
         self.current().await?;
         let root = self.worker.root().await?;
         let view = self.worker.remote_scheduler.view(&root)?;
+        let estimate = resources::task_bytes(&job)?;
+        let memory = if job.task.aggregate_query().is_some() {
+            // The bound assumes every row starts a distinct group. Admit up
+            // to a worker's task budget and check actual growth on the worker.
+            let max_budget = view
+                .nodes
+                .values()
+                .map(|node| {
+                    node.resources
+                        .unwrap_or_else(|| root.template.worker_resources())
+                        .task_memory_limit_bytes
+                })
+                .max()
+                .ok_or_else(unavailable)?;
+            if matches!(job.file(), Some(FileInput::Legacy { .. })) {
+                max_budget
+            } else {
+                estimate.min(max_budget)
+            }
+        } else {
+            estimate
+        };
         let grant = view
             .scheduler
-            .reserve_remote_memory(self.sequence, self.cap, resources::task_bytes(&job)?)
+            .reserve_remote_memory(self.sequence, self.cap, memory)
             .await?;
         let member = view
             .nodes
@@ -823,6 +848,7 @@ async fn calculate(
             let mut running = FuturesUnordered::new();
             let mut failure: Option<ProtocolError> = None;
             let mut ordered_rows = BTreeMap::new();
+            let mut ordered_groups = BTreeMap::new();
             let mut charges = Vec::new();
             let mut retained = 0u64;
             loop {
@@ -900,6 +926,28 @@ async fn calculate(
                                 .map_err(|_| unavailable())?;
                             (source_rows, source_payload_bytes)
                         }
+                        JobResult::Aggregate {
+                            source_rows,
+                            source_payload_bytes,
+                            ..
+                        } => {
+                            let Reply::Aggregate(part, charge) = child
+                                .command(Command::TakeAggregate)
+                                .await
+                                .map_err(|_| unavailable())?
+                            else {
+                                return Err(invalid());
+                            };
+                            retained = retained
+                                .checked_add(charge.bytes())
+                                .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
+                            if retained > peers.worker.cpu.resources().task_memory_limit_bytes {
+                                return Err(error(ErrorCode::LimitExceeded));
+                            }
+                            charges.push(charge);
+                            ordered_groups.insert(index, part);
+                            (source_rows, source_payload_bytes)
+                        }
                         _ => return Err(invalid()),
                     };
                     source_rows = source_rows
@@ -946,6 +994,17 @@ async fn calculate(
                 .await?;
             let work = move |_, _: &crate::worker_pool::WorkerRuntime| match op {
                 Operation::Get(_) => Ok(ExecuteResult::Row(rows.pop())),
+                Operation::Collect(p) if p.query.is_aggregate() => aggregate::reduce_collect(
+                    &table,
+                    &p.query,
+                    ordered_groups.into_values(),
+                    budget,
+                )
+                .map(ExecuteResult::AggregateRows),
+                Operation::Count(p) if p.query.is_aggregate() => {
+                    aggregate::reduce_count(&table, &p.query, ordered_groups.into_values(), budget)
+                        .map(ExecuteResult::Count)
+                }
                 Operation::Collect(p) => {
                     crate::engine::reduce_collect(&table, &p.query, &rows).map(ExecuteResult::Rows)
                 }
