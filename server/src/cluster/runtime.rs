@@ -109,6 +109,8 @@ struct Api {
     cold_start: AtomicBool,
     authority_epoch: AtomicU64,
     new_run: AtomicBool,
+    /// Latest readiness sample and when it was taken.
+    readiness: Mutex<Option<(Instant, bool)>>,
 }
 impl Api {
     async fn load(&self) -> Result<LoadedControl> {
@@ -1211,11 +1213,14 @@ async fn api_process(
         }
     })
     .await?;
-    if !cold_start && !initialization_new && !previous_run_reachable(&client, attached.root()).await
+    if !cold_start
+        && !initialization_new
+        && !previous_run_reachable(&client, &signer, &storage, &pool, attached.root()).await
     {
         eprintln!(
-            "nabedra-db: no worker of the previous run answers, so its request queue is gone; \
-             once every worker and API process has stopped, start again with --cold-start"
+            "nabedra-db: no worker of the previous run confirmed it is alive within 3 seconds \
+             (stopped, unreachable or stalled). If every worker and API process of that run \
+             has stopped, start again with --cold-start; otherwise retry"
         );
         return Err(unavailable());
     }
@@ -1243,6 +1248,7 @@ async fn api_process(
         cold_start: AtomicBool::new(cold_start),
         authority_epoch: AtomicU64::new(0),
         new_run: AtomicBool::new(initialization_new),
+        readiness: Mutex::new(None),
     });
     let authorizer = if api.bridge.is_some() {
         Some(
@@ -1326,6 +1332,15 @@ async fn api_process(
             tokio::select! { _ = probe_stop.changed() => break, _ = time::sleep(Duration::from_millis(250)) => {} }
         }
     });
+    let owner = api.clone();
+    let mut readiness_stop = stop.subscribe();
+    let sampler = task::spawn(async move {
+        loop {
+            let ready = owner.sample_readiness().await;
+            *owner.readiness.lock().unwrap() = Some((time::now(), ready));
+            tokio::select! { _ = readiness_stop.changed() => break, _ = time::sleep(READINESS_INTERVAL) => {} }
+        }
+    });
     api.accepting.store(true, Ordering::Release);
     let ready = send(channel, json!({"version":1,"type":"ready","cluster_id":api.attached.root().cluster_id,"bound_url":bound_url}), startup_end).await;
     let app = Router::new()
@@ -1356,76 +1371,126 @@ async fn api_process(
     api.controls.stop_accepting();
     api.submissions.stop_accepting();
     stop.send_replace(true);
-    let (renewed, probed) = tokio::join!(renewal, probes);
+    let (renewed, probed, sampled) = tokio::join!(renewal, probes, sampler);
     api.data.drain().await;
     api.controls.drain().await;
     api.submissions.drain().await;
     api.stream_frontend.drain().await;
     renewed.map_err(|_| unavailable())?;
     probed.map_err(|_| unavailable())?;
+    sampled.map_err(|_| unavailable())?;
     if let Some(authorizer) = authorizer {
         authorizer.await.map_err(|_| unavailable())??;
     }
     served
 }
 
-/// One bounded GET of a worker's liveness route.
-async fn answers(client: &HttpClient, endpoint: &str, deadline: Instant) -> bool {
-    let Ok(request) = axum::http::Request::builder()
-        .method("GET")
-        .uri(format!("{}/health/live", endpoint.trim_end_matches('/')))
-        .header("connection", "close")
-        .body(Body::empty())
-    else {
+/// An authenticated readiness exchange addressed to the stored incarnation and
+/// session of `node`. Only that worker process can sign the reply, so another
+/// process listening on a reused address never counts. Bounded by `deadline`.
+async fn holder_answers(
+    client: &HttpClient,
+    signer: &Signer,
+    storage: &Arc<Storage<RuntimeStore>>,
+    pool: &WorkerPool,
+    root: &Control,
+    node: &Node,
+    deadline: Instant,
+) -> bool {
+    let challenge = ids::uuid_v4();
+    let (Some(endpoint), Ok(initial)) = (
+        node.endpoint.as_deref(),
+        serde_json::to_vec(&json!({"version":1,"challenge":challenge})),
+    ) else {
         return false;
     };
-    client
-        .request(request, deadline)
-        .await
-        .is_ok_and(|response| response.status() == 200)
+    let Ok(context) = signer.context(
+        root,
+        node,
+        auth::Route::Readiness,
+        auth::RequestIds::default(),
+        initial,
+    ) else {
+        return false;
+    };
+    let exchange = http::small_exchange(client, signer, context, endpoint, storage, pool);
+    match time::timeout_at(deadline, exchange).await {
+        Ok(Ok(reply)) => reply
+            .readiness()
+            .is_some_and(|checked| checked.challenge() == challenge && checked.initialized()),
+        _ => false,
+    }
 }
 /// A run continues without `--cold-start` only while a worker that holds its
-/// queue still answers. After a full stop nothing answers, and a restart would
-/// report ready to a scheduler that cannot serve. Bounded and read-only.
-async fn previous_run_reachable(client: &HttpClient, root: &Control) -> bool {
+/// queue still proves it is alive. After a full stop none does, and a restart
+/// would report ready to a scheduler that cannot serve. Bounded and read-only:
+/// the first authenticated answer ends the wait.
+async fn previous_run_reachable(
+    client: &HttpClient,
+    signer: &Signer,
+    storage: &Arc<Storage<RuntimeStore>>,
+    pool: &WorkerPool,
+    root: &Control,
+) -> bool {
+    use futures_util::StreamExt;
     let members = crate::node::queue_runtime::members(root);
     if root.scheduler.scheduler_term == 0 || members.is_empty() {
         return true;
     }
     let deadline = time::now() + Duration::from_secs(3);
-    let probes = root
+    let mut probes = root
         .nodes
         .iter()
         .filter(|n| members.contains(&n.node_id))
-        .filter_map(|n| n.endpoint.as_deref())
-        .map(|endpoint| answers(client, endpoint, deadline));
-    futures_util::future::join_all(probes)
-        .await
-        .into_iter()
-        .any(|live| live)
-}
-/// Supervised readiness, bounded and read-only: the control root and the
-/// catalog load, a live controller holds the scheduler, the catalog is fenced
-/// at that term, and when workers are ready the coordinator answers.
-async fn readiness(State(api): State<Arc<Api>>) -> Response {
-    let end = time::now() + Duration::from_secs(2);
-    let check = async {
-        let control = api.load().await.ok()?;
-        let catalog = api.storage.load_cluster_catalog().await.ok()?;
-        let now = sample().ok()?;
-        let root = control.root();
-        if !serving(root, catalog.catalog().fence, now.unix_ms()) {
-            return None;
+        .map(|node| holder_answers(client, signer, storage, pool, root, node, deadline))
+        .collect::<futures_util::stream::FuturesUnordered<_>>();
+    while let Some(live) = probes.next().await {
+        if live {
+            return true;
         }
-        match crate::node::queue_runtime::scheduler(root) {
-            Ok(node) => answers(&api.client, node.endpoint.as_deref()?, end)
+    }
+    false
+}
+const READINESS_INTERVAL: Duration = Duration::from_secs(2);
+const READINESS_MAX_AGE: Duration = Duration::from_secs(5);
+impl Api {
+    /// One bounded, read-only readiness sample: the control root and the catalog
+    /// load, a live controller holds the scheduler, the catalog is fenced at
+    /// that term, and when workers are ready the coordinator proves it is alive.
+    async fn sample_readiness(&self) -> bool {
+        let end = time::now() + Duration::from_secs(2);
+        let check = async {
+            let control = self.load().await.ok()?;
+            let catalog = self.storage.load_cluster_catalog().await.ok()?;
+            let now = sample().ok()?;
+            let root = control.root();
+            if !serving(root, catalog.catalog().fence, now.unix_ms()) {
+                return None;
+            }
+            match crate::node::queue_runtime::scheduler(root) {
+                Ok(node) => holder_answers(
+                    &self.client,
+                    &self.signer,
+                    &self.storage,
+                    &self.pool,
+                    root,
+                    node,
+                    end,
+                )
                 .await
                 .then_some(()),
-            Err(_) => Some(()),
-        }
-    };
+                Err(_) => Some(()),
+            }
+        };
+        time::timeout_at(end, check).await.ok().flatten().is_some()
+    }
+}
+/// Probes read the latest background sample and never wait on storage or a
+/// worker, so frequent load-balancer probes hold no admission slot for long.
+async fn readiness(State(api): State<Arc<Api>>) -> Response {
+    let sampled = *api.readiness.lock().unwrap();
     let ready = api.accepting.load(Ordering::Acquire)
-        && time::timeout_at(end, check).await.ok().flatten().is_some();
+        && sampled.is_some_and(|(at, ready)| ready && time::now() - at <= READINESS_MAX_AGE);
     let mut response = Response::new(Body::from(if ready { "true" } else { "false" }));
     if !ready {
         *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
@@ -1495,34 +1560,46 @@ mod queue_response_tests {
         root
     }
     #[tokio::test]
-    async fn restart_without_cold_start_needs_a_worker_of_the_previous_run() {
+    async fn restart_without_cold_start_needs_an_authenticated_worker_of_the_previous_run() {
         let client = HttpClient::new(None).unwrap();
+        let f = crate::cluster::attachment::tests::Fixture::new();
+        let local = f.ready(&f.input());
+        let storage = Arc::new(Storage::new(
+            local.backend.client.clone(),
+            Namespace::new("test").unwrap(),
+        ));
+        let signer = Signer::api(ids::uuid_v4(), ids::uuid_v4(), &"A".repeat(43)).unwrap();
+        let (pool, threads) = WorkerPool::start(
+            NonZeroUsize::new(1).unwrap(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let (c, s, st, p) = (&client, &signer, &storage, &pool);
+        let reachable =
+            move |root: Control| async move { previous_run_reachable(c, s, st, p, &root).await };
         // Full stop: the run's queue holders no longer answer.
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = closed.local_addr().unwrap();
         drop(closed);
         let stopped = with_endpoint(&format!("http://{address}"));
         let began = time::now();
-        assert!(!previous_run_reachable(&client, &stopped).await);
+        assert!(!reachable(stopped.clone()).await);
         assert!(time::now() - began < Duration::from_secs(4));
-        // A live worker of the run: an additional API process may join it.
+        // A reused address: another process answers 200 on every route. It
+        // cannot sign as the stored worker session, so it never counts.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let live = Router::new().route("/health/live", get(|| async { "true" }));
-        let server = task::spawn(async move { axum::serve(listener, live).await });
-        let mut root = with_endpoint(&format!("http://{address}"));
-        assert!(previous_run_reachable(&client, &root).await);
-        // One answering holder is enough.
-        root.nodes[0].endpoint = stopped.nodes[0].endpoint.clone();
-        assert!(previous_run_reachable(&client, &root).await);
+        let impostor = Router::new().fallback(|| async { "true" });
+        let server = task::spawn(async move { axum::serve(listener, impostor).await });
+        assert!(!reachable(with_endpoint(&format!("http://{address}"))).await);
         server.abort();
         // No previous queue holder: nothing to lose.
-        assert!(
-            previous_run_reachable(&client, &crate::node::queue_runtime::fixture_root(0)).await
-        );
+        assert!(reachable(crate::node::queue_runtime::fixture_root(0)).await);
         let mut fresh = stopped.clone();
         fresh.scheduler.scheduler_term = 0;
-        assert!(previous_run_reachable(&client, &fresh).await);
+        assert!(reachable(fresh).await);
+        drop(pool);
+        threads.shutdown().await.unwrap();
     }
     #[test]
     fn readiness_requires_live_authority_fenced_catalog_and_coordinator() {
