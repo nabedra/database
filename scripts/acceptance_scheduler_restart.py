@@ -239,8 +239,13 @@ def run(binary):
             cluster.start_api(cold=False)
             cluster.start_worker(10, 1)
             wait_for(lambda: ready(cluster)[0] == 200, 'readiness did not follow the first coordinator', 60)
-            status, result = cluster.operation('table.list', {})
-            assert status == 200, result
+            # The stopped API's controller lease can expire right after readiness;
+            # that handover answers a definite not_applied, which a client retries.
+            def listed():
+                status, result = cluster.operation('table.list', {})
+                assert status == 200 or result['error']['outcome'] == 'not_applied', result
+                return status == 200
+            wait_for(listed, 'table.list was not served after the first worker joined', 30)
             evidence.append('S05: a plain restart before the first worker serves once that worker joins')
             print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))
         except BaseException:
