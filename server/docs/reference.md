@@ -20,6 +20,13 @@ returns its state, result, and protocol error. Both interfaces use the data bear
 token. A 202 response confirms replication to all ready workers, never successful
 mutation publication.
 
+In supervised deployments, the synchronous endpoint allows 25 seconds for
+submission and receipt observation after the request body is read. An
+unavailable read result returns HTTP 503 with `storage_unavailable` and outcome
+`not_applied`. A mutation whose result cannot be confirmed may return
+`outcome_unknown`. For work that can outlast the synchronous deadline, submit
+through `POST /v1/requests` and retain the receipt identifiers.
+
 Requests and read snapshots live in replicated worker RAM. Individual failures
 retain accepted work while another complete copy survives. Joining workers copy
 outstanding requests before readiness; drains transfer copies before removal.

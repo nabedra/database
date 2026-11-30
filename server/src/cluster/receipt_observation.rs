@@ -26,8 +26,9 @@ pub(super) trait QueueAccess {
     ) -> impl Future<Output = Result<Receipt>> + Send;
 }
 
-// The first failed observation starts a recovery window. Healthy pending
-// receipts reset it, so normal queue duration and result retention are unchanged.
+// The operation budget starts before submission and covers every observation.
+// Healthy pending receipts reset only the shorter failure recovery window.
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_TRANSIENT_FAILURES: usize = 3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 fn transient(code: protocol::ErrorCode) -> bool {
@@ -37,6 +38,19 @@ fn transient(code: protocol::ErrorCode) -> bool {
             | protocol::ErrorCode::Overloaded
             | protocol::ErrorCode::OutcomeUnknown
     )
+}
+
+fn unobserved(id: Uuid, mutation: bool) -> EncodedResponse {
+    let error = if mutation {
+        unknown()
+    } else {
+        protocol::ProtocolError::new(
+            protocol::ErrorCode::StorageUnavailable,
+            "read result unavailable",
+            protocol::Outcome::NotApplied,
+        )
+    };
+    encode_error(Some(id), error)
 }
 
 pub(super) async fn route<Q: QueueAccess, S>(
@@ -49,9 +63,14 @@ pub(super) async fn route<Q: QueueAccess, S>(
     let id = parsed.request_id;
     let mutation = parsed.operation.is_mutation();
     drop(parsed);
-    let record = match queue.submit(bytes, context.clone()).await {
-        Ok(record) => record,
-        Err(error) => return Ok(route_failure(id, mutation, false, error)),
+    let completion_end = time::now() + OPERATION_TIMEOUT;
+    let submitted = timeout_at(completion_end, queue.submit(bytes, context.clone())).await;
+    let record = match submitted {
+        Ok(Ok(record)) if time::now() < completion_end => record,
+        Ok(Err(error)) if time::now() < completion_end => {
+            return Ok(route_failure(id, mutation, false, error));
+        }
+        _ => return Ok(unobserved(id, mutation)),
     };
     let run_id = record.run_id;
     let request_id = record.request_id;
@@ -62,17 +81,15 @@ pub(super) async fn route<Q: QueueAccess, S>(
     loop {
         // QueueAccess::lookup reloads authority and signs a new exchange each
         // time. This helper has no path back to Submit after acceptance.
-        let observation = if let Some(end) = recovery_end {
-            if time::now() >= end {
-                return Ok(encode_error(Some(id), unknown()));
-            }
+        let end = recovery_end.unwrap_or(completion_end);
+        if time::now() >= end {
+            return Ok(unobserved(id, mutation));
+        }
+        let observation =
             match timeout_at(end, queue.lookup(run_id, request_id, context.clone())).await {
                 Ok(result) if time::now() < end => result,
-                _ => return Ok(encode_error(Some(id), unknown())),
-            }
-        } else {
-            queue.lookup(run_id, request_id, context.clone()).await
-        };
+                _ => return Ok(unobserved(id, mutation)),
+            };
         let receipt = match observation {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -81,12 +98,13 @@ pub(super) async fn route<Q: QueueAccess, S>(
                 }
                 failures += 1;
                 if failures >= MAX_TRANSIENT_FAILURES {
-                    return Ok(encode_error(Some(id), unknown()));
+                    return Ok(unobserved(id, mutation));
                 }
-                let end = *recovery_end.get_or_insert_with(|| time::now() + RECOVERY_WINDOW);
+                let end = *recovery_end
+                    .get_or_insert_with(|| (time::now() + RECOVERY_WINDOW).min(completion_end));
                 let backoff = Duration::from_millis(50 * (1u64 << (failures - 1)));
                 if time::now() + backoff >= end {
-                    return Ok(encode_error(Some(id), unknown()));
+                    return Ok(unobserved(id, mutation));
                 }
                 time::sleep(backoff).await;
                 continue;
@@ -110,7 +128,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
                 EncodedResponse { status: 200, body }
             });
         }
-        time::sleep(Duration::from_millis(25)).await;
+        time::sleep_until((time::now() + Duration::from_millis(25)).min(completion_end)).await;
     }
 }
 
@@ -310,6 +328,45 @@ mod tests {
         assert_eq!(response.status, 503);
         assert_eq!(time::now() - began, RECOVERY_WINDOW);
         assert_once(&script, &body, &context, 2);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn q04_reconciling_receipts_cannot_extend_the_operation_deadline() {
+        for mutation in [false, true] {
+            let (script, body, context) = fixture_for(mutation);
+            let mut pending = terminal(&script);
+            pending.state = RequestState::Reconciling;
+            pending.result = None;
+            script.replies.lock().unwrap().extend([
+                (Duration::from_secs(10), Ok(pending.clone())),
+                (Duration::from_secs(10), Ok(pending)),
+                (Duration::from_secs(10), Ok(terminal(&script))),
+            ]);
+            let began = time::now();
+            let response = route(
+                &script,
+                body.clone(),
+                Some(context.clone()),
+                IngressCharge(script.released.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(time::now() - began, Duration::from_secs(25));
+            assert_eq!(response.status, 503);
+            let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(
+                value["error"]["code"],
+                if mutation {
+                    "outcome_unknown"
+                } else {
+                    "storage_unavailable"
+                }
+            );
+            assert_eq!(
+                value["error"]["outcome"],
+                if mutation { "unknown" } else { "not_applied" }
+            );
+            assert_once(&script, &body, &context, 3);
+        }
     }
     #[tokio::test(start_paused = true)]
     async fn u02_q06_nontransient_malformed_and_foreign_receipts_stop_immediately() {

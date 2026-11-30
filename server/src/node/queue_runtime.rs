@@ -142,14 +142,24 @@ fn decision_receipt(
     })
 }
 fn reconcile_attempt_error(
-    reconcile_mutation: bool,
+    mutation: bool,
     error: crate::protocol::ProtocolError,
 ) -> crate::protocol::ProtocolError {
-    if reconcile_mutation && error.outcome == crate::protocol::Outcome::NotApplied {
-        crate::protocol::ProtocolError::new(
-            crate::protocol::ErrorCode::OutcomeUnknown,
+    use crate::protocol::{ErrorCode, Outcome, ProtocolError};
+
+    if mutation && error.outcome == Outcome::NotApplied {
+        ProtocolError::new(
+            ErrorCode::OutcomeUnknown,
             "accepted mutation requires durable reconciliation",
-            crate::protocol::Outcome::Unknown,
+            Outcome::Unknown,
+        )
+    } else if !mutation && error.outcome == Outcome::Unknown {
+        // A read can lose its result, but cannot leave a publication to
+        // reconcile. Let the pump's bounded failure path settle the record.
+        ProtocolError::new(
+            ErrorCode::StorageUnavailable,
+            "read could not retrieve stored data",
+            Outcome::NotApplied,
         )
     } else {
         error
@@ -2329,10 +2339,10 @@ impl Worker {
                         };
                         // Once admitted, any failed mutation attempt may have
                         // reached publication before its error was delivered.
-                        let reconcile_mutation = crate::protocol::parse_request(&record.body)
-                            .is_ok_and(|request| request.operation.is_mutation());
+                        let mutation = crate::protocol::parse_request(&record.body)
+                            .map_or(true, |request| request.operation.is_mutation());
                         if let Err(mut error) = owner.run_queued(root.clone(), record).await {
-                            error = reconcile_attempt_error(reconcile_mutation, error);
+                            error = reconcile_attempt_error(mutation, error);
                             let attempts = {
                                 let mut retry = owner.queue.retries.lock().unwrap();
                                 let count = retry.get(&id).map_or(1, |(n, _)| n.saturating_add(1));
