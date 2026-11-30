@@ -244,12 +244,16 @@ def concurrency_trial(engine, oracle, mix, points, args, clients, env):
         window.extend((start, start + int(args.seconds * 1e9)))
 
     barrier = threading.Barrier(clients, action=start_window, timeout=120)
+    setup_lock = threading.Lock()
 
     def client(rank):
         records, errors = [], Counter()
         with ExitStack() as stack:
             try:
-                execute = engine.client(stack)
+                # Session initialization can issue metadata requests. Warm
+                # each client before the window instead of timing a startup burst.
+                with setup_lock:
+                    execute = engine.client(stack)
             except Exception:
                 barrier.abort()
                 raise
@@ -481,7 +485,8 @@ def run(args, root):
             "projection_rows": PROJECTION_ROWS, "load_limit_1m_at_start": args.load_limit,
             "load_poll_seconds": LOAD_POLL_SECONDS, "load_gate_for_parquet_preparation": True,
             "concurrency_seconds": args.seconds, "concurrency_repeats": args.concurrency_repeats,
-            "concurrent_clients": args.clients, "mix": args.mix, "query_group": args.query_group,
+            "concurrent_clients": args.clients, "client_setup": "serial before window",
+            "mix": args.mix, "query_group": args.query_group,
             "latency_only": args.latency_only, "nabedra_max_rows": NABEDRA_MAX_ROWS,
             "nabedra_max_table_bytes": NABEDRA_MAX_TABLE_BYTES, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
             "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
