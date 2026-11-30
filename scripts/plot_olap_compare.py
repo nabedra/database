@@ -74,7 +74,8 @@ def latency_chart(plt, runs, path):
         return None
     sizes = sorted({record[0] for record in records})
     engines = list(dict.fromkeys(record[1] for record in records))
-    names = dict.fromkeys(QUERY_NAMES)
+    present_queries = set(record[2] for record in records)
+    names = dict.fromkeys(name for name in QUERY_NAMES if name in present_queries)
     names.update(dict.fromkeys(record[2] for record in records))
     plot_name = {name: index for index, name in enumerate(names)}
     spacing = 0.70 / len(engines)

@@ -77,25 +77,33 @@ def latency_rows(runs):
             )
 
 
-def concurrency_rows(runs):
+def peak_load(trial):
+    return max((sample[1] for sample in trial.get("load_samples", ())), default=None)
+
+
+def concurrency_rows(runs, threshold):
     for run in runs:
         recorded = run.get("concurrency") or []
         if not recorded:
             yield (run_label(run), None, None, None, None, None, None, None,
-                   None, None, None, None, None, status(run))
+                   None, None, None, None, None, None, status(run))
             continue
         for trial in sorted(recorded, key=lambda trial: trial["clients"]):
+            peak = peak_load(trial)
+            peak_label = (f"{peak:.2f} (above threshold)" if peak is not None and
+                          threshold is not None and peak >= threshold else peak)
             yield (
                 run_label(run), trial["clients"], trial.get("duration_seconds"),
                 trial.get("started"), trial.get("completed"), trial.get("errors"),
                 trial.get("drained"), trial.get("throughput_qps"), trial.get("p50_ms"),
-                trial.get("p95_ms"), trial.get("p99_ms"), trial.get("load_before"),
-                trial.get("load_after"), status(trial),
+                trial.get("p95_ms"), trial.get("p99_ms"), trial.get("window_start_load"),
+                trial.get("load_after"), peak_label, status(trial),
             )
 
 
 def render_report(results, artifact_prefix=""):
     runs = ordered_runs(results)
+    threshold = results.get("configuration", {}).get("load_limit_1m_at_start")
     sizes = sorted({r["rows"] for r in runs} | {d["rows"] for d in results.get("datasets", [])})
     lines = [
         "# OLAP dashboard benchmark results", "",
@@ -143,7 +151,10 @@ def render_report(results, artifact_prefix=""):
         "Query latency covers full Python result materialization. First execution "
         "follows setup, with the engine running and system caches left intact.", "",
         "Closed-loop throughput counts correct completions inside the measurement "
-        "window. See the attempt, error and drain counts alongside the percentiles.", "",
+        "window. See the attempt, error and drain counts alongside the percentiles. "
+        "Start and end load columns give the 1-, 5- and 15-minute system averages. "
+        "Peak one-minute load is the largest sampled value during client setup, "
+        "the window and drain. It can include benchmark CPU use and other host work.", "",
     ])
     for section, predicate in (
         ("Shared sizes", lambda size: size <= NABEDRA_MAX_ROWS),
@@ -167,8 +178,8 @@ def render_report(results, artifact_prefix=""):
                 *table(
                     ("Path", "Clients", "Window (s)", "Started", "Correct in window", "Errors",
                      "Drained", "Correct queries/s", "p50 (ms)", "p95 (ms)", "p99 (ms)",
-                     "Load before", "Load after", "Status"),
-                    concurrency_rows(matching_runs),
+                     "Window start load", "Load after", "Peak 1-min load", "Status"),
+                    concurrency_rows(matching_runs, threshold),
                 ), "",
             ])
     query_times = any(
@@ -218,6 +229,20 @@ def render_summary(results, artifact_prefix):
     for key, title in details_map:
         if details := results.get(key):
             lines.extend([f"### {title}", "", *table(("Field", "Recorded value"), details.items()), ""])
+    threshold = results.get("configuration", {}).get("load_limit_1m_at_start")
+    noisy_trials = 0
+    if threshold is not None:
+        noisy_trials = sum(
+            peak >= threshold
+            for run in runs for trial in (run.get("concurrency") or [])
+            if (peak := peak_load(trial)) is not None
+        )
+    if noisy_trials:
+        lines.extend([
+            f"{noisy_trials} concurrency trials sampled a global one-minute load of {threshold:g} or higher "
+            "during client setup, the measurement window or drain. The full tables show their observed peaks.",
+            "",
+        ])
     if scale_runs:
         def query_summary(run, name):
             query = (run.get("queries") or {}).get(name, {})
