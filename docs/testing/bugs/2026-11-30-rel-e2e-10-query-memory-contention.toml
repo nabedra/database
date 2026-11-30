@@ -1,0 +1,14 @@
+id = "REL-E2E-10"
+title = "Concurrent small queries received a permanent memory limit error"
+class = "other"
+module = "scheduler"
+guarantees = ["OLAP-G07", "SCHED-G01", "SCHED-G03"]
+scenarios = ["M02", "M03", "Q01"]
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "server/resources/src/scheduling.rs m03_concurrent_small_queries_retry_retained_growth_when_memory_is_busy"
+seed = "unknown"
+why_not_caught = "The retained-output cycle checks asserted an error without distinguishing contention from an impossible reservation."
+invariant_added = "Temporary memory contention returns retryable overload, releases failed-attempt memory, and permits a fresh attempt. The standalone read retry retains its pinned snapshot and stops after a bounded number of attempts."
+fix_commits = ["9b314b99bae484db30ccca1e25ca07520ba129c6"]
+revert_patch_ok = true

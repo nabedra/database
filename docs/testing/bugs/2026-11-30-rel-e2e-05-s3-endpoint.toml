@@ -1,0 +1,14 @@
+id = "REL-E2E-05"
+title = "OLAP ignored configured S3 endpoint overrides"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G01", "OLAP-G02"]
+scenarios = ["T01", "T03", "R02"]
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "server/tests/cli.rs s3_uses_aws_endpoint_settings_with_path_style"
+seed = "unknown"
+why_not_caught = "The S3 tests used the default AWS endpoint. The local HTTP object fixture bypassed the AWS SDK."
+invariant_added = "A conditional catalog write reaches the SDK-configured S3 endpoint under global, service, and profile configuration. Supervised storage identities include endpoint and addressing mode."
+fix_commits = ["c2dd9d7a7b43c1f889c8671f00bcd97df48dbc1a"]
+revert_patch_ok = true

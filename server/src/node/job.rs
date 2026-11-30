@@ -30,6 +30,14 @@ pub struct JobError {
     pub code: ErrorCode,
     pub message: String,
 }
+impl From<protocol::ProtocolError> for JobError {
+    fn from(error: protocol::ProtocolError) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
 impl fmt::Display for JobError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)

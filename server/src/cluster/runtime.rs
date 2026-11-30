@@ -597,8 +597,16 @@ impl Api {
         let bytes =
             crate::node::queue_transport::exchange(&self.client, &self.signer, root, node, bytes)
                 .await
-                .map_err(|error| if submission { unknown() } else { error })?;
-        let reply = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                .map_err(|error| {
+                    // A worker transport 429 is issued before executing Submit.
+                    if submission && error.code != ErrorCode::Overloaded {
+                        unknown()
+                    } else {
+                        error
+                    }
+                })?;
+        let reply = serde_json::from_slice(&bytes)
+            .map_err(|_| if submission { unknown() } else { invalid() })?;
         match reply {
             crate::node::queue_runtime::Reply::Error { error } => Err(error),
             other => Ok(other),
@@ -632,7 +640,7 @@ impl Api {
             .await?
         {
             crate::node::queue_runtime::Reply::Record { record } => Ok(record),
-            _ => Err(invalid()),
+            _ => Err(unknown()),
         }
     }
     async fn lookup(
@@ -830,26 +838,8 @@ async fn enroll(State(api): State<Arc<Api>>, request: Request) -> Response {
         Err(e) => response(encode_error(None, e)),
     }
 }
-fn route_failure(
-    id: Uuid,
-    mutation: bool,
-    accepted: bool,
-    error: protocol::ProtocolError,
-) -> EncodedResponse {
-    encode_error(
-        Some(id),
-        if accepted
-            || mutation
-                && matches!(
-                    error.code,
-                    ErrorCode::StorageUnavailable | ErrorCode::OutcomeUnknown
-                )
-        {
-            unknown()
-        } else {
-            error
-        },
-    )
+fn route_failure(id: Uuid, accepted: bool, error: protocol::ProtocolError) -> EncodedResponse {
+    encode_error(Some(id), if accepted { unknown() } else { error })
 }
 
 fn unknown() -> protocol::ProtocolError {
@@ -861,7 +851,7 @@ fn unknown() -> protocol::ProtocolError {
 }
 async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
     if !api.accepting.load(Ordering::Acquire) {
-        return response(encode_error(None, unknown()));
+        return response(encode_error(None, failure(ErrorCode::Overloaded)));
     }
     if !http::bearer(
         request.headers(),
@@ -882,7 +872,7 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
     }
     let admitted = match api.data.try_admit() {
         Ok(v) => v,
-        Err(_) => return response(encode_error(None, unknown())),
+        Err(error) => return response(encode_error(None, error)),
     };
     let work = admitted.spawn(move || async move {
         let result = async {
@@ -1006,10 +996,7 @@ async fn receipt_request(
         return response(encode_error(Some(request_id), invalid()));
     }
     response(match api.lookup(run_id, request_id, context).await {
-        Ok(receipt) => EncodedResponse {
-            status: 200,
-            body: serde_json::to_vec(&receipt).unwrap(),
-        },
+        Ok(receipt) => crate::api::response::encode_receipt(&receipt),
         Err(error) => encode_error(Some(request_id), error),
     })
 }
@@ -1703,18 +1690,185 @@ mod queue_response_tests {
     #[test]
     fn q04_t04_post_accept_lookup_failure_preserves_identity_and_unknown_outcome() {
         let id = ids::uuid_v4();
-        for mutation in [false, true] {
-            let encoded =
-                route_failure(id, mutation, true, http::failure(ErrorCode::LimitExceeded));
-            let value: serde_json::Value = serde_json::from_slice(&encoded.body).unwrap();
-            assert_eq!(encoded.status, 503);
-            assert_eq!(value["request_id"], id.to_string());
-            assert_eq!(value["error"]["code"], "outcome_unknown");
-            assert_eq!(value["error"]["outcome"], "unknown");
-        }
-        let encoded = route_failure(id, true, false, http::failure(ErrorCode::Overloaded));
+        let encoded = route_failure(id, true, http::failure(ErrorCode::LimitExceeded));
+        let value: serde_json::Value = serde_json::from_slice(&encoded.body).unwrap();
+        assert_eq!(encoded.status, 503);
+        assert_eq!(value["request_id"], id.to_string());
+        assert_eq!(value["error"]["code"], "outcome_unknown");
+        assert_eq!(value["error"]["outcome"], "unknown");
+        let encoded = route_failure(id, false, http::failure(ErrorCode::Overloaded));
         assert_eq!(encoded.status, 429);
         let value: serde_json::Value = serde_json::from_slice(&encoded.body).unwrap();
         assert_eq!(value["error"]["outcome"], "not_applied");
+    }
+
+    #[tokio::test]
+    async fn u02_q02_preadmission_overload_is_definite_on_api_and_worker() {
+        use super::super::attachment::tests::{Fixture, candidate, store};
+        use std::sync::atomic::AtomicU16;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = Fixture::new();
+        let mut input = fixture.input();
+        input["storage"]["options"]["base_url"] = json!(endpoint);
+        let local = fixture.ready(&input);
+        let storage = Arc::new(Storage::new(
+            local.backend.client.clone(),
+            Namespace::new("owned").unwrap(),
+        ));
+        let mut root = candidate(&local, false);
+        let mut node = crate::node::queue_runtime::fixture_root(1).nodes.remove(0);
+        node.endpoint = Some(endpoint);
+        root.scheduler.coordinator_node = Some(node.node_id);
+        root.scheduler.scheduler_term = 1;
+        root.policy.desired = 1;
+        root.policy.min_nodes = 1;
+        root.policy.max_nodes = 1;
+        root.nodes.push(node);
+        let loaded = store(Some(&root)).load_control(deadline()).await.unwrap();
+        let attached = check_attach(loaded, local, "Fleet_1", Provisioning::External).unwrap();
+        let root_bytes = root.encode().unwrap();
+        let peer_status = Arc::new(AtomicU16::new(429));
+        let status = peer_status.clone();
+        let peer = Router::new()
+            .route(
+                "/v1/objects/owned/cluster/control.json",
+                get(move || {
+                    let bytes = root_bytes.clone();
+                    async move {
+                        Response::builder()
+                            .header("etag", "\"fixture\"")
+                            .body(Body::from(bytes))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/internal/v1/queue",
+                post(move || {
+                    let status = status.load(Ordering::SeqCst);
+                    async move {
+                        Response::builder()
+                            .status(status)
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                }),
+            );
+        let peer = task::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        let (pool, threads) =
+            WorkerPool::start(NonZeroUsize::MIN, tokio::runtime::Handle::current()).unwrap();
+        let process = ids::uuid_v4();
+        let signer = Signer::api(
+            root.cluster_id,
+            process,
+            &attached.local().prepared.auth.admin_token,
+        )
+        .unwrap();
+        let api = Arc::new(Api {
+            bridge: None,
+            attached,
+            storage,
+            pool,
+            client: HttpClient::new(None).unwrap(),
+            signer: Arc::new(signer),
+            process,
+            guard: Mutex::new(OwnershipGuard::new(process)),
+            changes: tokio::sync::Mutex::new(()),
+            observations: Arc::new(Mutex::new(Observations::new(process, time::now()))),
+            status_observations: Mutex::new(Observations::new(process, time::now())),
+            data: Executor::new(1, 0).unwrap(),
+            controls: Executor::new(1, 0).unwrap(),
+            submissions: Executor::new(1, 0).unwrap(),
+            stream_frontend: crate::api::stream::Frontend::new().unwrap(),
+            accepting: AtomicBool::new(true),
+            cold_start: AtomicBool::new(false),
+            authority_epoch: AtomicU64::new(0),
+            new_run: AtomicBool::new(false),
+        });
+        let request = |body: Body, length: usize| {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/operations")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", api.attached.local().prepared.auth.data_token),
+                )
+                .header("content-type", "application/json")
+                .header("content-length", length)
+                .body(body)
+                .unwrap()
+        };
+        let error = |response: Response| async {
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (
+                status,
+                value["request_id"].clone(),
+                value["error"]["code"].clone(),
+                value["error"]["outcome"].clone(),
+            )
+        };
+        let occupied = api.data.try_admit().unwrap();
+        let unread = Body::from_stream(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<std::result::Result<bytes::Bytes, std::io::Error>>> {
+                panic!("a saturated synchronous executor must not poll the body")
+            },
+        ));
+        let saturated = error(operations(State(api.clone()), request(unread, 1)).await).await;
+        drop(occupied);
+
+        let id = ids::uuid_v4();
+        let read =
+            serde_json::to_vec(&json!({"request_id":id,"operation":"table.list","payload":{}}))
+                .unwrap();
+        let write = serde_json::to_vec(&json!({"request_id":id,"operation":"table.create","payload":{"name":"table","schema":{"id":"int64"},"key":"id","format":"parquet"}})).unwrap();
+        let read_overload = error(
+            operations(
+                State(api.clone()),
+                request(Body::from(read.clone()), read.len()),
+            )
+            .await,
+        )
+        .await;
+        let write_overload = error(
+            operations(
+                State(api.clone()),
+                request(Body::from(write.clone()), write.len()),
+            )
+            .await,
+        )
+        .await;
+        peer_status.store(503, Ordering::SeqCst);
+        let lost_reply = error(
+            operations(
+                State(api.clone()),
+                request(Body::from(write.clone()), write.len()),
+            )
+            .await,
+        )
+        .await;
+
+        peer.abort();
+        let _ = peer.await;
+        threads.shutdown().await.unwrap();
+        assert_eq!(
+            (saturated, read_overload, write_overload, lost_reply),
+            (
+                (
+                    429,
+                    serde_json::Value::Null,
+                    json!("overloaded"),
+                    json!("not_applied")
+                ),
+                (429, json!(id), json!("overloaded"), json!("not_applied")),
+                (429, json!(id), json!("overloaded"), json!("not_applied")),
+                (503, json!(id), json!("outcome_unknown"), json!("unknown")),
+            ),
+        );
     }
 }

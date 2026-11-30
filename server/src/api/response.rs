@@ -1,7 +1,9 @@
-//! Synchronous response encoding. HTTP status/header construction belongs to the caller.
+//! Bounded JSON response encoding. HTTP status/header construction belongs to the caller.
 use crate::protocol::{
     ErrorCode, ErrorResponse, MAX_BODY_BYTES, Outcome, ProtocolError, SuccessResponse,
 };
+#[cfg(feature = "olap")]
+use crate::request_queue::{Receipt, RequestState};
 use serde::Serialize;
 use std::io::{self, Write};
 use uuid::Uuid;
@@ -45,9 +47,71 @@ pub fn encode_error(request_id: Option<Uuid>, mut error: ProtocolError) -> Encod
     }
 }
 
+#[cfg(feature = "olap")]
+pub(crate) fn encode_receipt(receipt: &Receipt) -> EncodedResponse {
+    match to_body(receipt) {
+        Ok(body) => EncodedResponse { status: 200, body },
+        Err(code) => receipt_encoding_error(receipt, code),
+    }
+}
+
+#[cfg(feature = "olap")]
+pub(crate) fn encode_synchronous_receipt(mut receipt: Receipt) -> EncodedResponse {
+    if let Some(error) = receipt.error.take() {
+        return encode_error(Some(receipt.request_id), error);
+    }
+    // Use the tighter receipt budget even when returning the smaller
+    // synchronous envelope. Count schema overhead once and serialize the
+    // result only once per response.
+    static RECEIPT_OVERHEAD: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let id = Uuid::nil();
+        let receipt = Receipt {
+            request_id: id,
+            run_id: id,
+            state: RequestState::Succeeded,
+            result: None,
+            error: None,
+        };
+        let success = SuccessResponse {
+            request_id: id,
+            data: (),
+        };
+        to_body(&receipt).unwrap().len() - to_body(&success).unwrap().len()
+    });
+    let success = SuccessResponse {
+        request_id: receipt.request_id,
+        data: &receipt.result,
+    };
+    match to_body_with_limit(&success, MAX_BODY_BYTES - *RECEIPT_OVERHEAD) {
+        Ok(body) => EncodedResponse { status: 200, body },
+        Err(code) => receipt_encoding_error(&receipt, code),
+    }
+}
+
+#[cfg(feature = "olap")]
+fn receipt_encoding_error(receipt: &Receipt, code: ErrorCode) -> EncodedResponse {
+    let outcome = receipt
+        .error
+        .as_ref()
+        .map_or(Outcome::NotApplied, |error| error.outcome);
+    if code == ErrorCode::LimitExceeded {
+        encode_error(
+            Some(receipt.request_id),
+            ProtocolError::new(code, "receipt response body exceeds 8 MiB", outcome),
+        )
+    } else {
+        fallback(Some(receipt.request_id), code, outcome)
+    }
+}
+
 fn to_body(value: &impl Serialize) -> Result<Vec<u8>, ErrorCode> {
+    to_body_with_limit(value, MAX_BODY_BYTES)
+}
+
+fn to_body_with_limit(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, ErrorCode> {
     let mut writer = BoundedBody {
         bytes: Vec::new(),
+        limit,
         overflowed: false,
     };
     let result = serde_json::to_writer(&mut writer, value);
@@ -82,12 +146,13 @@ fn fallback(request_id: Option<Uuid>, code: ErrorCode, outcome: Outcome) -> Enco
 
 struct BoundedBody {
     bytes: Vec<u8>,
+    limit: usize,
     overflowed: bool,
 }
 
 impl Write for BoundedBody {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.overflowed || bytes.len() > MAX_BODY_BYTES - self.bytes.len() {
+        if self.overflowed || bytes.len() > self.limit - self.bytes.len() {
             self.overflowed = true;
             return Err(io::Error::other("response body limit exceeded"));
         }

@@ -25,4 +25,4 @@ uuid = { version = "=1.29.2", features = ["serde"] }
 
 [dev-dependencies]
 nabedra-check = { path = "../check" }
-tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt", "test-util"] }

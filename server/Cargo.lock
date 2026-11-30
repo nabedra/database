@@ -1888,6 +1888,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "aws-smithy-http-client",
+ "aws-types",
  "axum",
  "axum-server",
  "bytes",
