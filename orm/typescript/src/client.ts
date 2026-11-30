@@ -30,8 +30,10 @@ export interface DatabaseOptions {
   database?: string | null
   apiUrl?: string | null
   /**
-   * Resend a read that failed with TransportError, OverloadedError or StorageError up to this many times
-   * (0 to 10, default 0), with jittered backoff, within the timeout. Mutations are never resent.
+   * Send table discovery, get, collect, count and explain again, as new requests, after TransportError,
+   * OverloadedError or StorageError, up to this many times (0 to 10, default 0), with jittered backoff. All
+   * attempts share one deadline, `timeout` seconds after the first one starts. Writes, submit, receipt polls and
+   * streams are never retried by this option.
    */
   readRetries?: number
 }

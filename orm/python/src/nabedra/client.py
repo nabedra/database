@@ -180,24 +180,30 @@ class _Transport:
 
         With read_retries, a read that fails with TransportError,
         OverloadedError or StorageError is sent again with a new request ID,
-        after a jittered exponential backoff, while the attempts and the
-        transport timeout allow. Mutations are never resent.
+        after a jittered exponential backoff. All attempts share one deadline,
+        the transport timeout from the first attempt: each attempt's socket
+        timeout is the time left, and once the deadline passes the last error
+        is raised. Mutations are never resent.
         """
         if operation in _MUTATIONS or not self._read_retries:
             return self._request_once(operation, payload, decode=decode)
         deadline = time.monotonic() + self._timeout
         for attempt in range(self._read_retries + 1):
             try:
-                return self._request_once(operation, payload, decode=decode)
+                return self._request_once(operation, payload, decode=decode,
+                                          timeout=max(deadline - time.monotonic(), 0.001))
             except _RETRYABLE_READ_ERRORS:
                 delay = random.uniform(0, min(_RETRY_CAP, _RETRY_BASE * 2 ** attempt))
                 if attempt == self._read_retries or time.monotonic() + delay >= deadline:
                     raise
                 time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    raise
         raise AssertionError('A read makes at least one attempt')
 
     def _request_once(self, operation: str, payload: dict, *,
-                      decode: Callable[[object], _T] | None = None) -> _T | object:
+                      decode: Callable[[object], _T] | None = None,
+                      timeout: float | None = None) -> _T | object:
         """POST one v0 operation once and return data, or the exact decode(data) result.
 
         Decoders must validate server data and raise ValidationError,
@@ -236,7 +242,7 @@ class _Transport:
 
         try:
             try:
-                response = self._opener.open(request, timeout=self._timeout)
+                response = self._opener.open(request, timeout=self._timeout if timeout is None else timeout)
             except HTTPError as error:
                 # HTTPError is also a response stream and must always be closed.
                 response = error
@@ -467,9 +473,11 @@ class Database:
                  mode: Literal['olap', 'oltp'] = 'oltp', timeout: float = 30.0,
                  ca_file: str | None = None, database: str | None = None,
                  api_url: str | None = None, read_retries: int = 0) -> None:
-        """read_retries (0 to 10, default 0) resends a read that failed with
-        TransportError, OverloadedError or StorageError, with jittered backoff,
-        within the timeout. Mutations are never resent.
+        """read_retries (0 to 10, default 0) sends table discovery, get,
+        collect, count and explain again, as new requests, after TransportError,
+        OverloadedError or StorageError, with jittered backoff. All attempts
+        share one deadline, timeout seconds after the first one starts. Writes,
+        submit, receipt polls and streams are never retried by this option.
         """
         if not isinstance(mode, str) or mode not in ('olap', 'oltp'):
             raise ValidationError('Mode must be olap or oltp')

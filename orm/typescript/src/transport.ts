@@ -628,9 +628,10 @@ export class Transport {
       mutation: boolean
       timeout?: number
       integers?: "bigint"
+      deadline?: number
     },
   ): Promise<{ status: number; value: JsonObject }> {
-    const { body, requestId, mutation, timeout, integers } = options
+    const { body, requestId, mutation, timeout, integers, deadline } = options
     const failure = (message: string, statusCode: number | null, network = false): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : (network ? TransportError : ProtocolError)
       return new kind(message, { requestId, statusCode })
@@ -640,7 +641,7 @@ export class Transport {
       response = await this.exchange(method, route, {
         body,
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        timeout,
+        timeout, deadline,
       })
     } catch (error) {
       if (!(error instanceof ProtocolError || error instanceof TransportError)) throw error
@@ -680,16 +681,18 @@ export class Transport {
     decode?: (data: unknown) => T,
   ): Promise<T> {
     if (mutations.has(operation) || this.#readRetries === 0) return this.#requestOnce(operation, payload, decode)
-    const deadline = performance.now() + this.timeout * 1000
+    // One absolute deadline, in performance.now() seconds, for every attempt and backoff.
+    const deadline = performance.now() / 1000 + this.timeout
     for (let attempt = 0; ; ++attempt) {
       try {
-        return await this.#requestOnce(operation, payload, decode)
+        return await this.#requestOnce(operation, payload, decode, deadline)
       } catch (error) {
-        const delayMs = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt) * 1000
-        if (!retryableRead(error) || attempt === this.#readRetries || performance.now() + delayMs >= deadline) {
+        const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
+        if (!retryableRead(error) || attempt === this.#readRetries || performance.now() / 1000 + delay >= deadline) {
           throw error
         }
-        await new Promise(resolve => setTimeout(resolve, delayMs))
+        await new Promise(resolve => setTimeout(resolve, delay * 1000))
+        if (performance.now() / 1000 >= deadline) throw error
       }
     }
   }
@@ -698,6 +701,7 @@ export class Transport {
     operation: string,
     payload: JsonObject,
     decode?: (data: unknown) => T,
+    deadline?: number,
   ): Promise<T> {
     const mutation = mutations.has(operation)
     if (!mutation && !reads.has(operation)) throw new ValidationError("Unsupported v0 operation")
@@ -707,7 +711,7 @@ export class Transport {
     const requestId = randomUUID()
     const body = operationBody(operation, payload, requestId)
     const { status, value } = await this.#envelope("POST", "/v1/operations", {
-      body, requestId, mutation, integers: strictIntegers.has(operation) ? "bigint" : undefined,
+      body, requestId, mutation, integers: strictIntegers.has(operation) ? "bigint" : undefined, deadline,
     })
     const failure = (message: string): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : ProtocolError

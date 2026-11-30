@@ -1,12 +1,14 @@
 """Reads never raise UnknownOutcomeError; opt-in read retries never resend mutations."""
 import json
 import threading
+import time
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from nabedra import (
-    Database, StorageError, TransportError, UnknownOutcomeError, ValidationError,
+    Database, OverloadedError, StorageError, TransportError, UnknownOutcomeError, ValidationError,
 )
 from nabedra._stream_transport import _raise_response_error
 
@@ -26,7 +28,9 @@ class Peer:
 
         class Handler(BaseHTTPRequestHandler):
             def reply(self, request_id):
-                status, value = peer.replies.pop(0) if peer.replies else (200, peer.fallback)
+                status, value, *delay = peer.replies.pop(0) if peer.replies else (200, peer.fallback)
+                if delay:
+                    time.sleep(delay[0])
                 if status in (200, 202):
                     body = value if self.path.startswith('/v1/requests') else {'request_id': request_id, 'data': value}
                 else:
@@ -35,8 +39,11 @@ class Peer:
                 self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
+                try:
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The client gave up at its deadline.
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -167,6 +174,51 @@ class ReadOutcomeTests(unittest.TestCase):
         with self.assertRaises(Exception):
             users.query().count()
         self.assertEqual(len(self.peer.seen), 1)  # Only transient failures are retried.
+
+    def test_read_retries_share_one_deadline(self):
+        _, users = self.table(read_retries=1, timeout=0.5)
+        self.peer.replies.extend([(*UNKNOWN, 0.3), (200, 7, 0.35)])
+        started = time.monotonic()
+        with self.assertRaises(TransportError):
+            users.query().count()
+        self.assertLess(time.monotonic() - started, 0.65)  # Not 0.3 + a fresh 0.5 s socket timeout.
+        self.assertEqual(len(self.peer.seen), 2)
+
+    def test_a_backoff_that_wakes_after_the_deadline_stops_with_the_last_error(self):
+        _, users = self.table(read_retries=3, timeout=0.5)
+        self.peer.replies.append(UNKNOWN)
+        self.peer.fallback = 7
+        real_sleep = time.sleep
+        with patch('nabedra.client.random.uniform', return_value=0.01),                 patch('nabedra.client.time.sleep', side_effect=lambda delay: real_sleep(delay + 0.6)):
+            with self.assertRaises(TransportError) as caught:
+                users.query().count()
+        self.assertEqual(len(self.peer.seen), 1)
+        self.assertEqual(caught.exception.request_id, self.peer.seen[0][1]['request_id'])
+
+    def test_writes_are_sent_once_with_read_retries(self):
+        db, users = self.table(read_retries=5)
+        writes = {
+            'table.create': lambda: db.create_table('other', {'id': str}, 'id'),
+            'table.drop': lambda: users.drop(),
+            'table.insert': lambda: users.insert({'id': 'ada', 'age': 36}),
+            'table.insert_many': lambda: users.insert_many([{'id': 'ada', 'age': 36}]),
+            'table.update': lambda: users.update('ada', {'age': 37}),
+            'table.upsert': lambda: users.upsert({'id': 'ada', 'age': 36}),
+            'table.delete': lambda: users.delete('ada'),
+        }
+        replies = {
+            'overloaded': ((429, {'code': 'overloaded', 'message': 'busy', 'outcome': 'not_applied'}), OverloadedError),
+            'storage': ((503, {'code': 'storage_unavailable', 'message': 'down', 'outcome': 'not_applied'}), StorageError),
+            'unknown': (UNKNOWN, UnknownOutcomeError),
+        }
+        for operation, write in writes.items():
+            for name, (reply, expected) in replies.items():
+                self.peer.seen.clear()
+                self.peer.replies[:] = [reply, reply]
+                with self.subTest(operation=operation, reply=name), self.assertRaises(expected):
+                    write()
+                self.assertEqual([request['operation'] for _, request in self.peer.seen], [operation])
+        self.peer.replies.clear()
 
     def test_read_retries_default_to_none_and_are_bounded(self):
         _, users = self.table()

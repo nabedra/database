@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { test } from "node:test"
-import { Database, StorageError, TransportError, UnknownOutcomeError, ValidationError } from "nabedra"
+import { Database, OverloadedError, StorageError, TransportError, UnknownOutcomeError, ValidationError } from "nabedra"
 import { raiseResponseError } from "../dist/streamTransport.js"
 
 const tableId = "12345678-1234-4234-8234-123456789abc"
@@ -20,7 +20,9 @@ async function peer(t) {
     const value = raw ? JSON.parse(raw) : null
     state.seen.push({ path: request.url, value })
     const requestId = value?.request_id ?? request.url.split("/").at(-1)
-    const [status, reply] = state.replies.shift() ?? [200, state.fallback]
+    const [status, reply, delay] = state.replies.shift() ?? [200, state.fallback]
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay * 1000))
+    if (response.destroyed) return
     const body = JSON.stringify(status === 200 || status === 202
       ? { request_id: requestId, data: reply } : { request_id: requestId, error: reply })
     response.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) })
@@ -127,6 +129,44 @@ test("readRetries resend reads only", async t => {
   fixture.replies.push([404, { code: "not_found", message: "gone", outcome: "not_applied" }])
   await assert.rejects(users.query().count())
   assert.equal(fixture.seen.length, 1)
+})
+
+test("readRetries share one deadline", async t => {
+  const fixture = await peer(t)
+  const { users } = await fixture.table({ readRetries: 1, timeout: 0.5 })
+  fixture.replies.push([...unknown, 0.3], [200, 7, 0.35])
+  const started = performance.now()
+  await assert.rejects(users.query().count(), TransportError)
+  assert.ok(performance.now() - started < 650, `${performance.now() - started} ms`)
+  assert.equal(fixture.seen.length, 2)
+})
+
+test("writes are sent once with readRetries", async t => {
+  const fixture = await peer(t)
+  const { db, users } = await fixture.table({ readRetries: 5 })
+  const writes = {
+    "table.create": () => db.createTable("other", { id: String }, "id"),
+    "table.drop": () => users.drop(),
+    "table.insert": () => users.insert({ id: "ada", age: 36n }),
+    "table.insert_many": () => users.insertMany([{ id: "ada", age: 36n }]),
+    "table.update": () => users.update("ada", { age: 37n }),
+    "table.upsert": () => users.upsert({ id: "ada", age: 36n }),
+    "table.delete": () => users.delete("ada"),
+  }
+  const replies = [
+    [[429, { code: "overloaded", message: "busy", outcome: "not_applied" }], OverloadedError],
+    [[503, { code: "storage_unavailable", message: "down", outcome: "not_applied" }], StorageError],
+    [unknown, UnknownOutcomeError],
+  ]
+  for (const [operation, write] of Object.entries(writes)) {
+    for (const [reply, expected] of replies) {
+      fixture.seen.length = 0
+      fixture.replies.splice(0, Infinity, reply, reply)
+      await assert.rejects(write(), expected, `${operation} ${reply[1].code}`)
+      assert.deepEqual(fixture.seen.map(({ value }) => value.operation), [operation])
+    }
+  }
+  fixture.replies.length = 0
 })
 
 test("readRetries default to none and are bounded", async t => {

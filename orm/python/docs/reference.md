@@ -92,12 +92,17 @@ The application gateway treats it as untrusted input and authorizes access;
 the selector itself grants no storage permissions.
 
 `read_retries` (0 to 10, default 0) lets the client send a failed read again.
-It applies to `table.get`, table discovery and `collect`, `count` and
-`explain`, and only when they fail with `TransportError`, `OverloadedError` or
-`StorageError`. Each attempt is a new request, after a random backoff that
-doubles up to 2 seconds, and the attempts stop when `timeout` has passed since
-the first one. Writes are never sent twice. With the default of 0, every
-failure reaches your code.
+It covers the ordinary read requests: table discovery (`db.table()`,
+`db.tables()`), `get`, and a query's `collect`, `count` and `explain`. It
+retries them only after `TransportError`, `OverloadedError` or `StorageError`.
+Each retry is a new request with a new request ID, after a random backoff that
+doubles up to 2 seconds. All attempts share one deadline, `timeout` seconds
+after the first one starts: each attempt's socket timeout is the time left,
+and when the deadline passes the client raises the last error. Writes are
+never sent twice. `submit()`, `receipt()`, `poll()` and `wait()` make their
+own exchanges without these retries, and streams keep their own retries,
+which resend the same stream request. With the default of 0, every failure
+reaches your code.
 
 HTTPS verifies certificates and hostnames using the system trust roots. For a
 private CA, supply an additional PEM CA file:
@@ -381,7 +386,8 @@ have `None`. Only a mutation reports `"unknown"`: a read, a receipt poll or a
 stream that the server could not finish raises `TransportError` with code
 `outcome_unknown` and outcome `"not_applied"`, because reading changes nothing. A request UUID identifies one logical queued operation. Submitting the same UUID
 and exact body attaches to that request; a different body conflicts. The client
-does not automatically resubmit operations.
+does not automatically resubmit operations; with `read_retries`, it sends a
+failed read again as a new request, and never a write.
 
 After `UnknownOutcomeError`, keep the original identity. A request can still
 commit after its response disappears. Use its receipt or durable mutation
@@ -414,12 +420,15 @@ receipt = client.receipt(receipt.run_id, receipt.request_id)
 `RequestReceipt` has `request_id`, `run_id`, `state`, `result`, `error`, and the
 `terminal` property. `poll()` returns a fresh receipt. `wait()` polls until a
 terminal state or until `timeout` seconds have passed, then raises
-`TransportError`. The deadline bounds the sleeps between polls and each poll's
-socket timeout, not the total time: a poll whose response keeps arriving
-slowly can finish shortly after the deadline, and `wait()` then returns its
+`TransportError`. The timeout bounds the sleeps between polls and is each
+poll's socket inactivity budget, not the total time: a poll whose response
+keeps arriving can finish after the timeout, and `wait()` then returns that
 receipt. A failed poll (`TransportError`, `OverloadedError`, `StorageError`)
-can end the wait before the deadline. Neither cancels the accepted work; call
-`wait()` or `poll()` again. To retry an uncertain submission, preserve the
+ends the wait early. Neither cancels the accepted work. A `not_applied`
+outcome on a polling error describes that observation only; it says nothing
+about the original operation. To learn what happened to a mutation, poll or
+wait again with the same run and request ID. A terminal receipt's `error` is
+returned as the server reported it. To retry an uncertain submission, preserve the
 original UUID and operation payload and pass `request_id=` to `submit()`.
 
 Receipt states are `queued`, `running`, `committing`, `reconciling`, `succeeded`,
