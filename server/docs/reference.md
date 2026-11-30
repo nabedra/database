@@ -129,8 +129,9 @@ reuse `server/target`. The disk-saving settings are
 ## Configuration
 
 These environment settings configure the standalone S3 `serve` backend.
-Supervised `api --config PATH` and `worker --bootstrap PATH` instead read their
-explicit HTTP-backend, authentication and worker configuration files; see
+Supervised `api --config PATH` and `worker --bootstrap PATH` read their storage,
+authentication and worker configuration files. Each process also resolves the
+AWS settings below when its configured storage uses S3. See
 [cluster process acceptance](#cluster-process-acceptance).
 
 | Environment variable | Requirement and meaning |
@@ -139,6 +140,9 @@ explicit HTTP-backend, authentication and worker configuration files; see
 | `NABEDRA_TOKEN` | Required, nonempty shared bearer token for operations. Use a header-safe token shared with clients. |
 | `NABEDRA_S3_PREFIX` | Optional database namespace, default `nabedra-v0/`. An explicit empty prefix is invalid. Trailing slashes normalize to one; absolute paths, traversal, empty internal components and unsafe escaped paths are rejected. |
 | `AWS_REGION` | Bucket region, required unless resolved by the standard AWS region chain. |
+| `AWS_ENDPOINT_URL_S3` | Optional endpoint URL for S3. Use the store URL, such as `http://localhost:9000` for local MinIO. |
+| `AWS_ENDPOINT_URL` | Optional default endpoint for AWS services used by the SDK. |
+| `NABEDRA_S3_FORCE_PATH_STYLE` | Set to `true` when the S3 store requires the bucket in the URL path. Defaults to `false`, which uses SDK addressing defaults. |
 | `AWS_PROFILE` | Optional named shared AWS profile. Profiles and role-based credentials are valid server configurations. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Optional environment credentials for the standard AWS credential chain; unnecessary when another provider supplies credentials. |
 | `AWS_SESSION_TOKEN` | Required with temporary environment credentials; otherwise optional. |
@@ -147,7 +151,17 @@ explicit HTTP-backend, authentication and worker configuration files; see
 The S3 backend uses the AWS SDK's standard credential and region chains, including
 shared profiles and roles. AWS credentials stay on the server; clients need only
 the API URL and bearer token. The configured identity needs access to read and
-conditionally write objects beneath the database prefix.
+conditionally write objects beneath the database prefix. The SDK also accepts
+`endpoint_url` in the selected AWS profile. See the [AWS endpoint settings](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html).
+
+For an S3-compatible store such as MinIO, create the bucket first and start the
+server with the store's endpoint, region and credentials. For a local MinIO
+instance, set `AWS_ENDPOINT_URL_S3=http://localhost:9000` and
+`NABEDRA_S3_FORCE_PATH_STYLE=true`. The store must support conditional object
+creation and ETag-based conditional writes. Use the same endpoint and addressing
+settings for the supervised API and its workers, including S3 control storage.
+Serverless storage contexts supply the bucket, region and credentials while
+the server process supplies the endpoint and addressing settings.
 
 The supplied `.env` uses `BUCKET_NAME`. The server requires `NABEDRA_S3_BUCKET`
 and does not implicitly load dotenv files or translate `BUCKET_NAME`. Supply
@@ -427,9 +441,8 @@ exchange; it is not an unsupervised standalone command. `api` also accepts
 The supervised cluster uses the HTTP object backend. It supports heterogeneous
 workers, replicated in-memory requests, fenced publication, public cluster
 administration and configured provider callbacks. The Kubernetes adapter creates
-workers and uses fresh drain evidence before termination. The standalone S3
-backend remains available through the `s3` feature; supervised S3 composition
-requires a separate storage integration.
+workers and uses fresh drain evidence before termination. Standalone and supervised S3
+backends are available through the `s3` feature.
 
 The scheduling, failure, and provider fixtures are
 `scripts/acceptance_scheduler.py`, `scripts/acceptance_scheduler_load.py`, and

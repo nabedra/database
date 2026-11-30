@@ -1,15 +1,51 @@
-//! Legacy S3 adapter. Provider setup and SDK types stay behind the `s3` feature.
+//! OLAP S3 adapter. Provider setup and SDK types stay behind the `s3` feature.
 use super::{
     Download, Namespace, ObjectAccessError, ObjectKey, ObjectStore, Storage, StorageError,
     WriteCondition,
 };
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::{Client, config::retry::RetryConfig, primitives::ByteStream};
+use aws_types::service_config::ServiceConfigKey;
+
+#[derive(Clone)]
+struct Addressing {
+    endpoint: Option<String>,
+    path_style: bool,
+}
+impl Addressing {
+    fn load(config: &aws_config::SdkConfig) -> Result<Self, StorageError> {
+        let key = ServiceConfigKey::builder()
+            .service_id("S3")
+            .env("AWS_ENDPOINT_URL")
+            .profile("endpoint_url")
+            .build()
+            .expect("S3 endpoint configuration key");
+        let endpoint = config
+            .service_config()
+            .and_then(|service| service.load_config(key))
+            .or_else(|| config.endpoint_url().map(str::to_owned));
+        let path_style = match std::env::var("NABEDRA_S3_FORCE_PATH_STYLE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("false") => false,
+            Ok("true") => true,
+            _ => return Err(StorageError::Configuration),
+        };
+        Ok(Self {
+            endpoint,
+            path_style,
+        })
+    }
+
+    fn configure(&self, builder: &mut aws_sdk_s3::config::Builder) {
+        builder.set_endpoint_url(self.endpoint.clone());
+        builder.set_force_path_style(Some(self.path_style));
+    }
+}
 
 #[derive(Clone)]
 pub struct S3Store {
     namespace: Namespace,
     bucket: String,
+    addressing: Addressing,
     reads: Client,
     writes: Client,
     #[cfg(test)]
@@ -60,7 +96,8 @@ impl S3Store {
                     .build(),
             )
             .retry_config(RetryConfig::disabled());
-        builder.set_endpoint_url(None);
+        let addressing = Addressing::load(&config)?;
+        addressing.configure(&mut builder);
         let writes = Client::from_conf(builder.build());
         Ok(Self {
             #[cfg(test)]
@@ -68,6 +105,7 @@ impl S3Store {
             reservation: None,
             namespace,
             bucket: bucket.into(),
+            addressing,
             reads: writes.clone(),
             writes,
         })
@@ -90,12 +128,20 @@ impl S3Store {
             None,
             "nabedra-gateway-snapshot",
         );
-        // Starting from an empty SDK builder deliberately excludes operator
-        // identity, profile/process resolution and endpoint environment settings.
-        let config = aws_sdk_s3::config::Builder::new()
+        // Load only operator addressing settings. The request context supplies
+        // the identity and region and has no endpoint field.
+        let region = aws_sdk_s3::config::Region::new(context.region().to_owned());
+        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .http_client(crate::aws_http::https_client())
+            .region(region.clone())
+            .no_credentials()
+            .load()
+            .await;
+        let addressing = Addressing::load(&config)?;
+        let mut builder = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .http_client(crate::aws_http::https_client())
-            .region(aws_sdk_s3::config::Region::new(context.region().to_owned()))
+            .region(region)
             .credentials_provider(credentials.clone())
             .timeout_config(
                 aws_sdk_s3::config::timeout::TimeoutConfig::builder()
@@ -104,15 +150,16 @@ impl S3Store {
                     .operation_timeout(std::time::Duration::from_secs(30))
                     .build(),
             )
-            .retry_config(RetryConfig::disabled())
-            .build();
-        let writes = Client::from_conf(config);
+            .retry_config(RetryConfig::disabled());
+        addressing.configure(&mut builder);
+        let writes = Client::from_conf(builder.build());
         Ok(Self {
             #[cfg(test)]
             snapshot: Some(credentials),
             reservation: None,
             namespace: context.namespace()?,
             bucket: context.bucket().into(),
+            addressing,
             reads: writes.clone(),
             writes,
         })
@@ -126,6 +173,12 @@ impl S3Store {
             .region()
             .expect("validated region")
             .as_ref()
+    }
+    pub(crate) fn endpoint_override(&self) -> Option<&str> {
+        self.addressing.endpoint.as_deref()
+    }
+    pub(crate) fn force_path_style(&self) -> bool {
+        self.addressing.path_style
     }
     fn check_key(&self, key: &str) -> Result<(), StorageError> {
         let relative = key
