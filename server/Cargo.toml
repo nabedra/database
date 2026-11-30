@@ -1,6 +1,6 @@
 [package]
 name = "nabedra-database"
-version = "0.1.1"
+version.workspace = true
 edition = "2024"
 rust-version = "1.94.1"
 description = "Database with mutually exclusive OLAP, OLTP, and native cache server builds"
@@ -20,6 +20,23 @@ members = [".", "kv", "check", "rt", "protocol", "resources", "oltp-types", "tra
 # `nabedra-rt/sim`, which `src/main.rs` refuses to compile. Name them with `-p`.
 default-members = ["."]
 exclude = ["events", "fuzz"]
+
+[workspace.package]
+version = "0.3.0"
+readme = "README.md"
+
+[workspace.dependencies]
+nabedra-check = { path = "check", version = "=0.3.0" }
+nabedra-database = { path = ".", version = "=0.3.0", default-features = false }
+nabedra-kv = { path = "kv", version = "=0.3.0" }
+nabedra-oltp-replication = { path = "oltp-replication", version = "=0.3.0" }
+nabedra-oltp-storage = { path = "oltp-storage", version = "=0.3.0" }
+nabedra-oltp-types = { path = "oltp-types", version = "=0.3.0" }
+nabedra-protocol = { path = "protocol", version = "=0.3.0" }
+nabedra-resources = { path = "resources", version = "=0.3.0" }
+nabedra-rt = { path = "rt", version = "=0.3.0" }
+nabedra-sim = { path = "sim", version = "=0.3.0" }
+nabedra-transport = { path = "transport", version = "=0.3.0" }
 
 [lib]
 name = "nabedra_database_server"
@@ -69,15 +86,15 @@ tokio-rustls = { version = "=0.26.6", optional = true, default-features = false,
 # Already in the tree through tokio; used only to enable TCP keepalive.
 socket2 = { version = "=0.6.5", optional = true }
 bytes = "=1.12.1"
-nabedra-kv = { path = "kv", version = "0.1.0", optional = true }
-nabedra-rt = { path = "rt", version = "0.1.0" }
-nabedra-protocol = { path = "protocol", version = "0.1.0", optional = true }
-nabedra-resources = { path = "resources", version = "0.1.0", optional = true }
-nabedra-oltp-types = { path = "oltp-types", version = "0.1.0", optional = true }
-nabedra-transport = { path = "transport", version = "0.1.0", optional = true }
-nabedra-oltp-storage = { path = "oltp-storage", version = "0.1.0", optional = true }
-nabedra-oltp-replication = { path = "oltp-replication", version = "0.1.0", optional = true }
-nabedra-sim = { path = "sim", version = "0.1.0", optional = true }
+nabedra-kv = { workspace = true, optional = true }
+nabedra-rt = { workspace = true }
+nabedra-protocol = { workspace = true, optional = true }
+nabedra-resources = { workspace = true, optional = true }
+nabedra-oltp-types = { workspace = true, optional = true }
+nabedra-transport = { workspace = true, optional = true }
+nabedra-oltp-storage = { workspace = true, optional = true }
+nabedra-oltp-replication = { workspace = true, optional = true }
+nabedra-sim = { workspace = true, optional = true }
 hashbrown = { version = "=0.17.1", default-features = false, optional = true }
 smallvec = { version = "=1.16.5", optional = true }
 toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde"], optional = true }
@@ -102,11 +119,11 @@ clock-bound-client = { version = "=2.0.3", optional = true }
 libc = "=0.2.191"
 
 [dev-dependencies]
-nabedra-oltp-replication = { path = "oltp-replication", version = "0.1.0", features = ["test-hooks"] }
-nabedra-oltp-storage = { path = "oltp-storage", version = "0.1.0", features = ["test-hooks"] }
-nabedra-transport = { path = "transport", version = "0.1.0", features = ["test-hooks"] }
-nabedra-check = { path = "check" }
-nabedra-resources = { path = "resources", version = "0.1.0", features = ["test-defaults", "test-hooks"] }
+nabedra-oltp-replication = { workspace = true, features = ["test-hooks"] }
+nabedra-oltp-storage = { workspace = true, features = ["test-hooks"] }
+nabedra-transport = { workspace = true, features = ["test-hooks"] }
+nabedra-check = { workspace = true }
+nabedra-resources = { workspace = true, features = ["test-defaults", "test-hooks"] }
 tokio = { version = "=1.54.1", features = ["test-util"] }
 tower = { version = "=0.5.3", features = ["util"] }
 http-body = "=1.1.0"

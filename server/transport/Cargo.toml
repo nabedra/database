@@ -1,10 +1,11 @@
 [package]
 name = "nabedra-transport"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.94.1"
 license = "MIT"
 repository = "https://github.com/nabedra/database"
+readme.workspace = true
 publish = ["crates-io"]
 description = "Nabedra OLTP peer transport"
 
@@ -13,10 +14,10 @@ sim = ["nabedra-rt/sim"]
 test-hooks = []
 
 [dependencies]
-nabedra-rt = { path = "../rt", version = "0.1.0", features = ["net"] }
-nabedra-protocol = { path = "../protocol", version = "0.1.0" }
-nabedra-resources = { path = "../resources", version = "0.1.0" }
-nabedra-oltp-types = { path = "../oltp-types", version = "0.1.0" }
+nabedra-rt = { workspace = true, features = ["net"] }
+nabedra-protocol = { workspace = true }
+nabedra-resources = { workspace = true }
+nabedra-oltp-types = { workspace = true }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value", "arbitrary_precision"] }
 sha2 = "=0.11.1"
@@ -29,5 +30,5 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["tls
 
 
 [dev-dependencies]
-nabedra-resources = { path = "../resources", version = "0.1.0", features = ["test-defaults", "test-hooks"] }
+nabedra-resources = { workspace = true, features = ["test-defaults", "test-hooks"] }
 tokio = { version = "=1.54.1", features = ["test-util"] }

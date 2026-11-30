@@ -1,11 +1,12 @@
 [package]
 name = "nabedra-protocol"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.94.1"
 description = "Nabedra wire protocol, request validation and shared query semantics"
 license = "MIT"
 repository = "https://github.com/nabedra/database"
+readme.workspace = true
 publish = ["crates-io"]
 
 [dependencies]
