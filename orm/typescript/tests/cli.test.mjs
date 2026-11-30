@@ -42,15 +42,25 @@ test("CLI preserves grouped commands, version output and protected init", async 
   assert.deepEqual(await readFile(config), configBytes)
   const doctor = await launch("database", "--json", "doctor", "--config", config)
   assert.equal(doctor.stdout.trim(), `nabedra-db ${server} oltp`)
-  for (const banner of [`nabedra-db ${major}.${minor + 1}.0`, `nabedra-db ${major + 1}.${minor}.0`, `nabedra-db ${server} hybrid`]) {
-    await writeFile(binary, `#!/bin/sh\nprintf '${banner}\\n'\n`, { mode: 0o700 })
-    await assert.rejects(launch("--version", "--json"), { code: 1 })
+  // REL2 through the public CLI: the same major.minor with any patch or -rc.N, in every banner form.
+  for (const [banner, accepted] of [
+    [`${major}.${minor}.0`, `${major}.${minor}.0`], [`${major}.${minor}.9 olap`, `${major}.${minor}.9`],
+    [`${major}.${minor}.0-rc.1 oltp`, `${major}.${minor}.0-rc.1`],
+  ]) {
+    await writeFile(binary, `#!/bin/sh\nprintf 'nabedra-db ${banner}\\n'\n`, { mode: 0o700 })
+    assert.equal(JSON.parse((await launch("--version", "--json")).stdout).binary, accepted)
+  }
+  const previous = minor > 0 ? `${major}.${minor - 1}.9` : `${major - 1}.9.9`
+  for (const banner of [previous, `${major}.${minor + 1}.0`, `${major + 1}.${minor}.0`, `${server} hybrid`,
+    `${major}.${minor}`, `${major}.${minor}.0-beta.1`, `${major}.${minor}.01`]) {
+    await writeFile(binary, `#!/bin/sh\nprintf 'nabedra-db ${banner}\\n'\n`, { mode: 0o700 })
+    await assert.rejects(launch("--version", "--json"), { code: 1 }, banner)
   }
 })
 
 test("REL2 the server banner needs the client's major.minor", async () => {
   const { compatibleVersion } = await import(new URL("../dist/binary.js", import.meta.url).href)
-  assert.equal(compatibleVersion(`nabedra-db ${version}\n`), version)
+  assert.equal(compatibleVersion(`nabedra-db ${version}\n`, version), version)
   for (const client of ["0.3.0", "0.3.4", "0.3.0-rc.2"]) {
     for (const [banner, expected] of [["nabedra-db 0.3.0", "0.3.0"], ["nabedra-db 0.3.0-rc.1", "0.3.0-rc.1"],
       ["nabedra-db 0.3.12 olap\n", "0.3.12"], ["nabedra-db 0.3.1-rc.10 oltp", "0.3.1-rc.10"]]) {

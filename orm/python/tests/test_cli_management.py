@@ -179,11 +179,27 @@ class ManagementTests(unittest.TestCase):
             with patch.dict(os.environ, {'NABEDRA_SERVER_BINARY': 'absent'}):
                 with self.assertRaises(RuntimeError):
                     resolve_server_binary(check=True)
-            for invalid in (f'nabedra-db {major}.{minor + 1}.0', f'nabedra-db {major + 1}.{minor}.0',
-                            f'nabedra-db {server} hybrid', 'nabedra-db 9.0.0'):
+            # REL2 through the public CLI: the same major.minor with any patch or -rc.N.
+            for banner, accepted in ((f'{major}.{minor}.0', f'{major}.{minor}.0'),
+                                     (f'{major}.{minor}.9 olap', f'{major}.{minor}.9'),
+                                     (f'{major}.{minor}.0-rc.1 oltp', f'{major}.{minor}.0-rc.1')):
+                binary.write_text('#!' + sys.executable + '\nprint("nabedra-db ' + banner + '")\n')
+                with self.subTest(banner=banner), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cli.main(['--version', '--json']), 0)
+                    self.assertEqual(json.loads(output.getvalue())['binary'], accepted)
+            previous = f'{major}.{minor - 1}.9' if minor else f'{major - 1}.9.9'
+            for invalid in (f'nabedra-db {previous}', f'nabedra-db {major}.{minor + 1}.0',
+                            f'nabedra-db {major + 1}.{minor}.0', f'nabedra-db {server} hybrid',
+                            f'nabedra-db {major}.{minor}', f'nabedra-db {major}.{minor}.0-beta.1', 'nabedra-db 9.0.0'):
                 binary.write_text('#!' + sys.executable + '\nprint("' + invalid + '")\n')
-                with self.assertRaises(RuntimeError):
-                    resolve_server_binary(check=True)
+                with self.subTest(banner=invalid):
+                    with self.assertRaises(RuntimeError):
+                        resolve_server_binary(check=True)
+                    with contextlib.redirect_stdout(io.StringIO()) as output, \
+                            contextlib.redirect_stderr(io.StringIO()) as error:
+                        self.assertEqual(cli.main(['--version', '--json']), 1)
+                    self.assertEqual(output.getvalue(), '')
+                    self.assertIn('Cannot launch compatible nabedra-db', error.getvalue())
 
     def test_server_banner_needs_the_client_major_minor(self):
         self.assertEqual(compatible_version(f'nabedra-db {CLI_VERSION}\n'.encode()), CLI_VERSION)

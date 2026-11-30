@@ -40,6 +40,26 @@ adults = users.where(col("age") >= 18).select("id", "age").collect()
 assert adults == [{"id": "alice", "age": 24}]
 ```
 
+On an OLAP server, aggregates feed a dashboard without collecting the rows:
+
+```python
+from nabedra import agg
+
+orders = db.table("orders")
+revenue_by_country = (
+    orders.where(col("amount") > 0.0)
+    .group_by("country")
+    .aggregate(revenue=agg.sum("amount"), orders=agg.count())
+    .order_by("revenue", desc=True)
+    .limit(10)
+    .collect()
+)
+# [{"country": "ES", "revenue": 1234.5, "orders": 10}, ...]
+```
+
+The [aggregates reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
+lists the functions, result types and limits.
+
 The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`. It
 never needs AWS credentials, because those stay on the server. Use HTTPS for
 any server that isn't on your machine. The client checks the certificate and

@@ -218,18 +218,20 @@ oldest = adults.order_by("age", desc=True).limit(5)
 
 Repeated `where(expr=None, **filters)` calls combine the existing predicate,
 the expression and keyword equalities with AND. `where()` with no arguments
-returns an equivalent query. Repeated `select`, `order_by` and `limit` calls
-replace their respective settings.
+returns an equivalent query. Repeated `select`, `group_by`, `aggregate`,
+`order_by` and `limit` calls replace their respective settings.
 
 | Query method | Result and behavior |
 | --- | --- |
 | `select(*columns)` | New query projecting nonempty, unique, existing columns. The key need not be selected. |
 | `where(expr=None, **filters)` | New query with additional AND conditions. |
-| `order_by(column, desc=False)` | New query ordering by one column; `desc` must be an exact `bool`. |
+| `order_by(column, desc=False)` | New query ordering by one column; `desc` must be an exact `bool`. An unknown column raises `ValidationError` at the terminal call. |
 | `limit(n)` | New query with a nonnegative exact `int` limit; `bool` is invalid. |
 | `collect()` | `list[Row]` containing exactly the selected columns, or all columns by default; `[]` for no matches. |
 | `count()` | Integer count of matching rows after the explicit limit. |
 | `explain()` | Textual plan using metadata only; no data scan or timing measurements. |
+
+`group_by` and `aggregate` are described in [Aggregates](#aggregates).
 
 Each terminal call sends a fresh request. `collect` and `count` observe a fresh
 committed snapshot each time; a query does not pin data across calls. The server
@@ -244,13 +246,115 @@ for an oversized result; use an explicit smaller limit or projection. `count()`
 returns a scalar and can count more than 10,000 matches. Pagination and streaming
 results are not available in v0.
 
+## Aggregates
+
+Aggregates compute dashboard numbers on the server, such as revenue by country,
+orders per status or the average basket, without collecting the rows. They run
+on the OLAP engine only. An OLTP server rejects an aggregate query with
+`ValidationError`.
+
+```python
+from nabedra import Database, agg, col
+
+db = Database(url="http://127.0.0.1:8000", mode="olap")
+orders = db.table("orders")
+
+top_markets = (
+    orders.where(col("amount") > 0.0)
+    .group_by("country", "status")
+    .aggregate(
+        revenue=agg.sum("amount"),
+        orders=agg.count(),
+        avg_amount=agg.avg("amount"),
+    )
+    .order_by("revenue", desc=True)
+    .limit(20)
+    .collect()
+)
+# [{"country": "ES", "status": "paid", "revenue": 1234.5, "orders": 10, "avg_amount": 123.45}, ...]
+
+totals = orders.aggregate(orders=agg.count(), revenue=agg.sum("amount")).collect()[0]
+```
+
+Import `agg` from `nabedra`. Each keyword of `aggregate()` names one output
+column. The functions build immutable `agg.Aggregate` values and make no
+requests:
+
+| Function | Column types | Result type | No matching rows, without `group_by` |
+| --- | --- | --- | --- |
+| `agg.count()` | none | `int` | `0` |
+| `agg.sum(column)` | `int`, `float` | the column's type | `0` or `0.0` |
+| `agg.avg(column)` | `int`, `float` | `float` | `None` |
+| `agg.min(column)` | `int`, `float`, `str` | the column's type | `None` |
+| `agg.max(column)` | `int`, `float`, `str` | the column's type | `None` |
+
+An `int` sum is exact. If a group's sum leaves the signed 64-bit range, the
+query fails with `LimitExceededError` ("sum exceeds int64"). An `int` average
+divides the exact sum by the row count and rounds once. A `float` sum or average
+that overflows to infinity fails with `LimitExceededError`. `bool` columns can
+be group columns but cannot be aggregated.
+
+| Query method | Result and behavior |
+| --- | --- |
+| `group_by(*columns)` | New query grouping by 1 to 16 unique, existing columns of any type. It needs `aggregate()`. |
+| `aggregate(**aggregates)` | New query with 1 to 64 named aggregates: per group with `group_by`, otherwise over all matching rows. |
+
+`Table.group_by()` and `Table.aggregate()` start a query the same way
+`Table.where()` does. Like the other builders, the two calls can come in any
+order, and a repeated call replaces the previous setting.
+
+- `where` filters rows before grouping. `limit` and `order_by` apply to groups.
+- Each result row is a `dict` with the group columns first, then the
+  aggregates, in the order you passed them.
+- Without `group_by`, the result is exactly one row, also when no row matches.
+  That row is the only place a value can be `None`: `avg`, `min` and `max` of
+  no rows. Grouped rows never hold `None`. The `AggregateRow` type alias,
+  `dict[str, Scalar | None]`, describes these rows.
+- Without `order_by`, groups come in ascending order of the group columns, in
+  `group_by` order. With `order_by`, ties break by that same ascending order,
+  also when `desc=True`. Strings compare by Unicode code point, so `"Z"` sorts
+  before `"a"` and `"é"` after `"z"`; `False` sorts before `True`.
+- Rows with equal group values form one group. `-0.0` and `0.0` are one group,
+  returned as `0.0`.
+- A float sum or average is reproducible for the same data and partition
+  layout. Another summation order can differ in the last bits.
+- `count()` returns the number of groups after `limit`. `explain()` shows the
+  aggregate step. `stream()` and `stream_snapshot()` raise `ValidationError` for
+  an aggregate query; use `collect()`.
+
+The collect limits apply to the aggregated result: at most 10,000 groups within
+an 8 MiB response. A query with more groups fails with `LimitExceededError`;
+add a smaller `limit` or group by fewer columns. The group table counts towards
+the request's memory budget on the server.
+
+The client checks the query before it sends it and raises `ValidationError`
+with a message that names the problem:
+
+| Mistake | When it is raised |
+| --- | --- |
+| Unknown column, duplicate group column, more than 16 group columns | `group_by()` |
+| No aggregate, more than 64, a value that isn't from `agg`, an invalid name | `aggregate()` |
+| `sum` or `avg` of a `str` or `bool` column, `min` or `max` of a `bool` column | `aggregate()` |
+| `group_by` without `aggregate`, `select` together with `aggregate` | `collect()`, `count()` or `explain()` |
+| An aggregate name that is also a group column | `collect()`, `count()` or `explain()` |
+| `order_by` naming a column that is neither a group column nor an aggregate name | `collect()`, `count()` or `explain()` |
+
+Checks that involve two builders wait for the terminal call, because builders
+can come in any order. The server repeats every check. It reports its own
+validation failures with the code `invalid`, which the client raises as
+`ValidationError`.
+
+Joins, `HAVING`, expressions inside aggregates, distinct counts and time
+bucketing are not available. For a per-day chart, store the day in its own
+column, such as `"2026-12-01"`, and group by it.
+
 ## Errors and uncertain writes
 
 All client errors below derive from `NabedraError`, exported by `nabedra`.
 
 | Exception | Meaning |
 | --- | --- |
-| `ValidationError` | Invalid local input or server validation failure. |
+| `ValidationError` | Invalid local input or server validation failure (codes `validation_error` and `invalid`). |
 | `AuthenticationError` | Credentials are missing locally or the server rejected authentication. |
 | `NotFoundError` | Table does not exist, including a stale table ID. |
 | `ConflictError` | Duplicate table/key or a server commit conflict. |
@@ -285,7 +389,8 @@ from nabedra import Database
 client = Database(url="http://127.0.0.1:8000", token="data-token", mode="olap")
 receipt = client.submit("query.count", {
     "table_id": table.id,
-    "query": {"select": None, "filter": None, "order_by": None, "limit": None},
+    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None,
+              "order_by": None, "limit": None},
 })
 print(receipt.run_id, receipt.request_id, receipt.state)
 terminal = receipt.wait(timeout=30)
