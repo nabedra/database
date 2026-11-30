@@ -11,11 +11,10 @@ import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 
 from ._binary import (BINARY_FAILURE, CLI_VERSION, CONFIG_VERSION, PROTOCOL_VERSION,
                       binary_version, resolve_server_binary)
-from ._cli_config import (TOKEN_FORMAT, ConfigError, IncompatibleCluster, SetupError,
+from ._cli_config import (TOKEN_FORMAT, ConfigError, SetupError,
                           example, fields, load, protected_write, read_file, read_json,
                           s3_storage, url, valid_token, validate)
 from .errors import ValidationError
@@ -103,24 +102,44 @@ def _parser():
 
 
 def _token(path, field=None):
-    token = read_file(path, secret=True, limit=16384 if field else 4096).decode('ascii').strip()
-    if field and token.startswith('{'):
+    message = 'The token in ' + str(path) + ' is not valid. ' + TOKEN_FORMAT
+    data = read_file(path, secret=True, limit=16384)
+    if field and data.lstrip().startswith(b'{'):
         record = read_json(path, secret=True)
         fields(record, ('admin_token', 'data_token', 'enrollment_token'))
         token = record[field]
+    else:
+        # Only a final line ending is removed; other bytes are part of the token.
+        data = data[:-2] if data.endswith(b'\r\n') else data[:-1] if data.endswith(b'\n') else data
+        if any(byte > 127 for byte in data):
+            raise SetupError(message)
+        token = data.decode('ascii')
     if not valid_token(token):
-        raise SetupError('The token in ' + str(path) + ' is not valid. ' + TOKEN_FORMAT)
+        raise SetupError(message)
     return token
 
 
 def _auth(config):
-    auth = read_json(config['auth_file'], secret=True)
-    fields(auth, ('admin_token', 'data_token', 'enrollment_token'))
+    path = str(config['auth_file'])
+    restore = (' Restore the original auth file from this database\'s first setup. A new file with '
+               'new tokens cannot open a database that has already run.')
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        raise SetupError('The auth file ' + path + ' is missing.' + restore) from None
+    if info.st_mode & 0o077:
+        raise SetupError('The auth file ' + path + ' is readable by other users. Run: chmod 600 '
+                         + shlex.quote(path))
+    try:
+        auth = read_json(path, secret=True)
+        fields(auth, ('admin_token', 'data_token', 'enrollment_token'))
+    except (ConfigError, OSError):
+        raise SetupError('The auth file ' + path + ' is not a valid auth file.' + restore) from None
     for token in auth.values():
         if not valid_token(token):
-            raise SetupError('A token in ' + str(config['auth_file']) + ' is not valid. ' + TOKEN_FORMAT)
+            raise SetupError('A token in ' + path + ' is not valid. ' + TOKEN_FORMAT + '.' + restore)
     if len(set(auth.values())) != 3:
-        raise ConfigError('Admin, data and enrollment tokens must differ')
+        raise SetupError('The admin, data and enrollment tokens in ' + path + ' must differ.' + restore)
     return auth
 
 
@@ -201,37 +220,37 @@ def _same_storage(configured, requested):
 
 
 class _StorageCheckError(SetupError):
-    """The storage could not be read before a first launch; a runtime failure."""
+    """The storage could not be read before a launch; a runtime failure."""
     status = 1
 
 
-def _storage_has_database(binary, storage, auth, threads, uri):
-    """Ask the server's read-only doctor whether the storage already has a control object."""
+def _control_state(binary, config_path, uri):
+    """Ask the read-only doctor whether this database's control object exists.
+
+    The doctor reads the saved config and auth file in place and writes nothing.
+    """
     state = None
-    with tempfile.TemporaryDirectory(prefix='nabedra-check-') as directory:
-        auth_path = Path(directory) / 'auth.json'
-        config_path = Path(directory) / 'config.json'
-        protected_write(auth_path, auth)
-        protected_write(config_path, validate(example('fixed', storage, auth_path, threads)))
-        try:
-            result = subprocess.run([binary, 'doctor', '--config', str(config_path), '--json'],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, timeout=60)
-            if result.returncode == 0:
-                state = json.loads(result.stdout.splitlines()[0])['storage_read']
-        except (subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError):
-            pass
-    if state in ('verified', 'object_absent'):
-        return state == 'verified'
-    raise _StorageCheckError('Cannot read ' + uri + ' to check for an existing database. Check the '
-                             'AWS credentials, region and bucket. Nothing was saved.')
+    try:
+        result = subprocess.run([binary, 'doctor', '--config', str(config_path), '--json'],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=60)
+        if result.returncode == 0:
+            record = json.loads(result.stdout.splitlines()[0])
+            if record.get('ok') is True:
+                state = record.get('storage_read')
+    except (subprocess.TimeoutExpired, ValueError, IndexError, AttributeError):
+        pass
+    if state not in ('verified', 'object_absent'):
+        raise _StorageCheckError('Cannot read ' + uri + ' to check the database. Check the AWS '
+                                 'credentials, region and bucket. Nothing was started.')
+    return state
 
 
 def _serve_fixed(args, binary):
-    """Serve S3 storage directly, keeping its setup in the working directory.
+    """Serve the fixed database whose setup `init` saved in the working directory.
 
-    The first launch writes the same files as `init`. Later launches reuse
-    them, so the database keeps its cluster ID and tokens across restarts.
+    The shortcut never creates a database: an empty or unknown prefix may hold
+    data it cannot see, so new databases come only from `init`.
     """
     from ._cli_supervise import supervise
     if args.config or args.mode not in (None, 'fixed'):
@@ -239,57 +258,38 @@ def _serve_fixed(args, binary):
     storage = s3_storage(args.storage, args.region)
     output = Path('nabedra-database.json').absolute()
     auth_path = output.with_suffix('.auth.json')
-    restart = 'nabedra database serve --config ' + shlex.quote(str(output))
+    name = [] if args.cluster_name == 'Nabedra' else ['--cluster-name', args.cluster_name]
+    start = ' '.join(['nabedra database serve --config', shlex.quote(str(output)), *name])
+    if not output.exists():
+        init = ' '.join(['nabedra database init --mode fixed --storage', shlex.quote(args.storage),
+                         '--region', shlex.quote(args.region), '--non-interactive'])
+        raise SetupError('There is no nabedra-database.json in ' + str(output.parent) + '. To create '
+                         'a new database on empty storage, run: ' + init + ' and then: ' + start
+                         + '. For a database that already exists, run that serve command in the '
+                         'directory that holds its nabedra-database.json.')
+    config = _absolute_config(load(output), output)
+    if config.get('mode') != 'fixed' or not _same_storage(config['storage'], storage):
+        raise SetupError(str(output) + ' belongs to a different database. Start it with: ' + start
+                         + '. Run this command in another directory for other storage.')
+    auth = _auth(config)
     token = os.environ.get('NABEDRA_TOKEN')
-    created = not output.exists() and not auth_path.exists()
-    if created:
-        if args.cold_start:
-            raise SetupError('--cold-start reopens an existing database, and this directory has no '
-                             'nabedra-database.json. Run the command in the directory of the first '
-                             'launch, or use: nabedra database serve --config '
-                             '/path/to/nabedra-database.json --cold-start')
-        if not valid_token(token):
-            raise SetupError('Set NABEDRA_TOKEN to the data token for the new database. ' + TOKEN_FORMAT)
-        auth = dict(admin_token=secrets.token_urlsafe(32), data_token=token,
-                    enrollment_token=secrets.token_urlsafe(32))
-        if _storage_has_database(binary, storage, auth, args.threads_per_worker or 4, args.storage):
-            raise SetupError(args.storage + ' already holds a database. Nothing was saved. Start it '
-                             'with the files from its first launch: nabedra database serve --config '
-                             '/path/to/nabedra-database.json (add --cold-start after a full stop)')
-        config = validate(example('fixed', storage, auth_path, args.threads_per_worker or 4))
-        _write_setup(output, auth_path, config, auth)
-        print('nabedra: saved the database setup in ' + str(output) + ' and ' + str(auth_path)
-              + '. Keep both files; the database opens only with them. After a stop, restart with: '
-              + restart + ' --cold-start',
-              file=sys.stderr, flush=True)
-    else:
-        if not output.exists():
-            raise SetupError(str(auth_path) + ' exists without ' + output.name + '. Restore '
-                             + output.name + ' from the first launch, or move the auth file away.')
-        config = _absolute_config(load(output), output)
-        if config.get('mode') != 'fixed' or not _same_storage(config['storage'], storage):
-            raise SetupError(str(output) + ' belongs to a different database. Start it with: '
-                             + restart + '. Run this command in another directory for new storage.')
-        auth = _auth(config)
-        if token and token != auth['data_token']:
-            raise SetupError('NABEDRA_TOKEN does not match the data token in ' + str(config['auth_file'])
-                             + '. Unset NABEDRA_TOKEN or set it to that token.')
-        threads = config['worker'].get('resources', {}).get('max_threads')
-        if args.threads_per_worker and args.threads_per_worker != threads:
-            raise SetupError(str(output) + ' was created with --threads-per-worker ' + str(threads)
-                             + '. Pass the same value or leave the flag out.')
-    try:
-        return supervise(binary, config, args.local_workers, cold_start=args.cold_start,
-                         cluster_name=args.cluster_name)
-    except IncompatibleCluster:
-        if not created:
-            raise
-        # The storage kept its own identity and refused the one this launch created.
-        output.unlink(missing_ok=True)
-        auth_path.unlink(missing_ok=True)
-        raise SetupError(args.storage + ' already holds a database that a new setup cannot open. '
-                         'Nothing was changed. Start it with the files from its first launch: '
-                         'nabedra database serve --config /path/to/nabedra-database.json') from None
+    if token and token != auth['data_token']:
+        raise SetupError('NABEDRA_TOKEN does not match the data token in ' + str(config['auth_file'])
+                         + '. Unset NABEDRA_TOKEN or set it to that token.')
+    threads = config['worker'].get('resources', {}).get('max_threads')
+    if args.threads_per_worker and args.threads_per_worker != threads:
+        raise SetupError(str(output) + ' was created with --threads-per-worker ' + str(threads)
+                         + '. Pass the same value or leave the flag out.')
+    state = _control_state(binary, output, args.storage)
+    if state == 'object_absent' and args.cold_start:
+        raise SetupError('This database has not run yet, so --cold-start does not apply. Start it with: '
+                         + start)
+    if state == 'verified' and not args.cold_start:
+        raise SetupError('This database has run before. A restart needs --cold-start, which fences '
+                         'any server still using this storage. Once its previous server has stopped, '
+                         'start it with: ' + start + ' --cold-start')
+    return supervise(binary, config, args.local_workers, cold_start=args.cold_start,
+                     cluster_name=args.cluster_name)
 
 
 def _serve(args, binary):

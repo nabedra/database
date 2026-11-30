@@ -14,11 +14,11 @@ const auth = JSON.parse(readFileSync(config.auth_file, "utf8"))
 const store = process.env.FIXTURE_STORE
 const root = join(store, "control.json")
 if (args[0] === "doctor") {
-  // Like nabedra-db doctor: a read-only probe of the control object.
+  // Like nabedra-db doctor: a read-only probe of the control object only.
   appendFileSync(join(store, "doctor.jsonl"), "{}\n")
   const mode = process.env.FIXTURE_DOCTOR
   if (mode === "fail") process.exit(1)
-  const read = mode === "absent" || !existsSync(root) ? "object_absent" : "verified"
+  const read = existsSync(root) ? "verified" : "object_absent"
   process.stdout.write(JSON.stringify({ ok: true, storage_read: read, storage_write: "unverified" }) + "\n")
   process.exit(0)
 }
