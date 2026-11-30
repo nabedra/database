@@ -641,7 +641,8 @@ def dashboard(db, url, token, cluster, args):
             failures[key] += 1
             if failures[key] == 1:
                 report("dashboard-error", operation=label, error=key[1], code=key[2],
-                       message=key[3], during_restart=during_restart,
+                       message=key[3], status=getattr(error, "status_code", None),
+                       during_restart=during_restart,
                        request_id=getattr(error, "request_id", None))
 
     def reader(index):
@@ -722,6 +723,7 @@ def dashboard(db, url, token, cluster, args):
     start = time.monotonic()
     last = start
     last_metrics = Counter()
+    last_error_count = 0
     restart_done = False
     report("dashboard-start", stable_rows={key: len(val) for key, val in stable.items()},
            readers=args.readers, writers=args.writers, seconds=args.seconds)
@@ -759,8 +761,11 @@ def dashboard(db, url, token, cluster, args):
                             if data:
                                 windows[kind] = {"responses": len(data), "ms": percentiles(data)}
                             last_metrics[kind] = len(durations)
+                        error_count = sum(failures.values())
                     report("dashboard-sample", elapsed=round(last - start, 2), windows=windows,
+                           errors=error_count - last_error_count,
                            processes=process_sample(cluster) if cluster else {})
+                    last_error_count = error_count
                 for future in futures:
                     if future.done():
                         future.result()
@@ -770,6 +775,9 @@ def dashboard(db, url, token, cluster, args):
         for future in futures:
             future.result(timeout=35)
 
+    load_elapsed = round(time.monotonic() - start, 2)
+    report("dashboard-load-ended", elapsed=load_elapsed, writes=dict(write_counts),
+           uncertain_writes=sum(map(len, uncertain)))
     if receipts_at_restart:
         states = Counter()
         settle_deadline = time.monotonic() + 40
@@ -811,7 +819,8 @@ def dashboard(db, url, token, cluster, args):
             assert actual == stable[name][offset:offset + 5_000], (name, offset)
         table.drop()
     report("dashboard-summary", final_model="pass", writes=dict(write_counts),
-           uncertain_writes=sum(map(len, uncertain)), elapsed=round(time.monotonic() - start, 2),
+           uncertain_writes=sum(map(len, uncertain)), load_elapsed=load_elapsed,
+           elapsed=round(time.monotonic() - start, 2),
            successes={kind: {"responses": len(values), "ms": percentiles(values)}
                       for kind, values in metrics.items()},
            failures=[{"operation": kind, "type": err, "code": code, "message": message,
