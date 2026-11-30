@@ -19,7 +19,8 @@ release_sha=$1
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 [[ $(git rev-parse HEAD) == "$release_sha" ]] || fail "HEAD differs from $release_sha."
-[[ -z $(git status --porcelain=v1 --untracked-files=all) ]] || fail "Worktree must be clean."
+worktree_status=$(git status --porcelain=v1 --untracked-files=all)
+[[ -z $worktree_status ]] || fail "Worktree must be clean."
 git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
 git merge-base --is-ancestor "$release_sha" refs/remotes/origin/main ||
     fail "$release_sha is not on origin/main."
@@ -41,15 +42,15 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
-# The sparse index is the source Cargo uses to resolve the published dependency.
+# The sparse index carries the SHA-256 of the uploaded .crate archive.
 # A missing crate (404) is distinct from a failed registry lookup.
-crate_exists() {
+indexed_checksum() {
     local crate=$1 status result
     status=$(curl --silent --show-error --retry 3 --max-time 30 --output "$scratch/index" \
         --write-out '%{http_code}' "https://index.crates.io/${crate:0:2}/${crate:2:2}/$crate") ||
         fail "Could not query the index for $crate."
     case $status in
-        404) return 1 ;;
+        404) return 0 ;;
         200) ;;
         *) fail "Index query for $crate returned HTTP $status." ;;
     esac
@@ -57,10 +58,46 @@ crate_exists() {
 import json
 import sys
 with open(sys.argv[1], encoding="utf-8") as index:
-    versions = {json.loads(line)["vers"] for line in index}
-print("yes" if sys.argv[2] in versions else "no")
+    for line in index:
+        entry = json.loads(line)
+        if entry["vers"] == sys.argv[2]:
+            print("yanked" if entry["yanked"] else entry["cksum"] or "invalid")
+            break
 ' "$scratch/index" "$version") || fail "Invalid index entry for $crate."
-    [[ $result == yes ]]
+    [[ $result != yanked ]] || fail "$crate $version is yanked on crates.io."
+    [[ -z $result || $result =~ ^[0-9a-f]{64}$ ]] ||
+        fail "Invalid index checksum for $crate $version."
+    printf '%s' "$result"
+}
+
+redact_output() {
+    python3 -c '
+import os
+import sys
+tokens = [os.environ[key].encode() for key in ("CARGO_REGISTRY_TOKEN", "PYPI_API_TOKEN")
+          if os.environ.get(key)]
+for line in sys.stdin.buffer:
+    for token in tokens:
+        line = line.replace(token, b"[redacted]")
+    sys.stdout.buffer.write(line)
+'
+}
+
+archive_checksum() {
+    local crate=$1 archive
+    (cd server && "${cargo[@]}" package --no-verify --locked --registry crates-io \
+        --package "$crate" --target-dir "$scratch/crates") 2>&1 | redact_output >&2 || return
+    archive="$scratch/crates/package/$crate-$version.crate"
+    python3 -c '
+import hashlib
+import sys
+with open(sys.argv[1], "rb") as archive:
+    print(hashlib.file_digest(archive, "sha256").hexdigest())
+' "$archive"
+}
+
+verify_checksum() {
+    [[ $2 == "$3" ]] || fail "$1 $version checksum mismatch (local $2, crates.io $3)."
 }
 
 retry_delay() {
@@ -73,20 +110,24 @@ import re
 import sys
 
 output = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-retry_at = re.search(r"try again after ([A-Za-z]{3}, \d{1,2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT)",
+date = r"[A-Za-z]{3}, \d{1,2} [A-Za-z]{3} \d{4} \d\d:\d\d:\d\d GMT"
+retry_at = re.search(rf"(?:Retry-After:\s*|try again after )({date}|\d+(?=\s|$))",
                      output, re.IGNORECASE)
-if retry_at:
+if retry_at is None:
+    print(601)
+elif retry_at[1].isdigit():
+    print(max(1, int(retry_at[1])))
+else:
     remaining = parsedate_to_datetime(retry_at[1]) - datetime.now(timezone.utc)
     print(max(1, ceil(remaining.total_seconds()) + 1))
-else:
-    print(601)
 PY
 }
 
 cargo_publish() {
     local status delay
     while true; do
-        if (cd server && "${cargo[@]}" publish --locked "$@") > "$scratch/cargo.log" 2>&1; then
+        if (cd server && "${cargo[@]}" publish --locked --registry crates-io "$@") \
+            2>&1 | redact_output > "$scratch/cargo.log"; then
             cat "$scratch/cargo.log"
             return
         else
@@ -109,16 +150,23 @@ fi
 
 while read -r -u 3 crate _; do
     [[ -z "$crate" || "$crate" == \#* ]] && continue
-    if crate_exists "$crate"; then
-        printf 'Skipping %s %s, already on crates.io.\n' "$crate" "$version"
-    elif "$dry_run"; then
+    remote_checksum=$(indexed_checksum "$crate")
+    if [[ -z $remote_checksum ]] && "$dry_run"; then
         printf 'Would publish %s %s to crates.io.\n' "$crate" "$version"
+        continue
+    fi
+    local_checksum=$(archive_checksum "$crate")
+    if [[ -n $remote_checksum ]]; then
+        verify_checksum "$crate" "$local_checksum" "$remote_checksum"
+        printf 'Skipping %s %s, matching archive on crates.io.\n' "$crate" "$version"
     else
         printf 'Publishing %s %s to crates.io.\n' "$crate" "$version"
-        cargo_publish --registry crates-io --package "$crate"
+        cargo_publish --package "$crate"
         # Cargo normally waits for indexing, but may return after timing out.
         for ((attempt = 0; attempt < 24; attempt++)); do
-            if crate_exists "$crate"; then
+            remote_checksum=$(indexed_checksum "$crate")
+            if [[ -n $remote_checksum ]]; then
+                verify_checksum "$crate" "$local_checksum" "$remote_checksum"
                 break
             fi
             sleep 5
@@ -134,5 +182,5 @@ if "$dry_run"; then
 else
     TWINE_USERNAME=__token__ TWINE_PASSWORD="$PYPI_API_TOKEN" \
         python3 -m twine upload --non-interactive --skip-existing \
-        --repository-url https://upload.pypi.org/legacy/ "$scratch"/dist/*
+        --repository-url https://upload.pypi.org/legacy/ "$scratch"/dist/* 2>&1 | redact_output
 fi
