@@ -1,0 +1,14 @@
+id = "RELEASE-olap-partition-read-retries"
+title = "An accepted read keeps its pending slot indefinitely when a partition is unreadable"
+class = "resource-release-order"
+module = "scheduler"
+guarantees = ["OLAP-G07", "SCHED-G01", "SCHED-G03"]
+scenarios = ["F02", "Q01", "Q04"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/node/runtime/shared_tests.rs f02_partition_only_outage_settles_read_and_frees_pending_slot"
+seed = "unknown"
+why_not_caught = "The existing memory-refusal and receipt-recovery tests did not fail a partition download while leaving catalog operations available."
+invariant_added = "A permanent partition failure settles the accepted read with storage_unavailable and not_applied and releases its pending slot. Successful reconciling observations cannot extend the synchronous operation's absolute deadline."
+fix_commits = ["9445126ce5030b4e2d96639306615b460c3c1fec"]
+revert_patch_ok = true

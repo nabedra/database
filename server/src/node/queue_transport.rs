@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 pub(super) const PATH: &str = "/internal/v1/queue";
 pub(super) const MAX_BYTES: usize = 128 * 1024 * 1024;
+const CLAIM_TTL_MS: u64 = 30_000;
+const MAX_CLOCK_SKEW_MS: u64 = 2_000;
 /// Signed queue and stream message format. Version 2 (fx-sched, 2026-11-27)
 /// binds join copy resets to their control-root base, drops the unfenced
 /// `join` command and pages snapshots by bytes. A peer of another version is
@@ -123,7 +125,7 @@ fn claims(
         public_key: http::hex(&signer.public_key()),
         nonce,
         response,
-        expires_at_ms: super::queue_runtime::now_ms().saturating_add(30000),
+        expires_at_ms: super::queue_runtime::now_ms().saturating_add(CLAIM_TTL_MS),
         digest: http::digest(bytes),
     })
 }
@@ -206,7 +208,7 @@ pub(super) fn preauthenticate(
     seen: &mut ReplayCache,
 ) -> Result<(Uuid, Option<Uuid>, String, String, String)> {
     let c = verify(headers, root, local, pinned, false)?;
-    admit_nonce(&c, seen)?;
+    admit_nonce(&c, seen, super::queue_runtime::now_ms())?;
     Ok((c.nonce, c.sender_node, c.digest, c.command, c.class))
 }
 
@@ -227,7 +229,7 @@ pub(super) fn preauthenticate_stream(
     seen: &mut ReplayCache,
 ) -> Result<StreamAuthentication> {
     let c = verify(headers, root, local, pinned, true)?;
-    admit_nonce(&c, seen)?;
+    admit_nonce(&c, seen, super::queue_runtime::now_ms())?;
     Ok(StreamAuthentication {
         nonce: c.nonce,
         sender: c.sender_node,
@@ -238,10 +240,11 @@ pub(super) fn preauthenticate_stream(
     })
 }
 
-/// Live nonces one receiver remembers across its 30 s replay window. At the
-/// cap the receiver answers `overloaded`. 65,536 nonces bound the cache to
-/// about 5 MiB and admit about 2,180 signed queue and stream messages per
-/// second per receiver; the old cap of 8,192 admitted about 273 (SCHED-8).
+/// Live nonces one receiver remembers for at most the 30 s TTL plus
+/// both 2 s skew allowances on its wall clock. At the cap the receiver
+/// answers `overloaded`. 65,536 nonces bound the cache to about 5 MiB and
+/// support about 1,900 signed queue and stream messages per second per
+/// receiver at the longest replay window (SCHED-8).
 pub(crate) const MAX_LIVE_NONCES: usize = 65_536;
 
 /// Replay protection for signed queue and stream messages. Expired nonces
@@ -283,17 +286,86 @@ impl ReplayCache {
     }
 }
 
-fn admit_nonce(c: &Claims, seen: &mut ReplayCache) -> Result<()> {
-    let now = super::queue_runtime::now_ms();
-    if c.expires_at_ms < now || c.expires_at_ms > now.saturating_add(30000) {
+fn admit_nonce(c: &Claims, seen: &mut ReplayCache, now: u64) -> Result<()> {
+    let valid_through = c.expires_at_ms.saturating_add(MAX_CLOCK_SKEW_MS);
+    let latest_expiry = now.saturating_add(CLAIM_TTL_MS + MAX_CLOCK_SKEW_MS);
+    if valid_through < now || c.expires_at_ms > latest_expiry {
         return Err(invalid());
     }
-    seen.admit(c.nonce, c.expires_at_ms, now)
+    // Reject replays through the same inclusive boundary as claim admission.
+    seen.admit(c.nonce, valid_through, now)
 }
 
 #[cfg(test)]
 mod replay_cache_tests {
     use super::*;
+
+    fn request_claims(body: &[u8], expires_at_ms: u64) -> Claims {
+        let root = super::super::queue_runtime::fixture_root(1);
+        let signer = Signer::api(root.cluster_id, Uuid::from_u128(2), &"A".repeat(43)).unwrap();
+        let mut claims = claims(
+            &signer,
+            &root,
+            &root.nodes[0],
+            Uuid::from_u128(7),
+            false,
+            body,
+        )
+        .unwrap();
+        claims.expires_at_ms = expires_at_ms;
+        claims
+    }
+
+    #[test]
+    fn u02_signed_queue_and_stream_requests_accept_bounded_clock_skew() {
+        let receiver_now = 1_000_000u64;
+        for body in [
+            br#"{"command":"submit"}"#.as_slice(),
+            br#"{"command":"stream_request"}"#,
+        ] {
+            for skew_ms in [-2_000, -5, 5, 2_000, 2_001] {
+                let expiry = (receiver_now + 30_000).checked_add_signed(skew_ms).unwrap();
+                let claim = request_claims(body, expiry);
+                let result = admit_nonce(&claim, &mut ReplayCache::new(), receiver_now);
+                if skew_ms <= 2_000 {
+                    assert!(
+                        result.is_ok(),
+                        "{} rejected skew {skew_ms} ms",
+                        claim.command
+                    );
+                } else {
+                    assert_eq!(result.unwrap_err().code, ErrorCode::ValidationError);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn u02_skew_grace_retains_used_nonce_until_its_last_acceptable_tick() {
+        let receiver_now = 1_000_000;
+        // Sender is two seconds slow. A message arriving after 30 seconds
+        // of transit reaches its expiry plus the clock tolerance.
+        let claim = request_claims(br#"{"command":"submit"}"#, receiver_now + 28_000);
+        let last_tick = receiver_now + 30_000;
+        let mut seen = ReplayCache::new();
+        admit_nonce(&claim, &mut seen, receiver_now).unwrap();
+        assert_eq!(
+            admit_nonce(&claim, &mut seen, last_tick).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert!(admit_nonce(&claim, &mut ReplayCache::new(), last_tick).is_ok());
+        assert_eq!(
+            admit_nonce(&claim, &mut seen, last_tick + 1)
+                .unwrap_err()
+                .code,
+            ErrorCode::ValidationError
+        );
+        let mut next = claim;
+        next.nonce = Uuid::from_u128(8);
+        next.expires_at_ms = last_tick + 30_000;
+        admit_nonce(&next, &mut seen, last_tick + 1).unwrap();
+        assert_eq!(seen.len(), 1);
+    }
 
     #[test]
     fn u02_sustained_300_installs_per_second_not_rejected() {
@@ -591,7 +663,7 @@ fn signed_reply(
         public_key: http::hex(&signer.public_key()),
         nonce,
         response: true,
-        expires_at_ms: super::queue_runtime::now_ms().saturating_add(30000),
+        expires_at_ms: super::queue_runtime::now_ms().saturating_add(CLAIM_TTL_MS),
         digest,
     };
     let (a, s) = signed(signer, &c)?;

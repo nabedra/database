@@ -20,6 +20,13 @@ returns its state, result, and protocol error. Both interfaces use the data bear
 token. A 202 response confirms replication to all ready workers, never successful
 mutation publication.
 
+In supervised deployments, the synchronous endpoint allows 25 seconds for
+submission and receipt observation after the request body is read. An
+unavailable read result returns HTTP 503 with `storage_unavailable` and outcome
+`not_applied`. A mutation whose result cannot be confirmed may return
+`outcome_unknown`. For work that can outlast the synchronous deadline, submit
+through `POST /v1/requests` and retain the receipt identifiers.
+
 Requests and read snapshots live in replicated worker RAM. Individual failures
 retain accepted work while another complete copy survives. Joining workers copy
 outstanding requests before readiness; drains transfer copies before removal.
@@ -61,6 +68,10 @@ capacity. Worker listeners reserve separate connection classes for job data,
 16 submissions, 8 receipts, 8 ordinary replicas, 4 bootstrap transfers,
 8 control requests, and 24 unclassified header handshakes. Signed queue metadata
 binds the command to its connection class, which the decoded body must match.
+Synchronize API and worker host clocks with NTP or equivalent so any two hosts
+differ by at most two seconds. Signed queue and stream control requests expire
+30 seconds after signing on the sender's clock. Receivers allow two seconds of
+skew in either direction and retain used nonces through the expiration allowance.
 Bootstrap copies and small control replies have reserved memory independent of
 request staging and ordinary replica traffic. Startup announcements report these
 network bounds and the derived outgoing stream limit.
