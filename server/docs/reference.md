@@ -412,7 +412,7 @@ Run from the repository root using the existing dependency cache:
 
 ```sh
 CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
-  cargo build --manifest-path server/Cargo.toml --locked --offline --no-default-features --bin nabedra-db
+  cargo build --manifest-path server/Cargo.toml --locked --offline --no-default-features --features olap --bin nabedra-db
 python3.11 scripts/acceptance_nodes.py --binary server/target/debug/nabedra-db
 ```
 
