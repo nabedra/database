@@ -44,7 +44,9 @@ export NABEDRA_S3_PREFIX="test-001-tutorial-$(orm/python/.venv/bin/python -c 'im
 ```
 
 Replace the profile placeholder. Supply `NABEDRA_TOKEN` privately in both
-terminals, using the same nonempty, header-safe bearer token. Then start the
+terminals, using the same bearer token. Use letters, digits and `._~+/-`, with
+optional `=` at the end, for example from
+`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`. Then start the
 server in terminal 1:
 
 ```sh

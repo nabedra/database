@@ -40,7 +40,8 @@ adults = users.where(col("age") >= 18).select("id", "age").collect()
 assert adults == [{"id": "alice", "age": 24}]
 ```
 
-The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`. It
+The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`. A
+token uses letters, digits and `._~+/-`, with optional `=` at the end. The client
 never needs AWS credentials, because those stay on the server. Use HTTPS for
 any server that isn't on your machine. The client checks the certificate and
 hostname, and `ca_file=` lets you trust a private CA.

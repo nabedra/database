@@ -40,13 +40,20 @@ Install the CLI and native server into an isolated environment:
 ```sh
 python3.11 scripts/install_nabedra.py --prefix .nabedra
 .nabedra/bin/nabedra --version --json
-.nabedra/bin/nabedra database serve --mode fixed --storage s3://your-bucket/nabedra/ \
-  --region eu-west-1
+.nabedra/bin/nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
+  --region eu-west-1 --non-interactive
+.nabedra/bin/nabedra database serve --config nabedra-database.json
 ```
 
 The installer builds the locked release binary once. Starting an installed
-server invokes no Cargo. See the [CLI guide](cli-and-serverless.md) for
-configuration, protected token files, shared compute and gateway middleware.
+server invokes no Cargo. `init` runs once per database. It writes
+`nabedra-database.json` and a protected `nabedra-database.auth.json` with new
+admin, data and enrollment tokens. Keep both files. The database opens only
+with them, so a new `init` for the same storage cannot reopen it. Clients use
+the `data_token` from the auth file as `NABEDRA_TOKEN`. After a stop, restart
+with the same command plus `--cold-start`. See the
+[CLI guide](cli-and-serverless.md) for your own tokens, shared compute and
+gateway middleware.
 
 For direct native deployment, install the S3-enabled server from crates.io:
 
@@ -63,7 +70,9 @@ CARGO_BUILD_JOBS=2 cargo build --locked --release --manifest-path server/Cargo.t
 ```
 
 Configure the server environment. Replace the profile, region and bucket with
-your own values, and supply a shared bearer token privately in `NABEDRA_TOKEN`:
+your own values, and supply a shared bearer token privately in `NABEDRA_TOKEN`.
+Clients accept letters, digits and `._~+/-`, with optional `=` at the end. Make
+one with `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`:
 
 ```sh
 export AWS_PROFILE='<configured-profile>'
