@@ -11,8 +11,8 @@ import { fileURLToPath } from "node:url"
 import { parseArgs, type ParseArgsConfig } from "node:util"
 import { binaryVersion, resolveServerBinary } from "./binary.js"
 import { ControlTransport } from "./controlTransport.js"
-import { ConfigError, defaultResources, example, fields, load, origin, protectedWrite,
-  readFile, readJson, resolvePaths, s3Storage, validate } from "./cliConfig.js"
+import { ConfigError, IncompatibleCluster, SetupError, defaultResources, example, fields, load, origin,
+  protectedWrite, readFile, readJson, resolvePaths, s3Storage, tokenFormat, validToken, validate } from "./cliConfig.js"
 import { NabedraError, ValidationError } from "./errors.js"
 import { superviseApi } from "./serveProcess.js"
 import { encodeJson, isJsonObject, type JsonObject } from "./transport.js"
@@ -63,25 +63,40 @@ function count(value: string | undefined, defaultValue: number, minimum: number,
   return parsed
 }
 
-function token(value: unknown): string {
-  if (typeof value !== "string" || !/^[!-~]{43,4096}(?![\s\S])/.test(value)) {
-    throw new ConfigError("Invalid protected token file")
-  }
+function token(value: unknown, message: string): string {
+  if (!validToken(value)) throw new SetupError(message + " " + tokenFormat)
   return value
 }
 
 function readToken(path: string, key?: keyof Auth): string {
+  const message = `The token in ${path} is not valid.`
   const bytes = readFile(path, { secret: true, limit: key ? 16_384 : 4096 })
-  if (bytes.some(byte => byte > 127)) throw new ConfigError("Invalid protected token file")
+  if (bytes.some(byte => byte > 127)) throw new SetupError(message + " " + tokenFormat)
   const data = bytes.toString("ascii").trim()
-  return token(key && data.startsWith("{") ? fields(readJson(path, true), tokenKeys)[key] : data)
+  return token(key && data.startsWith("{") ? fields(readJson(path, true), tokenKeys)[key] : data, message)
 }
 
 function auth(config: JsonObject): Auth {
   const record = fields(readJson(String(config.auth_file), true), tokenKeys)
-  const parsed = Object.fromEntries(tokenKeys.map(key => [key, token(record[key])])) as Auth
+  const parsed = Object.fromEntries(tokenKeys.map(key =>
+    [key, token(record[key], `A token in ${String(config.auth_file)} is not valid.`)])) as Auth
   if (new Set(Object.values(parsed)).size !== 3) throw new ConfigError("Admin, data and enrollment tokens must differ")
   return parsed
+}
+
+/** Writes new auth material, then the config that names it. */
+function writeSetup(output: string, authFile: string, config: JsonObject, credentials?: Auth): void {
+  if (credentials) protectedWrite(authFile, credentials)
+  try {
+    protectedWrite(output, config)
+  } catch (error) {
+    if (credentials) unlinkSync(authFile)
+    throw error
+  }
+}
+
+function shellQuote(value: string): string {
+  return /^[A-Za-z0-9_./:@%+=-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'"
 }
 
 function printJson(value: unknown, pretty = false): void {
@@ -118,23 +133,18 @@ async function init(values: Values): Promise<number> {
     if (existsSync(output) || (!authFlag && existsSync(authFile))) throw new ConfigError("Refusing to overwrite configuration or credentials")
     const config = validate(example(mode, storage, authFile, count(string(values, "threads-per-worker"), 4, 1, 256)))
     const flags = ["admin-token-file", "data-token-file", "enrollment-token-file"]
+    let credentials: Auth | undefined
     if (authFlag) {
       if (flags.some(flag => values[flag])) throw new ConfigError("Use auth-file or individual token files")
       auth(config)
     } else {
-      const credentials = Object.fromEntries(tokenKeys.map((key, index) => {
+      credentials = Object.fromEntries(tokenKeys.map((key, index) => {
         const path = string(values, flags[index])
         return [key, path ? readToken(path) : randomBytes(32).toString("base64url")]
-      }))
+      })) as Auth
       if (new Set(Object.values(credentials)).size !== 3) throw new ConfigError("Admin, data and enrollment tokens must differ")
-      protectedWrite(authFile, credentials)
     }
-    try {
-      protectedWrite(output, config)
-    } catch (error) {
-      if (!authFlag) unlinkSync(authFile)
-      throw error
-    }
+    writeSetup(output, authFile, config, credentials)
     printJson({ config: output, auth_file: authFile })
     return 0
   } finally {
@@ -212,6 +222,7 @@ async function supervise(binary: string, config: JsonObject, workers: number, na
     return state.signal ? 128 + constants.signals[state.signal] : workerExit ?? 0
   } catch (error) {
     if (workerExit !== undefined) return workerExit
+    if (error instanceof NabedraError && error.code === "incompatible_cluster") throw new IncompatibleCluster()
     throw error
   } finally {
     stopping = true
@@ -233,6 +244,79 @@ async function drainChildren(children: { process: ChildProcess; exited: ReturnTy
   }
 }
 
+function sameStorage(configured: unknown, requested: JsonObject): boolean {
+  const key = (storage: JsonObject) => {
+    const options = storage.options as JsonObject
+    return JSON.stringify([storage.driver, options.bucket ?? null,
+      String(options.namespace).replace(/^\/+|\/+$/g, ""), options.region ?? null])
+  }
+  return isJsonObject(configured) && key(configured) === key(requested)
+}
+
+/**
+ * Serves S3 storage directly and keeps its setup in the working directory.
+ * The first launch writes the same files as `init`. Later launches reuse them,
+ * so the database keeps its cluster ID and tokens across restarts.
+ */
+async function serveFixed(storage: string, region: string | undefined, workers: number,
+  threads: number | undefined, name: string, coldStart: boolean): Promise<number> {
+  const settings = s3Storage(storage, region)
+  // Resolve the server before writing setup files for a new database.
+  const binary = resolveServerBinary({ check: true })
+  const output = resolve(configName)
+  const authFile = output.slice(0, output.length - extname(output).length) + ".auth.json"
+  const restart = "nabedra database serve --config " + shellQuote(output)
+  const dataToken = process.env.NABEDRA_TOKEN
+  const created = !existsSync(output) && !existsSync(authFile)
+  let config: JsonObject
+  if (created) {
+    if (coldStart) {
+      throw new SetupError("--cold-start reopens an existing database, and this directory has no "
+        + "nabedra-database.json. Run the command in the directory of the first launch, or use: "
+        + "nabedra database serve --config /path/to/nabedra-database.json --cold-start")
+    }
+    if (!validToken(dataToken)) {
+      throw new SetupError("Set NABEDRA_TOKEN to the data token for the new database. " + tokenFormat)
+    }
+    config = validate(example("fixed", settings, authFile, threads ?? 4))
+    writeSetup(output, authFile, config, { admin_token: randomBytes(32).toString("base64url"),
+      data_token: dataToken, enrollment_token: randomBytes(32).toString("base64url") })
+    process.stderr.write(`nabedra: saved the database setup in ${output} and ${authFile}. Keep both files; `
+      + `the database opens only with them. Next time, run: ${restart}\n`)
+  } else {
+    if (!existsSync(output)) {
+      throw new SetupError(`${authFile} exists without ${configName}. Restore ${configName} `
+        + "from the first launch, or move the auth file away.")
+    }
+    config = resolvePaths(load(output), output)
+    if (config.mode !== "fixed" || !sameStorage(config.storage, settings)) {
+      throw new SetupError(`${output} belongs to a different database. Start it with: ${restart}. `
+        + "Run this command in another directory for new storage.")
+    }
+    const credentials = auth(config)
+    if (dataToken && dataToken !== credentials.data_token) {
+      throw new SetupError(`NABEDRA_TOKEN does not match the data token in ${String(config.auth_file)}. `
+        + "Unset NABEDRA_TOKEN or set it to that token.")
+    }
+    const resources = isJsonObject(config.worker) && isJsonObject(config.worker.resources) ? config.worker.resources : {}
+    if (threads !== undefined && threads !== Number(resources.max_threads)) {
+      throw new SetupError(`${output} was created with --threads-per-worker ${String(resources.max_threads)}. `
+        + "Pass the same value or leave the flag out.")
+    }
+  }
+  try {
+    return await supervise(binary, config, workers, name, coldStart)
+  } catch (error) {
+    if (!(error instanceof IncompatibleCluster) || !created) throw error
+    // The storage kept its own identity and refused the one this launch created.
+    rmSync(output, { force: true })
+    rmSync(authFile, { force: true })
+    throw new SetupError(`${storage} already holds a database that a new setup cannot open. Nothing was `
+      + "changed. Start it with the files from its first launch: "
+      + "nabedra database serve --config /path/to/nabedra-database.json")
+  }
+}
+
 async function start(values: Values): Promise<number> {
   const workers = count(string(values, "local-workers"), 1, 0, 1_024)
   const threads = values["threads-per-worker"] === undefined ? undefined
@@ -245,18 +329,7 @@ async function start(values: Values): Promise<number> {
   const coldStart = values["cold-start"] === true
   if (storage) {
     if (path || (mode && mode !== "fixed")) throw new ConfigError("Direct storage requires fixed mode and no config")
-    const settings = s3Storage(storage, region)
-    const dataToken = token(process.env.NABEDRA_TOKEN)
-    const directory = mkdtempSync(join(tmpdir(), "nabedra-fixed-"))
-    const authFile = join(directory, "auth.json")
-    try {
-      protectedWrite(authFile, { data_token: dataToken, admin_token: randomBytes(32).toString("base64url"),
-        enrollment_token: randomBytes(32).toString("base64url") })
-      const config = validate(example("fixed", settings, authFile, threads ?? 4))
-      return await supervise(resolveServerBinary({ check: true }), config, workers, name, coldStart)
-    } finally {
-      rmSync(directory, { recursive: true, force: true })
-    }
+    return await serveFixed(storage, region, workers, threads, name, coldStart)
   }
   if (mode || region) throw new ConfigError("Mode and region require storage")
   const source = path ?? configName
@@ -359,6 +432,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     }
     return await forward(["doctor", "--config", resolve(source), ...(values.json || json ? ["--json"] : [])])
   } catch (error) {
+    if (error instanceof SetupError) {
+      process.stderr.write("nabedra: " + error.message + "\n")
+      return 2
+    }
     if (error instanceof ConfigError || error instanceof ValidationError || error instanceof TypeError
       || (error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
       process.stderr.write("nabedra: invalid configuration or arguments; see --help\n")
