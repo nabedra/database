@@ -127,7 +127,7 @@ fn open(run: Uuid, table_id: Uuid, depth: u8) -> Open {
         expected_run_id: run,
         table_id,
         query: serde_json::from_value(json!({
-            "select": null, "filter": null, "order_by": null, "limit": null,
+            "select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null,
         }))
         .unwrap(),
         batch_rows: 3,

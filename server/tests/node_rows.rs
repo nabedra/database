@@ -38,7 +38,7 @@ impl Drop for Scratch {
 fn controls(collect: bool, count: u64, bytes: u64) -> (JobEnvelope, ResultEnvelope) {
     let file = json!({"kind":"legacy","payload":{"object":"tables/00000000-0000-0000-0000-000000000006/00000000-0000-0000-0000-000000000007.parquet","row_count":count.max(1)}});
     let task = if collect {
-        json!({"kind":"collect","payload":{"file":file,"query":{"select":["text"],"limit":0,"filter":{"column":"id","op":"ge","value":1},"order_by":{"column":"score","desc":true}}}})
+        json!({"kind":"collect","payload":{"file":file,"query":{"select":["text"],"limit":0,"filter":{"column":"id","op":"ge","value":1},"group_by":null,"aggregates":null,"order_by":{"column":"score","desc":true}}}})
     } else {
         json!({"kind":"get","payload":{"file":file,"key":1}})
     };

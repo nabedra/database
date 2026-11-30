@@ -3,15 +3,15 @@
 statement ok
 {"op":"table.create","name":"t","schema":{"id":"int64","v":"utf8"},"key":"id","format":"parquet"}
 
-# The query object needs all four keys.
+# The query object needs all six keys.
 statement error validation_error
-{"op":"query.collect","table":"t","query":{"select":null,"filter":null,"order_by":null}}
+{"op":"query.collect","table":"t","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null}}
 
 statement error validation_error
-{"op":"query.collect","table":"t","query":{"select":null,"filter":null,"order_by":null,"limit":null,"offset":1}}
+{"op":"query.collect","table":"t","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null,"offset":1}}
 
 statement error validation_error
-{"op":"query.collect","table":"t","query":[null,null,null,null]}
+{"op":"query.collect","table":"t","query":[null,null,null,null,null,null]}
 
 statement error validation_error
 {"op":"query.count","table":"t","query":null}

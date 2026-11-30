@@ -43,4 +43,4 @@ statement error unknown row column
 {"op":"table.insert","table":"t","row":{"id":1,"w":"x"}}
 
 statement error validation_error
-{"op":"query.collect","table_id":"not-a-uuid","query":{"select":null,"filter":null,"order_by":null,"limit":null}}
+{"op":"query.collect","table_id":"not-a-uuid","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}

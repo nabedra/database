@@ -1,0 +1,14 @@
+id = "REVIEW-retired-read-retry-state"
+title = "Retiring a failed read leaves its retry metadata resident for the life of the term"
+class = "resource-release-order"
+module = "scheduler"
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["Q01", "Q06"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/node/queue_runtime.rs q01_expired_failed_read_releases_its_retry_state"
+seed = "unknown"
+why_not_caught = "The queue retention test only counted records in RequestQueue."
+invariant_added = "Removing a terminal record also removes its retry metadata and retained grant."
+fix_commits = ["777fa12760c5c54ea4e75643918cc50cdb086162"]
+revert_patch_ok = true

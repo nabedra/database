@@ -25,7 +25,7 @@ from acceptance_scheduler import Cluster, Evidence, read_http_message, wait_for
 OPEN = '/v1/streams'
 CAPABILITIES = OPEN + '/capabilities'
 MAX_BODY = 2 * 1024 * 1024
-QUERY = {'select': None, 'filter': None, 'order_by': None, 'limit': None}
+QUERY = {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}
 
 
 def batch_path(opened, sequence=None):

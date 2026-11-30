@@ -238,7 +238,7 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
     let query = body(
         104,
         "query.count",
-        json!({"table_id":table,"query":{"select":null,"filter":null,"order_by":null,"limit":null}}),
+        json!({"table_id":table,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}),
     );
     run(
         &e,

@@ -5,6 +5,7 @@ pub(crate) mod admission;
 use crate::protocol::{self, ProtocolError};
 use crate::storage::context::{RequestContext, StorageKey};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -157,14 +158,52 @@ pub struct QueueSnapshot {
     pub members: BTreeSet<Uuid>,
     pub records: Vec<RequestRecord>,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub request_id: Uuid,
     pub run_id: Uuid,
     pub state: RequestState,
-    pub result: Option<serde_json::Value>,
+    // Preserve result field order across receipt observation and forwarding.
+    pub result: Option<Box<RawValue>>,
     pub error: Option<ProtocolError>,
+}
+impl PartialEq for Receipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.request_id == other.request_id
+            && self.run_id == other.run_id
+            && self.state == other.state
+            && self.result.as_deref().map(RawValue::get)
+                == other.result.as_deref().map(RawValue::get)
+            && self.error == other.error
+    }
+}
+impl Receipt {
+    pub(crate) fn from_response(
+        run_id: Uuid,
+        request_id: Uuid,
+        state: RequestState,
+        body: &[u8],
+    ) -> Result<Self, QueueError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Response {
+            request_id: Uuid,
+            data: Option<Box<RawValue>>,
+            error: Option<ProtocolError>,
+        }
+        let response: Response = serde_json::from_slice(body).map_err(|_| QueueError::Invalid)?;
+        if response.request_id != request_id {
+            return Err(QueueError::Invalid);
+        }
+        Ok(Self {
+            run_id,
+            request_id,
+            state,
+            result: response.data,
+            error: response.error,
+        })
+    }
 }
 pub use nabedra_protocol::QueueError;
 /// Lock this only for short state transitions; never hold a queue lock during I/O.
@@ -854,29 +893,15 @@ impl RequestQueue {
         {
             return Err(QueueError::NotFound);
         }
-        let value = record
-            .response_body
-            .as_ref()
-            .map(|b| {
-                serde_json::from_slice::<serde_json::Value>(b).map_err(|_| QueueError::Invalid)
-            })
-            .transpose()?;
-        let result = value
-            .as_ref()
-            .and_then(|v| v.get("data"))
-            .filter(|v| !v.is_null())
-            .cloned();
-        let error = value
-            .as_ref()
-            .and_then(|v| v.get("error"))
-            .map(|v| serde_json::from_value(v.clone()).map_err(|_| QueueError::Invalid))
-            .transpose()?;
+        if let Some(response) = &record.response_body {
+            return Receipt::from_response(run_id, id.request_id, record.state, response);
+        }
         Ok(Receipt {
             request_id: id.request_id,
             run_id,
             state: record.state,
-            result,
-            error,
+            result: None,
+            error: None,
         })
     }
     pub fn expire(&mut self, now_ms: u64) {

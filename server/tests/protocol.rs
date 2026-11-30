@@ -14,7 +14,7 @@ fn table() -> TableDescriptor {
     serde_json::from_value(json!({"id":ID,"name":"users","schema":{"id":"utf8","age":"int64","score":"float64","active":"bool"},"key":"id","format":"parquet"})).unwrap()
 }
 fn query(filter: Value, limit: Value) -> Value {
-    json!({"select":null,"filter":filter,"order_by":null,"limit":limit})
+    json!({"select":null,"filter":filter,"group_by":null,"aggregates":null,"order_by":null,"limit":limit})
 }
 #[test]
 fn operation_roundtrips_and_error_envelopes() {
@@ -86,8 +86,8 @@ fn operation_roundtrips_and_error_envelopes() {
 #[test]
 fn strict_shapes_and_operation_classification() {
     for bad_query in [
-        json!({"select":null,"filter":null,"order_by":[],"limit":null}),
-        json!({"select":null,"filter":null,"order_by":null,"limit":null,"extra":0}),
+        json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":[],"limit":null}),
+        json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null,"extra":0}),
         query(
             json!({"op":"and","args":[{"op":"eq","column":"id","value":"a"}],"extra":0}),
             Value::Null,
@@ -116,7 +116,7 @@ fn strict_shapes_and_operation_classification() {
         ("table.list", json!([])),
         (
             "query.collect",
-            json!({"table_id":ID,"query":[null,null,null,null]}),
+            json!({"table_id":ID,"query":[null,null,null,null,null,null]}),
         ),
         ("table.get", json!({"table_id":"bad","key":"a"})),
         (
@@ -125,7 +125,7 @@ fn strict_shapes_and_operation_classification() {
         ),
         (
             "query.collect",
-            json!({"table_id":ID,"query":{"select":null,"filter":null,"order_by":null}}),
+            json!({"table_id":ID,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null}}),
         ),
         (
             "query.collect",
@@ -248,10 +248,10 @@ fn query_depth_and_limits_are_enforced() {
         query(Value::Null, json!(-1)),
         query(Value::Null, json!(true)),
         query(Value::Null, json!(1.0)),
-        json!({"select":[],"filter":null,"order_by":null,"limit":null}),
-        json!({"select":["id","id"],"filter":null,"order_by":null,"limit":null}),
-        json!({"select":["absent"],"filter":null,"order_by":null,"limit":null}),
-        json!({"select":null,"filter":null,"order_by":{"column":"absent","desc":false},"limit":null}),
+        json!({"select":[],"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
+        json!({"select":["id","id"],"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
+        json!({"select":["absent"],"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
+        json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":{"column":"absent","desc":false},"limit":null}),
     ] {
         assert!(
             request("query.collect", json!({"table_id":ID,"query":q}))
@@ -334,7 +334,7 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
     for op in ["query.collect", "query.count", "query.explain"] {
         let parse_limit = |literal: &str| {
             let raw = format!(
-                r#"{{"request_id":"{ID}","operation":"{op}","payload":{{"table_id":"{ID}","query":{{"select":null,"filter":null,"order_by":null,"limit":{literal}}}}}}}"#
+                r#"{{"request_id":"{ID}","operation":"{op}","payload":{{"table_id":"{ID}","query":{{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":{literal}}}}}}}"#
             );
             parse_request(raw.as_bytes())
         };
@@ -385,7 +385,7 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
             r#"{{"op":"and","args":[{{"op":"or","args":[{{"op":"not","arg":{{"op":"eq","column":"id","value":{literal}}}}}]}}]}}"#
         );
         let q = format!(
-            r#"{{"table_id":"{ID}","query":{{"select":null,"filter":{filter},"order_by":null,"limit":null}}}}"#
+            r#"{{"table_id":"{ID}","query":{{"select":null,"filter":{filter},"group_by":null,"aggregates":null,"order_by":null,"limit":null}}}}"#
         );
         for (op, payload) in [("table.insert", row), ("query.collect", q)] {
             let raw = format!(r#"{{"request_id":"{ID}","operation":"{op}","payload":{payload}}}"#);

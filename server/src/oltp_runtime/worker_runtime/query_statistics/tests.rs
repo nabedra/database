@@ -73,7 +73,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         ]})).await, json!(6));
 
         let point = json!({"table_id":table_id,"query":{
-            "select":["id"],"order_by":null,"limit":null,
+            "select":["id"],"group_by":null,"aggregates":null,"order_by":null,"limit":null,
             "filter":{"op":"and","args":[
                 {"column":"id","op":"eq","value":i64::MIN},
                 {"column":"label","op":"eq","value":"private-point-literal"},
@@ -90,7 +90,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         assert_eq!(data(&app, "query.collect", miss).await, json!([]));
 
         let range = json!({"table_id":table_id,"query":{
-            "select":["id"],"order_by":{"column":"score","desc":true},"limit":2,
+            "select":["id"],"group_by":null,"aggregates":null,"order_by":{"column":"score","desc":true},"limit":2,
             "filter":{"op":"and","args":[
                 {"column":"id","op":"ge","value":-2},
                 {"column":"id","op":"lt","value":1},
@@ -110,7 +110,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         assert_eq!(data(&app, "query.count", limited_count).await, json!(1));
 
         let empty = json!({"table_id":table_id,"query":{
-            "select":null,"order_by":null,"limit":null,
+            "select":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null,
             "filter":{"op":"and","args":[
                 {"column":"id","op":"ge","value":i64::MAX},
                 {"column":"id","op":"lt","value":i64::MAX},
@@ -121,7 +121,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         assert_eq!(data(&app, "query.collect", empty).await, json!([]));
 
         let scan = json!({"table_id":table_id,"query":{
-            "select":["id"],"order_by":null,"limit":null,
+            "select":["id"],"group_by":null,"aggregates":null,"order_by":null,"limit":null,
             "filter":{"column":"label","op":"eq","value":"private-point-literal"},
         }});
         let explain = data(&app, "query.explain", scan.clone()).await;

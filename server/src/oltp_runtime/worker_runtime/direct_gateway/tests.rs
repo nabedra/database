@@ -314,7 +314,7 @@ async fn o07_q01_accepted_query_waits_for_catalog_storage_lane() {
             "query.collect",
             json!({
                 "table_id": table,
-                "query": {"select": null, "filter": null, "order_by": null, "limit": null},
+                "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null},
             }),
         );
         let pinned = register_checkpoint(id, Checkpoint::ReadPin);

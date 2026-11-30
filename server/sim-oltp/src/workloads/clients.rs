@@ -802,7 +802,7 @@ pub(crate) async fn exact_count(ctx: &Ctx) -> Result<Option<String>, String> {
     }
     let payload = json!({
         "table_id": ctx.table,
-        "query": {"select": null, "filter": null, "order_by": null, "limit": null},
+        "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null},
     });
     // A refused count is asked again under a new ID, as `read_after_transition` does.
     let deadline = ctx.world.elapsed() + COUNT_LIMIT;

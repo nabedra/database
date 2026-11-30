@@ -30,6 +30,8 @@ fn all() -> Query {
     Query {
         select: None,
         filter: None,
+        group_by: None,
+        aggregates: None,
         order_by: None,
         limit: None,
     }
@@ -52,7 +54,7 @@ fn composed_typed_query_filters_orders_limits_then_projects() {
           {"op":"or","args":[{"op":"gt","column":"name","value":"b"},{"op":"eq","column":"name","value":"amy"}]},
           {"op":"not","arg":{"op":"eq","column":"id","value":6}},
           {"op":"le","column":"score","value":9.0}]},
-        "order_by":{"column":"score","desc":true},"limit":2}"#).unwrap();
+        "group_by":null,"aggregates":null,"order_by":{"column":"score","desc":true},"limit":2}"#).unwrap();
     assert_eq!(
         query::collect(&table(), &q, &rows()).unwrap(),
         vec![
@@ -198,7 +200,7 @@ fn validates_public_inputs_and_explains_without_rows() {
         query::collect(&bad_table, &all(), &[]).unwrap_err().code,
         ErrorCode::ValidationError
     );
-    let q: Query = serde_json::from_str(r#"{"select":["name"],"filter":{"op":"eq","column":"active","value":true},"order_by":{"column":"score","desc":true},"limit":2}"#).unwrap();
+    let q: Query = serde_json::from_str(r#"{"select":["name"],"filter":{"op":"eq","column":"active","value":true},"group_by":null,"aggregates":null,"order_by":{"column":"score","desc":true},"limit":2}"#).unwrap();
     let plan = query::explain(&t, &q).unwrap();
     for text in [
         "scan",

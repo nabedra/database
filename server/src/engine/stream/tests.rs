@@ -144,6 +144,8 @@ fn all() -> Query {
     Query {
         select: None,
         filter: None,
+        group_by: None,
+        aggregates: None,
         order_by: None,
         limit: None,
     }
@@ -285,7 +287,7 @@ async fn st01_partition_and_group_replay_matches_serial_query() {
                 ]},
                 {"op":"not","arg":{"op":"eq","column":"active","value":true}}
             ]},
-            "order_by": {"column":"id","desc":false},
+            "group_by": null, "aggregates": null, "order_by": {"column":"id","desc":false},
             "limit": 5
         })
         .to_string(),
@@ -329,6 +331,20 @@ async fn st01_partition_and_group_replay_matches_serial_query() {
             ErrorCode::UnsupportedOperation
         );
     }
+    let aggregate = Query {
+        aggregates: Some(vec![crate::protocol::Aggregate {
+            name: "rows".into(),
+            function: crate::protocol::AggregateFn::Count,
+            column: None,
+        }]),
+        ..all()
+    };
+    assert_eq!(
+        PinnedScan::capture(&catalog, table.id, aggregate)
+            .unwrap_err()
+            .code,
+        ErrorCode::UnsupportedOperation
+    );
     workers.shutdown().await.unwrap();
 }
 
@@ -701,7 +717,7 @@ async fn st01_st02_u01_local_serve_streams_over_one_connection() {
         let caps: serde_json::Value = serde_json::from_slice(&caps).unwrap();
         let (status, _, opened) = call(&mut conn, Method::POST, "/v1/streams", Some(json!({
             "request_id": nabedra_rt::ids::uuid_v4(), "expected_run_id": caps["run_id"], "table_id": table.id,
-            "query": {"select":["id"],"filter":null,"order_by":null,"limit":null},
+            "query": {"select":["id"],"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null},
             "batch_rows": 2, "prefetch_batches": 0, "format": "rows", "drop_last": false,
             "snapshot_id": null, "shard": 0
         }))).await;

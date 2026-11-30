@@ -273,7 +273,7 @@ impl Req {
         Self::new(
             id,
             "query.collect",
-            json!({"table_id": table, "query": {"select": null, "filter": null, "order_by": null, "limit": null}}),
+            json!({"table_id": table, "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null}}),
             Value::Null,
             &[],
             Vec::new(),

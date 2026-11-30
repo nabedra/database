@@ -1,0 +1,14 @@
+id = "REVIEW-local-retirement"
+title = "Standalone OLAP admission retains expired terminal records past the queue byte limit"
+class = "other"
+module = "scheduler"
+guarantees = ["OLAP-G07"]
+scenarios = ["Q01", "Q06", "U01"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/api/queue.rs q01_local_admission_retires_an_expired_read"
+seed = "unknown"
+why_not_caught = "The terminal retirement regression ran against the distributed worker helper only."
+invariant_added = "Local admission releases expired terminal identities which can be retired and excludes identities owned by an active actor."
+fix_commits = ["8a133501e2a09878640e3c0fe5762c61403663ec"]
+revert_patch_ok = true

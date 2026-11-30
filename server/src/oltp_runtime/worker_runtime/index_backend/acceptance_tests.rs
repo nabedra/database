@@ -493,7 +493,7 @@ impl Fixture {
         json!({"table_id":self.definition.table_id,"query":{
             "select":["id","category","label"],
             "filter":{"column":"category","op":"eq","value":category},
-            "order_by":null,"limit":null,
+            "group_by":null,"aggregates":null,"order_by":null,"limit":null,
         }})
     }
 
