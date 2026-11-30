@@ -1,0 +1,14 @@
+id = "REL-E2E-01"
+title = "Tutorial and Python reference rule out supported OLAP streaming"
+class = "other"
+module = "docs"
+guarantees = []
+scenarios = []
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "scripts/rel_e2e_olap.py docs-static"
+seed = "unknown"
+why_not_caught = "The end-to-end streaming checks exercise the API without checking examples in the limits prose."
+invariant_added = "The query limits link to the available OLAP streaming interface."
+fix_commits = ["079711856100fcb8d454012c60437a4f1bba2e0c"]
+revert_patch_ok = true

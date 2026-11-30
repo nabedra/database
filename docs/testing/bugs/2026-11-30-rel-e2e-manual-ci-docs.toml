@@ -1,0 +1,14 @@
+id = "REL-E2E-03"
+title = "The repository README promises CI on pushes and pull requests"
+class = "other"
+module = "docs"
+guarantees = []
+scenarios = []
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "scripts/rel_e2e_olap.py docs-static"
+seed = "unknown"
+why_not_caught = "The workflow tests do not check the root README's statement about triggers."
+invariant_added = "The root README explains that Actions checks are manually dispatched against a specific commit."
+fix_commits = ["b587f6323a9bd201613025587219a3ede58c9cac"]
+revert_patch_ok = true
