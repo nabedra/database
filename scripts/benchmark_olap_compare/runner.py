@@ -153,7 +153,6 @@ def nabedra_build(args):
                             "server", "orm/python", "rust-toolchain.toml"])
     if changes:
         raise RuntimeError("the Nabedra source checkout has tracked product changes")
-    orm_project = source / "orm" / "python" / "pyproject.toml"
     binary = args.nabedra_binary
     if binary is None:
         if not shutil.which("cargo-slot"):
@@ -168,19 +167,41 @@ def nabedra_build(args):
         binary = target / "release" / "nabedra-db"
     if not (binary.is_file() and os.access(binary, os.X_OK)):
         raise RuntimeError("Nabedra release binary is missing or not executable")
-    orm_source = orm_project.parent / "src"
+    orm_source = args.orm_path or source / "orm" / "python"
+    if (orm_source / "src" / "nabedra" / "__init__.py").is_file():
+        orm_source = orm_source / "src"
+    if not (orm_source / "nabedra" / "__init__.py").is_file():
+        raise ValueError("--orm-path must contain the nabedra package or its src directory")
     sys.path.insert(0, str(orm_source))
     import nabedra
 
-    if not Path(nabedra.__file__).resolve().is_relative_to(orm_source):
-        raise RuntimeError("imported Nabedra ORM is outside the pinned checkout")
+    package_path = Path(nabedra.__file__).resolve().parent
+    if package_path != (orm_source / "nabedra").resolve():
+        raise RuntimeError("imported Nabedra ORM is outside the requested path")
+    orm_project = orm_source.parent / "pyproject.toml"
+    if orm_project.is_file():
+        with orm_project.open("rb") as stream:
+            orm_version = tomllib.load(stream)["project"]["version"]
+    else:
+        orm_version = next((dist.version for dist in importlib.metadata.distributions(path=[str(orm_source)])
+                            if dist.metadata.get("Name") == "nabedra"), None)
+    orm_digest = hashlib.sha256()
+    for path in sorted(package_path.rglob("*.py")):
+        orm_digest.update(path.relative_to(package_path).as_posix().encode() + b"\0")
+        with path.open("rb") as stream:
+            orm_digest.update(hashlib.file_digest(stream, "sha256").digest())
+    orm_git = subprocess.run(
+        ["git", "-C", orm_source, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=20,
+    )
     with binary.open("rb") as stream:
         binary_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    with orm_project.open("rb") as stream:
-        orm_version = tomllib.load(stream)["project"]["version"]
     return sha, binary, {
         "server": command_text([binary, "--version"]),
+        "source_tree": command_text(["git", "-C", source, "rev-parse", "HEAD^{tree}"]),
+        "source_parents": command_text(["git", "-C", source, "log", "-1", "--format=%P"]).split(),
         "binary_sha256": binary_hash, "orm": orm_version,
+        "orm_git_sha": orm_git.stdout.strip() if orm_git.returncode == 0 else None,
+        "orm_python_tree_sha256": orm_digest.hexdigest(),
         "rustc": command_text(["rustc", "--version"], cwd=source) if shutil.which("rustc") else None,
         "build": "external binary supplied" if args.nabedra_binary else "cargo-slot build --release --locked -j 4",
         "features": "default (olap,s3)" if not args.nabedra_binary else "external binary; inspect build provenance",
@@ -367,7 +388,7 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                 record["load_samples"] = samples
                 if name in NABEDRA_ENGINES:
                     task_memory_mib = NABEDRA_ENGINES[name]
-                    url, token, probes = start_nabedra(env, s3, binary, cell_stack, rows, task_memory_mib)
+                    url, token, probes = start_nabedra(env, binary, cell_stack, rows, task_memory_mib)
                     record["readiness_probes"] = probes
                     engine = NabedraEngine(url, token, dataset, {
                         **versions, "task_memory_mib": task_memory_mib, "partition_mib": 64,
@@ -490,7 +511,7 @@ def run(args, root):
             "latency_only": args.latency_only, "nabedra_max_rows": NABEDRA_MAX_ROWS,
             "nabedra_max_table_bytes": NABEDRA_MAX_TABLE_BYTES, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
             "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
-            "object_store_topology": "local RustFS; Nabedra uses the conditional HTTP-to-S3 bridge",
+            "object_store_topology": "local RustFS; standalone Nabedra serve with direct path-style S3",
             "latency_boundary": "query construction to full materialization as Python tuples",
             "cold_boundary": "first observed execution after setup, without cache flushing",
         },

@@ -26,6 +26,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nabedra-source", default=ROOT, type=Path, help="clean checkout of the source SHA to test")
     parser.add_argument("--nabedra-binary", type=Path, help="use this previously built release binary")
+    parser.add_argument("--orm-path", type=Path,
+                        help="override the ORM with a checkout's orm/python or src directory")
     parser.add_argument("--work-dir", type=Path, default=Path.home() / "scratch" / "olap-compare",
                         help="Linux-filesystem directory for the venv, dependency cache and working data")
     parser.add_argument("--output", type=Path,
@@ -55,7 +57,7 @@ def parse_args():
     args.engines = tuple(dict.fromkeys(args.engines))
     args.sizes = tuple(sorted(set(args.sizes)))
     args.clients = tuple(sorted(set(args.clients)))
-    for name in ("nabedra_source", "nabedra_binary", "work_dir", "output"):
+    for name in ("nabedra_source", "nabedra_binary", "orm_path", "work_dir", "output"):
         if path := getattr(args, name):
             setattr(args, name, path.resolve())
     if args.query_group == "b":

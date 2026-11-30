@@ -1,20 +1,17 @@
-"""Run the local object store and the unmodified Nabedra API/worker."""
+"""Run the local object store and standalone Nabedra."""
 
 from contextlib import closing
 from dataclasses import dataclass, field
-import hmac
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import re
 import secrets
-import shutil
 import socket
 import subprocess
-import threading
 import time
 import uuid
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
 
 from .workload import COLUMNS, INT_COLUMNS, RESULT_COLUMNS
 
@@ -139,115 +136,6 @@ def upload(s3, bucket, dataset):
     return elapsed
 
 
-class _StorageBridge(BaseHTTPRequestHandler):
-    """Translate Nabedra's conditional HTTP contract to the same local S3 bucket."""
-
-    protocol_version = "HTTP/1.1"
-    key_pattern = re.compile(r"/v1/objects/(?:[A-Za-z0-9_.~-]+/)+[A-Za-z0-9_.~-]+")
-
-    def log_message(self, *_args):
-        pass
-
-    def setup(self):
-        super().setup()
-        self.connection.settimeout(HTTP_TIMEOUT)
-
-    def target(self):
-        if not hmac.compare_digest(self.headers.get("Authorization", ""), self.server.authorization):
-            self.reply(401)
-            return None
-        if not self.key_pattern.fullmatch(self.path):
-            self.reply(400)
-            return None
-        key = self.path.removeprefix("/v1/objects/")
-        if not key.startswith(self.server.namespace) or any(part in {".", ".."} for part in key.split("/")):
-            self.reply(400)
-            return None
-        return {"Bucket": self.server.bucket, "Key": key}
-
-    def reply(self, status, *, etag=None, length=0):
-        self.close_connection = True
-        self.send_response(status)
-        self.send_header("Connection", "close")
-        if status != 204:
-            self.send_header("Content-Length", str(length))
-        if etag:
-            self.send_header("ETag", etag)
-        self.end_headers()
-
-    def do_GET(self):
-        from botocore.exceptions import BotoCoreError, ClientError
-
-        target = self.target()
-        if target is None:
-            return
-        try:
-            response = self.server.s3.get_object(**target)
-        except ClientError as error:
-            status = error.response["ResponseMetadata"]["HTTPStatusCode"]
-            self.reply(status if status in (401, 403, 404) else 502)
-            return
-        except BotoCoreError:
-            self.reply(502)
-            return
-        try:
-            with closing(response["Body"]) as stream:
-                self.reply(200, etag=response["ETag"], length=response["ContentLength"])
-                shutil.copyfileobj(stream, self.wfile, length=128 * 1024)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, BotoCoreError):
-            self.close_connection = True
-
-    def do_PUT(self):
-        from botocore.exceptions import BotoCoreError, ClientError
-
-        target = self.target()
-        if target is None:
-            return
-        length = self.headers.get("Content-Length", "")
-        if not length.isascii() or not length.isdecimal() or self.headers.get("Transfer-Encoding"):
-            self.reply(411)
-            return
-        if int(length) > 80 * 1024 * 1024:
-            self.reply(413)
-            return
-        create, match = self.headers.get("If-None-Match"), self.headers.get("If-Match")
-        if create == "*" and match is None:
-            condition = {"IfNoneMatch": "*"}
-        elif create is None and match:
-            condition = {"IfMatch": match}
-        else:
-            self.reply(400)
-            return
-        body = self.rfile.read(int(length))
-        if len(body) != int(length):
-            self.reply(400)
-            return
-        try:
-            response = self.server.s3.put_object(**target, Body=body, **condition)
-        except ClientError as error:
-            status = error.response["ResponseMetadata"]["HTTPStatusCode"]
-            self.reply(status if status in (400, 401, 403, 412, 413) else 502)
-            return
-        except BotoCoreError:
-            self.reply(502)
-            return
-        self.reply(204, etag=response["ETag"])
-
-
-def _start_bridge(env, s3, token, namespace, stack):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _StorageBridge)
-    server.authorization, server.bucket, server.s3 = "Bearer " + token, env.bucket, s3
-    server.namespace = namespace
-    worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})
-    worker.start()
-    def close():
-        server.shutdown()
-        server.server_close()
-        worker.join()
-    stack.callback(close)
-    return f"http://127.0.0.1:{server.server_port}"
-
-
 def _terminate(process):
     if process.poll() is None:
         process.terminate()
@@ -260,87 +148,60 @@ def _terminate(process):
         process.stdout.close()
 
 
-def start_nabedra(env, s3, binary, stack, rows, task_memory_mib):
-    from acceptance_nodes import announcement, receive, send, write
-    from botocore.exceptions import ClientError
+def start_nabedra(env, binary, stack, rows, task_memory_mib):
     from nabedra import Database
     from nabedra.errors import NabedraError
 
     directory = env.run_dir / f"nabedra-{rows}-{task_memory_mib}"
-    namespace = directory.name + "/"
+    prefix = directory.name + "/"
     directory.mkdir(mode=0o700)
     diagnostics = stack.enter_context((directory / "diagnostics.log").open("wb"))
     token = secrets.token_urlsafe(32)
-    token_path = directory / "storage-token"
-    token_path.write_text(token + "\n")
-    token_path.chmod(0o600)
-    storage = {"driver": "http", "options": {
-        "base_url": _start_bridge(env, s3, token, namespace, stack), "namespace": namespace,
-        "token_file": str(token_path), "ca_file": None,
-    }}
-    auth = {name: secrets.token_urlsafe(32) for name in ("data_token", "admin_token", "enrollment_token")}
-    write(directory / "auth", auth)
-    cluster_id, worker_id = str(uuid.uuid4()), str(uuid.uuid4())
-    api_port, worker_port = free_port(), free_port()
-    api_url, worker_url = f"http://127.0.0.1:{api_port}", f"http://127.0.0.1:{worker_port}"
-    resources = {
-        "max_threads": len(env.cpus), "memory_limit_bytes": 8 << 30,
-        "task_memory_limit_bytes": task_memory_mib << 20, "control_memory_reserve_bytes": 256 << 20,
-    }
-    worker = {
-        "listen": f"127.0.0.1:{worker_port}", "operation_slots": len(env.cpus),
-        "partition_slots": len(env.cpus), "queue_size": 64, "partition_size": "64 MiB",
-        "resources": resources,
-    }
-    config = directory / "api.json"
-    write(config, {"version": 1, "cluster_id": cluster_id, "bind": f"127.0.0.1:{api_port}",
-                   "advertise_url": api_url, "api_urls": [api_url], "storage": storage,
-                   "auth_file": "auth", "tls": None, "worker": worker})
-    channel, inherited = socket.socketpair()
-    stack.callback(channel.close)
-    channel.settimeout(60)
-    process_env = {"PATH": os.defpath}
-    with inherited:
-        api = subprocess.Popen(
-            [str(binary), "api", "--config", str(config)], pass_fds=(inherited.fileno(),),
-            env=dict(process_env, NABEDRA_SUPERVISOR_FD=str(inherited.fileno())),
-            stdout=diagnostics, stderr=diagnostics,
-        )
-    stack.callback(_terminate, api)
-    send(channel, {"version": 1, "type": "init", "name": "Benchmark",
-                   "initial_policy": {"mode": "fixed", "desired": 1, "min_nodes": 1, "max_nodes": 1},
-                   "provisioning": "external", "bridge": None})
-    if receive(channel)["type"] != "prepared":
-        raise RuntimeError("Nabedra API did not prepare")
-    send(channel, {"version": 1, "type": "activate"})
-    if receive(channel)["type"] != "ready":
-        raise RuntimeError("Nabedra API did not activate")
-    path = directory / "worker.json"
-    write(path, dict(worker, version=1, cluster_id=cluster_id, node_id=worker_id, request_id=None,
-                     api_urls=[api_url], advertise_url=worker_url, storage=storage,
-                     enrollment_token=auth["enrollment_token"], tls=None))
-    process = subprocess.Popen([str(binary), "worker", "--bootstrap", str(path)],
-                               env=process_env, stdout=subprocess.PIPE, stderr=diagnostics)
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    arguments = [
+        str(binary), "serve", "--host", "127.0.0.1", "--port", str(port),
+        "--workers", str(len(env.cpus)),
+    ]
+    if task_memory_mib != 512:
+        resources = directory / "resources.json"
+        resources.write_text(json.dumps({
+            "max_threads": len(env.cpus), "memory_limit_bytes": 8 << 30,
+            "task_memory_limit_bytes": task_memory_mib << 20, "control_memory_reserve_bytes": 256 << 20,
+        }))
+        arguments.extend(("--resources-config", str(resources)))
+
+    # Use a clean environment with local-only credentials and no AWS profile.
+    process = subprocess.Popen(arguments, env={
+        "PATH": os.defpath,
+        "AWS_CONFIG_FILE": os.devnull,
+        "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "AWS_REGION": REGION,
+        "AWS_ACCESS_KEY_ID": env.s3_access_key,
+        "AWS_SECRET_ACCESS_KEY": env.s3_secret_key,
+        "AWS_ENDPOINT_URL_S3": env.s3_endpoint,
+        "NABEDRA_S3_FORCE_PATH_STYLE": "true",
+        "NABEDRA_S3_BUCKET": env.bucket,
+        "NABEDRA_S3_PREFIX": prefix,
+        "NABEDRA_TOKEN": token,
+    }, stdout=diagnostics, stderr=diagnostics)
     stack.callback(_terminate, process)
-    announced = announcement(process)
-    if announced["resources"]["max_threads"] != len(env.cpus):
-        raise RuntimeError("Nabedra worker thread count does not match the CPU budget")
+    opener = build_opener(ProxyHandler({}))
 
-    def registered():
+    def ready():
+        if process.poll() is not None:
+            raise RuntimeError(f"Nabedra serve exited at startup with status {process.returncode}")
         try:
-            response = s3.get_object(Bucket=env.bucket, Key=namespace + "cluster/control.json")
-        except ClientError as error:
-            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
-                raise
+            with opener.open(url + "/health/ready", timeout=2) as response:
+                return response.status == 200
+        except (URLError, TimeoutError):
             return False
-        with closing(response["Body"]) as stream:
-            return any(node["node_id"] == worker_id and node["state"] == "ready"
-                       for node in json.load(stream)["nodes"])
 
-    until_ready(registered, "Nabedra worker did not register")
+    until_ready(ready, "Nabedra serve did not become ready against the local S3 endpoint")
     probes = 0
     last_error = None
-    with Database(api_url, token=auth["data_token"], mode="olap", timeout=3) as database:
+    with Database(url, token=token, mode="olap", timeout=3) as database:
         def queryable():
             nonlocal probes, last_error
             probes += 1
@@ -354,8 +215,7 @@ def start_nabedra(env, s3, binary, stack, rows, task_memory_mib):
             until_ready(queryable, "Nabedra empty catalog did not become queryable")
         except RuntimeError as error:
             raise RuntimeError(f"{error} ({probes} read-only probes; last error {last_error})") from None
-    return api_url, auth["data_token"], probes
-
+    return url, token, probes
 
 
 class NabedraEngine:
