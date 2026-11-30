@@ -258,9 +258,11 @@ carry a code, request ID, HTTP status, and outcome when available.
 If a mutation raises `UnknownOutcomeError`, it may already have committed or
 may still commit. Inspect and reconcile the intended change before deciding
 whether to write again. An immediate read showing old data does not prove
-rollback. The client never retries automatically, and request IDs do not
-deduplicate writes. See [errors and uncertain
-writes](../orm/python/docs/reference.md#errors-and-uncertain-writes).
+rollback. Each call to a table method generates a new request ID. For a queued
+submission, replay the original request ID and exact operation payload to
+attach to the same request. See [errors and uncertain
+writes](../orm/python/docs/reference.md#errors-and-uncertain-writes) and
+[queue receipts](../orm/python/docs/reference.md#queue-receipts).
 
 Keyed operations route to one partition. Queries scan partitions on the workers
 and combine results with global ordering, key tie-breaking, limit, projection
