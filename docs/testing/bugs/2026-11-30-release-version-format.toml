@@ -10,5 +10,5 @@ lowest_regression = "scripts/release/tests/test_version.py::VersionTests.test_se
 seed = "unknown"
 why_not_caught = "Version rehearsals covered the stable and release-candidate paths only."
 invariant_added = "The version reader and writer accept the stable and release-candidate formats shared by Cargo, the Python builder, and the CLIs."
-fix_commits = ["$(git rev-parse 9c93d823)"]
+fix_commits = ["9c93d823319a3c78132987e1c85781707b32214f"]
 revert_patch_ok = true
