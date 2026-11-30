@@ -228,21 +228,32 @@ readable supported catalog and `503` on failure or timeout. Readiness does not
 scan snapshots or prove write access. Both routes are unauthenticated, bypass
 operation admission, return empty bodies and expose no configuration.
 
-A supervised (fixed or autoscale) API answers `GET /health/ready` with `200`
-only when a bounded read of the control root and the catalog succeeds within
-two seconds, a live controller holds the scheduler, the catalog is fenced at
-that scheduler term, and, once workers are ready, the coordinating worker
-answers. It returns `503` otherwise, for example while a cold start waits for
-its first worker to join. With no ready workers it stays ready for
-administration.
+A supervised (fixed or autoscale) API samples readiness in the background
+every two seconds while probes arrive and answers `GET /health/ready` from the
+latest sample, so probes do not wait on storage. After a minute without probes
+sampling pauses, and the next probe waits up to 2.5 seconds for a fresh
+sample. It answers `200` only when a sample from the
+last five seconds found the control root and the catalog readable within two
+seconds, a live controller holding the scheduler, the catalog fenced at that
+scheduler term, and, once workers are ready, the coordinating worker answering
+an authenticated probe addressed to its registered incarnation. It answers
+`503` otherwise, for example while a cold start waits for its first worker.
+With no ready workers it stays ready for administration.
 
 A supervised API started without `--cold-start` joins the run of live workers.
-When no worker of the previous run answers (after a full stop), it refuses to
-start with `startup_failed` and writes nothing; start it again with
-`--cold-start` once every old worker and API process has stopped. A storage
-prefix holding a standalone database (a catalog without `cluster/control.json`)
-or another cluster's control root is refused with `incompatible_cluster`, also
-without any write.
+When no worker of the previous run proves it is alive within three seconds
+(after a full stop, or when workers are unreachable), it refuses to start with
+`startup_failed` and writes nothing. Start it again with `--cold-start` only
+once every old worker and API process has stopped; otherwise retry.
+
+A new cluster is created in three conditional steps: `cluster/bootstrap.json`
+(the cluster ID and the catalog fence it proposes), `catalog.json`, then
+`cluster/control.json`. If a start fails between steps, starting again with the
+same config and auth files finishes the creation. A prefix holding a
+standalone database (a catalog without `cluster/control.json` or a matching
+bootstrap record), an unfinished creation of another cluster, or another
+cluster's control root is refused with `incompatible_cluster`, without any
+write.
 
 `POST /v1/operations` requires `Authorization: Bearer <token>` and
 `Content-Type: application/json`. This lists table descriptors sorted by name:
