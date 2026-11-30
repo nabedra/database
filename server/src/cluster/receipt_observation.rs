@@ -68,7 +68,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
     let record = match submitted {
         Ok(Ok(record)) if time::now() < completion_end => record,
         Ok(Err(error)) if time::now() < completion_end => {
-            return Ok(route_failure(id, mutation, false, error));
+            return Ok(route_failure(id, false, error));
         }
         _ => return Ok(unobserved(id, mutation)),
     };
@@ -94,7 +94,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
             Ok(receipt) => receipt,
             Err(error) => {
                 if !transient(error.code) {
-                    return Ok(route_failure(id, mutation, true, error));
+                    return Ok(route_failure(id, true, error));
                 }
                 failures += 1;
                 if failures >= MAX_TRANSIENT_FAILURES {
@@ -111,7 +111,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
             }
         };
         if receipt.run_id != run_id || receipt.request_id != request_id {
-            return Ok(route_failure(id, mutation, true, invalid()));
+            return Ok(route_failure(id, true, invalid()));
         }
         failures = 0;
         recovery_end = None;

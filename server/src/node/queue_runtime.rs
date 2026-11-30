@@ -2600,6 +2600,7 @@ pub(super) async fn handler(
     State(worker): State<Arc<Worker>>,
     request: Request<Body>,
 ) -> Response<Body> {
+    let mut submit_started = false;
     let result = async {
         let headers = request.headers().clone();
         let root = worker.root().await?;
@@ -2649,10 +2650,13 @@ pub(super) async fn handler(
             worker.cpu.scheduler().charge_memory(0, native_bytes)?
         });
         let reply = match command {
-            Ok(command) => worker
-                .queue_command(&root, sender, command)
-                .await
-                .unwrap_or_else(|error| Reply::Error { error }),
+            Ok(command) => {
+                submit_started = matches!(command, Command::Submit { .. });
+                worker
+                    .queue_command(&root, sender, command)
+                    .await
+                    .unwrap_or_else(|error| Reply::Error { error })
+            }
             Err(error) => Reply::Error { error },
         };
         let (reply, len) = http::cpu(&worker.control_cpu, move |_| {
@@ -2686,6 +2690,17 @@ pub(super) async fn handler(
     }
     .await;
     result.unwrap_or_else(|error| {
+        // An unsigned 429 means the receiver refused the exchange before
+        // running Submit. Exhausting the reply budget can happen after acceptance.
+        let error = if submit_started && error.code == crate::protocol::ErrorCode::Overloaded {
+            crate::protocol::ProtocolError::new(
+                crate::protocol::ErrorCode::OutcomeUnknown,
+                "submission acknowledgement unavailable",
+                crate::protocol::Outcome::Unknown,
+            )
+        } else {
+            error
+        };
         let e = crate::api::response::encode_error(None, error);
         Response::builder()
             .status(e.status)
