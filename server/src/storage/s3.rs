@@ -35,6 +35,19 @@ impl Addressing {
         })
     }
 
+    /// The first S3 client of the process fixes the addressing for all later
+    /// clients. A running process never moves to another store after a profile
+    /// edit, and serverless request clients reuse the startup addressing without
+    /// reading AWS profile files per request.
+    async fn process<F, Fut>(load: F) -> Result<Self, StorageError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Self, StorageError>>,
+    {
+        static PROCESS: tokio::sync::OnceCell<Addressing> = tokio::sync::OnceCell::const_new();
+        PROCESS.get_or_try_init(load).await.cloned()
+    }
+
     fn configure(&self, builder: &mut aws_sdk_s3::config::Builder) {
         builder.set_endpoint_url(self.endpoint.clone());
         builder.set_force_path_style(Some(self.path_style));
@@ -96,7 +109,7 @@ impl S3Store {
                     .build(),
             )
             .retry_config(RetryConfig::disabled());
-        let addressing = Addressing::load(&config)?;
+        let addressing = Addressing::process(|| async { Addressing::load(&config) }).await?;
         addressing.configure(&mut builder);
         let writes = Client::from_conf(builder.build());
         Ok(Self {
@@ -131,13 +144,16 @@ impl S3Store {
         // Load only operator addressing settings. The request context supplies
         // the identity and region and has no endpoint field.
         let region = aws_sdk_s3::config::Region::new(context.region().to_owned());
-        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .http_client(crate::aws_http::https_client())
-            .region(region.clone())
-            .no_credentials()
-            .load()
-            .await;
-        let addressing = Addressing::load(&config)?;
+        let addressing = Addressing::process(|| async {
+            let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .http_client(crate::aws_http::https_client())
+                .region(region.clone())
+                .no_credentials()
+                .load()
+                .await;
+            Addressing::load(&config)
+        })
+        .await?;
         let mut builder = aws_sdk_s3::config::Builder::new()
             .behavior_version_latest()
             .http_client(crate::aws_http::https_client())
@@ -373,6 +389,64 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DeadlineReader<R>
             )));
         }
         std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+#[cfg(test)]
+mod addressing_tests {
+    use super::*;
+    const NAME: &str =
+        "storage::s3::addressing_tests::serverless_clients_keep_the_process_endpoint";
+
+    // The child runs this test alone, so the process addressing starts empty.
+    #[tokio::test]
+    async fn serverless_clients_keep_the_process_endpoint() {
+        if let Some(profile) = std::env::var_os("NABEDRA_TEST_S3_ADDRESSING_CHILD") {
+            let context: super::super::context::RequestContext =
+                serde_json::from_value(serde_json::json!({
+                    "version": 1, "bucket": "fixture-bucket", "region": "us-east-1",
+                    "prefix": "fixture/", "credentials": {"access_key_id": "fixture-key",
+                    "secret_access_key": "fixture-secret", "session_token": null,
+                    "expires_at": null}
+                }))
+                .unwrap();
+            let first = S3Store::from_context(&context).await.unwrap();
+            assert_eq!(first.endpoint_override(), Some("http://localhost:9000"));
+            std::fs::write(
+                &profile,
+                "[profile fixture]\nendpoint_url = http://localhost:9001\n",
+            )
+            .unwrap();
+            let second = S3Store::from_context(&context).await.unwrap();
+            assert_eq!(second.endpoint_override(), Some("http://localhost:9000"));
+            return;
+        }
+        let profile = std::env::temp_dir().join(format!(
+            "nabedra-s3-addressing-{}.ini",
+            nabedra_rt::ids::uuid_v4()
+        ));
+        std::fs::write(
+            &profile,
+            "[profile fixture]\nendpoint_url = http://localhost:9000\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env_clear()
+            .env("NABEDRA_TEST_S3_ADDRESSING_CHILD", &profile)
+            .env("AWS_CONFIG_FILE", &profile)
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .env("AWS_PROFILE", "fixture")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .output()
+            .unwrap();
+        std::fs::remove_file(&profile).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
