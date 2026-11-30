@@ -548,10 +548,11 @@ impl LocalQueue {
         {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
-            if q.record(receipt.request_id).is_some_and(|record| {
-                record.state == crate::request_queue::RequestState::Reconciling
-                    && crate::node::http::digest(decision.request_body.as_bytes()) == record.digest
-            }) {
+            let record = q.record(receipt.request_id).ok_or_else(unavailable)?;
+            if crate::node::http::digest(decision.request_body.as_bytes()) != record.digest {
+                return Err(crate::request_queue::QueueError::Conflict.protocol());
+            }
+            if record.state == crate::request_queue::RequestState::Reconciling {
                 let record = q
                     .finish(
                         receipt.request_id,
@@ -891,6 +892,34 @@ mod tests {
             "an unknown mutation must not settle as terminal failed"
         );
         assert!(queue.active.lock().unwrap().is_empty());
+        threads.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn q05_local_receipt_refuses_decision_for_conflicting_body() {
+        let (engine, queue, fence, threads) = local_fixture("receipt-conflict/").await;
+        let id = nabedra_rt::ids::uuid_v4();
+        let body = |table_id| {
+            serde_json::to_vec(&serde_json::json!({
+                "request_id": id, "operation": "table.drop", "payload": {"table_id": table_id}
+            }))
+            .unwrap()
+        };
+        let original = body(nabedra_rt::ids::uuid_v4());
+        assert_eq!(
+            engine.execute_identified(original, fence, None).await.unwrap().status,
+            404
+        );
+        {
+            let mut state = queue.state.lock().unwrap();
+            let q = state.as_mut().unwrap();
+            let proposal = q.propose(body(nabedra_rt::ids::uuid_v4()), 0).unwrap();
+            q.acknowledge_version(id, proposal.version, queue.member)
+                .unwrap();
+            q.transition(id, crate::request_queue::RequestState::Reconciling)
+                .unwrap();
+        }
+        let receipt = queue.receipt(&engine, fence.run_id, id).await;
+        assert!(matches!(receipt, Err(error) if error.code == ErrorCode::Conflict));
         threads.shutdown().await.unwrap();
     }
     #[tokio::test]
