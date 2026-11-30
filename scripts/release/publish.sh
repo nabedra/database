@@ -148,6 +148,15 @@ if "$dry_run"; then
     cargo_publish --workspace --dry-run
 fi
 
+# Build only files from the release commit. Git ignores some directories
+# that setuptools can still discover as Python packages.
+mkdir -p "$scratch/source"
+git archive "$release_sha" orm/python | tar -x -C "$scratch/source"
+env -u CARGO_REGISTRY_TOKEN -u PYPI_API_TOKEN \
+    python3 -m build --outdir "$scratch/dist" "$scratch/source/orm/python"
+env -u CARGO_REGISTRY_TOKEN -u PYPI_API_TOKEN \
+    python3 -m twine check --strict "$scratch"/dist/*
+
 while read -r -u 3 crate _; do
     [[ -z "$crate" || "$crate" == \#* ]] && continue
     remote_checksum=$(indexed_checksum "$crate")
@@ -175,8 +184,6 @@ while read -r -u 3 crate _; do
     fi
 done 3< scripts/release/publish_order.txt
 
-python3 -m build --outdir "$scratch/dist" orm/python
-python3 -m twine check --strict "$scratch"/dist/*
 if "$dry_run"; then
     printf 'Would upload the wheel and sdist to PyPI.\n'
 else

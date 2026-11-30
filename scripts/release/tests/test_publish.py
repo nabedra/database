@@ -28,9 +28,15 @@ name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 state_path = Path(os.environ["RELEASE_FIXTURE"])
 state = json.loads(state_path.read_text())
-cargo_token = os.environ["CARGO_REGISTRY_TOKEN"]
-pypi_token = os.environ["PYPI_API_TOKEN"]
-assert all(cargo_token not in arg and pypi_token not in arg for arg in args)
+cargo_token = os.environ.get("CARGO_REGISTRY_TOKEN", "")
+pypi_token = os.environ.get("PYPI_API_TOKEN", "")
+assert all(token not in arg for arg in args for token in (cargo_token, pypi_token) if token)
+
+def save():
+    pending = state_path.with_suffix(".tmp")
+    pending.write_text(json.dumps(state))
+    pending.replace(state_path)
+
 if name == "curl":
     crate = args[-1].rsplit("/", 1)[-1]
     record = state["registry"].get(crate)
@@ -41,11 +47,11 @@ if name == "curl":
         print(200)
 elif name == "sleep":
     state["events"].append(["sleep", *args])
-    state_path.write_text(json.dumps(state))
+    save()
 elif name == "cargo-slot" and "--workspace" in args:
     assert args[0] == "publish" and "--dry-run" in args and "--locked" in args
     state["events"].append(["cargo", "dry-run"])
-    state_path.write_text(json.dumps(state))
+    save()
 elif name == "cargo-slot":
     action = args[0]
     crate = args[args.index("--package") + 1]
@@ -60,18 +66,22 @@ elif name == "cargo-slot":
         assert action == "publish"
         failure = state["failures"].pop(crate, None)
         if failure is not None:
-            state_path.write_text(json.dumps(state))
+            save()
             print(f"{failure} {cargo_token}", file=sys.stderr)
             sys.exit(101)
         state["registry"][crate] = {
             "vers": "0.3.0", "cksum": hashlib.sha256(data).hexdigest(), "yanked": False,
         }
-    state_path.write_text(json.dumps(state))
+    save()
 elif args == ["scripts/release/version.py", "check"]:
     print("0.3.0")
 elif args == ["-c", "import build, twine"]:
     pass
 elif args[:2] == ["-m", "build"]:
+    source = Path(args[-1])
+    assert (source / "pyproject.toml").is_file()
+    assert not (source / "src/nabedra/build").exists()
+    assert not cargo_token and not pypi_token
     Path(args[args.index("--outdir") + 1]).mkdir()
 elif args[:3] == ["-m", "twine", "check"]:
     pass
@@ -79,7 +89,7 @@ elif args[:3] == ["-m", "twine", "upload"]:
     assert os.environ["TWINE_USERNAME"] == "__token__"
     assert os.environ["TWINE_PASSWORD"] == pypi_token
     state["events"].append(["twine", "upload"])
-    state_path.write_text(json.dumps(state))
+    save()
     if state.get("twine_failure"):
         print(pypi_token, file=sys.stderr)
         sys.exit(1)
@@ -124,7 +134,10 @@ class PublishTests(unittest.TestCase):
         shutil.copy2(os.environ.get("PUBLISH_SCRIPT_UNDER_TEST", SCRIPT), release / "publish.sh")
         (release / "publish_order.txt").write_text(f"{FIRST}\n{SECOND}\n", encoding="utf-8")
         (self.repo / "server").mkdir()
-        (self.repo / ".gitignore").write_text("/server/target/\n", encoding="utf-8")
+        python = self.repo / "orm/python"
+        python.mkdir(parents=True)
+        (python / "pyproject.toml").write_text('[project]\nname = "release-fixture"\n', encoding="utf-8")
+        (self.repo / ".gitignore").write_text("/server/target/\nbuild/\n", encoding="utf-8")
         self.git("init", "-qb", "main")
         self.git("add", ".")
         self.git("commit", "-qm", "release", "--no-gpg-sign")
@@ -222,6 +235,14 @@ class PublishTests(unittest.TestCase):
         self.assertIn(f"Would publish {SECOND} 0.3.0", result.stdout)
         self.assertIn("Would upload the wheel and sdist", result.stdout)
         self.assertEqual(self.state()["events"], [["cargo", "dry-run"], ["package", FIRST]])
+
+    def test_python_build_excludes_ignored_checkout_files(self):
+        ignored = self.repo / "orm/python/src/nabedra/build"
+        ignored.mkdir(parents=True)
+        (ignored / "__init__.py").touch()
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        result = self.publish("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_checkout_guards(self):
         wrong_head = self.publish("--dry-run", sha="1" * 40)
