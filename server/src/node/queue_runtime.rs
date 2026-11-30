@@ -142,14 +142,24 @@ fn decision_receipt(
     })
 }
 fn reconcile_attempt_error(
-    reconcile_mutation: bool,
+    mutation: bool,
     error: crate::protocol::ProtocolError,
 ) -> crate::protocol::ProtocolError {
-    if reconcile_mutation && error.outcome == crate::protocol::Outcome::NotApplied {
-        crate::protocol::ProtocolError::new(
-            crate::protocol::ErrorCode::OutcomeUnknown,
+    use crate::protocol::{ErrorCode, Outcome, ProtocolError};
+
+    if mutation && error.outcome == Outcome::NotApplied {
+        ProtocolError::new(
+            ErrorCode::OutcomeUnknown,
             "accepted mutation requires durable reconciliation",
-            crate::protocol::Outcome::Unknown,
+            Outcome::Unknown,
+        )
+    } else if !mutation && error.outcome == Outcome::Unknown {
+        // A read can lose its result, but cannot leave a publication to
+        // reconcile. Let the pump's bounded failure path settle the record.
+        ProtocolError::new(
+            ErrorCode::StorageUnavailable,
+            "read could not retrieve stored data",
+            Outcome::NotApplied,
         )
     } else {
         error
@@ -684,6 +694,14 @@ fn retry_backoff(attempts: u32) -> Duration {
     let jitter = (nabedra_rt::ids::uuid_v4().as_u128() % (u128::from(half) + 1)) as u64;
     Duration::from_millis(half + jitter)
 }
+
+/// Failed attempts before an accepted read settles with its definite error.
+/// Each attempt already retries object GETs (`storage::common::READ_ATTEMPTS`).
+/// The backoff before the last attempt totals 1.55-3.1 s, so a short object
+/// store or network interruption does not fail a dashboard read, and a
+/// persistent fault still settles well inside the 25 s synchronous deadline
+/// (DR-3). Mutations never settle here: their failed attempts reconcile.
+const READ_SETTLE_ATTEMPTS: u32 = 6;
 
 /// Records the pump may start now, in acceptance order. Records in backoff
 /// are filtered before the slot budget is applied, so neither a failing
@@ -2298,10 +2316,10 @@ impl Worker {
                         };
                         // Once admitted, any failed mutation attempt may have
                         // reached publication before its error was delivered.
-                        let reconcile_mutation = crate::protocol::parse_request(&record.body)
-                            .is_ok_and(|request| request.operation.is_mutation());
+                        let mutation = crate::protocol::parse_request(&record.body)
+                            .map_or(true, |request| request.operation.is_mutation());
                         if let Err(mut error) = owner.run_queued(root.clone(), record).await {
-                            error = reconcile_attempt_error(reconcile_mutation, error);
+                            error = reconcile_attempt_error(mutation, error);
                             let attempts = {
                                 let mut retry = owner.queue.retries.lock().unwrap();
                                 let count = retry.get(&id).map_or(1, |(n, _)| n.saturating_add(1));
@@ -2317,7 +2335,7 @@ impl Worker {
                                 if q.record(id.clone()).is_some_and(|r| r.state.terminal()) {
                                     None
                                 } else if error.outcome == crate::protocol::Outcome::NotApplied
-                                    && attempts >= 3
+                                    && attempts >= READ_SETTLE_ATTEMPTS
                                 {
                                     let encoded = crate::api::response::encode_error(
                                         Some(id.request_id),
@@ -2586,6 +2604,7 @@ pub(super) async fn handler(
     State(worker): State<Arc<Worker>>,
     request: Request<Body>,
 ) -> Response<Body> {
+    let mut submit_started = false;
     let result = async {
         let headers = request.headers().clone();
         let root = worker.root().await?;
@@ -2635,10 +2654,13 @@ pub(super) async fn handler(
             worker.cpu.scheduler().charge_memory(0, native_bytes)?
         });
         let reply = match command {
-            Ok(command) => worker
-                .queue_command(&root, sender, command)
-                .await
-                .unwrap_or_else(|error| Reply::Error { error }),
+            Ok(command) => {
+                submit_started = matches!(command, Command::Submit { .. });
+                worker
+                    .queue_command(&root, sender, command)
+                    .await
+                    .unwrap_or_else(|error| Reply::Error { error })
+            }
             Err(error) => Reply::Error { error },
         };
         let (reply, len) = http::cpu(&worker.control_cpu, move |_| {
@@ -2672,6 +2694,17 @@ pub(super) async fn handler(
     }
     .await;
     result.unwrap_or_else(|error| {
+        // An unsigned 429 means the receiver refused the exchange before
+        // running Submit. Exhausting the reply budget can happen after acceptance.
+        let error = if submit_started && error.code == crate::protocol::ErrorCode::Overloaded {
+            crate::protocol::ProtocolError::new(
+                crate::protocol::ErrorCode::OutcomeUnknown,
+                "submission acknowledgement unavailable",
+                crate::protocol::Outcome::Unknown,
+            )
+        } else {
+            error
+        };
         let e = crate::api::response::encode_error(None, error);
         Response::builder()
             .status(e.status)
@@ -2938,6 +2971,23 @@ mod join_tests {
             assert!(wait <= MAX_RETRY_BACKOFF && wait >= Duration::from_millis(50));
         }
         assert!(retry_backoff(30) >= MAX_RETRY_BACKOFF / 2);
+    }
+
+    #[test]
+    fn f02_failing_read_backs_off_for_seconds_before_settling() {
+        // A backoff follows every failed attempt except the settling one.
+        let (mut shortest, mut longest) = (Duration::ZERO, Duration::ZERO);
+        for attempts in 1..READ_SETTLE_ATTEMPTS {
+            let base = Duration::from_millis(100) * (1 << (attempts - 1));
+            for _ in 0..64 {
+                let wait = retry_backoff(attempts);
+                assert!(wait >= base / 2 && wait <= base, "{attempts}: {wait:?}");
+            }
+            shortest += base / 2;
+            longest += base;
+        }
+        assert!(shortest >= Duration::from_millis(1_500), "{shortest:?}");
+        assert!(longest <= Duration::from_secs(5), "{longest:?}");
     }
 
     #[test]
