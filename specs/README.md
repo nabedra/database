@@ -85,7 +85,6 @@ Coverage counts the states each action generated, over the completed
 baselines, so a terminal stuttering step counts and a liveness baseline with
 exhausted fault budgets causes no gap.
 
-
 The OLAP commit T1 check runs normal and window safety and all mutants.
 The stream T1 check runs liveness and all mutants. The corresponding T2 group
 dispatches include the T1 job on the same revision and run the deferred

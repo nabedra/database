@@ -387,6 +387,7 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assertEqual((code, summary["verdict"]), (0, "pass"))
         self.assertEqual(summary["tla"]["deferred_baselines"], ["TwoPhase.spare.cfg"])
         self.assertEqual(summary["tla"]["deferred_coverage"], ["Never"])
+        self.assertIsNone(run_check_errors(summary))
         self.assertNotIn("TwoPhase.spare.cfg", self.fake.ran)
         self.assertTrue(all(mutant["ok"] for mutant in summary["tla"]["mutants"]))
 
@@ -405,6 +406,7 @@ class CheckOrchestrationTests(unittest.TestCase):
         )
         self.assertEqual((code, summary["verdict"]), (0, "pass"))
         self.assertEqual(summary["tla"]["coverage_companion"], "fast")
+        self.assertIsNone(run_check_errors(summary))
         self.assertNotIn("-coverage", self.fake.args["TwoPhase.cfg"])
 
     def test_state_cap_and_budget_are_not_run_never_pass(self):
