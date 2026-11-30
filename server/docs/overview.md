@@ -1,4 +1,4 @@
-# Nabedra Database v0
+# Nabedra OLAP 0.3.0
 
 Nabedra Database stores tables as immutable Parquet snapshots in S3. The Rust server
 exposes HTTP or native HTTPS, and a synchronous Python ORM builds and sends
@@ -13,7 +13,7 @@ bucket/prefix; use the cluster deployment for multiple APIs/workers.
 
 ## Start here
 
-- [Hands-on v0 tutorial](../TUTORIAL.md): start the server, build a task tracker,
+- [Task tracker tutorial](../TUTORIAL.md): start the server, build a task tracker,
   query data and reopen it after a restart.
 - [Python ORM guide](../../orm/python/docs/reference.md): installation, connection, verified TLS,
   table operations, queries and errors.
@@ -30,64 +30,22 @@ bucket/prefix; use the cluster deployment for multiple APIs/workers.
 
 ## Run the server
 
-Run commands from the repository root. Installation requires Rust 1.94.1 or newer
-and Cargo. Python clients require Python 3.11+. You also need an existing S3
-bucket and an AWS identity allowed to read and conditionally write objects
-under your database prefix. The server does not create buckets.
+Follow the [getting-started guide](../README.md#get-started) to install the
+0.3.0 server and Python package. Use an existing bucket and a fresh prefix.
+Grant bucket-level `s3:ListBucket` plus object reads and conditional writes
+under the prefix. See [S3 permissions](reference.md#s3-permissions).
 
-Install the CLI and native server into an isolated environment:
-
-```sh
-python3.11 scripts/install_nabedra.py --prefix .nabedra
-.nabedra/bin/nabedra --version --json
-.nabedra/bin/nabedra database serve --mode fixed --storage s3://your-bucket/nabedra/ \
-  --region eu-west-1
-```
-
-The installer builds the locked release binary once. Starting an installed
-server invokes no Cargo. See the [CLI guide](cli-and-serverless.md) for
-configuration, protected token files, shared compute and gateway middleware.
-
-For direct native deployment, install the S3-enabled server from crates.io:
+Set up a fixed database once. Replace the storage URL and region with yours.
 
 ```sh
-cargo install nabedra-database --version 0.1.1 --locked
-nabedra-db --version
+nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
+  --region eu-west-1 --output nabedra-database.json --non-interactive
+nabedra database serve --config nabedra-database.json
 ```
 
-This installs the native server. Use the repository installer above for the
-Python CLI and ORM as well. To build the native server from this checkout:
-
-```sh
-CARGO_BUILD_JOBS=2 cargo build --locked --release --manifest-path server/Cargo.toml
-```
-
-Configure the server environment. Replace the profile, region and bucket with
-your own values, and supply a shared bearer token privately in `NABEDRA_TOKEN`:
-
-```sh
-export AWS_PROFILE='<configured-profile>'
-export AWS_REGION='<bucket-region>'
-export NABEDRA_S3_BUCKET='<existing-bucket>'
-export NABEDRA_S3_PREFIX='nabedra-v0/'
-: "${NABEDRA_TOKEN:?Set NABEDRA_TOKEN to your shared bearer token}"
-server/target/release/nabedra-db serve --host 127.0.0.1 --port 8000 \
-  --workers 4 --queue-size 64 --partition-size '64 MiB'
-```
-
-The AWS SDK also supports environment credentials and roles; omit `AWS_PROFILE`
-when using those. AWS credentials belong on the server. Clients need only its
-URL and bearer token. The server does not load `.env` or translate `BUCKET_NAME`
-to `NABEDRA_S3_BUCKET`.
-
-The command starts one API and one local worker with four shared compute
-threads. `--workers` controls compute threads, not partition count or OS process
-count. `--queue-size` supplies a legacy pending-request default; execution and
-resource JSON files provide explicit count, byte, retention, CPU and memory
-limits. See [server configuration](reference.md#configuration).
-
-In a second terminal, check readiness and send a direct HTTP request. Supply the
-same `NABEDRA_TOKEN` there:
+Keep the config and protected auth file. Set `NABEDRA_TOKEN` to the auth
+file's `data_token` in a second terminal. Check readiness and list the
+database's tables.
 
 ```sh
 curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
@@ -99,28 +57,24 @@ curl --fail-with-body --silent --show-error \
   http://127.0.0.1:8000/v1/operations
 ```
 
-An empty database returns `{"request_id":"<your UUID>","data":[]}`. The
-unauthenticated `/health/live` route checks process responsiveness;
-`/health/ready` checks a fresh catalog read. Readiness does not prove write access.
+An empty database returns `{"request_id":"<your UUID>","data":[]}`.
+`/health/live` checks process responsiveness. In a supervised deployment,
+`/health/ready` checks storage, the scheduler, and the coordinating worker
+when workers are ready. A controller with zero worker members can report
+ready for administration. See [readiness details](reference.md#health-requests-and-shutdown).
 
-For native HTTPS, add `--tls-cert /path/to/server-cert.pem` and
-`--tls-key /path/to/server-key.pem`. Bind a nonloopback address explicitly with
-`--host` when serving other machines. Clients must trust the certificate's CA
-and verify its hostname.
+Stop with Ctrl-C or SIGTERM. The server stops admitting work and attempts
+to drain. After every API and worker process from the previous run stops,
+start the same config with `--cold-start`. That fences the old run and opens
+committed data with a fresh queue. See the [CLI guide](cli-and-serverless.md#configure-and-run)
+for startup and recovery.
 
-Stop with Ctrl-C or SIGTERM to stop admission and drain admitted work. After
-that local worker exits, restart the same bucket/prefix with `--cold-start` to
-fence the old run and open committed data with a new empty request queue.
-Outstanding old requests are abandoned unless a durable mutation decision
-proves they committed. Catalog format 6 is the only format; a catalog of an
-older format is refused, not migrated.
-
-For separate API and worker processes, use `nabedra-db api --config PATH`
-and `nabedra-db worker --bootstrap PATH`. The API requires a supervisor
-startup exchange and explicit object-storage configuration. Follow the
-[cluster process guide](reference.md#cluster-process-acceptance) and
-[provider configuration](../../docs/testing/provisioning-adapters.md) for enrollment,
-heterogeneous workers, drain and optional autoscaling.
+For a native server with a worker in the same process, follow the
+[native setup](reference.md#build-and-start). For separate processes and
+managed workers, see the [cluster process guide](reference.md#cluster-process-acceptance)
+and [provider configuration](../../docs/testing/provisioning-adapters.md).
+Keep API and worker hosts synchronized with NTP within two seconds of one
+another.
 
 ## Use the Python ORM
 
@@ -128,7 +82,7 @@ Install the client from PyPI with Python 3.11+:
 
 ```sh
 python3.11 -m venv orm/python/.venv
-orm/python/.venv/bin/python -m pip install "nabedra[database]"
+orm/python/.venv/bin/python -m pip install 'nabedra[database]==0.3.0'
 ```
 
 With the server at `http://127.0.0.1:8000`, supply its bearer token privately in
@@ -139,7 +93,7 @@ table name on each run and retains the table:
 import uuid
 from nabedra import Database, col
 
-db = Database(url="http://127.0.0.1:8000", mode="oltp")
+db = Database(url="http://127.0.0.1:8000", mode="olap")
 users = db.create_table(
     "guide_users_" + uuid.uuid4().hex,
     {"id": str, "age": int, "active": bool},
@@ -156,8 +110,8 @@ assert rows == [{"id": "alice", "age": 24}]
 The Python distribution is `nabedra`; import it as `nabedra`. The `database`
 extra selects the dependency-free ORM. For development, install the checkout
 with `orm/python/.venv/bin/python -m pip install -e ./orm/python`.
-`Database(url=..., mode="oltp")` also accepts `mode="olap"`. The mode is a
-validated client workload preference; both modes currently use the same engine.
+The client's `mode` records a workload preference. The server at the URL
+determines which engine runs the query.
 Pass `token=...` explicitly or let the client read `NABEDRA_TOKEN`. Construction
 requires no network access; an operation without a token raises
 `AuthenticationError` locally.
@@ -167,13 +121,13 @@ private CA as described in the [ORM connection guide](../../orm/python/docs/refe
 
 ### Submit work and observe receipts
 
-Table and query methods wait for their terminal response. To release the
+Table and query methods wait for a result. The wait can fail after acceptance. To release the
 connection while work runs, submit an operation and retain its receipt:
 
 ```python
 receipt = db.submit("query.count", {
     "table_id": users.id,
-    "query": {"select": None, "filter": None, "order_by": None, "limit": None},
+    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None},
 })
 print(receipt.run_id, receipt.request_id)
 terminal = receipt.wait(timeout=30)
@@ -185,10 +139,11 @@ reconnected = db.receipt(receipt.run_id, receipt.request_id)
 ```
 
 The HTTP equivalents are `POST /v1/requests` with the same operation envelope
-and `GET /v1/requests/{run_id}/{request_id}`. HTTP 202 confirms queue replication,
-not mutation commit. Waiting or disconnecting does not cancel accepted work.
-Query results expire after configured retention; durable mutation decisions
-remain reconcilable. See [ORM receipts](../../orm/python/docs/reference.md#queue-receipts).
+and `GET /v1/requests/{run_id}/{request_id}`. HTTP 202 confirms queue acceptance
+and replication. For writes, a terminal success confirms publication.
+Accepted work can continue after a client stops waiting. Read results are
+kept for the configured retention window. Durable mutation decisions remain
+reconcilable with the original identity and storage access. See [ORM receipts](../../orm/python/docs/reference.md#queue-receipts).
 
 ## Supported behavior and limits
 
@@ -200,8 +155,10 @@ must contain all schema columns and no extras. Updates cannot change the key.
 The ORM supports table creation, discovery and drop; row insertion, atomic
 batch insertion, lookup, partial update, full-row upsert and deletion. Immutable
 query builders support scalar comparisons, Boolean composition, projection,
-one-column ordering, limit, collect, count and metadata-only explain. Reads
-observe a fresh committed snapshot per call. Ordering defaults to ascending
+one-column ordering, limit, collect, count and metadata-only explain. Use
+`group_by()` and `agg.*` for counts, sums, averages, minimums and maximums.
+See the [aggregates reference](../../orm/python/docs/reference.md#aggregates).
+For row queries, reads pin a committed snapshot at execution. Ordering defaults to ascending
 primary key and uses that order to break explicit sort ties. Count includes an
 explicit limit. Dropping and recreating a name creates a new identity; old
 handles remain stale. See the [ORM guide](../../orm/python/docs/reference.md) for full API behavior.
@@ -235,35 +192,33 @@ A singleton may exceed a smaller target but never the hard cap. An impossible
 file fails the whole mutation. Empty tables have `files: []`. A new size applies
 to new or rewritten ranges; unchanged files are not automatically repacked.
 
-Current publications use fenced catalog format 4. Legacy table layouts remain
-readable after the explicit catalog migration described above. Reads and no-ops
-do not rewrite legacy table data; an actual data change migrates that table to
-partitions. See [storage and worker details](reference.md#storage-behavior-and-limits).
-There is no SQL, joins, indexes, general transactions across calls, garbage
-collection or remote execution. Dropping a table retains historical files and
-orphan objects.
+OLAP opens fenced catalog format 6. It supports both Legacy and Partitioned
+table layouts. Changing the data in a Legacy table rewrites it as Partitioned.
+Older catalog roots are refused. Dropping tables and rewriting partitions
+leave objects in S3. See [storage behavior and limits](reference.md#storage-behavior-and-limits).
 
-Requests and responses are limited to 8 MiB each, including their JSON envelope.
-Batches and collected results are limited to 10,000 rows; tables are limited to
-100,000 rows and 64 MiB of decoded row payload. Byte limits may be reached first, and
-one partition must decode within a task's memory budget, which limits wide tables to fewer
-rows (see [storage behavior and limits](reference.md#storage-behavior-and-limits)).
-Partitions do not multiply these limits. Oversized results fail rather than
-truncate. There is no pagination or streaming.
+An encoded JSON request or response can be at most 8 MiB, including its
+envelope. A result has to fit in the receipt envelope on both routes.
+Oversized results return HTTP 413 `limit_exceeded`. A batch can insert at most
+10,000 rows. A collect can return at most 10,000 rows or groups. A table can
+hold at most 100,000 rows and 64 MiB of decoded payload. Each touched partition
+must fit a task's memory budget. A smaller projection and limit can reduce
+collect memory, and a selective filter reduces the number of matching rows.
+Direct OLAP connections support [row and snapshot streams](../../orm/python/docs/streaming.md).
+The API has no cursor pagination, SQL, joins or general transactions.
 
-The ORM never retries automatically. An uncertain write may have committed even
-if the caller saw a timeout or `UnknownOutcomeError`. Preserve its request UUID
-and exact operation body. Repeating that identity attaches to the same logical
-request; a different body conflicts. Reconcile through its receipt or durable
-mutation decision before issuing a new logical write. An immediate old read
-does not prove rollback. See
-[uncertain-write handling](../../orm/python/docs/reference.md#errors-and-uncertain-writes).
+HTTP 429 `overloaded` on submission is retryable and means the request was not
+applied. Reads that repeatedly fail to fetch a partition finish with a storage
+error. The ORM can retry ordinary reads when configured to do so. It sends
+each write once. If a write response is uncertain, preserve the request UUID
+and exact operation body. Reconcile the original write before issuing a new
+one. See [uncertain-write handling](../../orm/python/docs/reference.md#errors-and-uncertain-writes).
 
-Accepted requests live in replicated worker RAM. Individual API/worker failures
-can recover while another complete request copy survives. A one-worker `serve`
-deployment has only one copy. Stopping every worker abandons outstanding work;
-committed rows and mutation decisions remain durable. The queue is never replayed
-from object storage after a complete shutdown.
+Accepted work stays in worker RAM. Individual failures can recover while a
+complete request copy survives. After a full stop, the new run starts with an
+empty queue. A storage-backed mutation decision can still settle an old
+receipt. The server reports abandonment after it fences the old run and
+proves the request did not publish.
 
 ## Benchmarks and performance expectations
 
@@ -311,7 +266,7 @@ fixture targets and run the measurements sequentially with other load stopped:
 
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
-cargo build --locked --manifest-path server/Cargo.toml --no-default-features \
+cargo build --locked --manifest-path server/Cargo.toml --no-default-features --features olap \
   --bin nabedra-db --example resource_scheduler_benchmark
 mkdir -p artifacts
 server/target/debug/examples/resource_scheduler_benchmark --output artifacts/scheduler-pool-benchmark.json

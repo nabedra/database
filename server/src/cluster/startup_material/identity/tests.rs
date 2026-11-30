@@ -56,6 +56,8 @@ fn fixed_canonical_vectors() {
             bucket: "bucket",
             driver: "s3",
             endpoint_policy: "aws-s3-standard.v1",
+            endpoint_url: None,
+            force_path_style: None,
             namespace: "n/",
             region: "eu-west-1",
         },
@@ -179,8 +181,23 @@ fn worker_semantics_and_storage_normalization() {
         assert_ne!(storage, http(url, &ns, &token, None).unwrap());
     }
     assert_ne!(
-        s3("bucket", &ns, "eu-west-1").unwrap(),
-        s3("bucket", &ns, "eu-west-2").unwrap()
+        s3("bucket", &ns, "eu-west-1", None, false).unwrap(),
+        s3("bucket", &ns, "eu-west-2", None, false).unwrap()
+    );
+    let endpoint = Some("http://localhost:9000");
+    let other_endpoint = Some("http://localhost:9001");
+    let configured = s3("bucket", &ns, "eu-west-1", endpoint, true).unwrap();
+    assert_ne!(
+        configured,
+        s3("bucket", &ns, "eu-west-1", None, false).unwrap()
+    );
+    assert_ne!(
+        configured,
+        s3("bucket", &ns, "eu-west-1", endpoint, false).unwrap()
+    );
+    assert_ne!(
+        configured,
+        s3("bucket", &ns, "eu-west-1", other_endpoint, true).unwrap()
     );
     let original = template();
     let expected = worker(&original, &storage, None).unwrap();
@@ -418,7 +435,9 @@ fn concrete_function_vectors() {
         "18854f1cf7afd4788dc5d86442e2cb211f101309046be8a3807cf45de4bea582"
     );
     assert_eq!(
-        s3("bucket", &ns, "eu-west-1").unwrap().as_str(),
+        s3("bucket", &ns, "eu-west-1", None, false)
+            .unwrap()
+            .as_str(),
         "735390624a387e7a9f949790896120c609c8777eacc4848f9de24ce0c7b1ed14"
     );
     assert_eq!(

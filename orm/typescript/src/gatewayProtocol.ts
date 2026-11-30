@@ -115,7 +115,7 @@ export function operationPayload(name: unknown, value: unknown): asserts value i
   }
   if (Object.hasOwn(value, "query")) {
     const query = value.query
-    fields(query, ["select", "filter", "order_by", "limit"])
+    fields(query, ["select", "filter", "group_by", "aggregates", "order_by", "limit"])
     if (query.select !== null) {
       const columns = query.select
       requireProtocol(Array.isArray(columns) && columns.length > 0 && columns.length <= 128)
@@ -123,6 +123,23 @@ export function operationPayload(name: unknown, value: unknown): asserts value i
       requireProtocol(new Set(columns).size === columns.length)
     }
     if (query.filter !== null) predicate(query.filter, 1)
+    if (query.group_by !== null) {
+      const keys = query.group_by
+      requireProtocol(Array.isArray(keys) && keys.length > 0 && keys.length <= 16)
+      for (const key of keys) identifier(key)
+      requireProtocol(new Set(keys).size === keys.length)
+    }
+    if (query.aggregates !== null) {
+      const aggregates = query.aggregates
+      requireProtocol(Array.isArray(aggregates) && aggregates.length > 0 && aggregates.length <= 64)
+      for (const item of aggregates) {
+        fields(item, ["name", "fn", "column"])
+        identifier(item.name)
+        requireProtocol(["count", "sum", "avg", "min", "max"].includes(item.fn as string))
+        if (item.fn === "count") requireProtocol(item.column === null)
+        else identifier(item.column)
+      }
+    }
     if (query.order_by !== null) {
       const order = query.order_by
       fields(order, ["column", "desc"])

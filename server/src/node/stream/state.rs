@@ -911,6 +911,8 @@ mod tests {
                 Query {
                     select: None,
                     filter: None,
+                    group_by: None,
+                    aggregates: None,
                     order_by: None,
                     limit: None,
                 },

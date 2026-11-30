@@ -19,7 +19,7 @@ fn file() -> Value {
     json!({"kind":"legacy","payload":{"object":"tables/00000000-0000-0000-0000-000000000006/00000000-0000-0000-0000-000000000007.parquet","row_count":1}})
 }
 fn query() -> Value {
-    json!({"select":null,"filter":null,"order_by":null,"limit":null})
+    json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null})
 }
 fn result(j: &Value, result: Value) -> Value {
     let mut r = j.clone();

@@ -1,8 +1,7 @@
 //! Synchronous API routing observes accepted work without submitting it again.
 use super::{Result, route_failure, unknown};
 use crate::{
-    api::response::{EncodedResponse, encode_error},
-    node::http::invalid,
+    api::response::{EncodedResponse, encode_error, encode_synchronous_receipt},
     protocol,
     request_queue::{Receipt, RequestRecord, RequestState},
     storage::context::RequestContext,
@@ -157,14 +156,7 @@ async fn observe(
             return Ok(unobserved(id, mutation));
         }
         if receipt.state.terminal() {
-            return Ok(if let Some(error) = receipt.error {
-                encode_error(Some(id), error)
-            } else {
-                let body =
-                    serde_json::to_vec(&serde_json::json!({"request_id":id,"data":receipt.result}))
-                        .map_err(|_| invalid())?;
-                EncodedResponse { status: 200, body }
-            });
+            return Ok(encode_synchronous_receipt(receipt));
         }
         time::sleep_until((time::now() + poll_interval).min(completion_end)).await;
         poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
@@ -327,7 +319,9 @@ mod tests {
             run_id: script.accepted.run_id,
             request_id: script.accepted.request_id,
             state: RequestState::Succeeded,
-            result: Some(serde_json::json!({"original":17})),
+            result: Some(
+                serde_json::value::to_raw_value(&serde_json::json!({"original":17})).unwrap(),
+            ),
             error: None,
         }
     }
@@ -406,7 +400,10 @@ mod tests {
 
         assert_eq!(response.status, 200);
         let decoded: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(decoded["data"], original.result.unwrap());
+        assert_eq!(
+            decoded["data"],
+            serde_json::from_str::<serde_json::Value>(original.result.unwrap().get()).unwrap()
+        );
         assert_once(&script, &body, &context, 5);
         let calls = script.observations.lock().unwrap();
         for (call, elapsed_ms) in calls.iter().zip([0, 50, 150, 350, 750]) {
@@ -618,7 +615,10 @@ mod tests {
                 "a transient receipt error must recover the accepted result"
             );
             let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(value["data"], original.result.unwrap());
+            assert_eq!(
+                value["data"],
+                serde_json::from_str::<serde_json::Value>(original.result.unwrap().get()).unwrap()
+            );
             assert_eq!(value["request_id"], original.request_id.to_string());
             assert_eq!(
                 *script.submissions.lock().unwrap(),

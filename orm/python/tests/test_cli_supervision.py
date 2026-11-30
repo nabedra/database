@@ -11,12 +11,13 @@ import sys
 import tempfile
 import time
 import unittest
+from nabedra._binary import CLI_VERSION
 from nabedra._cli_config import example, protected_write, s3_storage
 
 FIXTURE = '''import json, os, re, signal, socket, struct, sys
 from pathlib import Path
 if sys.argv[1:] == ['--version']:
-    print('nabedra-db 0.1.1')
+    print('nabedra-db @VERSION@')
     sys.exit(0)
 if sys.argv[1] == 'worker':
     b=json.loads(Path(sys.argv[3]).read_text())
@@ -40,7 +41,7 @@ Path(os.environ['STATE']).with_suffix('.init').write_text(json.dumps(init))
 r={'version':1,'type':'prepared','cluster_id':'11111111-1111-4111-8111-111111111111','bound_url':'http://127.0.0.1:8000','authorize_url':None}
 send(r); receive(); del r['authorize_url']; r['type']='ready'; send(r)
 receive()
-'''
+'''.replace('@VERSION@', CLI_VERSION)
 
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX supervisor')

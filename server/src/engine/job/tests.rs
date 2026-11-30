@@ -66,7 +66,7 @@ async fn captured_reads_complete_input_and_validate_before_io() {
     j.task = Task::Collect {
         file: file(&j),
         query: serde_json::from_value(
-            serde_json::json!({"select":["v"],"filter":null,"order_by":{"column":"v","desc":true},"limit":0}),
+            serde_json::json!({"select":["id"],"filter":{"column":"v","op":"eq","value":true},"group_by":null,"aggregates":null,"order_by":{"column":"id","desc":true},"limit":2}),
         )
         .unwrap(),
     };
@@ -75,7 +75,7 @@ async fn captured_reads_complete_input_and_validate_before_io() {
     assert!(matches!(
         r.result,
         JobResult::Collect {
-            matched_rows: 3,
+            matched_rows: 2,
             source_rows: 3,
             ..
         }
@@ -85,8 +85,9 @@ async fn captured_reads_complete_input_and_validate_before_io() {
     };
     assert_eq!(
         rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(),
-        [1, 2, 3].map(crate::protocol::Scalar::Int64)
+        [3, 2].map(crate::protocol::Scalar::Int64)
     );
+    assert!(rows.iter().all(|row| row.len() == 1));
     lease.dispose().await.unwrap();
     let mut j = f.job.clone();
     let Task::Get {

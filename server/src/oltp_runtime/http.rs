@@ -342,7 +342,7 @@ async fn enqueue(
     bytes: Vec<u8>,
     staging: crate::scheduling::MemoryCharge,
 ) -> Dispatched {
-    let parsed = match protocol::parse_request(&bytes) {
+    let parsed = match protocol::parse_oltp_request(&bytes) {
         Ok(parsed) => parsed,
         Err(error) => return (state, scan_request_id(&bytes), Ok(Err(error))),
     };
@@ -830,6 +830,59 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn aggregate_queries_are_rejected_before_oltp_admission() {
+        let script = Arc::new(Script::new(
+            Ok(()),
+            ProtocolError::from(RequestError::Unreachable),
+        ));
+        let app = router_for(script.clone(), TOKEN.into(), DATABASE.into()).unwrap();
+        for (operation, groups, aggregates) in [
+            (
+                "query.collect",
+                serde_json::Value::Null,
+                serde_json::json!([
+                    {"name":"total", "fn":"count", "column":null}
+                ]),
+            ),
+            (
+                "query.count",
+                serde_json::json!(["id"]),
+                serde_json::Value::Null,
+            ),
+            (
+                "query.explain",
+                serde_json::json!(["id"]),
+                serde_json::json!([
+                    {"name":"total", "fn":"count", "column":null}
+                ]),
+            ),
+        ] {
+            let request_id = nabedra_rt::ids::uuid_v4();
+            let body = serde_json::json!({
+                "request_id": request_id,
+                "operation": operation,
+                "payload": {"table_id": nabedra_rt::ids::uuid_v4(), "query": {
+                    "select":null, "filter":null, "group_by":groups, "aggregates":aggregates,
+                    "order_by":null, "limit":null
+                }},
+            });
+            let (status, result) = send(app.clone(), body.to_string()).await;
+            assert_eq!(status, 400, "{result}");
+            assert_eq!(
+                result,
+                serde_json::json!({
+                    "request_id": request_id,
+                    "error": {
+                        "code":"validation_error", "outcome":"not_applied",
+                        "message":"aggregates are only supported by the OLAP engine"
+                    }
+                })
+            );
+        }
+        assert_eq!(script.submits.load(Ordering::SeqCst), 0);
     }
 
     /// PERF1 (BENCH2 limit 1; O03, D01): direct requests waiting on their

@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from nabedra import AuthenticationError, Database, DB, NabedraError, ValidationError
 from nabedra import cli
+from nabedra._binary import CLI_VERSION
 
 
 class DatabaseInterfaceTests(unittest.TestCase):
@@ -92,9 +93,9 @@ class PackageCommandTests(unittest.TestCase):
 
     def test_root_and_database_versions(self):
         for args in (['--version', '--json'], ['database', '--version', '--json']):
-            with patch('nabedra.cli.resolve_server_binary', return_value='/server'), patch('nabedra.cli.binary_version', return_value='0.1.0'), contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch('nabedra.cli.resolve_server_binary', return_value='/server'), patch('nabedra.cli.binary_version', return_value=CLI_VERSION), contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(cli.main(args), 0)
-                self.assertEqual(json.loads(output.getvalue())['cli'], '0.2.2')
+                self.assertEqual(json.loads(output.getvalue())['cli'], CLI_VERSION)
 
 
 if __name__ == '__main__':

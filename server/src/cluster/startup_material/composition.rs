@@ -194,7 +194,13 @@ impl HttpMaterial {
                 )
                 .await
                 .map_err(|_| StartupError::StorageUnavailable)?;
-                let storage = identity::s3(&options.bucket, &self.namespace, client.region())?;
+                let storage = identity::s3(
+                    &options.bucket,
+                    &self.namespace,
+                    client.region(),
+                    client.endpoint_override(),
+                    client.force_path_style(),
+                )?;
                 let worker = identity::worker(template, &storage, tls)?;
                 return Ok(ConnectedHttp {
                     client: crate::storage::RuntimeStore::S3(client),

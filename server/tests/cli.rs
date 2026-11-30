@@ -167,3 +167,98 @@ fn command_shape_typed_inputs_and_clap_controls() {
         assert_eq!(Cli::try_parse_from(args).unwrap_err().kind(), kind);
     }
 }
+
+#[cfg(feature = "s3")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_uses_aws_endpoint_settings_with_path_style() {
+    use nabedra_database_server::storage::{Namespace, ObjectStore, S3Store, WriteCondition};
+    use std::{process::Command, time::Duration};
+
+    // AWS environment and profile settings are varied only in isolated children.
+    if std::env::var_os("NABEDRA_TEST_S3_ENDPOINT_CHILD").is_some() {
+        let namespace = Namespace::new("fixture").unwrap();
+        let store = S3Store::connect_region("fixture-bucket", namespace, Some("us-east-1"))
+            .await
+            .unwrap();
+        let etag = tokio::time::timeout(
+            Duration::from_secs(3),
+            store.put(
+                "fixture/catalog.json",
+                b"fixture".to_vec(),
+                WriteCondition::Create,
+            ),
+        )
+        .await
+        .expect("S3 endpoint did not answer")
+        .expect("S3 conditional PUT did not reach the configured bucket");
+        assert_eq!(etag, "\"fixture-etag\"");
+        return;
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new().route(
+        "/fixture-bucket/fixture/catalog.json",
+        axum::routing::put(
+            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                assert_eq!(headers.get("if-none-match").unwrap(), "*");
+                assert_eq!(body.as_ref(), b"fixture");
+                ([(axum::http::header::ETAG, "\"fixture-etag\"")], "")
+            },
+        ),
+    );
+    let fixture = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let profile = std::env::temp_dir().join(format!("nabedra-s3-{}.ini", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &profile,
+        format!("[profile fixture]\nendpoint_url = {endpoint}\n"),
+    )
+    .unwrap();
+    for (name, overrides) in [
+        ("global", vec![("AWS_ENDPOINT_URL", endpoint.as_str())]),
+        (
+            "service",
+            vec![
+                ("AWS_ENDPOINT_URL", "http://localhost:1"),
+                ("AWS_ENDPOINT_URL_S3", endpoint.as_str()),
+            ],
+        ),
+        ("profile", vec![]),
+    ] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "s3_uses_aws_endpoint_settings_with_path_style",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("NABEDRA_TEST_S3_ENDPOINT_CHILD", "true")
+            .env("NABEDRA_S3_FORCE_PATH_STYLE", "true")
+            .env("AWS_ACCESS_KEY_ID", "fixture-key")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env(
+                "AWS_CONFIG_FILE",
+                if name == "profile" {
+                    profile.as_path()
+                } else {
+                    std::path::Path::new("/dev/null")
+                },
+            )
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .env("AWS_PROFILE", "fixture")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "localhost")
+            .envs(overrides)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::remove_file(profile).unwrap();
+    fixture.abort();
+}

@@ -298,6 +298,12 @@ impl PinnedScan {
 }
 
 fn normalize_query(table: &TableDescriptor, mut query: Query) -> Result<Query, ProtocolError> {
+    if query.is_aggregate() {
+        return Err(error(
+            ErrorCode::UnsupportedOperation,
+            "streams do not support aggregate queries",
+        ));
+    }
     query.validate(&table.schema)?;
     if query
         .order_by

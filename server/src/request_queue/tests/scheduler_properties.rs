@@ -27,7 +27,10 @@ fn verify(q: &RequestQueue, model: &BTreeMap<Uuid, RequestState>, time: u64) -> 
             format!("accepted request {request} lost its {state:?} receipt: {error:?}")
         })?;
         let valid_result = match state {
-            RequestState::Succeeded => receipt.result == Some(json!([])) && receipt.error.is_none(),
+            RequestState::Succeeded => {
+                serde_json::to_value(&receipt.result).unwrap() == json!([])
+                    && receipt.error.is_none()
+            }
             RequestState::Failed => {
                 receipt.result.is_none()
                     && receipt.error

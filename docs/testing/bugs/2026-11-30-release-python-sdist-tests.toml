@@ -1,0 +1,14 @@
+id = "RELEASE-python-sdist-tests"
+title = "The Python sdist ships checkout tests with missing fixtures"
+class = "other"
+module = "testing"
+guarantees = []
+scenarios = []
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "Build orm/python with python -m build and check the sdist file list for a tests directory."
+seed = "unknown"
+why_not_caught = "Twine validates package metadata and README rendering without checking which test files were packaged."
+invariant_added = "The setuptools manifest excludes checkout tests from the sdist."
+fix_commits = ["b26433bb7dc7d9193a91c072461f5125efe28ae3"]
+revert_patch_ok = true

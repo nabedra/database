@@ -71,7 +71,7 @@ async fn registered_results_roundtrip() {
         };
         if ["collect", "count"].contains(&kind) {
             let mut j = serde_json::to_value(&job).unwrap();
-            j["task"] = serde_json::json!({"kind":kind,"payload":{"file":j["task"]["payload"]["file"],"query":{"select":null,"filter":null,"order_by":null,"limit":null}}});
+            j["task"] = serde_json::json!({"kind":kind,"payload":{"file":j["task"]["payload"]["file"],"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});
             *job = serde_json::from_value(j).unwrap();
             let mut r = serde_json::to_value(&result).unwrap();
             r["result"] = serde_json::json!({"kind":kind,"payload":{"source_rows":1,"source_payload_bytes":32,"matched_rows":0}});

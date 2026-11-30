@@ -1,0 +1,15 @@
+# Full unsymmetrized temporal baseline. The GC leg covers reader and GC actions.
+id = "olap-olap-commit-live"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G01", "OLAP-G02", "OLAP-G03", "OLAP-G04", "OLAP-G05"]
+scenarios = ["T01", "T02", "T03", "T04", "T05", "T06"]
+tiers = ["T2"]
+companion_checks = ["olap-olap-commit-long"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap", "OlapCommit",
+           "--tier", "T2", "--baseline", "OlapCommit.live.cfg", "--budget-s", "18000", "--final-liveness",
+           "--defer-coverage", "ReaderPin", "--defer-coverage", "ReaderGet", "--defer-coverage", "GcDelete"]
+cwd = "."
+timeout_s = 18600
+needs = ["tlc"]
+result_parser = "tlc"

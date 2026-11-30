@@ -4,12 +4,12 @@ use super::{
     auth::{self, RequestIds, Route},
     http::{self, Result, cpu, invalid, unavailable},
     job::{self, FileInput, JobEnvelope, JobResult, RowMutation, Task},
-    payload_owner::{Command, PayloadLease, Reply},
+    payload_owner::{Command, OwnerError, PayloadLease, Reply},
     runtime::Worker,
 };
 use crate::{
     api::response::{self, EncodedResponse},
-    engine::ExecuteResult,
+    engine::{ExecuteResult, aggregate},
     protocol::{self, ErrorCode, Operation, Outcome, ProtocolError, Request, TableDescriptor},
     storage::{
         CatalogEntry, ClusterCatalog, Decision, HistoryBudget, HistoryLookup, KeyRange,
@@ -304,17 +304,20 @@ impl Peers<'_> {
         let Reply::Accepted(result) = lease
             .receive_checked_reply(reader, handoff, Box::new(expected))
             .await
-            .map_err(|_| unavailable())?
+            .map_err(|err| match err {
+                OwnerError::LimitExceeded => error(ErrorCode::LimitExceeded),
+                _ => unavailable(),
+            })?
         else {
             return Err(invalid());
         };
         *verified_settled = true;
-        if let JobResult::Error { code, .. } = result.result {
+        if let JobResult::Error { code, message } = result.result {
             lease
                 .command(Command::ClearReceived)
                 .await
                 .map_err(|_| unavailable())?;
-            return Err(error(code));
+            return Err(http::operation_error(code, message));
         }
         self.current().await?;
         Ok(*result)
@@ -349,9 +352,31 @@ impl Peers<'_> {
         self.current().await?;
         let root = self.worker.root().await?;
         let view = self.worker.remote_scheduler.view(&root)?;
+        let estimate = resources::task_bytes(&job)?;
+        let memory = if job.task.aggregate_query().is_some() {
+            // The bound assumes every row starts a distinct group. Admit up
+            // to a worker's task budget and check actual growth on the worker.
+            let max_budget = view
+                .nodes
+                .values()
+                .map(|node| {
+                    node.resources
+                        .unwrap_or_else(|| root.template.worker_resources())
+                        .task_memory_limit_bytes
+                })
+                .max()
+                .ok_or_else(unavailable)?;
+            if matches!(job.file(), Some(FileInput::Legacy { .. })) {
+                max_budget
+            } else {
+                estimate.min(max_budget)
+            }
+        } else {
+            estimate
+        };
         let grant = view
             .scheduler
-            .reserve_remote_memory(self.sequence, self.cap, resources::task_bytes(&job)?)
+            .reserve_remote_memory(self.sequence, self.cap, memory)
             .await?;
         let member = view
             .nodes
@@ -514,7 +539,12 @@ async fn execute_inner(
         };
         match replay {
             Some(HistoryLookup::Found(d)) => return Ok(terminal(d)),
-            Some(HistoryLookup::IdentityConflict) => return Err(error(ErrorCode::Conflict)),
+            Some(HistoryLookup::IdentityConflict) => {
+                return Err(http::operation_error(
+                    ErrorCode::Conflict,
+                    "request identity has a different body",
+                ));
+            }
             _ => {}
         }
         let commit = nabedra_rt::ids::uuid_v4();
@@ -648,7 +678,12 @@ async fn execute_inner(
             .map_err(|_| unavailable())?;
         match outcome {
             PublicationOutcome::Terminal(d) => return Ok(terminal(d)),
-            PublicationOutcome::IdentityConflict => return Err(error(ErrorCode::Conflict)),
+            PublicationOutcome::IdentityConflict => {
+                return Err(http::operation_error(
+                    ErrorCode::Conflict,
+                    "request identity has a different body",
+                ));
+            }
             PublicationOutcome::Unknown => {
                 return Err(ProtocolError::new(
                     ErrorCode::OutcomeUnknown,
@@ -678,7 +713,7 @@ fn resolve(root: &ClusterCatalog, id: Uuid) -> Result<(TableDescriptor, CatalogE
         .iter()
         .find(|(_, e)| e.id == id)
         .map(|(name, e)| (e.descriptor(name), e.clone()))
-        .ok_or_else(|| error(ErrorCode::NotFound))
+        .ok_or_else(|| http::operation_error(ErrorCode::NotFound, "table not found"))
 }
 fn inputs(entry: &CatalogEntry) -> Vec<FileInput> {
     match &entry.data {
@@ -726,7 +761,10 @@ async fn calculate(
         Operation::Create(p) => {
             protocol::validate_schema(&p.name, &p.schema, &p.key)?;
             if tables.contains_key(&p.name) {
-                return Err(error(ErrorCode::Conflict));
+                return Err(http::operation_error(
+                    ErrorCode::Conflict,
+                    "table name already exists",
+                ));
             }
             let table = TableDescriptor {
                 id: nabedra_rt::ids::uuid_v4(),
@@ -751,7 +789,7 @@ async fn calculate(
         Operation::Describe(p) => {
             let e = tables
                 .get(&p.name)
-                .ok_or_else(|| error(ErrorCode::NotFound))?;
+                .ok_or_else(|| http::operation_error(ErrorCode::NotFound, "table not found"))?;
             let value = ExecuteResult::Descriptor(e.descriptor(&p.name));
             Ok((tables, value))
         }
@@ -778,6 +816,12 @@ async fn calculate(
             };
             let (table, entry) = resolve(loaded.catalog(), id)?;
             op.validate_for_table(&table)?;
+            let retained_table = match &op {
+                Operation::Collect(p) if !p.query.is_aggregate() => {
+                    crate::engine::retained_collect_table(&table, &p.query)
+                }
+                _ => std::borrow::Cow::Borrowed(&table),
+            };
             let mut selected = inputs(&entry);
             if let Operation::Get(p) = &op
                 && matches!(entry.data, TableData::Partitioned { .. })
@@ -823,6 +867,7 @@ async fn calculate(
             let mut running = FuturesUnordered::new();
             let mut failure: Option<ProtocolError> = None;
             let mut ordered_rows = BTreeMap::new();
+            let mut ordered_groups = BTreeMap::new();
             let mut charges = Vec::new();
             let mut retained = 0u64;
             loop {
@@ -869,7 +914,7 @@ async fn calculate(
                             };
                             // Charge the rows this coordinator retains for the
                             // reduction, not every row the job scanned (OLAP-7).
-                            let charge_bytes = retained_charge(&table, &part)?;
+                            let charge_bytes = retained_charge(&retained_table, &part)?;
                             retained = retained
                                 .checked_add(charge_bytes)
                                 .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
@@ -898,6 +943,28 @@ async fn calculate(
                                 .command(Command::ClearReceived)
                                 .await
                                 .map_err(|_| unavailable())?;
+                            (source_rows, source_payload_bytes)
+                        }
+                        JobResult::Aggregate {
+                            source_rows,
+                            source_payload_bytes,
+                            ..
+                        } => {
+                            let Reply::Aggregate(part, charge) = child
+                                .command(Command::TakeAggregate)
+                                .await
+                                .map_err(|_| unavailable())?
+                            else {
+                                return Err(invalid());
+                            };
+                            retained = retained
+                                .checked_add(charge.bytes())
+                                .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
+                            if retained > peers.worker.cpu.resources().task_memory_limit_bytes {
+                                return Err(error(ErrorCode::LimitExceeded));
+                            }
+                            charges.push(charge);
+                            ordered_groups.insert(index, part);
                             (source_rows, source_payload_bytes)
                         }
                         _ => return Err(invalid()),
@@ -944,8 +1011,20 @@ async fn calculate(
                 .scheduler
                 .reserve_on(peers.sequence, peers.cap, local, budget)
                 .await?;
+            drop(retained_table);
             let work = move |_, _: &crate::worker_pool::WorkerRuntime| match op {
                 Operation::Get(_) => Ok(ExecuteResult::Row(rows.pop())),
+                Operation::Collect(p) if p.query.is_aggregate() => aggregate::reduce_collect(
+                    &table,
+                    &p.query,
+                    ordered_groups.into_values(),
+                    budget,
+                )
+                .map(ExecuteResult::AggregateRows),
+                Operation::Count(p) if p.query.is_aggregate() => {
+                    aggregate::reduce_count(&table, &p.query, ordered_groups.into_values(), budget)
+                        .map(ExecuteResult::Count)
+                }
                 Operation::Collect(p) => {
                     crate::engine::reduce_collect(&table, &p.query, &rows).map(ExecuteResult::Rows)
                 }
@@ -1135,10 +1214,17 @@ async fn calculate(
                 if let Some(last) = files.last_mut() {
                     last.range.upper = None;
                 }
-                if row_count > protocol::MAX_TABLE_ROWS as u64
-                    || payload > protocol::MAX_DECODED_PAYLOAD_BYTES as u64
-                {
-                    return Err(error(ErrorCode::LimitExceeded));
+                if row_count > protocol::MAX_TABLE_ROWS as u64 {
+                    return Err(http::operation_error(
+                        ErrorCode::LimitExceeded,
+                        format!("table exceeds {} rows", protocol::MAX_TABLE_ROWS),
+                    ));
+                }
+                if payload > protocol::MAX_DECODED_PAYLOAD_BYTES as u64 {
+                    return Err(http::operation_error(
+                        ErrorCode::LimitExceeded,
+                        "table exceeds 64 MiB of decoded data",
+                    ));
                 }
                 let entry = tables.get_mut(&table.name).ok_or_else(invalid)?;
                 entry.row_count = row_count;
@@ -1165,7 +1251,10 @@ fn plan(
             let key = serde_json::to_string(&crate::engine::row_key(table, row))
                 .map_err(|_| invalid())?;
             if !keys.insert(key) {
-                return Err(error(ErrorCode::Conflict));
+                return Err(http::operation_error(
+                    ErrorCode::Conflict,
+                    "duplicate primary key",
+                ));
             }
         }
     }

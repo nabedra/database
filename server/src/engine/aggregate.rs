@@ -1,0 +1,629 @@
+//! Partition-local aggregation and deterministic reduction in partition order.
+use crate::protocol::{
+    AggregateFn, ColumnType, ErrorCode, MAX_RESULT_ROWS, Outcome, ProtocolError, Query, Row,
+    Scalar, TableDescriptor,
+};
+use crate::query_semantics::{compare, matches_filter};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, btree_map::Entry},
+    io::{Read, Write},
+    mem::size_of,
+    sync::Arc,
+};
+
+/// Aggregate rows can contain nulls and retain the requested field order.
+#[derive(Debug)]
+pub struct AggregateRow {
+    columns: Arc<[String]>,
+    values: Vec<Option<Scalar>>,
+}
+
+impl Serialize for AggregateRow {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.columns.len()))?;
+        for (column, value) in self.columns.iter().zip(&self.values) {
+            map.serialize_entry(column, value)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GroupKey(Box<[GroupValue]>);
+
+// The internal format tags scalars so a streaming decoder can decode values
+// without buffering their raw JSON. Float bits retain the exact scan value.
+#[derive(Debug, Serialize, Deserialize)]
+struct GroupValue(#[serde(with = "WireScalar")] Scalar);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Scalar", rename_all = "snake_case")]
+enum WireScalar {
+    Utf8(String),
+    Int64(i64),
+    Float64(#[serde(with = "float_bits")] f64),
+    Bool(bool),
+}
+
+mod float_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(value: &f64, s: S) -> Result<S::Ok, S::Error> {
+        value.to_bits().serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        u64::deserialize(d).map(f64::from_bits)
+    }
+}
+
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .iter()
+            .zip(&other.0)
+            .map(|(left, right)| compare(&left.0, &right.0))
+            .find(|order| !order.is_eq())
+            .unwrap_or_else(|| self.0.len().cmp(&other.0.len()))
+    }
+}
+
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for GroupKey {}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    rows: u64,
+    partials: Box<[Partial]>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Partial {
+    Count,
+    Int(i128),
+    // Store the bits so even an intermediate infinity survives the worker hop.
+    Float(u64),
+    Min(Option<GroupValue>),
+    Max(Option<GroupValue>),
+}
+
+impl Partial {
+    fn step(
+        &mut self,
+        value: Option<&Scalar>,
+        bytes: &mut u64,
+        memory_limit: u64,
+    ) -> Result<(), ProtocolError> {
+        match (self, value) {
+            (Self::Count, None) => {}
+            (Self::Int(sum), Some(Scalar::Int64(value))) => *sum += i128::from(*value),
+            (Self::Float(sum), Some(Scalar::Float64(value))) => {
+                *sum = (f64::from_bits(*sum) + value).to_bits();
+            }
+            (Self::Min(current), Some(value)) => {
+                update_extreme(current, value, Ordering::Less, bytes, memory_limit)?
+            }
+            (Self::Max(current), Some(value)) => {
+                update_extreme(current, value, Ordering::Greater, bytes, memory_limit)?
+            }
+            _ => return Err(invalid_partial()),
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) -> Result<(), ProtocolError> {
+        match (self, other) {
+            (Self::Count, Self::Count) => {}
+            (Self::Int(sum), Self::Int(value)) => *sum += value,
+            (Self::Float(sum), Self::Float(value)) => {
+                *sum = (f64::from_bits(*sum) + f64::from_bits(value)).to_bits();
+            }
+            (Self::Min(current), Self::Min(Some(value))) => {
+                if current
+                    .as_ref()
+                    .is_none_or(|old| compare(&value.0, &old.0).is_lt())
+                {
+                    *current = Some(value);
+                }
+            }
+            (Self::Max(current), Self::Max(Some(value))) => {
+                if current
+                    .as_ref()
+                    .is_none_or(|old| compare(&value.0, &old.0).is_gt())
+                {
+                    *current = Some(value);
+                }
+            }
+            (Self::Min(_), Self::Min(None)) | (Self::Max(_), Self::Max(None)) => {}
+            _ => return Err(invalid_partial()),
+        }
+        Ok(())
+    }
+
+    fn finish(self, function: AggregateFn, rows: u64) -> Result<Option<Scalar>, ProtocolError> {
+        let value = match (self, function) {
+            (Self::Count, AggregateFn::Count) => Some(Scalar::Int64(rows as i64)),
+            (Self::Int(sum), AggregateFn::Sum) => Some(Scalar::Int64(
+                i64::try_from(sum).map_err(|_| limit("sum exceeds int64"))?,
+            )),
+            (Self::Float(bits), AggregateFn::Sum) => Some(finite(f64::from_bits(bits))?),
+            (Self::Int(sum), AggregateFn::Avg) if rows != 0 => {
+                Some(Scalar::Float64(integer_average(sum, rows)))
+            }
+            (Self::Float(bits), AggregateFn::Avg) if rows != 0 => {
+                Some(finite(f64::from_bits(bits) / rows as f64)?)
+            }
+            (Self::Int(_) | Self::Float(_), AggregateFn::Avg) => None,
+            (Self::Min(value), AggregateFn::Min) | (Self::Max(value), AggregateFn::Max) => {
+                value.map(|value| value.0)
+            }
+            _ => return Err(invalid_partial()),
+        };
+        Ok(value)
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::Min(Some(value)) | Self::Max(Some(value)) => scalar_heap_bytes(&value.0),
+            _ => 0,
+        }
+    }
+}
+
+fn update_extreme(
+    current: &mut Option<GroupValue>,
+    value: &Scalar,
+    direction: Ordering,
+    bytes: &mut u64,
+    memory_limit: u64,
+) -> Result<(), ProtocolError> {
+    if current
+        .as_ref()
+        .is_none_or(|old| compare(value, &old.0) == direction)
+    {
+        let new_bytes = scalar_heap_bytes(value);
+        check_memory(*bytes + new_bytes, memory_limit)?;
+        let old_bytes = current.as_ref().map_or(0, |old| scalar_heap_bytes(&old.0));
+        *current = Some(GroupValue(value.clone()));
+        *bytes = *bytes + new_bytes - old_bytes;
+    }
+    Ok(())
+}
+
+fn integer_average(sum: i128, rows: u64) -> f64 {
+    if sum == 0 {
+        return 0.0;
+    }
+    // Round the exact rational once. Casting the sum to f64 before division
+    // can lose precision. The i64 input and table row limit bound all shifts.
+    let numerator = sum.unsigned_abs();
+    let denominator = u128::from(rows);
+    let mut exponent = denominator.leading_zeros() as i32 - numerator.leading_zeros() as i32;
+    let below_power = if exponent >= 0 {
+        numerator < (denominator << exponent)
+    } else {
+        (numerator << -exponent) < denominator
+    };
+    if below_power {
+        exponent -= 1;
+    }
+    let shift = 52 - exponent;
+    let (numerator, denominator) = if shift >= 0 {
+        (numerator << shift, denominator)
+    } else {
+        (numerator, denominator << -shift)
+    };
+    let quotient = numerator / denominator;
+    let twice_remainder = 2 * (numerator % denominator);
+    let rounded = quotient
+        + u128::from(
+            twice_remainder > denominator || (twice_remainder == denominator && quotient % 2 != 0),
+        );
+    let magnitude = rounded as f64 * 2.0_f64.powi(-shift);
+    if sum < 0 { -magnitude } else { magnitude }
+}
+
+fn finite(value: f64) -> Result<Scalar, ProtocolError> {
+    if !value.is_finite() {
+        return Err(limit("aggregate exceeds finite float64"));
+    }
+    Ok(Scalar::Float64(value))
+}
+
+// Allow for BTreeMap nodes, including partially occupied nodes and allocator overhead.
+const GROUP_NODE_BYTES: u64 = 256;
+
+fn scalar_heap_bytes(value: &Scalar) -> u64 {
+    match value {
+        Scalar::Utf8(text) => text.len() as u64,
+        _ => 0,
+    }
+}
+
+pub(crate) fn group_fixed_bytes(query: &Query) -> u64 {
+    GROUP_NODE_BYTES
+        + (query.group_by.as_ref().map_or(0, Vec::len) * size_of::<GroupValue>()) as u64
+        + (query.aggregates.as_ref().map_or(0, Vec::len) * size_of::<Partial>()) as u64
+}
+
+fn group_bytes(key: &GroupKey, group: &Group, fixed: u64) -> u64 {
+    fixed
+        + key
+            .0
+            .iter()
+            .map(|value| scalar_heap_bytes(&value.0))
+            .sum::<u64>()
+        + partials_heap_bytes(group)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Groups {
+    entries: BTreeMap<GroupKey, Group>,
+    bytes: u64,
+}
+
+impl Groups {
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// One sorted group per line. JSON newlines within values are escaped.
+    pub(crate) fn encode(&self, mut writer: impl Write) -> serde_json::Result<()> {
+        for entry in &self.entries {
+            serde_json::to_writer(&mut writer, &entry)?;
+            writer.write_all(b"\n").map_err(serde_json::Error::io)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(
+        reader: impl Read,
+        table: &TableDescriptor,
+        query: &Query,
+        source_rows: u64,
+        group_count: usize,
+        memory_limit: u64,
+    ) -> Result<Self, ProtocolError> {
+        let specs = query.aggregates.as_ref().ok_or_else(invalid_partial)?;
+        let mut groups = Self::default();
+        let mut rows = 0;
+        let mut seen = 0;
+        let fixed = group_fixed_bytes(query);
+        let records =
+            serde_json::Deserializer::from_reader(reader).into_iter::<(GroupKey, Group)>();
+        for record in records {
+            seen += 1;
+            if seen > group_count {
+                return Err(invalid_partial());
+            }
+            let (mut key, group) = record.map_err(|_| invalid_partial())?;
+            let columns = query.group_by.as_deref().unwrap_or_default();
+            if key.0.len() != columns.len()
+                || group.partials.len() != specs.len()
+                || group.rows == 0
+                || group.rows > source_rows - rows
+            {
+                return Err(invalid_partial());
+            }
+            rows += group.rows;
+            for (value, column) in key.0.iter_mut().zip(columns) {
+                crate::protocol::validate_scalar(&value.0, table.schema[column])
+                    .map_err(|_| invalid_partial())?;
+                normalize_key(&mut value.0);
+            }
+            for (partial, spec) in group.partials.iter().zip(specs) {
+                let ty = spec.column.as_ref().map(|column| table.schema[column]);
+                let valid = match (partial, spec.function, ty) {
+                    (Partial::Count, AggregateFn::Count, None) => true,
+                    (
+                        Partial::Int(sum),
+                        AggregateFn::Sum | AggregateFn::Avg,
+                        Some(ColumnType::Int64),
+                    ) => {
+                        let n = i128::from(group.rows);
+                        (n * i128::from(i64::MIN)..=n * i128::from(i64::MAX)).contains(sum)
+                    }
+                    (
+                        Partial::Float(bits),
+                        AggregateFn::Sum | AggregateFn::Avg,
+                        Some(ColumnType::Float64),
+                    ) => !f64::from_bits(*bits).is_nan(),
+                    (Partial::Min(Some(value)), AggregateFn::Min, Some(ty))
+                    | (Partial::Max(Some(value)), AggregateFn::Max, Some(ty)) => {
+                        crate::protocol::validate_scalar(&value.0, ty).is_ok()
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(invalid_partial());
+                }
+            }
+            if groups
+                .entries
+                .last_key_value()
+                .is_some_and(|(last, _)| last >= &key)
+            {
+                return Err(invalid_partial());
+            }
+            groups.bytes += group_bytes(&key, &group, fixed);
+            check_memory(groups.bytes, memory_limit)?;
+            groups.entries.insert(key, group);
+        }
+        if seen != group_count {
+            return Err(invalid_partial());
+        }
+        Ok(groups)
+    }
+}
+
+fn normalize_key(value: &mut Scalar) {
+    if matches!(value, Scalar::Float64(v) if *v == 0.0) {
+        *value = Scalar::Float64(0.0);
+    }
+}
+
+fn new_group(table: &TableDescriptor, query: &Query) -> Group {
+    let partials = query
+        .aggregates
+        .as_ref()
+        .expect("aggregate query")
+        .iter()
+        .map(|spec| match spec.function {
+            AggregateFn::Count => Partial::Count,
+            AggregateFn::Sum | AggregateFn::Avg => {
+                match table.schema[spec.column.as_ref().expect("aggregate column")] {
+                    ColumnType::Int64 => Partial::Int(0),
+                    ColumnType::Float64 => Partial::Float(0.0_f64.to_bits()),
+                    _ => unreachable!("validated numeric aggregate"),
+                }
+            }
+            AggregateFn::Min => Partial::Min(None),
+            AggregateFn::Max => Partial::Max(None),
+        })
+        .collect();
+    Group { rows: 0, partials }
+}
+
+/// Apply the filter, then fold the partition in scan order.
+pub(crate) fn fold(
+    table: &TableDescriptor,
+    query: &Query,
+    rows: Vec<Row>,
+    memory_limit: u64,
+) -> Result<Groups, ProtocolError> {
+    let specs = query.aggregates.as_ref().expect("aggregate query");
+    let columns = query.group_by.as_deref().unwrap_or_default();
+    let mut groups = Groups::default();
+    let fixed = group_fixed_bytes(query);
+    for row in rows.into_iter().filter(|row| matches_filter(query, row)) {
+        let key_heap = columns
+            .iter()
+            .map(|column| scalar_heap_bytes(&row[column]))
+            .sum::<u64>();
+        check_memory(groups.bytes + key_heap, memory_limit)?;
+        let key = GroupKey(
+            columns
+                .iter()
+                .map(|column| {
+                    let mut value = row[column].clone();
+                    normalize_key(&mut value);
+                    GroupValue(value)
+                })
+                .collect(),
+        );
+        let group = match groups.entries.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                groups.bytes += fixed + key_heap;
+                check_memory(groups.bytes, memory_limit)?;
+                entry.insert(new_group(table, query))
+            }
+        };
+        group.rows += 1;
+        for (partial, spec) in group.partials.iter_mut().zip(specs) {
+            partial.step(
+                spec.column.as_ref().map(|column| &row[column]),
+                &mut groups.bytes,
+                memory_limit,
+            )?;
+        }
+    }
+    Ok(groups)
+}
+
+fn partials_heap_bytes(group: &Group) -> u64 {
+    group.partials.iter().map(Partial::heap_bytes).sum()
+}
+
+fn merge(
+    table: &TableDescriptor,
+    query: &Query,
+    parts: impl IntoIterator<Item = Groups>,
+    memory_limit: u64,
+) -> Result<Groups, ProtocolError> {
+    let mut merged = Groups::default();
+    let fixed = group_fixed_bytes(query);
+    for part in parts {
+        merged.bytes += part.bytes;
+        check_memory(merged.bytes, memory_limit)?;
+        for (key, incoming) in part.entries {
+            let incoming_bytes = group_bytes(&key, &incoming, fixed);
+            match merged.entries.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(incoming);
+                }
+                Entry::Occupied(mut entry) => {
+                    let current = entry.get_mut();
+                    let prior = partials_heap_bytes(current);
+                    current.rows += incoming.rows;
+                    for (partial, other) in current.partials.iter_mut().zip(incoming.partials) {
+                        partial.merge(other)?;
+                    }
+                    merged.bytes =
+                        merged.bytes - incoming_bytes - prior + partials_heap_bytes(current);
+                }
+            }
+        }
+    }
+    if merged.entries.is_empty() && query.group_by.is_none() {
+        let key = GroupKey(Box::new([]));
+        let group = new_group(table, query);
+        merged.bytes = group_bytes(&key, &group, fixed);
+        check_memory(merged.bytes, memory_limit)?;
+        merged.entries.insert(key, group);
+    }
+    Ok(merged)
+}
+
+fn finalize(
+    query: &Query,
+    group: Group,
+) -> Result<impl Iterator<Item = Result<Option<Scalar>, ProtocolError>> + '_, ProtocolError> {
+    let specs = query.aggregates.as_ref().ok_or_else(invalid_partial)?;
+    Ok(group
+        .partials
+        .into_iter()
+        .zip(specs)
+        .map(move |(partial, spec)| partial.finish(spec.function, group.rows)))
+}
+
+pub(crate) fn reduce_collect(
+    table: &TableDescriptor,
+    query: &Query,
+    parts: impl IntoIterator<Item = Groups>,
+    memory_limit: u64,
+) -> Result<Vec<AggregateRow>, ProtocolError> {
+    let groups = merge(table, query, parts, memory_limit)?;
+    let len = super::query::limited_len(groups.len(), query.limit);
+    let columns: Arc<[String]> = query
+        .group_by
+        .iter()
+        .flatten()
+        .cloned()
+        .chain(
+            query
+                .aggregates
+                .iter()
+                .flatten()
+                .map(|spec| spec.name.clone()),
+        )
+        .collect();
+    let materialized = if len > MAX_RESULT_ROWS || len == 0 {
+        0
+    } else if query.order_by.is_some() {
+        groups.len()
+    } else {
+        len
+    };
+    let row_bytes =
+        (size_of::<AggregateRow>() + columns.len() * size_of::<Option<Scalar>>()) as u64;
+    // Field values move out of partials. Bound the row vectors as well as the group table.
+    check_memory(groups.bytes + materialized as u64 * row_bytes, memory_limit)?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(materialized)
+        .map_err(|_| limit("aggregate result allocation limit"))?;
+    for (index, (key, group)) in groups.entries.into_iter().enumerate() {
+        if index >= materialized {
+            for value in finalize(query, group)? {
+                value?;
+            }
+            continue;
+        }
+        let mut values = Vec::with_capacity(columns.len());
+        values.extend(key.0.into_iter().map(|value| Some(value.0)));
+        for value in finalize(query, group)? {
+            values.push(value?);
+        }
+        rows.push(AggregateRow {
+            columns: columns.clone(),
+            values,
+        });
+    }
+    if len > MAX_RESULT_ROWS {
+        return Err(limit("result exceeds 10000 rows"));
+    }
+    if let Some(order) = &query.order_by {
+        let column = columns
+            .iter()
+            .position(|col| col == &order.column)
+            .expect("validated sort column");
+        let keys = query.group_by.as_ref().map_or(0, Vec::len);
+        rows.sort_unstable_by(|a, b| {
+            let ordering = match (&a.values[column], &b.values[column]) {
+                (Some(a), Some(b)) if order.desc => compare(b, a),
+                (Some(a), Some(b)) => compare(a, b),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            ordering.then_with(|| {
+                a.values[..keys]
+                    .iter()
+                    .zip(&b.values[..keys])
+                    .map(|(a, b)| compare(a.as_ref().unwrap(), b.as_ref().unwrap()))
+                    .find(|order| !order.is_eq())
+                    .unwrap_or(Ordering::Equal)
+            })
+        });
+    }
+    rows.truncate(len);
+    super::query::check_body_budget(&rows)?;
+    Ok(rows)
+}
+
+pub(crate) fn reduce_count(
+    table: &TableDescriptor,
+    query: &Query,
+    parts: impl IntoIterator<Item = Groups>,
+    memory_limit: u64,
+) -> Result<u64, ProtocolError> {
+    let groups = merge(table, query, parts, memory_limit)?;
+    let len = super::query::limited_len(groups.len(), query.limit);
+    for group in groups.entries.into_values() {
+        for value in finalize(query, group)? {
+            value?;
+        }
+    }
+    Ok(len as u64)
+}
+
+fn check_memory(bytes: u64, maximum: u64) -> Result<(), ProtocolError> {
+    if bytes > maximum {
+        return Err(limit("aggregate groups exceed task memory limit"));
+    }
+    Ok(())
+}
+
+fn limit(message: &str) -> ProtocolError {
+    ProtocolError::new(ErrorCode::LimitExceeded, message, Outcome::NotApplied)
+}
+
+fn invalid_partial() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::InternalError,
+        "invalid aggregate partial",
+        Outcome::NotApplied,
+    )
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,14 @@
+id = "REVIEW-auth-token-grammar"
+title = "The supervised auth file accepted printable tokens that the clients cannot send as bearer tokens"
+class = "other"
+module = "olap"
+guarantees = []
+scenarios = []
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/cluster/startup_material/files/tests.rs strict_auth_token_and_redaction"
+seed = "unknown"
+why_not_caught = "The server checked length and printable ASCII only; the client grammar lived in the ORMs."
+invariant_added = "Auth file tokens match the client bearer grammar [A-Za-z0-9._~+/-]+=* within 43..4096 characters."
+fix_commits = ["cd40170cf27bea5e77a31348399916b26511e449"]
+revert_patch_ok = true

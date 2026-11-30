@@ -85,6 +85,16 @@ Coverage counts the states each action generated, over the completed
 baselines, so a terminal stuttering step counts and a liveness baseline with
 exhausted fault budgets causes no gap.
 
+The OLAP commit T1 check runs normal and window safety and all mutants.
+The stream T1 check runs liveness and all mutants. The corresponding T2 group
+dispatches include the T1 job on the same revision and run the deferred
+baselines in parallel jobs. Use `olap-olap-commit-long` for the commit group
+and `olap-stream-olap-stream-long` for the stream group. The commit group's
+GC job requires positive coverage of both reader actions and `GcDelete`.
+The stream group's T1 job checks coverage of all 14 actions, so the T2 safety
+job can run without profiling those same actions a second time. The workflow
+succeeds only when every required job passes.
+
 `tla_trace.py check` lints each trace, then runs `<Name>Trace.tla` once per
 trace with `TRACE_PATH` set. TLC integers have 32 bits, so TLC reads a copy
 of the trace without `t` and `seed`, where an integer in `msg` that does not

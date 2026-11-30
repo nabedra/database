@@ -309,7 +309,7 @@ impl Spec {
             table_id: table,
             query: serde_json::from_value(json!({
                 "select": null, "filter": filter,
-                "order_by": if self.range.is_some() { json!({"column": "id", "desc": false}) } else { Value::Null },
+                "group_by": null, "aggregates": null, "order_by": if self.range.is_some() { json!({"column": "id", "desc": false}) } else { Value::Null },
                 "limit": self.limit,
             }))
             .unwrap(),

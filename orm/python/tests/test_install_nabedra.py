@@ -8,6 +8,8 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
+from nabedra._binary import CLI_VERSION
+
 SPEC = importlib.util.spec_from_file_location('install_nabedra', Path(__file__).resolve().parents[3] / 'scripts' / 'install_nabedra.py')
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
@@ -17,7 +19,7 @@ class InstallerTests(unittest.TestCase):
     def test_build_once_locked_local_install_and_copy(self):
         with tempfile.TemporaryDirectory() as temporary:
             prefix = Path(temporary) / 'install'
-            with patch.object(installer.shutil, 'which', return_value='/tool'), patch.object(installer.venv.EnvBuilder, 'create') as create, patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout='nabedra-db 0.1.1 olap')) as run, patch.object(installer.shutil, 'copy2') as copy, contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(installer.shutil, 'which', return_value='/tool'), patch.object(installer.venv.EnvBuilder, 'create') as create, patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout='nabedra-db ' + CLI_VERSION + ' olap')) as run, patch.object(installer.shutil, 'copy2') as copy, contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(installer.main(['--prefix', str(prefix)]), 0)
                 calls = [call.args[0] for call in run.call_args_list]
                 cargo = [call for call in calls if call[0] == 'cargo']
@@ -35,7 +37,7 @@ class InstallerTests(unittest.TestCase):
         for target in ('/tmp/shared-nabedra-target', 'relative-target'):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
                 prefix = Path(temporary) / 'install'
-                with patch.dict(os.environ, {'CARGO_TARGET_DIR': target}), patch.object(installer.shutil, 'which', return_value='/tool'), patch.object(installer.venv.EnvBuilder, 'create'), patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout='nabedra-db 0.1.1 olap')), patch.object(installer.shutil, 'copy2') as copy, contextlib.redirect_stdout(io.StringIO()):
+                with patch.dict(os.environ, {'CARGO_TARGET_DIR': target}), patch.object(installer.shutil, 'which', return_value='/tool'), patch.object(installer.venv.EnvBuilder, 'create'), patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout='nabedra-db ' + CLI_VERSION + ' olap')), patch.object(installer.shutil, 'copy2') as copy, contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(installer.main(['--prefix', str(prefix)]), 0)
                     expected = Path(target)
                     if not expected.is_absolute():
@@ -49,11 +51,11 @@ class InstallerTests(unittest.TestCase):
                 args = ['--prefix', str(prefix), '--engine', 'oltp']
                 if with_s3:
                     args.append('--with-s3')
-                with patch.object(installer.shutil, 'which', return_value='/tool'), patch.object(installer.venv.EnvBuilder, 'create'), patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout='nabedra-db 0.1.1 oltp')) as run, patch.object(installer.shutil, 'copy2'), contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(installer.shutil, 'which', return_value='/tool'), patch.object(installer.venv.EnvBuilder, 'create'), patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout='nabedra-db ' + CLI_VERSION + ' oltp')) as run, patch.object(installer.shutil, 'copy2'), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(installer.main(args), 0)
                     self.assertEqual(run.call_args_list[0].args[0][-1], 'oltp-backup-s3' if with_s3 else 'oltp')
         with tempfile.TemporaryDirectory() as temporary:
-            with patch.object(installer.shutil, 'which', return_value='/tool'), patch.object(installer.venv.EnvBuilder, 'create') as create, patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout='nabedra-db 0.1.1 olap')), contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(installer.shutil, 'which', return_value='/tool'), patch.object(installer.venv.EnvBuilder, 'create') as create, patch.object(installer.subprocess, 'run', return_value=SimpleNamespace(stdout='nabedra-db ' + CLI_VERSION + ' olap')), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(installer.main(['--prefix', str(Path(temporary) / 'install'), '--engine', 'oltp']), 1)
                 create.assert_not_called()
 

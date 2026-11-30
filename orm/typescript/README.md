@@ -8,13 +8,16 @@ newer.
 
 To install from this checkout, run `npm ci` and `npm pack` in this directory,
 then install the resulting tarball in your application. Set
-`NABEDRA_TOKEN` to the server's data token before you connect.
+`NABEDRA_TOKEN` to the server's data token before you connect. The examples
+create new tables and keep them in the database.
 
 ```typescript
+import { randomUUID } from "node:crypto"
 import { Database, col } from "nabedra"
 
 const db = new Database({ url: "http://127.0.0.1:8000" })
-const users = await db.createTable("users", { id: String, age: BigInt }, "id")
+const suffix = randomUUID().replaceAll("-", "")
+const users = await db.createTable(`users_${suffix}`, { id: String, age: BigInt }, "id")
 await users.insertMany([{ id: "alice", age: 24n }, { id: "bob", age: 17n }])
 const adults = await users.where(col("age").ge(18n)).select("id", "age").collect()
 ```
@@ -32,8 +35,101 @@ in seconds.
 
 The client never retries a write. When it can't authenticate or validate a
 write's response, it throws `UnknownOutcomeError`, which carries the request
-identity so you can find out what happened. To track accepted work yourself,
-use `submit` and `receipt` with the run and request ID.
+identity so you can find out what happened. Reads never throw
+`UnknownOutcomeError`: a read whose response is lost, or that the server could
+not finish (HTTP 503 with code `outcome_unknown`), throws `TransportError`. A
+read changes nothing, so you can retry it. With `readRetries` (0 to 10, default
+0) the client sends table discovery, `get`, `collect`, `count` and `explain`
+again after `TransportError`, `OverloadedError` or `StorageError`, each time
+as a new request with a new ID and after a random backoff. All attempts share
+one deadline, `timeout` seconds after the first one starts; then the last
+error is thrown. It never resends a write. `submit`, `receipt` and
+`RequestReceipt.poll`/`wait` make their own exchanges without these retries,
+and streams keep their own retries of the same stream request. A
+`not_applied` outcome on a failed receipt poll describes that observation
+only. Poll or wait again with the same run and request ID to learn what
+happened to the original operation. `RequestReceipt.wait` starts polls within
+its timeout budget and uses the remaining time as a socket timeout. A
+response that keeps arriving can finish later. To track accepted work, use
+`submit` and save both IDs for later calls to `receipt`. HTTP 429 on submission is retryable and means
+the operation was not applied.
+
+## Aggregates
+
+On an OLAP server, aggregates compute dashboard numbers without collecting the
+rows. They run on the OLAP engine only; an OLTP server rejects them with
+`ValidationError`.
+
+```typescript
+import { agg, col } from "nabedra"
+
+const orders = await db.createTable(`orders_${suffix}`,
+  { id: String, country: String, status: String, amount: Number, quantity: BigInt }, "id")
+await orders.insertMany([
+  { id: "a", country: "ES", status: "paid", amount: 25, quantity: 2n },
+  { id: "b", country: "ES", status: "paid", amount: 15, quantity: 1n },
+])
+const topMarkets = await orders
+  .where(col("amount").gt(0))
+  .groupBy("country", "status")
+  .aggregate({ revenue: agg.sum("amount"), orders: agg.count(), avgAmount: agg.avg("amount") })
+  .orderBy("revenue", true)
+  .limit(20)
+  .collect()
+// [{ country: "ES", status: "paid", revenue: 40, orders: 2n, avgAmount: 20 }]
+
+const [totals] = await orders.aggregate({ orders: agg.count(), units: agg.sum("quantity") }).collect()
+```
+
+Each key of the object you pass to `aggregate` names one output column. The
+`agg` functions build immutable `agg.Aggregate` values and make no requests:
+
+| Function | Column types | Result type | No matching rows, without `groupBy` |
+| --- | --- | --- | --- |
+| `agg.count()` | none | `bigint` | `0n` |
+| `agg.sum(column)` | `BigInt`, `Number` | the column's type | `0n` or `0` |
+| `agg.avg(column)` | `BigInt`, `Number` | `number` | `null` |
+| `agg.min(column)` | `BigInt`, `Number`, `String` | the column's type | `null` |
+| `agg.max(column)` | `BigInt`, `Number`, `String` | the column's type | `null` |
+
+A `bigint` sum is exact. If a group's sum leaves the signed 64-bit range, the
+query fails with `LimitExceededError` ("sum exceeds int64"). A float sum or
+average that overflows fails the same way. `Boolean` columns can be group
+columns but cannot be aggregated.
+
+`groupBy(...columns)` takes 1 to 16 unique columns of any type, and
+`aggregate({...})` takes 1 to 64 named aggregates. `Table` has both as
+shortcuts. The builders can come in any order, and a repeated call replaces the
+previous setting. With a typed table, the compiler checks the columns and their
+types, and `collect()` returns rows typed with the group columns, then the
+aggregates.
+
+- `where` filters rows before grouping. `limit` and `orderBy` apply to groups.
+  `orderBy` takes a group column or an aggregate name.
+- Without `groupBy`, the result is one row before applying `limit`, even when no row matches.
+  That row is the only place a value can be `null`: `avg`, `min` and `max` of no
+  rows. The row types say so. `AggregateRow` is the untyped row type.
+- Without `orderBy`, groups come in ascending order of the group columns. With
+  `orderBy`, ties break by that same ascending order, also for descending
+  order. Strings compare by Unicode code point. `-0` and `0` are one group,
+  returned as `0`.
+- `count()` returns the number of groups after `limit`, and `explain()` shows
+  the aggregate step. An aggregate query cannot be streamed; use `collect()`.
+- The collect limits apply to the groups: at most 10,000 within an 8 MiB
+  response, or the query fails with `LimitExceededError`. Add a smaller
+  `limit`.
+
+The client throws `ValidationError` with code `validation_error` before
+sending an invalid query. `groupBy` and `aggregate` check columns and types.
+When you call `collect`, `count` or `explain`, the client checks that grouping
+has aggregates, `select` is absent, output names are unique, and `orderBy`
+names a group column or an aggregate. The
+[Python reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
+describes the same rules in full. Joins, `HAVING`, expressions inside
+aggregates, distinct counts and time bucketing are not available; for a per-day
+chart, store the day in its own column and group by it.
+
+## Streaming
 
 Queries can also stream their results in batches:
 
@@ -91,7 +187,12 @@ await main()
 
 `nabedra/deployment` has the growth and drain adapters, and the Docker, EC2
 and EKS adapters. The `nabedra database` CLI runs an installed `nabedra-db`
-binary, which must be a compatible version.
+binary with the same major and minor version. For a new fixed database,
+run `nabedra database init --mode fixed --storage s3://... --region ...` once.
+Keep the config and auth files and start with
+`nabedra database serve --config nabedra-database.json`. See the
+[CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
+for restarts and tokens.
 
 ### EC2 client settings
 

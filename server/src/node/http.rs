@@ -9,7 +9,7 @@ use crate::{
         state::Control,
     },
     network::connector,
-    protocol::{ErrorCode, Outcome, ProtocolError},
+    protocol::{ErrorCode, ErrorResponse, Outcome, ProtocolError},
     storage::{RuntimeStore, Storage},
     worker_pool::WorkerPool,
 };
@@ -30,7 +30,22 @@ use uuid::Uuid;
 
 pub(crate) type Result<T> = std::result::Result<T, ProtocolError>;
 pub(crate) fn failure(code: ErrorCode) -> ProtocolError {
-    ProtocolError::new(code, "cluster exchange failed", Outcome::NotApplied)
+    operation_error(code, "cluster exchange failed")
+}
+pub(crate) fn operation_error(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(code, message, Outcome::NotApplied)
+}
+/// Decode an error from a locally dispatched, authenticated operation reply.
+pub(super) fn decode_operation_error(
+    request_id: Uuid,
+    status: u16,
+    body: &[u8],
+) -> Result<ProtocolError> {
+    let response: ErrorResponse = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if response.request_id != Some(request_id) || response.error.status_code() != status {
+        return Err(invalid());
+    }
+    Ok(response.error)
 }
 pub(crate) fn unavailable() -> ProtocolError {
     failure(ErrorCode::StorageUnavailable)

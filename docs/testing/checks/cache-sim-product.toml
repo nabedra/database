@@ -20,11 +20,17 @@ tree() {
         -e "$edges" "$@" | sed "s|($server|(<server>|g"
 }
 
+# Cargo's local package labels include the workspace version. Compare their
+# names, paths and edges while keeping the resolved versions of registry crates.
+product_tree() {
+    tree "$@" | sed -E 's/(nabedra-[a-z0-9-]+) v[^ ]+( \(<server>(\/[^)]*)?\))/\1\2/g'
+}
+
 for feature in default olap oltp oltp-backup-s3 cache cache,test-hooks; do
     args=()
     if [[ $feature != default ]]; then args=(--no-default-features --features "$feature"); fi
-    tree "$scratch/base/server" normal "${args[@]}" > "$scratch/base.txt"
-    tree "$PWD" normal "${args[@]}" > "$scratch/head.txt"
+    product_tree "$scratch/base/server" normal "${args[@]}" > "$scratch/base.txt"
+    product_tree "$PWD" normal "${args[@]}" > "$scratch/head.txt"
     diff -u "$scratch/base.txt" "$scratch/head.txt"
     tree "$PWD" normal,features "${args[@]}" > "$scratch/features.txt"
     if grep -E 'nabedra-(rt|database) feature "sim|nabedra-sim ' "$scratch/features.txt"; then

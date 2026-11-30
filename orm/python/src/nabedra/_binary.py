@@ -7,13 +7,29 @@ import subprocess
 import sys
 import tempfile
 
-CLI_VERSION = '0.2.2'
+CLI_VERSION = '0.3.0'
 CONFIG_VERSION = 2
 PROTOCOL_VERSION = 1
 BINARY_FAILURE = (
     'Cannot launch compatible nabedra-db. Set NABEDRA_SERVER_BINARY to an '
     'executable file path or put nabedra-db on PATH.'
 )
+_NUMBER = rb'(?:0|[1-9][0-9]*)'
+
+
+def compatible_version(banner, client_version=CLI_VERSION):
+    """Return the server version from a --version banner, or None if incompatible.
+
+    A compatible nabedra-db has the client's major.minor, any patch, and an
+    optional -rc.N suffix: client 0.3.0 accepts 0.3.7 and 0.3.0-rc.1.
+    """
+    major_minor = re.fullmatch(r'([0-9]+\.[0-9]+)\.[0-9]+(?:-rc\.[0-9]+)?', client_version)
+    if major_minor is None:
+        raise ValueError('Client version must be MAJOR.MINOR.PATCH[-rc.N]')
+    pattern = (rb'nabedra-db (' + re.escape(major_minor[1].encode('ascii')) + rb'\.' + _NUMBER
+               + rb'(?:-rc\.' + _NUMBER + rb')?)(?: (?:olap|oltp))?\s*')
+    match = re.fullmatch(pattern, banner)
+    return match[1].decode('ascii') if match else None
 
 
 def binary_version(path):
@@ -24,9 +40,9 @@ def binary_version(path):
                                     stdout=output, stderr=subprocess.DEVNULL, timeout=5)
             output.seek(0)
             data = output.read(257)
-        match = re.fullmatch(rb'nabedra-db (0\.1\.\d+)(?: (?:olap|oltp))?\s*', data)
-        if result.returncode == 0 and match:
-            return match[1].decode('ascii')
+        version = compatible_version(data)
+        if result.returncode == 0 and version is not None:
+            return version
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     raise RuntimeError(BINARY_FAILURE) from None

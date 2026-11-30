@@ -16,6 +16,9 @@ from .errors import LimitExceededError, ValidationError
 Scalar: TypeAlias = str | int | float | bool
 Key: TypeAlias = str | int
 Row: TypeAlias = dict[str, Scalar]
+# A row of an aggregate query. avg, min and max are None only in the one row of
+# a query without group_by whose filter matched no rows.
+AggregateRow: TypeAlias = dict[str, Scalar | None]
 Schema: TypeAlias = dict[str, type]
 
 INT64_MIN = -(2**63)

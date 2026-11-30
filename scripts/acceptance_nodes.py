@@ -276,11 +276,24 @@ def run(binary):
             status, value = call(api_door.url, "table.get", {"table_id": table, "key": 17}, auth["data_token"])
             assert status == 200 and value["data"] == rows[17], value
             query = {"table_id": table, "query": {"select": None, "filter": None,
-                                                  "order_by": None, "limit": None}}
+                                                  "group_by": None, "aggregates": None, "order_by": None, "limit": None}}
             status, value = call(api_door.url, "query.collect", query, auth["data_token"])
             assert status == 200 and value["data"] == rows, value
             status, value = call(api_door.url, "query.count", query, auth["data_token"])
             assert status == 200 and value["data"] == len(rows), value
+            # A partition worker detects an existing primary key. A stale
+            # table ID is detected by the coordinator. Both must preserve
+            # their own diagnostics through queued settlement and public HTTP.
+            status, value = call(api_door.url, "table.insert", {
+                "table_id": table, "row": rows[17]}, auth["data_token"])
+            assert (status, value["error"]) == (409, {
+                "code": "conflict", "message": "primary key already exists",
+                "outcome": "not_applied"}), value
+            status, value = call(api_door.url, "table.get", {
+                "table_id": str(uuid.uuid4()), "key": 17}, auth["data_token"])
+            assert (status, value["error"]) == (404, {
+                "code": "not_found", "message": "table not found",
+                "outcome": "not_applied"}), value
             # Two accepted mutations capture the same table. The fenced queue
             # owner runs both concurrently; their CAS loser must recompute
             # instead of dropping the winning rows.
@@ -335,7 +348,7 @@ def run(binary):
             assert replay == expected, (replay, expected)
             ordered = {"table_id": table, "query": {
                 "select": ["id"], "filter": {"op": "ge", "column": "id", "value": 110},
-                "order_by": {"column": "id", "desc": True}, "limit": 7}}
+                "group_by": None, "aggregates": None, "order_by": {"column": "id", "desc": True}, "limit": 7}}
             status, value = call(api_door.url, "query.collect", ordered, auth["data_token"])
             assert status == 200 and value["data"] == [{"id": n} for n in range(122, 115, -1)], value
             rows.append(lost_payload["row"])

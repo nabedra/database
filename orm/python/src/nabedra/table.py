@@ -8,12 +8,13 @@ from types import MappingProxyType
 from typing import Literal
 from uuid import UUID
 
+from .agg import Aggregate
 from .client import _Transport
 from .errors import LimitExceededError, ProtocolError, ValidationError
 from .expr import Expr
 from .query import Query
 from .validation import (
-    Key, Row, Scalar, Schema, schema_from_wire, validate_format,
+    AggregateRow, Key, Row, Scalar, Schema, schema_from_wire, validate_format,
     validate_identifier, validate_key, validate_row, validate_schema,
 )
 
@@ -124,11 +125,19 @@ class Table:
         checked = validate_key(key, self._schema, self.key)
         return self._transport.request('table.delete', {'table_id': self.id, 'key': checked}, decode=_bool_result)
 
-    def query(self) -> Query:
+    def query(self) -> Query[Row]:
         return Query(self)
 
-    def where(self, expr: Expr | None = None, **filters: Scalar) -> Query:
+    def where(self, expr: Expr | None = None, **filters: Scalar) -> Query[Row]:
         return self.query().where(expr, **filters)
+
+    def group_by(self, *columns: str) -> Query[Row]:
+        """Start an OLAP aggregate query; see Query.group_by."""
+        return self.query().group_by(*columns)
+
+    def aggregate(self, /, **aggregates: Aggregate) -> Query[AggregateRow]:
+        """Start an OLAP aggregate query; see Query.aggregate."""
+        return self.query().aggregate(**aggregates)
 
     def drop(self) -> None:
         return self._transport.request('table.drop', {'table_id': self.id}, decode=_null_result)

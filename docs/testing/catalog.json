@@ -1,4 +1,4 @@
-{"schema":"nabedra.catalog/1","count":3516,"tests":[
+{"schema":"nabedra.catalog/1","count":3520,"tests":[
 {"file":"orm/python/tests/events/test_client.py","hash":"202d453fc9458842","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_ack_uses_exact_offset_and_rejects_foreign_delivery_before_request","lang":"python"},
 {"file":"orm/python/tests/events/test_client.py","hash":"1c426c67dd348a60","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_claim_reuses_uuid_after_missing_response","lang":"python"},
 {"file":"orm/python/tests/events/test_client.py","hash":"b8d2b5c0d984c70e","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_error_metadata_and_duplicate_fields","lang":"python"},
@@ -358,6 +358,7 @@
 {"file":"scripts/test_server_process.py","hash":"e1e3ba028c844bed","id":"scripts/test_server_process.py::ProcessGuard::test_r04_unconfirmed_child_exit_cannot_authorize_a_replacement","lang":"python"},
 {"file":"scripts/test_server_process.py","hash":"fec2ce19ab9221a6","id":"scripts/test_server_process.py::ProcessGuard::test_uncooperative_server_is_killed_reaped_and_reported_as_failure","lang":"python"},
 {"file":"scripts/testing/ci/test_plan_checks.py","hash":"bab8a0208bb80512","id":"scripts/testing/ci/test_plan_checks.py::CheckMatrixTests::test_deduplicates_ids_and_preserves_requirements","lang":"python"},
+{"file":"scripts/testing/ci/test_plan_checks.py","hash":"a570099e112facfd","id":"scripts/testing/ci/test_plan_checks.py::CheckMatrixTests::test_expands_required_companions_into_parallel_jobs","lang":"python"},
 {"file":"scripts/testing/ci/test_plan_checks.py","hash":"b45da71d6a255bae","id":"scripts/testing/ci/test_plan_checks.py::CheckMatrixTests::test_rejects_unregistered_ids_and_invalid_manifests","lang":"python"},
 {"file":"scripts/testing/ci/test_plan_fuzz.py","hash":"1969398df0c59f34","id":"scripts/testing/ci/test_plan_fuzz.py::FuzzMatrixTests::test_absent_fuzz_workspace_is_not_run","lang":"python"},
 {"file":"scripts/testing/ci/test_plan_fuzz.py","hash":"10136e734cbfe942","id":"scripts/testing/ci/test_plan_fuzz.py::FuzzMatrixTests::test_target_features_keep_incompatible_engines_separate","lang":"python"},
@@ -976,6 +977,8 @@
 {"file":"scripts/testing/test_tla_check.py","hash":"8a86b3995a02579c","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_kill_without_docker_is_still_not_run","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"8e724cbf38b987ba","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_killed_at_the_budget_is_not_run","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"6b675c6760346ddf","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_liveness_under_a_constraint_or_symmetry_fails","lang":"python"},
+{"file":"scripts/testing/test_tla_check.py","hash":"a89b3530a4e55f25","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_long_baseline_can_use_coverage_from_a_required_companion","lang":"python"},
+{"file":"scripts/testing/test_tla_check.py","hash":"33c0fba6fabc6f57","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_long_baseline_still_requires_its_action_coverage","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"d5d96478e31b92c7","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_message_without_its_end_before_the_success_is_error","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"21662b066afbbd8a","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_missing_spec_is_error","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"4f1a92cecf076630","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_mutant_failing_on_another_property_fails","lang":"python"},
@@ -994,6 +997,7 @@
 {"file":"scripts/testing/test_tla_check.py","hash":"6fb661f74275f920","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_property_without_mutant_fails","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"38c3dd404af5c727","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_selftest_model_constants","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"8f07eb61252e975e","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_settings_list_what_a_reviewer_has_to_read","lang":"python"},
+{"file":"scripts/testing/test_tla_check.py","hash":"a2ab27751e9296bf","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_short_leg_records_deferred_baseline_and_coverage","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"81335e1177a5cb9e","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_simulation_output_is_not_an_exhaustive_run","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"c46a62a3fdbf1132","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_simulation_that_ran_into_the_budget_is_not_run","lang":"python"},
 {"file":"scripts/testing/test_tla_check.py","hash":"164b3ebf40755d63","id":"scripts/testing/test_tla_check.py::CheckOrchestrationTests::test_state_cap_and_budget_are_not_run_never_pass","lang":"python"},

@@ -29,6 +29,13 @@ export interface DatabaseOptions {
   caFile?: string | null
   database?: string | null
   apiUrl?: string | null
+  /**
+   * Send table discovery, get, collect, count and explain again, as new requests, after TransportError,
+   * OverloadedError or StorageError, up to this many times (0 to 10, default 0), with jittered backoff. All
+   * attempts share one deadline, `timeout` seconds after the first one starts. Writes, submit, receipt polls and
+   * streams are never retried by this option.
+   */
+  readRetries?: number
 }
 
 export interface SubmitOptions {
@@ -141,11 +148,11 @@ export class Database {
     connection: Omit<DatabaseOptions, "url" | "token"> = {}) {
     const options = urlOrOptions !== null && typeof urlOrOptions === "object"
       ? urlOrOptions : { ...connection, url: urlOrOptions, token: suppliedToken }
-    const { url, token, mode = "oltp", timeout, caFile, database, apiUrl } = options
+    const { url, token, mode = "oltp", timeout, caFile, database, apiUrl, readRetries } = options
     if (mode !== "olap" && mode !== "oltp") throw new ValidationError("Mode must be olap or oltp")
     if (apiUrl != null && url != null) throw new ValidationError("Supply url only once")
     this.#transport = new Transport(apiUrl ?? url, token ?? process.env.NABEDRA_TOKEN, {
-      timeout, caFile, database,
+      timeout, caFile, database, readRetries,
     })
     this.#mode = mode
   }

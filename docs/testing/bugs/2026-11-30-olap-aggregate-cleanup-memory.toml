@@ -1,0 +1,14 @@
+id = "REVIEW-olap-aggregate-cleanup-memory"
+title = "Distributed OLAP aggregate cleanup can wait for memory owned by the same reduction"
+class = "resource-release-order"
+module = "scheduler"
+guarantees = ["OLAP-G07", "SCHED-G03"]
+scenarios = ["M02", "M03", "F03"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/node/payload_owner/local_tests.rs captured_aggregate_transfers_groups_with_their_memory_charge"
+seed = "unknown"
+why_not_caught = "The payload roundtrip previously transferred only a small group table with enough free memory for another full task reservation."
+invariant_added = "After the coordinator takes a charged group table, the child disposes its payload owner and the next stream initializes even when earlier partials leave too little free memory for a full task reservation."
+fix_commits = ["67c536c08029eeab59d5021f3cf7d52669ccb800"]
+revert_patch_ok = true

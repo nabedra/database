@@ -1,0 +1,14 @@
+id = "REL-E2E-11"
+title = "A collect result fit the operation response but exceeded the receipt limit"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G05", "OLAP-G08"]
+scenarios = ["U02", "Q06"]
+found_by = "acceptance"
+found_date = "2026-11-30"
+lowest_regression = "server/tests/queued_api.rs q06_collect_must_fit_the_same_receipt_budget_on_both_routes"
+seed = "unknown"
+why_not_caught = "Response boundary checks counted the synchronous envelope alone and used small results for receipt lookup."
+invariant_added = "An exact 8 MiB receipt is deliverable. A collect result that would overflow the receipt yields a correlated 413 limit_exceeded from either public route."
+fix_commits = ["a5fb3aed3d366cd930b5763116031f5da0340781"]
+revert_patch_ok = true

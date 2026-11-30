@@ -424,3 +424,48 @@ fn sl04_q02_context_bytes_and_stable_scope_count_share_global_queue_budget() {
     );
     assert_eq!(q.charged_bytes(), before);
 }
+
+#[test]
+fn aggregate_collect_reserves_by_groups_and_output_columns() {
+    let reservation = |query: serde_json::Value| {
+        let body = serde_json::json!({
+            "request_id": id(7), "operation": "query.collect",
+            "payload": {"table_id": id(8), "query": query},
+        });
+        let request = protocol::parse_request(&serde_json::to_vec(&body).unwrap()).unwrap();
+        initial_read_reservation(&request.operation).unwrap()
+    };
+    let aggregates = serde_json::json!([
+        {"name": "n", "fn": "count", "column": null},
+        {"name": "total", "fn": "sum", "column": "amount"},
+    ]);
+    let query = |group_by: serde_json::Value, limit: serde_json::Value| {
+        serde_json::json!({
+            "select": null, "filter": null, "group_by": group_by,
+            "aggregates": aggregates, "order_by": null, "limit": limit,
+        })
+    };
+    // A global aggregate is one row, even without a limit.
+    assert_eq!(
+        reservation(query(serde_json::Value::Null, serde_json::Value::Null)),
+        MIN_VARIABLE_RESULT_BYTES
+    );
+    // Groups x (keys + aggregates) x cell estimate, not the unprojected width.
+    assert_eq!(
+        reservation(query(serde_json::json!(["country"]), serde_json::json!(1000))),
+        1000 * 3 * ESTIMATED_CELL_BYTES as usize
+    );
+    // An unlimited grouped query has an unknown group count, like an unlimited collect.
+    assert_eq!(
+        reservation(query(serde_json::json!(["country"]), serde_json::Value::Null)),
+        protocol::MAX_BODY_BYTES
+    );
+    // Plain collects keep their estimate.
+    assert_eq!(
+        reservation(serde_json::json!({
+            "select": null, "filter": null, "group_by": null, "aggregates": null,
+            "order_by": null, "limit": 1000,
+        })),
+        1000 * UNPROJECTED_COLUMNS as usize * ESTIMATED_CELL_BYTES as usize
+    );
+}

@@ -129,6 +129,8 @@ macro_rules! string_enum_deserialize {
 string_enum_deserialize!(ColumnType, "utf8" => Utf8, "int64" => Int64,
     "float64" => Float64, "bool" => Bool);
 string_enum_deserialize!(TableFormat, "parquet" => Parquet);
+string_enum_deserialize!(AggregateFn, "count" => Count, "sum" => Sum, "avg" => Avg,
+    "min" => Min, "max" => Max);
 string_enum_deserialize!(ComparisonOp, "eq" => Eq, "ne" => Ne, "gt" => Gt,
     "ge" => Ge, "lt" => Lt, "le" => Le);
 
@@ -329,12 +331,21 @@ struct RawRequest {
 }
 impl<'de> Deserialize<'de> for Request {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        decode_request(deserialize_object(d)?).map_err(serde::de::Error::custom)
+        decode_request(deserialize_object(d)?, false).map_err(serde::de::Error::custom)
     }
 }
 /// Authoritative byte entry point preserves unsupported_operation classification
 /// and enforces body size. Direct Serde deserialization has only Serde errors.
 pub fn parse_request(bytes: &[u8]) -> Result<Request, ProtocolError> {
+    decode_request(parse_raw_request(bytes)?, false)
+}
+
+/// Reject OLAP-only query fields at OLTP ingress before general query validation.
+pub fn parse_oltp_request(bytes: &[u8]) -> Result<Request, ProtocolError> {
+    decode_request(parse_raw_request(bytes)?, true)
+}
+
+fn parse_raw_request(bytes: &[u8]) -> Result<RawRequest, ProtocolError> {
     if bytes.len() > MAX_BODY_BYTES {
         return Err(limit("request body exceeds 8 MiB"));
     }
@@ -344,14 +355,18 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, ProtocolError> {
     deserializer
         .end()
         .map_err(|_| invalid("trailing request content"))?;
-    decode_request(raw)
+    Ok(raw)
 }
 fn payload<T: DeserializeOwned>(raw: &RawValue) -> Result<T, ProtocolError> {
     deserialize_object(&mut serde_json::Deserializer::from_str(raw.get()))
         .map_err(|_| invalid("malformed operation payload"))
 }
-fn decode_request(raw: RawRequest) -> Result<Request, ProtocolError> {
+fn decode_request(raw: RawRequest, oltp: bool) -> Result<Request, ProtocolError> {
     let operation = decode_operation(&raw.operation, &raw.payload)?;
+    if oltp && let Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) = &operation
+    {
+        p.query.validate_oltp()?;
+    }
     operation.validate()?;
     Ok(Request {
         request_id: raw.request_id,
@@ -559,11 +574,33 @@ pub struct Query {
     pub select: Option<Vec<String>>,
     #[serde(deserialize_with = "required_nullable")]
     pub filter: Option<Predicate>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub group_by: Option<Vec<String>>,
+    #[serde(deserialize_with = "required_nullable_aggregates")]
+    pub aggregates: Option<Vec<Aggregate>>,
     #[serde(deserialize_with = "required_nullable_object")]
     pub order_by: Option<OrderBy>,
     /// Integer wire limits above u64::MAX saturate internally.
     #[serde(deserialize_with = "required_nullable_limit")]
     pub limit: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Aggregate {
+    pub name: String,
+    #[serde(rename = "fn")]
+    pub function: AggregateFn,
+    #[serde(deserialize_with = "required_nullable")]
+    pub column: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregateFn {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -683,19 +720,81 @@ pub fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     }
     d.deserialize_map(ObjectVisitor(std::marker::PhantomData))
 }
+struct Object<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        deserialize_object(d).map(Self)
+    }
+}
 fn required_nullable_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
-    struct Object<T>(T);
-    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            deserialize_object(d).map(Self)
-        }
-    }
     Option::<Object<T>>::deserialize(d).map(|v| v.map(|o| o.0))
 }
+fn required_nullable_aggregates<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<Aggregate>>, D::Error> {
+    Option::<Vec<Object<Aggregate>>>::deserialize(d)
+        .map(|items| items.map(|items| items.into_iter().map(|item| item.0).collect()))
+}
 impl Query {
+    /// Whether either aggregate field is populated, including invalid combinations.
+    pub fn is_aggregate(&self) -> bool {
+        self.group_by.is_some() || self.aggregates.is_some()
+    }
+
+    /// Check the OLTP engine restriction on aggregate fields before other validation.
+    pub fn validate_oltp(&self) -> Result<(), ProtocolError> {
+        if self.is_aggregate() {
+            return Err(invalid("aggregates are only supported by the OLAP engine"));
+        }
+        Ok(())
+    }
+
     pub fn validate_structure(&self) -> Result<(), ProtocolError> {
+        if self.is_aggregate() {
+            let aggregates = self
+                .aggregates
+                .as_deref()
+                .ok_or_else(|| invalid("group_by requires aggregates"))?;
+            if !(1..=64).contains(&aggregates.len()) {
+                return Err(invalid("aggregates must contain 1 to 64 entries"));
+            }
+            if self.select.is_some() {
+                return Err(invalid("select must be null with aggregates"));
+            }
+            let mut outputs = BTreeSet::new();
+            if let Some(keys) = &self.group_by {
+                if !(1..=16).contains(&keys.len()) {
+                    return Err(invalid("group_by must contain 1 to 16 columns"));
+                }
+                for key in keys {
+                    validate_identifier(key)?;
+                    if !outputs.insert(key) {
+                        return Err(invalid("group_by columns must be unique"));
+                    }
+                }
+            }
+            for aggregate in aggregates {
+                validate_identifier(&aggregate.name)?;
+                if !outputs.insert(&aggregate.name) {
+                    return Err(invalid("aggregate output names must be unique"));
+                }
+                match (aggregate.function, &aggregate.column) {
+                    (AggregateFn::Count, None) => {}
+                    (AggregateFn::Count, Some(_)) => {
+                        return Err(invalid("count requires a null column"));
+                    }
+                    (_, Some(column)) => validate_identifier(column)?,
+                    (_, None) => return Err(invalid("aggregate requires a column")),
+                }
+            }
+            if let Some(order) = &self.order_by
+                && !outputs.contains(&order.column)
+            {
+                return Err(invalid("order_by must name an aggregate output column"));
+            }
+        }
         if let Some(columns) = &self.select {
             if columns.is_empty() {
                 return Err(invalid("select must be nonempty"));
@@ -718,12 +817,40 @@ impl Query {
     }
     pub fn validate(&self, schema: &Schema) -> Result<(), ProtocolError> {
         self.validate_structure()?;
+        self.validate_query_columns(schema)
+    }
+
+    fn validate_query_columns(&self, schema: &Schema) -> Result<(), ProtocolError> {
+        if let Some(keys) = &self.group_by {
+            for key in keys {
+                column_type(schema, key)?;
+            }
+        }
+        if let Some(aggregates) = &self.aggregates {
+            for aggregate in aggregates {
+                let Some(column) = &aggregate.column else {
+                    continue;
+                };
+                let ty = column_type(schema, column)?;
+                match (aggregate.function, ty) {
+                    (_, ColumnType::Bool) => {
+                        return Err(invalid("bool columns cannot be aggregated"));
+                    }
+                    (AggregateFn::Sum | AggregateFn::Avg, ColumnType::Utf8) => {
+                        return Err(invalid("sum and avg require a numeric column"));
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(cols) = &self.select {
             for col in cols {
                 column_type(schema, col)?;
             }
         }
-        if let Some(order) = &self.order_by {
+        if self.aggregates.is_none()
+            && let Some(order) = &self.order_by
+        {
             column_type(schema, &order.column)?;
         }
         if let Some(filter) = &self.filter {
