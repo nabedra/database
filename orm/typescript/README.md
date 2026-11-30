@@ -62,6 +62,10 @@ import { agg, col } from "nabedra"
 
 const orders = await db.createTable("orders",
   { id: String, country: String, status: String, amount: Number, quantity: BigInt }, "id")
+await orders.insertMany([
+  { id: "a", country: "ES", status: "paid", amount: 25, quantity: 2n },
+  { id: "b", country: "ES", status: "paid", amount: 15, quantity: 1n },
+])
 const topMarkets = await orders
   .where(col("amount").gt(0))
   .groupBy("country", "status")
@@ -69,7 +73,7 @@ const topMarkets = await orders
   .orderBy("revenue", true)
   .limit(20)
   .collect()
-// [{ country: "ES", status: "paid", revenue: 1234.5, orders: 10n, avgAmount: 123.45 }, ...]
+// [{ country: "ES", status: "paid", revenue: 40, orders: 2n, avgAmount: 20 }]
 
 const [totals] = await orders.aggregate({ orders: agg.count(), units: agg.sum("quantity") }).collect()
 ```
