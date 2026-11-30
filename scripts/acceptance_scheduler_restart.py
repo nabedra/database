@@ -195,7 +195,7 @@ def run(binary):
                 assert code == 'incompatible_cluster', (cold, code)
                 assert objects(cluster, 'native/') == native
             evidence.append('S03: a supervised start never adopts a standalone catalog and writes nothing under its prefix')
-            # A creation interrupted after its catalog, before its control root.
+            # A first setup interrupted after its catalog, before its control root.
             partial = dict(config, storage=dict(config['storage'], options=dict(
                 config['storage']['options'], namespace='partial/')))
             write(cluster.root / 'partial.json', partial)
@@ -205,14 +205,43 @@ def run(binary):
                 db.execute("DELETE FROM objects WHERE key='partial/cluster/control.json'")
             interrupted = objects(cluster, 'partial/')
             assert set(interrupted) == {'partial/cluster/bootstrap.json', 'partial/catalog.json'}, interrupted
-            for cold in (False, True):
-                code, _ = refused(cluster, cluster.root / 'partial-other.json', cold=cold)
-                assert code == 'incompatible_cluster', (cold, code)
-                assert objects(cluster, 'partial/') == interrupted
-            started_and_stopped(cluster, cluster.root / 'partial.json')
-            assert 'partial/cluster/control.json' in objects(cluster, 'partial/')
-            evidence.append('S04: an interrupted creation resumes for its own identity and is refused for any other')
+            for name in ('partial.json', 'partial-other.json'):
+                for cold in (False, True):
+                    code, _ = refused(cluster, cluster.root / name, cold=cold)
+                    assert code == 'incompatible_cluster', (name, cold, code)
+                    assert objects(cluster, 'partial/') == interrupted
+            evidence.append('S04: an interrupted first setup is refused for every identity, plain or cold, without writes')
+            # Changed credentials with the same cluster UUID against a complete database.
+            write(cluster.root / 'auth-changed', {'data_token': 'x' * 43, 'admin_token': 'y' * 43, 'enrollment_token': 'z' * 43})
+            write(cluster.root / 'changed.json', dict(config, auth_file='auth-changed'))
+            before = objects(cluster, 'scheduler/')
+            code, _ = refused(cluster, cluster.root / 'changed.json', cold=True)
+            assert code == 'incompatible_cluster', code
+            status, count = cluster.operation('query.count', query)
+            assert status == 200 and count['data'] == 1, count
+            assert {k: v for k, v in objects(cluster, 'scheduler/').items() if k in before and 'heartbeats' not in k and not k.endswith('control.json')} == \
+                {k: v for k, v in before.items() if 'heartbeats' not in k and not k.endswith('control.json')}
+            evidence.append('S02: the same cluster UUID with changed credentials is refused as incompatible_cluster')
             impostor.shutdown()
+            print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))
+        except BaseException:
+            cluster.diagnostics.flush()
+            sys.stderr.write((Path(directory) / 'diagnostics').read_text(errors='replace')[-20000:])
+            raise
+        finally:
+            cluster.close()
+    # An API stopped before its first worker (as after a lost reply to the last
+    # creation write) restarts normally, and its first worker initializes the queue.
+    with tempfile.TemporaryDirectory(prefix='nabedra-restart-') as directory:
+        cluster = Cluster(binary, directory)
+        try:
+            cluster.stop_api()
+            cluster.start_api(cold=False)
+            cluster.start_worker(10, 1)
+            wait_for(lambda: ready(cluster)[0] == 200, 'readiness did not follow the first coordinator', 60)
+            status, result = cluster.operation('table.list', {})
+            assert status == 200, result
+            evidence.append('S05: a plain restart before the first worker serves once that worker joins')
             print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))
         except BaseException:
             cluster.diagnostics.flush()

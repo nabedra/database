@@ -10,5 +10,5 @@ lowest_regression = "server/src/cluster/runtime.rs restart_without_cold_start_ne
 seed = "unknown"
 why_not_caught = "Restart tests always used --cold-start after a full stop, and supervised /health/ready returned a constant true."
 invariant_added = "A non-cold supervised start over an existing run proceeds only while a worker of that run answers a signed readiness exchange addressed to its stored incarnation; otherwise it refuses before readiness and writes nothing. Supervised readiness requires a bounded control and catalog read, a live fenced scheduler and an answering coordinator."
-fix_commits = ["e05b65fd1bd4db921cdb29c54343142b262abc15", "da4e536d05ba4c4fe8508a0d58a90a65a5db7c17"]
+fix_commits = ["e05b65fd1bd4db921cdb29c54343142b262abc15", "da4e536d05ba4c4fe8508a0d58a90a65a5db7c17", "a679f2f0d743f09973990b41b4b6ad356d08e786"]
 revert_patch_ok = true

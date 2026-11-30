@@ -228,32 +228,50 @@ readable supported catalog and `503` on failure or timeout. Readiness does not
 scan snapshots or prove write access. Both routes are unauthenticated, bypass
 operation admission, return empty bodies and expose no configuration.
 
-A supervised (fixed or autoscale) API samples readiness in the background
-every two seconds while probes arrive and answers `GET /health/ready` from the
-latest sample, so probes do not wait on storage. After a minute without probes
-sampling pauses, and the next probe waits up to 2.5 seconds for a fresh
-sample. It answers `200` only when a sample from the
-last five seconds found the control root and the catalog readable within two
-seconds, a live controller holding the scheduler, the catalog fenced at that
-scheduler term, and, once workers are ready, the coordinating worker answering
-an authenticated probe addressed to its registered incarnation. It answers
-`503` otherwise, for example while a cold start waits for its first worker.
-With no ready workers it stays ready for administration.
+A supervised (fixed or autoscale) API takes a readiness sample before it
+accepts its first probe and every two seconds after that. `GET /health/ready`
+answers from the latest sample and never waits. It answers `200` only when a
+sample from the last five seconds found the following:
+
+- the control root and the catalog readable within two seconds;
+- a live controller holding the scheduler;
+- the catalog fenced at that scheduler term;
+- once workers are ready, the coordinating worker answering an authenticated
+  probe addressed to its registered incarnation.
+
+It answers `503` otherwise, for example while a cold start waits for its first
+worker. With no ready workers it stays ready for administration.
 
 A supervised API started without `--cold-start` joins the run of live workers.
 When no worker of the previous run proves it is alive within three seconds
 (after a full stop, or when workers are unreachable), it refuses to start with
 `startup_failed` and writes nothing. Start it again with `--cold-start` only
-once every old worker and API process has stopped; otherwise retry.
+once every worker and API process of the previous run has stopped. A worker of
+the previous run that is still alive during a cold start can keep readiness
+at `200` while requests fail.
 
 A new cluster is created in three conditional steps: `cluster/bootstrap.json`
 (the cluster ID and the catalog fence it proposes), `catalog.json`, then
-`cluster/control.json`. If a start fails between steps, starting again with the
-same config and auth files finishes the creation. A prefix holding a
-standalone database (a catalog without `cluster/control.json` or a matching
-bootstrap record), an unfinished creation of another cluster, or another
-cluster's control root is refused with `incompatible_cluster`, without any
-write.
+`cluster/control.json`. If the first setup is interrupted before the control
+root is written, every later start refuses the prefix with
+`incompatible_cluster` and writes nothing. This applies to supervised and
+native starts, plain or `--cold-start`. The error states the recovery:
+
+- When the prefix holds only the bootstrap record, or the record and the empty
+  catalog the same setup created, it holds no customer data. Delete every object
+  under the prefix and run `nabedra database init` again, or use a new, empty
+  prefix.
+- When another server created a catalog there in the meantime, the error says
+  not to delete the prefix. If that database is yours, delete only
+  `cluster/bootstrap.json` and keep opening it with `nabedra-db serve`.
+  Otherwise use a new prefix for the cluster.
+
+An established cluster (catalog and control root) starts only with its own
+config and auth files. Another cluster ID, or the same ID with changed
+credentials, is refused with `incompatible_cluster` and nothing is written.
+A catalog without `cluster/control.json` or a bootstrap record is a standalone
+database and is never adopted. `nabedra-db serve` likewise refuses any prefix
+that holds `cluster/control.json` or `cluster/bootstrap.json`.
 
 `POST /v1/operations` requires `Authorization: Bearer <token>` and
 `Content-Type: application/json`. This lists table descriptors sorted by name:
