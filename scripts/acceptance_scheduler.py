@@ -129,6 +129,16 @@ class GateForward:
                                   'started': time.monotonic(), 'finished': None}
                     with self.server.lock:
                         self.server.queue_requests.append(self.trace)
+                        refuse_snapshot = (claims['command'] == 'snapshot'
+                                           and self.server.refuse_snapshot_from is not None
+                                           and claims['sender_node'] == self.server.refuse_snapshot_from)
+                        if refuse_snapshot:
+                            self.server.refuse_snapshot_from = None
+                    if refuse_snapshot:
+                        read_http_message(self.request, header)
+                        self.request.sendall(b'HTTP/1.1 413 Payload Too Large\r\n'
+                                             b'Content-Length: 0\r\nConnection: close\r\n\r\n')
+                        return
             with self.server.lock:
                 self.server.requests.append((path, operation, sender, receiver))
                 gate = self.server.gates.get(operation) if path == '/internal/v1/jobs' else None
@@ -190,6 +200,7 @@ class WorkerDoor(FrontDoor):
         self.install_gates = {}
         self.stream_exchange = None
         self.queue_requests = []
+        self.refuse_snapshot_from = None
         super().__init__()
         self.RequestHandlerClass = GateForward
 
@@ -330,9 +341,31 @@ class Cluster:
         assert bound['coordination_slots'] >= 3 and bound['control_threads'] == 2
         door.target = target(bound['bound_url'])
         self.workers[identity] = (process, door, threads)
-        wait_for(lambda: any(n['node_id'] == identity and n['state'] == 'ready' for n in self.control()['nodes']),
-                 'worker did not become ready')
+
+        def ready():
+            assert process.poll() is None, f'worker {identity} exited {process.returncode} before readiness'
+            return any(n['node_id'] == identity and n['state'] == 'ready' for n in self.control()['nodes'])
+
+        wait_for(ready, 'worker did not become ready')
         return identity
+
+    def join_after_snapshot_refusals(self, node, threads):
+        identity = str(uuid.UUID(int=node))
+        peers = [self.workers[n['node_id']][1] for n in self.control()['nodes'] if n['state'] == 'ready']
+        assert peers
+        for door in peers:
+            with door.lock:
+                door.refuse_snapshot_from = identity
+        joining = self.start_worker(node, threads)
+        incarnation = next(n['incarnation'] for n in self.control()['nodes'] if n['node_id'] == joining)
+        snapshots = []
+        for door in peers:
+            with door.lock:
+                assert door.refuse_snapshot_from is None, 'first snapshot refusal did not run'
+                snapshots.extend(trace for trace in door.queue_requests
+                                 if trace['command'] == 'snapshot' and trace['sender_process'] == incarnation)
+        assert len(snapshots) > len(peers), 'the same boot must retry the startup copy'
+        return joining
 
     def stop_worker(self, identity):
         process = self.workers[identity][0]
@@ -624,14 +657,14 @@ def run(binary):
             gate = cluster.gate(identity)
             accepted = cluster.submit('query.collect', query, identity)
             assert gate.entered.wait(10)
-            joining = cluster.start_worker(35, 3)
+            joining = cluster.join_after_snapshot_refusals(35, 3)
             for node in cluster.control()['nodes']:
                 if node['node_id'] == joining:
                     assert node['resources']['max_threads'] == 3
             gate.release.set()
             terminal = cluster.terminal(accepted)
             assert terminal['state'] == 'succeeded' and terminal['result'] == rows
-            evidence.append('R03: joining worker receives outstanding request state before readiness')
+            evidence.append('R03: joining worker retries after all peers refuse a snapshot and receives outstanding request state before readiness')
             # R02: retain one accepted request while reducing every ready replica to one.
             one_holder_id = str(uuid.uuid4())
             one_holder_gate = cluster.gate(one_holder_id)
