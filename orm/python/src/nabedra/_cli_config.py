@@ -15,6 +15,33 @@ class ConfigError(ValueError):
     pass
 
 
+class SetupError(ConfigError):
+    """A configuration error whose message says what to run instead."""
+
+
+class IncompatibleCluster(SetupError):
+    """The storage holds a database that this setup cannot open."""
+
+    def __init__(self):
+        super().__init__(
+            'The storage holds a database this setup cannot open, and the server refused it. '
+            'Use the config and auth file from its first launch, unchanged, with the same '
+            '--cluster-name and --threads-per-worker as before. A prefix served by nabedra-db '
+            'serve opens only with nabedra-db serve; use an empty prefix for a new database.')
+
+
+# The same bearer grammar as Database(token=...), plus the server's length rule.
+BEARER_TOKEN = re.compile(r'[A-Za-z0-9._~+/\-]+=*')
+TOKEN_FORMAT = ('A token is 43 to 4096 characters: letters, digits and ._~+/- '
+                'with optional = at the end. Create one with '
+                'python3 -c "import secrets; print(secrets.token_urlsafe(32))"')
+
+
+def valid_token(value):
+    return (type(value) is str and 43 <= len(value) <= 4096
+            and BEARER_TOKEN.fullmatch(value) is not None)
+
+
 def unique(pairs):
     result = {}
     for key, value in pairs:

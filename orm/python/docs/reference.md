@@ -139,6 +139,25 @@ nabedra --version
 
 `python -m nabedra database <command>` uses the same command parser.
 
+To run a fixed database, set it up once and serve it from the saved files:
+
+```sh
+nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
+  --region eu-west-1 --non-interactive
+nabedra database serve --config nabedra-database.json
+```
+
+`init` writes `nabedra-database.json` and the protected
+`nabedra-database.auth.json`. Keep both files; the database opens only with
+them. Use an empty prefix. Use the `data_token` from the auth file as
+`NABEDRA_TOKEN`. After the first run, restart with
+`nabedra database serve --config nabedra-database.json --cold-start`, but only
+once the previous `serve` process has stopped. The shortcut
+`nabedra database serve --mode fixed --storage ... --region ...` serves the files
+`init` saved in the current directory and never makes a new setup. `Database`
+accepts letters, digits and `._~+/-`, with optional `=` at the end. The CLI
+also requires the supervised server's 43 to 4096 characters.
+
 The CLI uses `Nabedra` as the persisted cluster identifier for new clusters.
 To attach to a cluster created by the earlier CLI, preserve its existing name
 with `nabedra database serve --config nabedra-database.json --cluster-name MeshDB`.

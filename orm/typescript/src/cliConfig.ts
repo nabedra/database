@@ -7,6 +7,29 @@ import { validateIdentifier } from "./validation.js"
 
 export class ConfigError extends Error {}
 
+/** A configuration error whose message says what to run instead. */
+export class SetupError extends ConfigError {}
+
+/** The storage holds a database that this setup cannot open. */
+export class IncompatibleCluster extends SetupError {
+  constructor() {
+    super("The storage holds a database this setup cannot open, and the server refused it. "
+      + "Use the config and auth file from its first launch, unchanged, with the same --cluster-name and "
+      + "--threads-per-worker as before. A prefix served by nabedra-db serve opens only with nabedra-db "
+      + "serve; use an empty prefix for a new database.")
+  }
+}
+
+// The same bearer grammar as new Database({ token }), plus the server's length rule.
+export const tokenFormat = "A token is 43 to 4096 characters: letters, digits and ._~+/- "
+  + "with optional = at the end. Create one with "
+  + "node -e \"console.log(require('node:crypto').randomBytes(32).toString('base64url'))\""
+
+export function validToken(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 43 && value.length <= 4096
+    && /^[A-Za-z0-9._~+/-]+=*(?![\s\S])/.test(value)
+}
+
 export function readFile(path: string, { secret = false, limit = 131_072 } = {}): Buffer {
   const descriptor = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
   try {

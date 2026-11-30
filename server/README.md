@@ -19,7 +19,9 @@ nabedra-db --version
 ```
 
 Then pick a prefix for the new database, choose a private bearer token, and
-start the server:
+start the server. Clients accept tokens made of letters, digits and `._~+/-`,
+with optional `=` at the end. `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`
+makes a good one:
 
 ```sh
 export AWS_PROFILE='<configured-profile>'

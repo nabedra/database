@@ -23,7 +23,7 @@ nabedra database doctor --config nabedra-database.json --json
 nabedra database serve --config nabedra-database.json --local-workers 2 --threads-per-worker 4
 ```
 
-`init` provisions nothing and refuses overwrites. It writes version 2 JSON and protected auth material, printing paths only. Preserve those secrets on protected storage. Version 1 remains supported. In serverless mode the configured storage is operator control storage; customer credentials belong only in trusted request context. Use distinct admin, enrollment and gateway data tokens.
+`init` provisions nothing and refuses overwrites. It writes version 2 JSON and protected auth material, printing paths only. Preserve those secrets on protected storage; the stored cluster opens only with them. Version 1 remains supported. In serverless mode the configured storage is operator control storage; customer credentials belong only in trusted request context. Use distinct admin, enrollment and gateway data tokens.
 
 `serve` owns its API and local worker processes in the foreground. `nabedra.serve.launched` means the API is ready and worker processes have launched; check cluster status for worker enrollment. `--local-workers` counts processes and `--threads-per-worker` bounds each process. The Rust `serve --workers` flag retains its thread meaning. Local replicas on one host do not provide separate failure domains. Signals drain and reap owned children; a failed child produces a failing status. Explicit `--cold-start` retains its fencing meaning; do not use heartbeat expiry as proof that old writers stopped.
 
@@ -31,10 +31,55 @@ The CLI uses `Nabedra` as the cluster identifier for new storage. When reopening
 an existing cluster, pass `--cluster-name <stored-name>` to retain its original
 identifier. The project rename does not migrate stored cluster identities.
 
-Fixed mode uses configured operator credentials and existing token behavior:
+Fixed mode serves one database with the operator's AWS credentials. Set it up
+once, then serve it from the saved files:
 
 ```sh
-nabedra database serve --mode fixed --storage s3://app-a/nabedra/ --region eu-west-1
+nabedra database init --mode fixed --storage s3://app-a/nabedra/ --region eu-west-1 \
+  --non-interactive
+nabedra database serve --config nabedra-database.json
+```
+
+Use an empty prefix for a new database. Don't point `init` at a prefix that a
+standalone `nabedra-db serve` already uses; reopen that one with
+`nabedra-db serve`. `init` writes `nabedra-database.json` and the protected
+`nabedra-database.auth.json`. The cluster ID in the config and the three tokens
+in the auth file are the database's identity. Keep both files, and back them up
+with your other secrets. A new `init` for the same storage makes a new identity,
+and the server refuses it.
+
+After the database has run once, every restart needs `--cold-start`. Use it
+only after the previous `serve` process has stopped, on every machine:
+`--cold-start` fences any server still using this storage.
+
+```sh
+nabedra database serve --config nabedra-database.json --cold-start
+```
+
+After a cold start, the database can take about 30 seconds to serve requests.
+Use the same `--cluster-name` and `--threads-per-worker` on every launch; both
+are part of the stored identity. Clients use the `data_token` from the auth file as `NABEDRA_TOKEN`:
+
+```sh
+export NABEDRA_TOKEN="$(python3 -c 'import json; print(json.load(open("nabedra-database.auth.json"))["data_token"])')"
+```
+
+To choose your own data token, pass `--data-token-file`. Clients accept letters,
+digits and `._~+/-`, with optional `=` at the end. The supervised server also
+needs 43 to 4096 characters. The CLI refuses other tokens. Make one with
+`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+`nabedra database serve --mode fixed --storage s3://app-a/nabedra/ --region eu-west-1`
+is a shortcut for `serve --config nabedra-database.json` in the directory where
+`init` wrote it. It checks that the saved files belong to that storage. It never
+makes a new setup: without saved files it prints the `init` and `serve` commands
+to run. For a database that has run before, it asks for `--cold-start` and says
+when that is safe. If the prefix already holds another database, such as one
+served by `nabedra-db serve`, the server refuses to start and writes nothing.
+
+Workers and cluster administration:
+
+```sh
 nabedra database worker --bootstrap /run/secrets/worker.json
 nabedra database cluster status --url https://compute.example.com \
   --admin-token-file /run/secrets/admin --json

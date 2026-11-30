@@ -178,7 +178,12 @@ await main()
 
 `nabedra/deployment` has the growth and drain adapters, and the Docker, EC2
 and EKS adapters. The `nabedra database` CLI runs an installed `nabedra-db`
-binary, which must be a compatible version.
+binary, which must be a compatible version. For a fixed database, run
+`nabedra database init --mode fixed --storage s3://... --region ...` once, keep
+the config and auth files it writes, and start it with
+`nabedra database serve --config nabedra-database.json`. The
+[CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
+covers restarts and tokens.
 
 ### EC2 client settings
 

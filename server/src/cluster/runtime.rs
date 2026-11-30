@@ -1,6 +1,6 @@
 //! Configured API process, retained controller ownership and worker enrollment.
 use super::{
-    attachment::{AttachedConfig, check_attach},
+    attachment::{AttachedConfig, attach_storage},
     controller::{
         Owner, OwnershipChange, OwnershipEvidence, OwnershipGuard, OwnershipObservation,
         OwnershipProposal, OwnershipSample,
@@ -10,7 +10,7 @@ use super::{
     membership::{
         ReadinessInput, RegistrationPlan, fence_readiness, ready_candidate, registration_plan,
     },
-    startup_material::composition::prepare_api,
+    startup_material::composition::{StartupError, prepare_api},
     state::{Config, Control, Controller, LeaseState, Policy, PolicyMode, Provisioning, Scheduler},
     store::{LoadedControl, OwnershipOutcome, PreparedMembership},
 };
@@ -109,6 +109,8 @@ struct Api {
     cold_start: AtomicBool,
     authority_epoch: AtomicU64,
     new_run: AtomicBool,
+    /// Latest readiness sample and when it was taken.
+    readiness: Mutex<Option<(Instant, bool)>>,
 }
 impl Api {
     async fn load(&self) -> Result<LoadedControl> {
@@ -908,7 +910,24 @@ async fn run_initialization(State(api): State<Arc<Api>>, request: Request) -> Re
     ) {
         return response(encode_error(None, failure(ErrorCode::Unauthorized)));
     }
-    let result=async{let loaded=api.storage.load_cluster_catalog().await.map_err(|_|unavailable())?;Ok::<_,protocol::ProtocolError>(EncodedResponse{status:200,body:serde_json::to_vec(&json!({"fence":loaded.catalog().fence,"initialization_allowed":api.new_run.load(Ordering::Acquire)})).map_err(|_|invalid())?})}.await;
+    let result = async {
+        let loaded = api
+            .storage
+            .load_cluster_catalog()
+            .await
+            .map_err(|_| unavailable())?;
+        // A run that never had a verified queue holder has no queue to copy, also
+        // after an API restart before its first worker or a lost create reply.
+        let allowed = api.new_run.load(Ordering::Acquire) || never_held(api.load().await?.root());
+        Ok::<_, protocol::ProtocolError>(EncodedResponse {
+            status: 200,
+            body: serde_json::to_vec(
+                &json!({"fence":loaded.catalog().fence,"initialization_allowed":allowed}),
+            )
+            .map_err(|_| invalid())?,
+        })
+    }
+    .await;
     response(result.unwrap_or_else(|e| encode_error(None, e)))
 }
 
@@ -999,6 +1018,18 @@ async fn send(stream: &mut UnixStream, value: serde_json::Value, end: Instant) -
         .await
         .map_err(|_| unavailable())
 }
+const INCOMPATIBLE: &str = "incompatible_cluster";
+/// A startup refusal the supervisor reports as `incompatible_cluster`.
+fn incompatible() -> protocol::ProtocolError {
+    protocol::ProtocolError::new(
+        ErrorCode::Conflict,
+        INCOMPATIBLE,
+        protocol::Outcome::NotApplied,
+    )
+}
+fn is_incompatible(error: &protocol::ProtocolError) -> bool {
+    error.code == ErrorCode::Conflict && error.message == INCOMPATIBLE
+}
 fn supervisor() -> Result<UnixStream> {
     crate::supervisor::open().map_err(|_| invalid())
 }
@@ -1022,10 +1053,15 @@ pub async fn run_api_configured(
     )
     .map_err(|_| "startup_failed")?;
     let result = api_process(path, &mut channel, pool, cold_start).await;
-    if result.is_err() {
+    if let Err(error) = &result {
+        let code = if is_incompatible(error) {
+            "incompatible_cluster"
+        } else {
+            "startup_failed"
+        };
         let _ = send(
             &mut channel,
-            json!({"version":1,"type":"fatal","code":"startup_failed"}),
+            json!({"version":1,"type":"fatal","code":code}),
             time::now() + Duration::from_secs(2),
         )
         .await;
@@ -1158,29 +1194,41 @@ async fn api_process(
         run_id: ids::uuid_v4(),
         scheduler_term: 1,
     };
+    // Identity first: nothing is written to an existing database before it matches.
     let (attached, initialization_new) = cpu(&pool, {
         let storage = storage.clone();
         move |runtime| {
-            let catalog = runtime
-                .block_on(storage.initialize_fenced_cluster_catalog(proposed_fence, false))
-                .map_err(|e| {
-                    eprintln!("nabedra-db: catalog initialization {e}");
-                    unavailable()
-                })?;
-            let loaded = runtime
-                .block_on(storage.initialize_control(&initial, startup_end))
-                .map_err(|e| {
-                    eprintln!("nabedra-db: control initialization {e}");
-                    unavailable()
-                })?;
-            let attached = check_attach(loaded, local, &init.name, provisioning).map_err(|e| {
-                eprintln!("nabedra-db: attachment {e}");
-                invalid()
-            })?;
-            Ok((attached, catalog.catalog().fence == Some(proposed_fence)))
+            runtime
+                .block_on(attach_storage(
+                    &storage,
+                    &initial,
+                    proposed_fence,
+                    startup_end,
+                    local,
+                    &init.name,
+                    provisioning,
+                ))
+                .map_err(|e| match e {
+                    StartupError::IncompatibleCluster => incompatible(),
+                    _ => {
+                        eprintln!("nabedra-db: startup storage {e}");
+                        unavailable()
+                    }
+                })
         }
     })
     .await?;
+    if !cold_start
+        && !initialization_new
+        && !previous_run_reachable(&client, &signer, &storage, &pool, attached.root()).await
+    {
+        eprintln!(
+            "nabedra-db: no worker of the previous run confirmed it is alive within 3 seconds \
+             (stopped, unreachable or stalled). If every worker and API process of that run \
+             has stopped, start again with --cold-start; otherwise retry"
+        );
+        return Err(unavailable());
+    }
     let tls = crate::runtime::retained_tls(attached.local().prepared.tls.as_ref())?;
     let bridge = init.bridge;
     let data_coordination =
@@ -1205,6 +1253,7 @@ async fn api_process(
         cold_start: AtomicBool::new(cold_start),
         authority_epoch: AtomicU64::new(0),
         new_run: AtomicBool::new(initialization_new),
+        readiness: Mutex::new(None),
     });
     let authorizer = if api.bridge.is_some() {
         Some(
@@ -1288,6 +1337,18 @@ async fn api_process(
             tokio::select! { _ = probe_stop.changed() => break, _ = time::sleep(Duration::from_millis(250)) => {} }
         }
     });
+    // The first readiness sample exists before the listener accepts a probe.
+    let first = api.sample_readiness().await;
+    *api.readiness.lock().unwrap() = Some((time::now(), first));
+    let owner = api.clone();
+    let mut readiness_stop = stop.subscribe();
+    let sampler = task::spawn(async move {
+        loop {
+            tokio::select! { _ = readiness_stop.changed() => break, _ = time::sleep(READINESS_INTERVAL) => {} }
+            let ready = owner.sample_readiness().await;
+            *owner.readiness.lock().unwrap() = Some((time::now(), ready));
+        }
+    });
     api.accepting.store(true, Ordering::Release);
     let ready = send(channel, json!({"version":1,"type":"ready","cluster_id":api.attached.root().cluster_id,"bound_url":bound_url}), startup_end).await;
     let app = Router::new()
@@ -1301,7 +1362,7 @@ async fn api_process(
         .route("/internal/v1/enroll", post(enroll))
         .route("/internal/v1/queue/run", get(run_initialization))
         .route("/health/live", get(|| async { "true" }))
-        .route("/health/ready", get(|| async { "true" }))
+        .route("/health/ready", get(readiness))
         .merge(crate::api::stream::routes::<Api>())
         .with_state(api.clone());
     let served = if ready.is_ok() {
@@ -1318,19 +1379,154 @@ async fn api_process(
     api.controls.stop_accepting();
     api.submissions.stop_accepting();
     stop.send_replace(true);
-    let (renewed, probed) = tokio::join!(renewal, probes);
+    let (renewed, probed, sampled) = tokio::join!(renewal, probes, sampler);
     api.data.drain().await;
     api.controls.drain().await;
     api.submissions.drain().await;
     api.stream_frontend.drain().await;
     renewed.map_err(|_| unavailable())?;
     probed.map_err(|_| unavailable())?;
+    sampled.map_err(|_| unavailable())?;
     if let Some(authorizer) = authorizer {
         authorizer.await.map_err(|_| unavailable())??;
     }
     served
 }
 
+/// No node of this control root ever became a verified queue holder, so the
+/// run has no queue to copy and no accepted request to lose.
+fn never_held(root: &Control) -> bool {
+    root.nodes
+        .iter()
+        .all(|n| n.registration != Registration::Verified && n.retired_incarnations.is_empty())
+}
+/// An authenticated readiness exchange addressed to the stored incarnation and
+/// session of `node`. Only that worker process can sign the reply, so another
+/// process listening on a reused address never counts. Bounded by `deadline`.
+async fn holder_answers(
+    client: &HttpClient,
+    signer: &Signer,
+    storage: &Arc<Storage<RuntimeStore>>,
+    pool: &WorkerPool,
+    root: &Control,
+    node: &Node,
+    deadline: Instant,
+) -> bool {
+    let challenge = ids::uuid_v4();
+    let (Some(endpoint), Ok(initial)) = (
+        node.endpoint.as_deref(),
+        serde_json::to_vec(&json!({"version":1,"challenge":challenge})),
+    ) else {
+        return false;
+    };
+    let Ok(context) = signer.context(
+        root,
+        node,
+        auth::Route::Readiness,
+        auth::RequestIds::default(),
+        initial,
+    ) else {
+        return false;
+    };
+    let exchange = http::small_exchange(client, signer, context, endpoint, storage, pool);
+    match time::timeout_at(deadline, exchange).await {
+        Ok(Ok(reply)) => reply
+            .readiness()
+            .is_some_and(|checked| checked.challenge() == challenge && checked.initialized()),
+        _ => false,
+    }
+}
+/// A run continues without `--cold-start` only while a worker that holds its
+/// queue still proves it is alive. After a full stop none does, and a restart
+/// would report ready to a scheduler that cannot serve. Bounded and read-only:
+/// the first authenticated answer ends the wait.
+async fn previous_run_reachable(
+    client: &HttpClient,
+    signer: &Signer,
+    storage: &Arc<Storage<RuntimeStore>>,
+    pool: &WorkerPool,
+    root: &Control,
+) -> bool {
+    use futures_util::StreamExt;
+    let members = crate::node::queue_runtime::members(root);
+    if root.scheduler.scheduler_term == 0 || members.is_empty() {
+        return true;
+    }
+    let deadline = time::now() + Duration::from_secs(3);
+    let mut probes = root
+        .nodes
+        .iter()
+        .filter(|n| members.contains(&n.node_id))
+        .map(|node| holder_answers(client, signer, storage, pool, root, node, deadline))
+        .collect::<futures_util::stream::FuturesUnordered<_>>();
+    while let Some(live) = probes.next().await {
+        if live {
+            return true;
+        }
+    }
+    false
+}
+const READINESS_INTERVAL: Duration = Duration::from_secs(2);
+const READINESS_MAX_AGE: Duration = Duration::from_secs(5);
+impl Api {
+    /// One bounded, read-only readiness sample: the control root and the catalog
+    /// load, a live controller holds the scheduler, the catalog is fenced at
+    /// that term, and when workers are ready the coordinator proves it is alive.
+    async fn sample_readiness(&self) -> bool {
+        let end = time::now() + Duration::from_secs(2);
+        let check = async {
+            let control = self.load().await.ok()?;
+            let catalog = self.storage.load_cluster_catalog().await.ok()?;
+            let now = sample().ok()?;
+            let root = control.root();
+            if !serving(root, catalog.catalog().fence, now.unix_ms()) {
+                return None;
+            }
+            match crate::node::queue_runtime::scheduler(root) {
+                Ok(node) => holder_answers(
+                    &self.client,
+                    &self.signer,
+                    &self.storage,
+                    &self.pool,
+                    root,
+                    node,
+                    end,
+                )
+                .await
+                .then_some(()),
+                // No coordinator to probe. Ready for administration only in the
+                // process that holds the controller lease: a lease left by a
+                // stopped API is not a live controller.
+                Err(_) => (root.controller.owner_id == Some(self.process)).then_some(()),
+            }
+        };
+        time::timeout_at(end, check).await.ok().flatten().is_some()
+    }
+}
+/// Probes read the latest background sample and never wait on storage or a
+/// worker, so frequent load-balancer probes hold no admission slot for long.
+async fn readiness(State(api): State<Arc<Api>>) -> Response {
+    // Never waits: an absent or stale sample answers "not ready" at once, so
+    // probes never hold the admission slots that liveness and admin need.
+    let sampled =
+        (*api.readiness.lock().unwrap()).filter(|(at, _)| time::now() - *at <= READINESS_MAX_AGE);
+    let ready = api.accepting.load(Ordering::Acquire) && sampled.is_some_and(|(_, ready)| ready);
+    let mut response = Response::new(Body::from(if ready { "true" } else { "false" }));
+    if !ready {
+        *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+    }
+    response
+}
+fn serving(root: &Control, fence: Option<crate::storage::CatalogFence>, now_ms: u64) -> bool {
+    follower_ready(
+        &root.controller,
+        root.scheduler.scheduler_term,
+        fence,
+        now_ms,
+        false,
+    ) && (crate::node::queue_runtime::members(root).is_empty()
+        || crate::node::queue_runtime::scheduler(root).is_ok())
+}
 fn follower_ready(
     controller: &Controller,
     scheduler_term: u64,
@@ -1375,6 +1571,81 @@ mod queue_response_tests {
         controller.lease_state = LeaseState::Held;
         controller.owner_id = None;
         assert!(!follower_ready(&controller, 7, Some(fence), 1000, false));
+    }
+    fn with_endpoint(endpoint: &str) -> Control {
+        let mut root = crate::node::queue_runtime::fixture_root(2);
+        for node in &mut root.nodes {
+            node.endpoint = Some(endpoint.into());
+        }
+        root
+    }
+    #[tokio::test]
+    async fn restart_without_cold_start_needs_an_authenticated_worker_of_the_previous_run() {
+        let client = HttpClient::new(None).unwrap();
+        let f = crate::cluster::attachment::tests::Fixture::new();
+        let local = f.ready(&f.input());
+        let storage = Arc::new(Storage::new(
+            local.backend.client.clone(),
+            Namespace::new("test").unwrap(),
+        ));
+        let signer = Signer::api(ids::uuid_v4(), ids::uuid_v4(), &"A".repeat(43)).unwrap();
+        let (pool, threads) = WorkerPool::start(
+            NonZeroUsize::new(1).unwrap(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let (c, s, st, p) = (&client, &signer, &storage, &pool);
+        let reachable =
+            move |root: Control| async move { previous_run_reachable(c, s, st, p, &root).await };
+        // Full stop: the run's queue holders no longer answer.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let stopped = with_endpoint(&format!("http://{address}"));
+        let began = time::now();
+        assert!(!reachable(stopped.clone()).await);
+        assert!(time::now() - began < Duration::from_secs(4));
+        // A reused address: another process answers 200 on every route. It
+        // cannot sign as the stored worker session, so it never counts.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let impostor = Router::new().fallback(|| async { "true" });
+        let server = task::spawn(async move { axum::serve(listener, impostor).await });
+        assert!(!reachable(with_endpoint(&format!("http://{address}"))).await);
+        server.abort();
+        // No previous queue holder: nothing to lose.
+        assert!(reachable(crate::node::queue_runtime::fixture_root(0)).await);
+        let mut fresh = stopped.clone();
+        fresh.scheduler.scheduler_term = 0;
+        assert!(reachable(fresh).await);
+        drop(pool);
+        threads.shutdown().await.unwrap();
+    }
+    #[test]
+    fn readiness_requires_live_authority_fenced_catalog_and_coordinator() {
+        let mut root = crate::node::queue_runtime::fixture_root(2);
+        root.controller = Controller {
+            owner_id: Some(ids::uuid_v4()),
+            epoch: 1,
+            lease_state: LeaseState::Held,
+            lease_until_ms: Some(2000),
+        };
+        let fence = Some(crate::storage::CatalogFence {
+            run_id: ids::uuid_v4(),
+            scheduler_term: 1,
+        });
+        assert!(serving(&root, fence, 1000));
+        assert!(!serving(&root, fence, 2000));
+        assert!(!serving(&root, None, 1000));
+        let mut stale = fence;
+        stale.as_mut().unwrap().scheduler_term = 2;
+        assert!(!serving(&root, stale, 1000));
+        let mut lost = root.clone();
+        lost.nodes[0].state = NodeState::Lost;
+        assert!(!serving(&lost, fence, 1000));
+        let mut empty = crate::node::queue_runtime::fixture_root(0);
+        empty.controller = root.controller.clone();
+        assert!(serving(&empty, fence, 1000));
     }
     #[test]
     fn r01_r03_joiner_without_scheduler_is_not_published_ready() {
@@ -1457,7 +1728,13 @@ mod queue_response_tests {
         root.policy.max_nodes = 1;
         root.nodes.push(node);
         let loaded = store(Some(&root)).load_control(deadline()).await.unwrap();
-        let attached = check_attach(loaded, local, "Fleet_1", Provisioning::External).unwrap();
+        let attached = crate::cluster::attachment::check_attach(
+            loaded,
+            local,
+            "Fleet_1",
+            Provisioning::External,
+        )
+        .unwrap();
         let root_bytes = root.encode().unwrap();
         let peer_status = Arc::new(AtomicU16::new(429));
         let status = peer_status.clone();
@@ -1516,6 +1793,7 @@ mod queue_response_tests {
             cold_start: AtomicBool::new(false),
             authority_epoch: AtomicU64::new(0),
             new_run: AtomicBool::new(false),
+            readiness: Mutex::new(None),
         });
         let request = |body: Body, length: usize| {
             Request::builder()
