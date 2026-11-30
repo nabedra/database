@@ -146,37 +146,61 @@ where
     }
 }
 
-/// The bootstrap record as read: absent, readable, or present but not readable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The bootstrap record as read. A withdrawn record is what a refused setup
+/// leaves after it took back its own record: it counts as absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Marker {
     Absent,
-    Present(Bootstrap),
+    Withdrawn(String),
+    Present(Bootstrap, String),
     Unreadable,
+}
+/// Written over a setup's own record, conditional on that record's ETag,
+/// when the setup refuses after writing it.
+const WITHDRAWN: &[u8] = br#"{"version":1,"withdrawn":true}"#;
+fn is_withdrawn(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .is_ok_and(|v| v == serde_json::json!({"version":1,"withdrawn":true}))
 }
 async fn load_bootstrap<B: ObjectStore>(
     storage: &Storage<B>,
     deadline: tokio::time::Instant,
 ) -> Result<Marker, StartupError> {
-    let bytes = settled(deadline, || async {
+    let object = settled(deadline, || async {
         match storage
             .read(&ObjectKey::bootstrap(), MAX_BOOTSTRAP_BYTES)
             .await
         {
-            Ok(object) => Ok(object.bytes),
-            Err(StorageError::LimitExceeded) => Ok(Vec::new()),
+            Ok(object) => Ok((object.bytes, object.etag)),
+            Err(StorageError::LimitExceeded) => Ok((Vec::new(), String::new())),
             Err(error) => Err(error),
         }
     })
     .await?;
-    Ok(match bytes {
+    Ok(match object {
         None => Marker::Absent,
-        Some(bytes) => match serde_json::from_slice::<Bootstrap>(&bytes) {
-            Ok(record) if record.version == 1 && record.fence.validate().is_ok() => {
-                Marker::Present(record)
+        Some((bytes, etag)) if is_withdrawn(&bytes) && !etag.is_empty() => Marker::Withdrawn(etag),
+        Some((bytes, etag)) => match serde_json::from_slice::<Bootstrap>(&bytes) {
+            Ok(record)
+                if record.version == 1 && record.fence.validate().is_ok() && !etag.is_empty() =>
+            {
+                Marker::Present(record, etag)
             }
             _ => Marker::Unreadable,
         },
     })
+}
+/// Take back this setup's own record: one conditional write on its exact
+/// ETag. If the record changed, it is left alone. A crash before this leaves
+/// the record in place (a known, rare case of two setups at once).
+async fn withdraw<B: ObjectStore>(storage: &Storage<B>, etag: &str) {
+    let _ = storage
+        .put(
+            &ObjectKey::bootstrap(),
+            WITHDRAWN.to_vec(),
+            WriteCondition::Match(etag),
+        )
+        .await;
 }
 
 /// For native `serve`: the refusal when the prefix belongs to a supervised
@@ -196,7 +220,11 @@ pub(crate) async fn supervised_prefix<B: ObjectStore>(
         Err(StorageError::NotFound) => {}
         Err(error) => return Err(error),
     }
-    match storage.read(&ObjectKey::bootstrap(), 0).await {
+    match storage
+        .read(&ObjectKey::bootstrap(), MAX_BOOTSTRAP_BYTES)
+        .await
+    {
+        Ok(object) if is_withdrawn(&object.bytes) => Ok(None),
         Ok(_) | Err(StorageError::LimitExceeded) => Ok(Some(INCOMPLETE_SETUP)),
         Err(StorageError::NotFound) => Ok(None),
         Err(error) => Err(error),
@@ -289,7 +317,7 @@ async fn attach_inner<B: ObjectStore>(
              catalog instead of starting an empty database",
         )),
         (None, catalog) => match load_bootstrap(storage, deadline).await? {
-            Marker::Absent if catalog.is_some() => Err(refused(
+            Marker::Absent | Marker::Withdrawn(_) if catalog.is_some() => Err(refused(
                 "the storage prefix holds an existing database without a cluster control \
                  root (a standalone database); open it with `nabedra-db serve`, or use an \
                  empty storage prefix",
@@ -303,14 +331,31 @@ async fn attach_inner<B: ObjectStore>(
                     local,
                     expected_name,
                     expected_provisioning,
+                    None,
                 )
                 .await
             }
-            Marker::Present(_) | Marker::Unreadable => Err(refused(INCOMPLETE_SETUP)),
+            Marker::Withdrawn(etag) => {
+                create(
+                    storage,
+                    initial,
+                    fence,
+                    deadline,
+                    local,
+                    expected_name,
+                    expected_provisioning,
+                    Some(etag),
+                )
+                .await
+            }
+            Marker::Present(..) | Marker::Unreadable => Err(refused(INCOMPLETE_SETUP)),
         },
     }
 }
-/// First setup of a prefix proven empty: record, catalog, control root.
+/// First setup of a prefix proven empty (or holding only a withdrawn record,
+/// replaced conditionally on its ETag): record, catalog, control root. A setup
+/// that refuses after writing its record withdraws that exact record first.
+#[allow(clippy::too_many_arguments)]
 async fn create<B: ObjectStore>(
     storage: &Storage<B>,
     initial: &Control,
@@ -319,6 +364,7 @@ async fn create<B: ObjectStore>(
     local: ApiReady,
     expected_name: &str,
     expected_provisioning: Provisioning,
+    replace: Option<String>,
 ) -> Result<(AttachedConfig, bool), StartupError> {
     let refused = |message: &str| {
         eprintln!("nabedra-db: {message}");
@@ -330,18 +376,33 @@ async fn create<B: ObjectStore>(
         fence,
     };
     let bytes = serde_json::to_vec(&mine).map_err(|_| StartupError::InvalidConfig)?;
-    match storage
-        .put(&ObjectKey::bootstrap(), bytes, WriteCondition::Create)
-        .await
-    {
-        Ok(_) => {}
+    let condition = match &replace {
+        Some(etag) => WriteCondition::Match(etag),
+        None => WriteCondition::Create,
+    };
+    let ours = match storage.put(&ObjectKey::bootstrap(), bytes, condition).await {
+        Ok(etag) if !etag.is_empty() => etag,
         // A lost reply is settled by a read; only our exact record continues.
-        Err(StorageError::Conflict | StorageError::Ambiguous) => {
-            if load_bootstrap(storage, deadline).await? != Marker::Present(mine) {
-                return Err(refused(INCOMPLETE_SETUP));
+        Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
+            match load_bootstrap(storage, deadline).await? {
+                Marker::Present(record, etag) if record == mine => etag,
+                _ => return Err(refused(INCOMPLETE_SETUP)),
             }
         }
         Err(error) => return Err(control_result(Err(error)).unwrap_err()),
+    };
+    // A server that created a catalog after our first read must not be
+    // blocked by our record: recheck, and take the record back if so.
+    match settled(deadline, || storage.load_cluster_catalog()).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            withdraw(storage, &ours).await;
+            return Err(refused(INCOMPLETE_SETUP));
+        }
+        Err(error) => {
+            withdraw(storage, &ours).await;
+            return Err(error);
+        }
     }
     let created = match storage
         .initialize_fenced_cluster_catalog(fence, false)
@@ -355,7 +416,8 @@ async fn create<B: ObjectStore>(
         .as_ref()
         .is_none_or(|c| c.catalog().fence != Some(fence))
     {
-        // Another server created a catalog first: refuse, change nothing.
+        // Another server created a catalog first: take back our record, refuse.
+        withdraw(storage, &ours).await;
         return Err(refused(INCOMPLETE_SETUP));
     }
     let loaded = control_result(storage.initialize_control(initial, deadline).await)?;

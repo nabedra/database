@@ -76,6 +76,7 @@ impl ObjectKey {
     pub fn permits_match(&self) -> bool {
         self.0 == "catalog.json"
             || self.0 == "cluster/control.json"
+            || self.0 == "cluster/bootstrap.json"
             || self.0.starts_with("cluster/heartbeats/")
     }
     pub fn snapshot(table_id: Uuid, commit_id: Uuid) -> Self {

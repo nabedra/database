@@ -291,6 +291,13 @@ refusal is `incompatible_cluster`, writes nothing, and says:
 > database, run `nabedra database init` with a new, empty prefix. If a server is
 > already running on this prefix, use its saved configuration.
 
+A setup that refuses after writing its own `cluster/bootstrap.json` takes it back
+before exiting, with one write conditional on the exact record it wrote, so a
+server that created a database there in the meantime is not blocked. Known
+problem: if that process crashes between the two writes, the record stays.
+This is rare and needs two setups run against one prefix at the same time;
+contact support to recover.
+
 The server never advises removing objects from a prefix. If it cannot read the
 prefix, it retries until the startup deadline and then exits with
 `storage_unavailable` ("could not read this storage prefix, so nothing was

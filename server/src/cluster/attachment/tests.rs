@@ -982,3 +982,116 @@ async fn native_cold_start_never_fences_a_cluster_set_up_while_it_paused() {
         assert_eq!(objects(&s), before);
     }
 }
+
+/// Supervisor A reads the catalog and control root as absent; a native server
+/// then creates its catalog (with a table) before A writes its record.
+struct NativeDuringSetup {
+    fake: Fake,
+    native: std::sync::Mutex<Option<Vec<u8>>>,
+}
+impl crate::storage::ObjectStore for NativeDuringSetup {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> Result<crate::storage::Download, crate::storage::StorageError> {
+        if key.ends_with("cluster/bootstrap.json")
+            && let Some(catalog) = self.native.lock().unwrap().take()
+        {
+            self.fake
+                .state
+                .lock()
+                .unwrap()
+                .objects
+                .insert("test/catalog.json".into(), (catalog, "\"native\"".into()));
+        }
+        self.fake.get(key).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: crate::storage::WriteCondition<'_>,
+    ) -> Result<String, crate::storage::StorageError> {
+        self.fake.put(key, bytes, condition).await
+    }
+}
+
+#[tokio::test]
+async fn a_refused_setup_takes_back_its_record_so_a_native_cold_start_still_works() {
+    let f = Fixture::new();
+    let native = crate::storage::ClusterCatalog::empty(fence(), None).unwrap();
+    let native_bytes = native.encode().unwrap();
+    let s = Storage::new(
+        NativeDuringSetup {
+            fake: Fake::default(),
+            native: std::sync::Mutex::new(Some(native_bytes.clone())),
+        },
+        Namespace::new("test").unwrap(),
+    );
+    let local = f.ready(&f.input());
+    let initial = candidate(&local, false);
+    let refusal = attach_storage(
+        &s,
+        &initial,
+        fence(),
+        deadline(),
+        local,
+        "Fleet_1",
+        Provisioning::External,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal, StartupError::IncompatibleCluster);
+    {
+        let state = s.backend().fake.state.lock().unwrap();
+        assert_eq!(state.objects["test/catalog.json"].0, native_bytes);
+        assert!(!state.objects.contains_key(KEY));
+        // The record this setup wrote was taken back.
+        let (record, _) = &state.objects[BOOTSTRAP];
+        assert!(is_withdrawn(record), "{}", String::from_utf8_lossy(record));
+    }
+    // The native server's next start, plain or cold, is not blocked.
+    assert_eq!(supervised_prefix(&s).await.unwrap(), None);
+    let fenced = s
+        .initialize_fenced_cluster_catalog_guarded(fence(), true, || async {
+            match supervised_prefix(&s).await? {
+                None => Ok(()),
+                Some(_) => Err(crate::storage::StorageError::Conflict),
+            }
+        })
+        .await
+        .unwrap();
+    assert_ne!(fenced.catalog().fence, native.fence);
+    // A later supervised start sees a standalone database, never an interrupted setup.
+    let local = f.ready(&f.input());
+    let initial = candidate(&local, false);
+    assert_eq!(
+        attach_storage(
+            &s,
+            &initial,
+            fence(),
+            deadline(),
+            local,
+            "Fleet_1",
+            Provisioning::External,
+        )
+        .await
+        .unwrap_err(),
+        StartupError::IncompatibleCluster
+    );
+}
+
+#[tokio::test]
+async fn a_withdrawn_record_on_an_empty_prefix_is_replaced_by_a_new_setup() {
+    let f = Fixture::new();
+    let s = store(None);
+    s.backend()
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(BOOTSTRAP.into(), (WITHDRAWN.to_vec(), "\"w\"".into()));
+    let (_, created) = attach(&s, &f, &f.input(), fence()).await.unwrap();
+    assert!(created);
+    assert!(s.load_control(deadline()).await.is_ok());
+}
