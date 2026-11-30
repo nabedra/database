@@ -242,7 +242,8 @@ async fn assert_partition_outage(
 
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let pump = nabedra_rt::task::spawn(Box::pin(worker.clone().queue_pump(stopped)));
-    let receipt = nabedra_rt::time::timeout(Duration::from_secs(5), async {
+    // Six attempts with up to 3.1 s of backoff between them.
+    let receipt = nabedra_rt::time::timeout(Duration::from_secs(20), async {
         loop {
             let reply = Box::pin(worker.queue_command(
                 root,
