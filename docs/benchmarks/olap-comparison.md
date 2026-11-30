@@ -53,6 +53,23 @@ To regenerate the PNG files from an existing result, run this in the benchmark v
 python scripts/plot_olap_compare.py path/to/results.json
 ```
 
+
+### Standalone first-pass source
+
+The first pass uses local merge `cdfc6763344f5c90dc7e8b0d897cf763a25fc81c` with
+tree `89bf1fabb638dc94eb539816ac9687b0ba3a2031`. Recreate that tree from a
+checkout with the two upstream commits available.
+
+```sh
+git worktree add --detach /path/to/standalone-benchmark-source b362f9f953fcdd9fc10003ef16fd66eeadd81db9
+git -C /path/to/standalone-benchmark-source merge --no-ff 0f557a7f2fea8e3a1659c06ecd5fa29b8c6223ab -m 'Local benchmark merge of fx-sched and standalone fixes'
+```
+
+The second parent includes the standalone S3 endpoint fix `c2dd9d7a`. Point
+`--nabedra-source` at the scratch checkout. Git can assign a different merge
+commit ID when the committer or timestamp differs. The tree and parent IDs
+identify the same input source.
+
 ## Caveats
 
 - A single shared WSL2 machine hosts the benchmark clients, engines and object store. Each measured path uses the same affinity mask of eight logical CPUs by default. Only one variant is timed at a time. Spark and ClickHouse remain running between their trials. The runner checks that the system's one-minute load average is below six before sessions, and records load at both ends and samples it every five seconds. The full tables flag concurrency trials whose sampled peak reaches the threshold. Memory, disk and host load remain shared, and load can change during a session.

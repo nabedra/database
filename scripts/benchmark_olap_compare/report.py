@@ -272,13 +272,16 @@ def render_summary(results, artifact_prefix):
                 ((run_label(run), *(query_summary(run, name) for name in QUERY_NAMES))
                  for run in scale_runs),
             ), "",
-            "Concurrent throughput is correct in-window queries per second. "
-            "The full tables include error counts and latency percentiles.", "",
-            *table(
-                ("Path", "1 client", "8 clients", "32 clients"),
-                ((run_label(run), *(goodput(run, n) for n in (1, 8, 32))) for run in scale_runs),
-            ), "",
         ])
+        if any(run.get("concurrency") for run in scale_runs):
+            lines.extend([
+                "Concurrent throughput is correct in-window queries per second. "
+                "The full tables include error counts and latency percentiles.", "",
+                *table(
+                    ("Path", "1 client", "8 clients", "32 clients"),
+                    ((run_label(run), *(goodput(run, n) for n in (1, 8, 32))) for run in scale_runs),
+                ), "",
+            ])
     if any(q.get("status") == "ok" and q.get("median_ms") is not None
            for r in runs for q in (r.get("queries") or {}).values()):
         lines.extend([
