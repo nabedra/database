@@ -40,31 +40,42 @@ nabedra database init --mode fixed --storage s3://app-a/nabedra/ --region eu-wes
 nabedra database serve --config nabedra-database.json
 ```
 
-`init` writes `nabedra-database.json` and the protected
+Use an empty prefix for a new database. Don't point `init` at a prefix that a
+standalone `nabedra-db serve` already uses; reopen that one with
+`nabedra-db serve`. `init` writes `nabedra-database.json` and the protected
 `nabedra-database.auth.json`. The cluster ID in the config and the three tokens
 in the auth file are the database's identity. Keep both files, and back them up
 with your other secrets. A new `init` for the same storage makes a new identity,
-and the server refuses it. After a stop, restart with
-`nabedra database serve --config nabedra-database.json --cold-start`. Use the
-same `--cluster-name` and `--threads-per-worker` on every launch; both are part
-of the stored identity. Clients use the `data_token` from the auth file as
-`NABEDRA_TOKEN`:
+and the server refuses it.
+
+After the database has run once, every restart needs `--cold-start`. Use it
+only after the previous `serve` process has stopped, on every machine:
+`--cold-start` fences any server still using this storage.
+
+```sh
+nabedra database serve --config nabedra-database.json --cold-start
+```
+
+The API reports ready before workers can serve. After a cold start, the first
+requests can take about 30 seconds. Use the same `--cluster-name` and
+`--threads-per-worker` on every launch; both are part of the stored identity.
+Clients use the `data_token` from the auth file as `NABEDRA_TOKEN`:
 
 ```sh
 export NABEDRA_TOKEN="$(python3 -c 'import json; print(json.load(open("nabedra-database.auth.json"))["data_token"])')"
 ```
 
-To choose your own data token, pass `--data-token-file`. Tokens are 43 to 4096
-characters: letters, digits and `._~+/-`, with optional `=` at the end. The CLI
-refuses other tokens because clients would refuse them too. Make one with
+To choose your own data token, pass `--data-token-file`. Clients accept letters,
+digits and `._~+/-`, with optional `=` at the end. The supervised server also
+needs 43 to 4096 characters. The CLI refuses other tokens. Make one with
 `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 `nabedra database serve --mode fixed --storage s3://app-a/nabedra/ --region eu-west-1`
-is a shortcut for the same setup. Its first launch reads the data token from
-`NABEDRA_TOKEN`, checks that the storage holds no database yet, and saves both
-files in the current directory. Later launches from that directory reuse them.
-If the storage already holds a database, or the saved files belong to other
-storage, it stops and prints the `serve --config` command to run instead.
+is a shortcut for `serve --config nabedra-database.json` in the directory where
+`init` wrote it. It checks that the saved files belong to that storage. It never
+creates a database: without saved files it prints the `init` and `serve`
+commands. For a database that has run before, it asks for `--cold-start` and
+says when that is safe.
 
 Workers and cluster administration:
 

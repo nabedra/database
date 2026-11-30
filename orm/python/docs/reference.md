@@ -137,12 +137,14 @@ nabedra database serve --config nabedra-database.json
 
 `init` writes `nabedra-database.json` and the protected
 `nabedra-database.auth.json`. Keep both files; the database opens only with
-them. After a stop, restart with the same `serve` command plus `--cold-start`.
-Use the `data_token` from the auth file as `NABEDRA_TOKEN`. The shortcut
-`nabedra database serve --mode fixed --storage ... --region ...` saves the same
-two files in the current directory on first launch and reuses them later.
-Tokens are 43 to 4096 characters: letters, digits and `._~+/-`, with optional
-`=` at the end. The CLI refuses other tokens, because `Database` would too.
+them. Use an empty prefix. Use the `data_token` from the auth file as
+`NABEDRA_TOKEN`. After the first run, restart with
+`nabedra database serve --config nabedra-database.json --cold-start`, but only
+once the previous `serve` process has stopped. The shortcut
+`nabedra database serve --mode fixed --storage ... --region ...` serves the files
+`init` saved in the current directory and never creates a database. `Database`
+accepts letters, digits and `._~+/-`, with optional `=` at the end. The CLI
+also requires the supervised server's 43 to 4096 characters.
 
 The CLI uses `Nabedra` as the persisted cluster identifier for new clusters.
 To attach to a cluster created by the earlier CLI, preserve its existing name
