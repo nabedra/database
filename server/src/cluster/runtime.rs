@@ -1,6 +1,6 @@
 //! Configured API process, retained controller ownership and worker enrollment.
 use super::{
-    attachment::{AttachedConfig, check_attach},
+    attachment::{AttachedConfig, attach_storage},
     controller::{
         Owner, OwnershipChange, OwnershipEvidence, OwnershipGuard, OwnershipObservation,
         OwnershipProposal, OwnershipSample,
@@ -10,7 +10,7 @@ use super::{
     membership::{
         ReadinessInput, RegistrationPlan, fence_readiness, ready_candidate, registration_plan,
     },
-    startup_material::composition::prepare_api,
+    startup_material::composition::{StartupError, prepare_api},
     state::{Config, Control, Controller, LeaseState, Policy, PolicyMode, Provisioning, Scheduler},
     store::{LoadedControl, OwnershipOutcome, PreparedMembership},
 };
@@ -1011,6 +1011,18 @@ async fn send(stream: &mut UnixStream, value: serde_json::Value, end: Instant) -
         .await
         .map_err(|_| unavailable())
 }
+const INCOMPATIBLE: &str = "incompatible_cluster";
+/// A startup refusal the supervisor reports as `incompatible_cluster`.
+fn incompatible() -> protocol::ProtocolError {
+    protocol::ProtocolError::new(
+        ErrorCode::Conflict,
+        INCOMPATIBLE,
+        protocol::Outcome::NotApplied,
+    )
+}
+fn is_incompatible(error: &protocol::ProtocolError) -> bool {
+    error.code == ErrorCode::Conflict && error.message == INCOMPATIBLE
+}
 fn supervisor() -> Result<UnixStream> {
     crate::supervisor::open().map_err(|_| invalid())
 }
@@ -1034,10 +1046,15 @@ pub async fn run_api_configured(
     )
     .map_err(|_| "startup_failed")?;
     let result = api_process(path, &mut channel, pool, cold_start).await;
-    if result.is_err() {
+    if let Err(error) = &result {
+        let code = if is_incompatible(error) {
+            "incompatible_cluster"
+        } else {
+            "startup_failed"
+        };
         let _ = send(
             &mut channel,
-            json!({"version":1,"type":"fatal","code":"startup_failed"}),
+            json!({"version":1,"type":"fatal","code":code}),
             time::now() + Duration::from_secs(2),
         )
         .await;
@@ -1170,26 +1187,27 @@ async fn api_process(
         run_id: ids::uuid_v4(),
         scheduler_term: 1,
     };
+    // Identity first: nothing is written to an existing database before it matches.
     let (attached, initialization_new) = cpu(&pool, {
         let storage = storage.clone();
         move |runtime| {
-            let catalog = runtime
-                .block_on(storage.initialize_fenced_cluster_catalog(proposed_fence, false))
-                .map_err(|e| {
-                    eprintln!("nabedra-db: catalog initialization {e}");
-                    unavailable()
-                })?;
-            let loaded = runtime
-                .block_on(storage.initialize_control(&initial, startup_end))
-                .map_err(|e| {
-                    eprintln!("nabedra-db: control initialization {e}");
-                    unavailable()
-                })?;
-            let attached = check_attach(loaded, local, &init.name, provisioning).map_err(|e| {
-                eprintln!("nabedra-db: attachment {e}");
-                invalid()
-            })?;
-            Ok((attached, catalog.catalog().fence == Some(proposed_fence)))
+            runtime
+                .block_on(attach_storage(
+                    &storage,
+                    &initial,
+                    proposed_fence,
+                    startup_end,
+                    local,
+                    &init.name,
+                    provisioning,
+                ))
+                .map_err(|e| match e {
+                    StartupError::IncompatibleCluster => incompatible(),
+                    _ => {
+                        eprintln!("nabedra-db: startup storage {e}");
+                        unavailable()
+                    }
+                })
         }
     })
     .await?;

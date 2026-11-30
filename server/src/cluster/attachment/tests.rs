@@ -511,3 +511,120 @@ async fn callback_enrollment_retains_material_and_checks_immutable_root() {
         );
     }
 }
+
+fn fence() -> crate::storage::CatalogFence {
+    crate::storage::CatalogFence {
+        run_id: ids::uuid_v4(),
+        scheduler_term: 1,
+    }
+}
+fn objects(s: &Storage<Fake>) -> std::collections::BTreeMap<String, (Vec<u8>, String)> {
+    s.backend().state.lock().unwrap().objects.clone()
+}
+async fn attach(
+    s: &Storage<Fake>,
+    f: &Fixture,
+    input: &Value,
+    proposed: crate::storage::CatalogFence,
+) -> Result<(AttachedConfig, bool), StartupError> {
+    let local = f.ready(input);
+    let initial = candidate(&local, false);
+    attach_storage(
+        s,
+        &initial,
+        proposed,
+        deadline(),
+        local,
+        "Fleet_1",
+        Provisioning::External,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn startup_creates_both_roots_only_in_an_empty_prefix() {
+    let f = Fixture::new();
+    let s = store(None);
+    let proposed = fence();
+    let (attached, new) = attach(&s, &f, &f.input(), proposed).await.unwrap();
+    assert!(new);
+    assert_eq!(attached.root().name, "Fleet_1");
+    assert_eq!(
+        s.load_cluster_catalog().await.unwrap().catalog().fence,
+        Some(proposed)
+    );
+    assert_eq!(s.backend().state.lock().unwrap().puts, 2);
+    // The same identity attaches again without any write.
+    let before = objects(&s);
+    let (_, new) = attach(&s, &f, &f.input(), fence()).await.unwrap();
+    assert!(!new);
+    assert_eq!(objects(&s), before);
+    assert_eq!(s.backend().state.lock().unwrap().puts, 2);
+}
+
+#[tokio::test]
+async fn wrong_identity_startup_leaves_an_existing_cluster_byte_for_byte_unchanged() {
+    let f = Fixture::new();
+    let s = store(None);
+    attach(&s, &f, &f.input(), fence()).await.unwrap();
+    let before = objects(&s);
+    let puts = s.backend().state.lock().unwrap().puts;
+    let other = Fixture::new();
+    for change in 0..2 {
+        let mut input = other.input();
+        if change == 0 {
+            input["cluster_id"] = ids::uuid_v4().to_string().into();
+        } else {
+            other.write("auth", serde_json::to_vec(&json!({"admin_token":"B".repeat(43),"data_token":"D".repeat(43),"enrollment_token":"E".repeat(43)})).unwrap());
+        }
+        assert_eq!(
+            attach(&s, &other, &input, fence()).await.unwrap_err(),
+            StartupError::IncompatibleCluster
+        );
+        assert_eq!(objects(&s), before);
+        assert_eq!(s.backend().state.lock().unwrap().puts, puts);
+    }
+}
+
+#[tokio::test]
+async fn standalone_catalog_without_control_root_is_never_adopted() {
+    let f = Fixture::new();
+    let s = store(None);
+    // A native standalone database: a fenced catalog and no control root.
+    s.initialize_fenced_cluster_catalog(fence(), false)
+        .await
+        .unwrap();
+    let before = objects(&s);
+    let puts = s.backend().state.lock().unwrap().puts;
+    assert_eq!(
+        attach(&s, &f, &f.input(), fence()).await.unwrap_err(),
+        StartupError::IncompatibleCluster
+    );
+    assert_eq!(objects(&s), before);
+    assert_eq!(s.backend().state.lock().unwrap().puts, puts);
+    assert_eq!(
+        s.load_control(deadline()).await.unwrap_err(),
+        crate::storage::StorageError::NotFound
+    );
+}
+
+#[tokio::test]
+async fn catalog_created_concurrently_by_another_server_is_refused() {
+    let f = Fixture::new();
+    let s = store(None);
+    let winner = crate::storage::ClusterCatalog::empty(fence(), None).unwrap();
+    // A native server creates its catalog after our read: our Create loses.
+    s.backend().state.lock().unwrap().race = Some(winner.encode().unwrap());
+    assert_eq!(
+        attach(&s, &f, &f.input(), fence()).await.unwrap_err(),
+        StartupError::IncompatibleCluster
+    );
+    assert_eq!(
+        s.backend().state.lock().unwrap().put_keys,
+        ["test/catalog.json"]
+    );
+    assert_eq!(
+        s.load_control(deadline()).await.unwrap_err(),
+        crate::storage::StorageError::NotFound
+    );
+}

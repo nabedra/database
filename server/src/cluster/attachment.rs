@@ -5,10 +5,10 @@ use super::{
         composition::{ApiReady, StartupError},
         identity,
     },
-    state::Provisioning,
+    state::{Control, Provisioning},
     store::LoadedControl,
 };
-use crate::storage::StorageError;
+use crate::storage::{CatalogFence, ObjectStore, Storage, StorageError};
 
 /// Keeps the exact observed base/token and actual local client/material alive.
 /// This value grants no readiness, controller or callback authority.
@@ -85,6 +85,93 @@ pub(crate) fn check_attach(
         return Err(incompatible());
     }
     Ok(AttachedConfig { loaded, local })
+}
+
+/// Startup over a storage prefix. Both roots are read first, and nothing is
+/// written until the stored control root matches this identity, or until the
+/// catalog and the control root are both definitely absent. A catalog without
+/// a control root is an existing standalone database: it is refused, never
+/// adopted. A cold start fences only later, after this check passed. Returns
+/// the attachment and whether this call created the catalog.
+pub(crate) async fn attach_storage<B: ObjectStore>(
+    storage: &Storage<B>,
+    initial: &Control,
+    fence: CatalogFence,
+    deadline: tokio::time::Instant,
+    local: ApiReady,
+    expected_name: &str,
+    expected_provisioning: Provisioning,
+) -> Result<(AttachedConfig, bool), StartupError> {
+    let refused = |message: &str| {
+        eprintln!("nabedra-db: {message}");
+        StartupError::IncompatibleCluster
+    };
+    let catalog = match storage.load_cluster_catalog().await {
+        Ok(loaded) if loaded.catalog().owner_cluster.is_some() => {
+            return Err(refused(
+                "the storage prefix holds a catalog owned by another cluster",
+            ));
+        }
+        Ok(loaded) => Some(loaded),
+        Err(StorageError::NotFound) => None,
+        Err(error) => return Err(control_result(Err(error)).unwrap_err()),
+    };
+    let control = match storage.load_control(deadline).await {
+        Ok(loaded) => Some(loaded),
+        Err(StorageError::NotFound) => None,
+        Err(error) => return Err(control_result(Err(error)).unwrap_err()),
+    };
+    let created = |loaded: crate::storage::LoadedClusterCatalog| {
+        if loaded.catalog().fence == Some(fence) {
+            Ok(true)
+        } else {
+            Err(refused(
+                "another server created a database in this storage prefix during startup",
+            ))
+        }
+    };
+    let create_catalog = || async {
+        match storage
+            .initialize_fenced_cluster_catalog(fence, false)
+            .await
+        {
+            Ok(loaded) => created(loaded),
+            Err(StorageError::Conflict) => Err(refused(
+                "another server created a database in this storage prefix during startup",
+            )),
+            Err(error) => Err(control_result(Err(error)).unwrap_err()),
+        }
+    };
+    match (control, catalog) {
+        (Some(control), catalog) => {
+            let attached = check_attach(control, local, expected_name, expected_provisioning)
+                .map_err(|error| {
+                    eprintln!(
+                        "nabedra-db: the storage prefix holds a different cluster; use the \
+                         config and auth files from its first launch, unchanged"
+                    );
+                    error
+                })?;
+            let new = match catalog {
+                Some(_) => false,
+                None => create_catalog().await?,
+            };
+            Ok((attached, new))
+        }
+        (None, Some(_)) => Err(refused(
+            "the storage prefix holds an existing database without a cluster control \
+             root (a standalone database); open it with `nabedra-db serve`, or choose an \
+             empty storage prefix",
+        )),
+        (None, None) => {
+            let new = create_catalog().await?;
+            let loaded = control_result(storage.initialize_control(initial, deadline).await)?;
+            Ok((
+                check_attach(loaded, local, expected_name, expected_provisioning)?,
+                new,
+            ))
+        }
+    }
 }
 #[cfg(test)]
 pub(super) mod tests;
