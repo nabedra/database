@@ -452,20 +452,17 @@ impl QueueRuntime {
         self.first_seen.lock().unwrap().remove(key);
     }
 
-    /// Retire terminal records whose results expired (see `retirable`). Every
-    /// member applies the same rule to its own copy, so no extra message is
+    /// Every member retires expired terminal records in its own copy, so no extra message is
     /// needed and a replica's tombstones cannot fill its queue bytes either.
-    fn retire_expired_records(&self, retention_ms: u64) {
+    fn retire_expired_records(&self) {
         let mut lock = self.queue.lock().unwrap();
         let Some(q) = lock.as_mut() else {
             return;
         };
         let active = self.active.lock().unwrap();
-        if retire_expired(q, now_ms(), retention_ms, |key| active.contains(key)) > 0 {
-            let present = |key: &RequestKey| q.record(key.clone()).is_some();
-            self.first_seen.lock().unwrap().retain(|key, _| present(key));
-            self.retries.lock().unwrap().retain(|key, _| present(key));
-            self.retained_data.lock().unwrap().retain(|key, _| present(key));
+        for key in q.retire_expired(now_ms(), |key| active.contains(key)) {
+            self.forget_proposal(&key);
+            self.retries.lock().unwrap().remove(key.as_ref());
         }
     }
 
@@ -710,49 +707,6 @@ fn dispatch_candidates<'a>(
         .collect::<Vec<_>>();
     candidates.sort_unstable_by_key(|r| r.sequence);
     candidates
-}
-
-/// Terminal statuses that a mutation publishes as a durable decision
-/// (`engine/identified.rs`): a same-identity retry finds that decision in the
-/// history before it could publish again, and a receipt falls back to it.
-const DECIDED_STATUSES: [u16; 5] = [200, 400, 404, 409, 413];
-
-/// Whether a terminal record can leave RAM once its result retention ended.
-/// A read retried after that executes again, as a new read; a decided
-/// mutation is answered from its durable decision. A mutation that ended
-/// without a durable decision, or whose kind is no longer known, stays as a
-/// tombstone (SCHED-5).
-fn retirable(record: &RequestRecord, now_ms: u64, retention_ms: u64) -> bool {
-    record.accepted
-        && record.state.terminal()
-        && record
-            .completed_at_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) >= retention_ms)
-        && match record.response_status {
-            Some(status) if DECIDED_STATUSES.contains(&status) => true,
-            _ => {
-                !record.body.is_empty()
-                    && crate::protocol::parse_request(&record.body)
-                        .is_ok_and(|request| !request.operation.is_mutation())
-            }
-        }
-}
-
-/// Remove every retirable record except `active` ones. Returns how many.
-pub(crate) fn retire_expired(
-    q: &mut RequestQueue,
-    now_ms: u64,
-    retention_ms: u64,
-    is_active: impl Fn(&RequestKey) -> bool,
-) -> usize {
-    let due = q
-        .records()
-        .filter(|r| retirable(r, now_ms, retention_ms) && !is_active(&r.identity()))
-        .map(|r| (r.identity(), r.version))
-        .collect::<Vec<_>>();
-    due.into_iter()
-        .filter(|(key, version)| q.retire_terminal(key.clone(), *version).is_ok())
-        .count()
 }
 
 /// How long a replica keeps an unaccepted proposal it never saw promoted.
@@ -1169,7 +1123,7 @@ impl Worker {
             if snapshot.run_id != fence.run_id {
                 return Err(unavailable());
             }
-            let mut q = RequestQueue::new(
+            let mut q = RequestQueue::new_olap(
                 snapshot.run_id,
                 snapshot.scheduler_term,
                 snapshot.membership_revision,
@@ -1180,7 +1134,7 @@ impl Worker {
             q.install_snapshot(snapshot).map_err(|e| e.protocol())?;
             q
         } else {
-            RequestQueue::new(
+            RequestQueue::new_olap(
                 fence.run_id,
                 fence.scheduler_term,
                 root.revision,
@@ -1803,7 +1757,7 @@ impl Worker {
                 {
                     return Err(http::failure(crate::protocol::ErrorCode::Unauthorized));
                 }
-                let mut q = RequestQueue::new(
+                let mut q = RequestQueue::new_olap(
                     snapshot.run_id,
                     snapshot.scheduler_term,
                     snapshot.membership_revision,
@@ -2263,8 +2217,7 @@ impl Worker {
             }
             self.queue.streams.reap(now_ms());
             self.queue.discard_stale_proposals();
-            self.queue
-                .retire_expired_records(limits(&self).result_retention_ms);
+            self.queue.retire_expired_records();
             if self.queue.has_pending() && super::stream::memory_pressure(&self.cpu) {
                 self.queue.streams.evict_speculation();
             }
@@ -3064,7 +3017,7 @@ mod join_tests {
             finish(&mut q, request + 1, true, 200, now);
             request += 2;
             now += 1_000;
-            retire_expired(&mut q, now, limits.result_retention_ms, |_| false);
+            q.retire_expired(now, |_| false);
         }
         assert!(
             q.records().count() <= 2,
@@ -3076,20 +3029,12 @@ mod join_tests {
         finish(&mut q, request, true, 401, now);
         now += 1_000;
         q.expire(now);
-        assert_eq!(
-            retire_expired(
-                &mut q,
-                now + 1,
-                limits.result_retention_ms,
-                |_| false,
-            ),
-            0
-        );
+        assert_eq!(q.retire_expired(now + 1, |_| false).len(), 0);
         assert!(q.record(id(request)).is_some_and(|r| r.result_expired));
         // An active record is never retired under its runner.
         let active: BTreeSet<RequestKey> = [RequestKey::from(id(request))].into();
         assert_eq!(
-            retire_expired(&mut q, u64::MAX, 1, |key| active.contains(key)),
+            q.retire_expired(u64::MAX, |key| active.contains(key)).len(),
             0
         );
     }
@@ -3102,12 +3047,13 @@ mod join_tests {
         let limits = QueueLimits {
             max_pending_requests: config.max_pending_requests as usize,
             max_queue_bytes_per_replica: config.max_queue_bytes_per_replica as usize,
-            max_retained_result_bytes_per_worker: config.max_retained_result_bytes_per_worker as usize,
+            max_retained_result_bytes_per_worker: config.max_retained_result_bytes_per_worker
+                as usize,
             result_retention_ms: config.result_retention_ms,
         };
         let run = id(50);
         let member = id(10);
-        let mut q = RequestQueue::new(run, 1, 1, limits, [member].into()).unwrap();
+        let mut q = RequestQueue::new_olap(run, 1, 1, limits, [member].into()).unwrap();
         let mut running = Vec::new();
         let mut refused = 0;
         for request in 100..120 {
@@ -3116,14 +3062,18 @@ mod join_tests {
                     let key = record.identity();
                     q.acknowledge(key.clone(), member).unwrap();
                     let started = q.start(key.clone(), Some(b"pin".to_vec())).unwrap();
-                    q.acknowledge_version(key.clone(), started.version, member).unwrap();
+                    q.acknowledge_version(key.clone(), started.version, member)
+                        .unwrap();
                     running.push(key);
                 }
                 Err(QueueError::Overloaded) => {
                     let error = QueueError::Overloaded.protocol();
                     assert_eq!(error.status_code(), 429);
                     assert_eq!(error.outcome, crate::protocol::Outcome::NotApplied);
-                    assert!(q.record(id(request)).is_none(), "rejected before installing work");
+                    assert!(
+                        q.record(id(request)).is_none(),
+                        "rejected before installing work"
+                    );
                     refused += 1;
                 }
                 Err(error) => panic!("unexpected admission error: {error:?}"),
@@ -3131,17 +3081,96 @@ mod join_tests {
         }
         assert!(!running.is_empty());
         assert_eq!(q.pending(), running.len());
+        let mut replica = RequestQueue::new_olap(run, 1, 1, limits, [member].into()).unwrap();
+        replica.install_snapshot(q.snapshot()).unwrap();
+        assert_eq!(replica.charged_bytes(), q.charged_bytes());
+        assert_eq!(replica.propose(body(120), 0), Err(QueueError::Overloaded));
         let data = "x".repeat((4 << 20) - 63);
         for key in running {
             let response = crate::api::response::encode_success(key.request_id, &data, false);
             assert_eq!(response.body.len(), 4 << 20);
-            let finished = q.finish(key.clone(), response.status, response.body, 1).unwrap();
-            q.acknowledge_version(key.clone(), finished.version, member).unwrap();
-            let receipt = q.lookup(run, key, 1).expect("accepted result must be observable");
-            assert_eq!(receipt.state, RequestState::Succeeded);
-            assert_eq!(receipt.result.as_ref().and_then(|v| v.as_str()), Some(data.as_str()));
+            let finished = q
+                .finish(key.clone(), response.status, response.body, 1)
+                .unwrap();
+            replica.install(finished.clone()).unwrap();
+            for queue in [&mut q, &mut replica] {
+                queue
+                    .acknowledge_version(key.clone(), finished.version, member)
+                    .unwrap();
+                let receipt = queue
+                    .lookup(run, key.clone(), 1)
+                    .expect("accepted result must be observable");
+                assert_eq!(receipt.state, RequestState::Succeeded);
+                assert_eq!(
+                    receipt.result.as_ref().and_then(|v| v.as_str()),
+                    Some(data.as_str())
+                );
+            }
         }
         assert!(refused > 0, "overload must be decided before the read runs");
+    }
+
+    #[test]
+    fn q02_default_result_cap_admits_ten_small_dashboard_charts_per_refresh() {
+        let config = crate::config::ExecutionConfig::default();
+        let limits = QueueLimits {
+            max_pending_requests: config.max_pending_requests as usize,
+            max_queue_bytes_per_replica: config.max_queue_bytes_per_replica as usize,
+            max_retained_result_bytes_per_worker: config.max_retained_result_bytes_per_worker
+                as usize,
+            result_retention_ms: config.result_retention_ms,
+        };
+        let member = id(10);
+        let mut q = RequestQueue::new_olap(id(50), 1, 1, limits, [member].into()).unwrap();
+        let rows = (0..100)
+            .map(|index| {
+                serde_json::json!({
+                    "day": "2026-11-30",
+                    "workspace": format!("team-{index:03}"),
+                    "requests": index * 26,
+                })
+            })
+            .collect::<Vec<_>>();
+        let rows = serde_json::to_value(rows).unwrap();
+        let count = serde_json::json!(100_000);
+        for refresh in 0..30 {
+            let now = (refresh * 10_000) as u64;
+            let mut results = Vec::new();
+            for chart in 0..10 {
+                let request = id(1000 + refresh * 10 + chart);
+                let (operation, data) = if chart < 4 {
+                    ("query.count", &count)
+                } else {
+                    ("query.collect", &rows)
+                };
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "request_id": request,
+                    "operation": operation,
+                    "payload": {
+                        "table_id": id(51),
+                        "query": {"select": null, "filter": null, "order_by": null, "limit": 100},
+                    },
+                }))
+                .unwrap();
+                q.propose(body, now).unwrap();
+                q.acknowledge(request, member).unwrap();
+                results.push(crate::api::response::encode_success(request, data, false));
+            }
+            assert_eq!(q.pending(), 10, "all charts overlap at admission");
+            assert!(q.charged_bytes().1 <= limits.max_retained_result_bytes_per_worker);
+            for (chart, result) in results.into_iter().enumerate() {
+                assert_eq!(result.status, 200);
+                let request = id(1000 + refresh * 10 + chart as u128);
+                q.finish(request, result.status, result.body, now).unwrap();
+            }
+        }
+        let (_, retained) = q.charged_bytes();
+        assert_eq!(q.records().count(), 300);
+        assert!(
+            retained < (2 << 20),
+            "dashboard fixture retained {retained} bytes"
+        );
+        eprintln!("five minutes of chart refreshes retained {retained} encoded bytes");
     }
 
     #[test]
@@ -3164,7 +3193,7 @@ mod join_tests {
             .lock()
             .unwrap()
             .insert(key.clone(), (3, nabedra_rt::time::now()));
-        runtime.retire_expired_records(1);
+        runtime.retire_expired_records();
         assert!(
             runtime
                 .queue

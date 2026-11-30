@@ -6,8 +6,15 @@ use crate::protocol::{self, ProtocolError};
 use crate::storage::context::{RequestContext, StorageKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
+
+/// A successful OLAP count serializes a single u64. Keep ample room for its
+/// protocol envelope and common errors without reserving 8 MiB per count.
+const COUNT_RESULT_BYTES: usize = 4 << 10;
 
 #[derive(Debug, Clone, Copy)]
 pub struct QueueLimits {
@@ -116,18 +123,12 @@ impl RequestRecord {
 
     fn queue_bytes(&self) -> Result<usize, QueueError> {
         // Include allocator/tree/record metadata, all request and pinned snapshot
-        // bytes, the serialized context plus its separate composite-key copy,
-        // and bounded UUID replication evidence. Results have their own cap.
+        // bytes, the serialized context plus its separate composite-key copy.
+        // Replication evidence and results are charged separately.
         1024usize
             .checked_add(self.body.len())
             .and_then(|n| n.checked_add(self.context_bytes().ok()?.checked_mul(2)?))
             .and_then(|n| n.checked_add(self.pinned_catalog.as_ref().map_or(0, Vec::len)))
-            .and_then(|n| {
-                self.replicas
-                    .len()
-                    .checked_mul(32)
-                    .and_then(|m| n.checked_add(m))
-            })
             .ok_or(QueueError::Overloaded)
     }
     #[cfg(any(feature = "olap", test))]
@@ -175,19 +176,59 @@ pub struct RequestQueue {
     members: BTreeSet<Uuid>,
     limits: QueueLimits,
     metadata_bytes_per_record: usize,
+    reserve_read_results: bool,
     next_sequence: u64,
-    records: BTreeMap<RequestKey, RequestRecord>,
+    records: BTreeMap<Arc<RequestKey>, StoredRecord>,
+    sequences: BTreeSet<u64>,
+    expiry: BTreeSet<(u64, Arc<RequestKey>)>,
+    #[cfg(feature = "olap")]
+    retirement: BTreeSet<(u64, Arc<RequestKey>)>,
+    pending_by_scope: BTreeMap<StorageKey, usize>,
+    pending: usize,
+    queue_bytes: usize,
+    result_charge: usize,
+    acknowledgments: usize,
+}
+struct StoredRecord {
+    record: RequestRecord,
+    queue_bytes: usize,
+    result_charge: usize,
+    read_result_limit: Option<usize>,
+}
+impl StoredRecord {
+    fn pending(&self) -> usize {
+        usize::from(!self.record.state.terminal())
+    }
+
+    #[cfg(feature = "olap")]
+    fn can_retire(&self) -> bool {
+        // These are the statuses of indexed mutation decisions. Other
+        // mutation outcomes (or legacy records whose kind is unknown) keep
+        // their identity in RAM. Reads may run again after their receipt TTL.
+        self.record.accepted
+            && (self.read_result_limit.is_some()
+                || matches!(
+                    self.record.response_status,
+                    Some(200 | 400 | 404 | 409 | 413)
+                ))
+    }
 }
 /// Fully decoded/hashed input, prepared under an execution memory/CPU owner
 /// before taking the short queue-state lock. Its contents cannot be modified.
-pub struct ValidatedRecord(RequestRecord);
+pub struct ValidatedRecord {
+    record: RequestRecord,
+    read_result_limit: Option<usize>,
+}
 impl ValidatedRecord {
     pub fn prepare(record: RequestRecord) -> Result<Self, QueueError> {
-        validate_record_contents(&record)?;
-        Ok(Self(record))
+        let read_result_limit = validate_record_contents(&record)?;
+        Ok(Self {
+            record,
+            read_result_limit,
+        })
     }
     pub fn record(&self) -> &RequestRecord {
-        &self.0
+        &self.record
     }
 }
 
@@ -215,7 +256,7 @@ impl ValidatedResponse {
     }
 }
 
-fn validate_record_contents(record: &RequestRecord) -> Result<(), QueueError> {
+fn validate_record_contents(record: &RequestRecord) -> Result<Option<usize>, QueueError> {
     // Recovery validates accepted credentials at their original epoch.
     if let Some(c) = &record.context {
         c.validate(0).map_err(|_| QueueError::Invalid)?;
@@ -225,17 +266,24 @@ fn validate_record_contents(record: &RequestRecord) -> Result<(), QueueError> {
     }
     let expired_identity =
         record.result_expired && record.state.terminal() && record.body.is_empty();
+    let read_result_limit = if expired_identity {
+        None
+    } else {
+        let request = protocol::parse_request(&record.body).map_err(|_| QueueError::Invalid)?;
+        if record.digest != digest(&record.body) || request.request_id != record.request_id {
+            return Err(QueueError::Invalid);
+        }
+        match request.operation {
+            protocol::Operation::Count(_) => Some(COUNT_RESULT_BYTES),
+            operation if !operation.is_mutation() => Some(protocol::MAX_BODY_BYTES),
+            _ => None,
+        }
+    };
     if record.sequence == 0
         || record.version == 0
         || record.version == u64::MAX
         || record.digest.len() != 64
         || !record.digest.bytes().all(|b| b.is_ascii_hexdigit())
-        || (!expired_identity
-            && (record.digest != digest(&record.body)
-                || protocol::parse_request(&record.body)
-                    .map_err(|_| QueueError::Invalid)?
-                    .request_id
-                    != record.request_id))
         || record
             .pinned_catalog
             .as_ref()
@@ -265,7 +313,7 @@ fn validate_record_contents(record: &RequestRecord) -> Result<(), QueueError> {
     if record.state.terminal() && !record.result_expired && record.response_body.is_none() {
         return Err(QueueError::Invalid);
     }
-    Ok(())
+    Ok(read_result_limit)
 }
 impl RequestQueue {
     pub fn new(
@@ -284,6 +332,22 @@ impl RequestQueue {
             0,
         )
     }
+    /// Reserve a full encoded response on every copy before admitting a read.
+    /// This policy belongs to the OLAP queue. Other queue callers retain their
+    /// existing accounting and can provide their own execution reservations.
+    #[cfg(feature = "olap")]
+    pub(crate) fn new_olap(
+        run_id: Uuid,
+        scheduler_term: u64,
+        membership_revision: u64,
+        limits: QueueLimits,
+        members: BTreeSet<Uuid>,
+    ) -> Result<Self, QueueError> {
+        let mut queue = Self::new(run_id, scheduler_term, membership_revision, limits, members)?;
+        queue.reserve_read_results = true;
+        Ok(queue)
+    }
+
     /// Additional fixed worker metadata shares the queue-byte ceiling. Existing
     /// runtimes use zero; callers reserve each slot before installing a record.
     pub(crate) fn new_with_metadata_overhead(
@@ -309,8 +373,18 @@ impl RequestQueue {
             members,
             limits,
             metadata_bytes_per_record,
+            reserve_read_results: false,
             next_sequence: 1,
             records: BTreeMap::new(),
+            sequences: BTreeSet::new(),
+            expiry: BTreeSet::new(),
+            #[cfg(feature = "olap")]
+            retirement: BTreeSet::new(),
+            pending_by_scope: BTreeMap::new(),
+            pending: 0,
+            queue_bytes: 0,
+            result_charge: 0,
+            acknowledgments: 0,
         })
     }
     pub fn run_id(&self) -> Uuid {
@@ -327,7 +401,7 @@ impl RequestQueue {
     }
     pub fn record(&self, id: impl Into<RequestKey>) -> Option<&RequestRecord> {
         let id = id.into();
-        self.records.get(&id)
+        self.records.get(&id).map(|entry| &entry.record)
     }
     /// Roll back only an exact proposal that has never been accepted. Accepted
     /// records retain their logical identity through every execution outcome.
@@ -338,43 +412,37 @@ impl RequestQueue {
         version: u64,
     ) -> Result<(), QueueError> {
         let id = id.into();
-        let record = self.records.get(&id).ok_or(QueueError::NotFound)?;
+        let record = &self.records.get(&id).ok_or(QueueError::NotFound)?.record;
         if record.accepted || record.version != version || record.state != RequestState::Queued {
             return Err(QueueError::Conflict);
         }
-        self.records.remove(&id);
+        self.take_record(&id);
         Ok(())
     }
     /// The caller must already hold a durable, non-executable terminal identity
     /// proof. This removes RAM only and never creates a reusable identity.
-    #[cfg(any(feature = "oltp", feature = "olap"))]
+    #[cfg(feature = "oltp")]
     pub(crate) fn retire_terminal(
         &mut self,
         id: impl Into<RequestKey>,
         version: u64,
     ) -> Result<(), QueueError> {
         let id = id.into();
-        let record = self.records.get(&id).ok_or(QueueError::NotFound)?;
+        let record = &self.records.get(&id).ok_or(QueueError::NotFound)?.record;
         if !record.accepted || !record.state.terminal() || record.version != version {
             return Err(QueueError::Conflict);
         }
-        self.records.remove(&id);
+        self.take_record(&id);
         Ok(())
     }
     pub fn pending(&self) -> usize {
-        self.records
-            .values()
-            .filter(|r| !r.state.terminal())
-            .count()
+        self.pending
     }
     pub fn charged_bytes(&self) -> (usize, usize) {
-        self.records.values().fold((0, 0), |(q, r), record| {
-            (
-                q.saturating_add(record.queue_bytes().unwrap_or(usize::MAX))
-                    .saturating_add(self.metadata_bytes_per_record),
-                r.saturating_add(record.result_bytes()),
-            )
-        })
+        (
+            self.queue_bytes + self.acknowledgments * 32,
+            self.result_charge,
+        )
     }
     pub fn propose(&mut self, body: Vec<u8>, now_ms: u64) -> Result<RequestRecord, QueueError> {
         self.propose_with_context(body, None, now_ms)
@@ -408,7 +476,7 @@ impl RequestQueue {
             c.validate(now_ms / 1000).map_err(|_| QueueError::Invalid)?;
         }
         let request = protocol::parse_request(&body).map_err(|_| QueueError::Invalid)?;
-        if let Some(record) = self.records.get(&RequestKey {
+        if let Some(record) = self.record(RequestKey {
             storage: context
                 .as_ref()
                 .map(|c| c.storage_key())
@@ -475,7 +543,7 @@ impl RequestQueue {
         if !incoming.replicas.is_empty() {
             return Err(QueueError::Invalid);
         }
-        if let Some(local) = self.records.get(&incoming.identity()) {
+        if let Some(local) = self.record(incoming.identity()) {
             Self::check_identity(local, incoming)?;
             if local.pinned_catalog != incoming.pinned_catalog
                 || local.state.terminal()
@@ -533,94 +601,94 @@ impl RequestQueue {
         Ok(())
     }
     pub fn install_validated(&mut self, prepared: ValidatedRecord) -> Result<(), QueueError> {
-        let record = prepared.0;
+        let ValidatedRecord {
+            mut record,
+            read_result_limit,
+        } = prepared;
         self.validate_record(&record)?;
-        if let Some(old) = self.records.get(&record.identity()) {
-            Self::check_identity(old, &record)?;
-            if record.version < old.version {
+        let key = record.identity();
+        if let Some(old) = self.records.get(&key) {
+            Self::check_identity(&old.record, &record)?;
+            if record.version < old.record.version {
                 return Err(QueueError::Stale);
             }
-            Self::check_successor(old, &record)?;
-            if record.version == old.version {
-                let mut merged = old.clone();
+            Self::check_successor(&old.record, &record)?;
+            if record.version == old.record.version {
+                let mut merged = old.record.clone();
                 merged.replicas.extend(record.replicas.iter().copied());
-                let mut incoming = record.clone();
-                incoming.replicas = merged.replicas.clone();
-                if merged != incoming {
+                record.replicas = merged.replicas.clone();
+                if merged != record {
                     return Err(QueueError::Conflict);
                 }
-                // Replication evidence is bounded by membership.
-                self.check_capacity(&merged)?;
-                self.records.insert(record.identity(), merged);
-                return Ok(());
             }
-        } else if self.records.values().any(|r| r.sequence == record.sequence) {
+        } else if self.sequences.contains(&record.sequence) {
             return Err(QueueError::Conflict);
         }
-        self.check_capacity(&record)?;
+        let queue_bytes = self.record_queue_bytes(&record)?;
+        let pending = !record.state.terminal();
+        let result_charge = if pending && self.reserve_read_results {
+            read_result_limit.unwrap_or(0)
+        } else {
+            record.result_bytes()
+        };
+        self.check_capacity(&key, queue_bytes, result_charge, pending)?;
         self.next_sequence = self.next_sequence.max(
             record
                 .sequence
                 .checked_add(1)
                 .ok_or(QueueError::Overloaded)?,
         );
-        self.records.insert(record.identity(), record);
+        let key = self
+            .take_record(&key)
+            .map_or_else(|| Arc::new(key), |(key, _)| key);
+        self.insert_record(
+            key,
+            StoredRecord {
+                record,
+                queue_bytes,
+                result_charge,
+                read_result_limit,
+            },
+        );
         Ok(())
     }
-    fn check_capacity(&self, incoming: &RequestRecord) -> Result<(), QueueError> {
-        let mut pending = usize::from(!incoming.state.terminal());
-        let mut bytes = incoming
+
+    fn record_queue_bytes(&self, record: &RequestRecord) -> Result<usize, QueueError> {
+        record
             .queue_bytes()?
             .checked_add(self.metadata_bytes_per_record)
+            .ok_or(QueueError::Overloaded)
+    }
+
+    fn check_capacity(
+        &self,
+        key: &RequestKey,
+        queue_bytes: usize,
+        result_charge: usize,
+        pending: bool,
+    ) -> Result<(), QueueError> {
+        let old = self.records.get(key);
+        let old_pending = old.map_or(0, StoredRecord::pending);
+        let pending = usize::from(pending);
+        // Reserve one ACK per ready member from initial installation.
+        let count = self.records.len() + usize::from(old.is_none());
+        let ack_bytes = count
+            .checked_mul(self.members.len())
+            .and_then(|n| n.checked_mul(32))
             .ok_or(QueueError::Overloaded)?;
-        // Reserve all-ready acknowledgment metadata at initial installation, so
-        // acceptance cannot fail solely because proof UUIDs grow afterward.
-        bytes = bytes
-            .checked_add(
-                self.members
-                    .len()
-                    .saturating_sub(incoming.replicas.len())
-                    .checked_mul(32)
-                    .ok_or(QueueError::Overloaded)?,
-            )
+        let bytes = (self.queue_bytes - old.map_or(0, |entry| entry.queue_bytes))
+            .checked_add(queue_bytes)
+            .and_then(|n| n.checked_add(ack_bytes))
             .ok_or(QueueError::Overloaded)?;
-        let scope = incoming.identity().storage;
-        let mut scope_pending = usize::from(!incoming.state.terminal());
-        let mut results = incoming.result_bytes();
-        for old in self
-            .records
-            .values()
-            .filter(|r| r.identity() != incoming.identity())
-        {
-            if scope.is_some() && scope == old.identity().storage && !old.state.terminal() {
-                scope_pending = scope_pending.checked_add(1).ok_or(QueueError::Overloaded)?;
-            }
-            pending = pending
-                .checked_add(usize::from(!old.state.terminal()))
-                .ok_or(QueueError::Overloaded)?;
-            bytes = bytes
-                .checked_add(old.queue_bytes()?)
-                .and_then(|n| n.checked_add(self.metadata_bytes_per_record))
-                .and_then(|n| {
-                    n.checked_add(
-                        self.members
-                            .len()
-                            .saturating_sub(old.replicas.len())
-                            .checked_mul(32)?,
-                    )
-                })
-                .ok_or(QueueError::Overloaded)?;
-            results = results
-                .checked_add(old.result_bytes())
-                .ok_or(QueueError::Overloaded)?;
-        }
-        // The configured authenticated data bearer has one stable quota scope
-        // per storage target. Credential/expiry rotation cannot create capacity.
-        // Application middleware owns finer user quotas. All scopes still share
-        // this physical worker's global byte/count limits.
+        let results = (self.result_charge - old.map_or(0, |entry| entry.result_charge))
+            .checked_add(result_charge)
+            .ok_or(QueueError::Overloaded)?;
+        // Credential rotation leaves the same stable scope per storage target.
         let per_scope = self.limits.max_pending_requests.div_ceil(4).max(1);
-        if scope.is_some() && scope_pending > per_scope
-            || pending > self.limits.max_pending_requests
+        if key.storage.as_ref().is_some_and(|scope| {
+            self.pending_by_scope.get(scope).copied().unwrap_or(0) - old_pending + pending
+                > per_scope
+        }) || self.pending - old_pending + pending > self.limits.max_pending_requests
             || bytes > self.limits.max_queue_bytes_per_replica
             || results > self.limits.max_retained_result_bytes_per_worker
         {
@@ -628,6 +696,56 @@ impl RequestQueue {
         }
         Ok(())
     }
+
+    fn insert_record(&mut self, key: Arc<RequestKey>, entry: StoredRecord) {
+        let record = &entry.record;
+        self.sequences.insert(record.sequence);
+        self.queue_bytes += entry.queue_bytes;
+        self.result_charge += entry.result_charge;
+        self.acknowledgments += record.replicas.len();
+        if entry.pending() != 0 {
+            self.pending += 1;
+            if let Some(scope) = &key.storage {
+                *self.pending_by_scope.entry(scope.clone()).or_default() += 1;
+            }
+        }
+        if let Some(time) = record.completed_at_ms {
+            if !record.result_expired {
+                self.expiry.insert((time, key.clone()));
+            }
+            #[cfg(feature = "olap")]
+            if entry.can_retire() {
+                self.retirement.insert((time, key.clone()));
+            }
+        }
+        self.records.insert(key, entry);
+    }
+
+    fn take_record(&mut self, key: &RequestKey) -> Option<(Arc<RequestKey>, StoredRecord)> {
+        let (key, entry) = self.records.remove_entry(key)?;
+        let record = &entry.record;
+        self.sequences.remove(&record.sequence);
+        self.queue_bytes -= entry.queue_bytes;
+        self.result_charge -= entry.result_charge;
+        self.acknowledgments -= record.replicas.len();
+        if entry.pending() != 0 {
+            self.pending -= 1;
+            if let Some(scope) = &key.storage {
+                let pending = self.pending_by_scope.get_mut(scope).expect("pending scope");
+                *pending -= 1;
+                if *pending == 0 {
+                    self.pending_by_scope.remove(scope);
+                }
+            }
+        }
+        if let Some(time) = record.completed_at_ms {
+            self.expiry.remove(&(time, key.clone()));
+            #[cfg(feature = "olap")]
+            self.retirement.remove(&(time, key.clone()));
+        }
+        Some((key, entry))
+    }
+
     /// Call only after this member authenticated installation of this exact version.
     pub fn acknowledge(
         &mut self,
@@ -635,7 +753,7 @@ impl RequestQueue {
         member: Uuid,
     ) -> Result<RequestRecord, QueueError> {
         let id = id.into();
-        let version = self.records.get(&id).ok_or(QueueError::NotFound)?.version;
+        let version = self.record(id.clone()).ok_or(QueueError::NotFound)?.version;
         self.acknowledge_version(id, version, member)
     }
     pub fn acknowledge_version(
@@ -659,7 +777,11 @@ impl RequestQueue {
         if !self.members.contains(&member) {
             return Err(QueueError::Stale);
         }
-        let record = self.records.get_mut(&id.into()).ok_or(QueueError::Stale)?;
+        let record = &mut self
+            .records
+            .get_mut(&id.into())
+            .ok_or(QueueError::Stale)?
+            .record;
         if record.version != version {
             return Err(QueueError::Stale);
         }
@@ -669,7 +791,7 @@ impl RequestQueue {
         } else {
             None
         };
-        record.replicas.insert(member);
+        self.acknowledgments += usize::from(record.replicas.insert(member));
         if let Some(next) = next {
             record.accepted = true;
             record.version = next;
@@ -678,10 +800,11 @@ impl RequestQueue {
     }
     #[cfg(feature = "oltp")]
     pub(crate) fn accept_payload(&mut self, id: Uuid) -> Result<(), QueueError> {
-        let record = self
+        let record = &mut self
             .records
             .get_mut(&id.into())
-            .ok_or(QueueError::NotFound)?;
+            .ok_or(QueueError::NotFound)?
+            .record;
         if record.accepted {
             return Ok(());
         }
@@ -697,8 +820,7 @@ impl RequestQueue {
     }
     pub fn ready(&self, id: impl Into<RequestKey>) -> bool {
         let id = id.into();
-        self.records
-            .get(&id)
+        self.record(id)
             .is_some_and(|r| r.accepted && r.replicas == self.members)
     }
     pub fn start(
@@ -710,7 +832,7 @@ impl RequestQueue {
         if !self.ready(id.clone()) {
             return Err(QueueError::Unavailable);
         }
-        let mut record = self.records.get(&id).ok_or(QueueError::NotFound)?.clone();
+        let mut record = self.record(id.clone()).ok_or(QueueError::NotFound)?.clone();
         if !matches!(
             record.state,
             RequestState::Queued | RequestState::Reconciling
@@ -749,7 +871,7 @@ impl RequestQueue {
         state: RequestState,
     ) -> Result<RequestRecord, QueueError> {
         let id = id.into();
-        let mut record = self.records.get(&id).ok_or(QueueError::NotFound)?.clone();
+        let mut record = self.record(id.clone()).ok_or(QueueError::NotFound)?.clone();
         if !record.accepted
             || record.state.terminal()
             || !matches!(state, RequestState::Committing | RequestState::Reconciling)
@@ -796,7 +918,7 @@ impl RequestQueue {
         &mut self,
         id: RequestKey,
         status: u16,
-        body: Vec<u8>,
+        mut body: Vec<u8>,
         now_ms: u64,
         retain: bool,
         prevalidated: bool,
@@ -804,12 +926,27 @@ impl RequestQueue {
         if !retain {
             self.expire(now_ms);
         }
-        let mut record = self.records.get(&id).ok_or(QueueError::NotFound)?.clone();
+        let entry = self.records.get(&id).ok_or(QueueError::NotFound)?;
+        let mut record = entry.record.clone();
         if !record.accepted || record.state.terminal() || !(200..600).contains(&status) {
             return Err(QueueError::Conflict);
         }
         if !prevalidated {
             validate_response(id.request_id, status, &body)?;
+        }
+        if self.reserve_read_results
+            && let Some(limit) = entry.read_result_limit
+            && body.len() > limit
+        {
+            if status == 200 {
+                return Err(QueueError::Invalid);
+            }
+            // Preserve the error code and certainty when diagnostics exceed
+            // a count's bounded response envelope.
+            let mut response: protocol::ErrorResponse =
+                serde_json::from_slice(&body).map_err(|_| QueueError::Invalid)?;
+            response.error.message = "read failed; error detail exceeds its response budget".into();
+            body = serde_json::to_vec(&response).map_err(|_| QueueError::Invalid)?;
         }
         record.state = if status == 200 {
             RequestState::Succeeded
@@ -820,15 +957,19 @@ impl RequestQueue {
         record.response_body = Some(body);
         record.completed_at_ms = Some(now_ms);
         // Terminal conservation wins over result retention at a finite result
-        // cap. Never strand a committed mutation in Running; lookup explicitly
-        // reports unavailable and durable history can recover its decision.
-        if self.check_capacity(&record) == Err(QueueError::Overloaded) {
-            if retain {
+        // cap. Durable history can recover a mutation's decision. An OLAP
+        // read replaces its reservation with at most that many encoded bytes.
+        if self.check_capacity(&id, entry.queue_bytes, record.result_bytes(), false)
+            == Err(QueueError::Overloaded)
+        {
+            if retain || self.reserve_read_results && entry.read_result_limit.is_some() {
                 return Err(QueueError::Overloaded);
             }
             record.response_body = None;
             record.result_expired = true;
-            record.body.clear();
+            if !cfg!(feature = "olap") || entry.read_result_limit.is_none() {
+                record.body = Vec::new();
+            }
             record.pinned_catalog = None;
         }
         self.changed(record)
@@ -843,7 +984,7 @@ impl RequestQueue {
         if run_id != self.run_id {
             return Err(QueueError::Abandoned);
         }
-        let record = self.records.get(&id).ok_or(QueueError::NotFound)?;
+        let record = &self.records.get(&id).ok_or(QueueError::NotFound)?.record;
         if !record.accepted {
             return Err(QueueError::Unavailable);
         }
@@ -880,23 +1021,61 @@ impl RequestQueue {
         })
     }
     pub fn expire(&mut self, now_ms: u64) {
-        for record in self.records.values_mut() {
-            if !record.result_expired
-                && record
-                    .completed_at_ms
-                    .is_some_and(|t| now_ms.saturating_sub(t) >= self.limits.result_retention_ms)
+        let Some(cutoff) = now_ms.checked_sub(self.limits.result_retention_ms) else {
+            return;
+        };
+        while let Some((_, key)) = self.expiry.first().filter(|(time, _)| *time <= cutoff) {
+            let key = key.clone();
+            let (key, mut entry) = self.take_record(&key).expect("indexed result");
+            let record = &mut entry.record;
+            record.response_body = None;
+            entry.result_charge = 0;
+            // An expired failed read may still be copied before the pump
+            // retires it. Keep its original operation so a fresh receiver
+            // can distinguish it from a non-durable mutation tombstone.
+            if !cfg!(feature = "olap")
+                || entry.read_result_limit.is_none()
+                || matches!(record.response_status, Some(200 | 400 | 404 | 409 | 413))
             {
-                record.response_body = None;
-                record.body.clear();
-                record.pinned_catalog = None;
-                record.result_expired = true;
-                record.version = record.version.saturating_add(1);
-                record.replicas.clear();
+                entry.queue_bytes -= record.body.len();
+                record.body = Vec::new();
             }
+            entry.queue_bytes -= record.pinned_catalog.as_ref().map_or(0, Vec::len);
+            record.pinned_catalog = None;
+            record.result_expired = true;
+            record.version = record.version.saturating_add(1);
+            record.replicas.clear();
+            self.insert_record(key, entry);
         }
     }
+
+    /// OLAP's completed reads and indexed mutation decisions can leave RAM
+    /// after their receipt TTL. Walk the due prefix, even if their results
+    /// were already expired by another admission, settlement, or replica.
+    #[cfg(feature = "olap")]
+    pub(crate) fn retire_expired(
+        &mut self,
+        now_ms: u64,
+        is_active: impl Fn(&RequestKey) -> bool,
+    ) -> Vec<Arc<RequestKey>> {
+        let Some(cutoff) = now_ms.checked_sub(self.limits.result_retention_ms) else {
+            return Vec::new();
+        };
+        let due: Vec<_> = self
+            .retirement
+            .iter()
+            .take_while(|(time, _)| *time <= cutoff)
+            .filter(|(_, key)| !is_active(key))
+            .map(|(_, key)| key.clone())
+            .collect();
+        for key in &due {
+            self.take_record(key);
+        }
+        due
+    }
+
     pub fn records(&self) -> impl Iterator<Item = &RequestRecord> {
-        self.records.values()
+        self.records.values().map(|entry| &entry.record)
     }
     #[cfg(feature = "oltp")]
     pub(crate) fn record_after(&self, after: Option<Uuid>) -> Option<Uuid> {
@@ -905,18 +1084,20 @@ impl RequestQueue {
         // records solely by the operation UUID.
         let start = after.map_or(Unbounded, |id| Excluded(RequestKey::from(id)));
         self.records
-            .range((start, Unbounded))
+            .range::<RequestKey, _>((start, Unbounded))
             .next()
             .map(|(key, _)| key.request_id)
     }
     pub fn snapshot_page(&self, after_sequence: Option<u64>) -> (QueueSnapshot, bool) {
         let next = self
-            .records
-            .values()
+            .records()
             .filter(|r| after_sequence.is_none_or(|after| r.sequence > after))
             .min_by_key(|r| r.sequence);
-        let more =
-            next.is_some_and(|next| self.records.values().any(|r| r.sequence > next.sequence));
+        let more = next.is_some_and(|next| {
+            self.sequences
+                .last()
+                .is_some_and(|last| *last > next.sequence)
+        });
         (
             QueueSnapshot {
                 run_id: self.run_id,
@@ -934,7 +1115,7 @@ impl RequestQueue {
             scheduler_term: self.scheduler_term,
             membership_revision: self.membership_revision,
             members: self.members.clone(),
-            records: self.records.values().cloned().collect(),
+            records: self.records().cloned().collect(),
         }
     }
     /// Atomic preflight: a too-small joining replica installs no partial queue.
@@ -954,13 +1135,13 @@ impl RequestQueue {
             self.members.clone(),
             self.metadata_bytes_per_record,
         )?;
+        replacement.reserve_read_results = self.reserve_read_results;
         for record in snapshot.records {
             replacement.install(record)?;
         }
-        for old in self.records.values() {
+        for old in self.records() {
             let incoming = replacement
-                .records
-                .get(&old.identity())
+                .record(old.identity())
                 .ok_or(QueueError::Conflict)?;
             if incoming.version < old.version
                 || incoming.digest != old.digest
@@ -1002,35 +1183,25 @@ impl RequestQueue {
         {
             return Err(QueueError::Stale);
         }
-        let mut queue_bytes = 0usize;
-        for record in self.records.values() {
-            if record.version.checked_add(1).is_none_or(|v| v == u64::MAX) {
-                return Err(QueueError::Invalid);
-            }
-            let old_ack_bytes = record
-                .replicas
-                .len()
-                .checked_mul(32)
-                .ok_or(QueueError::Overloaded)?;
-            let new_ack_bytes = members
-                .len()
-                .checked_mul(32)
-                .ok_or(QueueError::Overloaded)?;
-            queue_bytes = queue_bytes
-                .checked_add(
-                    record
-                        .queue_bytes()?
-                        .checked_add(self.metadata_bytes_per_record)
-                        .and_then(|n| n.checked_sub(old_ack_bytes))
-                        .and_then(|n| n.checked_add(new_ack_bytes))
-                        .ok_or(QueueError::Overloaded)?,
-                )
-                .ok_or(QueueError::Overloaded)?;
+        if self
+            .records()
+            .any(|record| record.version.checked_add(1).is_none_or(|v| v == u64::MAX))
+        {
+            return Err(QueueError::Invalid);
         }
+        let queue_bytes = self
+            .records
+            .len()
+            .checked_mul(members.len())
+            .and_then(|n| n.checked_mul(32))
+            .and_then(|n| n.checked_add(self.queue_bytes))
+            .ok_or(QueueError::Overloaded)?;
         if queue_bytes > self.limits.max_queue_bytes_per_replica {
             return Err(QueueError::Overloaded);
         }
-        for record in self.records.values_mut() {
+        self.acknowledgments = 0;
+        for entry in self.records.values_mut() {
+            let record = &mut entry.record;
             record.scheduler_term = term;
             record.membership_revision = membership_revision;
             record.replicas.clear();

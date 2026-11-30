@@ -130,7 +130,7 @@ impl LocalQueue {
                 as usize,
             result_retention_ms: self.config.result_retention_ms,
         };
-        let queue = RequestQueue::new(
+        let queue = RequestQueue::new_olap(
             fence.run_id,
             term,
             1,
@@ -172,12 +172,7 @@ impl LocalQueue {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
             let active = self.active.lock().unwrap();
-            crate::node::queue_runtime::retire_expired(
-                q,
-                now(),
-                self.config.result_retention_ms,
-                |key| active.contains(&key.request_id),
-            );
+            q.retire_expired(now(), |key| active.contains(&key.request_id));
             if q.record(id).is_some_and(|record| {
                 record.accepted && (record.state.terminal() || active.contains(&id))
             }) {
@@ -979,9 +974,18 @@ mod tests {
             "table.drop",
             serde_json::json!({"table_id":missing_table}),
         );
-        let first = queue.submit(engine.clone(), mutation_body.clone()).await.unwrap();
+        let first = queue
+            .submit(engine.clone(), mutation_body.clone())
+            .await
+            .unwrap();
         assert_eq!(queue.wait(&engine, &first).await.unwrap().status, 404);
-        let durable_revision = engine.storage().load_cluster_catalog().await.unwrap().catalog().revision;
+        let durable_revision = engine
+            .storage()
+            .load_cluster_catalog()
+            .await
+            .unwrap()
+            .catalog()
+            .revision;
 
         let id = nabedra_rt::ids::uuid_v4();
         for round in 0..256 {
@@ -989,31 +993,62 @@ mod tests {
                 let mut state = queue.state.lock().unwrap();
                 let q = state.as_mut().unwrap();
                 let id = nabedra_rt::ids::uuid_v4();
-                let proposal = q.propose(request(id, "table.list", serde_json::json!({})), 0).unwrap();
-                q.acknowledge_version(id, proposal.version, queue.member).unwrap();
+                let proposal = q
+                    .propose(request(id, "table.list", serde_json::json!({})), 0)
+                    .unwrap();
+                q.acknowledge_version(id, proposal.version, queue.member)
+                    .unwrap();
                 let failure = crate::api::response::encode_error(
                     Some(id),
-                    ProtocolError::new(ErrorCode::StorageUnavailable, "fixture failure", Outcome::NotApplied),
+                    ProtocolError::new(
+                        ErrorCode::StorageUnavailable,
+                        "fixture failure",
+                        Outcome::NotApplied,
+                    ),
                 );
                 q.finish(id, failure.status, failure.body, 0).unwrap();
                 // A concurrent completion may expire results before the next
                 // admission wakes up. Use an explicit time instead of sleep.
                 q.expire(500);
             }
-            let record = queue.submit(engine.clone(), request(id, "table.list", serde_json::json!({}))).await
+            let record = queue
+                .submit(
+                    engine.clone(),
+                    request(id, "table.list", serde_json::json!({})),
+                )
+                .await
                 .unwrap_or_else(|error| panic!("round {round}: {error:?}"));
             assert_eq!(queue.wait(&engine, &record).await.unwrap().status, 200);
-            let retained = queue.state.lock().unwrap().as_ref().unwrap().records().count();
+            let retained = queue
+                .state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .records()
+                .count();
             assert!(retained <= 2, "round {round}: retained {retained} records");
         }
         nabedra_rt::time::sleep(Duration::from_millis(500)).await;
-        let receipt = queue.receipt(&engine, fence.run_id, mutation).await.unwrap();
+        let receipt = queue
+            .receipt(&engine, fence.run_id, mutation)
+            .await
+            .unwrap();
         assert_eq!(receipt.error.unwrap().status_code(), 404);
         let replay = queue.submit(engine.clone(), mutation_body).await.unwrap();
-        assert!(replay.sequence > first.sequence, "replay must reach durable history");
+        assert!(
+            replay.sequence > first.sequence,
+            "replay must reach durable history"
+        );
         assert_eq!(queue.wait(&engine, &replay).await.unwrap().status, 404);
         assert_eq!(
-            engine.storage().load_cluster_catalog().await.unwrap().catalog().revision,
+            engine
+                .storage()
+                .load_cluster_catalog()
+                .await
+                .unwrap()
+                .catalog()
+                .revision,
             durable_revision,
             "replay must not publish another decision"
         );
