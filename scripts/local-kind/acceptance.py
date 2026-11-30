@@ -864,6 +864,7 @@ class Traffic:
             else:
                 failures.append(dict(original_status=original, receipt=terminal))
         query = dict(table_id=self.table, query=dict(select=None, filter=None, limit=None,
+                                                     group_by=None, aggregates=None,
                                                      order_by=dict(column='id', desc=False)))
         rows = success(*self.op(operation('query.collect', query)))
         assert rows == sorted(expected, key=lambda row: row['id']), (len(rows), len(expected))

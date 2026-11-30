@@ -37,7 +37,7 @@ async fn captured_count_ignores_limit_and_writes_nothing() {
     job.task = Task::Count {
         file,
         query: serde_json::from_value(
-            serde_json::json!({"select":null,"filter":null,"order_by":null,"limit":0}),
+            serde_json::json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":0}),
         )
         .unwrap(),
     };

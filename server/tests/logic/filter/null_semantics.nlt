@@ -24,12 +24,12 @@ statement error validation_error
 
 # A null select, filter, order_by or limit means "absent".
 query nosort
-{"op":"query.count","table":"n","query":{"select":null,"filter":null,"order_by":null,"limit":null}}
+{"op":"query.count","table":"n","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}
 ----
 6
 
 query nosort label-all
-{"op":"query.collect","table":"n","query":{"select":null,"filter":null,"order_by":null,"limit":null}}
+{"op":"query.collect","table":"n","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}
 
 query nosort label-all
 {"op":"query.collect","table":"n"}

@@ -1215,7 +1215,7 @@ async fn o12_o19_native_index_closure_pitr_and_repeat_restore() {
                 json!({
                     "table_id":table_id,
                     "query":{"select":["id"],"filter":{"column":"value","op":"eq","value":7},
-                        "order_by":null,"limit":null}
+                        "group_by":null,"aggregates":null,"order_by":null,"limit":null}
                 }),
             ),
         )

@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn o03_o04_nested_residuals_never_narrow_the_primary_seek() {
         let query: Query = serde_json::from_value(json!({
-            "select": null, "order_by": null, "limit": null,
+            "select": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null,
             "filter": {"op":"and", "args":[
                 {"column":"id", "op":"ge", "value":i64::MIN},
                 {"column":"id", "op":"gt", "value":i64::MIN},
@@ -336,7 +336,7 @@ mod tests {
             ("lt", json!("")),
         ] {
             let query: Query = serde_json::from_value(json!({
-                "select":null,"order_by":null,"limit":null,
+                "select":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null,
                 "filter":{"column":"id","op":operator,"value":value},
             }))
             .unwrap();

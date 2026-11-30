@@ -137,6 +137,8 @@ async fn persisted(engine: &Engine<Fake>, table: &TableDescriptor) -> Vec<Row> {
             query: Query {
                 select: None,
                 filter: None,
+                group_by: None,
+                aggregates: None,
                 order_by: None,
                 limit: None,
             },
@@ -700,6 +702,8 @@ async fn mutation_workers_overlap_and_drain_without_publication_on_error() {
                         query: Query {
                             select: None,
                             filter: None,
+                            group_by: None,
+                            aggregates: None,
                             order_by: None,
                             limit: None
                         }

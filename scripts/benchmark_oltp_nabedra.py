@@ -319,7 +319,7 @@ class Nabedra:
             client.close()
 
     def read(self, _keys):
-        query = {'select': None, 'filter': None, 'order_by': None, 'limit': None}
+        query = {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}
         payload = {'table_id': self.table_id, 'query': query}
         rows = self.operation('query.collect', payload)
         count = self.operation('query.count', payload)

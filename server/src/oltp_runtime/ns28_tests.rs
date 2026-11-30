@@ -77,7 +77,7 @@ fn row(id: i64, rank: f64, text: &str) -> Value {
 }
 
 fn query(table_id: &Value, filter: Value, order: Value, select: Value, limit: Value) -> Value {
-    json!({"table_id":table_id,"query":{"filter":filter,"order_by":order,"select":select,"limit":limit}})
+    json!({"table_id":table_id,"query":{"filter":filter,"group_by":null,"aggregates":null,"order_by":order,"select":select,"limit":limit}})
 }
 
 async fn create(app: &Router, name: &str) -> Value {

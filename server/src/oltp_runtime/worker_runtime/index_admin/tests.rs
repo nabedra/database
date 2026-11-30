@@ -140,7 +140,7 @@ async fn o12_u01_protected_index_management_uses_exact_catalog_job() {
 
         let query = json!({"table_id":table,"query":{
             "select":["id","label"],"filter":{"column":"category","op":"eq","value":7},
-            "order_by":null,"limit":null,
+            "group_by":null,"aggregates":null,"order_by":null,"limit":null,
         }});
         assert!(!data(&app, "query.explain", query.clone()).await.as_str().unwrap().contains("by_category"));
         data(&app, "table.update", json!({"table_id":table,"key":1,"values":{"label":"updated"}})).await;
@@ -299,7 +299,7 @@ async fn d11_o12_index_status_during_ready_publication_is_never_outcome_unknown(
         assert_eq!((code, observed["data"]["state"].clone()), (StatusCode::OK, json!("ready")), "{observed}");
         let query = json!({"table_id":table,"query":{
             "select":["id","label"],"filter":{"column":"category","op":"eq","value":7},
-            "order_by":null,"limit":null,
+            "group_by":null,"aggregates":null,"order_by":null,"limit":null,
         }});
         assert!(data(&app, "query.explain", query.clone()).await.as_str().unwrap().contains("by_category"));
         assert_eq!(data(&app, "query.collect", query).await, json!([{"id":1,"label":"one"}]));

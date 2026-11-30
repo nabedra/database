@@ -184,6 +184,8 @@ fn all(table: &TableDescriptor) -> QueryPayload {
         query: Query {
             select: None,
             filter: None,
+            group_by: None,
+            aggregates: None,
             order_by: None,
             limit: None,
         },
@@ -247,7 +249,7 @@ async fn mixed_get_composed_query_count_and_metadata_explain() {
     let mut payload = all(&table);
     payload.query = serde_json::from_value(serde_json::json!({
         "filter": {"op":"and", "args":[{"op":"eq", "column":"flag", "value":true}, {"op":"gt", "column":"number", "value":0.0}]},
-        "order_by":{"column":"number", "desc":true}, "select":["text"], "limit":1
+        "group_by":null,"aggregates":null,"order_by":{"column":"number", "desc":true}, "select":["text"], "limit":1
     })).unwrap();
     assert_eq!(
         engine.collect(payload.clone()).await.unwrap(),

@@ -66,7 +66,7 @@ async fn captured_reads_complete_input_and_validate_before_io() {
     j.task = Task::Collect {
         file: file(&j),
         query: serde_json::from_value(
-            serde_json::json!({"select":["v"],"filter":null,"order_by":{"column":"v","desc":true},"limit":0}),
+            serde_json::json!({"select":["v"],"filter":null,"group_by":null,"aggregates":null,"order_by":{"column":"v","desc":true},"limit":0}),
         )
         .unwrap(),
     };

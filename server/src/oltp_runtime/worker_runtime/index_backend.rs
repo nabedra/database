@@ -913,7 +913,7 @@ mod tests {
         );
     }
     async fn reject_mixed_predicate(app: &axum::Router, table: Uuid) {
-        let body = serde_json::json!({"request_id":nabedra_rt::ids::uuid_v4(),"operation":"query.collect","payload":{"table_id":table,"query":{"select":null,"filter":{"column":"price","op":"gt","value":i64::MAX},"order_by":null,"limit":null}}});
+        let body = serde_json::json!({"request_id":nabedra_rt::ids::uuid_v4(),"operation":"query.collect","payload":{"table_id":table,"query":{"select":null,"filter":{"column":"price","op":"gt","value":i64::MAX},"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});
         let response = app
             .clone()
             .oneshot(
@@ -948,13 +948,13 @@ mod tests {
                 call(&app,"table.insert",json!({"table_id":table.id,"row":row})).await;rows.push(row);
             }
             let queries:Vec<Query>=vec![
-                json!({"select":null,"filter":null,"order_by":null,"limit":null}),
-                json!({"select":["id","name"],"filter":{"column":"category","op":"eq","value":1},"order_by":{"column":"price","desc":true},"limit":4}),
-                json!({"select":["id","price"],"filter":{"op":"or","args":[{"column":"price","op":"eq","value":0.0},{"op":"not","arg":{"column":"category","op":"eq","value":0}}]},"order_by":{"column":"price","desc":true},"limit":7}),
-                json!({"select":null,"filter":{"column":"price","op":"gt","value":2f64.powi(63)-1024.0},"order_by":null,"limit":null}),
-                json!({"select":["id"],"filter":{"column":"price","op":"eq","value":-0.0},"order_by":null,"limit":2}),
-                json!({"select":null,"filter":{"column":"category","op":"eq","value":999},"order_by":null,"limit":null}),
-                json!({"select":null,"filter":null,"order_by":{"column":"price","desc":true},"limit":0}),
+                json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
+                json!({"select":["id","name"],"filter":{"column":"category","op":"eq","value":1},"group_by":null,"aggregates":null,"order_by":{"column":"price","desc":true},"limit":4}),
+                json!({"select":["id","price"],"filter":{"op":"or","args":[{"column":"price","op":"eq","value":0.0},{"op":"not","arg":{"column":"category","op":"eq","value":0}}]},"group_by":null,"aggregates":null,"order_by":{"column":"price","desc":true},"limit":7}),
+                json!({"select":null,"filter":{"column":"price","op":"gt","value":2f64.powi(63)-1024.0},"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
+                json!({"select":["id"],"filter":{"column":"price","op":"eq","value":-0.0},"group_by":null,"aggregates":null,"order_by":null,"limit":2}),
+                json!({"select":null,"filter":{"column":"category","op":"eq","value":999},"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
+                json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":{"column":"price","desc":true},"limit":0}),
             ].into_iter().map(|q|serde_json::from_value(q).unwrap()).collect();
             for query in &queries {check(&app,&table,&rows,query.clone()).await;}
             reject_mixed_predicate(&app,table.id).await;
