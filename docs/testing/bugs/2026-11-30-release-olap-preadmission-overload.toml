@@ -1,0 +1,14 @@
+id = "RELEASE-olap-preadmission-overload"
+title = "Supervised API and worker preadmission overload is reported as an unknown write outcome"
+class = "uncertain-outcome"
+module = "scheduler"
+guarantees = ["OLAP-G07", "OLAP-G08", "SCHED-G01"]
+scenarios = ["Q02", "U02"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/cluster/runtime.rs u02_q02_preadmission_overload_is_definite_on_api_and_worker"
+seed = "unknown"
+why_not_caught = "The early-body-poll test exercised standalone ingress, and the supervised test only checked failures after acceptance."
+invariant_added = "A supervised ingress or worker transport refusal before execution returns 429 overloaded and not_applied for both reads and writes. An unconfirmed submission still reports outcome_unknown."
+fix_commits = ["959395fe7f048c5a06b380e3642b702c0acab05e"]
+revert_patch_ok = true

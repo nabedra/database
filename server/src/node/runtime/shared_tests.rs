@@ -76,13 +76,17 @@ fn id(n: u128) -> Uuid {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sl01_sl02_shared_worker_routes_independent_databases_and_reauthorizes_receipts() {
-    shared_worker_case(false).await;
+    shared_worker_case(false, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sl01_first_use_absent_catalog_two_workers_metadata_create_and_list() {
-    shared_worker_case(true).await;
+    shared_worker_case(true, false).await;
 }
-async fn shared_worker_case(two_workers: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f02_partition_only_outage_settles_read_and_frees_pending_slot() {
+    shared_worker_case(false, true).await;
+}
+async fn shared_worker_case(two_workers: bool, partition_outage: bool) {
     nabedra_rt::time::timeout(Duration::from_secs(60),async {
  let service=StoreProcess::start(); let data_a=StoreProcess::start(); let data_b=StoreProcess::start(); let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let endpoint=format!("http://{}",listener.local_addr().unwrap());
  let resources=crate::config::WorkerResources::default();
@@ -161,6 +165,9 @@ async fn shared_worker_case(two_workers: bool) {
    Box::pin(worker.queue_command(&root,None,QueueCommand::Submit{body:get.clone(),context:Some(ctx.clone())})).await.unwrap();let key=RequestKey::new(id(102),Some(ctx)).unwrap();Box::pin(worker.run_queued(root.clone(),worker.queue.record(key.clone()).unwrap())).await.unwrap();
    let record=worker.queue.record(key).unwrap();assert_eq!(record.response_status,Some(200));let result:Value=serde_json::from_slice(record.response_body.as_ref().unwrap()).unwrap();assert_eq!(result["data"]["value"],value);
  }
+ if partition_outage {
+   assert_partition_outage(&worker, &root, fence.run_id, &a, &data_a).await;
+ }
  let rotated=context("tenant-one","rotated");Box::pin(worker.queue_command(&root,None,QueueCommand::Submit{body:body.clone(),context:Some(rotated.clone())})).await.unwrap();
  let original=worker.queue.record(RequestKey::new(request_id,Some(&a)).unwrap()).unwrap();assert_eq!(original.context.as_ref(),Some(&a));
  let mut changed:Value=serde_json::from_slice(&body).unwrap();changed["payload"]["name"]=json!("different");assert!(Box::pin(worker.queue_command(&root,None,QueueCommand::Submit{body:serde_json::to_vec(&changed).unwrap(),context:Some(a.clone())})).await.is_err());
@@ -181,4 +188,94 @@ async fn shared_worker_case(two_workers: bool) {
  if let Some((w,o,t,p,s))=second {s.abort();let _=s.await;drop(w);o.close_and_drain().await.unwrap();drop(o);t.shutdown().await.unwrap();assert_eq!(p.scheduler().usage()[0].2,0);}
  server.abort();let _=server.await;drop(worker);owners.close_and_drain().await.unwrap();drop(owners);threads.shutdown().await.unwrap();assert_eq!(pool.scheduler().usage()[0].2,0);
  }).await.unwrap();
+}
+
+async fn assert_partition_outage(
+    worker: &Arc<Worker>,
+    root: &crate::cluster::state::Control,
+    run_id: Uuid,
+    context: &RequestContext,
+    store: &StoreProcess,
+) {
+    use crate::{
+        protocol::{ErrorCode, Outcome},
+        request_queue::RequestState,
+    };
+
+    let request_id = id(103);
+    let body = serde_json::to_vec(&json!({"request_id":request_id,"operation":"table.get","payload":{"table_id":id(200),"key":1}})).unwrap();
+    Box::pin(worker.queue_command(
+        root,
+        None,
+        QueueCommand::Submit {
+            body,
+            context: Some(context.clone()),
+        },
+    ))
+    .await
+    .unwrap();
+    let key = RequestKey::new(request_id, Some(context)).unwrap();
+    assert_eq!(
+        worker.queue.record(key.clone()).unwrap().state,
+        RequestState::Queued
+    );
+    assert!(worker.queue.has_pending());
+
+    // Keep authorization probes and the catalog readable. The partition's
+    // actual download is now too short for the recorded size.
+    let grant = Box::pin(worker.open_database(context.clone()))
+        .await
+        .unwrap();
+    let data = grant.storage();
+    let before = data.load_cluster_catalog().await.unwrap();
+    let crate::storage::TableData::Partitioned { files } = &before.catalog().tables["same"].data
+    else {
+        panic!("expected a partitioned table");
+    };
+    assert_eq!(files.len(), 1);
+    let update = std::process::Command::new("python3.11")
+        .args(["-c", "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n assert db.execute(\"UPDATE objects SET body = x'00' WHERE key = ?\", (sys.argv[2],)).rowcount == 1"])
+        .arg(store.path.join("objects.sqlite"))
+        .arg(format!("db/{}", files[0].object))
+        .status().unwrap();
+    assert!(update.success());
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let pump = nabedra_rt::task::spawn(Box::pin(worker.clone().queue_pump(stopped)));
+    // Six attempts with up to 3.1 s of backoff between them.
+    let receipt = nabedra_rt::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let reply = Box::pin(worker.queue_command(
+                root,
+                None,
+                QueueCommand::Lookup {
+                    run_id,
+                    request_id,
+                    context: Some(context.clone()),
+                },
+            ))
+            .await
+            .unwrap();
+            let QueueReply::Receipt { receipt } = reply else {
+                panic!("expected receipt")
+            };
+            if receipt.state.terminal() {
+                break receipt;
+            }
+            nabedra_rt::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    stop.send(true).unwrap();
+    pump.await.unwrap().unwrap();
+    let receipt = receipt.expect("a persistent partition failure must settle");
+    assert_eq!(receipt.state, RequestState::Failed);
+    let error = receipt.error.unwrap();
+    assert_eq!(error.code, ErrorCode::StorageUnavailable);
+    assert_eq!(error.outcome, Outcome::NotApplied);
+    assert!(!worker.queue.has_pending());
+    assert_eq!(
+        data.load_cluster_catalog().await.unwrap().etag(),
+        before.etag()
+    );
 }
