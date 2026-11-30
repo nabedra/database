@@ -3,7 +3,7 @@
 
 Run with an isolated venv containing boto3 and moto[s3,server]:
   unshare --user --map-root-user --net bash -c 'ip link set lo up && exec "$@"' \
-    rel-e2e python scripts/rel_e2e_s3_emulator.py
+    rel-e2e python scripts/testing/realenv/rel_e2e_s3_emulator.py
 """
 import argparse
 import json

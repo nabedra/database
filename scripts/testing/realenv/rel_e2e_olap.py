@@ -27,6 +27,9 @@ import uuid
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "scripts"))
+
 from acceptance_nodes import announcement, receive, send, write
 from acceptance_scheduler import wait_for
 from nabedra import (
@@ -36,7 +39,6 @@ from nabedra import (
 )
 
 
-ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = {"id": int, "segment": str, "event_ms": int, "amount": float, "active": bool}
 TOKEN = "d" * 43
 QUERY = {"select": None, "filter": None, "order_by": None, "limit": None}
