@@ -427,4 +427,103 @@ mod tests {
         assert!(!column(VectorKind::Dense, 4097).valid());
         assert!(!column(VectorKind::Sparse, 1).valid());
     }
+
+    #[test]
+    fn vs16_c2b_vector_binary_budget_and_copy_bounds() {
+        let shared = shared();
+        let raw = [1, 2, 3, 4];
+        let lease = |n| Arc::new(shared.reserve_scratch(ByteClass::Data, n).unwrap());
+        assert!(VectorValue::from_binary(VectorKind::Dense, &raw, lease(131)).is_err());
+        let binary = VectorValue::from_binary(VectorKind::Dense, &raw, lease(132)).unwrap();
+        assert!(binary.is_charged());
+        assert_eq!(binary.heap_bytes().unwrap(), 0);
+        assert!(format!("{binary:?}").contains("Binary { length: 4 }"));
+        assert_eq!(binary.decode_into(&mut [0; 3]), None);
+        assert_eq!(binary.decode_into(&mut [0; 5]), None);
+        let mut out = [0; 4];
+        binary.decode_into(&mut out).unwrap();
+        assert_eq!(out, raw);
+        let at_limit = vec![1; MAX_VECTOR_BYTES];
+        assert!(
+            VectorValue::from_binary(VectorKind::Dense, &at_limit, lease(MAX_VECTOR_BYTES + 128))
+                .is_ok()
+        );
+        let too_large = vec![1; MAX_VECTOR_BYTES + 1];
+        assert!(VectorValue::from_binary(VectorKind::Dense, &too_large, lease(2 << 20)).is_err());
+    }
+
+    #[test]
+    fn vs16_c2b_vector_equality_agrees_across_binary_and_json() {
+        let shared = shared();
+        let binary = |raw| {
+            VectorValue::from_binary(
+                VectorKind::Dense,
+                raw,
+                Arc::new(shared.reserve_scratch(ByteClass::Data, 4096).unwrap()),
+            )
+            .unwrap()
+        };
+        let abc = binary(b"ABCD");
+        let same = binary(b"ABCD");
+        let other = binary(b"ABCE");
+        let json = parse("QUJDRA==");
+        assert_eq!(abc, same);
+        assert_ne!(abc, other);
+        assert_eq!(abc, json);
+        assert_eq!(json, abc);
+        assert_ne!(other, json);
+        assert_ne!(json, other);
+        assert_ne!(abc, parse("QUJD"));
+        assert_ne!(abc, parse("QUJDRB==")); // Nonzero padding bits.
+        assert_eq!(
+            serde_json::to_string(&abc).unwrap(),
+            r#"{"kind":"dense","data":"QUJDRA=="}"#
+        );
+    }
+
+    #[test]
+    fn vs16_c2b_vector_row_search_counts_capacity_and_uncharged_values() {
+        let value = parse("QUJDRA==");
+        assert_eq!(value.heap_bytes().unwrap(), r#""QUJDRA==""#.len() + 128);
+        let mut vectors = Vec::with_capacity(3);
+        let mut backfill = Vec::with_capacity(5);
+        vectors.push(VectorChange {
+            column: 1,
+            value: Some(value.clone()),
+        });
+        backfill.push(2);
+        let metadata = vectors.capacity() * std::mem::size_of::<VectorChange>()
+            + backfill.capacity() * std::mem::size_of::<ColumnId>();
+        let search = RowSearch { vectors, backfill };
+        assert!(!search.is_charged());
+        assert_eq!(
+            search.heap_bytes().unwrap(),
+            metadata + value.heap_bytes().unwrap()
+        );
+        let lease = Arc::new(shared().reserve_scratch(ByteClass::Data, 64 << 10).unwrap());
+        search.attach_charge(lease).unwrap();
+        assert!(search.is_charged());
+        assert!(value.is_charged());
+        assert_eq!(search.heap_bytes().unwrap(), metadata);
+    }
+
+    #[test]
+    fn vs16_c2b_vector_backfill_ids_are_strictly_increasing() {
+        let columns = [1, 2].map(|id| SearchColumn {
+            id,
+            kind: VectorKind::Dense,
+            dim: 1,
+            source: Some(Text::try_from("body").unwrap()),
+        });
+        for (backfill, valid) in [(vec![1, 2], true), (vec![2, 1], false), (vec![1, 1], false)] {
+            assert_eq!(
+                RowSearch {
+                    backfill,
+                    ..RowSearch::default()
+                }
+                .valid(&columns),
+                valid
+            );
+        }
+    }
 }
