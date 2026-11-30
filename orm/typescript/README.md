@@ -8,13 +8,16 @@ newer.
 
 To install from this checkout, run `npm ci` and `npm pack` in this directory,
 then install the resulting tarball in your application. Set
-`NABEDRA_TOKEN` to the server's data token before you connect.
+`NABEDRA_TOKEN` to the server's data token before you connect. The examples
+create new tables and keep them in the database.
 
 ```typescript
+import { randomUUID } from "node:crypto"
 import { Database, col } from "nabedra"
 
 const db = new Database({ url: "http://127.0.0.1:8000" })
-const users = await db.createTable("users", { id: String, age: BigInt }, "id")
+const suffix = randomUUID().replaceAll("-", "")
+const users = await db.createTable(`users_${suffix}`, { id: String, age: BigInt }, "id")
 await users.insertMany([{ id: "alice", age: 24n }, { id: "bob", age: 17n }])
 const adults = await users.where(col("age").ge(18n)).select("id", "age").collect()
 ```
@@ -60,7 +63,7 @@ rows. They run on the OLAP engine only; an OLTP server rejects them with
 ```typescript
 import { agg, col } from "nabedra"
 
-const orders = await db.createTable("orders",
+const orders = await db.createTable(`orders_${suffix}`,
   { id: String, country: String, status: String, amount: Number, quantity: BigInt }, "id")
 await orders.insertMany([
   { id: "a", country: "ES", status: "paid", amount: 25, quantity: 2n },
