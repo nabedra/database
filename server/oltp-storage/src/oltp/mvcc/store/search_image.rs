@@ -553,3 +553,161 @@ fn read_rows(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oltp::pool::{OltpPool, PoolIdentity, SharedResourceConfig, WorkerSharedResources};
+    use nabedra_kv::fs::FaultFs;
+    use nabedra_oltp_types::types::Text;
+    use nabedra_resources::config::WorkerResources;
+
+    fn shared() -> Arc<WorkerSharedResources> {
+        WorkerSharedResources::new(
+            0,
+            WorkerResources::default(),
+            SharedResourceConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn vs05_c2b_image_page_owns_the_cursor_and_attaches_each_row() {
+        let table_id = Uuid::from_u128(1);
+        let key = |text: &str| MvccKey::Row {
+            table_id,
+            primary_key: Key::Utf8(text.into()),
+        };
+        let mut rows = Vec::with_capacity(3);
+        let next = key("successor");
+        let key = key("current");
+        let value: crate::oltp::mvcc::CanonicalJson = serde_json::from_str(r#"{"id":"current"}"#).unwrap();
+        let image = row::RowImage {
+            blobs: Default::default(),
+            vectors: Vec::new(),
+            source: Default::default(),
+            records: Vec::new(),
+        };
+        let expected = rows.capacity() * std::mem::size_of::<ImageRow>()
+            + next.heap_bytes()
+            + key.heap_bytes()
+            + value.heap_bytes().unwrap()
+            + image.heap_bytes().unwrap();
+        rows.push(ImageRow {
+            key,
+            commit_ts: CommitTs::new(3).unwrap(),
+            row: ChangedRow {
+                value,
+                search: Some(Box::new(image)),
+            },
+        });
+        let page = ImagePage {
+            rows,
+            next: Some(next),
+            done: false,
+        };
+        assert_eq!(page.rows().count(), 1);
+        assert_eq!(page.heap_bytes().unwrap(), expected);
+        assert!(!page.fields_attached());
+        let owner = Arc::new(shared().reserve_scratch(ByteClass::Data, 64 << 10).unwrap());
+        let page = OwnedCommand::new_with_owner(page, owner).unwrap();
+        assert!(page.payload().unwrap().rows[0].row.value.is_charged());
+    }
+
+    #[test]
+    fn vs05_c2b_image_head_metadata_honours_the_exact_limit() {
+        let mut raw = br#"{"version":17,"intent":null}"#.to_vec();
+        raw.resize(METADATA_BYTES, b' ');
+        assert_eq!(
+            head_of(&raw).unwrap().version,
+            Some(CommitTs::new(17).unwrap())
+        );
+        raw.push(b' ');
+        assert!(head_of(&raw).is_err());
+    }
+
+    #[tokio::test]
+    async fn vs09_c2b_image_bound_scan_stops_after_one_bounded_chunk() {
+        let cluster_id = Uuid::from_u128(1);
+        let group = GroupIdentity {
+            cluster_id,
+            database: Text::try_from("default").unwrap(),
+            group_id: Uuid::from_u128(2),
+            kind: GroupKind::Data {
+                table_id: Uuid::from_u128(3),
+                shard_id: Uuid::from_u128(4),
+            },
+            group_format_version: 1,
+        };
+        let fs = Arc::new(FaultFs::new());
+        let dir = std::env::temp_dir().join(format!("image-bound-{}", nabedra_rt::ids::uuid_v4()));
+        fs.create_dir_all_durable(&dir);
+        let pool = OltpPool::open_development_on(
+            &dir,
+            PoolIdentity {
+                engine: "oltp".into(),
+                pool_format_version: crate::oltp::pool::POOL_FORMAT_VERSION,
+                cluster_id,
+                worker_id: Uuid::from_u128(5),
+                pool_id: Uuid::from_u128(6),
+            },
+            shared(),
+            fs,
+        )
+        .unwrap();
+        let store = pool.group(group).await.unwrap();
+        let at = AppliedPosition {
+            index: 1,
+            node_id: 1,
+            term: 1,
+        };
+        store
+            .transaction(
+                ApplyMeta {
+                    position: at,
+                    command_digest: Digest::from_bytes([0; 32]),
+                    membership: None,
+                },
+                APPLY,
+                |tx| {
+                    for id in 1..=BOUND_HEADS + 1 {
+                        let key = MvccKey::Row {
+                            table_id: Uuid::from_u128(3),
+                            primary_key: Key::Int64(id as i64),
+                        };
+                        let key = row::tagged(HEAD, &row::logical_key(&key)?, 0)?;
+                        tx.put_serialized(
+                            &key,
+                            &Head {
+                                version: Some(CommitTs::new(id as u64).unwrap()),
+                                intent: None,
+                            },
+                        )?;
+                    }
+                    Ok(Transition::Commit(tx.copy_output(b"")?))
+                },
+            )
+            .await
+            .unwrap();
+        let view = store.pin_view().unwrap();
+        let (high, next) = view
+            .read(READ, |view| newest_heads(view, None))
+            .await
+            .unwrap();
+        assert_eq!(high, BOUND_HEADS as u64);
+        let next = next.unwrap();
+        assert_eq!(
+            archive::decode_logical(&next[1..]).unwrap(),
+            MvccKey::Row {
+                table_id: Uuid::from_u128(3),
+                primary_key: Key::Int64(BOUND_HEADS as i64),
+            }
+        );
+        let (high, next) = view
+            .read(READ, move |view| newest_heads(view, Some(next)))
+            .await
+            .unwrap();
+        assert_eq!(high, BOUND_HEADS as u64 + 1);
+        assert!(next.is_none());
+    }
+}

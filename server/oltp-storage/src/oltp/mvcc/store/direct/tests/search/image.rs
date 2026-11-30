@@ -399,3 +399,176 @@ async fn vs05_c2b_image_continues_past_a_page_of_uncommitted_heads() {
     assert_eq!(second.rows.len(), 1);
     assert_eq!(second.rows[0].key, s.f.key(2));
 }
+
+#[tokio::test(start_paused = true)]
+async fn vs05_c2b_image_cursors_expire_at_the_deadline() {
+    let s = S::new().await;
+    let live = ImageCursors::default();
+    let cursor = open(&s, &live).await.cursor;
+    assert!(!live.is_empty());
+    live.close(&s.f.group, cursor);
+    assert!(live.is_empty());
+
+    let instant = ImageCursors::new(CursorLimits {
+        idle: Duration::ZERO,
+        ..CursorLimits::default()
+    });
+    open(&s, &instant).await;
+    // The background expiration task has not been polled yet.
+    assert_eq!(instant.held(), 1);
+    assert!(instant.is_empty());
+}
+
+#[tokio::test]
+async fn vs05_c2b_image_open_distinguishes_corruption_and_quarantine() {
+    use crate::oltp::pool::ExecutionClass;
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        task::Poll,
+    };
+
+    let mut s = S::new().await;
+    let cursors = ImageCursors::default();
+    for size in [METADATA_BYTES, METADATA_BYTES + 1] {
+        s.tamper(move |tx| {
+            let mut config = tx.pinned(CONFIG)?.unwrap().to_vec();
+            config.resize(size, b' ');
+            tx.put(CONFIG, &config)
+        })
+        .await;
+        let result = cursors.open(s.f.machine(), 1).await;
+        if size == METADATA_BYTES {
+            let ImageOpen::Opened(head) = result.unwrap() else {
+                panic!("expected a valid image")
+            };
+            cursors.close(&s.f.group, head.cursor);
+        } else {
+            assert!(result.is_err(), "{result:?}");
+        }
+    }
+
+    // Pause the already-started open before the read reports its config error.
+    let query_slot = s.f.shared().prepare(ExecutionClass::Query).await.unwrap();
+    let mut opening = pin!(cursors.open(s.f.machine(), 1));
+    assert!(
+        poll_fn(|cx| Poll::Ready(opening.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    s.f.pool.report_value_damage(s.f.group.group_id).await;
+    drop(query_slot);
+    assert!(matches!(opening.await.unwrap(), ImageOpen::Quarantined));
+    assert!(cursors.is_empty());
+}
+
+#[tokio::test]
+async fn vs05_c2b_image_page_counts_heads_across_internal_batches() {
+    let mut s = S::new().await;
+    let table_id = s.f.table;
+    s.tamper(move |tx| {
+        let value = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+        for id in 0..132 {
+            let key = MvccKey::Row {
+                table_id,
+                primary_key: Key::Int64(id),
+            };
+            row::put_version(
+                tx,
+                &row::logical_key(&key)?,
+                ts(10),
+                &row::Version::plain(Some(&value)),
+            )?;
+        }
+        Ok(())
+    })
+    .await;
+    let cursors = ImageCursors::default();
+    let cursor = open(&s, &cursors).await.cursor;
+    let page = cursors
+        .page(&s.f.group, cursor, None, 129, 1 << 20)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = page.payload().unwrap();
+    assert_eq!(page.rows.len(), 129);
+    assert!(!page.done);
+    assert_eq!(page.next, Some(s.f.key(128)));
+    let rest = cursors
+        .page(&s.f.group, cursor, page.next.clone(), 1024, 1 << 20)
+        .await
+        .unwrap()
+        .unwrap();
+    let payload = rest.payload().unwrap();
+    assert!(payload.done);
+    assert!(payload.next.is_none());
+    assert_eq!(
+        payload
+            .rows
+            .iter()
+            .map(|row| row.key.clone())
+            .collect::<Vec<_>>(),
+        (129..132).map(|id| s.f.key(id)).collect::<Vec<_>>()
+    );
+    let row_cost = row::logical_key(&s.f.key(129)).unwrap().len() + 1 + 2 + 1024; // Head tag, JSON and per-row overhead.
+    assert_eq!(
+        rest.decode_owner().unwrap().bytes(),
+        (192 << 10) + 3 * row_cost
+    );
+}
+
+#[tokio::test]
+async fn vs05_c2b_image_page_budget_errors_keep_the_cursor_and_range() {
+    let mut s = S::new().await;
+    for id in 1..=3 {
+        let data = serde_json::json!({"id": id, "text": "x".repeat(if id == 3 { 80 << 10 } else { 40 << 10 })});
+        assert_eq!(
+            s.direct(10 + id as u64, s.write(id, None, Some(data), Vec::new()))
+                .await,
+            applied(10 + id as u64)
+        );
+    }
+    let cursors = ImageCursors::default();
+    let cursor = open(&s, &cursors).await.cursor;
+    for (after, items, bytes) in [
+        (None, 0, 64 << 10),
+        (None, 1, (64 << 10) - 1),
+        (
+            Some(MvccKey::CatalogTable {
+                table_id: s.f.table,
+            }),
+            1,
+            64 << 10,
+        ),
+    ] {
+        assert!(
+            cursors
+                .page(&s.f.group, Uuid::nil(), after, items, bytes)
+                .await
+                .is_err()
+        );
+    }
+    let page = cursors
+        .page(&s.f.group, cursor, None, 8, 64 << 10)
+        .await
+        .unwrap()
+        .unwrap();
+    let payload = page.payload().unwrap();
+    assert!(!payload.done);
+    assert_eq!(payload.rows.len(), 1);
+    assert_eq!(payload.next, Some(s.f.key(1)));
+    // A budget-truncated page retains the owner's original admission charge.
+    assert_eq!(page.decode_owner().unwrap().bytes(), 384 << 10);
+    let too_small = cursors
+        .page(&s.f.group, cursor, Some(s.f.key(2)), 1, 64 << 10)
+        .await
+        .unwrap_err();
+    assert_eq!(too_small.code, ErrorCode::LimitExceeded);
+    assert!(!s.f.pool.is_group_quarantined(s.f.group.group_id));
+    let page = cursors
+        .page(&s.f.group, cursor, Some(s.f.key(2)), 1, 128 << 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.payload().unwrap().rows[0].key, s.f.key(3));
+}
