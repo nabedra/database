@@ -271,11 +271,16 @@ impl Reader {
         let tokens = [&auth.admin_token, &auth.data_token, &auth.enrollment_token];
         if !tokens
             .iter()
-            .all(|s| (43..=4096).contains(&s.len()) && printable(s.as_bytes()))
+            .all(|s| (43..=4096).contains(&s.len()) && bearer(s.as_bytes()))
             || tokens[0] == tokens[1]
             || tokens[0] == tokens[2]
             || tokens[1] == tokens[2]
         {
+            eprintln!(
+                "nabedra-db: the auth file needs three different tokens of 43 to 4096 \
+                 characters from A-Z a-z 0-9 . _ ~ + / -, optionally ending in =; \
+                 generate one with: openssl rand -base64 48 | tr -d '\\n'"
+            );
             return Err(INVALID);
         }
         auth.bytes = bytes;
@@ -441,6 +446,14 @@ fn complete_der_sequence(bytes: &[u8]) -> Result<(), ConfigurationError> {
         return Err(INVALID);
     }
     Ok(())
+}
+/// The clients' bearer token grammar: `[A-Za-z0-9._~+/-]+=*`.
+fn bearer(bytes: &[u8]) -> bool {
+    let body = bytes.iter().rposition(|b| *b != b'=').map_or(0, |i| i + 1);
+    body > 0
+        && bytes[..body]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"._~+/-".contains(b))
 }
 fn printable(bytes: &[u8]) -> bool {
     bytes.iter().all(|b| (33..=126).contains(b))

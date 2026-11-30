@@ -253,6 +253,66 @@ readable supported catalog and `503` on failure or timeout. Readiness does not
 scan snapshots or prove write access. Both routes are unauthenticated, bypass
 operation admission, return empty bodies and expose no configuration.
 
+A supervised (fixed or autoscale) API takes a readiness sample before it
+accepts its first probe and every two seconds after that. `GET /health/ready`
+answers from the latest sample and never waits. It answers `200` only when a
+sample from the last five seconds found the following:
+
+- the control root and the catalog readable within two seconds;
+- a live controller holding the scheduler;
+- the catalog fenced at that scheduler term;
+- once workers are ready, the coordinating worker answering an authenticated
+  probe addressed to its registered incarnation.
+
+It answers `503` otherwise, for example while a cold start waits for its first
+worker. With no ready workers it stays ready for administration in the API
+process that holds the controller lease.
+
+A supervised API started without `--cold-start` joins the run of live workers.
+When no worker of the previous run proves it is alive within three seconds
+(after a full stop, or when workers are unreachable), it refuses to start with
+`startup_failed` and writes nothing. Start it again with `--cold-start` only
+once every worker and API process of the previous run has stopped. A worker of
+the previous run that is still alive during a cold start can keep readiness
+at `200` while requests fail. A plain restart is accepted when no worker of
+the previous run ever became ready, for example after a stop right after the
+first launch. It serves once the stopped API's controller lease expires (about
+15 seconds), and readiness answers `503` until then.
+
+A new cluster is created in three conditional steps: `cluster/bootstrap.json`
+(the cluster ID and the catalog fence it proposes), `catalog.json`, then
+`cluster/control.json`. If the first setup does not complete, or another
+server is setting up the same prefix, every other start refuses the prefix.
+This applies to supervised and native starts, plain or `--cold-start`. The
+refusal is `incompatible_cluster`, writes nothing, and says:
+
+> The first setup of this storage prefix did not complete, or another server is
+> setting it up right now. Nothing was changed. If you are setting up a new
+> database, run `nabedra database init` with a new, empty prefix. If a server is
+> already running on this prefix, use its saved configuration.
+
+A setup that refuses after writing its own `cluster/bootstrap.json` takes it back
+before exiting, with one write conditional on the exact record it wrote, so a
+server that created a database there in the meantime is not blocked. Known
+problem: if that process crashes between the two writes, the record stays.
+This is rare and needs two setups run against one prefix at the same time;
+contact support to recover.
+
+The server never advises removing objects from a prefix. If it cannot read the
+prefix, it retries until the startup deadline and then exits with
+`storage_unavailable` ("could not read this storage prefix, so nothing was
+changed").
+
+An established cluster (catalog and control root) starts only with its own
+config and auth files. Another cluster ID, or the same ID with changed
+credentials, is refused with `incompatible_cluster` and nothing is written.
+A catalog without `cluster/control.json` or a bootstrap record is a standalone
+database and is never adopted. `nabedra-db serve` likewise refuses any prefix
+that holds `cluster/control.json` or `cluster/bootstrap.json`. It checks
+them after reading the catalog and writes the catalog only if it is unchanged
+since that read. Still, never run a first setup and a `--cold-start` against
+the same prefix at the same time.
+
 `POST /v1/operations` requires `Authorization: Bearer <token>` and
 `Content-Type: application/json`. This lists table descriptors sorted by name:
 

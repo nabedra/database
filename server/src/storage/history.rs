@@ -206,8 +206,28 @@ impl<B: ObjectStore> Storage<B> {
         fence: CatalogFence,
         cold: bool,
     ) -> Result<LoadedClusterCatalog, StorageError> {
+        self.initialize_fenced_cluster_catalog_guarded(fence, cold, || async { Ok(()) })
+            .await
+    }
+
+    /// As above, with `guard` run after the catalog observation and before any
+    /// write. The write is conditional on that observation (Create on absence,
+    /// If-Match its ETag), so a guard that checks other objects is bound to the
+    /// catalog revision it may replace.
+    pub async fn initialize_fenced_cluster_catalog_guarded<F, Fut>(
+        &self,
+        fence: CatalogFence,
+        cold: bool,
+        guard: F,
+    ) -> Result<LoadedClusterCatalog, StorageError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), StorageError>>,
+    {
         fence.validate()?;
-        match self.load_cluster_catalog().await {
+        let observed = self.load_cluster_catalog().await;
+        guard().await?;
+        match observed {
             Ok(loaded) if loaded.catalog.owner_cluster.is_some() => Err(StorageError::Conflict),
             Ok(loaded) if cold => {
                 self.fence_cluster_catalog(&loaded, fence, FenceTransition::ColdStart)

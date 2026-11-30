@@ -5,10 +5,11 @@ use super::{
         composition::{ApiReady, StartupError},
         identity,
     },
-    state::Provisioning,
+    state::{Control, Provisioning},
     store::LoadedControl,
 };
-use crate::storage::StorageError;
+use crate::storage::{CatalogFence, ObjectKey, ObjectStore, Storage, StorageError, WriteCondition};
+use nabedra_rt::time::timeout_at;
 
 /// Keeps the exact observed base/token and actual local client/material alive.
 /// This value grants no readiness, controller or callback authority.
@@ -85,6 +86,345 @@ pub(crate) fn check_attach(
         return Err(incompatible());
     }
     Ok(AttachedConfig { loaded, local })
+}
+
+/// Immutable record written first when this server creates a cluster: the
+/// cluster ID and the exact catalog fence it proposes. A prefix holding it
+/// without both the catalog and the control root is an interrupted first
+/// setup. Nothing ever completes one automatically: supervised and native
+/// starts refuse it and write nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Bootstrap {
+    version: u64,
+    cluster_id: uuid::Uuid,
+    fence: CatalogFence,
+}
+const MAX_BOOTSTRAP_BYTES: usize = 4096;
+
+/// Said when storage could not be read within the startup deadline.
+pub(crate) const UNVERIFIED: &str = "could not read this storage prefix, so nothing was \
+     changed. Check that storage is reachable and the credentials allow reads, then retry; \
+     if it keeps failing, contact support";
+/// Said for any prefix whose first setup is not complete. It never advises
+/// removing anything: a setup may be in progress or have just completed.
+pub(crate) const INCOMPLETE_SETUP: &str = "the first setup of this storage prefix did not \
+     complete, or another server is setting it up right now. Nothing was changed. If you \
+     are setting up a new database, run `nabedra database init` with a new, empty prefix. \
+     If a server is already running on this prefix, use its saved configuration";
+
+fn optional<T>(result: Result<T, StorageError>) -> Result<Option<T>, StartupError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(StorageError::NotFound) => Ok(None),
+        Err(error) => Err(control_result(Err(error)).unwrap_err()),
+    }
+}
+/// One read that only definite answers end: a value, definite absence, or an
+/// invalid object. Transient failures retry until `deadline`, then fail as
+/// `storage_unavailable`, changing nothing and advising nothing about the prefix.
+async fn settled<T, F, Fut>(
+    deadline: tokio::time::Instant,
+    mut read: F,
+) -> Result<Option<T>, StartupError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, StorageError>>,
+{
+    loop {
+        match optional(read().await) {
+            Err(StartupError::StorageUnavailable) => {
+                let retry = nabedra_rt::time::now() + std::time::Duration::from_millis(200);
+                if retry >= deadline {
+                    eprintln!("nabedra-db: {UNVERIFIED}");
+                    return Err(StartupError::StorageUnavailable);
+                }
+                nabedra_rt::time::sleep_until(retry).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The bootstrap record as read. A withdrawn record is what a refused setup
+/// leaves after it took back its own record: it counts as absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Marker {
+    Absent,
+    Withdrawn(String),
+    Present(Bootstrap, String),
+    Unreadable,
+}
+/// Written over a setup's own record, conditional on that record's ETag,
+/// when the setup refuses after writing it.
+const WITHDRAWN: &[u8] = br#"{"version":1,"withdrawn":true}"#;
+fn is_withdrawn(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .is_ok_and(|v| v == serde_json::json!({"version":1,"withdrawn":true}))
+}
+async fn load_bootstrap<B: ObjectStore>(
+    storage: &Storage<B>,
+    deadline: tokio::time::Instant,
+) -> Result<Marker, StartupError> {
+    let object = settled(deadline, || async {
+        match storage
+            .read(&ObjectKey::bootstrap(), MAX_BOOTSTRAP_BYTES)
+            .await
+        {
+            Ok(object) => Ok((object.bytes, object.etag)),
+            Err(StorageError::LimitExceeded) => Ok((Vec::new(), String::new())),
+            Err(error) => Err(error),
+        }
+    })
+    .await?;
+    Ok(match object {
+        None => Marker::Absent,
+        Some((bytes, etag)) if is_withdrawn(&bytes) && !etag.is_empty() => Marker::Withdrawn(etag),
+        Some((bytes, etag)) => match serde_json::from_slice::<Bootstrap>(&bytes) {
+            Ok(record)
+                if record.version == 1 && record.fence.validate().is_ok() && !etag.is_empty() =>
+            {
+                Marker::Present(record, etag)
+            }
+            _ => Marker::Unreadable,
+        },
+    })
+}
+/// Take back this setup's own record: one conditional write on its exact
+/// ETag. If the record changed, it is left alone. A crash before this leaves
+/// the record in place (a known, rare case of two setups at once).
+async fn withdraw<B: ObjectStore>(storage: &Storage<B>, etag: &str) {
+    let _ = storage
+        .put(
+            &ObjectKey::bootstrap(),
+            WITHDRAWN.to_vec(),
+            WriteCondition::Match(etag),
+        )
+        .await;
+}
+
+/// For native `serve`: the refusal when the prefix belongs to a supervised
+/// cluster, complete or interrupted. Read-only; the control root is checked by
+/// existence only. Any read failure is an error, never a verdict.
+pub(crate) async fn supervised_prefix<B: ObjectStore>(
+    storage: &Storage<B>,
+) -> Result<Option<&'static str>, StorageError> {
+    match storage.read(&ObjectKey::control(), 0).await {
+        Ok(_) | Err(StorageError::LimitExceeded) => {
+            return Ok(Some(
+                "this storage prefix holds a supervised cluster (cluster/control.json); \
+                 `nabedra-db serve` never opens or fences it. Start the cluster with its \
+                 config, or use another prefix",
+            ));
+        }
+        Err(StorageError::NotFound) => {}
+        Err(error) => return Err(error),
+    }
+    match storage
+        .read(&ObjectKey::bootstrap(), MAX_BOOTSTRAP_BYTES)
+        .await
+    {
+        Ok(object) if is_withdrawn(&object.bytes) => Ok(None),
+        Ok(_) | Err(StorageError::LimitExceeded) => Ok(Some(INCOMPLETE_SETUP)),
+        Err(StorageError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Startup over a storage prefix, bounded by `deadline`. The roots are read
+/// first and nothing is written to an existing prefix:
+///
+/// - catalog and control root: an established cluster. Attach only after the
+///   full identity check (cluster ID, name, credentials, storage, template).
+///   The bootstrap record is not read.
+/// - control root without a catalog: a lost catalog. Refuse.
+/// - bootstrap record (readable or not) without both roots: an interrupted
+///   first setup. Refuse.
+/// - catalog without a control root or record: a standalone database. Refuse.
+///
+/// Only an empty prefix is created, by three conditional Creates in one
+/// process: the bootstrap record, the catalog with the recorded fence, the
+/// control root. A failure between them leaves an interrupted setup that later
+/// starts refuse. Transient read failures retry until the deadline and end as
+/// `storage_unavailable`, never as a verdict about the prefix.
+/// Returns the attachment and whether this call created the cluster.
+pub(crate) async fn attach_storage<B: ObjectStore>(
+    storage: &Storage<B>,
+    initial: &Control,
+    fence: CatalogFence,
+    deadline: tokio::time::Instant,
+    local: ApiReady,
+    expected_name: &str,
+    expected_provisioning: Provisioning,
+) -> Result<(AttachedConfig, bool), StartupError> {
+    timeout_at(
+        deadline,
+        attach_inner(
+            storage,
+            initial,
+            fence,
+            deadline,
+            local,
+            expected_name,
+            expected_provisioning,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        eprintln!("nabedra-db: {UNVERIFIED}");
+        Err(StartupError::StorageUnavailable)
+    })
+}
+async fn attach_inner<B: ObjectStore>(
+    storage: &Storage<B>,
+    initial: &Control,
+    fence: CatalogFence,
+    deadline: tokio::time::Instant,
+    local: ApiReady,
+    expected_name: &str,
+    expected_provisioning: Provisioning,
+) -> Result<(AttachedConfig, bool), StartupError> {
+    let refused = |message: &str| {
+        eprintln!("nabedra-db: {message}");
+        StartupError::IncompatibleCluster
+    };
+    let catalog = settled(deadline, || storage.load_cluster_catalog()).await?;
+    if catalog
+        .as_ref()
+        .is_some_and(|c| c.catalog().owner_cluster.is_some())
+    {
+        return Err(refused(
+            "the storage prefix holds a catalog owned by another cluster",
+        ));
+    }
+    let control = settled(deadline, || storage.load_control(deadline)).await?;
+    match (control, catalog) {
+        (Some(control), Some(_)) => {
+            let attached = check_attach(control, local, expected_name, expected_provisioning)
+                .inspect_err(|_| {
+                    eprintln!(
+                        "nabedra-db: the storage prefix holds a different cluster, or the same \
+                         cluster with other credentials; use the config and auth files from \
+                         its first launch, unchanged"
+                    );
+                })?;
+            Ok((attached, false))
+        }
+        // Creation writes the catalog before the control root, so this is a
+        // lost catalog, never a setup step: never start an empty database.
+        (Some(_), None) => Err(refused(
+            "the cluster control root exists but catalog.json is missing; restore the \
+             catalog instead of starting an empty database",
+        )),
+        (None, catalog) => match load_bootstrap(storage, deadline).await? {
+            Marker::Absent | Marker::Withdrawn(_) if catalog.is_some() => Err(refused(
+                "the storage prefix holds an existing database without a cluster control \
+                 root (a standalone database); open it with `nabedra-db serve`, or use an \
+                 empty storage prefix",
+            )),
+            Marker::Absent => {
+                create(
+                    storage,
+                    initial,
+                    fence,
+                    deadline,
+                    local,
+                    expected_name,
+                    expected_provisioning,
+                    None,
+                )
+                .await
+            }
+            Marker::Withdrawn(etag) => {
+                create(
+                    storage,
+                    initial,
+                    fence,
+                    deadline,
+                    local,
+                    expected_name,
+                    expected_provisioning,
+                    Some(etag),
+                )
+                .await
+            }
+            Marker::Present(..) | Marker::Unreadable => Err(refused(INCOMPLETE_SETUP)),
+        },
+    }
+}
+/// First setup of a prefix proven empty (or holding only a withdrawn record,
+/// replaced conditionally on its ETag): record, catalog, control root. A setup
+/// that refuses after writing its record withdraws that exact record first.
+#[allow(clippy::too_many_arguments)]
+async fn create<B: ObjectStore>(
+    storage: &Storage<B>,
+    initial: &Control,
+    fence: CatalogFence,
+    deadline: tokio::time::Instant,
+    local: ApiReady,
+    expected_name: &str,
+    expected_provisioning: Provisioning,
+    replace: Option<String>,
+) -> Result<(AttachedConfig, bool), StartupError> {
+    let refused = |message: &str| {
+        eprintln!("nabedra-db: {message}");
+        StartupError::IncompatibleCluster
+    };
+    let mine = Bootstrap {
+        version: 1,
+        cluster_id: initial.cluster_id,
+        fence,
+    };
+    let bytes = serde_json::to_vec(&mine).map_err(|_| StartupError::InvalidConfig)?;
+    let condition = match &replace {
+        Some(etag) => WriteCondition::Match(etag),
+        None => WriteCondition::Create,
+    };
+    let ours = match storage.put(&ObjectKey::bootstrap(), bytes, condition).await {
+        Ok(etag) if !etag.is_empty() => etag,
+        // A lost reply is settled by a read; only our exact record continues.
+        Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
+            match load_bootstrap(storage, deadline).await? {
+                Marker::Present(record, etag) if record == mine => etag,
+                _ => return Err(refused(INCOMPLETE_SETUP)),
+            }
+        }
+        Err(error) => return Err(control_result(Err(error)).unwrap_err()),
+    };
+    // A server that created a catalog after our first read must not be
+    // blocked by our record: recheck, and take the record back if so.
+    match settled(deadline, || storage.load_cluster_catalog()).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            withdraw(storage, &ours).await;
+            return Err(refused(INCOMPLETE_SETUP));
+        }
+        Err(error) => {
+            withdraw(storage, &ours).await;
+            return Err(error);
+        }
+    }
+    let created = match storage
+        .initialize_fenced_cluster_catalog(fence, false)
+        .await
+    {
+        Ok(loaded) => Some(loaded),
+        Err(StorageError::Conflict) => None,
+        Err(error) => return Err(control_result(Err(error)).unwrap_err()),
+    };
+    if created
+        .as_ref()
+        .is_none_or(|c| c.catalog().fence != Some(fence))
+    {
+        // Another server created a catalog first: take back our record, refuse.
+        withdraw(storage, &ours).await;
+        return Err(refused(INCOMPLETE_SETUP));
+    }
+    let loaded = control_result(storage.initialize_control(initial, deadline).await)?;
+    Ok((
+        check_attach(loaded, local, expected_name, expected_provisioning)?,
+        true,
+    ))
 }
 #[cfg(test)]
 pub(super) mod tests;

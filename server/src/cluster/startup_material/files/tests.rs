@@ -133,6 +133,24 @@ fn strict_auth_token_and_redaction() {
         let err = reader(dir.path()).auth("auth").unwrap_err();
         assert!(!format!("{err:?} {err}").contains(&a));
     }
+    // The clients' bearer grammar `[A-Za-z0-9._~+/-]+=*`: printable is not enough.
+    for bad in [
+        format!("{}!", "A".repeat(42)),
+        format!("{}:", "A".repeat(42)),
+        format!("{}\\\"", "A".repeat(42)),
+        format!("A=A{}", "A".repeat(40)),
+        "=".repeat(43),
+    ] {
+        fs::write(&path, valid.replace(&a, &bad)).unwrap();
+        assert!(reader(dir.path()).auth("auth").is_err(), "{bad}");
+    }
+    for good in [
+        format!("{}==", "A".repeat(41)),
+        format!("aZ09._~+/-{}", "A".repeat(33)),
+    ] {
+        fs::write(&path, valid.replace(&a, &good)).unwrap();
+        assert_eq!(reader(dir.path()).auth("auth").unwrap().admin_token, good);
+    }
     fs::write(&path, b"\xff").unwrap();
     assert!(reader(dir.path()).auth("auth").is_err());
     for good in [b"exact!".as_slice(), b"exact!\n"] {
