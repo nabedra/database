@@ -253,6 +253,7 @@ export function validate(value: unknown): JsonObject {
   for (const key of ["operation_slots", "partition_slots", "queue_size"]) integer(worker[key], 1, 65_536)
   text(worker.partition_size)
   workerLimits(worker)
+  workerMemory(worker)
   if (Object.hasOwn(config, "lifecycle")) {
     const policy = fields(config.lifecycle, [], ["heartbeat_ms", "expiry_ms", "readiness_ms", "drain_ms",
       "lease_ms", "renew_ms", "stabilization_ms", "cooldown_ms", "retry_initial_ms", "retry_max_ms", "max_attempts"])
@@ -264,7 +265,8 @@ export function validate(value: unknown): JsonObject {
 export function load(path: string): JsonObject {
   try {
     return validate(readJson(path))
-  } catch {
+  } catch (error) {
+    if (error instanceof SetupError) throw error
     throw new ConfigError("Invalid API configuration; see nabedra database init --help")
   }
 }
@@ -305,7 +307,32 @@ export function example(mode: string, storage: JsonObject, authFile: string, thr
   }
 }
 
-export function defaultResources(threads: number): JsonObject {
+/** The server's own worker defaults, used when a config sets no resources. */
+export function fallbackResources(threads: number): JsonObject {
   return { max_threads: threads, memory_limit_bytes: 8 * 2 ** 30, task_memory_limit_bytes: 512 * 2 ** 20,
+    control_memory_reserve_bytes: 256 * 2 ** 20 }
+}
+
+/**
+ * The server's rule: queue, retained results, control reserve and one task fit the worker.
+ * Omitted blocks take the server's defaults.
+ */
+function workerMemory(worker: JsonObject): void {
+  const resources = isJsonObject(worker.resources) ? worker.resources : fallbackResources(1)
+  const execution = isJsonObject(worker.execution) ? worker.execution
+    : { max_queue_bytes_per_replica: 256 * 2 ** 20, max_retained_result_bytes_per_worker: 64 * 2 ** 20 }
+  const value = (record: JsonObject, key: string) => BigInt(record[key] as number | bigint)
+  const needed = value(execution, "max_queue_bytes_per_replica") + value(execution, "max_retained_result_bytes_per_worker")
+    + value(resources, "control_memory_reserve_bytes") + value(resources, "task_memory_limit_bytes")
+  const total = value(resources, "memory_limit_bytes")
+  if (needed > total) {
+    throw new SetupError(`worker.resources.memory_limit_bytes is ${total} but the queue, retained results, control `
+      + `reserve and one task need ${needed}. Raise memory_limit_bytes or lower the other limits.`)
+  }
+}
+
+/** The 0.3.0 standalone server defaults: 3 GiB per worker, 1 GiB per task. */
+export function defaultResources(threads: number): JsonObject {
+  return { max_threads: threads, memory_limit_bytes: 3 * 2 ** 30, task_memory_limit_bytes: 2 ** 30,
     control_memory_reserve_bytes: 256 * 2 ** 20 }
 }

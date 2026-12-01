@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
+import { existsSync } from "node:fs"
 import { mkdtemp, readFile, stat, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -32,7 +33,10 @@ test("CLI preserves grouped commands, version output and protected init", async 
     "--region", "us-east-1", "--non-interactive", "--threads-per-worker", "3"]
   const { config, auth_file: auth } = JSON.parse((await launch(...args)).stdout)
   const configBytes = await readFile(config)
-  assert.equal(JSON.parse(configBytes).worker.resources.max_threads, 3)
+  // The 0.3.0 server defaults, which fit a 4 GiB host and a 64 MiB table; threads override.
+  assert.deepEqual(JSON.parse(configBytes).worker.resources, { max_threads: 3, memory_limit_bytes: 3 * 2 ** 30,
+    task_memory_limit_bytes: 2 ** 30, control_memory_reserve_bytes: 256 * 2 ** 20 })
+  assert.equal(JSON.parse(configBytes).worker.partition_slots, 3)
   assert.notEqual(JSON.parse(configBytes).auth_file, "")
   const credentials = Object.values(JSON.parse(await readFile(auth)))
   assert.equal(new Set(credentials).size, 3)
@@ -74,6 +78,57 @@ test("REL2 the server banner needs the client's major.minor", async () => {
     }
   }
   assert.throws(() => compatibleVersion("nabedra-db 0.3.0", "0.3"))
+})
+
+test("serve resource overrides always give a valid config", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "nabedra-typescript-resources-"))
+  t.after(() => rm(directory, { force: true, recursive: true }))
+  // The fake server records the API config it receives, then refuses to start.
+  const binary = join(directory, "nabedra-db")
+  await writeFile(binary, "#!/bin/sh\n[ \"$1\" = --version ] && { printf 'nabedra-db 0.3.0 olap\\n'; exit 0; }\n"
+    + "cp \"$3\" \"$CAPTURE\"\nexit 7\n", { mode: 0o700 })
+  const { example, s3Storage, validate } = await import(new URL("../dist/cliConfig.js", import.meta.url).href)
+  const auth = join(directory, "auth.json")
+  await writeFile(auth, JSON.stringify({ admin_token: "A".repeat(43), data_token: "B".repeat(43),
+    enrollment_token: "C".repeat(43) }), { mode: 0o600 })
+  const base = example("fixed", s3Storage("s3://test-bucket/db/", "eu-west-1"), auth)
+  // A valid config with a 2 GiB queue and no resources block (PR #203 review).
+  delete base.worker.resources
+  base.worker.execution = { max_workers_per_request: 4, max_pending_requests: 64, max_queue_bytes_per_replica: 2 * 2 ** 30,
+    max_retained_result_bytes_per_worker: 64 * 2 ** 20, result_retention_ms: 60000,
+    queue_replication: "all_ready_workers", queue_lifetime: "live_cluster", partition_size: "64 MiB" }
+  const memory = { max_threads: 2, memory_limit_bytes: 4 * 2 ** 30, task_memory_limit_bytes: 2 ** 30,
+    control_memory_reserve_bytes: 256 * 2 ** 20 }
+  const fallback = { memory_limit_bytes: 8 * 2 ** 30, task_memory_limit_bytes: 512 * 2 ** 20,
+    control_memory_reserve_bytes: 256 * 2 ** 20 }
+  const cases = [["neither", undefined, [], undefined],
+    ["threads only", undefined, ["--threads-per-worker", "3"], { max_threads: 3, ...fallback }],
+    ["memory only", memory, [], memory],
+    ["both", memory, ["--threads-per-worker", "6"], { ...memory, max_threads: 6 }]]
+  for (const [name, resources, flags, expected] of cases) {
+    const config = structuredClone(base)
+    if (resources) config.worker.resources = { ...resources }
+    validate(config)
+    const path = join(directory, name.replace(" ", "-") + ".json")
+    const capture = join(directory, name.replace(" ", "-") + ".api.json")
+    await writeFile(path, JSON.stringify(config))
+    await run(process.execPath, [cli, "database", "serve", "--config", path, "--local-workers", "0", ...flags],
+      { cwd: directory, env: { ...process.env, NABEDRA_SERVER_BINARY: binary, CAPTURE: capture } }).catch(() => {})
+    const actual = JSON.parse(await readFile(capture, "utf8"))
+    validate(actual)
+    assert.deepEqual(actual.worker.resources, expected, name)
+    if (flags.length) assert.equal(actual.worker.partition_slots, Number(flags[1]), name)
+  }
+  // The CLI applies the server's memory rule and says what to change.
+  const small = structuredClone(base)
+  small.worker.resources = { ...memory, memory_limit_bytes: 3 * 2 ** 30 }
+  assert.throws(() => validate(small), /queue, retained results, control reserve and one task need/)
+  await writeFile(join(directory, "small.json"), JSON.stringify(small))
+  const capture = join(directory, "small.api.json")
+  await assert.rejects(run(process.execPath, [cli, "database", "serve", "--config", join(directory, "small.json")],
+    { cwd: directory, env: { ...process.env, NABEDRA_SERVER_BINARY: binary, CAPTURE: capture } }),
+  error => error.code === 2 && error.stderr.includes("nabedra: worker.resources.memory_limit_bytes is 3221225472"))
+  assert(!existsSync(capture))
 })
 
 test("D01/T9 OLTP config accepts the direct_oltp switch", async () => {

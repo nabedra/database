@@ -149,6 +149,8 @@ nabedra database serve --config nabedra-database.json
 ```
 
 Keep `nabedra-database.json` and the protected `nabedra-database.auth.json`.
+`init` gives each worker four threads, a 3 GiB memory budget and a 1 GiB task
+ceiling; use a host with at least 4 GiB of RAM.
 Set `NABEDRA_TOKEN` to the auth file's `data_token` for client requests.
 After every process from the previous run has stopped, restart with
 `nabedra database serve --config nabedra-database.json --cold-start`.

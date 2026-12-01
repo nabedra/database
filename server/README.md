@@ -7,8 +7,8 @@ an API and a worker in one process. A cluster runs them as separate processes.
 
 ## Get started
 
-You need Rust 1.94.1 or newer, Python 3.11 or newer, and an existing S3
-general purpose bucket. Use a new, empty prefix. Grant the server's AWS
+You need Rust 1.94.1 or newer, Python 3.11 or newer, a host with at least
+4 GiB of RAM, and an existing S3 general purpose bucket. Use a new, empty prefix. Grant the server's AWS
 identity bucket-level `s3:ListBucket` so S3 can report a missing object as
 404. Grant `s3:GetObject` and `s3:PutObject` on objects under the prefix.
 Your policy must allow conditional writes. See the

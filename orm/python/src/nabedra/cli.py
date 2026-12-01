@@ -14,7 +14,7 @@ import sys
 
 from ._binary import (BINARY_FAILURE, CLI_VERSION, CONFIG_VERSION, PROTOCOL_VERSION,
                       binary_version, resolve_server_binary)
-from ._cli_config import (TOKEN_FORMAT, ConfigError, IncompatibleCluster, SetupError,
+from ._cli_config import (TOKEN_FORMAT, ConfigError, IncompatibleCluster, SetupError, fallback_resources,
                           example, fields, load, protected_write, read_file, read_json,
                           s3_storage, url, valid_token, validate)
 from .errors import ValidationError
@@ -314,7 +314,8 @@ def _serve(args, binary):
     config = _absolute_config(load(source), source)
     _auth(config)
     if args.threads_per_worker:
-        resources = config.setdefault('worker', {}).setdefault('resources', dict(memory_limit_bytes=8 << 30, task_memory_limit_bytes=512 << 20, control_memory_reserve_bytes=256 << 20))
+        # Without a resources block the server uses its own defaults; keep them and change only threads.
+        resources = config.setdefault('worker', {}).setdefault('resources', fallback_resources(args.threads_per_worker))
         resources['max_threads'] = args.threads_per_worker
         if config.get('engine') != 'oltp':
             config['worker']['partition_slots'] = args.threads_per_worker
