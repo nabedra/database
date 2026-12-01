@@ -301,10 +301,15 @@ routes are unauthenticated and bypass operation admission.
   catalog matches the scheduler's term, and the coordinating worker answers
   an authenticated probe when workers are ready. Failed or stale samples
   return 503 with `false`. A sample is current for up to five seconds.
-  A cluster whose policy wants workers is not ready until one of them
-  coordinates, so the first data request after readiness succeeds. Only a
-  cluster configured for zero workers reports ready without one (for
-  administration), and only in its controller process.
+  A cluster configured to run workers reports ready after its coordinator
+  answers a sample. A cluster configured for zero workers can report ready
+  for administration in its controller process.
+
+If a load balancer uses `/health/ready` for client traffic, keep worker
+bootstrap reachable while the API is starting or recovering. Point the
+workers' `api_urls` at direct private API addresses or a private route that
+uses `/health/live`. Use a reachable API address for administration while
+waiting for a coordinator.
 
 Readiness does not scan table objects or verify write permissions. A cold
 start while an old process is alive can report ready while requests fail.

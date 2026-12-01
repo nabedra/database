@@ -44,12 +44,12 @@ nabedra database serve --config nabedra-database.json
 ```
 
 Keep the config and protected auth file. Set `NABEDRA_TOKEN` to the auth
-file's `data_token` in a second terminal. Check readiness and list the
-database's tables.
+file's `data_token` in a second terminal. Wait for `/health/ready` to
+return HTTP 200 before listing the database's tables.
 
 ```sh
-curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
-request_id="$(python3.11 -c 'import uuid; print(uuid.uuid4())')"
+curl --fail --silent --show-error http://127.0.0.1:8000/health/ready &&
+request_id="$(python3.11 -c 'import uuid; print(uuid.uuid4())')" &&
 curl --fail-with-body --silent --show-error \
   -H "Authorization: Bearer ${NABEDRA_TOKEN}" \
   -H 'Content-Type: application/json' \
@@ -60,8 +60,9 @@ curl --fail-with-body --silent --show-error \
 An empty database returns `{"request_id":"<your UUID>","data":[]}`.
 `/health/live` checks process responsiveness. In a supervised deployment,
 `/health/ready` checks storage, the scheduler, and the coordinating worker
-when workers are ready. A cluster that wants workers reports ready only once
-one coordinates, so the first request after readiness succeeds. See [readiness details](reference.md#health-requests-and-shutdown).
+when workers are ready. A cluster that expects workers reports ready after
+its coordinator answers a readiness sample. See the
+[readiness details](reference.md#health-requests-and-shutdown).
 
 Stop with Ctrl-C or SIGTERM. The server stops admitting work and attempts
 to drain. After every API and worker process from the previous run stops,
