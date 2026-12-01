@@ -6,7 +6,7 @@ builds queries for a separately running Nabedra Database v0 server. It requires 
 does not start the server or need AWS credentials; the server owns S3 access.
 
 For shared compute, point this client at your application's endpoint. The
-[framework-independent gateway](https://github.com/zPy52/nabedra-database/blob/main/server/docs/cli-and-serverless.md#host-an-application-endpoint)
+[framework-independent gateway](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md#host-an-application-endpoint)
 lets that endpoint authorize and forward the existing operation with storage
 credentials supplied by server middleware.
 
@@ -271,8 +271,12 @@ and exact body attaches to that request; a different body conflicts. The client
 does not automatically resubmit operations.
 
 After `UnknownOutcomeError`, keep the original identity. A request can still
-commit after its response disappears. Use its receipt or durable mutation
-decision to reconcile the outcome before submitting another logical mutation.
+commit after its response disappears, and a full or unreachable leader answers
+a mutation `outcome_unknown` too, since an earlier attempt of the same identity
+may still commit. When `error.retryable` is true, `error.retry()` sends the same
+request ID and exact body again and returns that identity's one result (or
+raises its definite failure, or another `UnknownOutcomeError`). Never send the
+write again under a new request ID: that is a second logical mutation.
 
 ## Queue receipts
 
@@ -352,7 +356,7 @@ The API provides no general transactions across calls, joins, import/export,
 schema migrations, model decorators, relationships, indexes, or
 data-frame adapters. The atomic batch remains a single operation.
 
-See the [server guide](https://github.com/zPy52/nabedra-database/blob/main/server/docs/reference.md#configuration)
+See the [server guide](https://github.com/nabedra/database/blob/main/server/docs/reference.md#configuration)
 for size syntax and worker configuration, and the
-[execution and recovery plan](https://github.com/zPy52/nabedra-database/blob/main/plans/resource-aware-scheduling.md)
+[execution and recovery plan](https://github.com/nabedra/database/blob/main/plans/resource-aware-scheduling.md)
 for storage and worker requirements.

@@ -55,7 +55,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicUsize},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize},
 };
 use tokio::{net::TcpListener, sync::oneshot};
 
@@ -492,6 +492,7 @@ impl Cluster {
             down: Mutex::default(),
             retired: Mutex::default(),
             deny: AtomicBool::new(false),
+            overload: AtomicU8::new(NO_OVERLOAD),
             lose: AtomicUsize::new(0),
             after_lose: Mutex::default(),
             sent: AtomicU64::new(0),
@@ -592,11 +593,18 @@ impl Cluster {
 /// `down` is unreachable.
 /// A replica's executor and handle, by (group id, node id).
 type Replicas = HashMap<(Uuid, u64), (Arc<DirectExecutor>, Arc<ParticipantHandle>)>;
+const NO_OVERLOAD: u8 = 0;
+const LEADER_BUDGET_FULL: u8 = 1;
+const HANDLER_LANE_FULL: u8 = 2;
 struct InProcess {
     routes: Mutex<Replicas>,
     down: Mutex<HashSet<u64>>,
     retired: Mutex<HashSet<Uuid>>,
     deny: AtomicBool,
+    /// `LEADER_BUDGET_FULL`: the leader answers its typed 429 before
+    /// executing; `HANDLER_LANE_FULL`: the worker's handler lane refuses the
+    /// call before it reaches the executor.
+    overload: AtomicU8,
     lose: AtomicUsize,
     /// Runs once, when a reply is lost (before the gateway resends).
     after_lose: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -618,6 +626,21 @@ impl DirectTransport for InProcess {
                     "fixture worker denied the caller",
                     Outcome::NotApplied,
                 )));
+            }
+            match self.overload.load(Ordering::SeqCst) {
+                LEADER_BUDGET_FULL => {
+                    return Ok(DirectResponse::overloaded(
+                        "direct in-flight budget is full",
+                    ));
+                }
+                HANDLER_LANE_FULL => {
+                    return Err(DirectSendError::NotApplied(ProtocolError::new(
+                        ErrorCode::Overloaded,
+                        "worker handler lane full",
+                        Outcome::NotApplied,
+                    )));
+                }
+                _ => {}
             }
             let unreachable = || {
                 DirectSendError::Uncertain(ProtocolError::new(
@@ -977,7 +1000,8 @@ async fn o03_d01_gateway_routes_eligible_operations_with_zero_topology_reads_per
         latencies.push((*operation, nabedra_rt::time::elapsed(started)));
         assert_eq!(got, Answer::Data(expected.clone()), "{operation} {payload}");
     }
-    // Definite errors pass through with the leader's code and outcome.
+    // Definite errors pass through with the leader's code and outcome. A
+    // row conflict is recorded at its anchor (OD-2).
     let id = nabedra_rt::ids::uuid_v4();
     let conflict = answer(
         &gateway,
@@ -989,6 +1013,7 @@ async fn o03_d01_gateway_routes_eligible_operations_with_zero_topology_reads_per
         conflict,
         Answer::Error(ErrorCode::Conflict, Outcome::NotApplied)
     );
+    assert!(cluster.settled(group, 1, id).await);
     // A key of the wrong type never reaches a leader: the queued path gives
     // the exact validation error.
     let id = nabedra_rt::ids::uuid_v4();
@@ -1293,13 +1318,13 @@ async fn o28_d07_same_id_retry_refreshes_a_retired_split_parent() {
         let mutation = cluster.body(id, "table.insert", json!({"row": {"id": 7, "value": 1}}));
         let error = gateway.route(&mutation, asynchronous).await.err().unwrap();
         // The fixture's retired voters explicitly refuse leadership. A
-        // forward still needs settlement of any prior direct attempt.
-        let expected = if asynchronous {
+        // forward still needs settlement of any prior direct attempt, and a
+        // direct mutation that reached no anchor may belong to an earlier
+        // call of its id (OD-3): both are unknown.
+        assert_eq!(
+            (error.code, error.outcome),
             (ErrorCode::OutcomeUnknown, Outcome::Unknown)
-        } else {
-            (ErrorCode::StorageUnavailable, Outcome::NotApplied)
-        };
-        assert_eq!((error.code, error.outcome), expected);
+        );
         assert_eq!(source.reads(), (1, 1));
 
         if asynchronous {
@@ -1400,7 +1425,10 @@ async fn d02_q05_rv_final_l2_uncertain_resend_never_reports_a_definite_failure()
     );
     let stats = gateway.stats();
     assert_eq!(stats.resends, 1, "{stats:?}");
-    assert_eq!(stats.forward_replayed, 1, "{stats:?}");
+    // OD-7: the leader replays the retained result before it validates the
+    // resend against the changed descriptor, so no anchor settlement runs.
+    assert_eq!(stats.forward_replayed, 0, "{stats:?}");
+    assert_eq!(stats.direct_done, 1, "{stats:?}");
     // One committed version of the row.
     let (version, row) = cluster.latest(group, 0, 7).await;
     assert!(version.is_some());
@@ -1436,9 +1464,10 @@ async fn d02_o10_bug1_refusal_after_lost_reply_preserves_the_commit_outcome() {
         "table.insert",
         json!({"row": {"id": 8, "value": 2}}),
     );
+    // OD-3: the refusal proves nothing about an earlier call of this id.
     assert_eq!(
         record_gateway_answer(&mut history, 1, &gateway, &refused).await,
-        Answer::Error(ErrorCode::Unauthorized, Outcome::NotApplied)
+        Answer::Error(ErrorCode::OutcomeUnknown, Outcome::Unknown)
     );
     assert_eq!(cluster.latest(group, 0, 8).await, (None, None));
     transport.deny.store(false, Ordering::SeqCst);
@@ -2188,4 +2217,115 @@ fn o28_topology_cache_is_a_byte_bounded_range_lru() {
     assert_eq!(mode(false, true), DirectMode::Off);
     assert_eq!(mode(true, false), DirectMode::ForwardOnly);
     assert_eq!(mode(true, true), DirectMode::Direct);
+}
+
+/// OD-2 through the gateway: an insert of a present row answers a recorded
+/// conflict. A later call of the same id, after the row is deleted, answers
+/// the same conflict and never inserts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d02_od2_row_conflict_keeps_its_answer_through_the_gateway() {
+    let mut cluster = Cluster::new().await;
+    let group = cluster.add_group(span(None, None), 1, &[1]).await;
+    let source = Source::new(vec![cluster.fill(&[group])], cluster.voters());
+    let transport = cluster.transport();
+    let gateway = cluster.gateway(direct_on(), source, transport);
+    let first = nabedra_rt::ids::uuid_v4();
+    let row = json!({"row": {"id": 1, "value": 1}});
+    assert_eq!(
+        answer(&gateway, &cluster.body(first, "table.insert", row.clone()), first).await,
+        Answer::Data(Value::Null)
+    );
+    let id = nabedra_rt::ids::uuid_v4();
+    let conflict = cluster.body(id, "table.insert", json!({"row": {"id": 1, "value": 2}}));
+    let refused = Answer::Error(ErrorCode::Conflict, Outcome::NotApplied);
+    assert_eq!(answer(&gateway, &conflict, id).await, refused);
+    assert!(cluster.settled(group, 1, id).await);
+    let delete = nabedra_rt::ids::uuid_v4();
+    assert_eq!(
+        answer(&gateway, &cluster.body(delete, "table.delete", json!({"key": 1})), delete).await,
+        Answer::Data(json!(true))
+    );
+    assert_eq!(answer(&gateway, &conflict, id).await, refused);
+    assert_eq!(cluster.latest(group, 0, 1).await.1, None, "the retry never inserted");
+    cluster.shutdown().await;
+}
+
+/// D12 after OD-3: an admission refusal of a mutation (the leader's in-flight
+/// budget, a full handler lane) answers `outcome_unknown`, names its cause and
+/// counts as overloaded; nothing executed, and the same id and body commit
+/// once the leader has room. On the settling path too (`asynchronous`). A get
+/// keeps its typed 429.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d12_od3_an_admission_refusal_names_its_cause() {
+    let mut cluster = Cluster::new().await;
+    let group = cluster.add_group(span(None, None), 1, &[1]).await;
+    let source = Source::new(vec![cluster.fill(&[group])], cluster.voters());
+    let transport = cluster.transport();
+    let gateway = cluster.gateway(direct_on(), source, transport.clone());
+    let cases = [
+        (LEADER_BUDGET_FULL, false, "direct in-flight budget is full"),
+        (HANDLER_LANE_FULL, false, "worker handler lane full"),
+        (LEADER_BUDGET_FULL, true, "direct in-flight budget is full"),
+        (HANDLER_LANE_FULL, true, "worker handler lane full"),
+    ];
+    for (index, (mode, asynchronous, cause)) in cases.into_iter().enumerate() {
+        let key = 20 + index as i64;
+        let id = nabedra_rt::ids::uuid_v4();
+        let body = cluster.body(id, "table.insert", json!({"row": {"id": key, "value": 1}}));
+        let before = gateway.stats();
+        transport.overload.store(mode, Ordering::SeqCst);
+        let error = match gateway.route(&body, asynchronous).await {
+            Err(error) => error,
+            Ok(_) => panic!("case {index}: a full leader answered"),
+        };
+        assert_eq!(
+            (error.code, error.outcome),
+            (ErrorCode::OutcomeUnknown, Outcome::Unknown),
+            "case {index}: {error:?}"
+        );
+        assert_eq!(
+            error.message,
+            format!(
+                "direct request outcome unknown after overloaded: {cause}; retry the same request_id and body"
+            ),
+            "case {index}"
+        );
+        let after = gateway.stats();
+        assert_eq!(after.overloaded, before.overloaded + 1, "case {index}");
+        assert_eq!(after.unknown, before.unknown + 1, "case {index}");
+        assert_eq!(
+            cluster.latest(group, 0, key).await,
+            (None, None),
+            "case {index}"
+        );
+        transport.overload.store(NO_OVERLOAD, Ordering::SeqCst);
+        if asynchronous {
+            assert!(
+                matches!(gateway.route(&body, true).await, Ok(Routed::Queued)),
+                "case {index}: the settled retry goes queued"
+            );
+            assert!(cluster.settled(group, key, id).await, "case {index}");
+        } else {
+            assert_eq!(
+                answer(&gateway, &body, id).await,
+                Answer::Data(Value::Null),
+                "case {index}"
+            );
+            assert!(
+                cluster.latest(group, 0, key).await.0.is_some(),
+                "case {index}"
+            );
+        }
+    }
+    transport
+        .overload
+        .store(LEADER_BUDGET_FULL, Ordering::SeqCst);
+    let id = nabedra_rt::ids::uuid_v4();
+    let get = cluster.body(id, "table.get", json!({"key": 20}));
+    assert_eq!(
+        answer(&gateway, &get, id).await,
+        Answer::Error(ErrorCode::Overloaded, Outcome::NotApplied)
+    );
+    transport.overload.store(NO_OVERLOAD, Ordering::SeqCst);
+    cluster.shutdown().await;
 }
