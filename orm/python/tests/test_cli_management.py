@@ -84,6 +84,10 @@ class ManagementTests(unittest.TestCase):
             actual = supervise.call_args.args[1]
             self.assertEqual(actual['topology']['data_dir'], str(self.root / 'volume'))
             self.assertEqual(actual['auth_file'], str(auth))
+            # Without a resources block, a thread override keeps the server's own memory defaults.
+            self.assertEqual(actual['worker']['resources'], dict(
+                max_threads=8, memory_limit_bytes=8 << 30, task_memory_limit_bytes=512 << 20,
+                control_memory_reserve_bytes=256 << 20))
             self.assertEqual(actual['worker']['resources']['max_threads'], 8)
             self.assertNotIn('partition_slots', actual['worker'])
             self.assertNotIn('storage', actual)
@@ -97,6 +101,55 @@ class ManagementTests(unittest.TestCase):
             mutate(invalid)
             with self.assertRaises(ValueError):
                 validate(invalid)
+
+    def test_serve_resource_overrides_always_give_a_valid_config(self):
+        auth = self.root / 'auth.json'
+        protected_write(auth, dict(admin_token='A' * 43, data_token='B' * 43, enrollment_token='C' * 43))
+        from nabedra._cli_config import example, s3_storage
+        base = example('fixed', s3_storage('s3://test-bucket/db/', 'eu-west-1'), auth)
+        # A valid config with a 2 GiB queue and no resources block (PR #203 review).
+        del base['worker']['resources']
+        base['worker']['execution'] = dict(
+            max_workers_per_request=4, max_pending_requests=64, max_queue_bytes_per_replica=2 << 30,
+            max_retained_result_bytes_per_worker=64 << 20, result_retention_ms=60000,
+            queue_replication='all_ready_workers', queue_lifetime='live_cluster', partition_size='64 MiB')
+        memory = dict(max_threads=2, memory_limit_bytes=4 << 30, task_memory_limit_bytes=1 << 30,
+                      control_memory_reserve_bytes=256 << 20)
+        fallback = dict(memory_limit_bytes=8 << 30, task_memory_limit_bytes=512 << 20,
+                        control_memory_reserve_bytes=256 << 20)
+        cases = (('neither', None, (), None),
+                 ('threads only', None, ('--threads-per-worker', '3'), dict(max_threads=3, **fallback)),
+                 ('memory only', memory, (), memory),
+                 ('both', memory, ('--threads-per-worker', '6'), dict(memory, max_threads=6)))
+        for name, resources, flags, expected in cases:
+            with self.subTest(name=name):
+                config = copy.deepcopy(base)
+                if resources is not None:
+                    config['worker']['resources'] = dict(resources)
+                path = self.root / (name.replace(' ', '-') + '.json')
+                protected_write(path, config)
+                validate(config)
+                with patch('nabedra.cli.resolve_server_binary', return_value='/binary'), \
+                     patch('nabedra._cli_supervise.supervise', return_value=0) as supervise:
+                    status, out, err = self.run_cli('serve', '--config', str(path), *flags)
+                    self.assertEqual((status, err), (0, ''))
+                    actual = supervise.call_args.args[1]
+                validate(actual)
+                self.assertEqual(actual['worker'].get('resources'), expected)
+                if flags:
+                    self.assertEqual(actual['worker']['partition_slots'], int(flags[1]))
+        # The CLI applies the server's memory rule and says what to change.
+        config = copy.deepcopy(base)
+        config['worker']['resources'] = dict(memory, memory_limit_bytes=3 << 30)
+        with self.assertRaisesRegex(ValueError, 'queue, retained results, control reserve and one task need'):
+            validate(config)
+        protected_write(self.root / 'small.json', config)
+        with patch('nabedra.cli.resolve_server_binary', return_value='/binary'), \
+             patch('nabedra._cli_supervise.supervise', return_value=0) as supervise:
+            status, out, err = self.run_cli('serve', '--config', str(self.root / 'small.json'))
+        self.assertEqual(status, 2)
+        self.assertIn('nabedra: worker.resources.memory_limit_bytes is 3221225472', err)
+        supervise.assert_not_called()
 
     def test_d01_t9_oltp_config_accepts_the_direct_oltp_switch(self):
         """T9 finding: `direct_oltp` (plan "Rollout") must reach the server through the CLI."""

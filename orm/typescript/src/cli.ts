@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url"
 import { parseArgs, type ParseArgsConfig } from "node:util"
 import { binaryVersion, resolveServerBinary } from "./binary.js"
 import { ControlTransport } from "./controlTransport.js"
-import { ConfigError, IncompatibleCluster, SetupError, defaultResources, example, fields, load, origin,
+import { ConfigError, IncompatibleCluster, SetupError, example, fallbackResources, fields, load, origin,
   protectedWrite, readFile, readJson, resolvePaths, s3Storage, tokenFormat, validToken, validate } from "./cliConfig.js"
 import { NabedraError, ValidationError } from "./errors.js"
 import { superviseApi } from "./serveProcess.js"
@@ -410,7 +410,8 @@ async function start(values: Values): Promise<number> {
   if (threads !== undefined) {
     const worker = isJsonObject(config.worker) ? config.worker : (config.worker = {})
     if (isJsonObject(worker.resources)) worker.resources.max_threads = threads
-    else worker.resources = defaultResources(threads)
+    // Without a resources block the server uses its own defaults; keep them and change only threads.
+    else worker.resources = fallbackResources(threads)
     if (config.engine !== "oltp") worker.partition_slots = threads
     validate(config)
   }
