@@ -1,0 +1,14 @@
+id = "REL-OLAP-standalone-table-capacity"
+title = "Standalone OLAP rejects ordinary batches before the documented table limits"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G01", "OLAP-G06", "OLAP-G07", "OLAP-G08", "SCHED-G01"]
+scenarios = ["M01", "M02", "M03", "T01", "U01"]
+found_by = "acceptance"
+found_date = "2026-12-01"
+lowest_regression = "server/tests/engine_write.rs documented_capacity_load_query_and_update"
+seed = "unknown"
+why_not_caught = "Previous table-limit tests either started with prebuilt partitions or used a small explicit Parquet target. They missed the dense partitions written by normal batches at the standalone defaults."
+invariant_added = "Sequential ORM batches reach the standalone row and payload limits. New partition sizes leave preparation headroom, read workers reserve by measured partition shape, and bounded standalone collects retain only global candidates."
+fix_commits = ["7d84f568f1cc9170b9301619f1da92436af9e3e3"]
+revert_patch_ok = true
