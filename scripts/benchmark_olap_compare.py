@@ -26,6 +26,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nabedra-source", default=ROOT, type=Path, help="clean checkout of the source SHA to test")
     parser.add_argument("--nabedra-binary", type=Path, help="use this previously built release binary")
+    parser.add_argument("--nabedra-sha", help="source commit of the supplied release binary, resolved in --nabedra-source")
     parser.add_argument("--orm-path", type=Path,
                         help="override the ORM with a checkout's orm/python or src directory")
     parser.add_argument("--work-dir", type=Path, default=Path.home() / "scratch" / "olap-compare",
@@ -42,6 +43,11 @@ def parse_args():
     parser.add_argument("--seconds", type=float, default=60, help="duration for each concurrency trial")
     parser.add_argument("--clients", type=int, nargs="+", default=(1, 8, 32))
     parser.add_argument("--concurrency-repeats", type=int, default=1)
+    parser.add_argument("--partition-cache-case", choices=("warm-hit", "forced-miss"),
+                        help="verify partition residency with projection and point reads on a fixed snapshot")
+    parser.add_argument("--olap-partition-cache", action="store_true",
+                        help="start Nabedra with the standalone OLAP partition cache enabled")
+    parser.add_argument("--rustfs-port", type=int, help="fixed loopback port for a passive RustFS trace")
     parser.add_argument("--mix", choices=("a", "a+b"), default="a")
     parser.add_argument("--query-group", choices=("all", "b"), default="all",
                         help="run grouped aggregates only (supplement, implies --latency-only)")
@@ -57,6 +63,18 @@ def parse_args():
     args.engines = tuple(dict.fromkeys(args.engines))
     args.sizes = tuple(sorted(set(args.sizes)))
     args.clients = tuple(sorted(set(args.clients)))
+    if args.nabedra_sha and not args.nabedra_binary:
+        parser.error("--nabedra-sha requires --nabedra-binary")
+    if args.partition_cache_case and (args.engines != ("nabedra",) or args.sizes != (100_000,)
+                                      or len(args.clients) != 1 or args.concurrency_repeats != 1
+                                      or args.mix != "a" or args.query_group != "all" or args.latency_only):
+        parser.error("--partition-cache-case requires --engines nabedra --sizes 100000 and a single concurrency window")
+    if args.olap_partition_cache and args.engines != ("nabedra",):
+        parser.error("--olap-partition-cache requires --engines nabedra")
+    if args.partition_cache_case and (args.partition_cache_case == "warm-hit") != args.olap_partition_cache:
+        parser.error("warm-hit requires --olap-partition-cache and forced-miss requires the default-off server")
+    if args.rustfs_port is not None and not 1024 <= args.rustfs_port <= 65535:
+        parser.error("--rustfs-port must be between 1024 and 65535")
     for name in ("nabedra_source", "nabedra_binary", "orm_path", "work_dir", "output"):
         if path := getattr(args, name):
             setattr(args, name, path.resolve())

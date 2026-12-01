@@ -27,7 +27,7 @@ from . import alternative_engines, spark_engine
 from .report import write_report
 from .services import (
     HTTP_TIMEOUT, INSERT_BATCH_ROWS, RUSTFS_IMAGE, RUSTFS_VERSION,
-    NabedraEngine, check_conditions, environment, open_s3, start_nabedra, upload,
+    NabedraEngine, check_conditions, environment, observe_parquet_gets, open_s3, start_nabedra, upload,
 )
 from .workload import A_QUERIES, B_QUERIES, FILE_ROWS, PROJECTION_ROWS, ROW_GROUP_ROWS, build_dataset
 
@@ -37,6 +37,7 @@ NABEDRA_MAX_ROWS = 100_000
 NABEDRA_MAX_TABLE_BYTES = 64 << 20
 NABEDRA_MAX_COLLECT_ROWS = 10_000
 LOAD_POLL_SECONDS = 3
+RESIDENCY_QUERIES = ("filter_projection", "point_lookup")
 NABEDRA_ENGINES = {"nabedra": 512, "nabedra-1gib": 1024}
 S3_ENGINES = {*NABEDRA_ENGINES, "spark-s3", "duckdb-s3", "clickhouse-s3", "clickhouse-mergetree"}
 
@@ -147,11 +148,13 @@ def hardware(cpus, work_dir):
 
 def nabedra_build(args):
     source = args.nabedra_source
-    sha = command_text(["git", "-C", source, "rev-parse", "HEAD"])
+    revision = args.nabedra_sha or "HEAD"
+    sha = command_text(["git", "-C", source, "rev-parse", "--verify", f"{revision}^{{commit}}"])
     if not set(args.engines).intersection(NABEDRA_ENGINES) or min(args.sizes) > NABEDRA_MAX_ROWS:
         return sha, None, {}
+    source_paths = ["orm/python"] if args.nabedra_sha else ["server", "orm/python", "rust-toolchain.toml"]
     changes = command_text(["git", "-C", source, "status", "--porcelain", "--untracked-files=no", "--",
-                            "server", "orm/python", "rust-toolchain.toml"])
+                            *source_paths])
     if changes:
         raise RuntimeError("the Nabedra source checkout has tracked product changes")
     binary = args.nabedra_binary
@@ -198,8 +201,8 @@ def nabedra_build(args):
         binary_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     return sha, binary, {
         "server": command_text([binary, "--version"]),
-        "source_tree": command_text(["git", "-C", source, "rev-parse", "HEAD^{tree}"]),
-        "source_parents": command_text(["git", "-C", source, "log", "-1", "--format=%P"]).split(),
+        "source_tree": command_text(["git", "-C", source, "rev-parse", f"{sha}^{{tree}}"]),
+        "source_parents": command_text(["git", "-C", source, "log", "-1", "--format=%P", sha]).split(),
         "binary_sha256": binary_hash, "orm": orm_version,
         "orm_git_sha": orm_git.stdout.strip() if orm_git.returncode == 0 else None,
         "orm_python_tree_sha256": orm_digest.hexdigest(),
@@ -215,12 +218,15 @@ def point_keys(oracle, seed):
     return tuple((key, oracle.point(key)) for key in keys)
 
 
-def query_trial(engine, oracle, args, queries, points, env):
+def query_trial(engine, oracle, args, queries, points, env, parquet_gets=None):
     records = {name: {"status": "not run", "warm_ms": [], "point_keys": []} for name in queries}
     if not getattr(engine, "supports_aggregates", True) and "grouped_aggregates" in records:
         records["grouped_aggregates"].update(status="pending", error="aggregate API absent at tested SHA")
     groups = ([name for name in queries if name in A_QUERIES],
               [name for name in queries if name in B_QUERIES])
+    if parquet_gets is not None:
+        # The first full projection populates all eligible partitions before point reads.
+        groups = (list(RESIDENCY_QUERIES),)
     rng = random.Random(args.seed + oracle.rows)
     with ExitStack() as stack:
         execute = engine.client(stack)
@@ -228,7 +234,8 @@ def query_trial(engine, oracle, args, queries, points, env):
             if not group or all(records[name]["status"] == "pending" for name in group):
                 continue
             for repetition in range(args.warm_runs + 1):
-                rng.shuffle(group)
+                if parquet_gets is None:
+                    rng.shuffle(group)
                 for name in group:
                     record = records[name]
                     if record["status"] == "error":
@@ -237,9 +244,12 @@ def query_trial(engine, oracle, args, queries, points, env):
                     if name == "point_lookup":
                         record["point_keys"].append(key)
                     try:
+                        before = parquet_gets.snapshot() if parquet_gets is not None else None
                         started = time.perf_counter_ns()
                         result = execute(name, key)
                         elapsed = (time.perf_counter_ns() - started) / 1e6
+                        if parquet_gets is not None:
+                            record.setdefault("parquet_gets", []).append(parquet_gets.snapshot() - before)
                         oracle.verify(name, result, expected)
                         if repetition == 0:
                             record["first_ms"] = elapsed
@@ -256,12 +266,27 @@ def query_trial(engine, oracle, args, queries, points, env):
     return records
 
 
+def verify_residency(queries, cache_enabled):
+    projection = queries["filter_projection"]["parquet_gets"]
+    points = queries["point_lookup"]["parquet_gets"]
+    if projection[0] == 0:
+        raise ValueError("cold projection did not observe a Parquet GET")
+    if cache_enabled:
+        if any(projection[1:]) or any(points):
+            raise ValueError("warm projection or point read fetched Parquet with the cache enabled")
+    elif any(count != projection[0] for count in projection) or any(count == 0 for count in points):
+        raise ValueError("default-off control did not fetch Parquet for every eligible read")
+
+
 def concurrency_trial(engine, oracle, mix, points, args, clients, env):
     window = []
     window_load = []
+    window_epoch_ns = None
 
     def start_window():
+        nonlocal window_epoch_ns
         window_load.extend(wait_for_load(args.load_limit))
+        window_epoch_ns = time.time_ns()
         start = time.perf_counter_ns()
         window.extend((start, start + int(args.seconds * 1e9)))
 
@@ -269,7 +294,7 @@ def concurrency_trial(engine, oracle, mix, points, args, clients, env):
     setup_lock = threading.Lock()
 
     def client(rank):
-        records, errors = [], Counter()
+        records, errors, mismatches = [], Counter(), 0
         with ExitStack() as stack:
             try:
                 # Session initialization can issue metadata requests. Warm
@@ -291,15 +316,22 @@ def concurrency_trial(engine, oracle, mix, points, args, clients, env):
                 try:
                     result = execute(query, key)
                     done = time.perf_counter_ns()
-                    oracle.verify(query, result, expected)
-                    outcome = "ok" if done <= deadline else "drained"
                 except Exception as error:
                     done = time.perf_counter_ns()
                     outcome = "error"
                     errors[error_label(error, env)] += 1
+                else:
+                    try:
+                        oracle.verify(query, result, expected)
+                    except Exception as error:
+                        outcome = "error"
+                        mismatches += 1
+                        errors[error_label(error, env)] += 1
+                    else:
+                        outcome = "ok" if done <= deadline else "drained"
                 records.append((query, done - began, outcome))
                 index += 1
-        return records, errors
+        return records, errors, mismatches
 
     load_before = wait_for_load(args.load_limit)
     with LoadTrace() as samples, ThreadPoolExecutor(max_workers=clients) as pool:
@@ -314,22 +346,27 @@ def concurrency_trial(engine, oracle, mix, points, args, clients, env):
                 "error": error_label(error, env), "load_before": load_before, "load_after": load_after,
                 "load_samples": samples}, []
     combined, errors = [], Counter()
+    mismatches = 0
     for future in futures:
-        records, client_errors = future.result()
+        records, client_errors, client_mismatches = future.result()
         combined.extend(records)
         errors.update(client_errors)
+        mismatches += client_mismatches
     durations = sorted(elapsed / 1e6 for _, elapsed, outcome in combined if outcome == "ok")
     counts = Counter(outcome for _, _, outcome in combined)
     query_counts = {name: dict(Counter(outcome for query, _, outcome in combined if query == name))
                     for name in mix}
     result = {
         "clients": clients, "duration_seconds": args.seconds, "status": "ok" if not errors else "error",
+        "window_start_unix_ns": window_epoch_ns,
+        "window_end_unix_ns": window_epoch_ns + int(args.seconds * 1e9),
         "started": len(combined), "completed": counts["ok"], "errors": counts["error"],
         "drained": counts["drained"], "throughput_qps": len(durations) / args.seconds,
         "p50_ms": percentile(durations, 0.50) if durations else None,
         "p95_ms": percentile(durations, 0.95) if durations else None,
         "p99_ms": percentile(durations, 0.99) if durations else None,
         "samples": len(durations), "by_query": query_counts, "error_counts": dict(errors),
+        "correctness_mismatches": mismatches,
         "load_before": load_before, "window_start_load": window_load,
         "load_after": load_after, "load_samples": samples,
     }
@@ -347,6 +384,8 @@ def checkpoint(results, output):
 def measure_dataset(args, env, s3, prepared, versions, binary, results, output, rows):
     queries = (*A_QUERIES, *B_QUERIES) if args.query_group == "all" else B_QUERIES
     mix = (*A_QUERIES, *B_QUERIES) if args.mix == "a+b" else A_QUERIES
+    if args.partition_cache_case:
+        queries = mix = RESIDENCY_QUERIES
     selected = [name for name in args.engines if name != "nabedra-1gib" or rows == NABEDRA_MAX_ROWS]
     conditional_supplement = "nabedra" in selected and "nabedra-1gib" in selected
     if conditional_supplement:
@@ -395,9 +434,16 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
             record["load_before"] = wait_for_load(args.load_limit)
             with ExitStack() as cell_stack, LoadTrace() as samples:
                 record["load_samples"] = samples
+                parquet_gets = None
                 if name in NABEDRA_ENGINES:
                     task_memory_mib = NABEDRA_ENGINES[name]
-                    url, token, probes = start_nabedra(env, binary, cell_stack, rows, task_memory_mib)
+                    s3_endpoint = env.s3_endpoint
+                    if args.partition_cache_case:
+                        s3_endpoint, parquet_gets = cell_stack.enter_context(observe_parquet_gets(s3_endpoint))
+                    url, token, probes = start_nabedra(
+                        env, binary, cell_stack, rows, task_memory_mib,
+                        olap_partition_cache=args.olap_partition_cache, s3_endpoint=s3_endpoint,
+                    )
                     record["readiness_probes"] = probes
                     engine = NabedraEngine(url, token, dataset, {
                         **versions, "task_memory_mib": task_memory_mib, "partition_mib": 64,
@@ -412,8 +458,11 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                 record["ingest_load_before"] = wait_for_load(args.load_limit)
                 record["ingest"] = engine.ingest()
                 record["query_load_before"] = wait_for_load(args.load_limit)
-                record["queries"] = query_trial(engine, oracle, args, queries, points, env)
+                record["queries"] = query_trial(engine, oracle, args, queries, points, env, parquet_gets)
                 state = {query: detail["status"] for query, detail in record["queries"].items()}
+                if parquet_gets is not None and all(status == "ok" for status in state.values()):
+                    verify_residency(record["queries"], args.olap_partition_cache)
+                    record["partition_residency_verified"] = True
                 record["status"] = "error" if "error" in state.values() else (
                     "pending" if all(value == "pending" for value in state.values()) else "ok"
                 )
@@ -431,7 +480,11 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                                 })
                                 continue
                             announce(f"{rows:,} {name} concurrency={clients} repeat={repetition}")
+                            before = parquet_gets.snapshot() if parquet_gets is not None else None
                             trial, raw = concurrency_trial(engine, oracle, mix, points, args, clients, env)
+                            if parquet_gets is not None:
+                                # Includes requests from the measurement window that finish during drain.
+                                trial["parquet_gets_with_drain"] = parquet_gets.snapshot() - before
                             trial["repetition"] = repetition
                             if raw:
                                 # Concatenated gzip members make completed trials readable mid-run.
@@ -509,6 +562,7 @@ def run(args, root):
         run_dir = Path(working.name)
     output = args.output or root / "docs" / "benchmarks" / "results" / f"{datetime.now(MADRID):%Y-%m-%d}-{sha[:12]}"
     output.mkdir(parents=True)
+    env = environment(cpus, args.work_dir, run_dir, args.rustfs_port)
     versions = {item.metadata["Name"]: item.version for item in importlib.metadata.distributions()}
     results = {
         "schema_version": 1, "status": "running", "started_at": now(),
@@ -528,7 +582,12 @@ def run(args, root):
             "load_poll_seconds": LOAD_POLL_SECONDS, "load_gate_for_parquet_preparation": True,
             "concurrency_seconds": args.seconds, "concurrency_repeats": args.concurrency_repeats,
             "concurrent_clients": args.clients, "client_setup": "serial before window",
-            "mix": args.mix, "query_group": args.query_group,
+            "mix": RESIDENCY_QUERIES if args.partition_cache_case else args.mix,
+            "query_group": RESIDENCY_QUERIES if args.partition_cache_case else args.query_group,
+            "partition_cache_case": args.partition_cache_case,
+            "olap_partition_cache": args.olap_partition_cache,
+            "parquet_get_observation": "loopback S3 forwarding in residency cases" if args.partition_cache_case else None,
+            "rustfs_endpoint": env.s3_endpoint if set(args.engines).intersection(S3_ENGINES) else None,
             "latency_only": args.latency_only, "nabedra_max_rows": NABEDRA_MAX_ROWS,
             "nabedra_max_table_bytes": NABEDRA_MAX_TABLE_BYTES, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
             "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
@@ -541,7 +600,6 @@ def run(args, root):
         "datasets": [], "runs": [], "setup_errors": {},
     }
     checkpoint(results, output)
-    env = environment(cpus, args.work_dir, run_dir)
     try:
         with ExitStack() as stack:
             s3 = None
