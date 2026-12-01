@@ -427,13 +427,13 @@ fn sl04_q02_context_bytes_and_stable_scope_count_share_global_queue_budget() {
 
 #[test]
 fn aggregate_collect_reserves_by_groups_and_output_columns() {
-    let reservation = |query: serde_json::Value| {
+    let reservation = |query: serde_json::Value, estimate_unlimited_collects| {
         let body = serde_json::json!({
             "request_id": id(7), "operation": "query.collect",
             "payload": {"table_id": id(8), "query": query},
         });
         let request = protocol::parse_request(&serde_json::to_vec(&body).unwrap()).unwrap();
-        initial_read_reservation(&request.operation).unwrap()
+        initial_read_reservation(&request.operation, estimate_unlimited_collects).unwrap()
     };
     let aggregates = serde_json::json!([
         {"name": "n", "fn": "count", "column": null},
@@ -447,25 +447,37 @@ fn aggregate_collect_reserves_by_groups_and_output_columns() {
     };
     // A global aggregate is one row, even without a limit.
     assert_eq!(
-        reservation(query(serde_json::Value::Null, serde_json::Value::Null)),
+        reservation(query(serde_json::Value::Null, serde_json::Value::Null), false),
         MIN_VARIABLE_RESULT_BYTES
     );
     // Groups x (keys + aggregates) x cell estimate, not the unprojected width.
     assert_eq!(
-        reservation(query(serde_json::json!(["country"]), serde_json::json!(1000))),
+        reservation(
+            query(serde_json::json!(["country"]), serde_json::json!(1000)),
+            false,
+        ),
         1000 * 3 * ESTIMATED_CELL_BYTES as usize
     );
-    // An unlimited grouped query has an unknown group count, like an unlimited collect.
+    // Replicas keep their full reservation for an unlimited grouped query.
+    // Standalone charges the encoded result at settlement.
+    let unlimited_grouped = query(serde_json::json!(["country"]), serde_json::Value::Null);
     assert_eq!(
-        reservation(query(serde_json::json!(["country"]), serde_json::Value::Null)),
+        reservation(unlimited_grouped.clone(), false),
         protocol::MAX_BODY_BYTES
+    );
+    assert_eq!(
+        reservation(unlimited_grouped, true),
+        ESTIMATED_UNLIMITED_COLLECT_ROWS as usize * 3 * ESTIMATED_CELL_BYTES as usize
     );
     // Plain collects keep their estimate.
     assert_eq!(
-        reservation(serde_json::json!({
-            "select": null, "filter": null, "group_by": null, "aggregates": null,
-            "order_by": null, "limit": 1000,
-        })),
+        reservation(
+            serde_json::json!({
+                "select": null, "filter": null, "group_by": null, "aggregates": null,
+                "order_by": null, "limit": 1000,
+            }),
+            false,
+        ),
         1000 * UNPROJECTED_COLUMNS as usize * ESTIMATED_CELL_BYTES as usize
     );
 }
