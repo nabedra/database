@@ -163,14 +163,8 @@ impl LocalQueue {
                 as usize,
             result_retention_ms: self.config.result_retention_ms,
         };
-        let queue = RequestQueue::new_olap(
-            fence.run_id,
-            term,
-            1,
-            limits,
-            [self.member].into_iter().collect(),
-        )
-        .map_err(|e| e.protocol())?;
+        let queue = RequestQueue::new_standalone_olap(fence.run_id, term, limits, self.member)
+            .map_err(|e| e.protocol())?;
         *self.state.lock().unwrap() = Some(queue);
         *self.fence.lock().unwrap() = Some(fence);
         Ok(fence)
@@ -833,6 +827,12 @@ mod tests {
             rejections.len(),
             rejections.first()
         );
+        {
+            let state = queue.state.lock().unwrap();
+            let records = state.as_ref().unwrap();
+            assert_eq!(records.pending(), 32);
+            assert!(records.charged_bytes().1 <= 2 << 20);
+        }
 
         for (client, record) in admitted.into_iter().enumerate() {
             let response = queue.wait(&engine, &record.unwrap()).await.unwrap();
