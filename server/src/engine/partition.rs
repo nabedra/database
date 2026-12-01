@@ -1,8 +1,9 @@
 //! Shared synchronous file validation and bounded indexed worker dispatch.
+use super::aggregate;
 use crate::worker_pool::WorkerRuntime;
 use crate::{
     partition_size::MAX_PARTITION_BYTES,
-    protocol::{ErrorCode, Key, Outcome, ProtocolError, Row, Scalar, TableDescriptor},
+    protocol::{ErrorCode, Key, Outcome, ProtocolError, Query, Row, Scalar, TableDescriptor},
     snapshot,
     storage::{
         CatalogEntry, KeyRange, ObjectKey, ObjectStore, PartitionFile, Storage, StorageError,
@@ -123,17 +124,6 @@ impl DownloadedFile {
         (self.file, self.bytes, self.charge)
     }
 }
-pub(crate) async fn download_file<B: ObjectStore>(
-    storage: &Storage<B>,
-    pool: &WorkerPool,
-    request: u64,
-    table: &TableDescriptor,
-    file: ReadFile,
-) -> Result<DownloadedFile, ProtocolError> {
-    let budget = pool.resources().task_memory_limit_bytes;
-    download_file_reserving(storage, pool, request, table, file, budget).await
-}
-
 /// Download one file while holding `reserve` bytes of the worker's memory,
 /// at most its task budget. The shape check still uses the whole budget.
 pub(crate) async fn download_file_reserving<B: ObjectStore>(
@@ -210,15 +200,57 @@ pub(super) struct Buffered<T> {
     pub value: T,
     pub charge: crate::scheduling::MemoryCharge,
 }
-/// Download under memory-only reservations, then acquire CPU reusing that memory.
-/// Each completion immediately starts another independent download/compute pipeline.
+
+#[derive(Clone, Copy)]
+pub(super) enum PartitionTask<'a> {
+    Read,
+    Aggregate(&'a Query),
+    Rewrite,
+}
+
+impl PartitionTask<'_> {
+    fn memory(
+        self,
+        table: &TableDescriptor,
+        file: Option<&ReadFile>,
+        task_limit: u64,
+    ) -> Result<u64, ProtocolError> {
+        let Some(ReadFile::Partition(file)) = file else {
+            return Ok(task_limit);
+        };
+        if matches!(self, Self::Rewrite) {
+            return Ok(task_limit);
+        }
+        let count = usize::try_from(file.row_count).map_err(|_| corrupt())?;
+        let payload = usize::try_from(file.payload_bytes).map_err(|_| corrupt())?;
+        let bytes = usize::try_from(file.byte_size).map_err(|_| corrupt())?;
+        let decode = snapshot::memory_shape(table, count, payload, bytes)?;
+        let peak = match self {
+            Self::Aggregate(query) => {
+                let loaded = snapshot::memory_shape(table, count, payload, 0)?;
+                let fold = aggregate::fold_memory(
+                    table,
+                    query,
+                    file.row_count,
+                    file.payload_bytes,
+                    loaded,
+                )
+                .unwrap_or(u64::MAX);
+                decode.max(fold.min(task_limit))
+            }
+            _ => decode,
+        };
+        Ok(peak)
+    }
+}
+
 pub(super) async fn map_prepared<B, I, T, S, F>(
     pool: &WorkerPool,
     storage: &Storage<B>,
     table: TableDescriptor,
     inputs: Vec<(usize, I)>,
     select: S,
-    retained_limit: Option<u64>,
+    task: PartitionTask<'_>,
     work: F,
 ) -> Result<Vec<Buffered<T>>, ProtocolError>
 where
@@ -228,25 +260,89 @@ where
     S: Fn(&I) -> Option<ReadFile>,
     F: Fn(I, LoadedRows) -> Result<(T, u64), ProtocolError> + Send + Sync + 'static,
 {
+    let mut output = Vec::new();
+    let mut retained = 0u64;
+    for_each_prepared(
+        pool,
+        storage,
+        table,
+        inputs,
+        select,
+        task,
+        work,
+        |index, part| {
+            if matches!(task, PartitionTask::Aggregate(_)) {
+                retained = retained.saturating_add(part.charge.bytes());
+                if retained > pool.resources().task_memory_limit_bytes {
+                    return Err(ProtocolError::new(
+                        ErrorCode::LimitExceeded,
+                        "aggregate groups exceed task memory limit",
+                        Outcome::NotApplied,
+                    ));
+                }
+            }
+            output.push((index, part));
+            Ok(())
+        },
+    )
+    .await?;
+    output.sort_by_key(|(index, _)| *index);
+    Ok(output.into_iter().map(|(_, value)| value).collect())
+}
+
+/// Download under memory-only reservations, then acquire CPU using that memory.
+/// A consumer can release unnecessary output before the next partition runs.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn for_each_prepared<B, I, T, S, F, C>(
+    pool: &WorkerPool,
+    storage: &Storage<B>,
+    table: TableDescriptor,
+    inputs: Vec<(usize, I)>,
+    select: S,
+    task: PartitionTask<'_>,
+    work: F,
+    mut consume: C,
+) -> Result<(), ProtocolError>
+where
+    B: ObjectStore,
+    I: Send + 'static,
+    T: Send + 'static,
+    S: Fn(&I) -> Option<ReadFile>,
+    F: Fn(I, LoadedRows) -> Result<(T, u64), ProtocolError> + Send + Sync + 'static,
+    C: FnMut(usize, Buffered<T>) -> Result<(), ProtocolError>,
+{
     use futures_util::{StreamExt, stream::FuturesUnordered};
     let request = pool.request_id();
     let work = Arc::new(work);
     let mut pending = inputs.into_iter();
     let mut running = FuturesUnordered::new();
-    let mut output = Vec::new();
     let mut error = None;
-    let mut retained = 0u64;
+    let resources = pool.resources();
+    let task_limit = resources.task_memory_limit_bytes;
+    let mut parallelism = pool.worker_count().get();
+    if matches!(task, PartitionTask::Rewrite) {
+        // Full-budget rewrites leave space for retained Parquet and the actor.
+        let slots = (resources.working_bytes() / task_limit)
+            .saturating_sub(1)
+            .max(1);
+        parallelism = parallelism.min(slots as usize);
+    }
     loop {
-        while error.is_none() && running.len() < pool.worker_count().get() {
+        while error.is_none() && running.len() < parallelism {
             let Some((index, input)) = pending.next() else {
                 break;
             };
             let selected = select(&input);
+            let budget = task.memory(&table, selected.as_ref(), task_limit);
             let work = work.clone();
             let table = table.clone();
             running.push(async move {
+                let budget = budget?;
                 let prepared = match selected {
-                    Some(file) => Some(download_file(storage, pool, request, &table, file).await?),
+                    Some(file) => Some(
+                        download_file_reserving(storage, pool, request, &table, file, budget)
+                            .await?,
+                    ),
                     None => None,
                 };
                 let (file, bytes, charge) = match prepared {
@@ -257,28 +353,20 @@ where
                     None => (
                         None,
                         Vec::new(),
-                        pool.scheduler()
-                            .reserve_memory(request, 0, pool.resources().task_memory_limit_bytes)
-                            .await?,
+                        pool.scheduler().reserve_memory(request, 0, budget).await?,
                     ),
                 };
                 let job = pool
-                    .submit_buffered(
-                        request,
-                        1,
-                        vec![charge],
-                        pool.resources().task_memory_limit_bytes,
-                        move |_, _| {
-                            let loaded = match file {
-                                Some(file) => decode_downloaded(&table, &file, bytes)?,
-                                None => LoadedRows {
-                                    rows: Vec::new(),
-                                    payload_bytes: 0,
-                                },
-                            };
-                            work(input, loaded)
-                        },
-                    )
+                    .submit_buffered(request, 1, vec![charge], budget, move |_, _| {
+                        let loaded = match file {
+                            Some(file) => decode_downloaded(&table, &file, bytes)?,
+                            None => LoadedRows {
+                                rows: Vec::new(),
+                                payload_bytes: 0,
+                            },
+                        };
+                        work(input, loaded)
+                    })
                     .await?;
                 let ((value, retained), mut charge) = job.receive().await?;
                 charge.shrink_to(retained)?;
@@ -289,18 +377,7 @@ where
             break;
         };
         match result {
-            Ok(value) if error.is_none() => {
-                retained = retained.saturating_add(value.1.charge.bytes());
-                if retained_limit.is_some_and(|limit| retained > limit) {
-                    error = Some(ProtocolError::new(
-                        ErrorCode::LimitExceeded,
-                        "aggregate groups exceed task memory limit",
-                        Outcome::NotApplied,
-                    ));
-                } else {
-                    output.push(value);
-                }
-            }
+            Ok((index, value)) if error.is_none() => error = consume(index, value).err(),
             Ok(_) => {}
             Err(e) => {
                 if error.is_none() {
@@ -312,8 +389,7 @@ where
     if let Some(error) = error {
         return Err(error);
     }
-    output.sort_by_key(|(index, _)| *index);
-    Ok(output.into_iter().map(|(_, value)| value).collect())
+    Ok(())
 }
 
 /// Validate decoded rows with optional partition payload/range/order metadata.

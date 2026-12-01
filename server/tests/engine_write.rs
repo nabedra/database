@@ -158,6 +158,108 @@ fn error(error: ProtocolError, code: ErrorCode, outcome: Outcome) {
 }
 
 #[tokio::test]
+async fn documented_capacity_load_query_and_update() {
+    use nabedra_database_server::config::{Config, ServeOptions};
+
+    let config = Config::from_lookup(ServeOptions::default(), |name| match name {
+        "NABEDRA_S3_BUCKET" | "NABEDRA_TOKEN" => Ok("fixture".into()),
+        _ => Err(std::env::VarError::NotPresent),
+    })
+    .unwrap();
+    let storage = Storage::new(Fake::default(), Namespace::new("capacity/").unwrap());
+    storage.initialize_catalog().await.unwrap();
+    let (pool, workers) =
+        WorkerPool::start_with_resources(config.resources(), tokio::runtime::Handle::current())
+            .unwrap();
+    let engine = Engine::new(storage, pool, config.options().partition_size);
+    let flags: Vec<_> = (0..9).map(|i| format!("c{i}")).collect();
+    let table = engine
+        .create(CreatePayload {
+            name: "items".into(),
+            schema: [
+                ("id".into(), ColumnType::Int64),
+                ("note".into(), ColumnType::Utf8),
+            ]
+            .into_iter()
+            .chain(flags.iter().map(|name| (name.clone(), ColumnType::Bool)))
+            .collect(),
+            key: "id".into(),
+            format: TableFormat::Parquet,
+        })
+        .await
+        .unwrap();
+
+    // At 671 logical bytes per row, 100,000 rows are 8,864 bytes below 64 MiB.
+    let note = "x".repeat(534);
+    for start in (0..MAX_TABLE_ROWS).step_by(MAX_BATCH_ROWS) {
+        let rows = (start..start + MAX_BATCH_ROWS)
+            .map(|id| {
+                let mut row = Row::from([
+                    ("id".into(), Scalar::Int64(id as i64)),
+                    ("note".into(), Scalar::Utf8(note.clone())),
+                ]);
+                row.extend(flags.iter().map(|name| (name.clone(), Scalar::Bool(true))));
+                row
+            })
+            .collect();
+        assert_eq!(
+            engine.mutate(batch(&table, rows)).await.unwrap(),
+            Count(MAX_BATCH_ROWS)
+        );
+    }
+    let files = manifest(&engine, &table).await;
+    assert!(files.len() > 1);
+    assert_eq!(
+        files.iter().map(|file| file.payload_bytes).sum::<u64>(),
+        (MAX_DECODED_PAYLOAD_BYTES - 8_864) as u64
+    );
+    let mut query = QueryPayload {
+        table_id: table.id,
+        query: Query {
+            select: None,
+            filter: None,
+            group_by: None,
+            aggregates: None,
+            order_by: None,
+            limit: None,
+        },
+    };
+    assert_eq!(
+        engine.count(query.clone()).await.unwrap(),
+        MAX_TABLE_ROWS as u64
+    );
+
+    let last = MAX_TABLE_ROWS as i64 - 1;
+    query.query.limit = Some(2);
+    query.query.order_by = Some(OrderBy {
+        column: "id".into(),
+        desc: true,
+    });
+    query.query.select = Some(vec!["id".into()]);
+    assert_eq!(
+        engine.collect(query).await.unwrap(),
+        [last, last - 1].map(|id| Row::from([("id".into(), Scalar::Int64(id))]))
+    );
+    let note = Scalar::Utf8("y".repeat(note.len()));
+    assert_eq!(
+        engine
+            .mutate(update(
+                &table,
+                last,
+                Row::from([("note".into(), note.clone())])
+            ))
+            .await
+            .unwrap(),
+        Found(true)
+    );
+    assert_eq!(
+        engine.get(key(&table, last)).await.unwrap().unwrap()["note"],
+        note
+    );
+    workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn workflow_persists_rows_and_exact_results() {
     let (engine, table, workers) = fixture().await;
     assert_eq!(

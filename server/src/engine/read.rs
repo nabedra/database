@@ -1,5 +1,5 @@
 //! Fresh, unlocked reads of one captured immutable snapshot per operation.
-use super::partition::storage_failure;
+use super::partition::{PartitionTask, storage_failure};
 use super::{AggregateRow, Engine, aggregate, partition, query};
 use crate::{
     protocol::{
@@ -52,7 +52,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             table,
             selected,
             |file| Some(file.clone()),
-            None,
+            PartitionTask::Read,
             move |_, loaded| {
                 let row = loaded
                     .rows
@@ -84,13 +84,20 @@ impl<B: ObjectStore + 'static> Engine<B> {
         }
         let worker_table = table.clone();
         let worker_query = payload.query.clone();
-        let parts = partition::map_prepared(
-            self.worker_pool(),
+        let pool = self.worker_pool();
+        let budget = pool.resources().task_memory_limit_bytes;
+        let output_table = query::retained_collect_table(&table, &payload.query);
+        let limit = query::collect_candidate_limit(&payload.query);
+        let mut sources = Vec::new();
+        let mut charges = Vec::new();
+        let mut rows = Vec::new();
+        partition::for_each_prepared(
+            pool,
             self.storage(),
             table.clone(),
             partition::files(&entry),
             |file| Some(file.clone()),
-            None,
+            PartitionTask::Read,
             move |_, loaded| {
                 let count = loaded.rows.len();
                 let payload = loaded.payload_bytes;
@@ -99,40 +106,46 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 let retained = snapshot_retained(&output_table, &rows)?;
                 Ok(((count, payload, rows), retained))
             },
+            |_, part| {
+                let (count, payload_bytes, matched) = part.value;
+                sources.push((count, payload_bytes));
+                rows.try_reserve(matched.len())
+                    .map_err(|_| failure(ErrorCode::LimitExceeded, "reduction allocation limit"))?;
+                rows.extend(matched);
+                if rows.len() > limit {
+                    rows.select_nth_unstable_by(limit, |a, b| {
+                        query::compare_rows(&table, &payload.query, a, b)
+                    });
+                    rows.truncate(limit);
+                }
+
+                // Both inputs were charged before merging. Release the memory
+                // of discarded candidates before opening further partitions.
+                charges.push(part.charge);
+                let mut retained = snapshot_retained(&output_table, &rows)?;
+                if retained > budget {
+                    return Err(failure(ErrorCode::LimitExceeded, "reduction memory limit"));
+                }
+                for charge in &mut charges {
+                    let kept = retained.min(charge.bytes());
+                    if kept < charge.bytes() {
+                        charge.shrink_to(kept)?;
+                    }
+                    retained -= kept;
+                }
+                charges.retain(|charge| charge.bytes() != 0);
+                Ok(())
+            },
         )
         .await?;
-        check_totals(parts.iter().map(|part| (part.value.0, part.value.1)))?;
-        if parts.is_empty() {
+        check_totals(sources.into_iter())?;
+        if rows.is_empty() {
             return query::reduce_collect(&table, &payload.query, &[]);
         }
-        let mut charges = Vec::new();
-        let mut parts_rows = Vec::new();
-        for part in parts {
-            charges.push(part.charge);
-            parts_rows.push(part.value.2);
-        }
-        let (result, _charge) = self
-            .worker_pool()
-            .submit_buffered(
-                self.worker_pool().request_id(),
-                1,
-                charges,
-                self.worker_pool().resources().task_memory_limit_bytes,
-                move |_, _| {
-                    let count = parts_rows.iter().try_fold(0usize, |sum, rows| {
-                        sum.checked_add(rows.len())
-                            .ok_or_else(|| failure(ErrorCode::LimitExceeded, "reduction row count"))
-                    })?;
-                    let mut rows = Vec::new();
-                    rows.try_reserve_exact(count).map_err(|_| {
-                        failure(ErrorCode::LimitExceeded, "reduction allocation limit")
-                    })?;
-                    for part in parts_rows {
-                        rows.extend(part);
-                    }
-                    query::reduce_collect(&table, &payload.query, &rows)
-                },
-            )
+        let (result, _charge) = pool
+            .submit_buffered(pool.request_id(), 1, charges, budget, move |_, _| {
+                query::reduce_collect(&table, &payload.query, &rows)
+            })
             .await?
             .receive()
             .await?;
@@ -145,7 +158,10 @@ impl<B: ObjectStore + 'static> Engine<B> {
     ) -> Result<Vec<AggregateRow>, ProtocolError> {
         let (table, entry, payload) = self.read_query_context(payload).await?;
         if !payload.query.is_aggregate() {
-            return Err(failure(ErrorCode::ValidationError, "expected an aggregate query"));
+            return Err(failure(
+                ErrorCode::ValidationError,
+                "expected an aggregate query",
+            ));
         }
         self.reduce_aggregates(table, entry, payload.query, aggregate::reduce_collect)
             .await
@@ -165,7 +181,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             table,
             partition::files(&entry),
             |file| Some(file.clone()),
-            None,
+            PartitionTask::Read,
             move |_, loaded| {
                 Ok((
                     (
@@ -208,16 +224,17 @@ impl<B: ObjectStore + 'static> Engine<B> {
             table.clone(),
             partition::files(&entry),
             |file| Some(file.clone()),
-            Some(budget),
+            PartitionTask::Aggregate(&query),
             move |_, loaded| {
                 let count = loaded.rows.len();
                 let payload_bytes = loaded.payload_bytes;
                 let input = crate::snapshot::memory_shape(&worker_table, count, payload_bytes, 0)?;
+                let task_budget = crate::scheduling::task_memory_limit().unwrap_or(budget);
                 let groups = aggregate::fold(
                     &worker_table,
                     &worker_query,
                     loaded.rows,
-                    budget.saturating_sub(input),
+                    task_budget.saturating_sub(input),
                 )?;
                 let retained = groups.memory_bytes();
                 Ok(((count, payload_bytes, groups), retained))
