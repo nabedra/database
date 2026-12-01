@@ -1,7 +1,7 @@
 //! Execute exactly one coordinator-captured input on an admitted partition worker.
 use super::{
     aggregate, mutation,
-    partition::{self, ReadFile},
+    partition::{self, ReadFile, ReadInput},
 };
 use crate::worker_pool::WorkerRuntime;
 use crate::{
@@ -267,8 +267,12 @@ fn run_file(
 ) -> Result<ResultEnvelope, JobError> {
     let (result, rows) = match (&job.task, file) {
         (Task::Get { key, .. }, Some(file)) => {
-            let (source_rows, source_payload_bytes, row) =
-                partition::get_downloaded(&job.table, file, bytes, key)?;
+            let (source_rows, source_payload_bytes, row) = partition::get_input(
+                &job.table,
+                file,
+                ReadInput::Downloaded(bytes, &mut None),
+                key,
+            )?;
             (
                 JobResult::Get {
                     source_rows: source_rows as u64,
@@ -279,8 +283,12 @@ fn run_file(
             )
         }
         (Task::Collect { query, .. }, Some(file)) if !query.is_aggregate() => {
-            let (source_rows, source_payload_bytes, rows) =
-                partition::collect_downloaded(&job.table, file, bytes, query)?;
+            let (source_rows, source_payload_bytes, rows) = partition::collect_input(
+                &job.table,
+                file,
+                ReadInput::Downloaded(bytes, &mut None),
+                query,
+            )?;
             (
                 JobResult::Collect {
                     source_rows: source_rows as u64,

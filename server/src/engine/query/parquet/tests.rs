@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    engine::{partition, query},
+    engine::{
+        partition::{self, ReadInput},
+        query,
+    },
     protocol::{MAX_RESULT_ROWS, OrderBy, Row, TableFormat},
 };
 use serde_json::json;
@@ -123,7 +126,7 @@ fn partition_get_and_collect_match_row_evaluation() {
                 _ => Key::Utf8(format!("item {i:04} é")),
             };
             assert_eq!(
-                try_get(&table, &file, bytes.clone(), &lookup),
+                try_get(&table, &file, bytes.clone(), &lookup, &mut None),
                 Some((rows.len(), payload, rows.get(i).cloned()))
             );
         }
@@ -148,7 +151,7 @@ fn partition_get_and_collect_match_row_evaluation() {
             for limit in [None, Some(0), Some(20), Some(1100)] {
                 query.limit = limit;
                 assert_eq!(
-                    try_collect(&table, &file, bytes.clone(), &query),
+                    try_collect(&table, &file, bytes.clone(), &query, &mut None),
                     Some((
                         rows.len(),
                         payload,
@@ -159,7 +162,9 @@ fn partition_get_and_collect_match_row_evaluation() {
         }
         query.select = None;
         assert_eq!(
-            try_collect(&table, &file, bytes, &query).unwrap().2,
+            try_collect(&table, &file, bytes, &query, &mut None)
+                .unwrap()
+                .2,
             query::local_collect(&table, &query, rows)
         );
     }
@@ -185,7 +190,7 @@ fn partition_collect_keeps_overflow_candidate() {
     file.range.upper = None;
     let mut query = count_query(json!(null));
     query.limit = None;
-    let (_, _, candidates) = try_collect(&table, &file, bytes, &query).unwrap();
+    let (_, _, candidates) = try_collect(&table, &file, bytes, &query, &mut None).unwrap();
     assert_eq!(candidates.len(), MAX_RESULT_ROWS + 1);
     assert_eq!(
         query::reduce_collect(&table, &query, &candidates)
@@ -206,13 +211,24 @@ fn legacy_get_and_collect_accept_unsorted_keys() {
         row_count: rows.len() as u64,
     };
     let payload = rows.iter().map(snapshot::row_payload).sum();
-    let (_, _, row) =
-        partition::get_downloaded(&table, &file, bytes.clone(), &Key::Int64(0)).unwrap();
+    let (_, _, row) = partition::get_input(
+        &table,
+        &file,
+        ReadInput::Downloaded(bytes.clone(), &mut None),
+        &Key::Int64(0),
+    )
+    .unwrap();
     assert_eq!(row.as_ref(), rows.last());
     let mut query = count_query(json!({"op":"eq","column":"active","value":true}));
     query.select = Some(vec!["name".into()]);
     assert_eq!(
-        partition::collect_downloaded(&table, &file, bytes, &query).unwrap(),
+        partition::collect_input(
+            &table,
+            &file,
+            ReadInput::Downloaded(bytes, &mut None),
+            &query
+        )
+        .unwrap(),
         (
             rows.len(),
             payload,
@@ -237,13 +253,13 @@ fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Bytes {
 fn check_rejection(table: &TableDescriptor, file: &PartitionFile, bytes: Bytes, query: &Query) {
     let key = file.range.lower.as_ref().unwrap();
     assert!(try_count(table, file, bytes.clone(), query).is_none());
-    assert!(try_get(table, file, bytes.clone(), key).is_none());
-    assert!(try_collect(table, file, bytes.clone(), query).is_none());
+    assert!(try_get(table, file, bytes.clone(), key, &mut None).is_none());
+    assert!(try_collect(table, file, bytes.clone(), query, &mut None).is_none());
     let no_rows = Query {
         limit: Some(0),
         ..query.clone()
     };
-    assert!(try_collect(table, file, bytes.clone(), &no_rows).is_none());
+    assert!(try_collect(table, file, bytes.clone(), &no_rows, &mut None).is_none());
     let file = partition::ReadFile::Partition(file.clone());
     let expected = partition::decode_downloaded(table, &file, bytes.to_vec())
         .err()
@@ -253,11 +269,23 @@ fn check_rejection(table: &TableDescriptor, file: &PartitionFile, bytes: Bytes, 
         expected
     );
     assert_eq!(
-        partition::get_downloaded(table, &file, bytes.to_vec(), key).unwrap_err(),
+        partition::get_input(
+            table,
+            &file,
+            ReadInput::Downloaded(bytes.to_vec(), &mut None),
+            key
+        )
+        .unwrap_err(),
         expected
     );
     assert_eq!(
-        partition::collect_downloaded(table, &file, bytes.to_vec(), &no_rows).unwrap_err(),
+        partition::collect_input(
+            table,
+            &file,
+            ReadInput::Downloaded(bytes.to_vec(), &mut None),
+            &no_rows
+        )
+        .unwrap_err(),
         expected
     );
 }
@@ -330,4 +358,351 @@ fn partition_reads_reject_null_in_unselected_column() {
     let mut query = count_query(json!({"op":"eq","column":"id","value":0}));
     query.select = Some(vec!["id".into()]);
     check_rejection(&table, &file, bytes, &query);
+}
+
+async fn identified(
+    engine: &crate::engine::Engine<crate::test_storage::Fake>,
+    fence: crate::storage::CatalogFence,
+    operation: &str,
+    payload: serde_json::Value,
+    snapshot: Option<crate::storage::LoadedClusterCatalog>,
+) -> serde_json::Value {
+    let request = json!({
+        "request_id": nabedra_rt::ids::uuid_v4(),
+        "operation": operation,
+        "payload": payload
+    });
+    let response = engine
+        .execute_identified(serde_json::to_vec(&request).unwrap(), fence, snapshot)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(response.status, 200, "{body}");
+    body["data"].clone()
+}
+
+#[tokio::test]
+async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass() {
+    use crate::{
+        config::{ExecutionConfig, WorkerResources},
+        engine::Engine,
+        storage::{CatalogFence, Namespace, Storage},
+        test_storage::Fake,
+        worker_pool::WorkerPool,
+    };
+
+    let (pool, workers) = WorkerPool::start_with_resources(
+        WorkerResources::default(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let mut engine = Engine::new(
+        Storage::new(Fake::default(), Namespace::new("reader-cache").unwrap()),
+        pool,
+        Default::default(),
+    );
+    let fence = CatalogFence {
+        run_id: nabedra_rt::ids::uuid_v4(),
+        scheduler_term: 1,
+    };
+    engine
+        .storage()
+        .initialize_fenced_cluster_catalog(fence, false)
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .install_standalone_partition_cache(&ExecutionConfig::default())
+            .unwrap()
+            > 0
+    );
+    let descriptor = identified(
+        &engine,
+        fence,
+        "table.create",
+        json!({
+            "name": "items", "key": "id", "format": "parquet",
+            "schema": {"id": "int64", "name": "utf8", "rank": "int64"}
+        }),
+        None,
+    )
+    .await;
+    let id = &descriptor["id"];
+    identified(
+        &engine,
+        fence,
+        "table.insert_many",
+        json!({
+            "table_id": id, "rows": [
+                {"id": 1, "name": "one", "rank": 4},
+                {"id": 2, "name": "two", "rank": 2},
+                {"id": 3, "name": "three", "rank": 4}
+            ]
+        }),
+        None,
+    )
+    .await;
+    let original = engine.storage().load_cluster_catalog().await.unwrap();
+    let mut collect = count_query(json!({"op":"ge","column":"rank","value":2}));
+    collect.select = Some(vec!["name".into()]);
+    collect.order_by = Some(OrderBy {
+        column: "rank".into(),
+        desc: true,
+    });
+    collect.limit = Some(2);
+    let mut count = count_query(json!({"op":"eq","column":"rank","value":4}));
+    count.limit = None;
+    let mut aggregate = count.clone();
+    aggregate.group_by = Some(vec!["rank".into()]);
+    aggregate.aggregates = Some(vec![crate::protocol::Aggregate {
+        name: "matched".into(),
+        function: crate::protocol::AggregateFn::Count,
+        column: None,
+    }]);
+
+    let gets = || engine.storage().backend().state.lock().unwrap().gets;
+    let read = |operation: &'static str, query: &Query| {
+        identified(
+            &engine,
+            fence,
+            operation,
+            json!({"table_id": id, "query": query}),
+            Some(original.clone()),
+        )
+    };
+    let before = gets();
+    for _ in 0..2 {
+        assert_eq!(read("query.count", &count).await, json!(2));
+    }
+    assert_eq!(gets(), before + 2);
+
+    let expected = json!([{"name":"one"}, {"name":"three"}]);
+    assert_eq!(read("query.collect", &collect).await, expected);
+    assert_eq!(gets(), before + 3);
+    assert_eq!(read("query.collect", &collect).await, expected);
+    assert_eq!(read("query.count", &aggregate).await, json!(1));
+    assert_eq!(gets(), before + 3);
+    assert_eq!(read("query.count", &count).await, json!(2));
+    assert_eq!(gets(), before + 4);
+
+    identified(
+        &engine,
+        fence,
+        "table.upsert",
+        json!({
+            "table_id": id, "row": {"id": 2, "name": "replacement", "rank": 4}
+        }),
+        None,
+    )
+    .await;
+    let replacement = engine.storage().load_cluster_catalog().await.unwrap();
+    let before = gets();
+    let payload = json!({"table_id": id, "query": aggregate});
+    let cold = identified(
+        &engine,
+        fence,
+        "query.collect",
+        payload.clone(),
+        Some(replacement.clone()),
+    )
+    .await;
+    assert_eq!(cold[0]["matched"], json!(3));
+    assert_eq!(gets(), before + 1);
+    assert_eq!(
+        identified(&engine, fence, "query.collect", payload, Some(replacement)).await,
+        cold,
+    );
+    assert_eq!(gets(), before + 1);
+    assert_eq!(read("query.collect", &collect).await, expected);
+    assert_eq!(gets(), before + 1);
+    drop(engine);
+    workers.shutdown().await.unwrap();
+}
+
+struct CacheReadFixture {
+    pool: crate::worker_pool::WorkerPool,
+    workers: crate::worker_pool::WorkerThreads,
+    storage: crate::storage::Storage<crate::test_storage::Fake>,
+    cache: Arc<crate::engine::partition_cache::PartitionCache>,
+    file: PartitionFile,
+    table: TableDescriptor,
+    bytes: Vec<u8>,
+    cold_budget: u64,
+}
+
+impl CacheReadFixture {
+    fn new() -> Self {
+        use crate::{
+            config::WorkerResources,
+            engine::partition_cache::PartitionCache,
+            storage::{Namespace, ObjectKey, Storage},
+            test_storage::Fake,
+            worker_pool::WorkerPool,
+        };
+
+        let (table, mut file, _, bytes) = fixture("name");
+        file.object = ObjectKey::partition(table.id, uuid::Uuid::from_u128(2), 0)
+            .as_str()
+            .into();
+        let cold_budget = snapshot::memory_shape(
+            &table,
+            file.row_count as usize,
+            file.payload_bytes as usize,
+            bytes.len(),
+        )
+        .unwrap();
+        let (pool, workers) = WorkerPool::start_with_resources(
+            WorkerResources {
+                max_threads: 1,
+                ..WorkerResources::default()
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let namespace = Namespace::new("reader-cache").unwrap();
+        let cache = PartitionCache::new(
+            &namespace,
+            pool.scheduler().charge_memory(0, 1 << 20).unwrap(),
+        )
+        .unwrap();
+        let storage = Storage::new(Fake::default(), namespace);
+        Self {
+            pool,
+            workers,
+            storage,
+            cache,
+            file,
+            table,
+            bytes,
+            cold_budget,
+        }
+    }
+
+    fn set_bytes(&self, bytes: Vec<u8>) {
+        self.storage.backend().state.lock().unwrap().objects.insert(
+            format!("reader-cache/{}", self.file.object),
+            (bytes, "test-etag".into()),
+        );
+    }
+
+    fn is_resident(&self) -> bool {
+        let key = self
+            .cache
+            .key(&self.table, &self.file, self.cold_budget)
+            .unwrap();
+        self.cache.lookup(&key).is_some()
+    }
+
+    async fn get(
+        &self,
+        after_query: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Option<Row>, ProtocolError> {
+        let mut row = None;
+        partition::for_each_downloaded(
+            &self.pool,
+            &self.storage,
+            self.table.clone(),
+            vec![(0, partition::ReadFile::Partition(self.file.clone()))],
+            |file| Some(file.clone()),
+            partition::PartitionTask::Read(Some(&self.cache)),
+            move |_, table, file, read| {
+                let (_, _, row) = partition::get_input(
+                    table,
+                    file.unwrap(),
+                    read,
+                    &Key::Utf8("item 0000 é".into()),
+                )?;
+                after_query();
+                Ok((row, 0))
+            },
+            |_, part| {
+                row = part.value;
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(row)
+    }
+}
+
+#[tokio::test]
+async fn partition_fill_skips_corrupt_late_batch_and_unavailable_top_up() {
+    let fixture = CacheReadFixture::new();
+    let corrupt = replace(
+        &fixture.bytes,
+        "item 2049 é".as_bytes(),
+        "item 2048 é".as_bytes(),
+    );
+    fixture.set_bytes(corrupt.to_vec());
+    let error = fixture.get(|| {}).await.unwrap_err();
+    assert_eq!(error.code, crate::protocol::ErrorCode::StorageUnavailable);
+    assert!(!fixture.is_resident());
+
+    fixture.set_bytes(fixture.bytes.clone());
+    let budget = fixture.pool.resources().working_bytes()
+        - fixture.cache.reserved_bytes()
+        - fixture.cold_budget;
+    let pressure = fixture.pool.scheduler().charge_memory(0, budget).unwrap();
+    let row = fixture.get(|| {}).await.unwrap().unwrap();
+    assert_eq!(row["id"], Scalar::Int64(0));
+    assert!(!fixture.is_resident());
+    assert_eq!(
+        fixture.pool.scheduler().usage(),
+        [(0, 0, budget + fixture.cache.reserved_bytes())]
+    );
+    drop(pressure);
+
+    assert_eq!(fixture.get(|| {}).await.unwrap(), Some(row));
+    assert!(fixture.is_resident());
+    fixture.workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // Native executor barrier.
+async fn cancelled_partition_fill_fences_publication_and_keeps_executor_charge() {
+    use std::{
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+
+    let fixture = CacheReadFixture::new();
+    fixture.set_bytes(fixture.bytes.clone());
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let worker_entered = entered.clone();
+    let (release, worker_release) = mpsc::channel();
+    let worker_release = Mutex::new(worker_release);
+    let mut read = Box::pin(fixture.get(move || {
+        worker_entered.add_permits(1);
+        worker_release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }));
+    tokio::select! {
+        result = &mut read => panic!("worker finished before cancellation: {result:?}"),
+        result = entered.acquire() => result.unwrap().forget(),
+    }
+    drop(read);
+    let cache_bytes = fixture.cache.reserved_bytes();
+    let scheduler = fixture.pool.scheduler().clone();
+    assert_eq!(
+        scheduler.usage(),
+        [(0, 1, 2 * cache_bytes + fixture.cold_budget)]
+    );
+    release.send(()).unwrap();
+    // A one-slot request waits for the executor-owned job to release its grant.
+    fixture
+        .pool
+        .submit_request(900, 1, 0, |_, _| Ok(()))
+        .await
+        .unwrap()
+        .receive()
+        .await
+        .unwrap();
+    assert!(!fixture.is_resident());
+    fixture.workers.shutdown().await.unwrap();
+    assert_eq!(scheduler.usage(), [(0, 0, cache_bytes)]);
+    drop(fixture.cache);
+    assert_eq!(scheduler.usage(), [(0, 0, 0)]);
 }
