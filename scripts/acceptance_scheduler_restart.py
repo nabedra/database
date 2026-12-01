@@ -139,7 +139,7 @@ def run(binary):
             table = result['data']['id']
             status, _ = cluster.operation('table.insert', {'table_id': table, 'row': {'id': 1}})
             assert status == 200
-            query = {'table_id': table, 'query': {'select': None, 'filter': None, 'order_by': None, 'limit': None}}
+            query = {'table_id': table, 'query': {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}}
             # Wrong identity with --cold-start, while the real cluster serves.
             other = dict(config, cluster_id=str(uuid.uuid4()))
             write(cluster.root / 'other.json', other)

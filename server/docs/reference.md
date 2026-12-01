@@ -301,8 +301,10 @@ routes are unauthenticated and bypass operation admission.
   catalog matches the scheduler's term, and the coordinating worker answers
   an authenticated probe when workers are ready. Failed or stale samples
   return 503 with `false`. A sample is current for up to five seconds.
-  Without workers, the controller process alone can report ready for
-  administration.
+  A cluster whose policy wants workers is not ready until one of them
+  coordinates, so the first data request after readiness succeeds. Only a
+  cluster configured for zero workers reports ready without one (for
+  administration), and only in its controller process.
 
 Readiness does not scan table objects or verify write permissions. A cold
 start while an old process is alive can report ready while requests fail.

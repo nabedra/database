@@ -60,8 +60,8 @@ curl --fail-with-body --silent --show-error \
 An empty database returns `{"request_id":"<your UUID>","data":[]}`.
 `/health/live` checks process responsiveness. In a supervised deployment,
 `/health/ready` checks storage, the scheduler, and the coordinating worker
-when workers are ready. A controller with zero worker members can report
-ready for administration. See [readiness details](reference.md#health-requests-and-shutdown).
+when workers are ready. A cluster that wants workers reports ready only once
+one coordinates, so the first request after readiness succeeds. See [readiness details](reference.md#health-requests-and-shutdown).
 
 Stop with Ctrl-C or SIGTERM. The server stops admitting work and attempts
 to drain. After every API and worker process from the previous run stops,
