@@ -21,6 +21,10 @@ pub struct ServeOptions {
     /// Fence a previous stopped local run and abandon its pending memory queue.
     #[arg(long, default_value_t = false)]
     pub cold_start: bool,
+    /// Cache validated immutable partitions in standalone OLAP worker memory.
+    #[cfg(feature = "olap")]
+    #[arg(long, default_value_t = false)]
+    pub olap_partition_cache: bool,
     /// JSON execution limits; when supplied these override legacy queue and partition flags.
     #[arg(long)]
     pub execution_config: Option<PathBuf>,
@@ -54,6 +58,8 @@ impl Default for ServeOptions {
     fn default() -> Self {
         Self {
             cold_start: false,
+            #[cfg(feature = "olap")]
+            olap_partition_cache: false,
             execution_config: None,
             resources_config: None,
             host: Ipv4Addr::LOCALHOST.into(),
@@ -212,6 +218,77 @@ impl Config {
     }
     pub fn admission_limit(&self) -> usize {
         self.admission_limit
+    }
+}
+
+#[cfg(feature = "olap")]
+pub(crate) const STANDALONE_EXECUTION_WORKING_BYTES: u64 =
+    (2 * crate::protocol::MAX_DECODED_PAYLOAD_BYTES
+        + 4 * crate::protocol::MAX_CATALOG_BYTES
+        + 3 * crate::protocol::MAX_BODY_BYTES) as u64;
+
+#[cfg(feature = "olap")]
+pub(crate) struct StandaloneQueueBudget {
+    pub queue_bytes: u64,
+    pub execution_headroom: u64,
+    pub startup_headroom: u64,
+}
+
+#[cfg(feature = "olap")]
+impl StandaloneQueueBudget {
+    pub fn new(
+        config: &ExecutionConfig,
+        resources: WorkerResources,
+    ) -> Result<Self, crate::protocol::ProtocolError> {
+        use crate::protocol::{ErrorCode, Outcome, ProtocolError};
+        let invalid =
+            |message| ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied);
+        config
+            .validate()
+            .map_err(|_| invalid("invalid execution configuration"))?;
+        let insufficient = || {
+            invalid(
+                "worker RAM cannot fit pending actors, ingress, child progress and an execution stage",
+            )
+        };
+        let queue_bytes = config
+            .max_queue_bytes_per_replica
+            .checked_add(config.max_retained_result_bytes_per_worker)
+            .ok_or_else(insufficient)?;
+        // Leave enough memory for pending actors, ingress, and a maximum-size child.
+        let execution_headroom = config
+            .max_queue_bytes_per_replica
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(config.max_pending_requests.checked_mul(64 << 10)?))
+            .and_then(|bytes| bytes.checked_add(resources.task_memory_limit_bytes))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    (3 * crate::protocol::MAX_BODY_BYTES
+                        + crate::protocol::MAX_DECODED_PAYLOAD_BYTES) as u64,
+                )
+            })
+            .ok_or_else(insufficient)?;
+        let floor = queue_bytes
+            .checked_add(execution_headroom)
+            .and_then(|bytes| bytes.checked_add(STANDALONE_EXECUTION_WORKING_BYTES))
+            .ok_or_else(insufficient)?;
+        let startup_headroom = resources
+            .working_bytes()
+            .checked_sub(floor)
+            .ok_or_else(insufficient)?;
+        Ok(Self {
+            queue_bytes,
+            execution_headroom,
+            startup_headroom,
+        })
+    }
+
+    pub fn read_slots(&self, resources: WorkerResources, cache_bytes: u64) -> usize {
+        // At the startup floor there is one complete read slot. Only the
+        // remaining headroom is available for additional slots or the cache.
+        let per_read = STANDALONE_EXECUTION_WORKING_BYTES + resources.task_memory_limit_bytes;
+        (1 + self.startup_headroom.saturating_sub(cache_bytes) / per_read)
+            .min(resources.max_threads) as usize
     }
 }
 

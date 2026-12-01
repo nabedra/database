@@ -147,6 +147,21 @@ impl MemoryCharge {
     pub fn node_id(&self) -> u64 {
         self.node
     }
+    /// Mark an admitted input whose remaining bytes now hold task output.
+    /// Pending growth observes the same retained-output cycle rules as a
+    /// compute grant converted with Reservation::into_memory.
+    pub fn retain_output(&self) {
+        if let Some(token) = self.allocation {
+            let mut state = self.scheduler.shared.state.lock().unwrap();
+            state
+                .allocated
+                .get_mut(&token)
+                .expect("live memory charge")
+                .retained = true;
+            state.schedule();
+        }
+    }
+
     pub fn shrink_to(&mut self, bytes: u64) -> Result<(), ProtocolError> {
         if bytes > self.bytes {
             return Err(resource());

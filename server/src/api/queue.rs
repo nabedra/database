@@ -1,6 +1,7 @@
 //! Single-worker composition of the same replicated request state machine.
 use super::response::EncodedResponse;
 use crate::{
+    config::{STANDALONE_EXECUTION_WORKING_BYTES, StandaloneQueueBudget},
     engine::Engine,
     executor::Executor,
     protocol::{ErrorCode, Outcome, ProtocolError},
@@ -35,52 +36,13 @@ impl LocalQueue {
         config: crate::config::ExecutionConfig,
         cold_start: bool,
     ) -> Result<Arc<Self>, ProtocolError> {
-        config.validate().map_err(|_| {
-            ProtocolError::new(
-                ErrorCode::ValidationError,
-                "invalid execution configuration",
-                Outcome::NotApplied,
-            )
-        })?;
-        let bytes = config
-            .max_queue_bytes_per_replica
-            .checked_add(config.max_retained_result_bytes_per_worker)
-            .ok_or_else(unavailable)?;
         let resources = engine.worker_pool().resources();
-        // Execution stages cannot occupy the bytes needed to admit the remaining
-        // queue actors, stage one ingress body, and run a maximum-size child.
-        let execution_headroom = config
-            .max_queue_bytes_per_replica
-            .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(config.max_pending_requests.checked_mul(64 << 10)?))
-            .and_then(|bytes| bytes.checked_add(resources.task_memory_limit_bytes))
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    (3 * crate::protocol::MAX_BODY_BYTES
-                        + crate::protocol::MAX_DECODED_PAYLOAD_BYTES) as u64,
-                )
-            })
-            .ok_or_else(unavailable)?;
-        if bytes
-            .checked_add(execution_headroom)
-            .and_then(|bytes| bytes.checked_add(execution_working_bytes()))
-            .is_none_or(|bytes| bytes > resources.working_bytes())
-        {
-            return Err(ProtocolError::new(
-                ErrorCode::ValidationError,
-                "worker RAM cannot fit pending actors, ingress, child progress and an execution stage",
-                Outcome::NotApplied,
-            ));
-        }
-        // Accepted reads can wait before holding a coordinator or child
-        // buffer. Limit the active frontier to compute threads and leave
-        // room for one child per active read in addition to ingress.
-        let child = resources.task_memory_limit_bytes;
-        let non_read_headroom = execution_headroom - child;
-        let per_read = execution_working_bytes() + child;
-        let read_slots = ((resources.working_bytes() - bytes - non_read_headroom) / per_read)
-            .min(resources.max_threads) as usize;
-        let charge = engine.worker_pool().scheduler().charge_memory(0, bytes)?;
+        let budget = StandaloneQueueBudget::new(&config, resources)?;
+        let read_slots = budget.read_slots(resources, engine.partition_cache_reserved_bytes());
+        let charge = engine
+            .worker_pool()
+            .scheduler()
+            .charge_memory(0, budget.queue_bytes)?;
         Ok(Arc::new(Self {
             state: Mutex::new(None),
             initialization: AsyncMutex::new(()),
@@ -93,7 +55,7 @@ impl LocalQueue {
             read_slots: Semaphore::new(read_slots),
             config,
             cold_start,
-            execution_headroom,
+            execution_headroom: budget.execution_headroom,
             _charge: charge,
         }))
     }
@@ -292,7 +254,7 @@ impl LocalQueue {
             .reserve_coordinator_memory(
                 engine.worker_pool().request_id(),
                 0,
-                execution_working_bytes(),
+                STANDALONE_EXECUTION_WORKING_BYTES,
                 self.execution_headroom,
             )
             .await?;
@@ -713,12 +675,6 @@ fn pending_working_bytes(body: usize) -> Result<u64, ProtocolError> {
         .and_then(|bytes| bytes.checked_add(64 << 10))
         .ok_or_else(unavailable)
 }
-fn execution_working_bytes() -> u64 {
-    (2 * crate::protocol::MAX_DECODED_PAYLOAD_BYTES
-        + 4 * crate::protocol::MAX_CATALOG_BYTES
-        + 3 * crate::protocol::MAX_BODY_BYTES) as u64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

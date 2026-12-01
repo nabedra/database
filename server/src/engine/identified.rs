@@ -167,6 +167,16 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 self.worker_pool.clone(),
                 self.partition_size,
             );
+            let engine = Engine {
+                partition_cache: match &self.partition_cache {
+                    #[cfg(any(test, feature = "s3"))]
+                    Some(CacheScope::Standalone(cache)) if !mutation => {
+                        Some(CacheScope::CapturedRead(cache.clone()))
+                    }
+                    _ => None,
+                },
+                ..engine
+            };
             let calculated = engine.execute(operation.clone()).await;
             let encoded = match calculated {
                 Ok(value) => response::encode_success(request_id, &value, false),
