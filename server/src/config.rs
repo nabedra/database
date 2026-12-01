@@ -283,12 +283,12 @@ impl StandaloneQueueBudget {
         })
     }
 
-    pub fn read_slots(&self, resources: WorkerResources, cache_bytes: u64) -> usize {
+    pub fn read_slots(&self, resources: WorkerResources, cache_bytes: u64) -> Option<usize> {
         // At the startup floor there is one complete read slot. Only the
         // remaining headroom is available for additional slots or the cache.
+        let headroom = self.startup_headroom.checked_sub(cache_bytes)?;
         let per_read = STANDALONE_EXECUTION_WORKING_BYTES + resources.task_memory_limit_bytes;
-        (1 + self.startup_headroom.saturating_sub(cache_bytes) / per_read)
-            .min(resources.max_threads) as usize
+        Some((1 + headroom / per_read).min(resources.max_threads) as usize)
     }
 }
 

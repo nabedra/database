@@ -143,6 +143,9 @@ impl PartitionCache {
             .limit
             .checked_sub(self.fixed)?
             .min(usize::try_from(admitted_bytes).unwrap_or(usize::MAX));
+        if cap < self.namespace.len().checked_add(file.object.len())? {
+            return None;
+        }
         let object = ObjectKey::parse_partition(&file.object, table.id).ok()?;
         // These are the two canonical components of the full S3 object key.
         let fields = (
@@ -196,7 +199,9 @@ impl PartitionCache {
         let cache_bytes = self.limit.checked_sub(self.fixed)?.checked_sub(key_bytes)?;
         let task_bytes = usize::try_from(extra_task_bytes)
             .ok()?
-            .checked_sub(key_bytes)?;
+            .checked_sub(key_bytes)?
+            // The async guard and worker permit share one allocation.
+            .checked_sub(size_of::<Mutex<bool>>() + ARC_HEADER)?;
         let limit = cache_bytes.min(task_bytes);
         (decoded::minimum_bytes(table, file)? <= limit).then_some(limit)
     }

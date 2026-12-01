@@ -38,7 +38,15 @@ impl LocalQueue {
     ) -> Result<Arc<Self>, ProtocolError> {
         let resources = engine.worker_pool().resources();
         let budget = StandaloneQueueBudget::new(&config, resources)?;
-        let read_slots = budget.read_slots(resources, engine.partition_cache_reserved_bytes());
+        let read_slots = budget
+            .read_slots(resources, engine.partition_cache_reserved_bytes())
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::ValidationError,
+                    "partition cache reservation exceeds queue startup headroom",
+                    Outcome::NotApplied,
+                )
+            })?;
         let charge = engine
             .worker_pool()
             .scheduler()

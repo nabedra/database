@@ -92,13 +92,14 @@ fn c02_m02_startup_budget_and_permanent_charge() {
     resources.memory_limit_bytes -= headroom;
     let exact = StandaloneQueueBudget::new(&execution, resources).unwrap();
     assert_eq!(exact.startup_headroom, 0);
-    assert_eq!(exact.read_slots(resources, 0), 1);
+    assert_eq!(exact.read_slots(resources, 0), Some(1));
+    assert_eq!(exact.read_slots(resources, 1), None);
     let per_read =
         crate::config::STANDALONE_EXECUTION_WORKING_BYTES + resources.task_memory_limit_bytes;
     resources.memory_limit_bytes += per_read + (1 << 20);
     let budget = StandaloneQueueBudget::new(&execution, resources).unwrap();
-    assert_eq!(budget.read_slots(resources, 0), 2);
-    assert_eq!(budget.read_slots(resources, 16 << 20), 1);
+    assert_eq!(budget.read_slots(resources, 0), Some(2));
+    assert_eq!(budget.read_slots(resources, 16 << 20), Some(1));
 
     let scheduler = ResourceScheduler::new(vec![(0, resources)]).unwrap();
     let namespace = Namespace::new("source").unwrap();
