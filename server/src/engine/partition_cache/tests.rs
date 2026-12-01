@@ -411,13 +411,13 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
         }
     };
     assert_eq!(
-        query("table.collect", json!(["text"]), Value::Null, Value::Null).await,
+        query("query.collect", json!(["text"]), Value::Null, Value::Null).await,
         json!([{"text": "old"}])
     );
     let aggregates = json!([{"name": "least", "fn": "min", "column": "text"}]);
     assert_eq!(
         query(
-            "table.collect",
+            "query.collect",
             Value::Null,
             json!(["id"]),
             aggregates.clone()
@@ -426,12 +426,12 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
         json!([{"id": 1, "least": "old"}])
     );
     assert_eq!(
-        query("table.count", Value::Null, json!(["id"]), aggregates).await,
+        query("query.count", Value::Null, json!(["id"]), aggregates).await,
         json!(1)
     );
     assert_eq!(gets(), cold + 1);
     assert_eq!(
-        query("table.count", Value::Null, Value::Null, Value::Null).await,
+        query("query.count", Value::Null, Value::Null, Value::Null).await,
         json!(1)
     );
     assert_eq!(gets(), cold + 2);
