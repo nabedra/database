@@ -211,6 +211,8 @@ prove the pipeline end to end.
 | Module | Spec | Guarantees | T checks | Plan |
 | --- | --- | --- | --- | --- |
 | testing | `selftest/TwoPhase.tla` | none: the tooling self-test | `specs-selftest`, `specs-selftest-trace`, `specs-selftest-large` | none |
+| olap | `olap/partition-cache/PartitionCache.tla` | OLAP-G01, OLAP-G06, OLAP-G07, OLAP-G08, SCHED-G01 | `olap-partition-cache` | [Worker-local partition cache](../plans/olap-warm-read-latency.md) |
+| olap | `olap/partition-cache-budget/PartitionCacheBudget.tla` | OLAP-G07, SCHED-G01 | `olap-partition-cache-budget` | [Standalone cache budget](olap/partition-cache-budget/README.md) |
 | sim | `sim/disk/SimDisk.tla` | Disk fault model | `sim-sim-disk` | [Simulator design review](sim/README.md) |
 | sim | `sim/net/SimNet.tla` | Stream fault model | `sim-sim-net` | [Simulator design review](sim/README.md) |
 | sim | `sim/net-rpc/SimNetRpc.tla` | RPC fault model | `sim-sim-net-rpc` | [Simulator design review](sim/README.md) |

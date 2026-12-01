@@ -1,8 +1,7 @@
 //! Execute exactly one coordinator-captured input on an admitted partition worker.
 use super::{
     aggregate, mutation,
-    partition::{self, ReadFile},
-    query,
+    partition::{self, ReadFile, ReadInput},
 };
 use crate::worker_pool::WorkerRuntime;
 use crate::{
@@ -65,31 +64,13 @@ pub(crate) fn run_captured<B: ObjectStore>(
             file.as_ref()
         }
     };
-    let loaded = file
-        .map(|file| {
-            let file = match file {
-                FileInput::Legacy { object, row_count } => ReadFile::Legacy {
-                    object: object.clone(),
-                    row_count: *row_count,
-                },
-                FileInput::Partition {
-                    object,
-                    range,
-                    row_count,
-                    byte_size,
-                    payload_bytes,
-                } => ReadFile::Partition(PartitionFile {
-                    object: object.clone(),
-                    range: range.clone(),
-                    row_count: *row_count,
-                    byte_size: *byte_size,
-                    payload_bytes: *payload_bytes,
-                }),
-            };
-            partition::load_file(runtime, storage, &job.table, &file).map_err(JobError::from)
-        })
-        .transpose()?;
-    run_loaded(job, loaded, output)
+    let file = file.map(read_file);
+    let bytes = file
+        .as_ref()
+        .map(|file| partition::read_file_bytes(runtime, storage, &job.table, file))
+        .transpose()?
+        .unwrap_or_default();
+    run_file(job, file.as_ref(), bytes, output)
 }
 
 pub(crate) struct CapturedInput {
@@ -103,7 +84,11 @@ fn captured_file(job: &JobEnvelope) -> Option<ReadFile> {
         }
         Task::Prepare { file, .. } => file.as_ref(),
     };
-    file.map(|file| match file {
+    file.map(read_file)
+}
+
+fn read_file(file: &FileInput) -> ReadFile {
+    match file {
         FileInput::Legacy { object, row_count } => ReadFile::Legacy {
             object: object.clone(),
             row_count: *row_count,
@@ -121,7 +106,7 @@ fn captured_file(job: &JobEnvelope) -> Option<ReadFile> {
             byte_size: *byte_size,
             payload_bytes: *payload_bytes,
         }),
-    })
+    }
 }
 /// Memory one captured job needs: its decoded input partition plus the rows a
 /// mutation adds. The coordinator charges this estimate to the worker in its
@@ -271,13 +256,68 @@ pub(crate) fn run_prepared(
             return Err(failure(ErrorCode::ValidationError));
         }
     }
-    let loaded = input
-        .file
-        .map(|file| {
-            partition::decode_downloaded(&job.table, &file, input.bytes).map_err(JobError::from)
-        })
-        .transpose()?;
-    run_loaded(job, loaded, output)
+    run_file(job, input.file.as_ref(), input.bytes, output)
+}
+
+fn run_file(
+    job: &JobEnvelope,
+    file: Option<&ReadFile>,
+    bytes: Vec<u8>,
+    output: &mut LocalOutput<'_>,
+) -> Result<ResultEnvelope, JobError> {
+    let (result, rows) = match (&job.task, file) {
+        (Task::Get { key, .. }, Some(file)) => {
+            let (source_rows, source_payload_bytes, row) = partition::get_input(
+                &job.table,
+                file,
+                ReadInput::Downloaded(bytes, &mut None),
+                key,
+            )?;
+            (
+                JobResult::Get {
+                    source_rows: source_rows as u64,
+                    source_payload_bytes: source_payload_bytes as u64,
+                    found: row.is_some(),
+                },
+                row.into_iter().collect(),
+            )
+        }
+        (Task::Collect { query, .. }, Some(file)) if !query.is_aggregate() => {
+            let (source_rows, source_payload_bytes, rows) = partition::collect_input(
+                &job.table,
+                file,
+                ReadInput::Downloaded(bytes, &mut None),
+                query,
+            )?;
+            (
+                JobResult::Collect {
+                    source_rows: source_rows as u64,
+                    source_payload_bytes: source_payload_bytes as u64,
+                    matched_rows: rows.len() as u64,
+                },
+                rows,
+            )
+        }
+        (Task::Count { query, .. }, Some(file)) if !query.is_aggregate() => {
+            let (source_rows, source_payload_bytes, matched_rows) =
+                partition::count_downloaded(&job.table, file, bytes, query)?;
+            (
+                JobResult::Count {
+                    source_rows: source_rows as u64,
+                    source_payload_bytes: source_payload_bytes as u64,
+                    matched_rows,
+                },
+                Vec::new(),
+            )
+        }
+        _ => {
+            let loaded = file
+                .map(|file| partition::decode_downloaded(&job.table, file, bytes))
+                .transpose()?;
+            return run_loaded(job, loaded, output);
+        }
+    };
+    output.accept(job, result, rows)
 }
 fn run_loaded(
     job: &JobEnvelope,
@@ -303,90 +343,50 @@ fn run_loaded(
             })?;
         return output.accept_aggregate(job, source_rows, source_payload_bytes, groups);
     }
-    let (result, rows) = match &job.task {
-        Task::Get { key, .. } => {
-            let rows: Vec<_> = rows
-                .into_iter()
-                .find(|r| partition::row_key(&job.table, r) == *key)
-                .into_iter()
-                .collect();
-            (
-                JobResult::Get {
-                    source_rows,
-                    source_payload_bytes,
-                    found: !rows.is_empty(),
-                },
-                rows,
-            )
-        }
-        Task::Collect { query: q, .. } => {
-            // Filtering and top-N use the full scanned rows. Transmit only
-            // the columns needed for final ordering and projection.
-            let rows = query::local_collect(&job.table, q, rows);
-            (
-                JobResult::Collect {
-                    source_rows,
-                    source_payload_bytes,
-                    matched_rows: rows.len() as u64,
-                },
-                rows,
-            )
-        }
-        Task::Count { query: q, .. } => (
-            JobResult::Count {
-                source_rows,
-                source_payload_bytes,
-                matched_rows: query::local_count(q, &rows),
-            },
-            Vec::new(),
-        ),
-        Task::Prepare {
-            mutation: m,
-            range,
-            target_bytes,
-            ..
-        } => {
-            let changed =
-                mutation::apply(&job.table, &m.operation(), rows).map_err(JobError::from)?;
-            let effect = match changed.result {
-                mutation::MutationResult::Null => Effect::Null {},
-                mutation::MutationResult::Count(value) => Effect::Count {
-                    value: value as u64,
-                },
-                mutation::MutationResult::Found(value) => Effect::Found { value },
-            };
-            let mut producer = output.prepared(job, effect, changed.changed)?;
-            if changed.changed {
-                let size = usize::try_from(*target_bytes)
-                    .map_err(|_| failure(ErrorCode::ValidationError))?;
-                let target: PartitionSize = format!("{size}B")
-                    .parse()
-                    .map_err(|_| failure(ErrorCode::ValidationError))?;
-                snapshot::encode_partition_range_each(
-                    &job.table,
-                    changed.rows,
-                    range.clone(),
-                    target,
-                    |part| {
-                        output
-                            .check(job)
-                            .and_then(|()| producer.push(part))
-                            .map_err(|e| {
-                                ProtocolError::new(
-                                    e.code,
-                                    "local output rejected",
-                                    Outcome::NotApplied,
-                                )
-                            })
-                    },
-                )
-                .map_err(JobError::from)?;
-            }
-            return output.accept_prepared(job, producer.finish()?);
-        }
+    let Task::Prepare {
+        mutation,
+        range,
+        target_bytes,
+        ..
+    } = &job.task
+    else {
+        unreachable!("captured row reads always have an input file");
     };
-    output.accept(job, result, rows)
+    let changed =
+        mutation::apply(&job.table, &mutation.operation(), rows).map_err(JobError::from)?;
+    let effect = match changed.result {
+        mutation::MutationResult::Null => Effect::Null {},
+        mutation::MutationResult::Count(value) => Effect::Count {
+            value: value as u64,
+        },
+        mutation::MutationResult::Found(value) => Effect::Found { value },
+    };
+    let mut producer = output.prepared(job, effect, changed.changed)?;
+    if changed.changed {
+        let size =
+            usize::try_from(*target_bytes).map_err(|_| failure(ErrorCode::ValidationError))?;
+        let target: PartitionSize = format!("{size}B")
+            .parse()
+            .map_err(|_| failure(ErrorCode::ValidationError))?;
+        snapshot::encode_partition_range_each(
+            &job.table,
+            changed.rows,
+            range.clone(),
+            target,
+            |part| {
+                output
+                    .check(job)
+                    .and_then(|()| producer.push(part))
+                    .map_err(|e| {
+                        ProtocolError::new(e.code, "local output rejected", Outcome::NotApplied)
+                    })
+            },
+        )
+        .map_err(JobError::from)?;
+    }
+    output.accept_prepared(job, producer.finish()?)
 }
+
 fn failure(code: ErrorCode) -> JobError {
     JobError {
         code,

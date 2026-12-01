@@ -6,6 +6,8 @@
 //! the table. `collect` bounds the serialized row array and `explain` bounds its
 //! serialized string. HTTP must also bound its
 //! final envelope, whose request ID and wrapper consume additional bytes.
+pub(super) mod parquet;
+
 use crate::protocol::{
     ErrorCode, MAX_BODY_BYTES, MAX_RESULT_ROWS, Outcome, ProtocolError, Query, Row, TableDescriptor,
 };

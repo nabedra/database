@@ -1,0 +1,12 @@
+# Automatic and historical builds
+historical-default: ready RSS 23944 KiB, cold projection 1 GET, point 1 GET, repeated projection 1 GET
+historical-floor: ready RSS 23868 KiB, first operation timed out
+historical: one byte below the startup floor rejected
+automatic-default: ready RSS 23692 KiB, cold projection 1 GET, point 0 GET, repeated projection 0 GET
+automatic-floor: ready RSS 23724 KiB, cold projection 1 GET, point 1 GET, repeated projection 1 GET
+automatic: one byte below the startup floor rejected
+
+# Stock 0.3.0, labeled historical by the probe
+historical-default: ready RSS 23864 KiB, cold projection 1 GET, point 1 GET, repeated projection 1 GET
+historical-floor: ready RSS 23068 KiB, first operation timed out
+historical: one byte below the startup floor rejected

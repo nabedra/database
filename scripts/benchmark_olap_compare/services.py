@@ -1,16 +1,21 @@
 """Run the local object store and standalone Nabedra."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess
+import threading
 import time
 import uuid
 from urllib.error import URLError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from .workload import COLUMNS, INT_COLUMNS, RESULT_COLUMNS
@@ -49,8 +54,8 @@ def until_ready(check, message, seconds=60):
     raise RuntimeError(message)
 
 
-def environment(cpus, work_dir, run_dir):
-    return Environment(tuple(cpus), work_dir, run_dir, f"http://127.0.0.1:{free_port()}",
+def environment(cpus, work_dir, run_dir, rustfs_port=None):
+    return Environment(tuple(cpus), work_dir, run_dir, f"http://127.0.0.1:{rustfs_port or free_port()}",
                        "bench-" + secrets.token_hex(8), secrets.token_urlsafe(30))
 
 
@@ -136,6 +141,64 @@ def upload(s3, bucket, dataset):
     return elapsed
 
 
+class ParquetGets:
+    """Count Parquet GET attempts sent by Nabedra to the local S3 endpoint."""
+
+    def __init__(self):
+        self._count = 0
+        self._lock = threading.Lock()
+
+    def record(self):
+        with self._lock:
+            self._count += 1
+
+    def snapshot(self):
+        with self._lock:
+            return self._count
+
+
+@contextmanager
+def observe_parquet_gets(endpoint):
+    upstream = urlsplit(endpoint)
+    gets = ParquetGets()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def forward(self):
+            # AWS signs the incoming Host and path. Send both through intact.
+            headers = dict(self.headers.items())
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get("Transfer-Encoding"):
+                self.send_error(501, "request needs Content-Length")
+                return
+            body = self.rfile.read(size) if size else None
+            if self.command == "GET" and urlsplit(self.path).path.endswith(".parquet"):
+                gets.record()
+            with closing(HTTPConnection(upstream.hostname, upstream.port, timeout=HTTP_TIMEOUT)) as conn:
+                conn.request(self.command, self.path, body, headers)
+                with conn.getresponse() as response:
+                    self.send_response_only(response.status)
+                    for name, value in response.getheaders():
+                        if name.lower() not in ("connection", "transfer-encoding", "keep-alive"):
+                            self.send_header(name, value)
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        shutil.copyfileobj(response, self.wfile)
+
+        do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = forward
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, name="parquet-get-observer")
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{proxy.server_port}", gets
+        finally:
+            proxy.shutdown()
+            thread.join()
+
+
 def _terminate(process):
     if process.poll() is None:
         process.terminate()
@@ -148,7 +211,25 @@ def _terminate(process):
         process.stdout.close()
 
 
-def start_nabedra(env, binary, stack, rows, task_memory_mib):
+def nabedra_s3_environment(env, prefix, token, s3_endpoint=None):
+    # Use a clean environment with local-only credentials and no AWS profile.
+    return {
+        "PATH": os.defpath,
+        "AWS_CONFIG_FILE": os.devnull,
+        "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "AWS_REGION": REGION,
+        "AWS_ACCESS_KEY_ID": env.s3_access_key,
+        "AWS_SECRET_ACCESS_KEY": env.s3_secret_key,
+        "AWS_ENDPOINT_URL_S3": s3_endpoint or env.s3_endpoint,
+        "NABEDRA_S3_FORCE_PATH_STYLE": "true",
+        "NABEDRA_S3_BUCKET": env.bucket,
+        "NABEDRA_S3_PREFIX": prefix,
+        "NABEDRA_TOKEN": token,
+    }
+
+
+def start_nabedra(env, binary, stack, rows, task_memory_mib, *, s3_endpoint=None):
     from nabedra import Database
     from nabedra.errors import NabedraError
 
@@ -163,7 +244,7 @@ def start_nabedra(env, binary, stack, rows, task_memory_mib):
         str(binary), "serve", "--host", "127.0.0.1", "--port", str(port),
         "--workers", str(len(env.cpus)),
     ]
-    if task_memory_mib != 512:
+    if task_memory_mib is not None:
         resources = directory / "resources.json"
         resources.write_text(json.dumps({
             "max_threads": len(env.cpus), "memory_limit_bytes": 8 << 30,
@@ -171,21 +252,8 @@ def start_nabedra(env, binary, stack, rows, task_memory_mib):
         }))
         arguments.extend(("--resources-config", str(resources)))
 
-    # Use a clean environment with local-only credentials and no AWS profile.
-    process = subprocess.Popen(arguments, env={
-        "PATH": os.defpath,
-        "AWS_CONFIG_FILE": os.devnull,
-        "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
-        "AWS_EC2_METADATA_DISABLED": "true",
-        "AWS_REGION": REGION,
-        "AWS_ACCESS_KEY_ID": env.s3_access_key,
-        "AWS_SECRET_ACCESS_KEY": env.s3_secret_key,
-        "AWS_ENDPOINT_URL_S3": env.s3_endpoint,
-        "NABEDRA_S3_FORCE_PATH_STYLE": "true",
-        "NABEDRA_S3_BUCKET": env.bucket,
-        "NABEDRA_S3_PREFIX": prefix,
-        "NABEDRA_TOKEN": token,
-    }, stdout=diagnostics, stderr=diagnostics)
+    server_env = nabedra_s3_environment(env, prefix, token, s3_endpoint)
+    process = subprocess.Popen(arguments, env=server_env, stdout=diagnostics, stderr=diagnostics)
     stack.callback(_terminate, process)
     opener = build_opener(ProxyHandler({}))
 
@@ -231,7 +299,7 @@ class NabedraEngine:
 
         return Database(self.url, token=self.token, mode="olap", timeout=HTTP_TIMEOUT)
 
-    def ingest(self):
+    def ingest(self, *, verify_count=True):
         import pyarrow.parquet as pq
 
         schema = {name: int if name in INT_COLUMNS else float if name == "amount" else str
@@ -254,7 +322,7 @@ class NabedraEngine:
                         raise ValueError("Nabedra inserted the wrong number of rows")
                     inserted += confirmed
             elapsed = time.perf_counter() - started
-            if table.query().count() != self.dataset.rows:
+            if verify_count and table.query().count() != self.dataset.rows:
                 raise ValueError("Nabedra ingest verification count mismatch")
             return {"seconds": elapsed, "boundary": "ORM create + read/decode local Parquet + acknowledged inserts",
                     "batch_rows": INSERT_BATCH_ROWS}

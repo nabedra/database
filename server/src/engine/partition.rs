@@ -1,9 +1,17 @@
 //! Shared synchronous file validation and bounded indexed worker dispatch.
-use super::aggregate;
+use super::{
+    aggregate,
+    partition_cache::{
+        CacheKey, FillGuard, FillPermit, PartitionBorrow, PartitionBuilder, PartitionCache,
+        submit_charged,
+    },
+    query,
+};
 use crate::worker_pool::WorkerRuntime;
 use crate::{
     partition_size::MAX_PARTITION_BYTES,
     protocol::{ErrorCode, Key, Outcome, ProtocolError, Query, Row, Scalar, TableDescriptor},
+    scheduling::{MemoryCharge, check_task_memory, with_task_limit},
     snapshot,
     storage::{
         CatalogEntry, KeyRange, ObjectKey, ObjectStore, PartitionFile, Storage, StorageError,
@@ -43,14 +51,14 @@ pub(super) struct LoadedRows {
     pub payload_bytes: usize,
 }
 
-/// Call on a worker, outside block_on. Only the bounded storage download uses IO.
+/// Call on a worker, outside block_on, to download a bounded object.
 /// Metadata must belong to the operation's captured, validated catalog.
-pub(super) fn load_file<B: ObjectStore>(
+pub(super) fn read_file_bytes<B: ObjectStore>(
     runtime: &WorkerRuntime,
     storage: &Storage<B>,
     table: &TableDescriptor,
     file: &ReadFile,
-) -> Result<LoadedRows, ProtocolError> {
+) -> Result<Vec<u8>, ProtocolError> {
     let (object, mut cap, count) = match file {
         ReadFile::Legacy { object, row_count } => (
             ObjectKey::parse_snapshot(object, table.id),
@@ -86,16 +94,7 @@ pub(super) fn load_file<B: ObjectStore>(
     {
         return Err(corrupt());
     }
-    let rows = snapshot::decode(table, Bytes::from(object.bytes), Some(count as u64))?;
-    let partition = match file {
-        ReadFile::Partition(f) => Some((&f.range, f.payload_bytes)),
-        ReadFile::Legacy { .. } => None,
-    };
-    let payload_bytes = validate_partition_rows(table, &rows, partition)?;
-    Ok(LoadedRows {
-        rows,
-        payload_bytes,
-    })
+    Ok(object.bytes)
 }
 
 fn legacy_input_cap(
@@ -136,9 +135,24 @@ pub(crate) async fn download_file_reserving<B: ObjectStore>(
 ) -> Result<DownloadedFile, ProtocolError> {
     let budget = pool.resources().task_memory_limit_bytes;
     let reserve = reserve.min(budget);
-    let (object, cap) = match &file {
+    let (object, cap) = download_shape(table, &file, budget)?;
+    let charge = pool.scheduler().reserve_memory(request, 0, reserve).await?;
+    let bytes = download_bytes(storage, &file, &object, cap).await?;
+    Ok(DownloadedFile {
+        file,
+        bytes,
+        charge,
+    })
+}
+
+fn download_shape(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    budget: u64,
+) -> Result<(ObjectKey, usize), ProtocolError> {
+    let (object, cap) = match file {
         ReadFile::Legacy { object, row_count } => {
-            let cap = crate::scheduling::with_task_limit(budget, || {
+            let cap = with_task_limit(budget, || {
                 legacy_input_cap(
                     table,
                     usize::try_from(*row_count).map_err(|_| corrupt())?,
@@ -148,44 +162,54 @@ pub(crate) async fn download_file_reserving<B: ObjectStore>(
             (ObjectKey::parse_snapshot(object, table.id), cap)
         }
         ReadFile::Partition(f) => {
-            crate::scheduling::with_task_limit(budget, || {
+            let cap = usize::try_from(f.byte_size).map_err(|_| corrupt())?;
+            with_task_limit(budget, || {
                 snapshot::check_memory_shape(
                     table,
                     usize::try_from(f.row_count).map_err(|_| corrupt())?,
                     usize::try_from(f.payload_bytes).map_err(|_| corrupt())?,
-                    usize::try_from(f.byte_size).map_err(|_| corrupt())?,
+                    cap,
                 )
             })?;
-            (
-                ObjectKey::parse_partition(&f.object, table.id),
-                usize::try_from(f.byte_size).map_err(|_| corrupt())?,
-            )
+            (ObjectKey::parse_partition(&f.object, table.id), cap)
         }
     };
-    let object = object.map_err(storage_failure)?;
-    let charge = pool.scheduler().reserve_memory(request, 0, reserve).await?;
-    let object = storage.read(&object, cap).await.map_err(storage_failure)?;
-    if let ReadFile::Partition(f) = &file
+    Ok((object.map_err(storage_failure)?, cap))
+}
+
+async fn download_bytes<B: ObjectStore>(
+    storage: &Storage<B>,
+    file: &ReadFile,
+    object: &ObjectKey,
+    cap: usize,
+) -> Result<Vec<u8>, ProtocolError> {
+    let object = storage.read(object, cap).await.map_err(storage_failure)?;
+    if let ReadFile::Partition(f) = file
         && object.bytes.len() as u64 != f.byte_size
     {
         return Err(corrupt());
     }
-    Ok(DownloadedFile {
-        file,
-        bytes: object.bytes,
-        charge,
-    })
+    Ok(object.bytes)
 }
+
 pub(crate) fn decode_downloaded(
     table: &TableDescriptor,
     file: &ReadFile,
     bytes: Vec<u8>,
 ) -> Result<LoadedRows, ProtocolError> {
+    decode_file(table, file, Bytes::from(bytes))
+}
+
+fn decode_file(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Bytes,
+) -> Result<LoadedRows, ProtocolError> {
     let count = match file {
         ReadFile::Legacy { row_count, .. } => *row_count,
         ReadFile::Partition(f) => f.row_count,
     };
-    let rows = snapshot::decode(table, Bytes::from(bytes), Some(count))?;
+    let rows = snapshot::decode(table, bytes, Some(count))?;
     let partition = match file {
         ReadFile::Partition(f) => Some((&f.range, f.payload_bytes)),
         ReadFile::Legacy { .. } => None,
@@ -196,6 +220,119 @@ pub(crate) fn decode_downloaded(
         payload_bytes,
     })
 }
+
+pub(super) enum ReadInput<'a> {
+    Downloaded(Vec<u8>, &'a mut Option<PartitionBuilder>),
+    Cached(PartitionBorrow),
+}
+
+pub(super) fn get_input(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    input: ReadInput<'_>,
+    key: &Key,
+) -> Result<(usize, usize, Option<Row>), ProtocolError> {
+    match input {
+        ReadInput::Cached(cached) => Ok((
+            cached.row_count(),
+            cached.payload_bytes(),
+            query::parquet::cached_get(table, &cached, key)?,
+        )),
+        ReadInput::Downloaded(bytes, builder) => read_downloaded(
+            table,
+            file,
+            bytes,
+            builder,
+            |file, bytes, builder| query::parquet::try_get(table, file, bytes, key, builder),
+            |rows| rows.into_iter().find(|row| row_key(table, row) == *key),
+        ),
+    }
+}
+
+pub(super) fn collect_input(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    input: ReadInput<'_>,
+    query: &Query,
+) -> Result<(usize, usize, Vec<Row>), ProtocolError> {
+    match input {
+        ReadInput::Cached(cached) => Ok((
+            cached.row_count(),
+            cached.payload_bytes(),
+            query::parquet::cached_collect(table, &cached, query)?,
+        )),
+        ReadInput::Downloaded(bytes, builder) => read_downloaded(
+            table,
+            file,
+            bytes,
+            builder,
+            |file, bytes, builder| query::parquet::try_collect(table, file, bytes, query, builder),
+            |rows| query::local_collect(table, query, rows),
+        ),
+    }
+}
+
+pub(super) fn count_downloaded(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Vec<u8>,
+    query: &Query,
+) -> Result<(usize, usize, u64), ProtocolError> {
+    read_downloaded(
+        table,
+        file,
+        bytes,
+        &mut None,
+        |file, bytes, _| query::parquet::try_count(table, file, bytes, query),
+        |rows| query::local_count(query, &rows),
+    )
+}
+
+fn read_downloaded<T>(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Vec<u8>,
+    builder: &mut Option<PartitionBuilder>,
+    scan: impl FnOnce(&PartitionFile, Bytes, &mut Option<PartitionBuilder>) -> Option<(usize, usize, T)>,
+    evaluate: impl FnOnce(Vec<Row>) -> T,
+) -> Result<(usize, usize, T), ProtocolError> {
+    let bytes = Bytes::from(bytes);
+    if let ReadFile::Partition(partition) = file
+        && let Some(result) = scan(partition, bytes.clone(), builder)
+    {
+        return Ok(result);
+    }
+    // A row-decoder fallback never publishes a partially verified Arrow copy.
+    *builder = None;
+    let loaded = decode_file(table, file, bytes)?;
+    Ok((
+        loaded.rows.len(),
+        loaded.payload_bytes,
+        evaluate(loaded.rows),
+    ))
+}
+
+pub(super) fn load_for_aggregate(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Vec<u8>,
+    builder: &mut Option<PartitionBuilder>,
+) -> Result<LoadedRows, ProtocolError> {
+    let bytes = Bytes::from(bytes);
+    if builder.is_some()
+        && let ReadFile::Partition(file) = file
+        && let Some((payload_bytes, rows)) =
+            query::parquet::try_load(table, file, bytes.clone(), builder)
+    {
+        return Ok(LoadedRows {
+            rows,
+            payload_bytes,
+        });
+    }
+    *builder = None;
+    decode_file(table, file, bytes)
+}
+
 pub(super) struct Buffered<T> {
     pub value: T,
     pub charge: crate::scheduling::MemoryCharge,
@@ -203,12 +340,19 @@ pub(super) struct Buffered<T> {
 
 #[derive(Clone, Copy)]
 pub(super) enum PartitionTask<'a> {
-    Read,
-    Aggregate(&'a Query),
+    Read(Option<&'a Arc<PartitionCache>>),
+    Aggregate(&'a Query, Option<&'a Arc<PartitionCache>>),
     Rewrite,
 }
 
-impl PartitionTask<'_> {
+impl<'a> PartitionTask<'a> {
+    fn cache(self) -> Option<&'a Arc<PartitionCache>> {
+        match self {
+            Self::Read(cache) | Self::Aggregate(_, cache) => cache,
+            Self::Rewrite => None,
+        }
+    }
+
     fn memory(
         self,
         table: &TableDescriptor,
@@ -226,7 +370,7 @@ impl PartitionTask<'_> {
         let bytes = usize::try_from(file.byte_size).map_err(|_| corrupt())?;
         let decode = snapshot::memory_shape(table, count, payload, bytes)?;
         let peak = match self {
-            Self::Aggregate(query) => {
+            Self::Aggregate(query, _) => {
                 let loaded = snapshot::memory_shape(table, count, payload, 0)?;
                 let fold = aggregate::fold_memory(
                     table,
@@ -260,9 +404,52 @@ where
     S: Fn(&I) -> Option<ReadFile>,
     F: Fn(I, LoadedRows) -> Result<(T, u64), ProtocolError> + Send + Sync + 'static,
 {
+    map_downloaded(
+        pool,
+        storage,
+        table,
+        inputs,
+        select,
+        task,
+        move |input, table, file, read| {
+            let ReadInput::Downloaded(bytes, _) = read else {
+                unreachable!("rewrite tasks bypass the cache");
+            };
+            let loaded = match file {
+                Some(file) => decode_downloaded(table, file, bytes)?,
+                None => LoadedRows {
+                    rows: Vec::new(),
+                    payload_bytes: 0,
+                },
+            };
+            work(input, loaded)
+        },
+    )
+    .await
+}
+
+pub(super) async fn map_downloaded<B, I, T, S, F>(
+    pool: &WorkerPool,
+    storage: &Storage<B>,
+    table: TableDescriptor,
+    inputs: Vec<(usize, I)>,
+    select: S,
+    task: PartitionTask<'_>,
+    work: F,
+) -> Result<Vec<Buffered<T>>, ProtocolError>
+where
+    B: ObjectStore,
+    I: Send + 'static,
+    T: Send + 'static,
+    S: Fn(&I) -> Option<ReadFile>,
+    F: Fn(I, &TableDescriptor, Option<&ReadFile>, ReadInput<'_>) -> Result<(T, u64), ProtocolError>
+        + Send
+        + Sync
+        + 'static,
+{
     let mut output = Vec::new();
     let mut retained = 0u64;
-    for_each_prepared(
+    for_each_downloaded(
         pool,
         storage,
         table,
@@ -271,7 +458,7 @@ where
         task,
         work,
         |index, part| {
-            if matches!(task, PartitionTask::Aggregate(_)) {
+            if matches!(task, PartitionTask::Aggregate(..)) {
                 retained = retained.saturating_add(part.charge.bytes());
                 if retained > pool.resources().task_memory_limit_bytes {
                     return Err(ProtocolError::new(
@@ -293,7 +480,7 @@ where
 /// Download under memory-only reservations, then acquire CPU using that memory.
 /// A consumer can release unnecessary output before the next partition runs.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn for_each_prepared<B, I, T, S, F, C>(
+pub(super) async fn for_each_downloaded<B, I, T, S, F, C>(
     pool: &WorkerPool,
     storage: &Storage<B>,
     table: TableDescriptor,
@@ -308,7 +495,10 @@ where
     I: Send + 'static,
     T: Send + 'static,
     S: Fn(&I) -> Option<ReadFile>,
-    F: Fn(I, LoadedRows) -> Result<(T, u64), ProtocolError> + Send + Sync + 'static,
+    F: Fn(I, &TableDescriptor, Option<&ReadFile>, ReadInput<'_>) -> Result<(T, u64), ProtocolError>
+        + Send
+        + Sync
+        + 'static,
     C: FnMut(usize, Buffered<T>) -> Result<(), ProtocolError>,
 {
     use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -338,36 +528,65 @@ where
             let table = table.clone();
             running.push(async move {
                 let budget = budget?;
-                let prepared = match selected {
-                    Some(file) => Some(
-                        download_file_reserving(storage, pool, request, &table, file, budget)
-                            .await?,
-                    ),
-                    None => None,
-                };
-                let (file, bytes, charge) = match prepared {
-                    Some(file) => {
-                        let (f, b, c) = file.into_parts();
-                        (Some(f), b, c)
-                    }
-                    None => (
-                        None,
-                        Vec::new(),
-                        pool.scheduler().reserve_memory(request, 0, budget).await?,
-                    ),
-                };
-                let job = pool
-                    .submit_buffered(request, 1, vec![charge], budget, move |_, _| {
-                        let loaded = match file {
-                            Some(file) => decode_downloaded(&table, &file, bytes)?,
-                            None => LoadedRows {
-                                rows: Vec::new(),
-                                payload_bytes: 0,
-                            },
-                        };
-                        work(input, loaded)
-                    })
+                let download = selected
+                    .as_ref()
+                    .map(|file| download_shape(&table, file, task_limit))
+                    .transpose()?;
+                let charge = pool
+                    .scheduler()
+                    .reserve_memory(request, 0, budget.min(task_limit))
                     .await?;
+                let cache = match selected.as_ref() {
+                    Some(ReadFile::Partition(file)) => task
+                        .cache()
+                        .and_then(|cache| prepare_cache(pool, cache, &table, file, &charge)),
+                    _ => None,
+                };
+                // On an aborted download, drop the fill state before its charge.
+                let (extra, _guard, fill, cached) = match cache {
+                    Some(CacheRead::Hit(pin)) => (None, None, None, Some(pin)),
+                    Some(CacheRead::Fill {
+                        fill,
+                        guard,
+                        charge,
+                    }) => (Some(charge), Some(guard), Some(fill), None),
+                    None => (None, None, None, None),
+                };
+                let bytes = match (&cached, &selected, &download) {
+                    (None, Some(file), Some((object, cap))) => {
+                        download_bytes(storage, file, object, *cap).await?
+                    }
+                    _ => Vec::new(),
+                };
+                let uses_cache = cached.is_some() || fill.is_some();
+                // Only the async side owns the guard. If submission or receive
+                // is dropped, an executor-owned miss may finish but cannot fill.
+                let work = move || {
+                    let mut builder = match (&fill, &selected) {
+                        (Some(fill), Some(ReadFile::Partition(file))) => {
+                            PartitionBuilder::new(&table, file, fill.limit)
+                        }
+                        _ => None,
+                    };
+                    let read = match cached {
+                        Some(pin) => ReadInput::Cached(pin),
+                        None => ReadInput::Downloaded(bytes, &mut builder),
+                    };
+                    let (value, retained) = work(input, &table, selected.as_ref(), read)?;
+                    if let Some(fill) = fill
+                        && let Some(decoded) = builder.and_then(PartitionBuilder::finish)
+                    {
+                        check_task_memory(retained)?;
+                        drop(fill.cache.publish(fill.key, decoded, &fill.permit));
+                    }
+                    Ok((value, retained))
+                };
+                let job = if uses_cache {
+                    submit_charged(pool, request, charge, extra, work).await?
+                } else {
+                    pool.submit_buffered(request, 1, vec![charge], budget, move |_, _| work())
+                        .await?
+                };
                 let ((value, retained), mut charge) = job.receive().await?;
                 charge.shrink_to(retained)?;
                 Ok::<_, ProtocolError>((index, Buffered { value, charge }))
@@ -390,6 +609,56 @@ where
         return Err(error);
     }
     Ok(())
+}
+
+enum CacheRead {
+    Hit(PartitionBorrow),
+    Fill {
+        fill: CacheFill,
+        guard: FillGuard,
+        charge: MemoryCharge,
+    },
+}
+
+struct CacheFill {
+    cache: Arc<PartitionCache>,
+    key: CacheKey,
+    limit: usize,
+    permit: FillPermit,
+}
+
+fn prepare_cache(
+    pool: &WorkerPool,
+    cache: &Arc<PartitionCache>,
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    cold: &MemoryCharge,
+) -> Option<CacheRead> {
+    // At lookup there is no encoded input or query output alongside the key.
+    let key = cache.key(table, file, cold.bytes())?;
+    if let Some(pin) = cache.lookup(&key) {
+        return Some(CacheRead::Hit(pin));
+    }
+    let extra = pool
+        .resources()
+        .task_memory_limit_bytes
+        .saturating_sub(cold.bytes())
+        .min(cache.reserved_bytes());
+    // Existing cold allocations keep their full budget. A miss can only copy
+    // Arrow buffers after the scheduler also admits the optional fill bytes.
+    let limit = cache.fill_budget(&key, table, file, extra)?;
+    let charge = pool.scheduler().charge_memory(0, extra).ok()?;
+    let (guard, permit) = FillGuard::new();
+    Some(CacheRead::Fill {
+        fill: CacheFill {
+            cache: cache.clone(),
+            key,
+            limit,
+            permit,
+        },
+        guard,
+        charge,
+    })
 }
 
 /// Validate decoded rows with optional partition payload/range/order metadata.

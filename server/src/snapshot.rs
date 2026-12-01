@@ -22,7 +22,9 @@ use bytes::Bytes;
 use parquet::{
     arrow::{
         ArrowWriter,
-        arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder},
+        arrow_reader::{
+            ArrowReaderOptions, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+        },
     },
     basic::{Compression, Encoding, Type},
     column::page::Page,
@@ -255,6 +257,23 @@ pub fn decode(
     // Expected codec failures use Result. The worker's outer job boundary contains unwinding panics.
     decode_inner(table, bytes, expected_rows)
 }
+
+/// Open the full partition after the same structural, page and task-memory
+/// checks as the row decoder. The caller must consume and validate every batch.
+pub(crate) fn partition_batches(
+    table: &TableDescriptor,
+    bytes: Bytes,
+    expected_rows: u64,
+) -> Result<(ParquetRecordBatchReader, usize, usize), ProtocolError> {
+    table.validate().map_err(stored_validation)?;
+    let (builder, count, payload) = validated_reader(table, bytes, Some(expected_rows), true)?;
+    let reader = builder
+        .with_batch_size(1024)
+        .build()
+        .map_err(|_| stored())?;
+    Ok((reader, count, payload))
+}
+
 fn check_envelope(bytes: &[u8]) -> Result<&[u8], ProtocolError> {
     if bytes.len() > MAX_ENCODED_SNAPSHOT_BYTES {
         return Err(limit());
@@ -367,7 +386,7 @@ fn validated_reader(
     Ok((builder, count, payload))
 }
 
-fn scalar(arr: &ArrayRef, ty: ColumnType, i: usize) -> Result<Scalar, ProtocolError> {
+pub(crate) fn scalar(arr: &ArrayRef, ty: ColumnType, i: usize) -> Result<Scalar, ProtocolError> {
     Ok(match ty {
         ColumnType::Utf8 => {
             let value = arr

@@ -1,0 +1,598 @@
+{
+  "schema_version": 1,
+  "status": "complete",
+  "started_at": "2026-12-01T12:30:16+01:00",
+  "finished_at": "2026-12-01T12:31:34+01:00",
+  "nabedra_sha": "936f1afa3919822e8f7889b27196c5dc84b9e1f1",
+  "harness_sha": "5dc58ce734bc49333cdc8841906d72af5aca746d",
+  "hardware": {
+    "Model name": "AMD Ryzen 9 8945HS w/ Radeon 780M Graphics",
+    "CPU(s)": "16",
+    "Thread(s) per core": "2",
+    "Core(s) per socket": "8",
+    "Socket(s)": "1",
+    "affinity": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14
+    ],
+    "linux": "Ubuntu 26.04.1 LTS",
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "wsl": true,
+    "architecture": "x86_64",
+    "visible_ram_bytes": 25201336320,
+    "guest block devices": {
+      "blockdevices": [
+        {
+          "name": "sda",
+          "type": "disk",
+          "size": "722.9M",
+          "rota": true,
+          "model": "Virtual Disk"
+        },
+        {
+          "name": "sdb",
+          "type": "disk",
+          "size": "97.4M",
+          "rota": true,
+          "model": "Virtual Disk"
+        },
+        {
+          "name": "sdc",
+          "type": "disk",
+          "size": "8G",
+          "rota": true,
+          "model": "Virtual Disk"
+        },
+        {
+          "name": "sdd",
+          "type": "disk",
+          "size": "1T",
+          "rota": true,
+          "model": "Virtual Disk"
+        }
+      ]
+    },
+    "scratch filesystem": {
+      "filesystems": [
+        {
+          "source": "/dev/sdd",
+          "fstype": "ext4",
+          "target": "/"
+        }
+      ]
+    }
+  },
+  "versions": {
+    "python": "3.14.4",
+    "python_packages": {
+      "boto3": "1.41.5",
+      "botocore": "1.41.6",
+      "contourpy": "1.4.0",
+      "cycler": "0.12.1",
+      "duckdb": "2.0.1",
+      "fonttools": "4.69.1",
+      "jmespath": "1.1.0",
+      "kiwisolver": "1.5.1",
+      "matplotlib": "3.10.7",
+      "numpy": "2.3.5",
+      "packaging": "26.4",
+      "pillow": "13.0.0",
+      "pip": "25.1.1",
+      "polars": "2.2.0",
+      "polars-runtime-32": "2.2.0",
+      "py4j": "0.10.9.9",
+      "pyarrow": "22.0.0",
+      "pyparsing": "3.3.3",
+      "pyspark": "4.1.3",
+      "python-dateutil": "2.9.0.post0",
+      "s3transfer": "0.15.0",
+      "six": "1.17.0",
+      "urllib3": "2.8.0"
+    },
+    "object_store": {
+      "version": "1.0.7",
+      "image": "rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774"
+    },
+    "nabedra": {
+      "server": "nabedra-db 0.3.0 olap",
+      "source_tree": "69b5057bb5bd75e11b1a9418fd5de5141073805e",
+      "source_parents": [
+        "16707a7aec7d76eddb73a755f2c5cd80d2866de0"
+      ],
+      "binary_sha256": "85f7713b8f7cd0cb186614809fe839694ef229b56ecbeac1f3b75771f48a8a97",
+      "orm": "0.3.0",
+      "orm_git_sha": "2032319d5f172e32b41280b2c85e2b989b638487",
+      "orm_python_tree_sha256": "72fad0c16ea83f69b40ed3b198e72b3608b8cd5d09542f6043a539126861d9f1",
+      "source_checkout_rustc": "rustc 1.94.1 (e408947bf 2026-03-25)",
+      "build": "external binary supplied",
+      "features": "external binary; inspect build provenance",
+      "task_memory_override_mib": null,
+      "partition_mib": 64
+    },
+    "docker_server": "29.1.3"
+  },
+  "configuration": {
+    "engines": [
+      "nabedra"
+    ],
+    "sizes": [
+      100000
+    ],
+    "seed": 20261130,
+    "cpus": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14
+    ],
+    "warm_runs": 12,
+    "parquet_compression": "snappy",
+    "parquet_max_file_rows": 250000,
+    "parquet_row_group_rows": 25000,
+    "projection_rows": 1000,
+    "load_limit_1m_at_start": 6.0,
+    "load_poll_seconds": 3,
+    "load_gate_for_parquet_preparation": true,
+    "concurrency_seconds": 60.0,
+    "concurrency_repeats": 1,
+    "concurrent_clients": [
+      32
+    ],
+    "client_setup": "serial before window",
+    "mix": [
+      "filter_projection",
+      "point_lookup"
+    ],
+    "query_group": [
+      "filter_projection",
+      "point_lookup"
+    ],
+    "partition_cache_case": "historical-off",
+    "parquet_get_observation": "all GET attempts counted by the loopback S3 proxy",
+    "rustfs_endpoint": "http://127.0.0.1:59805",
+    "latency_only": false,
+    "nabedra_max_rows": 100000,
+    "nabedra_max_table_bytes": 67108864,
+    "nabedra_max_collect_rows": 10000,
+    "nabedra_insert_batch_rows": 10000,
+    "nabedra_task_memory_override_mib": {
+      "nabedra": null,
+      "nabedra-1gib": 1024
+    },
+    "nabedra_http_timeout_seconds": 30,
+    "nabedra_1gib_policy": "only after stock ingest fails when both profiles are selected",
+    "object_store_topology": "local RustFS; standalone Nabedra serve with direct path-style S3",
+    "http_proxy_configured": false,
+    "latency_boundary": "query construction to full materialization as Python tuples",
+    "cold_boundary": "first projection after ingest on a fresh process and namespace"
+  },
+  "datasets": [
+    {
+      "rows": 100000,
+      "seed": 20261130,
+      "parquet_bytes": 2518234,
+      "files": [
+        {
+          "name": "part-000.parquet",
+          "bytes": 2518234,
+          "sha256": "62a006ae594f060bb969a989016043c014f4df1757ca28ad0b5f95651d0246d9"
+        }
+      ],
+      "sha256": "e9881f1e94f305719b8c1a22209f9451056d79a703fcd4d293053b6b806cc0ca",
+      "generation_seconds": 0.15484071298851632,
+      "upload_seconds": 0.07255841200822033,
+      "filter_count_rows": 26870,
+      "projection_rows": 1000,
+      "aggregate_groups": 24,
+      "generation_load_before": [
+        2.38330078125,
+        2.52587890625,
+        2.5556640625
+      ],
+      "generation_load_samples": [
+        [
+          0.0,
+          2.38330078125,
+          2.52587890625,
+          2.5556640625
+        ],
+        [
+          0.271,
+          2.38330078125,
+          2.52587890625,
+          2.5556640625
+        ]
+      ],
+      "upload_load_before": [
+        2.38330078125,
+        2.52587890625,
+        2.5556640625
+      ],
+      "upload_load_samples": [
+        [
+          0.0,
+          2.38330078125,
+          2.52587890625,
+          2.5556640625
+        ],
+        [
+          0.079,
+          2.38330078125,
+          2.52587890625,
+          2.5556640625
+        ]
+      ]
+    }
+  ],
+  "runs": [
+    {
+      "engine": "nabedra",
+      "rows": 100000,
+      "status": "ok",
+      "order": 1,
+      "ingest": {
+        "seconds": 12.694380240005557,
+        "boundary": "ORM create + read/decode local Parquet + acknowledged inserts",
+        "batch_rows": 10000
+      },
+      "queries": {
+        "filter_projection": {
+          "status": "ok",
+          "warm_ms": [
+            42.720934,
+            55.245428,
+            41.759742,
+            41.996073,
+            44.797219,
+            45.2147,
+            43.874038,
+            42.922787,
+            46.635219,
+            41.273264,
+            44.896369,
+            43.308416
+          ],
+          "point_keys": [],
+          "parquet_gets": [
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5
+          ],
+          "first_ms": 45.139054,
+          "median_ms": 43.591227,
+          "p95_ms": 50.50981304999999
+        },
+        "point_lookup": {
+          "status": "ok",
+          "warm_ms": [
+            19.796039,
+            20.680331,
+            18.99077,
+            18.587214,
+            19.641548,
+            20.938196,
+            21.122532,
+            19.875784,
+            20.624422,
+            20.68484,
+            19.433935,
+            18.822634
+          ],
+          "point_keys": [
+            65221,
+            19428,
+            74567,
+            52860,
+            93266,
+            61374,
+            43243,
+            79914,
+            77325,
+            11578,
+            59022,
+            20733,
+            97753
+          ],
+          "parquet_gets": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "first_ms": 19.277048,
+          "median_ms": 19.8359115,
+          "p95_ms": 21.0211472
+        }
+      },
+      "concurrency": [
+        {
+          "clients": 32,
+          "duration_seconds": 60.0,
+          "status": "ok",
+          "window_start_unix_ns": 1796124632211895157,
+          "window_end_unix_ns": 1796124692211895157,
+          "started": 1878,
+          "completed": 1846,
+          "errors": 0,
+          "drained": 32,
+          "throughput_qps": 30.766666666666666,
+          "p50_ms": 1032.2296095,
+          "p95_ms": 1193.16140725,
+          "p99_ms": 1237.9382668499998,
+          "samples": 1846,
+          "by_query": {
+            "filter_projection": {
+              "ok": 922,
+              "drained": 18
+            },
+            "point_lookup": {
+              "ok": 924,
+              "drained": 14
+            }
+          },
+          "error_counts": {},
+          "correctness_mismatches": 0,
+          "load_before": [
+            2.07666015625,
+            2.4501953125,
+            2.52978515625
+          ],
+          "window_start_load": [
+            2.07666015625,
+            2.4501953125,
+            2.52978515625
+          ],
+          "load_after": [
+            2.48388671875,
+            2.47998046875,
+            2.5341796875
+          ],
+          "load_samples": [
+            [
+              0.0,
+              2.07666015625,
+              2.4501953125,
+              2.52978515625
+            ],
+            [
+              5.001,
+              1.990234375,
+              2.42578125,
+              2.521484375
+            ],
+            [
+              10.001,
+              1.91064453125,
+              2.40185546875,
+              2.51318359375
+            ],
+            [
+              15.003,
+              1.75732421875,
+              2.36181640625,
+              2.49951171875
+            ],
+            [
+              20.003,
+              2.17724609375,
+              2.43896484375,
+              2.52392578125
+            ],
+            [
+              25.004,
+              2.3232421875,
+              2.46533203125,
+              2.5322265625
+            ],
+            [
+              30.004,
+              2.216796875,
+              2.44091796875,
+              2.52392578125
+            ],
+            [
+              35.005,
+              2.0390625,
+              2.400390625,
+              2.51025390625
+            ],
+            [
+              40.006,
+              1.95556640625,
+              2.376953125,
+              2.501953125
+            ],
+            [
+              45.007,
+              2.52001953125,
+              2.4873046875,
+              2.537109375
+            ],
+            [
+              50.007,
+              2.39794921875,
+              2.46240234375,
+              2.52880859375
+            ],
+            [
+              55.007,
+              2.5263671875,
+              2.48828125,
+              2.537109375
+            ],
+            [
+              60.008,
+              2.48388671875,
+              2.47998046875,
+              2.5341796875
+            ],
+            [
+              61.611,
+              2.48388671875,
+              2.47998046875,
+              2.5341796875
+            ]
+          ],
+          "parquet_gets_with_drain": 5638,
+          "repetition": 1
+        }
+      ],
+      "load_before": [
+        2.38330078125,
+        2.52587890625,
+        2.5556640625
+      ],
+      "load_samples": [
+        [
+          0.0,
+          2.38330078125,
+          2.52587890625,
+          2.5556640625
+        ],
+        [
+          5.001,
+          2.2724609375,
+          2.50048828125,
+          2.546875
+        ],
+        [
+          10.001,
+          2.17041015625,
+          2.47509765625,
+          2.5380859375
+        ],
+        [
+          15.002,
+          2.07666015625,
+          2.4501953125,
+          2.52978515625
+        ],
+        [
+          20.002,
+          1.990234375,
+          2.42578125,
+          2.521484375
+        ],
+        [
+          25.002,
+          1.91064453125,
+          2.40185546875,
+          2.51318359375
+        ],
+        [
+          30.002,
+          1.75732421875,
+          2.36181640625,
+          2.49951171875
+        ],
+        [
+          35.005,
+          2.17724609375,
+          2.43896484375,
+          2.52392578125
+        ],
+        [
+          40.006,
+          2.3232421875,
+          2.46533203125,
+          2.5322265625
+        ],
+        [
+          45.006,
+          2.216796875,
+          2.44091796875,
+          2.52392578125
+        ],
+        [
+          50.006,
+          2.0390625,
+          2.400390625,
+          2.51025390625
+        ],
+        [
+          55.006,
+          1.95556640625,
+          2.376953125,
+          2.501953125
+        ],
+        [
+          60.007,
+          2.52001953125,
+          2.4873046875,
+          2.537109375
+        ],
+        [
+          65.009,
+          2.39794921875,
+          2.46240234375,
+          2.52880859375
+        ],
+        [
+          70.009,
+          2.5263671875,
+          2.48828125,
+          2.537109375
+        ],
+        [
+          75.009,
+          2.48388671875,
+          2.47998046875,
+          2.5341796875
+        ],
+        [
+          75.46,
+          2.48388671875,
+          2.47998046875,
+          2.5341796875
+        ]
+      ],
+      "readiness_probes": 1,
+      "ingest_load_before": [
+        2.38330078125,
+        2.52587890625,
+        2.5556640625
+      ],
+      "query_load_before": [
+        2.07666015625,
+        2.4501953125,
+        2.52978515625
+      ],
+      "partition_residency_verified": true,
+      "load_after": [
+        2.48388671875,
+        2.47998046875,
+        2.5341796875
+      ]
+    }
+  ],
+  "setup_errors": {}
+}

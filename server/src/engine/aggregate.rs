@@ -4,6 +4,7 @@ use crate::protocol::{
     Scalar, TableDescriptor,
 };
 use crate::query_semantics::{compare, matches_filter};
+use arrow_array::{BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use std::{
     cmp::Ordering,
@@ -105,14 +106,14 @@ enum Partial {
 impl Partial {
     fn step(
         &mut self,
-        value: Option<&Scalar>,
+        value: Option<ScalarRef<'_>>,
         bytes: &mut u64,
         memory_limit: u64,
     ) -> Result<(), ProtocolError> {
         match (self, value) {
             (Self::Count, None) => {}
-            (Self::Int(sum), Some(Scalar::Int64(value))) => *sum += i128::from(*value),
-            (Self::Float(sum), Some(Scalar::Float64(value))) => {
+            (Self::Int(sum), Some(ScalarRef::Int64(value))) => *sum += i128::from(value),
+            (Self::Float(sum), Some(ScalarRef::Float64(value))) => {
                 *sum = (f64::from_bits(*sum) + value).to_bits();
             }
             (Self::Min(current), Some(value)) => {
@@ -185,21 +186,84 @@ impl Partial {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ScalarRef<'a> {
+    Utf8(&'a str),
+    Int64(i64),
+    Float64(f64),
+    Bool(bool),
+}
+
+impl<'a> ScalarRef<'a> {
+    fn from_scalar(value: &'a Scalar) -> Self {
+        match value {
+            Scalar::Utf8(value) => Self::Utf8(value),
+            Scalar::Int64(value) => Self::Int64(*value),
+            Scalar::Float64(value) => Self::Float64(*value),
+            Scalar::Bool(value) => Self::Bool(*value),
+        }
+    }
+
+    fn from_arrow(batch: &'a RecordBatch, column: &str, row: usize) -> Self {
+        let array = batch
+            .column_by_name(column)
+            .expect("validated aggregate column");
+        let array = array.as_any();
+        if let Some(array) = array.downcast_ref::<StringArray>() {
+            Self::Utf8(array.value(row))
+        } else if let Some(array) = array.downcast_ref::<Int64Array>() {
+            Self::Int64(array.value(row))
+        } else if let Some(array) = array.downcast_ref::<Float64Array>() {
+            Self::Float64(array.value(row))
+        } else {
+            Self::Bool(
+                array
+                    .downcast_ref::<BooleanArray>()
+                    .expect("validated Arrow type")
+                    .value(row),
+            )
+        }
+    }
+
+    fn to_scalar(self) -> Scalar {
+        match self {
+            Self::Utf8(value) => Scalar::Utf8(value.to_owned()),
+            Self::Int64(value) => Scalar::Int64(value),
+            Self::Float64(value) => Scalar::Float64(value),
+            Self::Bool(value) => Scalar::Bool(value),
+        }
+    }
+
+    fn compare(self, other: &Scalar) -> Ordering {
+        match (self, other) {
+            (Self::Utf8(value), Scalar::Utf8(other)) => value.cmp(other),
+            (value, other) => compare(&value.to_scalar(), other),
+        }
+    }
+
+    fn heap_bytes(self) -> u64 {
+        match self {
+            Self::Utf8(value) => value.len() as u64,
+            _ => 0,
+        }
+    }
+}
+
 fn update_extreme(
     current: &mut Option<GroupValue>,
-    value: &Scalar,
+    value: ScalarRef<'_>,
     direction: Ordering,
     bytes: &mut u64,
     memory_limit: u64,
 ) -> Result<(), ProtocolError> {
     if current
         .as_ref()
-        .is_none_or(|old| compare(value, &old.0) == direction)
+        .is_none_or(|old| value.compare(&old.0) == direction)
     {
-        let new_bytes = scalar_heap_bytes(value);
+        let new_bytes = value.heap_bytes();
         check_memory(*bytes + new_bytes, memory_limit)?;
         let old_bytes = current.as_ref().map_or(0, |old| scalar_heap_bytes(&old.0));
-        *current = Some(GroupValue(value.clone()));
+        *current = Some(GroupValue(value.to_scalar()));
         *bytes = *bytes + new_bytes - old_bytes;
     }
     Ok(())
@@ -444,44 +508,73 @@ pub(crate) fn fold(
     rows: Vec<Row>,
     memory_limit: u64,
 ) -> Result<Groups, ProtocolError> {
-    let specs = query.aggregates.as_ref().expect("aggregate query");
-    let columns = query.group_by.as_deref().unwrap_or_default();
     let mut groups = Groups::default();
-    let fixed = group_fixed_bytes(query);
     for row in rows.into_iter().filter(|row| matches_filter(query, row)) {
-        let key_heap = columns
-            .iter()
-            .map(|column| scalar_heap_bytes(&row[column]))
-            .sum::<u64>();
-        check_memory(groups.bytes + key_heap, memory_limit)?;
-        let key = GroupKey(
-            columns
-                .iter()
-                .map(|column| {
-                    let mut value = row[column].clone();
-                    normalize_key(&mut value);
-                    GroupValue(value)
-                })
-                .collect(),
-        );
-        let group = match groups.entries.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                groups.bytes += fixed + key_heap;
-                check_memory(groups.bytes, memory_limit)?;
-                entry.insert(new_group(table, query))
-            }
-        };
-        group.rows += 1;
-        for (partial, spec) in group.partials.iter_mut().zip(specs) {
-            partial.step(
-                spec.column.as_ref().map(|column| &row[column]),
-                &mut groups.bytes,
-                memory_limit,
-            )?;
-        }
+        fold_row(&mut groups, table, query, memory_limit, |column| {
+            ScalarRef::from_scalar(&row[column])
+        })?;
     }
     Ok(groups)
+}
+
+/// Fold matching rows from already validated Arrow data in their original
+/// scan order. Only owned grouping keys and partial results leave this loop.
+pub(super) fn fold_arrow<'a>(
+    table: &TableDescriptor,
+    query: &Query,
+    rows: impl IntoIterator<Item = (&'a RecordBatch, usize)>,
+    memory_limit: u64,
+) -> Result<Groups, ProtocolError> {
+    let mut groups = Groups::default();
+    for (batch, row) in rows {
+        fold_row(&mut groups, table, query, memory_limit, |column| {
+            ScalarRef::from_arrow(batch, column, row)
+        })?;
+    }
+    Ok(groups)
+}
+
+fn fold_row<'a>(
+    groups: &mut Groups,
+    table: &TableDescriptor,
+    query: &Query,
+    memory_limit: u64,
+    value: impl Fn(&str) -> ScalarRef<'a>,
+) -> Result<(), ProtocolError> {
+    let columns = query.group_by.as_deref().unwrap_or_default();
+    let key_heap = columns
+        .iter()
+        .map(|column| value(column).heap_bytes())
+        .sum::<u64>();
+    check_memory(groups.bytes + key_heap, memory_limit)?;
+    let key = GroupKey(
+        columns
+            .iter()
+            .map(|column| {
+                let mut value = value(column).to_scalar();
+                normalize_key(&mut value);
+                GroupValue(value)
+            })
+            .collect(),
+    );
+    let group = match groups.entries.entry(key) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            groups.bytes += group_fixed_bytes(query) + key_heap;
+            check_memory(groups.bytes, memory_limit)?;
+            entry.insert(new_group(table, query))
+        }
+    };
+    group.rows += 1;
+    let specs = query.aggregates.as_ref().expect("aggregate query");
+    for (partial, spec) in group.partials.iter_mut().zip(specs) {
+        partial.step(
+            spec.column.as_deref().map(&value),
+            &mut groups.bytes,
+            memory_limit,
+        )?;
+    }
+    Ok(())
 }
 
 fn partials_heap_bytes(group: &Group) -> u64 {

@@ -1,0 +1,11 @@
+id = "olap-decoded-partition-cache"
+module = "olap"
+kinds = ["U"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-G08", "SCHED-G01"]
+scenarios = ["C02", "F03", "M02", "U01", "U02"]
+tiers = ["T0", "T1"]
+command = ["cargo", "test", "--locked", "--lib", "engine::partition_cache::tests"]
+cwd = "server"
+timeout_s = 900
+needs = []
+result_parser = "cargo-test"

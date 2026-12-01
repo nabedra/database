@@ -51,9 +51,9 @@ For local `serve`, `--execution-config PATH` and `--resources-config PATH` read
 strict JSON configuration objects matching
 [the scheduling configuration](../../plans/resource-aware-scheduling.md). Legacy
 `--workers`, `--queue-size`, and `--partition-size` supply defaults when those
-files are absent. Standalone `serve` defaults to four compute threads, a 3 GiB
-worker memory budget, a 1 GiB per-task ceiling and a 256 MiB control reserve.
-Use a host with at least 4 GiB of RAM for this configuration. Heavy tasks can
+files are absent. Standalone `serve` defaults to four compute threads, an 8 GiB
+worker memory budget, a 512 MiB per-task ceiling and a 256 MiB control reserve.
+Set worker memory limits to fit the host's available RAM. Heavy tasks can
 queue while other tasks hold memory. Distributed worker templates carry
 `execution` and each worker's `resources`. Signed enrollment preserves
 heterogeneous CPU and RAM ceilings.
@@ -97,6 +97,22 @@ Use [the scheduler test contract](../../docs/testing/scheduler-contract.md) to a
 individual acceptance cases. `scripts/acceptance_scheduler.py` exercises real TCP
 queue/recovery gates with a local conditional store. Those assertions do not
 establish AWS or Kubernetes behavior.
+
+### Standalone OLAP partition cache
+
+The native OLAP server started with `nabedra-db serve` automatically reuses
+validated, decoded partitions across eligible reads of committed snapshots.
+It uses the worker's own S3 client and starts with an empty cache on each
+process start. Reads using request-scoped storage credentials, direct Parquet
+counts, legacy snapshots, streaming and rewrites use their existing paths.
+
+The cache reserves working memory for the life of the process. Its cap is the
+smallest of **16 MiB**, **one eighth of the configured worker memory limit**, and
+**working memory available after preserving the standalone startup minimum and
+read slots**. The cap covers retained buffers and bookkeeping. Every read
+still needs its ordinary task allowance. If the remaining memory cannot
+support the cache, ordinary reads continue without caching. See the
+[standalone warm-read benchmark](../../docs/benchmarks/olap-warm-reads.md).
 
 ## Build and start
 

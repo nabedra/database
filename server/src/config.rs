@@ -215,6 +215,88 @@ impl Config {
     }
 }
 
+#[cfg(feature = "olap")]
+pub(crate) const STANDALONE_EXECUTION_WORKING_BYTES: u64 =
+    (2 * crate::protocol::MAX_DECODED_PAYLOAD_BYTES
+        + 4 * crate::protocol::MAX_CATALOG_BYTES
+        + 3 * crate::protocol::MAX_BODY_BYTES) as u64;
+
+#[cfg(feature = "olap")]
+pub(crate) struct StandaloneQueueBudget {
+    pub queue_bytes: u64,
+    pub execution_headroom: u64,
+    pub startup_headroom: u64,
+}
+
+#[cfg(feature = "olap")]
+impl StandaloneQueueBudget {
+    pub fn new(
+        config: &ExecutionConfig,
+        resources: WorkerResources,
+    ) -> Result<Self, crate::protocol::ProtocolError> {
+        use crate::protocol::{ErrorCode, Outcome, ProtocolError};
+        let invalid =
+            |message| ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied);
+        config
+            .validate()
+            .map_err(|_| invalid("invalid execution configuration"))?;
+        let insufficient = || {
+            invalid(
+                "worker RAM cannot fit pending actors, ingress, child progress and an execution stage",
+            )
+        };
+        let queue_bytes = config
+            .max_queue_bytes_per_replica
+            .checked_add(config.max_retained_result_bytes_per_worker)
+            .ok_or_else(insufficient)?;
+        let pending_actors = config
+            .max_queue_bytes_per_replica
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(config.max_pending_requests.checked_mul(64 << 10)?))
+            .ok_or_else(insufficient)?;
+        // Accepted actors already hold their own working-memory charges. Leave
+        // space for the next ingress and for a child when granting a stage.
+        let execution_headroom = resources
+            .task_memory_limit_bytes
+            .checked_add(
+                (3 * crate::protocol::MAX_BODY_BYTES + crate::protocol::MAX_DECODED_PAYLOAD_BYTES)
+                    as u64,
+            )
+            .ok_or_else(insufficient)?;
+        let floor = queue_bytes
+            .checked_add(pending_actors)
+            .and_then(|bytes| bytes.checked_add(execution_headroom))
+            .and_then(|bytes| bytes.checked_add(STANDALONE_EXECUTION_WORKING_BYTES))
+            .ok_or_else(insufficient)?;
+        let startup_headroom = resources
+            .working_bytes()
+            .checked_sub(floor)
+            .ok_or_else(insufficient)?;
+        Ok(Self {
+            queue_bytes,
+            execution_headroom,
+            startup_headroom,
+        })
+    }
+
+    fn bytes_per_read(resources: WorkerResources) -> u64 {
+        STANDALONE_EXECUTION_WORKING_BYTES + resources.task_memory_limit_bytes
+    }
+
+    pub fn read_slots(&self, resources: WorkerResources, cache_bytes: u64) -> Option<usize> {
+        // The startup floor already includes the first complete read slot.
+        let headroom = self.startup_headroom.checked_sub(cache_bytes)?;
+        Some((1 + headroom / Self::bytes_per_read(resources)).min(resources.max_threads) as usize)
+    }
+
+    #[cfg(any(test, feature = "s3"))]
+    pub fn cache_headroom(&self, resources: WorkerResources) -> u64 {
+        let per_read = Self::bytes_per_read(resources);
+        let additional_slots = (self.startup_headroom / per_read).min(resources.max_threads - 1);
+        self.startup_headroom - additional_slots * per_read
+    }
+}
+
 fn required(
     lookup: &mut impl FnMut(&str) -> Result<String, VarError>,
     name: &str,

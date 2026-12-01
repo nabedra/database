@@ -265,6 +265,10 @@ impl<B: ObjectStore> Storage<B> {
             index_cache: Default::default(),
         }
     }
+    #[cfg(any(test, feature = "s3"))]
+    pub(crate) fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
     pub fn backend(&self) -> &B {
         &self.backend
     }

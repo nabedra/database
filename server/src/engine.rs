@@ -1,6 +1,5 @@
 //! Dispatch all thirteen operations over initialized storage and immutable snapshots.
 //! Success values serialize directly as wire data; HTTP owns response envelopes.
-//! No table or row cache.
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
 pub(crate) mod aggregate;
@@ -11,6 +10,7 @@ pub(crate) use job::{
 };
 mod mutation;
 mod partition;
+mod partition_cache;
 mod query;
 mod read;
 pub(crate) mod stream;
@@ -20,6 +20,7 @@ pub use aggregate::AggregateRow;
 pub use mutation::MutationResult;
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
+use partition_cache::PartitionCache;
 pub(crate) use query::{
     collect_candidate_limit, explain as explain_query, reduce_collect, retained_collect_table,
 };
@@ -37,6 +38,24 @@ use crate::{
     worker_pool::WorkerPool,
 };
 use uuid::Uuid;
+
+#[cfg(feature = "s3")]
+impl Engine<crate::storage::S3Store> {
+    /// Compose standalone serving with the cache budget for the bound S3
+    /// client. Request-scoped credential snapshots are always ineligible.
+    pub fn standalone(
+        storage: Storage<crate::storage::S3Store>,
+        worker_pool: WorkerPool,
+        partition_size: PartitionSize,
+        execution: &crate::config::ExecutionConfig,
+    ) -> Result<Self, ProtocolError> {
+        let mut engine = Self::new(storage, worker_pool, partition_size);
+        if engine.storage().backend().is_worker_owned() {
+            engine.install_standalone_partition_cache(execution)?;
+        }
+        Ok(engine)
+    }
+}
 
 /// Owned success data without an operation tag or response envelope.
 /// Descriptors serve create/describe, descriptors arrays serve list, and Null
@@ -61,6 +80,14 @@ pub struct Engine<B: ObjectStore> {
     coordinator: Arc<Coordinator<B>>,
     worker_pool: WorkerPool,
     partition_size: PartitionSize,
+    partition_cache: Option<CacheScope>,
+}
+
+#[derive(Clone)]
+enum CacheScope {
+    #[cfg(any(test, feature = "s3"))]
+    Standalone(Arc<PartitionCache>),
+    CapturedRead(Arc<PartitionCache>),
 }
 
 impl<B: ObjectStore> Clone for Engine<B> {
@@ -69,6 +96,7 @@ impl<B: ObjectStore> Clone for Engine<B> {
             coordinator: Arc::clone(&self.coordinator),
             worker_pool: self.worker_pool.clone(),
             partition_size: self.partition_size,
+            partition_cache: self.partition_cache.clone(),
         }
     }
 }
@@ -85,6 +113,46 @@ impl<B: ObjectStore> Engine<B> {
             coordinator: Arc::new(Coordinator::new(storage)),
             worker_pool,
             partition_size,
+            partition_cache: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "s3"))]
+    fn install_standalone_partition_cache(
+        &mut self,
+        execution: &crate::config::ExecutionConfig,
+    ) -> Result<u64, ProtocolError> {
+        let resources = self.worker_pool.resources();
+        let budget = crate::config::StandaloneQueueBudget::new(execution, resources)?;
+        let bytes = PartitionCache::envelope(
+            resources.memory_limit_bytes,
+            budget.cache_headroom(resources),
+        );
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let Ok(charge) = self.worker_pool.scheduler().charge_memory(0, bytes) else {
+            return Ok(0);
+        };
+        let Some(cache) = PartitionCache::new(self.storage().namespace(), charge) else {
+            return Ok(0);
+        };
+        self.partition_cache = Some(CacheScope::Standalone(cache));
+        Ok(bytes)
+    }
+
+    pub(crate) fn partition_cache_reserved_bytes(&self) -> u64 {
+        match &self.partition_cache {
+            #[cfg(any(test, feature = "s3"))]
+            Some(CacheScope::Standalone(cache)) => cache.reserved_bytes(),
+            _ => 0,
+        }
+    }
+
+    fn partition_cache(&self) -> Option<&Arc<PartitionCache>> {
+        match &self.partition_cache {
+            Some(CacheScope::CapturedRead(cache)) => Some(cache),
+            _ => None,
         }
     }
 

@@ -58,6 +58,7 @@ impl Addressing {
 pub struct S3Store {
     namespace: Namespace,
     bucket: String,
+    worker_owned: bool,
     addressing: Addressing,
     reads: Client,
     writes: Client,
@@ -118,6 +119,7 @@ impl S3Store {
             reservation: None,
             namespace,
             bucket: bucket.into(),
+            worker_owned: true,
             addressing,
             reads: writes.clone(),
             writes,
@@ -175,6 +177,7 @@ impl S3Store {
             reservation: None,
             namespace: context.namespace()?,
             bucket: context.bucket().into(),
+            worker_owned: false,
             addressing,
             reads: writes.clone(),
             writes,
@@ -182,6 +185,9 @@ impl S3Store {
     }
     pub(crate) fn retain_reservation(&mut self, reservation: std::sync::Arc<dyn Send + Sync>) {
         self.reservation = Some(reservation);
+    }
+    pub(crate) fn is_worker_owned(&self) -> bool {
+        self.worker_owned
     }
     pub fn region(&self) -> &str {
         self.writes

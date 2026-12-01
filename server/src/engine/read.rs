@@ -1,5 +1,5 @@
 //! Fresh, unlocked reads of one captured immutable snapshot per operation.
-use super::partition::{PartitionTask, storage_failure};
+use super::partition::{PartitionTask, ReadInput, storage_failure};
 use super::{AggregateRow, Engine, aggregate, partition, query};
 use crate::{
     protocol::{
@@ -45,33 +45,30 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 }
             }
         };
-        let worker_table = table.clone();
-        let mut results = partition::map_prepared(
+        let mut result = None;
+        partition::for_each_downloaded(
             self.worker_pool(),
             self.storage(),
             table,
             selected,
             |file| Some(file.clone()),
-            PartitionTask::Read,
-            move |_, loaded| {
-                let row = loaded
-                    .rows
-                    .into_iter()
-                    .find(|row| partition::row_key(&worker_table, row) == payload.key);
+            PartitionTask::Read(self.partition_cache()),
+            move |_, table, file, read| {
+                let file = file.expect("get always selects a file");
+                let (_, _, row) = partition::get_input(table, file, read, &payload.key)?;
                 let retained = row.as_ref().map_or(0, |row| {
-                    crate::snapshot::memory_shape(
-                        &worker_table,
-                        1,
-                        crate::snapshot::row_payload(row),
-                        0,
-                    )
-                    .unwrap_or(u64::MAX)
+                    crate::snapshot::memory_shape(table, 1, crate::snapshot::row_payload(row), 0)
+                        .unwrap_or(u64::MAX)
                 });
                 Ok((row, retained))
             },
+            |_, part| {
+                result = Some(part);
+                Ok(())
+            },
         )
         .await?;
-        Ok(results.pop().and_then(|buffered| buffered.value))
+        Ok(result.and_then(|buffered| buffered.value))
     }
 
     pub async fn collect(&self, payload: QueryPayload) -> Result<Vec<Row>, ProtocolError> {
@@ -82,7 +79,6 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 "use collect_aggregates for aggregate rows",
             ));
         }
-        let worker_table = table.clone();
         let worker_query = payload.query.clone();
         let pool = self.worker_pool();
         let budget = pool.resources().task_memory_limit_bytes;
@@ -91,18 +87,18 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let mut sources = Vec::new();
         let mut charges = Vec::new();
         let mut rows = Vec::new();
-        partition::for_each_prepared(
+        partition::for_each_downloaded(
             pool,
             self.storage(),
             table.clone(),
             partition::files(&entry),
             |file| Some(file.clone()),
-            PartitionTask::Read,
-            move |_, loaded| {
-                let count = loaded.rows.len();
-                let payload = loaded.payload_bytes;
-                let rows = query::local_collect(&worker_table, &worker_query, loaded.rows);
-                let output_table = query::retained_collect_table(&worker_table, &worker_query);
+            PartitionTask::Read(self.partition_cache()),
+            move |_, table, file, read| {
+                let file = file.expect("collect always selects a file");
+                let (count, payload, rows) =
+                    partition::collect_input(table, file, read, &worker_query)?;
+                let output_table = query::retained_collect_table(table, &worker_query);
                 let retained = snapshot_retained(&output_table, &rows)?;
                 Ok(((count, payload, rows), retained))
             },
@@ -175,22 +171,24 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 .await;
         }
         let query = payload.query.clone();
-        let parts = partition::map_prepared(
+        let mut parts = Vec::new();
+        partition::for_each_downloaded(
             self.worker_pool(),
             self.storage(),
             table,
             partition::files(&entry),
             |file| Some(file.clone()),
-            PartitionTask::Read,
-            move |_, loaded| {
-                Ok((
-                    (
-                        loaded.rows.len(),
-                        loaded.payload_bytes,
-                        query::local_count(&query, &loaded.rows),
-                    ),
-                    64,
-                ))
+            PartitionTask::Read(None),
+            move |_, table, file, read| {
+                let file = file.expect("count always selects a file");
+                let ReadInput::Downloaded(bytes, _) = read else {
+                    unreachable!("direct Parquet count bypasses the cache");
+                };
+                Ok((partition::count_downloaded(table, file, bytes, &query)?, 64))
+            },
+            |_, part| {
+                parts.push(part);
+                Ok(())
             },
         )
         .await?;
@@ -216,26 +214,46 @@ impl<B: ObjectStore + 'static> Engine<B> {
     ) -> Result<T, ProtocolError> {
         let pool = self.worker_pool();
         let budget = pool.resources().task_memory_limit_bytes;
-        let worker_table = table.clone();
         let worker_query = query.clone();
-        let parts = partition::map_prepared(
+        let parts = partition::map_downloaded(
             pool,
             self.storage(),
             table.clone(),
             partition::files(&entry),
             |file| Some(file.clone()),
-            PartitionTask::Aggregate(&query),
-            move |_, loaded| {
-                let count = loaded.rows.len();
-                let payload_bytes = loaded.payload_bytes;
-                let input = crate::snapshot::memory_shape(&worker_table, count, payload_bytes, 0)?;
+            PartitionTask::Aggregate(&query, self.partition_cache()),
+            move |_, table, file, read| {
                 let task_budget = crate::scheduling::task_memory_limit().unwrap_or(budget);
-                let groups = aggregate::fold(
-                    &worker_table,
-                    &worker_query,
-                    loaded.rows,
-                    task_budget.saturating_sub(input),
-                )?;
+                let group_budget = |count, payload| {
+                    let input = crate::snapshot::memory_shape(table, count, payload, 0)?;
+                    Ok::<_, ProtocolError>(task_budget.saturating_sub(input))
+                };
+                let (count, payload_bytes, groups) = match read {
+                    ReadInput::Cached(cached) => {
+                        let count = cached.row_count();
+                        let payload = cached.payload_bytes();
+                        let groups = aggregate::fold_arrow(
+                            table,
+                            &worker_query,
+                            query::parquet::cached_matches(&cached, &worker_query),
+                            group_budget(count, payload)?,
+                        )?;
+                        (count, payload, groups)
+                    }
+                    ReadInput::Downloaded(bytes, builder) => {
+                        let file = file.expect("aggregate always selects a file");
+                        let loaded = partition::load_for_aggregate(table, file, bytes, builder)?;
+                        let count = loaded.rows.len();
+                        let payload = loaded.payload_bytes;
+                        let groups = aggregate::fold(
+                            table,
+                            &worker_query,
+                            loaded.rows,
+                            group_budget(count, payload)?,
+                        )?;
+                        (count, payload, groups)
+                    }
+                };
                 let retained = groups.memory_bytes();
                 Ok(((count, payload_bytes, groups), retained))
             },

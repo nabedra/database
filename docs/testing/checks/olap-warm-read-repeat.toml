@@ -1,0 +1,31 @@
+id = "olap-warm-read-repeat"
+module = "olap"
+kinds = ["U"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-G08", "SCHED-G01"]
+scenarios = ["C02", "F03", "M02", "U01", "U02"]
+tiers = ["T1"]
+# The cancellation test has an inline comment after an attribute that catalog.py skips.
+command = [
+    "python3", "scripts/testing/repeat_gate.py", "--features", "olap", "--expect", "17", "--server-lib",
+    "engine::partition_cache::tests::c02_m02_startup_budget_and_permanent_charge",
+    "engine::partition_cache::tests::u01_exact_identity_and_sparse_key_index",
+    "engine::partition_cache::tests::u01_utf8_index_handles_batch_boundaries",
+    "engine::partition_cache::tests::f03_cpu_wait_keeps_hit_and_task_charged_until_future_drop",
+    "engine::partition_cache::tests::f03_dropped_receiver_fences_late_fill_and_executor_owns_charge",
+    "engine::partition_cache::tests::u01_u02_captured_get_bypasses_object_read_and_isolates_replacement",
+    "engine::query::parquet::olap_oracles::partition_count_matches_row_evaluator_across_batches",
+    "engine::query::parquet::olap_oracles::legacy_count_accepts_unsorted_keys",
+    "engine::query::parquet::olap_oracles::partition_get_and_collect_match_row_evaluation",
+    "engine::query::parquet::olap_oracles::partition_collect_keeps_overflow_candidate",
+    "engine::query::parquet::olap_oracles::legacy_get_and_collect_accept_unsorted_keys",
+    "engine::query::parquet::olap_oracles::partition_reads_reject_bad_keys_and_unfiltered_columns",
+    "engine::query::parquet::olap_oracles::partition_reads_reject_null_in_unselected_column",
+    "engine::query::parquet::olap_oracles::identified_collect_and_aggregate_share_cache_while_direct_counts_bypass",
+    "engine::query::parquet::olap_oracles::partition_fill_skips_corrupt_late_batch_and_unavailable_top_up",
+    "engine::query::parquet::olap_oracles::cancelled_partition_fill_fences_publication_and_keeps_executor_charge",
+    "node::payload_owner::local_tests::handler_tests::olap_oracles_captured_partition_accounting_and_deposit_identity",
+]
+cwd = "."
+timeout_s = 1800
+needs = []
+result_parser = "exit-code"

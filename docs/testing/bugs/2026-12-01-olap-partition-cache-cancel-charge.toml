@@ -1,0 +1,17 @@
+id = "OLAP-PARTITION-CACHE-CANCEL-CHARGE"
+title = "Cancellation can release a partition task charge before its executor stops"
+class = "resource-release-order"
+module = "olap"
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["F03", "M02"]
+found_by = "review"
+found_date = "2026-12-01"
+lowest_regression = "specs/olap/partition-cache/mutants/prefix_release_on_signal.cfg"
+seed = "unknown"
+why_not_caught = "The initial design combined the cancellation signal and resource release."
+invariant_added = "Fence output immediately and retain the borrow and charge until the executor relinquishes the allocation."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "olap-warm-read-latency"
+expires = "2026-12-15"
