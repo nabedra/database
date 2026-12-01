@@ -239,9 +239,9 @@ Clap help/version options:
 
 Without an execution file, `workers + queue-size` supplies
 `execution.max_pending_requests`; checked configuration arithmetic must fit the
-supported limits. Standalone OLAP with stock worker resources budgets 512 MiB
-of worker RAM for receipts, retained for five minutes. With an explicit
-resources file and no execution file, the receipt budget defaults to 64 MiB.
+supported limits. Standalone and supervised OLAP default to 512 MiB per worker
+for receipts, retained for five minutes. Setting worker resources alone keeps
+this execution default.
 Authentication and bounded ingress admission precede body
 reads. Acceptance then requires queue-count and replica-byte capacity and copies
 on all ready workers. Compute saturation queues accepted work within those caps.

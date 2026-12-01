@@ -140,12 +140,6 @@ impl Config {
         let execution = supplied_execution.unwrap_or(ExecutionConfig {
             max_pending_requests: admission_limit as u64,
             partition_size: options.partition_size,
-            #[cfg(feature = "olap")]
-            max_retained_result_bytes_per_worker: if supplied_resources.is_none() {
-                512 << 20
-            } else {
-                ExecutionConfig::default().max_retained_result_bytes_per_worker
-            },
             ..Default::default()
         });
         let admission_limit = usize::try_from(execution.max_pending_requests)

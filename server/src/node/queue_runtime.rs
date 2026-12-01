@@ -3166,11 +3166,14 @@ mod join_tests {
     }
 
     #[test]
-    fn q02_default_result_cap_never_drops_an_accepted_read() {
+    fn q02_result_cap_never_drops_an_accepted_read() {
         let run = id(50);
         let member = id(10);
-        let mut q =
-            RequestQueue::new_olap(run, 1, 1, default_queue_limits(), [member].into()).unwrap();
+        let limits = QueueLimits {
+            max_retained_result_bytes_per_worker: 64 << 20,
+            ..default_queue_limits()
+        };
+        let mut q = RequestQueue::new_olap(run, 1, 1, limits, [member].into()).unwrap();
         for request in 100..120 {
             q.propose(body(request), 0).unwrap();
             q.acknowledge(id(request), member).unwrap();
