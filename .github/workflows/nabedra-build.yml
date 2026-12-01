@@ -17,6 +17,7 @@
 #   blackhole   AZ1/AZ2 RF3 packet-drop failover fixture (O06/O18)
 #   migrate     MIG1/MIG2 RocksDB-era RF3 archive export and restore
 #   live3, live3-fixture  LIVE3 Linux release binaries per engine; the library test executable
+#   olap-s3     OLAP Linux release binary with S3 for benchmarks
 #   campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1  long, image and measurement jobs
 #   ab, insn    paired docs/testing/perf specs (ab_specs, default all) and Callgrind counts of ab_base
 #               (default: sha, an A/A run) against sha
@@ -58,7 +59,7 @@ on:
         type: boolean
         default: true
       jobs:
-        description: "Comma-separated opt-in jobs: direct, acceptance, o02, growth, rep1, rep4-mixed, o22, blackhole, migrate, live3, live3-fixture, campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1, ab, insn, engine-tests, check-tests, features, clippy, quarantine, fuzz, mutants"
+        description: "Comma-separated opt-in jobs: direct, acceptance, o02, growth, rep1, rep4-mixed, o22, blackhole, migrate, live3, live3-fixture, olap-s3, campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1, ab, insn, engine-tests, check-tests, features, clippy, quarantine, fuzz, mutants"
         type: string
         default: ""
       ab_base:
@@ -176,7 +177,7 @@ jobs:
             [[ "$REPEAT" =~ ^[0-9]+$ ]] && [ "$REPEAT" -ge 1 ] && [ "$REPEAT" -le 200 ] || fail "repeat must be 1-200"
             [[ "$FUZZ_SECONDS" =~ ^[0-9]+$ ]] && [ "$FUZZ_SECONDS" -ge 1 ] || fail "fuzz_seconds must be a positive integer"
           fi
-          known=",direct,acceptance,o02,growth,rep1,rep4-mixed,o22,blackhole,migrate,live3,live3-fixture,campaign,docker,memory,bench,perf,g7,gc1,perf1,snap1,ab,insn,engine-tests,check-tests,features,clippy,quarantine,fuzz,mutants,"
+          known=",direct,acceptance,o02,growth,rep1,rep4-mixed,o22,blackhole,migrate,live3,live3-fixture,olap-s3,campaign,docker,memory,bench,perf,g7,gc1,perf1,snap1,ab,insn,engine-tests,check-tests,features,clippy,quarantine,fuzz,mutants,"
           selected=","
           add() { [[ "$selected" == *",$1,"* ]] || selected+="$1,"; }
           has() { [[ "$selected" == *",$1,"* ]]; }
@@ -2630,6 +2631,39 @@ jobs:
         with:
           name: live3-${{ matrix.engine }}
           path: live3-bin
+          retention-days: 7
+
+  # Match the OLAP release image's feature set and glibc for downloadable benchmark binaries.
+  olap-s3:
+    name: OLAP with S3 release binary
+    needs: revision
+    if: contains(needs.revision.outputs.jobs, ',olap-s3,')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: rust:1.94.1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+      - name: Build and identify the release binary
+        run: |
+          test "$(rustc --version | cut -d' ' -f2)" = "$RUST_TOOLCHAIN"
+          cargo build --locked --manifest-path server/Cargo.toml --release --no-default-features --features olap,s3 --bin nabedra-db
+          install -D -m 0755 server/target/release/nabedra-db olap-s3-bin/nabedra-db
+          cd olap-s3-bin
+          sha256sum nabedra-db > SHA256SUMS
+          {
+            printf 'source=%s\nfeatures=olap,s3\n' "$TESTED_SHA"
+            rustc --version
+            ./nabedra-db --version | grep -w olap
+            ldd nabedra-db
+          } | tee build.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: olap-s3-release
+          path: olap-s3-bin/
+          if-no-files-found: error
           retention-days: 7
 
   # GC1: CPU, wall time, entries, fsyncs and bytes per committed direct write on an in-process
