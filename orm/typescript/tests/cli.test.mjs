@@ -131,6 +131,19 @@ test("serve resource overrides always give a valid config", async t => {
   assert(!existsSync(capture))
 })
 
+test("memory check uses the server execution defaults", async () => {
+  const { example, s3Storage, validate } = await import(new URL("../dist/cliConfig.js", import.meta.url).href)
+  const config = example("fixed", s3Storage("s3://test-bucket/db/", "eu-west-1"), "auth.json")
+  assert(!Object.hasOwn(config.worker, "execution"))
+  validate(config) // init's 3 GiB worker: 256 MiB queue + 512 MiB receipts + 256 MiB reserve + 1 GiB task
+  // Omitted execution means a 256 MiB queue and 512 MiB of retained receipts on the server.
+  config.worker.resources = { max_threads: 4, memory_limit_bytes: 2 * 2 ** 30, task_memory_limit_bytes: 2 ** 30,
+    control_memory_reserve_bytes: 256 * 2 ** 20 }
+  validate(config)
+  config.worker.resources.memory_limit_bytes = 2 * 2 ** 30 - 1
+  assert.throws(() => validate(config), /one task need 2147483648/)
+})
+
 test("D01/T9 OLTP config accepts the direct_oltp switch", async () => {
   // T9 finding: `direct_oltp` (plan "Rollout") must reach the server through the CLI.
   const { validate } = await import(new URL("../dist/cliConfig.js", import.meta.url).href)
