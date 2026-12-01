@@ -160,7 +160,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             table.clone(),
             groups.into_iter().collect(),
             |job: &Work| job.file.clone(),
-            None,
+            partition::PartitionTask::Rewrite,
             move |job, loaded| {
                 let rows = loaded.rows;
                 let applied = mutation::apply(&worker_table, &job.operation, rows)?;

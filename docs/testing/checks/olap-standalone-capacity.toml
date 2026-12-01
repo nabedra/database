@@ -1,0 +1,23 @@
+id = "olap-standalone-capacity"
+module = "olap"
+kinds = ["D", "U"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-G08"]
+scenarios = ["M01", "M02", "M03", "U01"]
+tiers = ["T1"]
+command = ["bash", "-euc", '''
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=2
+python3 scripts/testing/repeat_gate.py --features olap - <<'JSON'
+[
+  {"kind": "rust", "file": "server/src/snapshot/partition/tests.rs",
+   "id": "snapshot::partition::tests::wide_partitions_split_below_the_encoded_byte_target"},
+  {"kind": "rust", "file": "server/tests/engine_write.rs",
+   "id": "documented_capacity_load_query_and_update"}
+]
+JSON
+cargo test --locked --manifest-path server/Cargo.toml --no-default-features --features olap \
+  --test config --test engine_dispatch --test engine_read --test engine_write --test snapshot
+''']
+cwd = "."
+timeout_s = 3600
+needs = []
+result_parser = "exit-code"
