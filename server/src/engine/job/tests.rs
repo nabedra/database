@@ -227,7 +227,7 @@ async fn captured_partition_accounting_and_deposit_identity() {
             object,
             row_count,
             byte_size,
-            payload_bytes,
+            payload_bytes: input_payload_bytes,
             range,
         } = &mut input
         else {
@@ -236,7 +236,7 @@ async fn captured_partition_accounting_and_deposit_identity() {
         match mode {
             "rows" => *row_count += 1,
             "bytes" => *byte_size += 1,
-            "payload" => *payload_bytes += 1,
+            "payload" => *input_payload_bytes += 1,
             "range" => range.upper = Some(Key::Int64(2)),
             "schema" => {
                 j.table
