@@ -92,12 +92,16 @@ def concurrency_rows(runs, threshold):
             peak = peak_load(trial)
             peak_label = (f"{peak:.2f} (above threshold)" if peak is not None and
                           threshold is not None and peak >= threshold else peak)
+            trial_status = status(trial)
+            if breakdown := trial.get("error_counts"):
+                counts = ", ".join(f"{count:,} {name}" for name, count in sorted(breakdown.items()))
+                trial_status = f"{trial['status']} ({counts})"
             yield (
                 run_label(run), trial["clients"], trial.get("duration_seconds"),
                 trial.get("started"), trial.get("completed"), trial.get("errors"),
                 trial.get("drained"), trial.get("throughput_qps"), trial.get("p50_ms"),
                 trial.get("p95_ms"), trial.get("p99_ms"), trial.get("window_start_load"),
-                trial.get("load_after"), peak_label, status(trial),
+                trial.get("load_after"), peak_label, trial_status,
             )
 
 
