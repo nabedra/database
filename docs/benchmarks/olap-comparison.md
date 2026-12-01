@@ -21,6 +21,8 @@ The measured Nabedra windows recorded zero expired or unavailable receipts.
 
 The stock 100,000-row run stopped during ingest with `RuntimeError: ingest stopped after 70,000 acknowledged rows: LimitExceededError: snapshot limit exceeded`. A separate standalone 1 GiB run keeps the stock failure visible. The `rel-fix-100k` work was in progress during this measurement.
 
+At 10,000 rows and 32 clients in the aggregate-inclusive run, all 2,039 grouped aggregate attempts and all 2,033 projection attempts returned replica-capacity HTTP 429s. The other three query types accounted for all 6,097 correct in-window completions.
+
 This benchmark measures end-to-end dashboard query latency and concurrent query throughput on one machine. It compares Nabedra OLAP with PySpark, DuckDB, ClickHouse and Polars across local storage and a local S3-compatible object store.
 
 ## Performance review

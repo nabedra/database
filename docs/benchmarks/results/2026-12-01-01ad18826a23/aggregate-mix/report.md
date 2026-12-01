@@ -129,6 +129,18 @@ Closed-loop throughput counts correct completions inside the measurement window.
 | Nabedra OLAP | 8 | 60 | 7928 | 6057 | 1863 | 8 | 100.950 | 75.087 | 109.724 | 133.370 | [3.50244140625, 6.6298828125, 7.8115234375] | [7.43798828125, 7.2470703125, 7.95458984375] | 7.56 (above threshold) | error (1,863 OverloadedError: request replica capacity exhausted) |
 | Nabedra OLAP | 32 | 60 | 10201 | 6097 | 4072 | 32 | 101.617 | 304.134 | 378.930 | 423.471 | [5.60986328125, 6.841796875, 7.80517578125] | [9.0439453125, 7.6025390625, 8.0087890625] | 9.04 (above threshold) | error (4,072 OverloadedError: request replica capacity exhausted) |
 
+**Query types with failed attempts**
+
+| Path | Clients | Query | Correct in window | Failed attempts | Late correct |
+| --- | --- | --- | --- | --- | --- |
+| Nabedra OLAP | 8 | Point lookup | 1579 | 6 | 2 |
+| Nabedra OLAP | 8 | Filter + count | 1580 | 3 | 4 |
+| Nabedra OLAP | 8 | Filter + top N | 1576 | 7 | 2 |
+| Nabedra OLAP | 8 | Filter + projection | 678 | 906 | 0 |
+| Nabedra OLAP | 8 | Grouped aggregates | 644 | 941 | 0 |
+| Nabedra OLAP | 32 | Filter + projection | 0 | 2033 | 0 |
+| Nabedra OLAP | 32 | Grouped aggregates | 0 | 2039 | 0 |
+
 ### 50,000 rows
 
 | Path | Query | First (ms) | Warm median (ms) | Warm p95 (ms) | Warm samples | Status |
@@ -144,6 +156,15 @@ Closed-loop throughput counts correct completions inside the measurement window.
 | Nabedra OLAP | 1 | 60 | 418 | 417 | 0 | 1 | 6.950 | 142.348 | 170.730 | 200.040 | [5.3466796875, 6.8056640625, 7.71728515625] | [4.09521484375, 6.18505859375, 7.4453125] | 5.347 | ok |
 | Nabedra OLAP | 8 | 60 | 1341 | 1293 | 40 | 8 | 21.550 | 330.083 | 727.918 | 1,050.866 | [4.09521484375, 6.18505859375, 7.4453125] | [8.56005859375, 7.10791015625, 7.68603515625] | 8.56 (above threshold) | error (40 OverloadedError: request replica capacity exhausted) |
 | Nabedra OLAP | 32 | 60 | 1228 | 860 | 336 | 32 | 14.333 | 2,236.029 | 3,139.815 | 3,694.107 | [5.6083984375, 7.2109375, 7.6220703125] | [15.2529296875, 9.62060546875, 8.42333984375] | 15.25 (above threshold) | error (336 OverloadedError: request replica capacity exhausted) |
+
+**Query types with failed attempts**
+
+| Path | Clients | Query | Correct in window | Failed attempts | Late correct |
+| --- | --- | --- | --- | --- | --- |
+| Nabedra OLAP | 8 | Filter + projection | 247 | 19 | 2 |
+| Nabedra OLAP | 8 | Grouped aggregates | 244 | 21 | 2 |
+| Nabedra OLAP | 32 | Filter + projection | 74 | 165 | 4 |
+| Nabedra OLAP | 32 | Grouped aggregates | 71 | 171 | 3 |
 
 ### 100,000 rows
 
@@ -162,6 +183,17 @@ Closed-loop throughput counts correct completions inside the measurement window.
 | Nabedra OLAP (1 GiB task) | 1 | 60 | 210 | 209 | 0 | 1 | 3.483 | 283.332 | 329.305 | 356.743 | [3.90576171875, 7.24169921875, 7.6865234375] | [2.68115234375, 6.28369140625, 7.328125] | 3.906 | ok |
 | Nabedra OLAP (1 GiB task) | 8 | 60 | 288 | 267 | 13 | 8 | 4.450 | 1,265.983 | 3,273.061 | 4,604.849 | [2.68115234375, 6.28369140625, 7.328125] | [4.81787109375, 6.244140625, 7.2470703125] | 4.818 | error (13 OverloadedError: worker memory is temporarily unavailable) |
 | Nabedra OLAP (1 GiB task) | 32 | 60 | 505 | 337 | 139 | 29 | 5.617 | 5,124.464 | 7,423.295 | 8,663.457 | [4.81787109375, 6.244140625, 7.2470703125] | [5.48583984375, 6.15673828125, 7.142578125] | 5.529 | error (127 OverloadedError: request replica capacity exhausted, 12 OverloadedError: worker memory is temporarily unavailable) |
+
+**Query types with failed attempts**
+
+| Path | Clients | Query | Correct in window | Failed attempts | Late correct |
+| --- | --- | --- | --- | --- | --- |
+| Nabedra OLAP (1 GiB task) | 8 | Filter + top N | 50 | 6 | 2 |
+| Nabedra OLAP (1 GiB task) | 8 | Filter + projection | 55 | 2 | 0 |
+| Nabedra OLAP (1 GiB task) | 8 | Grouped aggregates | 50 | 5 | 3 |
+| Nabedra OLAP (1 GiB task) | 32 | Filter + top N | 82 | 9 | 12 |
+| Nabedra OLAP (1 GiB task) | 32 | Filter + projection | 30 | 63 | 2 |
+| Nabedra OLAP (1 GiB task) | 32 | Grouped aggregates | 29 | 67 | 2 |
 
 [Raw concurrency latency samples](latencies.jsonl.gz)
 

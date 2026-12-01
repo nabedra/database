@@ -123,6 +123,15 @@ Closed-loop throughput counts correct completions inside the measurement window.
 | Nabedra OLAP | 8 | 60 | 6561 | 5599 | 954 | 8 | 93.317 | 81.501 | 124.830 | 149.599 | [4.40771484375, 7.7392578125, 9.1650390625] | [7.95263671875, 8.14208984375, 9.2138671875] | 7.95 (above threshold) | error (954 OverloadedError: request replica capacity exhausted) |
 | Nabedra OLAP | 32 | 60 | 7575 | 5655 | 1888 | 32 | 94.250 | 335.174 | 398.882 | 435.341 | [5.61474609375, 7.56689453125, 8.98779296875] | [9.1142578125, 8.22265625, 9.126953125] | 9.11 (above threshold) | error (1,888 OverloadedError: request replica capacity exhausted) |
 
+**Query types with failed attempts**
+
+| Path | Clients | Query | Correct in window | Failed attempts | Late correct |
+| --- | --- | --- | --- | --- | --- |
+| Nabedra OLAP | 8 | Point lookup | 1638 | 1 | 1 |
+| Nabedra OLAP | 8 | Filter + top N | 1635 | 1 | 6 |
+| Nabedra OLAP | 8 | Filter + projection | 686 | 952 | 0 |
+| Nabedra OLAP | 32 | Filter + projection | 0 | 1888 | 0 |
+
 ### 50,000 rows
 
 | Path | Query | First (ms) | Warm median (ms) | Warm p95 (ms) | Warm samples | Status |
@@ -138,6 +147,14 @@ Closed-loop throughput counts correct completions inside the measurement window.
 | Nabedra OLAP | 1 | 60 | 393 | 392 | 0 | 1 | 6.533 | 151.889 | 178.785 | 188.225 | [5.47607421875, 7.76611328125, 8.73095703125] | [4.71240234375, 7.1123046875, 8.4423828125] | 5.476 | ok |
 | Nabedra OLAP | 8 | 60 | 1104 | 1095 | 1 | 8 | 18.250 | 384.300 | 855.385 | 1,265.123 | [4.71240234375, 7.1123046875, 8.4423828125] | [10.82421875, 8.39453125, 8.7998046875] | 10.82 (above threshold) | error (1 OverloadedError: request replica capacity exhausted) |
 | Nabedra OLAP | 32 | 60 | 1385 | 1133 | 220 | 32 | 18.883 | 1,615.466 | 2,267.060 | 2,566.313 | [5.83642578125, 7.47998046875, 8.423828125] | [11.298828125, 8.6904296875, 8.7744140625] | 11.30 (above threshold) | error (217 OverloadedError: request replica capacity exhausted, 3 TransportError: Response lost during HTTP I/O) |
+
+**Query types with failed attempts**
+
+| Path | Clients | Query | Correct in window | Failed attempts | Late correct |
+| --- | --- | --- | --- | --- | --- |
+| Nabedra OLAP | 8 | Filter + projection | 271 | 1 | 4 |
+| Nabedra OLAP | 32 | Filter + top N | 330 | 3 | 18 |
+| Nabedra OLAP | 32 | Filter + projection | 120 | 217 | 4 |
 
 ### 100,000 rows
 

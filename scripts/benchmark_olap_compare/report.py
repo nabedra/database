@@ -105,6 +105,15 @@ def concurrency_rows(runs, threshold):
             )
 
 
+def query_error_rows(runs):
+    for run in runs:
+        for trial in run.get("concurrency") or []:
+            for name, outcomes in trial.get("by_query", {}).items():
+                if errors := outcomes.get("error"):
+                    yield (run_label(run), trial["clients"], QUERY_NAMES.get(name, name),
+                           outcomes.get("ok", 0), errors, outcomes.get("drained", 0))
+
+
 def render_report(results, artifact_prefix=""):
     runs = ordered_runs(results)
     threshold = results.get("configuration", {}).get("load_limit_1m_at_start")
@@ -189,6 +198,12 @@ def render_report(results, artifact_prefix=""):
                     concurrency_rows(matching_runs, threshold),
                 ), "",
             ])
+            if failures := list(query_error_rows(matching_runs)):
+                lines.extend([
+                    "**Query types with failed attempts**", "",
+                    *table(("Path", "Clients", "Query", "Correct in window", "Failed attempts",
+                            "Late correct"), failures), "",
+                ])
     query_times = any(
         q.get("status") == "ok" and q.get("median_ms") is not None
         for r in runs for q in (r.get("queries") or {}).values()

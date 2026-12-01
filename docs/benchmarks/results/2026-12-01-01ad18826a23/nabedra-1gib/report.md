@@ -117,6 +117,15 @@ Closed-loop throughput counts correct completions inside the measurement window.
 | Nabedra OLAP (1 GiB task) | 8 | 60 | 226 | 207 | 13 | 6 | 3.450 | 1,378.629 | 4,697.139 | 6,092.993 | [5.99951171875, 8.0341796875, 8.33642578125] | [12.9287109375, 9.47998046875, 8.80419921875] | 12.93 (above threshold) | error (13 OverloadedError: worker memory is temporarily unavailable) |
 | Nabedra OLAP (1 GiB task) | 32 | 60 | 420 | 341 | 48 | 31 | 5.683 | 5,086.546 | 6,941.030 | 7,976.905 | [5.65283203125, 8.12939453125, 8.388671875] | [6.9697265625, 7.9931640625, 8.32080078125] | 6.97 (above threshold) | error (36 OverloadedError: request replica capacity exhausted, 12 OverloadedError: worker memory is temporarily unavailable) |
 
+**Query types with failed attempts**
+
+| Path | Clients | Query | Correct in window | Failed attempts | Late correct |
+| --- | --- | --- | --- | --- | --- |
+| Nabedra OLAP (1 GiB task) | 8 | Filter + top N | 49 | 5 | 5 |
+| Nabedra OLAP (1 GiB task) | 8 | Filter + projection | 46 | 8 | 1 |
+| Nabedra OLAP (1 GiB task) | 32 | Filter + top N | 90 | 6 | 9 |
+| Nabedra OLAP (1 GiB task) | 32 | Filter + projection | 55 | 42 | 6 |
+
 [Raw concurrency latency samples](latencies.jsonl.gz)
 
 ## Charts
