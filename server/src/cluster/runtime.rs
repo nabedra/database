@@ -684,11 +684,13 @@ impl Api {
             Err(error) => error,
         };
         // A missing read acknowledgement leaves no mutation to reconcile.
-        Err(if !mutation && error.outcome == protocol::Outcome::Unknown {
-            unavailable()
-        } else {
-            error
-        })
+        Err(
+            if !mutation && error.outcome == protocol::Outcome::Unknown {
+                unavailable()
+            } else {
+                error
+            },
+        )
     }
     async fn lookup(
         &self,
@@ -1547,10 +1549,11 @@ impl Api {
                 )
                 .await
                 .then_some(()),
-                // No coordinator to probe. Ready for administration only in the
-                // process that holds the controller lease: a lease left by a
-                // stopped API is not a live controller.
-                Err(_) => (root.controller.owner_id == Some(self.process)).then_some(()),
+                // No coordinator to probe, so no data request can be served.
+                // Ready only when the policy wants no workers (an
+                // administration-only cluster), and only in the process that
+                // holds the controller lease: a stopped API's lease is not live.
+                Err(_) => administration_only_ready(root, self.process).then_some(()),
             }
         };
         time::timeout_at(end, check).await.ok().flatten().is_some()
@@ -1569,6 +1572,15 @@ async fn readiness(State(api): State<Arc<Api>>) -> Response {
         *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
     }
     response
+}
+/// Readiness without a coordinator: only for a cluster whose policy wants no
+/// workers, in the process that holds the controller lease. A cluster that
+/// wants workers is not ready until one coordinates, because its first data
+/// request would fail.
+fn administration_only_ready(root: &Control, process: Uuid) -> bool {
+    root.policy.desired == 0
+        && root.policy.min_nodes == 0
+        && root.controller.owner_id == Some(process)
 }
 fn serving(root: &Control, fence: Option<crate::storage::CatalogFence>, now_ms: u64) -> bool {
     follower_ready(
@@ -1673,6 +1685,23 @@ mod queue_response_tests {
         assert!(reachable(fresh).await);
         drop(pool);
         threads.shutdown().await.unwrap();
+    }
+    #[test]
+    fn a_cluster_that_wants_workers_is_not_ready_without_a_coordinator() {
+        let process = ids::uuid_v4();
+        let mut root = crate::node::queue_runtime::fixture_root(0);
+        root.controller.owner_id = Some(process);
+        // The README path: fixed policy with one local worker, none joined yet.
+        root.policy.desired = 1;
+        root.policy.min_nodes = 1;
+        root.policy.max_nodes = 1;
+        assert!(!administration_only_ready(&root, process));
+        // An administration-only cluster is ready in its controller only.
+        root.policy.desired = 0;
+        root.policy.min_nodes = 0;
+        root.policy.max_nodes = 0;
+        assert!(administration_only_ready(&root, process));
+        assert!(!administration_only_ready(&root, ids::uuid_v4()));
     }
     #[test]
     fn readiness_requires_live_authority_fenced_catalog_and_coordinator() {
