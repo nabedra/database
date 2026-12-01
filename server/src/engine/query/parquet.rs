@@ -1,7 +1,8 @@
-//! Filtered counts over fully validated partition batches.
+//! Point lookups and queries over fully validated partition batches.
 use crate::{
     protocol::{
-        ColumnType, ComparisonOp, Key, LogicalPredicate, Predicate, Query, Scalar, TableDescriptor,
+        ColumnType, ComparisonOp, Key, LogicalPredicate, Predicate, Query, Row, Scalar,
+        TableDescriptor,
     },
     snapshot,
     storage::{KeyRange, PartitionFile},
@@ -10,30 +11,28 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
 };
 use bytes::Bytes;
+use std::{cmp::Ordering, sync::Arc};
 
-/// Return source rows, source payload bytes and matches for a validated query
-/// and a bounded download whose length has been checked. The caller uses the
-/// row decoder on failure to preserve its error classification and precedence.
-pub(in crate::engine) fn try_count(
+/// Visit every batch of a bounded download whose length has been checked.
+/// On validation failure, callers use the row decoder to preserve error
+/// classification and precedence.
+fn scan(
     table: &TableDescriptor,
     file: &PartitionFile,
     bytes: Bytes,
-    query: &Query,
-) -> Option<(usize, usize, u64)> {
+    mut visit: impl FnMut(RecordBatch),
+) -> Option<(usize, usize)> {
     let (reader, expected_rows, payload) =
         snapshot::partition_batches(table, bytes, file.row_count).ok()?;
     if payload as u64 != file.payload_bytes {
         return None;
     }
-    let key_type = table.schema[&table.key];
+    let key = Column::new(table, &table.key);
     if expected_rows != 0 {
-        file.range.validate(key_type).ok()?;
+        file.range.validate(key.ty).ok()?;
     }
-    let key_index = table.schema.keys().position(|name| name == &table.key)?;
     let mut previous = None;
     let mut source_rows = 0;
-    let mut matched_rows = 0;
-    // Validate every Arrow column, including fields the predicate never reads.
     for batch in reader {
         let batch = batch.ok()?;
         let rows = batch.num_rows();
@@ -41,22 +40,202 @@ pub(in crate::engine) fn try_count(
             continue;
         }
         source_rows += rows;
+        // Check all columns, even if the operation has found everything it needs.
         if source_rows > expected_rows
             || batch.columns().iter().any(|array| array.null_count() != 0)
         {
             return None;
         }
-        let keys = batch.column(key_index);
-        if !ordered_keys(keys, previous.as_ref(), key_type, &file.range) {
+        let keys = batch.column(key.index);
+        if !ordered_keys(keys, previous.as_ref(), key.ty, &file.range) {
             return None;
         }
         previous = Some(keys.clone());
-        matched_rows += match &query.filter {
-            Some(p) => (0..rows).filter(|&i| matches(p, &batch, i)).count(),
-            None => rows,
-        };
+        visit(batch);
     }
-    (source_rows == expected_rows).then_some((source_rows, payload, matched_rows as u64))
+    (source_rows == expected_rows).then_some((source_rows, payload))
+}
+
+pub(in crate::engine) fn try_count(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    bytes: Bytes,
+    query: &Query,
+) -> Option<(usize, usize, u64)> {
+    let mut matched_rows = 0;
+    let (source_rows, payload) = scan(table, file, bytes, |batch| {
+        matched_rows += match &query.filter {
+            Some(p) => (0..batch.num_rows())
+                .filter(|&i| matches(p, &batch, i))
+                .count(),
+            None => batch.num_rows(),
+        };
+    })?;
+    Some((source_rows, payload, matched_rows as u64))
+}
+
+pub(in crate::engine) fn try_get(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    bytes: Bytes,
+    key: &Key,
+) -> Option<(usize, usize, Option<Row>)> {
+    let key_column = Column::new(table, &table.key);
+    let mut found = None;
+    let (source_rows, payload) = scan(table, file, bytes, |batch| {
+        if found.is_some() {
+            return;
+        }
+        let keys = batch.column(key_column.index);
+        let index = match key {
+            Key::Int64(key) => array::<Int64Array>(keys).values().binary_search(key).ok(),
+            Key::Utf8(key) => {
+                let keys = array::<StringArray>(keys);
+                let key = key.as_str();
+                if (keys.value(0)..=keys.value(keys.len() - 1)).contains(&key) {
+                    (0..keys.len()).find(|&i| keys.value(i) == key)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(index) = index {
+            found = Some(BatchRow {
+                batch: Arc::new(batch),
+                index,
+            });
+        }
+    })?;
+    let row = found
+        .map(|row| row.materialize(table.schema.iter().enumerate()))
+        .transpose()
+        .ok()?;
+    Some((source_rows, payload, row))
+}
+
+pub(in crate::engine) fn try_collect(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    bytes: Bytes,
+    query: &Query,
+) -> Option<(usize, usize, Vec<Row>)> {
+    let limit = super::collect_candidate_limit(query);
+    let key = Column::new(table, &table.key);
+    let (order, desc) = query.order_by.as_ref().map_or((key, false), |order| {
+        (Column::new(table, &order.column), order.desc)
+    });
+    let compare = |a: &BatchRow, b: &BatchRow| {
+        let cmp = order.compare(a, b);
+        (if desc { cmp.reverse() } else { cmp }).then_with(|| key.compare(a, b))
+    };
+    let mut candidates = Vec::new();
+    let (source_rows, payload) = scan(table, file, bytes, |batch| {
+        if limit == 0 || (order == key && !desc && candidates.len() == limit) {
+            return;
+        }
+        let batch = Arc::new(batch);
+        let indices = 0..batch.num_rows();
+        let matched = |&i: &usize| query.filter.as_ref().is_none_or(|p| matches(p, &batch, i));
+        let candidate = |index| BatchRow {
+            batch: batch.clone(),
+            index,
+        };
+        if order != key {
+            candidates.extend(indices.filter(matched).map(candidate));
+        } else if desc {
+            candidates.extend(indices.rev().filter(matched).take(limit).map(candidate));
+        } else {
+            candidates.extend(
+                indices
+                    .filter(matched)
+                    .take(limit - candidates.len())
+                    .map(candidate),
+            );
+        }
+        // Keep only Arrow row references during selection. Prune in chunks
+        // so a large limit does not require partitioning at every batch.
+        if candidates.len() > 2 * limit {
+            candidates.select_nth_unstable_by(limit, compare);
+            candidates.truncate(limit);
+        }
+    })?;
+    if candidates.len() > limit {
+        candidates.select_nth_unstable_by(limit, compare);
+        candidates.truncate(limit);
+    }
+    if order != key || desc {
+        candidates.sort_unstable_by(compare);
+    }
+    let retained = super::retained_collect_table(table, query);
+    let columns: Vec<_> = table
+        .schema
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| retained.schema.contains_key(*name))
+        .collect();
+    let rows = candidates
+        .iter()
+        .map(|row| row.materialize(columns.iter().copied()))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some((source_rows, payload, rows))
+}
+
+struct BatchRow {
+    batch: Arc<RecordBatch>,
+    index: usize,
+}
+
+impl BatchRow {
+    fn materialize<'a>(
+        &self,
+        columns: impl Iterator<Item = (usize, (&'a String, &'a ColumnType))>,
+    ) -> Result<Row, crate::protocol::ProtocolError> {
+        columns
+            .map(|(i, (name, ty))| {
+                let value = snapshot::scalar(self.batch.column(i), *ty, self.index)?;
+                Ok((name.clone(), value))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Column {
+    index: usize,
+    ty: ColumnType,
+}
+
+impl Column {
+    fn new(table: &TableDescriptor, name: &str) -> Self {
+        let (index, (_, ty)) = table
+            .schema
+            .iter()
+            .enumerate()
+            .find(|(_, (column, _))| column.as_str() == name)
+            .expect("validated query and schema");
+        Self { index, ty: *ty }
+    }
+
+    fn compare(self, a: &BatchRow, b: &BatchRow) -> Ordering {
+        let lhs = a.batch.column(self.index);
+        let rhs = b.batch.column(self.index);
+        match self.ty {
+            ColumnType::Utf8 => array::<StringArray>(lhs)
+                .value(a.index)
+                .cmp(array::<StringArray>(rhs).value(b.index)),
+            ColumnType::Int64 => array::<Int64Array>(lhs)
+                .value(a.index)
+                .cmp(&array::<Int64Array>(rhs).value(b.index)),
+            ColumnType::Float64 => array::<Float64Array>(lhs)
+                .value(a.index)
+                .partial_cmp(&array::<Float64Array>(rhs).value(b.index))
+                .expect("finite floats"),
+            ColumnType::Bool => array::<BooleanArray>(lhs)
+                .value(a.index)
+                .cmp(&array::<BooleanArray>(rhs).value(b.index)),
+        }
+    }
 }
 
 fn array<T: 'static>(array: &ArrayRef) -> &T {
@@ -163,4 +342,5 @@ fn matches(predicate: &Predicate, batch: &RecordBatch, i: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+#[path = "parquet/tests.rs"]
+mod olap_oracles;

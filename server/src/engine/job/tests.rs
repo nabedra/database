@@ -181,7 +181,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
 }
 
 #[tokio::test]
-async fn captured_partition_accounting_and_deposit_identity() {
+async fn olap_oracles_captured_partition_accounting_and_deposit_identity() {
     use crate::{
         node::job::FileInput,
         protocol::{Key, Scalar},
@@ -270,6 +270,34 @@ async fn captured_partition_accounting_and_deposit_identity() {
                         source_payload_bytes,
                         matched_rows: 2,
                     } if source_payload_bytes == payload_bytes
+                ));
+                lease.dispose().await.unwrap();
+            }
+            Err(_) => assert_ne!(mode, "valid"),
+        }
+        let mut collect = j.clone();
+        collect.task = Task::Collect {
+            file: input.clone(),
+            query: serde_json::from_str(
+                r#"{"select":["v"],"filter":{"op":"gt","column":"id","value":1},
+                    "group_by":null,"aggregates":null,"order_by":{"column":"id","desc":true},"limit":1}"#,
+            )
+            .unwrap(),
+        };
+        match f.run(collect).await {
+            Ok((r, mut lease)) => {
+                assert_eq!(mode, "valid");
+                assert!(matches!(
+                    r.result,
+                    JobResult::Collect {
+                        source_rows: 3,
+                        source_payload_bytes,
+                        matched_rows: 1,
+                    } if source_payload_bytes == payload_bytes
+                ));
+                assert!(matches!(
+                    lease.command(Command::TakeRows).await.unwrap(),
+                    Reply::Rows(found) if found == rows[2..]
                 ));
                 lease.dispose().await.unwrap();
             }

@@ -196,23 +196,69 @@ fn decode_file(
     })
 }
 
+pub(super) fn get_downloaded(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Vec<u8>,
+    key: &Key,
+) -> Result<(usize, usize, Option<Row>), ProtocolError> {
+    read_downloaded(
+        table,
+        file,
+        bytes,
+        |file, bytes| query::parquet::try_get(table, file, bytes, key),
+        |rows| rows.into_iter().find(|row| row_key(table, row) == *key),
+    )
+}
+
+pub(super) fn collect_downloaded(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Vec<u8>,
+    query: &Query,
+) -> Result<(usize, usize, Vec<Row>), ProtocolError> {
+    read_downloaded(
+        table,
+        file,
+        bytes,
+        |file, bytes| query::parquet::try_collect(table, file, bytes, query),
+        |rows| query::local_collect(table, query, rows),
+    )
+}
+
 pub(super) fn count_downloaded(
     table: &TableDescriptor,
     file: &ReadFile,
     bytes: Vec<u8>,
     query: &Query,
 ) -> Result<(usize, usize, u64), ProtocolError> {
+    read_downloaded(
+        table,
+        file,
+        bytes,
+        |file, bytes| query::parquet::try_count(table, file, bytes, query),
+        |rows| query::local_count(query, &rows),
+    )
+}
+
+fn read_downloaded<T>(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Vec<u8>,
+    scan: impl FnOnce(&PartitionFile, Bytes) -> Option<(usize, usize, T)>,
+    evaluate: impl FnOnce(Vec<Row>) -> T,
+) -> Result<(usize, usize, T), ProtocolError> {
     let bytes = Bytes::from(bytes);
     if let ReadFile::Partition(partition) = file
-        && let Some(count) = query::parquet::try_count(table, partition, bytes.clone(), query)
+        && let Some(result) = scan(partition, bytes.clone())
     {
-        return Ok(count);
+        return Ok(result);
     }
     let loaded = decode_file(table, file, bytes)?;
     Ok((
         loaded.rows.len(),
         loaded.payload_bytes,
-        query::local_count(query, &loaded.rows),
+        evaluate(loaded.rows),
     ))
 }
 

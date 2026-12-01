@@ -45,33 +45,30 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 }
             }
         };
-        let worker_table = table.clone();
-        let mut results = partition::map_prepared(
+        let mut result = None;
+        partition::for_each_downloaded(
             self.worker_pool(),
             self.storage(),
             table,
             selected,
             |file| Some(file.clone()),
             PartitionTask::Read,
-            move |_, loaded| {
-                let row = loaded
-                    .rows
-                    .into_iter()
-                    .find(|row| partition::row_key(&worker_table, row) == payload.key);
+            move |_, table, file, bytes| {
+                let file = file.expect("get always selects a file");
+                let (_, _, row) = partition::get_downloaded(table, file, bytes, &payload.key)?;
                 let retained = row.as_ref().map_or(0, |row| {
-                    crate::snapshot::memory_shape(
-                        &worker_table,
-                        1,
-                        crate::snapshot::row_payload(row),
-                        0,
-                    )
-                    .unwrap_or(u64::MAX)
+                    crate::snapshot::memory_shape(table, 1, crate::snapshot::row_payload(row), 0)
+                        .unwrap_or(u64::MAX)
                 });
                 Ok((row, retained))
             },
+            |_, part| {
+                result = Some(part);
+                Ok(())
+            },
         )
         .await?;
-        Ok(results.pop().and_then(|buffered| buffered.value))
+        Ok(result.and_then(|buffered| buffered.value))
     }
 
     pub async fn collect(&self, payload: QueryPayload) -> Result<Vec<Row>, ProtocolError> {
@@ -82,7 +79,6 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 "use collect_aggregates for aggregate rows",
             ));
         }
-        let worker_table = table.clone();
         let worker_query = payload.query.clone();
         let pool = self.worker_pool();
         let budget = pool.resources().task_memory_limit_bytes;
@@ -91,18 +87,18 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let mut sources = Vec::new();
         let mut charges = Vec::new();
         let mut rows = Vec::new();
-        partition::for_each_prepared(
+        partition::for_each_downloaded(
             pool,
             self.storage(),
             table.clone(),
             partition::files(&entry),
             |file| Some(file.clone()),
             PartitionTask::Read,
-            move |_, loaded| {
-                let count = loaded.rows.len();
-                let payload = loaded.payload_bytes;
-                let rows = query::local_collect(&worker_table, &worker_query, loaded.rows);
-                let output_table = query::retained_collect_table(&worker_table, &worker_query);
+            move |_, table, file, bytes| {
+                let file = file.expect("collect always selects a file");
+                let (count, payload, rows) =
+                    partition::collect_downloaded(table, file, bytes, &worker_query)?;
+                let output_table = query::retained_collect_table(table, &worker_query);
                 let retained = snapshot_retained(&output_table, &rows)?;
                 Ok(((count, payload, rows), retained))
             },

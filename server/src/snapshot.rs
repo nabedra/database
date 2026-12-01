@@ -386,7 +386,7 @@ fn validated_reader(
     Ok((builder, count, payload))
 }
 
-fn scalar(arr: &ArrayRef, ty: ColumnType, i: usize) -> Result<Scalar, ProtocolError> {
+pub(crate) fn scalar(arr: &ArrayRef, ty: ColumnType, i: usize) -> Result<Scalar, ProtocolError> {
     Ok(match ty {
         ColumnType::Utf8 => {
             let value = arr
