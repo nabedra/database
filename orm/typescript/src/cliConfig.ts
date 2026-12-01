@@ -305,7 +305,8 @@ export function example(mode: string, storage: JsonObject, authFile: string, thr
   }
 }
 
+/** The 0.3.0 standalone server defaults: 3 GiB per worker, 1 GiB per task. */
 export function defaultResources(threads: number): JsonObject {
-  return { max_threads: threads, memory_limit_bytes: 8 * 2 ** 30, task_memory_limit_bytes: 512 * 2 ** 20,
+  return { max_threads: threads, memory_limit_bytes: 3 * 2 ** 30, task_memory_limit_bytes: 2 ** 30,
     control_memory_reserve_bytes: 256 * 2 ** 20 }
 }

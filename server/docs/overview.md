@@ -43,6 +43,9 @@ nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
 nabedra database serve --config nabedra-database.json
 ```
 
+`init` sets each worker to four threads, a 3 GiB memory budget and a 1 GiB
+task ceiling, so use a host with at least 4 GiB of RAM.
+
 Keep the config and protected auth file. Set `NABEDRA_TOKEN` to the auth
 file's `data_token` in a second terminal. Check readiness and list the
 database's tables.

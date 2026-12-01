@@ -32,7 +32,10 @@ test("CLI preserves grouped commands, version output and protected init", async 
     "--region", "us-east-1", "--non-interactive", "--threads-per-worker", "3"]
   const { config, auth_file: auth } = JSON.parse((await launch(...args)).stdout)
   const configBytes = await readFile(config)
-  assert.equal(JSON.parse(configBytes).worker.resources.max_threads, 3)
+  // The 0.3.0 server defaults, which fit a 4 GiB host and a 64 MiB table; threads override.
+  assert.deepEqual(JSON.parse(configBytes).worker.resources, { max_threads: 3, memory_limit_bytes: 3 * 2 ** 30,
+    task_memory_limit_bytes: 2 ** 30, control_memory_reserve_bytes: 256 * 2 ** 20 })
+  assert.equal(JSON.parse(configBytes).worker.partition_slots, 3)
   assert.notEqual(JSON.parse(configBytes).auth_file, "")
   const credentials = Object.values(JSON.parse(await readFile(auth)))
   assert.equal(new Set(credentials).size, 3)

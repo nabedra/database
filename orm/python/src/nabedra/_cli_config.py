@@ -294,11 +294,16 @@ def protected_write(path, value):
         stream.write(data)
 
 
+def default_resources(threads=4):
+    """The 0.3.0 standalone server defaults: 3 GiB per worker, 1 GiB per task."""
+    return dict(max_threads=threads, memory_limit_bytes=3 << 30, task_memory_limit_bytes=1 << 30,
+                control_memory_reserve_bytes=256 << 20)
+
+
 def example(mode, storage, auth_file, threads=4, bind='127.0.0.1:8000'):
     return dict(version=2, mode=mode, cluster_id=str(uuid4()), bind=bind,
                 advertise_url='http://' + bind, api_urls=['http://' + bind],
                 storage=storage, auth_file=str(auth_file), tls=None,
                 worker=dict(listen='127.0.0.1:0', operation_slots=4, partition_slots=threads,
                             queue_size=64, partition_size='64 MiB',
-                            resources=dict(max_threads=threads, memory_limit_bytes=8 << 30,
-                                           task_memory_limit_bytes=512 << 20, control_memory_reserve_bytes=256 << 20)))
+                            resources=default_resources(threads)))

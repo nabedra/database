@@ -36,8 +36,10 @@ your own token, use `init --data-token-file`. Supervised data tokens must have
 `serve` starts the API and owns its local worker processes in the foreground.
 `--local-workers` counts processes, default 1. Set the thread count per worker
 with `init --threads-per-worker` and keep the same worker template settings
-when you reopen the database. Local worker processes share one host failure
-domain. `nabedra.serve.launched` reports that the API listener and local
+when you reopen the database. `init` writes the standalone server's defaults:
+four threads, a 3 GiB worker memory budget, a 1 GiB task ceiling and a 256 MiB
+control reserve. Each local worker needs a host with at least 4 GiB of RAM.
+Local worker processes share one host failure domain. `nabedra.serve.launched` reports that the API listener and local
 processes launched. Check `/health/ready` for readiness and cluster status for
 enrollment.
 

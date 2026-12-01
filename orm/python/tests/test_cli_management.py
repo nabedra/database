@@ -33,6 +33,11 @@ class ManagementTests(unittest.TestCase):
         status, out, err = self.init()
         self.assertEqual((status, err), (0, ''))
         config = load(self.config)
+        # The 0.3.0 server defaults, which fit a 4 GiB host and a 64 MiB table.
+        self.assertEqual(config['worker']['resources'], dict(
+            max_threads=4, memory_limit_bytes=3 << 30, task_memory_limit_bytes=1 << 30,
+            control_memory_reserve_bytes=256 << 20))
+        self.assertEqual(config['worker']['partition_slots'], 4)
         self.assertEqual((config['version'], config['mode']), (2, 'serverless'))
         auth = Path(config['auth_file'])
         self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
