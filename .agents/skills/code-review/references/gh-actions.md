@@ -149,7 +149,7 @@ time, which can differ from `sha`. Trust the `Tested revision` line in the run s
 
 ## Wait without blocking
 
-Follow [Keep CI waits out of Opus and Astra](../../nabedra-change/SKILL.md#keep-ci-waits-out-of-opus-and-astra)
+Follow [CI wait handoff](../../nabedra-change/SKILL.md#ci-wait-handoff)
 for model choice and the handoff back to the decision-maker.
 
 Start the watch as a background command and keep working on something else. When it exits, read the
