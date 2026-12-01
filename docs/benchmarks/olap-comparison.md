@@ -1,33 +1,76 @@
 # OLAP dashboard benchmark
 
-## Errors on main
+## Release results
 
-Nabedra ran on `01ad18826a23777b3e7fbb3180b0a3f06c858c65` with its matching Python ORM. The 10k and 50k windows recorded 3,060 OverloadedError, 3 TransportError. The table covers the Group A windows at every tested budget and separates setup, ingestion and query outcomes. `OverloadedError` maps to HTTP 429 on this server revision.
+Nabedra ran on release SHA `2032319d5f172e32b41280b2c85e2b989b638487` using its own Python ORM, a locked default-feature release build, and standalone `nabedra-db serve` against local RustFS. The runner used the same eight-worker concurrency budget and the stock resource and receipt settings.
 
-| Rows | Task budget | Clients | Started | Correct in window | Failed attempts | Late correct | Error class and count |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 10,000 | 512 MiB | 1 | 949 | 948 | 0 | 1 | — |
-| 10,000 | 512 MiB | 8 | 6561 | 5599 | 954 | 8 | 954 OverloadedError: request replica capacity exhausted |
-| 10,000 | 512 MiB | 32 | 7575 | 5655 | 1888 | 32 | 1,888 OverloadedError: request replica capacity exhausted |
-| 50,000 | 512 MiB | 1 | 393 | 392 | 0 | 1 | — |
-| 50,000 | 512 MiB | 8 | 1104 | 1095 | 1 | 8 | 1 OverloadedError: request replica capacity exhausted |
-| 50,000 | 512 MiB | 32 | 1385 | 1133 | 220 | 32 | 217 OverloadedError: request replica capacity exhausted, 3 TransportError: Response lost during HTTP I/O |
-| 100,000 | 512 MiB | — | — | — | — | — | RuntimeError: ingest stopped after 70,000 acknowledged rows: LimitExceededError: snapshot limit exceeded |
-| 100,000 | 1 GiB | 1 | 160 | 159 | 0 | 1 | — |
-| 100,000 | 1 GiB | 8 | 226 | 207 | 13 | 6 | 13 OverloadedError: worker memory is temporarily unavailable |
-| 100,000 | 1 GiB | 32 | 420 | 341 | 48 | 31 | 36 OverloadedError: request replica capacity exhausted, 12 OverloadedError: worker memory is temporarily unavailable |
+The host used an AMD Ryzen 9 8945HS w/ Radeon 780M Graphics, 8 cores / 16 threads, eight pinned logical CPUs, 23.5 GiB WSL2 RAM, ext4 on a WSL2 virtual disk.
 
-The measured Nabedra windows recorded zero expired or unavailable receipts.
+Versions were Nabedra and its Python ORM 0.3.0 (`2032319d5f17`), RustFS 1.0.7, Python 3.14.4, PySpark 4.1.3 / OpenJDK 17.0.21.1+2-1-26.04.1-Ubuntu, DuckDB 2.0.1, ClickHouse 26.8.51.4, Polars 2.2.0.
 
-The stock 100,000-row run stopped during ingest with `RuntimeError: ingest stopped after 70,000 acknowledged rows: LimitExceededError: snapshot limit exceeded`. A separate standalone 1 GiB run keeps the stock failure visible. The `rel-fix-100k` work was in progress during this measurement.
+Stock 100k ingestion succeeded in 8.56 s.
 
-At 10,000 rows and 32 clients in the aggregate-inclusive run, all 2,039 grouped aggregate attempts and all 2,033 projection attempts returned replica-capacity HTTP 429s. The other three query types accounted for all 6,097 correct in-window completions.
+At 100,000 rows, latency is sequential warm p50 / p95 in milliseconds. The last column gives correct completions per second in the 32-client Group A window.
 
-This benchmark measures end-to-end dashboard query latency and concurrent query throughput on one machine. It compares Nabedra OLAP with PySpark, DuckDB, ClickHouse and Polars across local storage and a local S3-compatible object store.
+| System | Point lookup | Filter + count | Filter + top N | Filter + projection | Grouped aggregates | 32 clients, correct queries/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| Nabedra OLAP | 119.41 / 136.74 | 125.15 / 141.10 | 127.48 / 148.06 | 136.84 / 160.89 | 125.22 / 150.41 | 8.03 (3 failed) |
+| PySpark local | 41.45 / 51.40 | 43.53 / 50.77 | 41.44 / 48.36 | 38.14 / 52.41 | 74.41 / 89.52 | 74.70 |
+| PySpark S3 | 65.59 / 70.46 | 81.64 / 88.61 | 84.81 / 97.35 | 79.38 / 86.06 | 95.47 / 111.65 | 68.53 |
+| DuckDB local | 4.25 / 6.43 | 3.21 / 4.24 | 7.75 / 11.06 | 4.78 / 7.82 | 5.58 / 7.95 | 763.62 |
+| DuckDB S3 | 6.94 / 8.91 | 4.29 / 4.94 | 7.43 / 9.21 | 5.54 / 6.80 | 6.04 / 7.41 | 654.62 |
+| ClickHouse MergeTree | 5.64 / 7.66 | 6.51 / 7.48 | 4.75 / 6.13 | 9.01 / 10.78 | 11.17 / 13.39 | 649.83 |
+| ClickHouse S3 | 20.56 / 26.95 | 23.85 / 26.04 | 32.88 / 36.78 | 27.05 / 29.84 | 26.41 / 30.86 | 200.22 |
+| Polars local | 2.33 / 3.77 | 2.52 / 3.58 | 5.12 / 6.02 | 3.13 / 4.18 | 3.72 / 4.49 | 1,637.58 |
+
+At 100,000 rows and 32 clients, stock Nabedra Group A request latency was 3,971.13 ms p50 and 4,187.82 ms p95 among correct in-window completions.
+
+The Nabedra Group A pass recorded 9 timed windows in 10.0 minutes after setup began at `2026-12-01T05:11:44+01:00`. The locked release build took 2m 49s. The alternative results reuse 84 windows from the earlier session on the same host. Shared-size fixture hashes and workload settings match.
+
+| Rows | Nabedra | Alternatives |
+| --- | --- | --- |
+| 1,000,000 | not supported at this size | measured |
+| 10,000,000 | not supported at this size | not run |
+
+[Release tables](results/2026-12-01-2032319d5f17/report.md) · [Release JSON](results/2026-12-01-2032319d5f17/results.json) · [Release raw samples](results/2026-12-01-2032319d5f17/latencies.jsonl.gz)
+
+[Alternative tables](results/2026-11-30-cdfc6763344f/report.md) · [Alternative JSON](results/2026-11-30-cdfc6763344f/results.json)
+
+![Warm query median and p95 latency by system and row count](results/2026-12-01-2032319d5f17/comparison/latency.png)
+
+![Correct Group A queries per second by client count and row count](results/2026-12-01-2032319d5f17/comparison/throughput.png)
+
+### Aggregate-inclusive concurrency
+
+The separate `--mix a+b` run recorded 9 timed windows in 9.9 minutes after build. Its five-query mix includes grouped aggregates. The comparison chart uses Group A, the mix shared with the alternatives.
+
+At 10,000 rows and 32 clients, grouped aggregates completed 201 correct in-window requests and projection completed 204. Failed attempts for those query types were 0 and 0, respectively.
+
+[Aggregate-inclusive tables](results/2026-12-01-2032319d5f17/aggregate-mix/report.md) · [Aggregate-inclusive JSON](results/2026-12-01-2032319d5f17/aggregate-mix/results.json) · [Aggregate-inclusive raw samples](results/2026-12-01-2032319d5f17/aggregate-mix/latencies.jsonl.gz)
+
+### Release ingestion and throughput
+
+Throughput is correct completions per second. Parentheses give failed attempts in the same window.
+
+| Mix | Rows | Ingest | 1 client (q/s) | 8 clients (q/s) | 32 clients (q/s) |
+| --- | --- | --- | --- | --- | --- |
+| A | 10,000 | 0.69 s | 15.90 | 16.75 | 17.00 |
+| A | 50,000 | 4.09 s | 5.98 | 6.12 | 6.10 |
+| A | 100,000 | 8.56 s | 7.85 | 8.12 | 8.03 (3 failed) |
+| A+B | 10,000 | 0.66 s | 16.27 | 16.90 | 16.80 |
+| A+B | 50,000 | 4.03 s | 5.95 | 6.02 | 6.15 |
+| A+B | 100,000 | 8.49 s | 7.97 | 8.07 | 8.03 (3 failed) |
+
+### Nabedra errors
+
+| Mix | Rows | Phase | Count | Class and message |
+| --- | --- | --- | --- | --- |
+| A | 100,000 | 32 clients | 3 | LimitExceededError: worker resource limit exceeded |
+| A+B | 100,000 | 32 clients | 3 | LimitExceededError: worker resource limit exceeded |
 
 ## Performance review
 
-The comparison uses a seeded events fact table with a unique event key, epoch-second timestamp, customer ID, country, device, status, amount, quantity and additional strings. At 10,000, 50,000 and 100,000 rows, every engine receives the same logical data. The 1 million and 10 million row tiers are for the alternatives. This first-pass report includes 1 million rows. The 10 million-row tier is marked not run because it was stopped to prioritize the integrated Nabedra build. Nabedra supports up to 100,000 rows and 64 MiB per table and 10,000 rows per collect. The scale tables show “not supported at this size” for Nabedra. The harness runs a separate 100,000-row Nabedra profile with a 1 GiB worker task budget when stock ingestion fails.
+The comparison uses a seeded events fact table with a unique event key, epoch-second timestamp, customer ID, country, device, status, amount, quantity and additional strings. At 10,000, 50,000 and 100,000 rows, every engine receives the same logical data. The 1 million and 10 million row tiers are for the alternatives. This release comparison includes 1 million rows. The 10 million-row tier is marked not run because it was stopped to prioritize the release Nabedra build. Nabedra supports up to 100,000 rows and 64 MiB per table and 10,000 rows per collect. The scale tables show “not supported at this size” for Nabedra. The release pass uses the stock 512 MiB task budget.
 
 The generator uses seed `20261130` and sequential IDs. It writes Snappy-compressed Parquet in files of up to 250,000 rows with row groups of up to 25,000 rows. The dataset manifest records the size and SHA-256 of each file. All fixture columns are non-nullable. The alternatives that scan Parquet read identical bytes for a given size. Native tables ingest the same rows.
 
@@ -50,7 +93,7 @@ The generator uses seed `20261130` and sequential IDs. It writes Snappy-compress
 | A | Filter and projection | ID, customer ID, device and amount for exactly 1,000 events with projection bucket zero |
 | B | Grouped aggregates | For paid events grouped by country and device, row count, sum and average of amount, and minimum and maximum of quantity |
 
-The point lookup draws from 1,024 keys selected without replacement from the whole dataset. In the Group A concurrency mix, the fixed cycling scheme can visit up to 256 of these keys for one client and up to 512 across eight or 32 clients. Projection uses an ID modulus that preserves 1,000 returned rows at every size. Its selectivity falls as the source grows. The run report records the number of rows matched by each dataset's count and projection predicates. The sequential sweep runs both groups on the alternatives and on the integrated Nabedra build.
+The point lookup draws from 1,024 keys selected without replacement from the whole dataset. In the Group A concurrency mix, the fixed cycling scheme can visit up to 256 of these keys for one client and up to 512 across eight or 32 clients. Projection uses an ID modulus that preserves 1,000 returned rows at every size. Its selectivity falls as the source grows. The run report records the number of rows matched by each dataset's count and projection predicates. The sequential sweep runs both groups on the alternatives and on the release Nabedra build.
 
 Timing covers client work through Python result materialization. A common oracle computes expected results from the fixture, using integer cents to derive grouped sums and means. It verifies each returned result outside its latency timer. The run report records the first execution, median and p95 of 12 warm executions per query, and the individual timings. Group A runs in the same seeded query order on every path. Group B runs after Group A, when the process and filesystem may already be warm. Spark starts its JVM and registers an uncached Parquet view with the fixture schema before the timed queries. Spark source registration time appears separately in the run report. The comparison checks sealed-snapshot query correctness and measures latency and goodput without a universal performance target. [Nabedra OLAP guarantees](../testing/guarantees/olap.md)
 
@@ -66,6 +109,7 @@ Use x86-64 Linux or WSL2 with Docker host networking, OpenJDK 17, Python 3.14 wi
 python3 scripts/benchmark_olap_compare.py \
   --nabedra-source /path/to/nabedra-release-checkout \
   --work-dir /path/to/local/scratch \
+  --engines nabedra spark-local spark-s3 duckdb-local duckdb-s3 clickhouse-mergetree clickhouse-s3 polars-local \
   --sizes 10000 50000 100000 1000000
 ```
 
@@ -77,11 +121,11 @@ To refresh only the launch candidate's Nabedra measurements with its own Python 
 python3 scripts/benchmark_olap_compare.py \
   --nabedra-source /path/to/nabedra-release-checkout \
   --work-dir /path/to/local/scratch \
-  --engines nabedra nabedra-1gib \
+  --engines nabedra \
   --sizes 10000 50000 100000
 ```
 
-The Nabedra-only run has up to nine minutes of configured concurrency windows. When both Nabedra profiles are selected, the 1 GiB profile runs only if stock ingestion fails at 100,000 rows. The 512 MiB and 1 GiB task budgets both use a 64 MiB partition target and an 8 GiB worker accounting budget. The worker count follows the common CPU budget. The runner sets up its Python virtual environment and pinned dependencies and builds a release binary with default Cargo features. It records source revisions, artifact digests, software versions, fixture checksums and machine details.
+The Nabedra-only run has up to nine minutes of configured concurrency windows. The stock profile uses a 64 MiB partition target, a 512 MiB task budget and an 8 GiB worker accounting budget. Add `--mix a+b --output /path/to/new-results` to reproduce the five-query concurrency session. The worker count follows the common CPU budget. The runner sets up its Python virtual environment and pinned dependencies and builds a release binary with default Cargo features. It records source revisions, artifact digests, software versions, fixture checksums and machine details.
 
 To reuse a release binary or ORM checkout, add `--nabedra-binary /path/to/nabedra-db` and `--orm-path /path/to/orm/python`. Keep `--nabedra-source` pointed to the binary's source checkout. The binary must include standalone custom S3 endpoint support from `c2dd9d7a` or its integrated equivalent. For comparable loopback client timings, run without an HTTP proxy. The ORM can change its HTTP transport when a proxy is configured. Reports default to `docs/benchmarks/results/<Madrid-date>-<12-digit-sha>/`. Pass `--output` to set a fresh directory for a repeat. A completed matrix with failed cells writes evidence and returns a nonzero exit status.
 
@@ -102,66 +146,8 @@ python scripts/plot_olap_compare.py path/to/results.json
 - Ingest paths have different acknowledgement semantics. The experiment measures load-to-queryable wall time. Crash durability, multi-writer behavior and replication are outside this workload.
 - The concurrency test uses closed-loop clients and no think time. Queueing inside each engine counts toward latency, and the offered rate falls when responses slow. Validation is outside the latency timer and still consumes client time before the next request. Python validation and result conversion can limit measured throughput for fast paths. These results characterize this query mix at the chosen client counts only.
 - Request deadlines and cancellation differ between network clients and embedded or local JVM readers. Inspect error, drain and sample counts alongside latency and throughput. The latency percentiles summarize correct in-window queries. The 60-second window ends submissions. Waiting for in-flight queries can extend total runtime.
-- The retained alternative runs and the integrated Nabedra runs happened in separate sessions on the same host. Both use the same deterministic fixture and CPU affinity. A short run at each load point and a single first execution are sensitive to background work and cache state. Treat a single pass as an observation for its exact source revisions, machine and configuration.
+- The retained alternative runs and the release Nabedra runs happened in separate sessions on the same host. Both use the same deterministic fixture and CPU affinity. A short run at each load point and a single first execution are sensitive to background work and cache state. Treat a single pass as an observation for its exact source revisions, machine and configuration.
 
-## First-pass measurements
+## Historical Nabedra run
 
-The alternative dataset covers 10,000, 50,000, 100,000 and 1 million rows. All seven alternative paths completed 84 timed concurrency windows. Nabedra is unsupported at 1 million rows. The 10 million-row tier is marked not run in this comparison. The alternative measurements and the integrated Nabedra measurements ran in separate sessions. Shared-size Parquet fixture hashes and workload settings match.
-
-| Rows | Nabedra | Alternatives |
-| --- | --- | --- |
-| 1,000,000 | not supported at this size | measured |
-| 10,000,000 | not supported at this size | not run |
-
-[Alternative tables, hardware and versions](results/2026-11-30-cdfc6763344f/report.md) · [Alternative result JSON](results/2026-11-30-cdfc6763344f/results.json) · [Alternative raw samples](results/2026-11-30-cdfc6763344f/latencies.jsonl.gz)
-
-The stock Nabedra session started `2026-12-01T00:50:42+01:00` and finished `2026-12-01T01:06:47+01:00` after 16.1 minutes, including shared-load waits and excluding the release build. Building `01ad1882` took 3 minutes 18 seconds on this host.
-
-[Nabedra tables, hardware and versions](results/2026-12-01-01ad18826a23/report.md) · [Nabedra result JSON](results/2026-12-01-01ad18826a23/results.json) · [Nabedra raw samples](results/2026-12-01-01ad18826a23/latencies.jsonl.gz) · [1 GiB supplemental tables](results/2026-12-01-01ad18826a23/nabedra-1gib/report.md) · [1 GiB supplemental JSON](results/2026-12-01-01ad18826a23/nabedra-1gib/results.json)
-
-The separate 100k 1 GiB Group A session took 8.5 minutes after the build. The earlier sweep reached the end of the 1 million-row tier after 3 hours 42 minutes on this shared host, including the original Nabedra trials and time waiting for the load gate.
-
-### Aggregate-inclusive concurrency
-
-The separate `--mix a+b` Nabedra run recorded 9 timed windows in 16.1 minutes after build. The 10k and 50k windows recorded 6,311 OverloadedError. Its five-query mix includes the grouped aggregate. The report gives each window and error class separately.
-
-[Aggregate-inclusive tables](results/2026-12-01-01ad18826a23/aggregate-mix/report.md) · [Aggregate-inclusive JSON](results/2026-12-01-01ad18826a23/aggregate-mix/results.json) · [Aggregate-inclusive raw samples](results/2026-12-01-01ad18826a23/aggregate-mix/latencies.jsonl.gz)
-
-### Hardware and versions
-
-AMD Ryzen 9 8945HS w/ Radeon 780M Graphics, 8 cores and 16 logical CPUs. All runs used affinity `[0, 2, 4, 6, 8, 10, 12, 14]`. The guest had 23.5 GiB RAM and an ext4 scratch filesystem on the WSL2 virtual disk. OS `Ubuntu 26.04.1 LTS`, kernel `6.18.58.1-microsoft-standard-WSL2`.
-
-| Component | Version |
-| --- | --- |
-| Nabedra | nabedra-db 0.3.0 olap |
-| Python ORM | 0.3.0 |
-| Rust compiler | rustc 1.94.1 (e408947bf 2026-03-25) |
-| Python | 3.14.4 |
-| RustFS | 1.0.7 |
-| ClickHouse | 26.8.51.4 |
-| DuckDB | 2.0.1 |
-| PySpark | 4.1.3 |
-| OpenJDK | 17.0.21.1+2-1-26.04.1-Ubuntu |
-| Polars | 2.2.0 |
-
-Full dependency versions, image digests, binary hash, ORM hash, fixture manifests, load samples and device details are in the individual reports and JSON files.
-
-### 100,000-row query latency
-
-Cells give warm median and p95 in milliseconds. The source reports give first execution and all warm runs for both query groups at every applicable size.
-
-| Path | Point lookup | Filter + count | Filter + top N | Filter + projection | Grouped aggregates |
-| --- | --- | --- | --- | --- | --- |
-| Nabedra OLAP | ingest failed | ingest failed | ingest failed | ingest failed | ingest failed |
-| Nabedra OLAP (1 GiB task) | 274.724 / 391.031 | 296.869 / 432.358 | 348.532 / 451.490 | 287.325 / 442.330 | 285.332 / 618.675 |
-| PySpark local | 41.453 / 51.404 | 43.530 / 50.767 | 41.442 / 48.356 | 38.135 / 52.407 | 74.409 / 89.517 |
-| PySpark S3 | 65.586 / 70.461 | 81.640 / 88.608 | 84.809 / 97.349 | 79.377 / 86.059 | 95.472 / 111.645 |
-| DuckDB local | 4.251 / 6.427 | 3.214 / 4.243 | 7.751 / 11.055 | 4.782 / 7.822 | 5.582 / 7.950 |
-| DuckDB S3 | 6.945 / 8.911 | 4.288 / 4.938 | 7.430 / 9.207 | 5.537 / 6.799 | 6.038 / 7.413 |
-| ClickHouse MergeTree | 5.642 / 7.662 | 6.513 / 7.477 | 4.752 / 6.129 | 9.008 / 10.781 | 11.174 / 13.388 |
-| ClickHouse S3 | 20.562 / 26.946 | 23.851 / 26.042 | 32.878 / 36.783 | 27.050 / 29.841 | 26.408 / 30.855 |
-| Polars local | 2.332 / 3.768 | 2.519 / 3.579 | 5.116 / 6.015 | 3.127 / 4.181 | 3.722 / 4.488 |
-
-![Warm query median and p95 latency by system and row count](results/2026-12-01-01ad18826a23/comparison/latency.png)
-
-![Correct queries per second by client count and row count](results/2026-12-01-01ad18826a23/comparison/throughput.png)
+The earlier `01ad1882` measurements remain available as pre-release evidence. [Historical tables](results/2026-12-01-01ad18826a23/report.md)
