@@ -41,16 +41,19 @@ use uuid::Uuid;
 
 #[cfg(feature = "s3")]
 impl Engine<crate::storage::S3Store> {
-    /// Reserve cache memory during standalone startup for the process's bound
-    /// S3 client. Request-scoped credential snapshots are always ineligible.
-    pub fn enable_standalone_partition_cache(
-        &mut self,
+    /// Compose standalone serving with the cache budget for the bound S3
+    /// client. Request-scoped credential snapshots are always ineligible.
+    pub fn standalone(
+        storage: Storage<crate::storage::S3Store>,
+        worker_pool: WorkerPool,
+        partition_size: PartitionSize,
         execution: &crate::config::ExecutionConfig,
-    ) -> Result<u64, ProtocolError> {
-        if !self.storage().backend().is_worker_owned() {
-            return Ok(0);
+    ) -> Result<Self, ProtocolError> {
+        let mut engine = Self::new(storage, worker_pool, partition_size);
+        if engine.storage().backend().is_worker_owned() {
+            engine.install_standalone_partition_cache(execution)?;
         }
-        self.install_standalone_partition_cache(execution)
+        Ok(engine)
     }
 }
 
@@ -119,19 +122,18 @@ impl<B: ObjectStore> Engine<B> {
         &mut self,
         execution: &crate::config::ExecutionConfig,
     ) -> Result<u64, ProtocolError> {
-        if let Some(cache) = &self.partition_cache {
-            return Ok(match cache {
-                CacheScope::Standalone(cache) => cache.reserved_bytes(),
-                CacheScope::CapturedRead(_) => 0,
-            });
-        }
         let resources = self.worker_pool.resources();
         let budget = crate::config::StandaloneQueueBudget::new(execution, resources)?;
-        let bytes = PartitionCache::envelope(resources.memory_limit_bytes, budget.startup_headroom);
+        let bytes = PartitionCache::envelope(
+            resources.memory_limit_bytes,
+            budget.cache_headroom(resources),
+        );
         if bytes == 0 {
             return Ok(0);
         }
-        let charge = self.worker_pool.scheduler().charge_memory(0, bytes)?;
+        let Ok(charge) = self.worker_pool.scheduler().charge_memory(0, bytes) else {
+            return Ok(0);
+        };
         let Some(cache) = PartitionCache::new(self.storage().namespace(), charge) else {
             return Ok(0);
         };

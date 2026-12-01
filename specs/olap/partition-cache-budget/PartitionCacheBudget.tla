@@ -2,8 +2,8 @@
 EXTENDS Integers
 
 CONSTANT Mutant
-VARIABLES total, enabled, reserve, entries, jobs, pressure
-vars == <<total, enabled, reserve, entries, jobs, pressure>>
+VARIABLES total, reserve, entries, jobs, pressure, firstStageFits
+vars == <<total, reserve, entries, jobs, pressure, firstStageFits>>
 
 (* Standalone serve defaults and LocalQueue::new, in KiB for TLC integers. *)
 MiB == 1024
@@ -15,12 +15,20 @@ Body == 8 * MiB
 Payload == 64 * MiB
 Catalog == MiB
 ExecutionStage == 2 * Payload + 4 * Catalog + 3 * Body
-NonChildHeadroom == 2 * Queue + 68 * 64 + 3 * Body + Payload
+PendingActors == 2 * Queue + 68 * 64
+Ingress == 3 * Body + Payload
+NonChildHeadroom == PendingActors + Ingress
 StartupFloor == Control + Queue + Results + NonChildHeadroom + TaskLimit + ExecutionStage
 FixedBookkeeping == 64
-Totals == {3072 * MiB, StartupFloor, StartupFloor + 1, StartupFloor + 8 * MiB}
+PerRead == TaskLimit + ExecutionStage
+MaxThreads == 4
+Totals == {3072 * MiB, StartupFloor, StartupFloor + 1, StartupFloor + 8 * MiB,
+           StartupFloor + PerRead, StartupFloor + PerRead + 8 * MiB,
+           StartupFloor + MaxThreads * PerRead}
 Ceiling == 16 * MiB
 Min(values) == CHOOSE x \in values : \A y \in values : x <= y
+ReadSlots(headroom) == Min({MaxThreads, 1 + headroom \div PerRead})
+SlotHeadroom(headroom) == headroom - (ReadSlots(headroom) - 1) * PerRead
 
 Reads == 1..2
 Allocations == 1..3
@@ -48,19 +56,26 @@ Borrowers(a) == {r \in Reads : jobs[r].pin = a}
 CpuBusy == \E r \in Reads : jobs[r].phase = "executor"
 
 Init ==
-    /\ total \in Totals /\ enabled \in BOOLEAN
-    /\ reserve = -1
+    /\ total \in Totals
+    /\ reserve = -1 /\ firstStageFits = FALSE
     /\ entries = {} /\ jobs = [r \in Reads |-> IdleJob] /\ pressure = 0
 
 (* Compute and take the permanent charge before admitting any work. A
    tight but valid configuration can still become ready with no cache. *)
 Start ==
     /\ reserve = -1
-    /\ LET candidate == Min({Ceiling, total \div 8,
-                         total - (IF Mutant = "omit_control" THEN StartupFloor - Control
-                                  ELSE StartupFloor)})
-       IN reserve' = IF enabled /\ candidate >= FixedBookkeeping THEN candidate ELSE 0
-    /\ UNCHANGED <<total, enabled, entries, jobs, pressure>>
+    /\ LET headroom == total - (IF Mutant = "omit_control" THEN StartupFloor - Control
+                                 ELSE StartupFloor)
+           slack == IF Mutant = "consume_slot" THEN headroom ELSE SlotHeadroom(headroom)
+           candidate == Min({Ceiling, total \div 8, slack})
+           selected == IF Mutant # "skip_automatic" /\ candidate >= FixedBookkeeping
+                       THEN candidate ELSE 0
+           stageHeadroom == TaskLimit + Ingress
+                     + (IF Mutant = "double_charge_actors" THEN PendingActors ELSE 0)
+       IN /\ reserve' = selected
+          /\ firstStageFits' = (Control + Queue + Results + selected + PendingActors
+                                 + ExecutionStage + stageHeadroom <= total)
+    /\ UNCHANGED <<total, entries, jobs, pressure>>
 
 CanCharge(bytes) ==
     Control + WorkUsed + bytes
@@ -70,11 +85,11 @@ OtherWork ==
     /\ reserve >= 0 /\ pressure = 0
     /\ CanCharge(NonChildHeadroom + ExecutionStage)
     /\ pressure' = NonChildHeadroom + ExecutionStage
-    /\ UNCHANGED <<total, enabled, reserve, entries, jobs>>
+    /\ UNCHANGED <<total, reserve, entries, jobs, firstStageFits>>
 
 ReleaseOtherWork ==
     /\ pressure > 0 /\ pressure' = 0
-    /\ UNCHANGED <<total, enabled, reserve, entries, jobs>>
+    /\ UNCHANGED <<total, reserve, entries, jobs, firstStageFits>>
 
 ReserveTask(r) ==
     /\ reserve >= 0 /\ jobs[r].phase = "idle"
@@ -82,18 +97,18 @@ ReserveTask(r) ==
         /\ CanCharge(bytes)
         /\ jobs' = [jobs EXCEPT ![r] = [IdleJob EXCEPT !.phase = "waiting",
                                         !.budget = bytes, !.charged = TRUE]]
-    /\ UNCHANGED <<total, enabled, reserve, entries, pressure>>
+    /\ UNCHANGED <<total, reserve, entries, pressure, firstStageFits>>
 
 PinHit(r) ==
     /\ jobs[r].phase = "waiting" /\ ~jobs[r].cancelled /\ jobs[r].pin = NoPin
     /\ \E a \in entries : jobs' = [jobs EXCEPT ![r].pin = a]
-    /\ UNCHANGED <<total, enabled, reserve, entries, pressure>>
+    /\ UNCHANGED <<total, reserve, entries, pressure, firstStageFits>>
 
 AcquireCpu(r) ==
     /\ jobs[r].phase = "waiting" /\ ~jobs[r].cancelled
     /\ ~CpuBusy
     /\ jobs' = [jobs EXCEPT ![r].phase = "executor"]
-    /\ UNCHANGED <<total, enabled, reserve, entries, pressure>>
+    /\ UNCHANGED <<total, reserve, entries, pressure, firstStageFits>>
 
 InstallAndPin(r) ==
     /\ jobs[r].phase = "executor" /\ ~jobs[r].cancelled /\ jobs[r].pin = NoPin
@@ -101,7 +116,7 @@ InstallAndPin(r) ==
         /\ CacheLedger + LedgerBytes(a) <= reserve
         /\ entries' = entries \cup {a}
         /\ jobs' = [jobs EXCEPT ![r].pin = a]
-    /\ UNCHANGED <<total, enabled, reserve, pressure>>
+    /\ UNCHANGED <<total, reserve, pressure, firstStageFits>>
 
 Evict ==
     /\ \E a \in entries :
@@ -109,14 +124,14 @@ Evict ==
            (Mutant = "evict_cancelled_waiter" /\ CpuBusy /\
             \A r \in Borrowers(a) : jobs[r].phase = "waiting" /\ jobs[r].cancelled)
         /\ entries' = entries \ {a}
-    /\ UNCHANGED <<total, enabled, reserve, jobs, pressure>>
+    /\ UNCHANGED <<total, reserve, jobs, pressure, firstStageFits>>
 
 SignalCancel(r) ==
     /\ jobs[r].phase # "idle" /\ ~jobs[r].cancelled
     /\ jobs' = [jobs EXCEPT ![r].cancelled = TRUE,
               ![r].charged = @ /\ ~(Mutant = "release_task_on_signal" /\
                   CpuBusy /\ jobs[r].phase = "waiting" /\ jobs[r].pin # NoPin)]
-    /\ UNCHANGED <<total, enabled, reserve, entries, pressure>>
+    /\ UNCHANGED <<total, reserve, entries, pressure, firstStageFits>>
 
 (* Executor includes enqueued work. Dropping the submit future or executor
    input actually ends the borrow. A signal alone changes neither ownership. *)
@@ -124,7 +139,7 @@ DropInput(r) ==
     /\ jobs[r].phase = "executor" \/
        (jobs[r].phase = "waiting" /\ jobs[r].cancelled)
     /\ jobs' = [jobs EXCEPT ![r] = IdleJob]
-    /\ UNCHANGED <<total, enabled, reserve, entries, pressure>>
+    /\ UNCHANGED <<total, reserve, entries, pressure, firstStageFits>>
 
 Next ==
     \/ Start \/ OtherWork \/ ReleaseOtherWork \/ Evict
@@ -136,17 +151,23 @@ Next ==
     \/ \E r \in Reads : DropInput(r)
 
 TypeOK ==
-    /\ total \in Totals /\ enabled \in BOOLEAN /\ reserve \in {-1} \cup 0..Ceiling
+    /\ total \in Totals /\ reserve \in {-1} \cup 0..Ceiling
     /\ entries \subseteq Allocations
     /\ jobs \in [Reads -> [phase : {"idle", "waiting", "executor"},
                            budget : TaskBytes \cup {0}, charged : BOOLEAN,
                            pin : Allocations \cup {NoPin}, cancelled : BOOLEAN]]
-    /\ pressure \in {0, NonChildHeadroom + ExecutionStage}
+    /\ pressure \in {0, NonChildHeadroom + ExecutionStage} /\ firstStageFits \in BOOLEAN
 
 (* OLAP-G07 / SCHED-G01, C02 M02 F03. *)
 G07_StartupFits ==
-    reserve >= 0 => StartupFloor + reserve <= total /\
-                    reserve <= total \div 8 /\ (enabled \/ reserve = 0)
+    reserve >= 0 =>
+        /\ firstStageFits
+        /\ StartupFloor + reserve <= total
+        /\ reserve <= total \div 8
+        /\ ReadSlots(total - StartupFloor - reserve) = ReadSlots(total - StartupFloor)
+        /\ reserve = IF SlotHeadroom(total - StartupFloor) >= FixedBookkeeping
+                     THEN Min({Ceiling, total \div 8, SlotHeadroom(total - StartupFloor)})
+                     ELSE 0
 G07_WorkerFits == reserve >= 0 => Control + WorkUsed + reserve <= total
 G07_CapacityCharged ==
     reserve >= 0 => FixedCharge + BytesOf(entries) <= CacheLedger /\ CacheLedger <= reserve

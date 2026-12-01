@@ -1,28 +1,30 @@
 #!/usr/bin/env bash
-# Compare stock and combined-cache OLAP release binaries on the same dashboard.
+# Compare ordinary serve on a historical binary and the automatic-cache binary.
 set -euo pipefail
 
-if (( $# != 2 && $# != 5 )) || [[ $# == 5 && $5 != --olap-partition-cache ]]; then
-    echo "Usage: bash $0 OUTPUT BASE_BINARY [HEAD_SHA HEAD_BINARY --olap-partition-cache]" >&2
+if (( $# != 5 )); then
+    echo "Usage: bash $0 OUTPUT HISTORICAL_SHA HISTORICAL_BINARY DEFAULT_SHA DEFAULT_BINARY" >&2
     exit 2
 fi
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output=$1
-base_binary=$2
-base_sha=2032319d5f172e32b41280b2c85e2b989b638487
-head_sha=${3:-}
-head_binary=${4:-}
+historical_sha=$2
+historical_binary=$3
+default_sha=$4
+default_binary=$5
 rounds=${BENCH_ROUNDS:-3}
 work_dir=${BENCH_WORK_DIR:-$HOME/scratch/olap-compare}
-if [[ ! $rounds =~ ^[1-9][0-9]*$ || ! -x $base_binary || ( $# == 5 && ! -x $head_binary ) ]]; then
+if [[ ! $rounds =~ ^[1-9][0-9]*$ || ! -x $historical_binary || ! -x $default_binary ]]; then
     echo "Provide executable release binaries and a positive BENCH_ROUNDS." >&2
     exit 2
 fi
 
-git -C "$root" rev-parse --verify "$base_sha^{commit}" >/dev/null
-if [[ -n $head_binary ]]; then
-    head_sha=$(git -C "$root" rev-parse --verify "$head_sha^{commit}")
+historical_sha=$(git -C "$root" rev-parse --verify "$historical_sha^{commit}")
+default_sha=$(git -C "$root" rev-parse --verify "$default_sha^{commit}")
+if [[ $historical_sha == "$default_sha" || $historical_binary -ef $default_binary ]]; then
+    echo "Provide distinct historical and automatic-cache binaries." >&2
+    exit 2
 fi
 docker info --format '{{.ServerVersion}}' >/dev/null
 mkdir -p "$(dirname "$output")" "$work_dir"
@@ -59,34 +61,24 @@ measure() {
         --load-limit "${BENCH_LOAD_LIMIT:-6}" "${extra_args[@]}" "$@" || failed=1
 }
 
-# Check residency once at each client count. Both controls use the full head
-# when supplied, so their only server setting difference is the cache flag.
+# Each cell starts a new server and ingests a fresh namespace before the first
+# projection. Warm observations and historical repeated GETs have separate labels.
 for clients in 1 32; do
-    if [[ -n $head_binary ]]; then
-        measure "residency/warm-hit-$clients/head" "$head_sha" "$head_binary" \
-            --clients "$clients" --partition-cache-case warm-hit --olap-partition-cache
-        measure "residency/forced-miss-$clients/head-off" "$head_sha" "$head_binary" \
-            --clients "$clients" --partition-cache-case forced-miss
-    else
-        measure "residency/forced-miss-$clients/base" "$base_sha" "$base_binary" \
-            --clients "$clients" --partition-cache-case forced-miss
-    fi
+    measure "residency/warm-hit-$clients/automatic" "$default_sha" "$default_binary" \
+        --clients "$clients" --partition-cache-case warm-hit
+    measure "residency/historical-off-$clients/historical" "$historical_sha" "$historical_binary" \
+        --clients "$clients" --partition-cache-case historical-off
 done
 
-# Rotate the dashboard arm order across rounds. Each arm uses the original
-# Group A load and also records the sequential grouped-aggregate query.
-sides=(base)
-if [[ -n $head_binary ]]; then
-    sides+=(head-off head)
-fi
+# Alternate dashboard arm order across rounds on the same host.
+sides=(historical automatic)
 for (( round = 1; round <= rounds; round++ )); do
     for (( offset = 0; offset < ${#sides[@]}; offset++ )); do
         side=${sides[(round - 1 + offset) % ${#sides[@]}]}
         destination="round-$round/dashboard/$side"
         case $side in
-            base) measure "$destination" "$base_sha" "$base_binary" --clients 1 32 ;;
-            head-off) measure "$destination" "$head_sha" "$head_binary" --clients 1 32 ;;
-            head) measure "$destination" "$head_sha" "$head_binary" --clients 1 32 --olap-partition-cache ;;
+            historical) measure "$destination" "$historical_sha" "$historical_binary" --clients 1 32 ;;
+            automatic) measure "$destination" "$default_sha" "$default_binary" --clients 1 32 ;;
         esac
     done
 done

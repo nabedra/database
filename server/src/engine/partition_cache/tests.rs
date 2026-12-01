@@ -85,21 +85,39 @@ fn c02_m02_startup_budget_and_permanent_charge() {
     let before = StandaloneQueueBudget::new(&execution, resources).unwrap();
     let headroom = before.startup_headroom;
     assert_eq!(
-        PartitionCache::envelope(resources.memory_limit_bytes, headroom),
+        PartitionCache::envelope(
+            resources.memory_limit_bytes,
+            before.cache_headroom(resources)
+        ),
         16 << 20
     );
     assert_eq!(PartitionCache::envelope(32 << 20, 8 << 20), 4 << 20);
     resources.memory_limit_bytes -= headroom;
     let exact = StandaloneQueueBudget::new(&execution, resources).unwrap();
     assert_eq!(exact.startup_headroom, 0);
+    assert_eq!(exact.cache_headroom(resources), 0);
     assert_eq!(exact.read_slots(resources, 0), Some(1));
     assert_eq!(exact.read_slots(resources, 1), None);
     let per_read =
         crate::config::STANDALONE_EXECUTION_WORKING_BYTES + resources.task_memory_limit_bytes;
-    resources.memory_limit_bytes += per_read + (1 << 20);
+    resources.memory_limit_bytes += per_read;
+    let boundary = StandaloneQueueBudget::new(&execution, resources).unwrap();
+    assert_eq!(boundary.cache_headroom(resources), 0);
+    assert_eq!(boundary.read_slots(resources, 0), Some(2));
+
+    resources.memory_limit_bytes += 1 << 20;
     let budget = StandaloneQueueBudget::new(&execution, resources).unwrap();
-    assert_eq!(budget.read_slots(resources, 0), Some(2));
-    assert_eq!(budget.read_slots(resources, 16 << 20), Some(1));
+    assert_eq!(budget.cache_headroom(resources), 1 << 20);
+    assert_eq!(budget.read_slots(resources, 1 << 20), Some(2));
+
+    let mut capped = resources;
+    capped.max_threads = 2;
+    capped.memory_limit_bytes += per_read;
+    let budget = StandaloneQueueBudget::new(&execution, capped).unwrap();
+    let cache_bytes =
+        PartitionCache::envelope(capped.memory_limit_bytes, budget.cache_headroom(capped));
+    assert_eq!(cache_bytes, 16 << 20);
+    assert_eq!(budget.read_slots(capped, cache_bytes), Some(2));
 
     let scheduler = ResourceScheduler::new(vec![(0, resources)]).unwrap();
     let namespace = Namespace::new("source").unwrap();

@@ -23,7 +23,7 @@ Job(phase, key, auth) ==
      value |-> NoValue, borrow |-> FALSE, charged |-> FALSE, cancel |-> FALSE]
 Init ==
     /\ root = 1
-    /\ slots = [w \in Workers |-> Worker("off", TRUE, {})]
+    /\ slots = [w \in Workers |-> Worker("on", TRUE, {})]
     /\ jobs = [r \in Reads |-> Job("idle", NoKey, FALSE)]
     /\ crashes = 0 /\ lost = 0 /\ bad = 0
 
@@ -178,8 +178,9 @@ SettleCancelled(r) ==
     /\ UNCHANGED <<root, slots, crashes, lost, bad>>
 
 (* Plan step 5. A surviving holder can retry the same capture. A process
-   replacement drops volatile data. Old and disabled workers have the same
-   observable cache behavior, so both use "off". *)
+   replacement drops volatile data. "on" represents a new worker with room
+   for the automatic cache. "off" represents a historical binary or no room;
+   the budget model derives capacity for new workers at startup. *)
 Crash(w) ==
     /\ slots[w].up
     /\ crashes < MaxCrashes
@@ -196,12 +197,12 @@ Restart(w) ==
     /\ slots' = [slots EXCEPT ![w].up = TRUE]
     /\ UNCHANGED <<root, jobs, crashes, lost, bad>>
 
-Enable(w) ==
+ReplaceWithNewBinary(w) ==
     /\ slots[w].up /\ slots[w].mode = "off" /\ AtWorker(w) = {}
     /\ slots' = [slots EXCEPT ![w] = Worker("on", TRUE, {})]
     /\ UNCHANGED <<root, jobs, crashes, lost, bad>>
 
-Rollback(w) ==
+ReplaceWithHistoricalBinary(w) ==
     /\ slots[w].up /\ slots[w].mode = "on" /\ AtWorker(w) = {}
     /\ slots' = [slots EXCEPT ![w] = Worker("off", TRUE, {})]
     /\ UNCHANGED <<root, jobs, crashes, lost, bad>>
@@ -229,13 +230,13 @@ Next ==
     \/ \E w \in Workers : Evict(w)
     \/ \E w \in Workers : Crash(w)
     \/ \E w \in Workers : Restart(w)
-    \/ \E w \in Workers : Enable(w)
-    \/ \E w \in Workers : Rollback(w)
+    \/ \E w \in Workers : ReplaceWithNewBinary(w)
+    \/ \E w \in Workers : ReplaceWithHistoricalBinary(w)
     \/ Idle
 
 (* OLAP-G07. Existing dispatch/retry loop, bounded GET completion,
    executor completion and cancellation join. No fairness on eviction,
-   the operator, clients or injected faults. *)
+   process replacements, clients or injected faults. *)
 Advance(r) ==
     \/ RejectAttempt(r) \/ CacheHit(r) \/ BeginGet(r) \/ CompleteGet(r)
     \/ RejectDecode(r) \/ FillOrBypass(r) \/ Reply(r) \/ SettleCancelled(r)

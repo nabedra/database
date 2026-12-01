@@ -281,16 +281,16 @@ async fn run(options: nabedra_database_server::config::ServeOptions) -> Result<(
     let (pool, workers) =
         WorkerPool::start_with_resources(config.resources(), tokio::runtime::Handle::current())
             .map_err(|_| "worker initialization failed")?;
-    let mut engine = Engine::new(storage, pool, config.options().partition_size);
     // Keep the owner and coordinator runtime alive through every serve exit.
     // Errors inside this block cannot bypass the awaited worker shutdown below.
     let result = async {
-        if config.options().olap_partition_cache {
-            let bytes = engine
-                .enable_standalone_partition_cache(&config.execution())
-                .map_err(|_| "partition cache initialization failed")?;
-            eprintln!("nabedra-db: OLAP partition cache reserved {bytes} bytes");
-        }
+        let engine = Engine::standalone(
+            storage,
+            pool,
+            config.options().partition_size,
+            &config.execution(),
+        )
+        .map_err(|_| "invalid queue configuration")?;
         let listener = match tokio::net::TcpListener::bind(SocketAddr::new(
             config.options().host,
             config.options().port,

@@ -1,7 +1,7 @@
 # OLAP dashboard benchmark
 
 See the [standalone warm-read benchmark](olap-warm-reads.md) for the paired
-comparison of the release and the opt-in partition cache.
+historical partition-cache measurements and the automatic-cache benchmark procedure.
 
 ## Release results
 

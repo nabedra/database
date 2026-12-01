@@ -1,0 +1,18 @@
+id = "olap-standalone-cache-startup"
+module = "olap"
+kinds = ["D"]
+guarantees = ["OLAP-G06", "OLAP-G07", "SCHED-G01"]
+scenarios = ["M01", "M02", "U01"]
+tiers = ["T1"]
+command = ["bash", "-euc", '''
+cargo build --locked --manifest-path server/Cargo.toml --bin nabedra-db
+venv=$(mktemp -d)
+trap 'rm -rf "$venv"' EXIT
+python3 -m venv "$venv"
+"$venv/bin/python" -m pip install --disable-pip-version-check boto3==1.41.5
+"$venv/bin/python" -m scripts.testing.olap_cache_startup --binary "${CARGO_TARGET_DIR:-server/target}/debug/nabedra-db"
+''']
+cwd = "."
+timeout_s = 1800
+needs = ["docker"]
+result_parser = "exit-code"

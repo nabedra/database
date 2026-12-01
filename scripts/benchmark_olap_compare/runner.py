@@ -38,7 +38,8 @@ NABEDRA_MAX_TABLE_BYTES = 64 << 20
 NABEDRA_MAX_COLLECT_ROWS = 10_000
 LOAD_POLL_SECONDS = 3
 RESIDENCY_QUERIES = ("filter_projection", "point_lookup")
-NABEDRA_ENGINES = {"nabedra": 512, "nabedra-1gib": 1024}
+# None launches ordinary serve with the selected binary's resource defaults.
+NABEDRA_ENGINES = {"nabedra": None, "nabedra-1gib": 1024}
 S3_ENGINES = {*NABEDRA_ENGINES, "spark-s3", "duckdb-s3", "clickhouse-s3", "clickhouse-mergetree"}
 
 
@@ -266,16 +267,16 @@ def query_trial(engine, oracle, args, queries, points, env, parquet_gets=None):
     return records
 
 
-def verify_residency(queries, cache_enabled):
+def verify_residency(queries, case):
     projection = queries["filter_projection"]["parquet_gets"]
     points = queries["point_lookup"]["parquet_gets"]
     if projection[0] == 0:
         raise ValueError("cold projection did not observe a Parquet GET")
-    if cache_enabled:
+    if case == "warm-hit":
         if any(projection[1:]) or any(points):
-            raise ValueError("warm projection or point read fetched Parquet with the cache enabled")
+            raise ValueError("ordinary serve fetched Parquet for a warm projection or point read")
     elif any(count != projection[0] for count in projection) or any(count == 0 for count in points):
-        raise ValueError("default-off control did not fetch Parquet for every eligible read")
+        raise ValueError("historical binary did not fetch Parquet for every eligible read")
 
 
 def concurrency_trial(engine, oracle, mix, points, args, clients, env):
@@ -442,11 +443,11 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                         s3_endpoint, parquet_gets = cell_stack.enter_context(observe_parquet_gets(s3_endpoint))
                     url, token, probes = start_nabedra(
                         env, binary, cell_stack, rows, task_memory_mib,
-                        olap_partition_cache=args.olap_partition_cache, s3_endpoint=s3_endpoint,
+                        s3_endpoint=s3_endpoint,
                     )
                     record["readiness_probes"] = probes
                     engine = NabedraEngine(url, token, dataset, {
-                        **versions, "task_memory_mib": task_memory_mib, "partition_mib": 64,
+                        **versions, "task_memory_override_mib": task_memory_mib, "partition_mib": 64,
                     })
                 elif name.startswith("spark-"):
                     engine = spark_engine.open_engine(name, env, dataset, cell_stack, prepared["spark"])
@@ -456,12 +457,15 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                 if hasattr(engine, "source_prepare_seconds"):
                     record["source_prepare_seconds"] = engine.source_prepare_seconds
                 record["ingest_load_before"] = wait_for_load(args.load_limit)
-                record["ingest"] = engine.ingest()
+                # The residency cell starts a new process and ingests a fresh namespace.
+                # A fixture verification read would precede the intended cold projection.
+                record["ingest"] = (engine.ingest(verify_count=False) if parquet_gets is not None
+                                    else engine.ingest())
                 record["query_load_before"] = wait_for_load(args.load_limit)
                 record["queries"] = query_trial(engine, oracle, args, queries, points, env, parquet_gets)
                 state = {query: detail["status"] for query, detail in record["queries"].items()}
                 if parquet_gets is not None and all(status == "ok" for status in state.values()):
-                    verify_residency(record["queries"], args.olap_partition_cache)
+                    verify_residency(record["queries"], args.partition_cache_case)
                     record["partition_residency_verified"] = True
                 record["status"] = "error" if "error" in state.values() else (
                     "pending" if all(value == "pending" for value in state.values()) else "ok"
@@ -484,7 +488,12 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                             trial, raw = concurrency_trial(engine, oracle, mix, points, args, clients, env)
                             if parquet_gets is not None:
                                 # Includes requests from the measurement window that finish during drain.
-                                trial["parquet_gets_with_drain"] = parquet_gets.snapshot() - before
+                                observed = parquet_gets.snapshot() - before
+                                trial["parquet_gets_with_drain"] = observed
+                                if args.partition_cache_case == "warm-hit" and observed:
+                                    trial.update(status="error", error="warm load issued Parquet GETs")
+                                elif args.partition_cache_case == "historical-off" and not observed:
+                                    trial.update(status="error", error="historical load issued no Parquet GETs")
                             trial["repetition"] = repetition
                             if raw:
                                 # Concatenated gzip members make completed trials readable mid-run.
@@ -585,17 +594,18 @@ def run(args, root):
             "mix": RESIDENCY_QUERIES if args.partition_cache_case else args.mix,
             "query_group": RESIDENCY_QUERIES if args.partition_cache_case else args.query_group,
             "partition_cache_case": args.partition_cache_case,
-            "olap_partition_cache": args.olap_partition_cache,
-            "parquet_get_observation": "loopback S3 forwarding in residency cases" if args.partition_cache_case else None,
+            "parquet_get_observation": "all GET attempts counted by the loopback S3 proxy"
+            if args.partition_cache_case else None,
             "rustfs_endpoint": env.s3_endpoint if set(args.engines).intersection(S3_ENGINES) else None,
             "latency_only": args.latency_only, "nabedra_max_rows": NABEDRA_MAX_ROWS,
             "nabedra_max_table_bytes": NABEDRA_MAX_TABLE_BYTES, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
-            "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
+            "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_override_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
             "nabedra_1gib_policy": "only after stock ingest fails when both profiles are selected",
             "object_store_topology": "local RustFS; standalone Nabedra serve with direct path-style S3",
             "http_proxy_configured": bool(getproxies().get("http")),
             "latency_boundary": "query construction to full materialization as Python tuples",
-            "cold_boundary": "first observed execution after setup, without cache flushing",
+            "cold_boundary": "first projection after ingest on a fresh process and namespace"
+            if args.partition_cache_case else "first observed execution after setup, without cache flushing",
         },
         "datasets": [], "runs": [], "setup_errors": {},
     }

@@ -43,10 +43,8 @@ def parse_args():
     parser.add_argument("--seconds", type=float, default=60, help="duration for each concurrency trial")
     parser.add_argument("--clients", type=int, nargs="+", default=(1, 8, 32))
     parser.add_argument("--concurrency-repeats", type=int, default=1)
-    parser.add_argument("--partition-cache-case", choices=("warm-hit", "forced-miss"),
-                        help="verify partition residency with projection and point reads on a fixed snapshot")
-    parser.add_argument("--olap-partition-cache", action="store_true",
-                        help="start Nabedra with the standalone OLAP partition cache enabled")
+    parser.add_argument("--partition-cache-case", choices=("warm-hit", "historical-off"),
+                        help="verify automatic cache residency or observe repeated GETs on a historical binary")
     parser.add_argument("--rustfs-port", type=int, help="fixed loopback port for a passive RustFS trace")
     parser.add_argument("--mix", choices=("a", "a+b"), default="a")
     parser.add_argument("--query-group", choices=("all", "b"), default="all",
@@ -69,10 +67,8 @@ def parse_args():
                                       or len(args.clients) != 1 or args.concurrency_repeats != 1
                                       or args.mix != "a" or args.query_group != "all" or args.latency_only):
         parser.error("--partition-cache-case requires --engines nabedra --sizes 100000 and a single concurrency window")
-    if args.olap_partition_cache and args.engines != ("nabedra",):
-        parser.error("--olap-partition-cache requires --engines nabedra")
-    if args.partition_cache_case and (args.partition_cache_case == "warm-hit") != args.olap_partition_cache:
-        parser.error("warm-hit requires --olap-partition-cache and forced-miss requires the default-off server")
+    if args.partition_cache_case == "historical-off" and not args.nabedra_sha:
+        parser.error("historical-off requires --nabedra-binary and its immutable --nabedra-sha")
     if args.rustfs_port is not None and not 1024 <= args.rustfs_port <= 65535:
         parser.error("--rustfs-port must be between 1024 and 65535")
     for name in ("nabedra_source", "nabedra_binary", "orm_path", "work_dir", "output"):

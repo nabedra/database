@@ -100,18 +100,18 @@ establish AWS or Kubernetes behavior.
 
 ### Standalone OLAP partition cache
 
-For the native OLAP server, pass `nabedra-db serve --olap-partition-cache` to
-reuse validated, decoded partitions across eligible reads of committed snapshots.
-The cache is **off by default**. Restart without the flag to turn it off.
-The cache starts empty on each restart and applies only to native standalone
-`serve` using the worker's own S3 client.
+The native OLAP server started with `nabedra-db serve` automatically reuses
+validated, decoded partitions across eligible reads of committed snapshots.
+It uses the worker's own S3 client and starts with an empty cache on each
+process start. Reads using request-scoped storage credentials, direct Parquet
+counts, legacy snapshots, streaming and rewrites use their existing paths.
 
 The cache reserves working memory for the life of the process. Its cap is the
 smallest of **16 MiB**, **one eighth of the configured worker memory limit**, and
-**the working-memory headroom above the standalone startup minimum**. The cap
-includes retained buffers and bookkeeping. If that memory cannot fit cache
-bookkeeping, the server serves reads without caching. Each read still needs its
-ordinary task memory allowance. See the
+**working memory available after preserving the standalone startup minimum and
+read slots**. The cap covers retained buffers and bookkeeping. Every read
+still needs its ordinary task allowance. If the remaining memory cannot
+support the cache, ordinary reads continue without caching. See the
 [standalone warm-read benchmark](../../docs/benchmarks/olap-warm-reads.md).
 
 ## Build and start
