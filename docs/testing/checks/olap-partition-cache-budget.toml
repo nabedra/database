@@ -1,0 +1,11 @@
+id = "olap-partition-cache-budget"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["C02", "M02", "F03"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/partition-cache-budget", "PartitionCacheBudget", "--module", "olap"]
+cwd = "."
+timeout_s = 900
+needs = ["tlc"]
+result_parser = "tlc"
