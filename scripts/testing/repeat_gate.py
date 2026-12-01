@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeat each test selected by catalog.py new --json."""
+"""Repeat catalog tests or exact names from one server library test build."""
 
 import argparse
 import json
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LANGUAGES = ("rust", "python", "node")
 RUST_PASS = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", re.M)
 RUST_TEST_NAME = re.compile(r"^(.+): test$", re.M)
+RUST_EXACT = ("--exact", "--include-ignored", "--test-threads=1")
 PYTHON_PASS = re.compile(r"^Ran 1 test in .+\n\nOK\s*$", re.M)
 
 
@@ -58,7 +59,7 @@ def rust_command(file, name, root, features):
         command.extend(["--bin", target])
     else:
         command.append("--lib")
-    return [*command, name, "--", "--exact", "--include-ignored", "--test-threads=1"]
+    return [*command, name, "--", *RUST_EXACT]
 
 
 def test_command(test, root=ROOT, features=None):
@@ -151,21 +152,68 @@ def repeat(tests, *, root=ROOT, real_env=False, dry_run=False, features=None, ru
         if dry_run:
             print(f"{test['id']}: {count} × (cd {shlex.quote(str(cwd))} && {shlex.join(command)})")
             continue
-        passed = 0
-        first_failure = None
-        for attempt in range(1, count + 1):
-            process = run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            if process.returncode == 0 and assertion_ran(kind, process.stdout):
-                passed += 1
-            elif first_failure is None:
-                reason = f"exit {process.returncode}" if process.returncode else "no matching test passed"
-                first_failure = f"attempt {attempt}: {reason}\n{process.stdout.rstrip()}"
-        print(f"{test['id']}: {passed}/{count} passed, {count - passed} failed")
-        if first_failure is not None:
-            print(first_failure, file=sys.stderr)
-            failed += 1
+        failed += repeat_test(test["id"], kind, command, cwd, count, run)
     if not dry_run:
         print(f"{len(tests) - failed}/{len(tests)} tests passed the repetition gate.")
+    return int(bool(failed))
+
+
+def repeat_test(test_id, kind, command, cwd, count, run):
+    passed = 0
+    first_failure = None
+    for attempt in range(1, count + 1):
+        process = run(command, cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if process.returncode == 0 and assertion_ran(kind, process.stdout):
+            passed += 1
+        elif first_failure is None:
+            reason = f"exit {process.returncode}" if process.returncode else "no matching test passed"
+            first_failure = f"attempt {attempt}: {reason}\n{process.stdout.rstrip()}"
+    print(f"{test_id}: {passed}/{count} passed, {count - passed} failed")
+    if first_failure is not None:
+        print(first_failure, file=sys.stderr)
+    return int(first_failure is not None)
+
+
+def repeat_server_lib(names, features, expected, root=ROOT):
+    if expected != len(names) or len(set(names)) != len(names):
+        raise ValueError(f"expected {expected} distinct test names, got {len(set(names))}")
+    if any("::" not in name or name.startswith("-") for name in names):
+        raise ValueError("supply full libtest names")
+
+    cwd = root / "server"
+    build = subprocess.run(
+        ["cargo", "test", "--locked", "--package", "nabedra-database", "--lib",
+         "--no-default-features", "--features", features, "--no-run",
+         "--message-format=json-render-diagnostics"],
+        cwd=cwd, text=True, stdout=subprocess.PIPE, check=True,
+    )
+    executables = set()
+    for line in build.stdout.splitlines():
+        message = json.loads(line)
+        if (message.get("reason") == "compiler-artifact" and message["profile"]["test"]
+                and message["target"]["name"] == "nabedra_database_server"
+                and message.get("executable")):
+            executables.add(message["executable"])
+    if len(executables) != 1:
+        raise ValueError(f"expected one server library test executable, found {len(executables)}")
+    executable = executables.pop()
+
+    listing = subprocess.run(
+        [executable, "--list", "--format", "terse"],
+        cwd=cwd, text=True, stdout=subprocess.PIPE, check=True,
+    )
+    listed = set(RUST_TEST_NAME.findall(listing.stdout))
+    missing = [name for name in names if name not in listed]
+    if missing:
+        raise ValueError(f"discovered {len(names) - len(missing)}/{expected} tests; missing: "
+                         + ", ".join(missing))
+    print(f"Discovered {expected}/{expected} exact tests:", *names, sep="\n", flush=True)
+
+    failed = sum(
+        repeat_test(name, "rust", [executable, name, *RUST_EXACT], cwd, 50, subprocess.run)
+        for name in names
+    )
+    print(f"{expected - failed}/{expected} tests passed the repetition gate.")
     return int(bool(failed))
 
 
@@ -178,9 +226,19 @@ def main(argv=None):
     parser.add_argument("--real-env", action="store_true", help="run each test 5 times")
     parser.add_argument("--dry-run", action="store_true", help="print commands without running them")
     parser.add_argument("--features", help="override engine features for tests in server/Cargo.toml")
+    parser.add_argument("--server-lib", nargs="+", metavar="TEST",
+                        help="build once and repeat exact server library test names")
+    parser.add_argument("--expect", type=int, help="required number of distinct --server-lib names")
     args = parser.parse_args(argv)
+    if args.server_lib and (not args.features or not args.expect or args.dry_run or args.real_env
+                            or args.catalog != "-"):
+        parser.error("--server-lib requires --features and --expect and runs 50 times per test")
+    if args.expect is not None and not args.server_lib:
+        parser.error("--expect requires --server-lib")
     os.environ.setdefault("CARGO_BUILD_JOBS", "2")  # as run_check.py does
     try:
+        if args.server_lib:
+            return repeat_server_lib(args.server_lib, args.features, args.expect)
         if args.catalog == "-":
             catalog = json.load(sys.stdin)
         else:
@@ -189,7 +247,8 @@ def main(argv=None):
         if not isinstance(tests, list):
             raise ValueError("catalog JSON must contain a tests array")
         return repeat(tests, real_env=args.real_env, dry_run=args.dry_run, features=args.features)
-    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
+            subprocess.CalledProcessError) as error:
         print(f"repeat_gate: {error}", file=sys.stderr)
         return 2
 
