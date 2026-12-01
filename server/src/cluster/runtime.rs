@@ -46,7 +46,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, UnixStream},
-    sync::watch,
+    sync::{Semaphore, SemaphorePermit, oneshot, watch},
     time::Instant,
 };
 use uuid::Uuid;
@@ -89,6 +89,34 @@ fn deadline() -> Instant {
     time::now() + Duration::from_secs(10)
 }
 
+struct QueueExchanges {
+    submits: Semaphore,
+    lookups: Semaphore,
+}
+
+impl QueueExchanges {
+    fn new() -> Self {
+        Self {
+            submits: Semaphore::new(8),
+            lookups: Semaphore::new(4),
+        }
+    }
+
+    async fn acquire(&self, submission: bool) -> Result<SemaphorePermit<'_>> {
+        let lane = if submission {
+            &self.submits
+        } else {
+            &self.lookups
+        };
+        let end = time::now() + Duration::from_secs(5);
+        match time::timeout_at(end, lane.acquire()).await {
+            Ok(Ok(permit)) if time::now() < end => Ok(permit),
+            Ok(Err(_)) => Err(unavailable()),
+            _ => Err(failure(ErrorCode::Overloaded)),
+        }
+    }
+}
+
 struct Api {
     bridge: Option<provider_runtime::Bridge>,
     attached: AttachedConfig,
@@ -104,6 +132,7 @@ struct Api {
     data: Executor,
     controls: Executor,
     submissions: Executor,
+    queue_exchanges: QueueExchanges,
     stream_frontend: crate::api::stream::Frontend,
     accepting: AtomicBool,
     cold_start: AtomicBool,
@@ -589,12 +618,14 @@ impl Api {
         &self,
         command: crate::node::queue_runtime::Command,
     ) -> Result<crate::node::queue_runtime::Reply> {
+        use crate::node::queue_runtime::Command;
+        let submission = matches!(command, Command::Submit { .. });
         let loaded = self.load().await?;
         let root = loaded.root();
         let node = crate::node::queue_runtime::scheduler(root)?;
         let bytes = serde_json::to_vec(&command).map_err(|_| invalid())?;
-        let submission = matches!(command, crate::node::queue_runtime::Command::Submit { .. });
-        let lookup = matches!(command, crate::node::queue_runtime::Command::Lookup { .. });
+        // Lookup replies carry receipt results that need aggregate-aware decoding.
+        let lookup = matches!(command, Command::Lookup { .. });
         let bytes =
             crate::node::queue_transport::exchange(&self.client, &self.signer, root, node, bytes)
                 .await
@@ -631,18 +662,33 @@ impl Api {
         &self,
         bytes: Vec<u8>,
         context: Option<crate::storage::context::RequestContext>,
+        disconnected: impl Future + Send,
     ) -> Result<crate::request_queue::RequestRecord> {
-        protocol::parse_request(&bytes)?;
-        match self
+        let mutation = protocol::parse_request(&bytes)?.operation.is_mutation();
+        // A caller can withdraw while queued. Once admitted, keep the signed
+        // submission independent of its socket so the worker can finish it.
+        let _permit = tokio::select! {
+            biased;
+            _ = disconnected => return Err(unavailable()),
+            permit = self.queue_exchanges.acquire(true) => permit?,
+        };
+        let error = match self
             .queue_call(crate::node::queue_runtime::Command::Submit {
                 body: bytes,
                 context,
             })
-            .await?
+            .await
         {
-            crate::node::queue_runtime::Reply::Record { record } => Ok(record),
-            _ => Err(unknown()),
-        }
+            Ok(crate::node::queue_runtime::Reply::Record { record }) => return Ok(record),
+            Ok(_) => unknown(),
+            Err(error) => error,
+        };
+        // A missing read acknowledgement leaves no mutation to reconcile.
+        Err(if !mutation && error.outcome == protocol::Outcome::Unknown {
+            unavailable()
+        } else {
+            error
+        })
     }
     async fn lookup(
         &self,
@@ -650,6 +696,7 @@ impl Api {
         request_id: Uuid,
         context: Option<crate::storage::context::RequestContext>,
     ) -> Result<crate::request_queue::Receipt> {
+        let _permit = self.queue_exchanges.acquire(false).await?;
         match self
             .queue_call(crate::node::queue_runtime::Command::Lookup {
                 run_id,
@@ -667,8 +714,9 @@ impl Api {
         bytes: Vec<u8>,
         context: Option<crate::storage::context::RequestContext>,
         staging: crate::scheduling::MemoryCharge,
+        disconnected: oneshot::Receiver<()>,
     ) -> Result<EncodedResponse> {
-        receipt_observation::route(self, bytes, context, staging).await
+        receipt_observation::route(self, bytes, context, staging, disconnected).await
     }
 }
 impl crate::api::stream::Backend for Api {
@@ -742,8 +790,9 @@ impl receipt_observation::QueueAccess for Api {
         &self,
         body: Vec<u8>,
         context: Option<crate::storage::context::RequestContext>,
+        disconnected: impl Future + Send,
     ) -> Result<crate::request_queue::RequestRecord> {
-        Api::submit(self, body, context).await
+        Api::submit(self, body, context, disconnected).await
     }
     async fn lookup(
         &self,
@@ -875,6 +924,8 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
         Ok(v) => v,
         Err(error) => return response(encode_error(None, error)),
     };
+    // Signal disconnect to the admission wait and receipt observation.
+    let (_client, disconnected) = oneshot::channel::<()>();
     let work = admitted.spawn(move || async move {
         let result = async {
             let _staging = api.pool.scheduler().charge_memory(
@@ -889,7 +940,7 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
                 time::now() + Duration::from_secs(30),
             )
             .await?;
-            api.route(bytes, context, _staging).await
+            api.route(bytes, context, _staging, disconnected).await
         }
         .await;
         Ok(response(result.unwrap_or_else(|e| encode_error(None, e))))
@@ -953,13 +1004,14 @@ async fn submit_request(State(api): State<Arc<Api>>, request: Request) -> Respon
         Ok(admitted) => admitted,
         Err(error) => return response(encode_error(None, error)),
     };
+    let (_client, disconnected) = oneshot::channel::<()>();
     let operation=admitted.spawn(move||async move{
         if !api.accepting.load(Ordering::Acquire){return Err(unavailable());}
         let _staging=api.pool.scheduler().charge_memory(0,(3*protocol::MAX_BODY_BYTES+protocol::MAX_DECODED_PAYLOAD_BYTES) as u64)?;
         let length=http::framing(request.headers(),protocol::MAX_BODY_BYTES,false)?.ok_or_else(invalid)?;
         let bytes=http::read_small(request.into_body(),length,time::now()+Duration::from_secs(30)).await?;
         let parsed=protocol::parse_request(&bytes)?;let id=parsed.request_id;drop(parsed);
-        Ok(match api.submit(bytes, context).await{
+        Ok(match api.submit(bytes, context, disconnected).await{
             Ok(record)=>EncodedResponse{status:202,body:serde_json::to_vec(&json!({"request_id":record.request_id,"run_id":record.run_id,"state":"queued"})).map_err(|_|invalid())?},
             Err(error)=>encode_error(Some(id),error),
         })
@@ -1248,6 +1300,7 @@ async fn api_process(
         data: Executor::new(data_coordination, 0)?,
         controls: Executor::new(8, 0)?,
         submissions: Executor::new(16, 0)?,
+        queue_exchanges: QueueExchanges::new(),
         stream_frontend: crate::api::stream::Frontend::new()?,
         accepting: AtomicBool::new(false),
         cold_start: AtomicBool::new(cold_start),
@@ -1703,10 +1756,28 @@ mod queue_response_tests {
         assert_eq!(value["error"]["outcome"], "not_applied");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn q02_queue_exchanges_have_independent_bounded_lanes() {
+        let exchanges = QueueExchanges::new();
+        let submits = exchanges.submits.try_acquire_many(8).unwrap();
+        let lookup = exchanges.acquire(false).await.unwrap();
+        let lookups = exchanges.lookups.try_acquire_many(3).unwrap();
+        let start = time::now();
+
+        let (submit, lookup_wait) = tokio::join!(exchanges.acquire(true), exchanges.acquire(false));
+        assert_eq!(submit.unwrap_err().code, ErrorCode::Overloaded);
+        assert_eq!(lookup_wait.unwrap_err().code, ErrorCode::Overloaded);
+        assert_eq!(time::now() - start, Duration::from_secs(5));
+
+        drop((submits, lookup, lookups));
+        assert!(exchanges.acquire(true).await.is_ok());
+        assert!(exchanges.acquire(false).await.is_ok());
+    }
+
     #[tokio::test]
     async fn u02_q02_preadmission_overload_is_definite_on_api_and_worker() {
         use super::super::attachment::tests::{Fixture, candidate, store};
-        use std::sync::atomic::AtomicU16;
+        use std::sync::atomic::{AtomicU16, AtomicUsize};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1738,6 +1809,8 @@ mod queue_response_tests {
         let root_bytes = root.encode().unwrap();
         let peer_status = Arc::new(AtomicU16::new(429));
         let status = peer_status.clone();
+        let peer_requests = Arc::new(AtomicUsize::new(0));
+        let requests = peer_requests.clone();
         let peer = Router::new()
             .route(
                 "/v1/objects/owned/cluster/control.json",
@@ -1754,6 +1827,7 @@ mod queue_response_tests {
             .route(
                 "/internal/v1/queue",
                 post(move || {
+                    requests.fetch_add(1, Ordering::SeqCst);
                     let status = status.load(Ordering::SeqCst);
                     async move {
                         Response::builder()
@@ -1788,6 +1862,7 @@ mod queue_response_tests {
             data: Executor::new(1, 0).unwrap(),
             controls: Executor::new(1, 0).unwrap(),
             submissions: Executor::new(1, 0).unwrap(),
+            queue_exchanges: QueueExchanges::new(),
             stream_frontend: crate::api::stream::Frontend::new().unwrap(),
             accepting: AtomicBool::new(true),
             cold_start: AtomicBool::new(false),
@@ -1852,6 +1927,27 @@ mod queue_response_tests {
         )
         .await;
         peer_status.store(503, Ordering::SeqCst);
+        let lost_read = error(
+            operations(
+                State(api.clone()),
+                request(Body::from(read.clone()), read.len()),
+            )
+            .await,
+        )
+        .await;
+        let mut receipt_submit = request(Body::from(read.clone()), read.len());
+        *receipt_submit.uri_mut() = "/v1/requests".parse().unwrap();
+        let lost_receipt = error(submit_request(State(api.clone()), receipt_submit).await).await;
+        let rejected_read = (
+            503,
+            json!(id),
+            json!("storage_unavailable"),
+            json!("not_applied"),
+        );
+        assert_eq!(
+            (lost_read, lost_receipt),
+            (rejected_read.clone(), rejected_read)
+        );
         let lost_reply = error(
             operations(
                 State(api.clone()),
@@ -1860,6 +1956,31 @@ mod queue_response_tests {
             .await,
         )
         .await;
+
+        // A full user receipt lane must still let provider drain progress.
+        let lookups = api.queue_exchanges.lookups.try_acquire_many(4).unwrap();
+        let Err(control) = api
+            .queue_call(crate::node::queue_runtime::Command::Stats)
+            .await
+        else {
+            panic!("expected the peer's injected control failure");
+        };
+        assert_eq!(control.code, ErrorCode::StorageUnavailable);
+        drop(lookups);
+
+        let submits = api.queue_exchanges.submits.try_acquire_many(8).unwrap();
+        let requests_before = peer_requests.load(Ordering::SeqCst);
+        let (client, disconnected) = oneshot::channel::<()>();
+        let submitting = api.submit(read, None, disconnected);
+        let mut submitting = std::pin::pin!(submitting);
+        assert!(futures_util::poll!(&mut submitting).is_pending());
+        drop(client);
+        let Err(canceled) = submitting.await else {
+            panic!("disconnected submission acquired a permit");
+        };
+        assert_eq!(canceled.code, ErrorCode::StorageUnavailable);
+        assert_eq!(peer_requests.load(Ordering::SeqCst), requests_before);
+        drop(submits);
 
         peer.abort();
         let _ = peer.await;

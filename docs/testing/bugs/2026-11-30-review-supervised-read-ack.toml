@@ -1,0 +1,14 @@
+id = "REL-REVIEW-197-READ-ACK"
+title = "A lost supervised read submission acknowledgement reports an uncertain mutation"
+class = "uncertain-outcome"
+module = "olap"
+guarantees = ["OLAP-G07", "OLAP-G08"]
+scenarios = ["Q02", "Q04", "U02"]
+found_by = "review"
+found_date = "2026-11-30"
+lowest_regression = "server/src/cluster/runtime.rs u02_q02_preadmission_overload_is_definite_on_api_and_worker"
+seed = "unknown"
+why_not_caught = "Receipt lookup failures were mapped separately for reads and mutations. The single-worker gate rarely loses submission acknowledgement."
+invariant_added = "A lost submission acknowledgement reports a read failure on synchronous and explicit read endpoints. The write acknowledgement keeps an unknown outcome."
+fix_commits = ["70bf51cc23cbefb048e7eb723cf1ed01442b9c16"]
+revert_patch_ok = true

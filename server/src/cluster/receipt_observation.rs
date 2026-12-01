@@ -2,7 +2,6 @@
 use super::{Result, route_failure, unknown};
 use crate::{
     api::response::{EncodedResponse, encode_error, encode_synchronous_receipt},
-    node::http::invalid,
     protocol,
     request_queue::{Receipt, RequestRecord, RequestState},
     storage::context::RequestContext,
@@ -17,6 +16,7 @@ pub(super) trait QueueAccess {
         &self,
         body: Vec<u8>,
         context: Option<RequestContext>,
+        disconnect: impl Future + Send,
     ) -> impl Future<Output = Result<RequestRecord>> + Send;
     fn lookup(
         &self,
@@ -27,10 +27,13 @@ pub(super) trait QueueAccess {
 }
 
 // The operation budget starts before submission and covers every observation.
-// Healthy pending receipts reset only the shorter failure recovery window.
+// Healthy pending receipts reset only the shorter mutation recovery window.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
-const MAX_TRANSIENT_FAILURES: usize = 3;
+const MAX_MUTATION_TRANSIENT_FAILURES: usize = 3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+const MIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MAX_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
 fn transient(code: protocol::ErrorCode) -> bool {
     matches!(
         code,
@@ -58,13 +61,19 @@ pub(super) async fn route<Q: QueueAccess, S>(
     bytes: Vec<u8>,
     context: Option<RequestContext>,
     staging: S,
+    disconnect: impl Future + Send,
 ) -> Result<EncodedResponse> {
     let parsed = protocol::parse_request(&bytes)?;
     let id = parsed.request_id;
     let mutation = parsed.operation.is_mutation();
     drop(parsed);
     let completion_end = time::now() + OPERATION_TIMEOUT;
-    let submitted = timeout_at(completion_end, queue.submit(bytes, context.clone())).await;
+    let mut disconnect = std::pin::pin!(disconnect);
+    let submitted = timeout_at(
+        completion_end,
+        queue.submit(bytes, context.clone(), disconnect.as_mut()),
+    )
+    .await;
     let record = match submitted {
         Ok(Ok(record)) if time::now() < completion_end => record,
         Ok(Err(error)) if time::now() < completion_end => {
@@ -76,8 +85,26 @@ pub(super) async fn route<Q: QueueAccess, S>(
     let request_id = record.request_id;
     drop(record);
     drop(staging);
+    // The worker owns accepted work. The client only owns observation.
+    tokio::select! {
+        biased;
+        _ = disconnect => Ok(unobserved(id, mutation)),
+        response = observe(queue, id, mutation, run_id, request_id, context, completion_end) => response,
+    }
+}
+
+async fn observe(
+    queue: &impl QueueAccess,
+    id: Uuid,
+    mutation: bool,
+    run_id: Uuid,
+    request_id: Uuid,
+    context: Option<RequestContext>,
+    completion_end: tokio::time::Instant,
+) -> Result<EncodedResponse> {
     let mut failures = 0usize;
     let mut recovery_end = None;
+    let mut poll_interval = MIN_POLL_INTERVAL;
     loop {
         // QueueAccess::lookup reloads authority and signs a new exchange each
         // time. This helper has no path back to Submit after acceptance.
@@ -93,21 +120,26 @@ pub(super) async fn route<Q: QueueAccess, S>(
         let receipt = match observation {
             Ok(receipt) => receipt,
             Err(error) => {
-                if !mutation && error.code == protocol::ErrorCode::Unauthorized {
-                    // The accepted context can lose object access before its
-                    // receipt is delivered. Report the unreadable result.
-                    return Ok(unobserved(id, mutation));
-                }
                 if !transient(error.code) {
-                    return Ok(route_failure(id, true, error));
+                    return Ok(if mutation {
+                        route_failure(id, true, error)
+                    } else if error.code == protocol::ErrorCode::NotFound {
+                        encode_error(Some(id), error)
+                    } else {
+                        unobserved(id, false)
+                    });
                 }
                 failures += 1;
-                if failures >= MAX_TRANSIENT_FAILURES {
-                    return Ok(unobserved(id, mutation));
-                }
-                let end = *recovery_end
-                    .get_or_insert_with(|| (time::now() + RECOVERY_WINDOW).min(completion_end));
-                let backoff = Duration::from_millis(50 * (1u64 << (failures - 1)));
+                let end = if mutation {
+                    if failures >= MAX_MUTATION_TRANSIENT_FAILURES {
+                        return Ok(unobserved(id, true));
+                    }
+                    *recovery_end
+                        .get_or_insert_with(|| (time::now() + RECOVERY_WINDOW).min(completion_end))
+                } else {
+                    completion_end
+                };
+                let backoff = Duration::from_millis(50 << (failures - 1).min(3));
                 if time::now() + backoff >= end {
                     return Ok(unobserved(id, mutation));
                 }
@@ -116,17 +148,18 @@ pub(super) async fn route<Q: QueueAccess, S>(
             }
         };
         if receipt.run_id != run_id || receipt.request_id != request_id {
-            return Ok(route_failure(id, true, invalid()));
+            return Ok(unobserved(id, mutation));
         }
         failures = 0;
         recovery_end = None;
         if receipt.state == RequestState::Abandoned {
-            return Ok(encode_error(Some(id), unknown()));
+            return Ok(unobserved(id, mutation));
         }
         if receipt.state.terminal() {
             return Ok(encode_synchronous_receipt(receipt));
         }
-        time::sleep_until((time::now() + Duration::from_millis(25)).min(completion_end)).await;
+        time::sleep_until((time::now() + poll_interval).min(completion_end)).await;
+        poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
     }
 }
 
@@ -172,6 +205,7 @@ mod tests {
             &self,
             body: Vec<u8>,
             context: Option<RequestContext>,
+            _disconnect: impl Future + Send,
         ) -> Result<RequestRecord> {
             self.submissions.lock().unwrap().push((body, context));
             Ok(self.accepted.clone())
@@ -245,6 +279,41 @@ mod tests {
             context,
         )
     }
+    async fn route(
+        queue: &Script,
+        body: Vec<u8>,
+        context: Option<RequestContext>,
+        staging: IngressCharge,
+    ) -> Result<EncodedResponse> {
+        super::route(queue, body, context, staging, std::future::pending::<()>()).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn q04_disconnect_stops_observing_the_accepted_request() {
+        let (script, body, context) = fixture_for(false);
+        script
+            .replies
+            .lock()
+            .unwrap()
+            .push_back((Duration::from_secs(30), Ok(terminal(&script))));
+        let (client, disconnected) = tokio::sync::oneshot::channel::<()>();
+        let observation = super::route(
+            &script,
+            body.clone(),
+            Some(context.clone()),
+            IngressCharge(script.released.clone()),
+            disconnected,
+        );
+        let mut observation = std::pin::pin!(observation);
+        assert!(futures_util::poll!(&mut observation).is_pending());
+        assert_eq!(script.active.load(Ordering::SeqCst), 1);
+        drop(client);
+        let closed = time::now();
+        observation.await.unwrap();
+        assert_eq!(time::now(), closed);
+        assert_once(&script, &body, &context, 1);
+    }
+
     fn terminal(script: &Script) -> Receipt {
         Receipt {
             run_id: script.accepted.run_id,
@@ -309,6 +378,39 @@ mod tests {
             assert_eq!(calls[2].3 - began, Duration::from_millis(150));
         }
     }
+    #[tokio::test(start_paused = true)]
+    async fn q04_read_recovers_after_four_overloaded_observations() {
+        let (script, body, context) = fixture_for(false);
+        let original = terminal(&script);
+        let began = time::now();
+        {
+            let mut replies = script.replies.lock().unwrap();
+            replies.extend((0..4).map(|_| (Duration::ZERO, Err(failure(ErrorCode::Overloaded)))));
+            replies.push_back((Duration::ZERO, Ok(original.clone())));
+        }
+
+        let response = route(
+            &script,
+            body.clone(),
+            Some(context.clone()),
+            IngressCharge(script.released.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status, 200);
+        let decoded: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(
+            decoded["data"],
+            serde_json::from_str::<serde_json::Value>(original.result.unwrap().get()).unwrap()
+        );
+        assert_once(&script, &body, &context, 5);
+        let calls = script.observations.lock().unwrap();
+        for (call, elapsed_ms) in calls.iter().zip([0, 50, 150, 350, 750]) {
+            assert_eq!(call.3 - began, Duration::from_millis(elapsed_ms));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn q04_observation_deadline_cancels_slow_recovery_without_resubmission() {
         let (script, body, context) = fixture();

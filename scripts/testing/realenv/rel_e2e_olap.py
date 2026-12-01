@@ -42,7 +42,7 @@ from nabedra import (
 
 SCHEMA = {"id": int, "segment": str, "event_ms": int, "amount": float, "active": bool}
 TOKEN = "d" * 43
-QUERY = {"select": None, "filter": None, "order_by": None, "limit": None}
+QUERY = {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None}
 
 
 def report(case, **details):
