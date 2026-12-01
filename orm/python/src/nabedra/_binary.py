@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-CLI_VERSION = '0.3.0'
+CLI_VERSION = '0.3.1'
 CONFIG_VERSION = 2
 PROTOCOL_VERSION = 1
 BINARY_FAILURE = (
