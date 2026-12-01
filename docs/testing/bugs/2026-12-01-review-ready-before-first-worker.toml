@@ -1,0 +1,14 @@
+id = "REVIEW-ready-before-first-worker"
+title = "Supervised readiness reported ready before the first worker joined, so the first data request failed"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G07"]
+scenarios = []
+found_by = "review"
+found_date = "2026-12-01"
+lowest_regression = "server/src/cluster/runtime.rs a_cluster_that_wants_workers_is_not_ready_without_a_coordinator; scripts/acceptance_first_request.py"
+seed = "unknown"
+why_not_caught = "Readiness tests checked the coordinator only when workers existed; zero-worker readiness was meant for administration and no test sent a data request right after readiness on a fresh start."
+invariant_added = "A cluster whose policy wants workers is not ready until a coordinator answers; the first data request after readiness succeeds."
+fix_commits = ["7f957e824aec63e2697fa790482b619a09ee8e4d"]
+revert_patch_ok = true
