@@ -17,6 +17,8 @@ Nabedra ran on `01ad18826a23777b3e7fbb3180b0a3f06c858c65` with its matching Pyth
 | 100,000 | 1 GiB | 8 | 226 | 207 | 13 | 6 | 13 OverloadedError: worker memory is temporarily unavailable |
 | 100,000 | 1 GiB | 32 | 420 | 341 | 48 | 31 | 36 OverloadedError: request replica capacity exhausted, 12 OverloadedError: worker memory is temporarily unavailable |
 
+The measured Nabedra windows recorded zero expired or unavailable receipts.
+
 The stock 100,000-row run stopped during ingest with `RuntimeError: ingest stopped after 70,000 acknowledged rows: LimitExceededError: snapshot limit exceeded`. A separate standalone 1 GiB run keeps the stock failure visible. The `rel-fix-100k` work was in progress during this measurement.
 
 This benchmark measures end-to-end dashboard query latency and concurrent query throughput on one machine. It compares Nabedra OLAP with PySpark, DuckDB, ClickHouse and Polars across local storage and a local S3-compatible object store.
@@ -116,6 +118,12 @@ The stock Nabedra session started `2026-12-01T00:50:42+01:00` and finished `2026
 [Nabedra tables, hardware and versions](results/2026-12-01-01ad18826a23/report.md) · [Nabedra result JSON](results/2026-12-01-01ad18826a23/results.json) · [Nabedra raw samples](results/2026-12-01-01ad18826a23/latencies.jsonl.gz) · [1 GiB supplemental tables](results/2026-12-01-01ad18826a23/nabedra-1gib/report.md) · [1 GiB supplemental JSON](results/2026-12-01-01ad18826a23/nabedra-1gib/results.json)
 
 The separate 100k 1 GiB Group A session took 8.5 minutes after the build. The earlier sweep reached the end of the 1 million-row tier after 3 hours 42 minutes on this shared host, including the original Nabedra trials and time waiting for the load gate.
+
+### Aggregate-inclusive concurrency
+
+The separate `--mix a+b` Nabedra run recorded 9 timed windows in 16.1 minutes after build. The 10k and 50k windows recorded 6,311 OverloadedError. Its five-query mix includes the grouped aggregate. The report gives each window and error class separately.
+
+[Aggregate-inclusive tables](results/2026-12-01-01ad18826a23/aggregate-mix/report.md) · [Aggregate-inclusive JSON](results/2026-12-01-01ad18826a23/aggregate-mix/results.json) · [Aggregate-inclusive raw samples](results/2026-12-01-01ad18826a23/aggregate-mix/latencies.jsonl.gz)
 
 ### Hardware and versions
 
