@@ -1,5 +1,8 @@
 # OLAP dashboard benchmark
 
+See the [standalone warm-read benchmark](olap-warm-reads.md) for the paired
+comparison of the release and the opt-in partition cache.
+
 ## Release results
 
 Nabedra ran on release SHA `2032319d5f172e32b41280b2c85e2b989b638487` using its own Python ORM, a locked default-feature release build, and standalone `nabedra-db serve` against local RustFS. The runner used the same eight-worker concurrency budget and the stock resource and receipt settings.

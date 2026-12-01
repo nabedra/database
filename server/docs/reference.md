@@ -51,9 +51,9 @@ For local `serve`, `--execution-config PATH` and `--resources-config PATH` read
 strict JSON configuration objects matching
 [the scheduling configuration](../../plans/resource-aware-scheduling.md). Legacy
 `--workers`, `--queue-size`, and `--partition-size` supply defaults when those
-files are absent. Standalone `serve` defaults to four compute threads, a 3 GiB
-worker memory budget, a 1 GiB per-task ceiling and a 256 MiB control reserve.
-Use a host with at least 4 GiB of RAM for this configuration. Heavy tasks can
+files are absent. Standalone `serve` defaults to four compute threads, an 8 GiB
+worker memory budget, a 512 MiB per-task ceiling and a 256 MiB control reserve.
+Set worker memory limits to fit the host's available RAM. Heavy tasks can
 queue while other tasks hold memory. Distributed worker templates carry
 `execution` and each worker's `resources`. Signed enrollment preserves
 heterogeneous CPU and RAM ceilings.
@@ -97,6 +97,22 @@ Use [the scheduler test contract](../../docs/testing/scheduler-contract.md) to a
 individual acceptance cases. `scripts/acceptance_scheduler.py` exercises real TCP
 queue/recovery gates with a local conditional store. Those assertions do not
 establish AWS or Kubernetes behavior.
+
+### Standalone OLAP partition cache
+
+For the native OLAP server, pass `nabedra-db serve --olap-partition-cache` to
+reuse validated, decoded partitions across eligible reads of committed snapshots.
+The cache is **off by default**. Restart without the flag to turn it off.
+The cache starts empty on each restart and applies only to native standalone
+`serve` using the worker's own S3 client.
+
+The cache reserves working memory for the life of the process. Its cap is the
+smallest of **16 MiB**, **one eighth of the configured worker memory limit**, and
+**the working-memory headroom above the standalone startup minimum**. The cap
+includes retained buffers and bookkeeping. If that memory cannot fit cache
+bookkeeping, the server serves reads without caching. Each read still needs its
+ordinary task memory allowance. See the
+[standalone warm-read benchmark](../../docs/benchmarks/olap-warm-reads.md).
 
 ## Build and start
 
