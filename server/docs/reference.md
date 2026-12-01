@@ -119,7 +119,7 @@ support the cache, ordinary reads continue without caching. See the
 Install the native server from crates.io with Rust 1.94.1 or newer and Cargo:
 
 ```sh
-cargo install nabedra-database --version 0.3.0 --locked
+cargo install nabedra-database --version 0.3.1 --locked
 nabedra-db --version
 ```
 

@@ -133,7 +133,7 @@
     }
   },
   "schema": 1,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "python": [
     {"module": "nabedra.agg", "symbol": "Aggregate", "kind": "class", "params": [], "returns": null, "bases": []},
     {"module": "nabedra.agg", "symbol": "Aggregate.column", "kind": "property", "params": [], "returns": "str | None"},
