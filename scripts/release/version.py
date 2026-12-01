@@ -28,7 +28,6 @@ ORM_FIELDS = {
 }
 INSTALL_DOCS = (
     "server/README.md",
-    "server/docs/overview.md",
     "server/docs/reference.md",
     "orm/python/docs/reference.md",
 )
