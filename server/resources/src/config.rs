@@ -82,7 +82,7 @@ impl Default for ExecutionConfig {
             max_workers_per_request: 4,
             max_pending_requests: 1024,
             max_queue_bytes_per_replica: 256 << 20,
-            max_retained_result_bytes_per_worker: 64 << 20,
+            max_retained_result_bytes_per_worker: 512 << 20,
             result_retention_ms: 300_000,
             queue_replication: QueueReplication::AllReadyWorkers,
             queue_lifetime: QueueLifetime::LiveCluster,
@@ -171,5 +171,24 @@ impl WorkerResources {
             return Err(ConfigError("queue, results and task exceed worker memory"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_receipt_budget_fits_fixed_worker() {
+        let execution = ExecutionConfig::default();
+        let resources = WorkerResources {
+            max_threads: 4,
+            memory_limit_bytes: 3 << 30,
+            task_memory_limit_bytes: 1 << 30,
+            control_memory_reserve_bytes: 256 << 20,
+        };
+
+        assert_eq!(execution.max_retained_result_bytes_per_worker, 512 << 20);
+        assert_eq!(resources.validate_execution(&execution), Ok(()));
     }
 }
