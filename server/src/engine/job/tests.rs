@@ -251,6 +251,30 @@ async fn captured_partition_accounting_and_deposit_identity() {
             }
             _ => (),
         }
+        let mut count = j.clone();
+        count.task = Task::Count {
+            file: input.clone(),
+            query: serde_json::from_str(
+                r#"{"select":null,"filter":{"op":"gt","column":"id","value":1},
+                    "group_by":null,"aggregates":null,"order_by":null,"limit":1}"#,
+            )
+            .unwrap(),
+        };
+        match f.run(count).await {
+            Ok((r, lease)) => {
+                assert_eq!(mode, "valid");
+                assert!(matches!(
+                    r.result,
+                    JobResult::Count {
+                        source_rows: 3,
+                        source_payload_bytes,
+                        matched_rows: 2,
+                    } if source_payload_bytes == payload_bytes
+                ));
+                lease.dispose().await.unwrap();
+            }
+            Err(_) => assert_ne!(mode, "valid"),
+        }
         j.task = Task::Get {
             file: input,
             key: Key::Int64(1),

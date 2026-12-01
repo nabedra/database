@@ -65,31 +65,13 @@ pub(crate) fn run_captured<B: ObjectStore>(
             file.as_ref()
         }
     };
-    let loaded = file
-        .map(|file| {
-            let file = match file {
-                FileInput::Legacy { object, row_count } => ReadFile::Legacy {
-                    object: object.clone(),
-                    row_count: *row_count,
-                },
-                FileInput::Partition {
-                    object,
-                    range,
-                    row_count,
-                    byte_size,
-                    payload_bytes,
-                } => ReadFile::Partition(PartitionFile {
-                    object: object.clone(),
-                    range: range.clone(),
-                    row_count: *row_count,
-                    byte_size: *byte_size,
-                    payload_bytes: *payload_bytes,
-                }),
-            };
-            partition::load_file(runtime, storage, &job.table, &file).map_err(JobError::from)
-        })
-        .transpose()?;
-    run_loaded(job, loaded, output)
+    let file = file.map(read_file);
+    let bytes = file
+        .as_ref()
+        .map(|file| partition::read_file_bytes(runtime, storage, &job.table, file))
+        .transpose()?
+        .unwrap_or_default();
+    run_file(job, file.as_ref(), bytes, output)
 }
 
 pub(crate) struct CapturedInput {
@@ -103,7 +85,11 @@ fn captured_file(job: &JobEnvelope) -> Option<ReadFile> {
         }
         Task::Prepare { file, .. } => file.as_ref(),
     };
-    file.map(|file| match file {
+    file.map(read_file)
+}
+
+fn read_file(file: &FileInput) -> ReadFile {
+    match file {
         FileInput::Legacy { object, row_count } => ReadFile::Legacy {
             object: object.clone(),
             row_count: *row_count,
@@ -121,7 +107,7 @@ fn captured_file(job: &JobEnvelope) -> Option<ReadFile> {
             byte_size: *byte_size,
             payload_bytes: *payload_bytes,
         }),
-    })
+    }
 }
 /// Memory one captured job needs: its decoded input partition plus the rows a
 /// mutation adds. The coordinator charges this estimate to the worker in its
@@ -271,11 +257,34 @@ pub(crate) fn run_prepared(
             return Err(failure(ErrorCode::ValidationError));
         }
     }
-    let loaded = input
-        .file
-        .map(|file| {
-            partition::decode_downloaded(&job.table, &file, input.bytes).map_err(JobError::from)
-        })
+    run_file(job, input.file.as_ref(), input.bytes, output)
+}
+
+fn run_file(
+    job: &JobEnvelope,
+    file: Option<&ReadFile>,
+    bytes: Vec<u8>,
+    output: &mut LocalOutput<'_>,
+) -> Result<ResultEnvelope, JobError> {
+    if let Task::Count { query, .. } = &job.task
+        && !query.is_aggregate()
+        && let Some(file @ ReadFile::Partition(_)) = file
+    {
+        let (source_rows, source_payload_bytes, matched_rows) =
+            partition::count_downloaded(&job.table, file, bytes, query)?;
+        output.check(job)?;
+        return output.accept(
+            job,
+            JobResult::Count {
+                source_rows: source_rows as u64,
+                source_payload_bytes: source_payload_bytes as u64,
+                matched_rows,
+            },
+            Vec::new(),
+        );
+    }
+    let loaded = file
+        .map(|file| partition::decode_downloaded(&job.table, file, bytes))
         .transpose()?;
     run_loaded(job, loaded, output)
 }

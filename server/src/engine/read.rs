@@ -175,22 +175,21 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 .await;
         }
         let query = payload.query.clone();
-        let parts = partition::map_prepared(
+        let mut parts = Vec::new();
+        partition::for_each_downloaded(
             self.worker_pool(),
             self.storage(),
             table,
             partition::files(&entry),
             |file| Some(file.clone()),
             PartitionTask::Read,
-            move |_, loaded| {
-                Ok((
-                    (
-                        loaded.rows.len(),
-                        loaded.payload_bytes,
-                        query::local_count(&query, &loaded.rows),
-                    ),
-                    64,
-                ))
+            move |_, table, file, bytes| {
+                let file = file.expect("count always selects a file");
+                Ok((partition::count_downloaded(table, file, bytes, &query)?, 64))
+            },
+            |_, part| {
+                parts.push(part);
+                Ok(())
             },
         )
         .await?;

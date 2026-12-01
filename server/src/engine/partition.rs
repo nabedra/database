@@ -1,5 +1,5 @@
 //! Shared synchronous file validation and bounded indexed worker dispatch.
-use super::aggregate;
+use super::{aggregate, query};
 use crate::worker_pool::WorkerRuntime;
 use crate::{
     partition_size::MAX_PARTITION_BYTES,
@@ -43,14 +43,14 @@ pub(super) struct LoadedRows {
     pub payload_bytes: usize,
 }
 
-/// Call on a worker, outside block_on. Only the bounded storage download uses IO.
+/// Call on a worker, outside block_on, to download a bounded object.
 /// Metadata must belong to the operation's captured, validated catalog.
-pub(super) fn load_file<B: ObjectStore>(
+pub(super) fn read_file_bytes<B: ObjectStore>(
     runtime: &WorkerRuntime,
     storage: &Storage<B>,
     table: &TableDescriptor,
     file: &ReadFile,
-) -> Result<LoadedRows, ProtocolError> {
+) -> Result<Vec<u8>, ProtocolError> {
     let (object, mut cap, count) = match file {
         ReadFile::Legacy { object, row_count } => (
             ObjectKey::parse_snapshot(object, table.id),
@@ -86,16 +86,7 @@ pub(super) fn load_file<B: ObjectStore>(
     {
         return Err(corrupt());
     }
-    let rows = snapshot::decode(table, Bytes::from(object.bytes), Some(count as u64))?;
-    let partition = match file {
-        ReadFile::Partition(f) => Some((&f.range, f.payload_bytes)),
-        ReadFile::Legacy { .. } => None,
-    };
-    let payload_bytes = validate_partition_rows(table, &rows, partition)?;
-    Ok(LoadedRows {
-        rows,
-        payload_bytes,
-    })
+    Ok(object.bytes)
 }
 
 fn legacy_input_cap(
@@ -181,11 +172,19 @@ pub(crate) fn decode_downloaded(
     file: &ReadFile,
     bytes: Vec<u8>,
 ) -> Result<LoadedRows, ProtocolError> {
+    decode_file(table, file, Bytes::from(bytes))
+}
+
+fn decode_file(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Bytes,
+) -> Result<LoadedRows, ProtocolError> {
     let count = match file {
         ReadFile::Legacy { row_count, .. } => *row_count,
         ReadFile::Partition(f) => f.row_count,
     };
-    let rows = snapshot::decode(table, Bytes::from(bytes), Some(count))?;
+    let rows = snapshot::decode(table, bytes, Some(count))?;
     let partition = match file {
         ReadFile::Partition(f) => Some((&f.range, f.payload_bytes)),
         ReadFile::Legacy { .. } => None,
@@ -196,6 +195,27 @@ pub(crate) fn decode_downloaded(
         payload_bytes,
     })
 }
+
+pub(super) fn count_downloaded(
+    table: &TableDescriptor,
+    file: &ReadFile,
+    bytes: Vec<u8>,
+    query: &Query,
+) -> Result<(usize, usize, u64), ProtocolError> {
+    let bytes = Bytes::from(bytes);
+    if let ReadFile::Partition(partition) = file
+        && let Some(count) = query::parquet::try_count(table, partition, bytes.clone(), query)
+    {
+        return Ok(count);
+    }
+    let loaded = decode_file(table, file, bytes)?;
+    Ok((
+        loaded.rows.len(),
+        loaded.payload_bytes,
+        query::local_count(query, &loaded.rows),
+    ))
+}
+
 pub(super) struct Buffered<T> {
     pub value: T,
     pub charge: crate::scheduling::MemoryCharge,
@@ -290,10 +310,51 @@ where
     Ok(output.into_iter().map(|(_, value)| value).collect())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn for_each_prepared<B, I, T, S, F, C>(
+    pool: &WorkerPool,
+    storage: &Storage<B>,
+    table: TableDescriptor,
+    inputs: Vec<(usize, I)>,
+    select: S,
+    task: PartitionTask<'_>,
+    work: F,
+    consume: C,
+) -> Result<(), ProtocolError>
+where
+    B: ObjectStore,
+    I: Send + 'static,
+    T: Send + 'static,
+    S: Fn(&I) -> Option<ReadFile>,
+    F: Fn(I, LoadedRows) -> Result<(T, u64), ProtocolError> + Send + Sync + 'static,
+    C: FnMut(usize, Buffered<T>) -> Result<(), ProtocolError>,
+{
+    for_each_downloaded(
+        pool,
+        storage,
+        table,
+        inputs,
+        select,
+        task,
+        move |input, table, file, bytes| {
+            let loaded = match file {
+                Some(file) => decode_downloaded(table, file, bytes)?,
+                None => LoadedRows {
+                    rows: Vec::new(),
+                    payload_bytes: 0,
+                },
+            };
+            work(input, loaded)
+        },
+        consume,
+    )
+    .await
+}
+
 /// Download under memory-only reservations, then acquire CPU using that memory.
 /// A consumer can release unnecessary output before the next partition runs.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn for_each_prepared<B, I, T, S, F, C>(
+pub(super) async fn for_each_downloaded<B, I, T, S, F, C>(
     pool: &WorkerPool,
     storage: &Storage<B>,
     table: TableDescriptor,
@@ -308,7 +369,10 @@ where
     I: Send + 'static,
     T: Send + 'static,
     S: Fn(&I) -> Option<ReadFile>,
-    F: Fn(I, LoadedRows) -> Result<(T, u64), ProtocolError> + Send + Sync + 'static,
+    F: Fn(I, &TableDescriptor, Option<&ReadFile>, Vec<u8>) -> Result<(T, u64), ProtocolError>
+        + Send
+        + Sync
+        + 'static,
     C: FnMut(usize, Buffered<T>) -> Result<(), ProtocolError>,
 {
     use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -358,14 +422,7 @@ where
                 };
                 let job = pool
                     .submit_buffered(request, 1, vec![charge], budget, move |_, _| {
-                        let loaded = match file {
-                            Some(file) => decode_downloaded(&table, &file, bytes)?,
-                            None => LoadedRows {
-                                rows: Vec::new(),
-                                payload_bytes: 0,
-                            },
-                        };
-                        work(input, loaded)
+                        work(input, &table, file.as_ref(), bytes)
                     })
                     .await?;
                 let ((value, retained), mut charge) = job.receive().await?;
