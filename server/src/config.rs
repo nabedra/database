@@ -131,6 +131,10 @@ impl Config {
             ))?;
         let resources = supplied_resources.unwrap_or(WorkerResources {
             max_threads: options.workers as u64,
+            #[cfg(feature = "olap")]
+            memory_limit_bytes: 3 << 30,
+            #[cfg(feature = "olap")]
+            task_memory_limit_bytes: 1 << 30,
             ..Default::default()
         });
         let execution = supplied_execution.unwrap_or(ExecutionConfig {

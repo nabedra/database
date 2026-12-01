@@ -73,21 +73,32 @@ pub(crate) fn encode_partition_range_each(
     }
     let mut pending = vec![(0, rows.len(), range)];
     let working = super::memory_shape(table, rows.len(), rows.iter().map(row_payload).sum(), 0)?;
+    // Keep room for the next mutation's input and output buffers. Encoded
+    // bytes alone do not reflect the cost of decoding a wide partition.
+    let memory_target =
+        crate::scheduling::task_memory_limit().map_or(u64::MAX, |budget| budget / 8 * 3);
     let mut retained_encoded = 0u64;
     while let Some((start, end, range)) = pending.pop() {
         let slice = &rows[start..end];
+        let payload = slice.iter().map(row_payload).sum::<usize>();
+        let encoded_target = if slice.len() == 1 {
+            MAX_PARTITION_BYTES
+        } else {
+            let decoded = super::memory_shape(table, slice.len(), payload, 0)?;
+            // The shape charges four times the encoded file length.
+            let available = memory_target.saturating_sub(decoded) / 4;
+            target
+                .bytes()
+                .min(usize::try_from(available).unwrap_or(usize::MAX))
+        };
         let simultaneous = retained_encoded
             .checked_mul(4)
             .and_then(|bytes| bytes.checked_add(working))
             .ok_or_else(limit)?;
-        let attempt = encode_bounded(table, slice, simultaneous);
-        let split = match &attempt {
-            Ok(bytes) => bytes.len() > target.bytes() && slice.len() > 1,
-            Err(e) => e.code == ErrorCode::LimitExceeded && slice.len() > 1,
-        };
+        let attempt = encode_bounded(table, slice, simultaneous, encoded_target);
+        let split =
+            slice.len() > 1 && matches!(&attempt, Err(e) if e.code == ErrorCode::LimitExceeded);
         if split {
-            // Drop a soft-target overflow before retrying the smaller children.
-            drop(attempt);
             let middle = start + slice.len() / 2;
             let boundary = key(table, &rows[middle]);
             pending.push((
@@ -114,7 +125,7 @@ pub(crate) fn encode_partition_range_each(
             emit(EncodedPartition {
                 range,
                 row_count: slice.len() as u64,
-                payload_bytes: slice.iter().map(row_payload).sum::<usize>() as u64,
+                payload_bytes: payload as u64,
                 bytes,
             })?;
         }
@@ -126,10 +137,16 @@ fn encode_bounded(
     table: &TableDescriptor,
     rows: &[Row],
     working_bytes: u64,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolError> {
+    if max_bytes == 0 {
+        return Err(limit());
+    }
     let mut sink = BoundedSink {
+        bytes: Vec::new(),
+        exceeded: false,
         working_bytes,
-        ..Default::default()
+        max_bytes,
     };
     let result = encode_into(table, rows, &mut sink);
     if sink.exceeded {
@@ -142,15 +159,15 @@ fn encode_bounded(
     Ok(sink.bytes)
 }
 
-#[derive(Default)]
 struct BoundedSink {
     bytes: Vec<u8>,
     exceeded: bool,
     working_bytes: u64,
+    max_bytes: usize,
 }
 impl Write for BoundedSink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let remaining = MAX_PARTITION_BYTES - self.bytes.len();
+        let remaining = self.max_bytes - self.bytes.len();
         if bytes.len() > remaining {
             self.exceeded = true;
             return Err(io::Error::other("partition byte limit exceeded"));

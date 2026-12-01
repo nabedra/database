@@ -15,11 +15,10 @@ use crate::{
         payload::aggregate::IO_BUFFER_BYTES,
     },
     partition_size::PartitionSize,
-    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError},
+    protocol::{ErrorCode, Key, Outcome, ProtocolError},
     snapshot,
     storage::{ObjectStore, PartitionFile, Storage},
 };
-use std::collections::BTreeMap;
 
 pub(crate) fn run_captured<B: ObjectStore>(
     runtime: &WorkerRuntime,
@@ -176,35 +175,15 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
     let Some(query) = job.task.aggregate_query() else {
         return Ok(input.max(4096));
     };
-    let mut string_copies = BTreeMap::new();
-    for column in query.group_by.iter().flatten().chain(
-        query
-            .aggregates
-            .iter()
-            .flatten()
-            .filter_map(|spec| spec.column.as_ref()),
-    ) {
-        if job.table.schema[column] == ColumnType::Utf8 {
-            *string_copies.entry(column).or_insert(0u64) += 1;
-        }
-    }
-    // A group can retain each requested key and each string extreme. Even
-    // repeated aggregates on the same column can own separate strings.
-    let copies = string_copies.into_values().max().unwrap_or_default();
-    let groups = if query.group_by.is_some() {
-        count
-    } else {
-        count.min(1)
-    };
-    let group_bytes = aggregate::group_fixed_bytes(query)
-        .checked_mul(groups)
-        .and_then(|bytes| bytes.checked_add(payload.checked_mul(copies)?))
-        .ok_or_else(limit)?;
     let decoded = snapshot::memory_shape(&job.table, count as usize, payload as usize, 0)?;
-    let fold = decoded
-        .max(IO_BUFFER_BYTES)
-        .checked_add(group_bytes)
-        .ok_or_else(limit)?;
+    let fold = aggregate::fold_memory(
+        &job.table,
+        query,
+        count,
+        payload,
+        decoded.max(IO_BUFFER_BYTES),
+    )
+    .ok_or_else(limit)?;
     Ok(input.max(fold))
 }
 
@@ -295,8 +274,7 @@ pub(crate) fn run_prepared(
     let loaded = input
         .file
         .map(|file| {
-            partition::decode_downloaded(&job.table, &file, input.bytes)
-                .map_err(JobError::from)
+            partition::decode_downloaded(&job.table, &file, input.bytes).map_err(JobError::from)
         })
         .transpose()?;
     run_loaded(job, loaded, output)

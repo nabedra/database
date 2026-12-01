@@ -51,8 +51,12 @@ For local `serve`, `--execution-config PATH` and `--resources-config PATH` read
 strict JSON configuration objects matching
 [the scheduling configuration](../../plans/resource-aware-scheduling.md). Legacy
 `--workers`, `--queue-size`, and `--partition-size` supply defaults when those
-files are absent. Distributed worker templates carry `execution` and each
-worker's `resources`; signed enrollment preserves heterogeneous CPU/RAM ceilings.
+files are absent. Standalone `serve` defaults to four compute threads, a 3 GiB
+worker memory budget, a 1 GiB per-task ceiling and a 256 MiB control reserve.
+Use a host with at least 4 GiB of RAM for this configuration. Heavy tasks can
+queue while other tasks hold memory. Distributed worker templates carry
+`execution` and each worker's `resources`. Signed enrollment preserves
+heterogeneous CPU and RAM ceilings.
 Each worker reports its actual limits, derived coordination capacity, and bounded
 control thread/transport overhead in its startup announcement. The binary uses
 two Tokio network threads and at most four Tokio blocking threads; each worker
@@ -452,21 +456,29 @@ duplicate-key validation.
 | Catalog root, including schemas and partition references | 1 MiB. About 1,900 ten-column tables, depending on the schemas and partition counts. |
 | Insert batch or collected row result | 10,000 rows |
 | Table | 100,000 rows |
+| Columns per table | 128 |
 | Decoded logical row payload per table | 64 MiB |
 | Closed bytes per new partition file, including metadata | 64 MiB = 67,108,864 bytes |
 
 Keyed reads, row queries and aggregates read whole touched partitions. A
-projection does not prune Parquet columns or row groups. One partition file
-is decoded within one task's memory budget
-(`task_memory_limit_bytes`, 512 MiB by default). The budget is estimated as 768 bytes per cell,
-256 bytes per row, four times the decoded payload and four times the encoded file. A partition
-larger than that fails with `limit_exceeded`, so a wide table reaches fewer rows than the table
-limit: at the default budget, about 95,000 rows of 7 columns or 67,000 rows of 10 columns, fewer
-with large values. A limited row collect keeps at most the requested number of candidates per
-partition. With `select`, it retains the selected columns, the sort column and the primary key
-used to break ties. The reducer charges those candidates to the request memory
-budget. A selective filter can reduce matching rows. A small response can
-still hit a partition or reducer memory ceiling.
+projection does not prune Parquet columns or row groups. The logical payload
+charges 8 bytes per row, plus 8 bytes and the UTF-8 column-name length per cell.
+It also charges the value length in UTF-8 bytes for strings, 8 bytes for numbers,
+and 1 byte for booleans. A 128-column table reaches the logical payload cap
+before the row cap.
+
+Partition tasks use a conservative estimate of 768 bytes per cell, 256 bytes
+per row, four times the decoded payload and four times the encoded file size.
+Writes split a multi-row partition above three-eighths of the task budget
+(384 MiB of estimated memory on standalone defaults) or the configured Parquet
+byte target. This leaves room to prepare the next batch from the same key
+range. Use smaller batches if a wide input reaches the JSON or task memory
+ceiling. A limited row collect keeps at most the requested number of candidates
+per partition. The standalone reducer drops candidates outside the global limit
+as partitions finish. With `select`, it retains the selected columns, the sort
+column and the primary key used to break ties. The reducer charges the retained
+candidates to its request memory budget. A selective filter can reduce
+matching rows. A small response can still hit a task or result memory ceiling.
 
 Partitioning does not multiply table, request, batch or result limits.
 Oversized results return HTTP 413 `limit_exceeded` without truncation.

@@ -2,6 +2,53 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn wide_partitions_split_below_the_encoded_byte_target() {
+    let task_budget = 2 << 20;
+    let table = TableDescriptor {
+        id: uuid::Uuid::nil(),
+        name: "items".into(),
+        key: "id".into(),
+        format: crate::protocol::TableFormat::Parquet,
+        schema: std::iter::once(("id".into(), crate::protocol::ColumnType::Int64))
+            .chain((0..10).map(|i| (format!("c{i}"), crate::protocol::ColumnType::Int64)))
+            .collect(),
+    };
+    let rows = (0..100)
+        .map(|id| {
+            table
+                .schema
+                .keys()
+                .map(|name| (name.clone(), Scalar::Int64(id)))
+                .collect::<Row>()
+        })
+        .collect();
+    let range = KeyRange {
+        lower: None,
+        upper: None,
+    };
+    crate::scheduling::with_task_limit(task_budget, || {
+        let parts = encode_partition_range(&table, rows, range, PartitionSize::default()).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].range.upper, Some(Key::Int64(50)));
+        assert_eq!(parts[1].range.lower, Some(Key::Int64(50)));
+        for part in parts {
+            assert_eq!(part.row_count, 50);
+            assert!(
+                super::super::memory_shape(
+                    &table,
+                    part.row_count as usize,
+                    part.payload_bytes as usize,
+                    part.bytes.len(),
+                )
+                .unwrap()
+                    <= task_budget * 3 / 8
+            );
+            super::super::decode(&table, part.bytes.into(), Some(part.row_count)).unwrap();
+        }
+    });
+}
+
+#[test]
 fn incremental_emission_stops_on_error_and_validates_all_rows_before_output() {
     let table: TableDescriptor = serde_json::from_value(json!({"id":"00000000-0000-0000-0000-000000000006","name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"})).unwrap();
     let rows: Vec<Row> = [3, 1, 2]

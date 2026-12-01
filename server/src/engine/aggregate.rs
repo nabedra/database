@@ -261,6 +261,40 @@ pub(crate) fn group_fixed_bytes(query: &Query) -> u64 {
         + (query.aggregates.as_ref().map_or(0, Vec::len) * size_of::<Partial>()) as u64
 }
 
+/// Upper bound for a partition fold, including one distinct group per input
+/// row and separate retained strings when an aggregate repeats a column.
+pub(crate) fn fold_memory(
+    table: &TableDescriptor,
+    query: &Query,
+    count: u64,
+    payload: u64,
+    input: u64,
+) -> Option<u64> {
+    let mut string_copies = BTreeMap::new();
+    for column in query.group_by.iter().flatten().chain(
+        query
+            .aggregates
+            .iter()
+            .flatten()
+            .filter_map(|spec| spec.column.as_ref()),
+    ) {
+        if table.schema[column] == ColumnType::Utf8 {
+            *string_copies.entry(column).or_insert(0u64) += 1;
+        }
+    }
+    let copies = string_copies.into_values().max().unwrap_or_default();
+    let groups = if query.group_by.is_some() {
+        count
+    } else {
+        count.min(1)
+    };
+    input.checked_add(
+        group_fixed_bytes(query)
+            .checked_mul(groups)?
+            .checked_add(payload.checked_mul(copies)?)?,
+    )
+}
+
 fn group_bytes(key: &GroupKey, group: &Group, fixed: u64) -> u64 {
     fixed
         + key
