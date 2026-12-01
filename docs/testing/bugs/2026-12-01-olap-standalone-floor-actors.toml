@@ -1,0 +1,14 @@
+id = "OLAP-STANDALONE-FLOOR-ACTORS"
+title = "Ready standalone OLAP can stall the first operation at its validated memory floor"
+class = "resource-release-order"
+module = "olap"
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["M02"]
+found_by = "acceptance"
+found_date = "2026-12-01"
+lowest_regression = "specs/olap/partition-cache-budget/mutants/double_charge_actors.cfg"
+seed = "unknown"
+why_not_caught = "The startup model checked the floor before a live request actor charged its working memory."
+invariant_added = "At the validated floor the stage fits with pending actors already charged, the ingress allowance available, and room for one maximum-size child."
+fix_commits = ["fad3ddf5a3e29dd4f52d69659a2235a05b86cec4"]
+revert_patch_ok = false
