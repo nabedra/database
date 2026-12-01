@@ -730,6 +730,123 @@ mod tests {
     use super::*;
     use crate::storage::{Download, Namespace, Storage, StorageError, WriteCondition};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn q02_default_standalone_admits_32_dashboard_collects() {
+        use serde_json::json;
+
+        let config = crate::config::Config::from_lookup(Default::default(), |name| match name {
+            "NABEDRA_S3_BUCKET" => Ok("dashboard".into()),
+            "NABEDRA_TOKEN" => Ok("test-token".into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        let (pool, threads) = crate::worker_pool::WorkerPool::start_with_resources(
+            config.resources(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let engine = Engine::new(
+            Storage::new(
+                crate::test_storage::Fake::default(),
+                Namespace::new("dashboard/").unwrap(),
+            ),
+            pool,
+            config.execution().partition_size,
+        );
+        let queue = LocalQueue::new(&engine, config.execution(), false).unwrap();
+        let fence = queue.initialize(&engine).await.unwrap();
+        let request = |operation, payload| {
+            serde_json::to_vec(&json!({
+                "request_id": nabedra_rt::ids::uuid_v4(),
+                "operation": operation,
+                "payload": payload
+            }))
+            .unwrap()
+        };
+        let created = engine
+            .execute_identified(
+                request(
+                    "table.create",
+                    json!({
+                        "name": "events", "key": "id", "format": "parquet",
+                        "schema": {"id": "int64", "country": "utf8"}
+                    }),
+                ),
+                fence,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status, 200);
+        let table_id = serde_json::from_slice::<serde_json::Value>(&created.body).unwrap()["data"]
+            ["id"]
+            .clone();
+        let inserted = engine
+            .execute_identified(
+                request(
+                    "table.insert_many",
+                    json!({
+                        "table_id": table_id,
+                        "rows": [{"id": 1, "country": "ES"}, {"id": 2, "country": "ES"}]
+                    }),
+                ),
+                fence,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted.status, 200);
+
+        let projection = json!({
+            "select": ["id"], "filter": null, "limit": null,
+            "group_by": null, "aggregates": null,
+            "order_by": {"column": "id", "desc": false}
+        });
+        let grouped = json!({
+            "select": null, "filter": null, "limit": null, "order_by": null,
+            "group_by": ["country"],
+            "aggregates": [{"name": "events", "fn": "count", "column": null}]
+        });
+        // All admissions complete on this runtime turn, before the queued
+        // actors can start and release their initial receipt reservations.
+        let admitted = futures_util::future::join_all((0..32).map(|client| {
+            let query = if client % 2 == 0 {
+                &grouped
+            } else {
+                &projection
+            };
+            let body = request(
+                "query.collect",
+                json!({"table_id": table_id, "query": query}),
+            );
+            queue.submit(engine.clone(), body)
+        }))
+        .await;
+        let rejections: Vec<_> = admitted
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .collect();
+        assert!(
+            rejections.is_empty(),
+            "{} admissions failed: {:?}",
+            rejections.len(),
+            rejections.first()
+        );
+
+        for (client, record) in admitted.into_iter().enumerate() {
+            let response = queue.wait(&engine, &record.unwrap()).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(response.status, 200, "{body}");
+            let expected = if client % 2 == 0 {
+                json!([{"country": "ES", "events": 2}])
+            } else {
+                json!([{"id": 1}, {"id": 2}])
+            };
+            assert_eq!(body["data"], expected);
+        }
+        threads.shutdown().await.unwrap();
+    }
     #[tokio::test(start_paused = true)]
     async fn m03_local_read_retries_overload_and_keeps_definite_exhaustion() {
         for (available_on, expected_attempts, expected_status) in [(2, 2, 200), (8, 7, 429)] {
