@@ -1,0 +1,14 @@
+id = "RELEASE-olap-standalone-dashboard-receipts"
+title = "Stock standalone refuses concurrent small collects without a row limit"
+class = "other"
+module = "scheduler"
+guarantees = ["OLAP-G06", "OLAP-G07", "SCHED-G01"]
+scenarios = ["Q02"]
+found_by = "acceptance"
+found_date = "2026-12-01"
+lowest_regression = "server/src/api/queue.rs q02_default_standalone_admits_32_dashboard_collects"
+seed = 20261130
+why_not_caught = "The dashboard test used bounded top-N, count and point reads. It did not overlap unbounded grouped aggregates and projections."
+invariant_added = "Stock standalone admits 32 overlapping small unbounded grouped aggregates and projections, accounts for their estimated result bytes, and retains exact successful receipts. The existing result-cap test requires a definite retryable error when an encoded result cannot fit."
+fix_commits = ["eeb80bcd0351867fa1b5547cff9ac4203ce5c845"]
+revert_patch_ok = true

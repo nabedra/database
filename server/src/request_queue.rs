@@ -18,6 +18,7 @@ const SMALL_RESULT_BYTES: usize = 4 << 10;
 const MIN_VARIABLE_RESULT_BYTES: usize = 16 << 10;
 const ESTIMATED_CELL_BYTES: u64 = 64;
 const UNPROJECTED_COLUMNS: u64 = 8;
+const ESTIMATED_UNLIMITED_COLLECT_ROWS: u64 = 256;
 
 #[derive(Debug, Clone, Copy)]
 pub struct QueueLimits {
@@ -241,6 +242,7 @@ pub struct RequestQueue {
     limits: QueueLimits,
     metadata_bytes_per_record: usize,
     reserve_read_results: bool,
+    estimate_unlimited_collects: bool,
     next_sequence: u64,
     records: BTreeMap<Arc<RequestKey>, StoredRecord>,
     sequences: BTreeSet<u64>,
@@ -286,7 +288,15 @@ pub struct ValidatedRecord {
 }
 impl ValidatedRecord {
     pub fn prepare(record: RequestRecord) -> Result<Self, QueueError> {
-        let initial_read_reservation = validate_record_contents(&record)?;
+        Self::prepare_for_queue(record, false)
+    }
+
+    fn prepare_for_queue(
+        record: RequestRecord,
+        estimate_unlimited_collects: bool,
+    ) -> Result<Self, QueueError> {
+        let initial_read_reservation =
+            validate_record_contents(&record, estimate_unlimited_collects)?;
         Ok(Self {
             record,
             initial_read_reservation,
@@ -321,41 +331,44 @@ impl ValidatedResponse {
     }
 }
 
-fn initial_read_reservation(operation: &protocol::Operation) -> Option<usize> {
+fn initial_read_reservation(
+    operation: &protocol::Operation,
+    estimate_unlimited_collects: bool,
+) -> Option<usize> {
     match operation {
         protocol::Operation::Count(_) | protocol::Operation::Explain(_) => Some(SMALL_RESULT_BYTES),
         protocol::Operation::Collect(payload) => {
             // Column count and row limit estimate the typical size. Variable
             // values can exceed this estimate and must obtain more capacity.
             // An aggregate row has its group keys and aggregates as columns.
-            // A global aggregate returns at most one row; a grouped one
-            // returns up to `limit` groups (unknown without a limit).
+            // A global aggregate returns at most one row. For other local
+            // collects without a limit, reserve for a dashboard-sized result.
+            // Settlement charges the encoded size before it reports success.
             let query = &payload.query;
             let rows = match (&query.aggregates, &query.group_by) {
                 (Some(_), None) => Some(query.limit.map_or(1, |limit| limit.min(1))),
-                _ => query.limit,
+                _ => query
+                    .limit
+                    .or(estimate_unlimited_collects.then_some(ESTIMATED_UNLIMITED_COLLECT_ROWS)),
             };
-            Some(
-                rows
-                    .map_or(protocol::MAX_BODY_BYTES, |rows| {
-                        let columns = match &query.aggregates {
-                            Some(aggregates) => (aggregates.len()
-                                + query.group_by.as_ref().map_or(0, Vec::len))
-                                as u64,
-                            None => query
-                                .select
-                                .as_ref()
-                                .map_or(UNPROJECTED_COLUMNS, |fields| fields.len() as u64),
-                        };
-                        (rows
-                            .saturating_mul(columns)
-                            .saturating_mul(ESTIMATED_CELL_BYTES)
-                            .clamp(
-                                MIN_VARIABLE_RESULT_BYTES as u64,
-                                protocol::MAX_BODY_BYTES as u64,
-                            )) as usize
-                    }),
-            )
+            Some(rows.map_or(protocol::MAX_BODY_BYTES, |rows| {
+                let columns = match &query.aggregates {
+                    Some(aggregates) => {
+                        (aggregates.len() + query.group_by.as_ref().map_or(0, Vec::len)) as u64
+                    }
+                    None => query
+                        .select
+                        .as_ref()
+                        .map_or(UNPROJECTED_COLUMNS, |fields| fields.len() as u64),
+                };
+                (rows
+                    .saturating_mul(columns)
+                    .saturating_mul(ESTIMATED_CELL_BYTES)
+                    .clamp(
+                        MIN_VARIABLE_RESULT_BYTES as u64,
+                        protocol::MAX_BODY_BYTES as u64,
+                    )) as usize
+            }))
         }
         operation if !operation.is_mutation() => Some(MIN_VARIABLE_RESULT_BYTES),
         _ => None,
@@ -369,7 +382,10 @@ struct FinishOptions {
     replicate_read: bool,
 }
 
-fn validate_record_contents(record: &RequestRecord) -> Result<Option<usize>, QueueError> {
+fn validate_record_contents(
+    record: &RequestRecord,
+    estimate_unlimited_collects: bool,
+) -> Result<Option<usize>, QueueError> {
     // Recovery validates accepted credentials at their original epoch.
     if let Some(c) = &record.context {
         c.validate(0).map_err(|_| QueueError::Invalid)?;
@@ -386,7 +402,7 @@ fn validate_record_contents(record: &RequestRecord) -> Result<Option<usize>, Que
         if record.digest != digest(&record.body) || request.request_id != record.request_id {
             return Err(QueueError::Invalid);
         }
-        initial_read_reservation(&request.operation)
+        initial_read_reservation(&request.operation, estimate_unlimited_collects)
     };
     if record.grown_result_reservation().is_some_and(|bytes| {
         !record.accepted
@@ -465,6 +481,20 @@ impl RequestQueue {
         Ok(queue)
     }
 
+    #[cfg(feature = "olap")]
+    pub(crate) fn new_standalone_olap(
+        run_id: Uuid,
+        scheduler_term: u64,
+        limits: QueueLimits,
+        member: Uuid,
+    ) -> Result<Self, QueueError> {
+        let mut queue = Self::new_olap(run_id, scheduler_term, 1, limits, [member].into())?;
+        // Standalone can grow its reservation atomically at settlement.
+        // Replicated queues keep their existing estimate and wire validation.
+        queue.estimate_unlimited_collects = true;
+        Ok(queue)
+    }
+
     /// Additional fixed worker metadata shares the queue-byte ceiling. Existing
     /// runtimes use zero; callers reserve each slot before installing a record.
     pub(crate) fn new_with_metadata_overhead(
@@ -491,6 +521,7 @@ impl RequestQueue {
             limits,
             metadata_bytes_per_record,
             reserve_read_results: false,
+            estimate_unlimited_collects: false,
             next_sequence: 1,
             records: BTreeMap::new(),
             sequences: BTreeSet::new(),
@@ -650,7 +681,10 @@ impl RequestQueue {
         Ok(())
     }
     pub fn install(&mut self, record: RequestRecord) -> Result<(), QueueError> {
-        self.install_validated(ValidatedRecord::prepare(record)?)
+        self.install_validated(ValidatedRecord::prepare_for_queue(
+            record,
+            self.estimate_unlimited_collects,
+        )?)
     }
     #[cfg(feature = "oltp")]
     pub(crate) fn reconcile_validated(
@@ -1004,7 +1038,7 @@ impl RequestQueue {
         record.version = record.version.checked_add(1).ok_or(QueueError::Invalid)?;
         record.replicas.clear();
         self.install_with_reservation(
-            ValidatedRecord::prepare(record.clone())?,
+            ValidatedRecord::prepare_for_queue(record.clone(), self.estimate_unlimited_collects)?,
             terminal_reservation,
         )?;
         Ok(record)
@@ -1379,6 +1413,7 @@ impl RequestQueue {
             self.metadata_bytes_per_record,
         )?;
         replacement.reserve_read_results = self.reserve_read_results;
+        replacement.estimate_unlimited_collects = self.estimate_unlimited_collects;
         for record in snapshot.records {
             replacement.install(record)?;
         }
