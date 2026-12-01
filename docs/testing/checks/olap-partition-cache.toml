@@ -1,0 +1,11 @@
+id = "olap-partition-cache"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G01", "OLAP-G06", "OLAP-G07", "OLAP-G08", "SCHED-G01"]
+scenarios = ["T01", "T02", "U01", "U02", "U03", "M01", "M02", "M03", "F01", "F03", "R01", "R04", "R05", "R06"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/partition-cache", "PartitionCache", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 3600
+needs = ["tlc"]
+result_parser = "tlc"
