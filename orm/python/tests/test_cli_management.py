@@ -151,6 +151,19 @@ class ManagementTests(unittest.TestCase):
         self.assertIn('nabedra: worker.resources.memory_limit_bytes is 3221225472', err)
         supervise.assert_not_called()
 
+    def test_memory_check_uses_the_server_execution_defaults(self):
+        from nabedra._cli_config import example, s3_storage
+        config = example('fixed', s3_storage('s3://test-bucket/db/', 'eu-west-1'), self.root / 'auth.json')
+        self.assertNotIn('execution', config['worker'])
+        validate(config)  # init's 3 GiB worker: 256 MiB queue + 512 MiB receipts + 256 MiB reserve + 1 GiB task
+        # Omitted execution means a 256 MiB queue and 512 MiB of retained receipts on the server.
+        config['worker']['resources'] = dict(max_threads=4, memory_limit_bytes=2 << 30,
+                                             task_memory_limit_bytes=1 << 30, control_memory_reserve_bytes=256 << 20)
+        validate(config)
+        config['worker']['resources']['memory_limit_bytes'] = (2 << 30) - 1
+        with self.assertRaisesRegex(ValueError, 'one task need 2147483648'):
+            validate(config)
+
     def test_d01_t9_oltp_config_accepts_the_direct_oltp_switch(self):
         """T9 finding: `direct_oltp` (plan "Rollout") must reach the server through the CLI."""
         execution = dict(max_workers_per_request=1, max_pending_requests=8, max_queue_bytes_per_replica=1 << 20,

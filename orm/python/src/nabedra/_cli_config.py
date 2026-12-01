@@ -307,11 +307,11 @@ def _validate_worker_memory(worker):
     """The server's rule: queue, retained results, control reserve and one task fit the worker.
 
     Omitted blocks take the server's defaults (resources as fallback_resources,
-    execution with a 256 MiB queue and 64 MiB retained results).
+    execution with a 256 MiB queue and 512 MiB retained results).
     """
     resources = worker.get('resources') or fallback_resources(1)
     execution = worker.get('execution') or dict(max_queue_bytes_per_replica=256 << 20,
-                                                max_retained_result_bytes_per_worker=64 << 20)
+                                                max_retained_result_bytes_per_worker=512 << 20)
     reserved = (execution['max_queue_bytes_per_replica'] + execution['max_retained_result_bytes_per_worker']
                 + resources['control_memory_reserve_bytes'])
     needed = reserved + resources['task_memory_limit_bytes']

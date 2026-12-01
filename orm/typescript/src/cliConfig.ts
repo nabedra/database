@@ -320,7 +320,7 @@ export function fallbackResources(threads: number): JsonObject {
 function workerMemory(worker: JsonObject): void {
   const resources = isJsonObject(worker.resources) ? worker.resources : fallbackResources(1)
   const execution = isJsonObject(worker.execution) ? worker.execution
-    : { max_queue_bytes_per_replica: 256 * 2 ** 20, max_retained_result_bytes_per_worker: 64 * 2 ** 20 }
+    : { max_queue_bytes_per_replica: 256 * 2 ** 20, max_retained_result_bytes_per_worker: 512 * 2 ** 20 }
   const value = (record: JsonObject, key: string) => BigInt(record[key] as number | bigint)
   const needed = value(execution, "max_queue_bytes_per_replica") + value(execution, "max_retained_result_bytes_per_worker")
     + value(resources, "control_memory_reserve_bytes") + value(resources, "task_memory_limit_bytes")
