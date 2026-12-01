@@ -1,7 +1,7 @@
 # OLAP dashboard benchmark
 
-See the [standalone warm-read benchmark](olap-warm-reads.md) for the paired
-historical partition-cache measurements and the automatic-cache benchmark procedure.
+See the [standalone warm-read benchmark](olap-warm-reads.md) for matched
+automatic, historical, and stock measurements through ordinary `serve`.
 
 ## Release results
 

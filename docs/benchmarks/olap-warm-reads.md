@@ -1,95 +1,133 @@
 # Standalone OLAP warm reads
 
-In the historical opt-in experiment at 32 dashboard clients, enabling the partition cache on the same server binary raised correct goodput from **55.18 to 130.95 queries/s** and lowered p99 from **655.88 to 312.70 ms**. The stock release completed **7.72 queries/s** at **4,362.48 ms p99**. The stock comparison includes the newer Parquet read paths. The two combined arms isolate the effect of enabling the cache. [Automatic cache and memory budget](../../server/docs/reference.md#standalone-olap-partition-cache)
+At 32 dashboard clients, ordinary `nabedra-db serve` on automatic-cache SHA `5dc58ce734bc49333cdc8841906d72af5aca746d` completed **90.43 correct queries/s at 444.54 ms p99** on the 100,000-row release fixture. Historical ordinary serve completed **41.35 queries/s at 904.79 ms p99**, and stock 0.3.0 completed **5.07 queries/s at 6,594.90 ms p99**. All three builds had zero query errors and zero correctness mismatches at both client counts across three rounds.
 
-![Group A dashboard goodput and p99 for stock, cache off and cache enabled at one and 32 clients. Exact values are in the table below.](olap-warm-reads.png)
+![Goodput and p99 latency at one and 32 clients for all three binaries under ordinary serve, with the median and range across three rounds.](olap-warm-reads.png)
 
-## Historical setup and timing
+## Performance review
 
-Standalone Nabedra and its Python ORM shared one x86-64 WSL2 host with local RustFS 1.0.7. The host had a Ryzen 9 8945HS and 23.5 GiB of visible RAM. The harness pinned eight logical CPUs (0, 2, 4, 6, 8, 10, 12, 14), used eight workers, and used ordinary resource defaults. Both tested binaries used a 3 GiB worker budget and a 1 GiB task limit. The earlier harness recorded a 512 MiB profile label for this arm while passing no resource override. Setup and trial starts used a one-minute load gate below six. All arms used the same seeded 100,000-row fixture (`20261130`), fixture SHA-256 `e9881f1e94f305719b8c1a22209f9451056d79a703fcd4d293053b6b806cc0ca`, and ORM source tree SHA-256 `72fad0c16ea83f69b40ed3b198e72b3608b8cd5d09542f6043a539126861d9f1`.
+Every arm used ordinary `nabedra-db serve` with eight workers, a 3 GiB worker budget, a 1 GiB task limit, and 64 MiB partitions. The client, server, and RustFS shared eight pinned logical CPUs (0, 2, 4, 6, 8, 10, 12, 14) on an AMD Ryzen 9 8945HS host with 23.5 GiB visible RAM, WSL2, and ext4. Each cell started a fresh server and RustFS 1.0.7 store. The harness waited for one-minute load below six before starting setup and measurement phases. [Raw results and per-request samples](results/2026-12-01-5dc58ce734bc/)
 
-| Historical arm | Release binary | Historical startup behavior |
+| Build | Source commit | Executable SHA-256 |
 | --- | --- | --- |
-| Stock | `2032319d5f172e32b41280b2c85e2b989b638487` | Stock 0.3.0 |
-| Combined off | `936f1afa3919822e8f7889b27196c5dc84b9e1f1` | Default off |
-| Combined enabled | `936f1afa3919822e8f7889b27196c5dc84b9e1f1` | Explicit opt-in supported by that revision |
+| Stock 0.3.0 | `2032319d5f172e32b41280b2c85e2b989b638487` | `d3cfa6d7c6d3de821212d59b778936b266db8a9ae7c4d45bc760e56bff1cacb4` |
+| Historical default | `936f1afa3919822e8f7889b27196c5dc84b9e1f1` | `85f7713b8f7cd0cb186614809fe839694ef229b56ecbeac1f3b75771f48a8a97` |
+| Automatic default | `5dc58ce734bc49333cdc8841906d72af5aca746d` | `c42c4f0858798a11b5f544d3ca81c9fc5f1702bbdf370738bed54f9fd4bd0fde` |
 
-Group A cycles through point lookup, filtered count, filtered top N, and filtered projection. One or 32 closed-loop clients submit the next query after the previous one finishes. Clients initialize before timing, and sequential queries run before the dashboard windows. Latency ends at full Python result materialization. The fixture oracle checks results outside that timer. Goodput and percentiles use correct in-window completions. In-flight queries drain after the window and are counted separately.
+The three executables were Linux x86-64 release builds with `olap,s3` on Rust 1.94.1. The stock executable was built from the SHA of the published 0.3.0 benchmark. The historical default already includes the batch-based reader. The automatic archive SHA-256 was `2bd0b19235f01ea44aac393a53cb301b7be17962498f2527bcded7c021b4df26`. Its build record named the tested source SHA, and the archive's embedded manifest matched the executable. [Stock build](https://github.com/nabedra/database/actions/runs/46610897014/artifacts/15468517887), [historical build](https://github.com/nabedra/database/actions/runs/46620608352/artifacts/15472588111), [automatic build](https://github.com/nabedra/database/actions/runs/46630714018/artifacts/15478634224), [published 0.3.0 benchmark](olap-comparison.md)
 
-## Historical dashboard
+All arms ingested the same 100,000 rows from seed `20261130` (fixture SHA-256 `e9881f1e94f305719b8c1a22209f9451056d79a703fcd4d293053b6b806cc0ca`) with the release Python ORM (source tree SHA-256 `72fad0c16ea83f69b40ed3b198e72b3608b8cd5d09542f6043a539126861d9f1`) on Python 3.14.4. They used acknowledged inserts into the same Parquet schema and read a stable committed snapshot through the same token-authenticated loopback HTTP API. The fixture oracle checked full results from each query. The read windows had no concurrent writes, with a 30-second client timeout. [OLAP guarantees](../testing/guarantees/olap.md)
 
-Each row summarizes three 60-second windows. Goodput and latency are medians of the three per-window values. Counts are sums across windows. Every query type produced correct in-window results in every window, with zero correctness mismatches and zero errors.
+Group A cycles through point lookup, filtered count, filtered top N, and filtered projection. One or 32 closed-loop clients submit the next query after the previous one finishes. Clients initialize before the timing window, after a sequential query sweep. Latency ends at full Python result materialization. Oracle verification runs outside each query's latency timer. Each arm ran one 60-second window per client count in each of three rounds, with arm order rotated across rounds.
 
-| Clients | Arm | Goodput (q/s) | p50 (ms) | p95 (ms) | p99 (ms) | Correct completions | Errors | Drained |
+## Dashboard
+
+Goodput and percentiles are medians of the three per-window values. Counts are sums across windows. Drained queries returned correct results after the deadline.
+
+| Clients | Build | Goodput (q/s) | p50 (ms) | p95 (ms) | p99 (ms) | Correct in window | Errors | Drained |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | Stock | 7.63 | 138.82 | 153.44 | 156.08 | 1373 | 0 | 3 |
-| 1 | Combined off | 54.15 | 17.91 | 27.09 | 30.29 | 9763 | 0 | 3 |
-| 1 | Combined enabled | 105.68 | 7.90 | 22.88 | 25.20 | 19045 | 0 | 3 |
-| 32 | Stock | 7.72 | 4142.41 | 4271.24 | 4362.48 | 1392 | 0 | 96 |
-| 32 | Combined off | 55.18 | 581.26 | 638.33 | 655.88 | 9390 | 0 | 96 |
-| 32 | Combined enabled | 130.95 | 245.00 | 296.39 | 312.70 | 23559 | 0 | 96 |
+| 1 | Stock 0.3.0 | 4.97 | 211.23 | 233.58 | 240.52 | 894 | 0 | 3 |
+| 1 | Historical default | 41.02 | 23.89 | 35.69 | 40.02 | 7,385 | 0 | 3 |
+| 1 | Automatic default | 75.82 | 10.28 | 32.28 | 35.86 | 13,596 | 0 | 3 |
+| 32 | Stock 0.3.0 | 5.07 | 6,292.93 | 6,560.31 | 6,594.90 | 910 | 0 | 96 |
+| 32 | Historical default | 41.35 | 784.05 | 875.19 | 904.79 | 7,399 | 0 | 96 |
+| 32 | Automatic default | 90.43 | 352.87 | 419.75 | 444.54 | 16,311 | 0 | 96 |
 
-Ratios divide combined enabled by the comparator within each round. The table shows the median and range of those three ratios.
+## Paired ratios
+
+Each ratio divides the automatic result by the comparator in the same round. Values give the median and observed minimum–maximum across three rounds.
 
 | Clients | Comparator | Goodput ratio | p99 ratio |
 | ---: | --- | ---: | ---: |
-| 1 | Stock | 13.87× (13.84–13.91) | 0.16× (0.16–0.16) |
-| 1 | Combined off | 1.95× (1.93–1.97) | 0.83× (0.82–0.85) |
-| 32 | Stock | 16.87× (16.82–17.08) | 0.07× (0.07–0.08) |
-| 32 | Combined off | 2.35× (2.28–3.00) | 0.48× (0.34–0.51) |
+| 1 | Stock 0.3.0 | 15.29× (15.02–15.32) | 0.147× (0.143–0.150) |
+| 1 | Historical default | 1.85× (1.82–1.85) | 0.896× (0.841–0.911) |
+| 32 | Stock 0.3.0 | 17.97× (17.82–17.98) | 0.068× (0.067–0.071) |
+| 32 | Historical default | 2.18× (2.17–2.27) | 0.495× (0.491–0.524) |
 
-## Historical sequential grouped aggregate
+## Sequential grouped aggregate
 
-Each round ran 12 warm executions per arm. Table values are medians of the three per-round percentiles. Grouped aggregates ran outside the Group A concurrency windows.
+The sequential sweep included 12 warm grouped aggregates per arm and round. Values are medians of the three per-round percentiles.
 
-| Arm | Warm p50 (ms) | Warm p95 (ms) |
+| Build | Warm p50 (ms) | Warm p95 (ms) |
 | --- | ---: | ---: |
-| Stock | 141.05 | 151.88 |
-| Combined off | 143.22 | 151.50 |
-| Combined enabled | 10.70 | 11.36 |
+| Stock 0.3.0 | 216.91 | 228.97 |
+| Historical default | 213.42 | 238.17 |
+| Automatic default | 16.57 | 17.81 |
 
-## Historical partition residency
+## Partition residency
 
-These separate runs used the historical combined binary and only projection and point queries on a fixed snapshot. The first measured projection fetched five partitions in both modes. Ingest verification ran before that projection. GET counts are successful Parquet requests observed at RustFS. Repeat projection and point columns show total GETs over the indicated number of queries before each window. Window GETs include drain. All four windows passed the oracle checks with zero errors and zero correctness mismatches.
+Each row uses a fresh process and namespace. The first projection comes immediately after ingest and before any partition query. Subsequent reads and the 60-second point/projection window are warm on the automatic build. The proxy counts all Parquet GET attempts, including those finishing during drain.
 
-| Clients | Case | First projection | 12 repeat projections | 13 points | Window GETs | Correct completions | Drained |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | Combined enabled (historical) | 5 | 0 | 0 | 0 | 7623 | 1 |
-| 1 | Combined off (historical) | 5 | 60 | 13 | 7391 | 2462 | 1 |
-| 32 | Combined enabled (historical) | 5 | 0 | 0 | 0 | 8026 | 32 |
-| 32 | Combined off (historical) | 5 | 60 | 13 | 7811 | 2571 | 32 |
+| Clients | Build | First projection | 12 repeat projections | 13 points | Window + drain | Correct in window | Errors | Drained |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Stock 0.3.0 | 5 | 60 | 13 | 917 | 304 | 0 | 1 |
+| 1 | Historical default | 5 | 60 | 13 | 5,256 | 1,751 | 0 | 1 |
+| 1 | Automatic default | 5 | 0 | 0 | 0 | 5,142 | 0 | 1 |
+| 32 | Stock 0.3.0 | 5 | 60 | 13 | 1,019 | 307 | 0 | 32 |
+| 32 | Historical default | 5 | 60 | 13 | 5,638 | 1,846 | 0 | 32 |
+| 32 | Automatic default | 5 | 0 | 0 | 0 | 5,510 | 0 | 32 |
 
-The residency control tests Parquet reuse for this fixture. Metadata requests are outside its counter. Direct Parquet counts bypass the cache. These results cover one local store, one fixture that fits the cache, and warm closed-loop reads. Remote S3, multi-node deployments, eviction under larger working sets, crash behavior and peak process RSS are outside the measurement.
+## Startup memory and minimum budget
 
-## Benchmark automatic startup
+The process probe samples Linux `VmRSS` immediately after `/health/ready`, before creating its two-row fixture. The explicit minimum-memory configuration uses 2,944,663,552 bytes and a 1 GiB task limit. The stock and historical binaries reported ready at that floor, then timed out on their first operation. The automatic binary completed the cold and repeated reads correctly at the floor, issuing one Parquet GET per read. All three rejected startup one byte below the floor. [Raw process output](results/2026-12-01-5dc58ce734bc/startup.txt), [startup process check](../../scripts/testing/olap_cache_startup.py)
 
-Use x86-64 Linux or WSL2 with Docker host networking, Python 3.14 with `venv`,
-and `flock`. Use a clean checkout on a Linux filesystem and executable
-`nabedra-db` binaries from the pinned S3 release build artifacts. The
-historical comparator below already includes the batch-based reader and uses
-its historical default when launched with ordinary `serve`. The stock release
-SHA from the table above is another option.
+| Build | Default ready RSS (KiB) | Minimum-budget ready RSS (KiB) | Default GETs for cold projection / point / repeat projection |
+| --- | ---: | ---: | --- |
+| Stock 0.3.0 | 23,864 | 23,068 | 1 / 1 / 1 |
+| Historical default | 23,944 | 23,868 | 1 / 1 / 1 |
+| Automatic default | 23,692 | 23,724 | 1 / 0 / 0 |
+
+## Reproduce
+
+Use an x86-64 Linux or WSL2 checkout of `5dc58ce734bc49333cdc8841906d72af5aca746d` with Docker host networking, Python 3.14 with `venv`, and the verified release executables. Make the comparator commits available in the checkout and set `BENCH_DIR` to an absolute, unused Linux scratch directory, `RELEASE_ORM` to the `orm/python` directory at the stock SHA, and each binary variable to an absolute path. Run serially on an idle host.
 
 ```bash
-bench_dir="$HOME/scratch/olap-warm-benchmark"
-historical_sha=936f1afa3919822e8f7889b27196c5dc84b9e1f1
-automatic_sha=$(git rev-parse HEAD)
-bash scripts/benchmark_olap_warm_reads.sh "$bench_dir/results" \
-  "$historical_sha" "$bench_dir/historical/nabedra-db" \
-  "$automatic_sha" "$bench_dir/automatic/nabedra-db"
+set -euo pipefail
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+mkdir -p "$BENCH_DIR"
+exec 9>"${BENCH_LOCK:-$BENCH_DIR/benchmark.lock}"
+flock -n 9
+
+declare -A revisions=(
+  [stock]=2032319d5f172e32b41280b2c85e2b989b638487
+  [historical]=936f1afa3919822e8f7889b27196c5dc84b9e1f1
+  [automatic]=5dc58ce734bc49333cdc8841906d72af5aca746d
+)
+declare -A binaries=(
+  [stock]="$STOCK_BINARY" [historical]="$HISTORICAL_BINARY" [automatic]="$AUTOMATIC_BINARY"
+)
+measure() {
+  local output=$1 arm=$2
+  shift 2
+  python3.14 scripts/benchmark_olap_compare.py \
+    --nabedra-sha "${revisions[$arm]}" --nabedra-binary "${binaries[$arm]}" \
+    --orm-path "$RELEASE_ORM" --work-dir "$BENCH_DIR/work" \
+    --output "$BENCH_DIR/results/$output/$arm" \
+    --engines nabedra --sizes 100000 --seed 20261130 --cpus 8 --seconds 60 --load-limit 6 "$@"
+}
+for round in 1 2 3; do
+  case "$round" in
+    1) order=(stock historical automatic) ;;
+    2) order=(historical automatic stock) ;;
+    3) order=(automatic stock historical) ;;
+  esac
+  for arm in "${order[@]}"; do
+    measure "round-$round/dashboard" "$arm" --clients 1 32
+  done
+done
+for clients in 1 32; do
+  measure "residency/$clients" stock --clients "$clients" --partition-cache-case historical-off
+  measure "residency/$clients" historical --clients "$clients" --partition-cache-case historical-off
+  measure "residency/$clients" automatic --clients "$clients" --partition-cache-case warm-hit
+done
+venv=$(find "$BENCH_DIR/work" -maxdepth 1 -type d -name 'venv-*' -print -quit)
+"$venv/bin/python" -m scripts.testing.olap_cache_startup \
+  --binary "$AUTOMATIC_BINARY" --historical-binary "$HISTORICAL_BINARY"
+"$venv/bin/python" -m scripts.testing.olap_cache_startup --historical-binary "$STOCK_BINARY"
 ```
 
-The [runner](../../scripts/benchmark_olap_warm_reads.sh) alternates two
-dashboard arms over three rounds. Each residency cell launches ordinary
-`serve`, ingests into a fresh namespace, and runs its first projection before
-any other partition query. That projection must issue Parquet GETs. Repeat
-projections and point reads on the automatic arm must issue zero, including
-the load window and drain. The historical arm reports its observed repeated
-GETs separately. Each cell writes `results.json` beneath the output directory.
-Use the medians of the three per-round dashboard metrics and sum the
-completion, error, and drain counts.
+The residency selector restricts the mix to projection and point reads and activates the loopback GET counter. Every measured server uses the ordinary CLI. The startup check also verifies both retired cache options are rejected by the automatic binary. [Benchmark harness](../../scripts/benchmark_olap_compare.py), [automatic cache budget](../../server/docs/reference.md#standalone-olap-partition-cache)
 
-The [startup process check](../../scripts/testing/olap_cache_startup.py) also
-accepts both binaries. It reports RSS at readiness, verifies correct queries
-at the exact minimum memory budget, and checks startup failure one byte below
-that floor.
+## Interpretation
+
+The stock comparison includes the newer Parquet read paths. The historical comparison measures the ordinary-serve behavior before automatic startup. The ranges show observed variation across three matched rounds on one host. The OS page cache stayed intact. The fixture fits the cache, and direct Parquet counts in Group A still use storage. The benchmark covers local S3, a fixed committed snapshot, and closed-loop load. Remote S3, distributed deployments, eviction at larger working sets, crash behavior, and peak RSS are outside its scope.
