@@ -14,7 +14,7 @@ exec python3.11 scripts/benchmark_olap_streaming.py --binary "$1" --commit "$com
     "olap-benchmark", "{bin}", "{work}/streaming.json", "{side}",
 ]
 warmup = 1
-rounds = 6
+rounds = 96
 timeout_s = 900
 metric_file = "streaming.json"
 
