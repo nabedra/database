@@ -731,7 +731,7 @@ def run(binary):
             assert abandoned['state'] == 'abandoned' and abandoned['result'] is None
             assert committed['state'] == 'succeeded'
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == 1001, count
+            assert status == 200 and count['data'] == '1001', count
             evidence.append('R04/T04: explicit cold fence abandoned outstanding read, retained durable mutation')
             print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))
         except BaseException:

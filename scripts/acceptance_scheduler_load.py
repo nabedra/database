@@ -172,7 +172,7 @@ class TraceForward(socketserver.BaseRequestHandler):
                 control_length = struct.unpack('>I', body[1:5])[0]
                 control = json.loads(body[5:5 + control_length])
                 record.update(job_id=control['job_id'], attempt_id=control['attempt_id'],
-                              ordinal=control['ordinal'], task=control['task']['kind'])
+                              task=control['task']['kind'])
                 file = control['task']['payload'].get('file')
                 if file is not None and file['kind'] == 'partition':
                     record.update(file=file['payload']['object'], encoded_bytes=file['payload']['byte_size'],
@@ -468,7 +468,7 @@ def caps_and_overlap(cluster, rows, query, cap):
     ga.release.set()
     gb.release.set()
     terminal_ok(cluster, ra, rows)
-    terminal_ok(cluster, rb, len(rows))
+    terminal_ok(cluster, rb, str(len(rows)))
     return dict(cap=cap, allocation_trace=cap_result, overlap=dict(small_result=rows[17]['id'],
                 large_states_at_small_completion=states, causal_release_rounds=releases))
 
@@ -670,7 +670,7 @@ def overflow(cluster, table, rows, kind):
             operation = 'query.count'
             payload = dict(table_id=table, query=dict(select=None, group_by=None, aggregates=None, order_by=None, limit=None,
                            filter=dict(op='eq', column='text', value='q' * 9000)))
-            oracle = 0
+            oracle = '0'
         else:
             operation = 'table.get'
             payload = dict(table_id=table, key=index % len(rows))
@@ -734,7 +734,7 @@ def metrics(cluster, observer, since=0):
     attempts = collections.Counter(r['job_id'] for r in jobs)
     opens = collections.Counter((r['operation_id'], r['node'], r.get('permit_id')) for r in traces if r['path'].endswith('/dependencies/open'))
     closes = collections.Counter((r['operation_id'], r['node'], r.get('permit_id')) for r in traces if r['path'].endswith('/dependencies/close'))
-    ordinal_attempts = collections.Counter((r['operation_id'], r['ordinal']) for r in jobs if 'ordinal' in r)
+    partition_attempts = collections.Counter((r['operation_id'], r['job_id']) for r in jobs if 'file' in r)
     rss, cpu, heartbeat = {}, {}, collections.defaultdict(list)
     for sample in observer.samples:
         if sample['time'] < since:
@@ -765,7 +765,7 @@ def metrics(cluster, observer, since=0):
                 observed_catalog_cas_conflicts=sum(r['method'] == 'PUT' and r['path'].endswith('/catalog.json') and r['status'] == 412 for r in storage),
                 controlled_storage_read_delays=sum('controlled_storage_delay_seconds' in r for r in storage),
                 job_attempts=len(jobs), repeated_job_identity_attempts=sum(max(0, n - 1) for n in attempts.values()),
-                retried_partition_attempts=sum(max(0, n - 1) for n in ordinal_attempts.values()),
+                retried_partition_attempts=sum(max(0, n - 1) for n in partition_attempts.values()),
                 dependency_open_retry_attempts=sum(max(0, n - 1) for n in opens.values()),
                 settlement_close_attempts=sum(closes.values()), repeated_settlement_close_attempts=sum(max(0, n - 1) for n in closes.values()),
                 worker_http_status_counts=dict(collections.Counter(str(r['status']) for r in traces if r['status'] is not None)),
@@ -832,7 +832,7 @@ def benchmark(cluster, observer, table, rows, requests_per_run=16, rates=(2, 8, 
                 if index % 4 == 0:
                     operation, payload, oracle = 'query.collect', query, rows
                 elif index % 4 == 1:
-                    operation, payload, oracle = 'query.count', query, len(rows)
+                    operation, payload, oracle = 'query.count', query, str(len(rows))
                 elif index % 4 == 2:
                     operation, payload, oracle = 'table.get', dict(table_id=table, key=index % len(rows)), rows[index % len(rows)]
                 else:

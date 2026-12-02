@@ -280,7 +280,7 @@ def run(binary):
             status, value = call(api_door.url, "query.collect", query, auth["data_token"])
             assert status == 200 and value["data"] == rows, value
             status, value = call(api_door.url, "query.count", query, auth["data_token"])
-            assert status == 200 and value["data"] == len(rows), value
+            assert status == 200 and value["data"] == str(len(rows)), value
             # A partition worker detects an existing primary key. A stale
             # table ID is detected by the coordinator. Both must preserve
             # their own diagnostics through queued settlement and public HTTP.
