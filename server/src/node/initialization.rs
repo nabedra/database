@@ -60,9 +60,15 @@ impl InitializedWorker {
             } else if local.template.resources.is_some() {
                 return Err(super::http::invalid());
             }
-            runtime
-                .block_on(storage.load_cluster_catalog())
+            let namespace = runtime
+                .block_on(storage.load_table_namespace())
                 .map_err(|_| super::http::unavailable())?;
+            if namespace.is_frozen()
+                || namespace.owner_cluster() != Some(root.cluster_id)
+                || namespace.fence().scheduler_term != root.scheduler.scheduler_term
+            {
+                return Err(super::http::unavailable());
+            }
             Ok(Self {
                 boot,
                 initialization,

@@ -399,11 +399,11 @@ impl Driver for BeforeReplication {
         self.0.source(context).await
     }
 
-    async fn catalog(
+    async fn namespace(
         &self,
         source: &Source<Counted>,
-    ) -> Result<LoadedClusterCatalog, ProtocolError> {
-        self.0.catalog(source).await
+    ) -> Result<LoadedTableNamespace, ProtocolError> {
+        self.0.namespace(source).await
     }
 
     async fn commit(

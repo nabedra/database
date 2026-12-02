@@ -6,7 +6,8 @@ use crate::{
     executor::Executor,
     protocol::{ErrorCode, Outcome, ProtocolError},
     request_queue::{QueueLimits, Receipt, RequestQueue, RequestRecord},
-    storage::{CatalogFence, HistoryBudget, ObjectStore},
+    storage::{CatalogFence, ObjectStore, StorageError},
+    node::queue_runtime::{RequestCapture, capture_request, release_capture, request_capture},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -18,7 +19,9 @@ use uuid::Uuid;
 pub(crate) struct LocalQueue {
     state: Mutex<Option<RequestQueue>>,
     initialization: AsyncMutex<()>,
-    submissions: Mutex<()>,
+    submissions: AsyncMutex<()>,
+    proposed: CatalogFence,
+    maintenance_stop: tokio::sync::watch::Sender<bool>,
     changed: Notify,
     member: Uuid,
     fence: Mutex<Option<CatalogFence>>,
@@ -54,7 +57,9 @@ impl LocalQueue {
         Ok(Arc::new(Self {
             state: Mutex::new(None),
             initialization: AsyncMutex::new(()),
-            submissions: Mutex::new(()),
+            submissions: AsyncMutex::new(()),
+            proposed: CatalogFence { run_id: nabedra_rt::ids::uuid_v4(), scheduler_term: 1 },
+            maintenance_stop: tokio::sync::watch::channel(false).0,
             changed: Notify::new(),
             member: nabedra_rt::ids::uuid_v4(),
             fence: Mutex::new(None),
@@ -75,56 +80,7 @@ impl LocalQueue {
         if let Some(fence) = *self.fence.lock().unwrap() {
             return Ok(fence);
         }
-        let proposed = CatalogFence {
-            run_id: nabedra_rt::ids::uuid_v4(),
-            scheduler_term: 1,
-        };
-        // Never open, create in, or cold-fence a prefix that holds a supervised
-        // cluster, including one whose first setup was interrupted. The check
-        // runs after the catalog observation and the write is conditional on
-        // that observation. A supervised setup writes its record before its
-        // catalog, so a setup that finishes in between either shows here or
-        // changes the catalog and fails the conditional write.
-        let refusal = std::sync::Mutex::new(None);
-        let storage = engine.storage();
-        let loaded = storage
-            .initialize_fenced_cluster_catalog_guarded(proposed, self.cold_start, || async {
-                match crate::cluster::attachment::supervised_prefix(storage).await? {
-                    None => Ok(()),
-                    Some(message) => {
-                        *refusal.lock().unwrap() = Some(message);
-                        Err(crate::storage::StorageError::Conflict)
-                    }
-                }
-            })
-            .await;
-        if let Some(message) = *refusal.lock().unwrap() {
-            eprintln!("nabedra-db: {message}");
-            return Err(ProtocolError::new(
-                ErrorCode::Conflict,
-                message,
-                Outcome::NotApplied,
-            ));
-        }
-        let loaded = loaded.map_err(|error| {
-            ProtocolError::new(
-                ErrorCode::StorageUnavailable,
-                if error == crate::storage::StorageError::UnsupportedCatalog {
-                    "catalog has an unsupported format; only format 6 is read"
-                } else {
-                    "request queue initialization unavailable"
-                },
-                Outcome::Unknown,
-            )
-        })?;
-        let fence = loaded.catalog().fence.ok_or_else(unavailable)?;
-        if fence != proposed && !self.cold_start {
-            return Err(ProtocolError::new(
-                ErrorCode::StorageUnavailable,
-                "no live queue remains; restart serve with --cold-start to fence old work",
-                Outcome::Unknown,
-            ));
-        }
+        let fence = engine.initialize_standalone_namespace(self.proposed, self.cold_start).await?;
         let term = fence.scheduler_term;
         let limits = QueueLimits {
             max_pending_requests: self.config.max_pending_requests as usize,
@@ -137,6 +93,27 @@ impl LocalQueue {
             .map_err(|e| e.protocol())?;
         *self.state.lock().unwrap() = Some(queue);
         *self.fence.lock().unwrap() = Some(fence);
+        let mut stop = self.maintenance_stop.subscribe();
+        let cold_start = self.cold_start;
+        let engine = engine.clone();
+        nabedra_rt::task::spawn(async move {
+            let mut after = None;
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = nabedra_rt::time::sleep(Duration::from_secs(2)) => {}
+                }
+                match nabedra_rt::time::timeout(
+                    Duration::from_secs(10),
+                    crate::cluster::olap::sweep_page(engine.storage(), None, fence, after, cold_start),
+                ).await {
+                    Ok(Ok(next)) => after = next,
+                    Ok(Err(StorageError::Conflict)) => break,
+                    Ok(Err(error)) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
+                    Err(_) => eprintln!("nabedra-db: OLAP maintenance page timed out"),
+                }
+            }
+        });
         Ok(fence)
     }
     pub(super) async fn submit<B: ObjectStore + 'static>(
@@ -164,8 +141,11 @@ impl LocalQueue {
         let id = parsed.request_id;
         let mutation = parsed.operation.is_mutation();
         drop(parsed);
-        // No await occurs while this short admission transition is serialized.
-        let _submission = self.submissions.lock().unwrap();
+        let _submission = self.submissions.lock().await;
+        let namespace = engine.storage().load_table_namespace().await.map_err(|_| unavailable())?;
+        if namespace.is_frozen() || namespace.owner_cluster().is_some() || namespace.fence() != fence {
+            return Err(unavailable());
+        }
         {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
@@ -190,14 +170,28 @@ impl LocalQueue {
         // releases its admission guard. Reject here, before installing or ACKing
         // a new identity, rather than accepting a request without an owner.
         let admitted = self.tasks.try_admit()?;
-        let proposal = self
-            .state
-            .lock()
-            .unwrap()
-            .as_mut()
-            .ok_or_else(unavailable)?
-            .propose(body, now())
-            .map_err(|error| error.protocol())?;
+        let existing = self.state.lock().unwrap().as_ref().and_then(|q| q.record(id)).is_some();
+        let capture = if existing { None } else {
+            Some(capture_request(engine.storage(), fence, &body).await?)
+        };
+        let metadata = capture.as_ref().map(serde_json::to_vec).transpose().map_err(|_| unavailable())?;
+        let proposal = {
+            let mut state = self.state.lock().unwrap();
+            let q = state.as_mut().ok_or_else(unavailable)?;
+            match metadata {
+                Some(metadata) => q.propose_pinned(body, metadata, now()),
+                None => q.propose(body, now()),
+            }
+        };
+        let proposal = match proposal {
+            Ok(proposal) => proposal,
+            Err(error) => {
+                release_capture(engine.storage(), capture).await;
+                return Err(error.protocol());
+            }
+        };
+        let capture = request_capture(&proposal)?;
+        let cleanup_engine = engine.clone();
         let bytes = proposal.body.clone();
         self.active.lock().unwrap().insert(id);
         let actor = ActiveLocalRequest {
@@ -212,7 +206,7 @@ impl LocalQueue {
             let _actor = actor;
             let bytes = start_rx.await.map_err(|_| unavailable())?;
             owner
-                .execute_record(engine, bytes, fence, id, mutation)
+                .execute_record(engine, bytes, fence, id, mutation, capture)
                 .await
         });
         if let Err(error) = task {
@@ -223,6 +217,7 @@ impl LocalQueue {
                 .as_mut()
                 .ok_or_else(unavailable)?
                 .discard_unaccepted(id, proposal.version);
+            release_capture(cleanup_engine.storage(), request_capture(&proposal)?).await;
             return Err(error);
         }
         // The detached task and all its resource ownership exist before this ACK.
@@ -250,6 +245,7 @@ impl LocalQueue {
         fence: CatalogFence,
         id: Uuid,
         mutation: bool,
+        capture: Option<RequestCapture>,
     ) -> Result<(), ProtocolError> {
         let _read_slot = if mutation {
             None
@@ -267,45 +263,32 @@ impl LocalQueue {
             )
             .await?;
         let result = async {
-            let loaded = engine
-                .storage()
-                .load_cluster_catalog()
-                .await
-                .map_err(|_| unavailable())?;
-            let pinned = if mutation { None } else { Some(loaded) };
-            let pin = pinned
-                .as_ref()
-                .map(|loaded| loaded.catalog().encode())
-                .transpose()
-                .map_err(|_| unavailable())?;
+            let pinned = if let Some(RequestCapture::Reader { table, pin }) = &capture {
+                Some(engine.storage().load_reader_pin(*table, *pin).await.map_err(|_| unavailable())?)
+            } else {
+                None
+            };
             {
                 let mut state = self.state.lock().unwrap();
                 let q = state.as_mut().ok_or_else(unavailable)?;
-                let record = q.start(id, pin).map_err(|error| error.protocol())?;
+                let record = q.start(id, None).map_err(|error| error.protocol())?;
                 q.acknowledge_version(id, record.version, self.member)
                     .map_err(|error| error.protocol())?;
             }
             let encoded = if mutation {
-                self.settle_mutation(&engine, bytes, fence, id).await?
+                let schema = match &capture {
+                    Some(RequestCapture::Mutation { schema }) => Some(schema),
+                    _ => None,
+                };
+                self.settle_mutation(&engine, bytes, fence, id, schema).await?
             } else {
-                retry_read(|| engine.execute_identified(bytes.clone(), fence, pinned.clone()))
-                    .await?
+                retry_read(|| engine.execute_table_request(&bytes, fence, pinned.as_ref())).await?
             };
-            if !mutation
-                && engine
-                    .storage()
-                    .load_cluster_catalog()
-                    .await
-                    .map_err(|_| unavailable())?
-                    .catalog()
-                    .fence
-                    != Some(fence)
-            {
-                return Err(ProtocolError::new(
-                    ErrorCode::OutcomeUnknown,
-                    "request run was fenced before result settlement",
-                    Outcome::Unknown,
-                ));
+            if !mutation {
+                let current = engine.storage().load_table_namespace().await.map_err(|_| unavailable())?;
+                if current.is_frozen() || current.fence() != fence {
+                    return Err(unavailable());
+                }
             }
             Ok(encoded)
         }
@@ -320,13 +303,15 @@ impl LocalQueue {
             }
             Err(error) => super::response::encode_error(Some(id), error),
         };
-        let mut state = self.state.lock().unwrap();
-        let q = state.as_mut().ok_or_else(unavailable)?;
-        let record = q
-            .finish(id, encoded.status, encoded.body, now())
-            .map_err(|error| error.protocol())?;
-        q.acknowledge_version(id, record.version, self.member)
-            .map_err(|error| error.protocol())?;
+        {
+            let mut state = self.state.lock().unwrap();
+            let q = state.as_mut().ok_or_else(unavailable)?;
+            let record = q.finish(id, encoded.status, encoded.body, now())
+                .map_err(|error| error.protocol())?;
+            q.acknowledge_version(id, record.version, self.member)
+                .map_err(|error| error.protocol())?;
+        }
+        release_capture(engine.storage(), capture).await;
         Ok(())
     }
     /// Execute a mutation until its outcome is definite. Each retry carries
@@ -339,10 +324,11 @@ impl LocalQueue {
         bytes: Vec<u8>,
         fence: CatalogFence,
         id: Uuid,
+        schema: Option<&crate::protocol::TableDescriptor>,
     ) -> Result<EncodedResponse, ProtocolError> {
         let mut attempts = 0u32;
         loop {
-            match engine.execute_identified(bytes.clone(), fence, None).await {
+            match engine.execute_table_mutation(&bytes, fence, schema).await {
                 Err(error) if error.outcome == Outcome::Unknown => {
                     attempts = attempts.saturating_add(1);
                     self.mark_reconciling(id);
@@ -351,9 +337,9 @@ impl LocalQueue {
                     if attempts >= MAX_LOCAL_SETTLE_ATTEMPTS
                         || engine
                             .storage()
-                            .load_cluster_catalog()
+                            .load_table_namespace()
                             .await
-                            .is_ok_and(|loaded| loaded.catalog().fence != Some(fence))
+                            .is_ok_and(|loaded| loaded.is_frozen() || loaded.fence() != fence)
                     {
                         return Err(error);
                     }
@@ -466,23 +452,18 @@ impl LocalQueue {
             Err(error)
                 if run != current.run_id || error == crate::request_queue::QueueError::NotFound =>
             {
-                let loaded = engine
-                    .storage()
-                    .load_cluster_catalog()
-                    .await
-                    .map_err(|_| unavailable())?;
-                let budget = HistoryBudget::new(
-                    4096,
-                    64 << 20,
-                    nabedra_rt::time::now() + Duration::from_secs(30),
-                )
-                .map_err(|_| unavailable())?;
-                if let Some(d) = engine
-                    .storage()
-                    .lookup_decision_by_id(&loaded, id, budget)
-                    .await
-                    .map_err(|_| unavailable())?
-                {
+                let loaded = engine.storage().load_table_namespace().await.map_err(|_| unavailable())?;
+                let observed = self.state.lock().unwrap().as_ref()
+                    .and_then(|q| q.record(id))
+                    .map(|r| (r.body.clone(), r.digest.clone()));
+                let body = observed.as_ref().filter(|(body, _)| !body.is_empty())
+                    .filter(|_| run == current.run_id).map(|(body, _)| body.as_slice());
+                if let Some(d) = engine.table_decision(id, body).await? {
+                    if run == current.run_id && observed.as_ref().is_some_and(|(_, digest)| {
+                        &crate::node::http::digest(d.request_body.as_bytes()) != digest
+                    }) {
+                        return Err(crate::request_queue::QueueError::Conflict.protocol());
+                    }
                     return Receipt::from_response(
                         run,
                         id,
@@ -500,7 +481,7 @@ impl LocalQueue {
                     // still caches the old fence. It cannot tell an old run
                     // from the newer one: only a current fence may answer
                     // `abandoned` (SCHED-11, the local twin of OLAP-2).
-                    if loaded.catalog().fence != Some(current) {
+                    if loaded.is_frozen() || loaded.owner_cluster().is_some() || loaded.fence() != current {
                         return Err(ProtocolError::new(
                             ErrorCode::StorageUnavailable,
                             "this serve process was fenced by a newer run",
@@ -526,22 +507,10 @@ impl LocalQueue {
         engine: &Engine<B>,
         receipt: Receipt,
     ) -> Result<Receipt, ProtocolError> {
-        let loaded = engine
-            .storage()
-            .load_cluster_catalog()
-            .await
-            .map_err(|_| unavailable())?;
-        let budget = HistoryBudget::new(
-            4096,
-            64 << 20,
-            nabedra_rt::time::now() + Duration::from_secs(30),
-        )
-        .map_err(|_| unavailable())?;
-        let Some(decision) = engine
-            .storage()
-            .lookup_decision_by_id(&loaded, receipt.request_id, budget)
-            .await
-            .map_err(|_| unavailable())?
+        let body = self.state.lock().unwrap().as_ref()
+            .and_then(|q| q.record(receipt.request_id))
+            .ok_or_else(unavailable)?.body.clone();
+        let Some(decision) = engine.table_decision(receipt.request_id, Some(&body)).await?
         else {
             return Ok(receipt);
         };

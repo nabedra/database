@@ -1,65 +1,153 @@
-//! Fresh, unlocked reads of one captured immutable snapshot per operation.
-use super::partition::{PartitionTask, ReadInput, storage_failure};
-use super::{AggregateRow, Engine, aggregate, partition, query};
+//! One durable table snapshot per read, with bounded shard dispatch and reduction.
+use super::partition::{Buffered, PartitionTask, ReadFile, ReadInput, storage_failure};
+use super::{AggregateRow, Engine, ExecuteResult, aggregate, failure, partition, query};
 use crate::{
     protocol::{
-        ErrorCode, KeyPayload, Operation, Outcome, ProtocolError, QueryPayload, Row,
-        TableDescriptor,
+        ErrorCode, KeyPayload, Operation, ProtocolError, Query, QueryPayload, Row, TableDescriptor,
     },
-    storage::{Catalog, CatalogEntry, ObjectStore},
+    scheduling::MemoryCharge,
+    storage::{KeyRange, ObjectStore, ReaderPin, TableSnapshot},
 };
-use uuid::Uuid;
-
-/// The caller supplies a validated catalog. Names never substitute for identity.
-pub(super) fn resolve_table(
-    catalog: &Catalog,
-    id: Uuid,
-) -> Result<(TableDescriptor, CatalogEntry), ProtocolError> {
-    catalog
-        .tables
-        .iter()
-        .find(|(_, entry)| entry.id == id)
-        .map(|(name, entry)| (entry.descriptor(name), entry.clone()))
-        .ok_or_else(|| failure(ErrorCode::NotFound, "table not found"))
-}
+use std::num::NonZeroUsize;
 
 impl<B: ObjectStore + 'static> Engine<B> {
+    pub(super) async fn execute_read(
+        &self,
+        operation: Operation,
+        pin: Option<&ReaderPin>,
+    ) -> Result<ExecuteResult, ProtocolError> {
+        match operation {
+            Operation::Describe(payload) => {
+                return self
+                    .describe(payload.name)
+                    .await
+                    .map(ExecuteResult::Descriptor);
+            }
+            Operation::List(_) => return self.list().await.map(ExecuteResult::Descriptors),
+            _ => {}
+        }
+        let snapshot = pin
+            .ok_or_else(|| failure(ErrorCode::ValidationError, "reader pin is required"))?
+            .snapshot();
+        operation.validate_for_table(&snapshot.descriptor)?;
+        match operation {
+            Operation::Get(payload) => self
+                .read_get(snapshot, payload)
+                .await
+                .map(ExecuteResult::Row),
+            Operation::Collect(payload) if payload.query.is_aggregate() => self
+                .read_aggregates(snapshot, payload.query, aggregate::reduce_collect)
+                .await
+                .map(ExecuteResult::AggregateRows),
+            Operation::Collect(payload) => self
+                .read_collect(snapshot, payload.query)
+                .await
+                .map(ExecuteResult::Rows),
+            Operation::Count(payload) if payload.query.is_aggregate() => self
+                .read_aggregates(snapshot, payload.query, aggregate::reduce_count)
+                .await
+                .map(ExecuteResult::Count),
+            Operation::Count(payload) => self
+                .read_count(snapshot, payload.query)
+                .await
+                .map(ExecuteResult::Count),
+            Operation::Explain(payload) => {
+                let mut explanation = query::explain(&snapshot.descriptor, &payload.query)?;
+                explanation.push_str(&format!(
+                    "\npartitions {}; worker execution",
+                    snapshot.index.shard_count
+                ));
+                query::check_body_budget(&explanation)?;
+                Ok(ExecuteResult::Explain(explanation))
+            }
+            _ => Err(failure(
+                ErrorCode::UnsupportedOperation,
+                "expected a read operation",
+            )),
+        }
+    }
+
     pub async fn get(&self, payload: KeyPayload) -> Result<Option<Row>, ProtocolError> {
-        let catalog = self
+        let ExecuteResult::Row(row) = self.execute(Operation::Get(payload)).await? else {
+            unreachable!("get returns a row");
+        };
+        Ok(row)
+    }
+
+    pub async fn collect(&self, payload: QueryPayload) -> Result<Vec<Row>, ProtocolError> {
+        if payload.query.is_aggregate() {
+            return Err(failure(
+                ErrorCode::ValidationError,
+                "use collect_aggregates for aggregate rows",
+            ));
+        }
+        let ExecuteResult::Rows(rows) = self.execute(Operation::Collect(payload)).await? else {
+            unreachable!("collect returns rows");
+        };
+        Ok(rows)
+    }
+
+    pub async fn collect_aggregates(
+        &self,
+        payload: QueryPayload,
+    ) -> Result<Vec<AggregateRow>, ProtocolError> {
+        if !payload.query.is_aggregate() {
+            return Err(failure(
+                ErrorCode::ValidationError,
+                "expected an aggregate query",
+            ));
+        }
+        let ExecuteResult::AggregateRows(rows) = self.execute(Operation::Collect(payload)).await?
+        else {
+            unreachable!("aggregate collect returns aggregate rows");
+        };
+        Ok(rows)
+    }
+
+    pub async fn count(&self, payload: QueryPayload) -> Result<u64, ProtocolError> {
+        let ExecuteResult::Count(count) = self.execute(Operation::Count(payload)).await? else {
+            unreachable!("count returns a count");
+        };
+        Ok(count)
+    }
+
+    pub async fn explain(&self, payload: QueryPayload) -> Result<String, ProtocolError> {
+        let ExecuteResult::Explain(explanation) = self.execute(Operation::Explain(payload)).await?
+        else {
+            unreachable!("explain returns a string");
+        };
+        Ok(explanation)
+    }
+
+    async fn read_get(
+        &self,
+        snapshot: &TableSnapshot,
+        payload: KeyPayload,
+    ) -> Result<Option<Row>, ProtocolError> {
+        let table = &snapshot.descriptor;
+        let index = self
             .storage()
-            .load_catalog()
+            .open_range_index(table.id, &snapshot.index, table.schema[&table.key])
             .await
             .map_err(storage_failure)?;
-        let (table, entry) = resolve_table(&catalog.catalog, payload.table_id)?;
-        Operation::Get(payload.clone()).validate_for_table(&table)?;
-        let selected = match &entry.data {
-            crate::storage::TableData::Legacy { .. } => partition::files(&entry),
-            crate::storage::TableData::Partitioned { files } => {
-                let routed = entry.route(&payload.key).map_err(storage_failure)?;
-                match routed {
-                    None => return Ok(None),
-                    Some(file) => vec![(
-                        files.iter().position(|f| f.object == file.object).unwrap(),
-                        partition::ReadFile::Partition(file.clone()),
-                    )],
-                }
-            }
+        let Some(located) = index.route(&payload.key).await.map_err(storage_failure)? else {
+            return Ok(None);
         };
         let mut result = None;
         partition::for_each_downloaded(
             self.worker_pool(),
             self.storage(),
-            table,
-            selected,
+            table.clone(),
+            vec![(0, ReadFile::Indexed(located.shard))],
             |file| Some(file.clone()),
             PartitionTask::Read(self.partition_cache()),
             move |_, table, file, read| {
-                let file = file.expect("get always selects a file");
-                let (_, _, row) = partition::get_input(table, file, read, &payload.key)?;
-                let retained = row.as_ref().map_or(0, |row| {
-                    crate::snapshot::memory_shape(table, 1, crate::snapshot::row_payload(row), 0)
-                        .unwrap_or(u64::MAX)
-                });
+                let (_, _, row) =
+                    partition::get_input(table, file.expect("point shard"), read, &payload.key)?;
+                let retained = match &row {
+                    None => 0,
+                    Some(row) => snapshot_retained(table, std::slice::from_ref(row))?,
+                };
                 Ok((row, retained))
             },
             |_, part| {
@@ -68,79 +156,57 @@ impl<B: ObjectStore + 'static> Engine<B> {
             },
         )
         .await?;
-        Ok(result.and_then(|buffered| buffered.value))
+        Ok(result.and_then(|part| part.value))
     }
 
-    pub async fn collect(&self, payload: QueryPayload) -> Result<Vec<Row>, ProtocolError> {
-        let (table, entry, payload) = self.read_query_context(payload).await?;
-        if payload.query.is_aggregate() {
-            return Err(failure(
-                ErrorCode::ValidationError,
-                "use collect_aggregates for aggregate rows",
-            ));
+    async fn read_collect(
+        &self,
+        snapshot: &TableSnapshot,
+        query: Query,
+    ) -> Result<Vec<Row>, ProtocolError> {
+        if query.limit == Some(0) {
+            return Ok(Vec::new());
         }
-        let worker_query = payload.query.clone();
-        let pool = self.worker_pool();
-        let budget = pool.resources().task_memory_limit_bytes;
-        let output_table = query::retained_collect_table(&table, &payload.query);
-        let limit = query::collect_candidate_limit(&payload.query);
-        let mut sources = Vec::new();
+        let table = &snapshot.descriptor;
+        let worker_query = query.clone();
+        let budget = self.worker_pool().resources().task_memory_limit_bytes;
+        let output_table = query::retained_collect_table(table, &query);
         let mut charges = Vec::new();
         let mut rows = Vec::new();
-        partition::for_each_downloaded(
-            pool,
-            self.storage(),
-            table.clone(),
-            partition::files(&entry),
-            |file| Some(file.clone()),
+        self.for_each_shard(
+            snapshot,
             PartitionTask::Read(self.partition_cache()),
+            false,
             move |_, table, file, read| {
-                let file = file.expect("collect always selects a file");
-                let (count, payload, rows) =
-                    partition::collect_input(table, file, read, &worker_query)?;
+                let (_, _, rows) = partition::collect_input(
+                    table,
+                    file.expect("collect shard"),
+                    read,
+                    &worker_query,
+                )?;
                 let output_table = query::retained_collect_table(table, &worker_query);
                 let retained = snapshot_retained(&output_table, &rows)?;
-                Ok(((count, payload, rows), retained))
+                Ok((rows, retained))
             },
             |_, part| {
-                let (count, payload_bytes, matched) = part.value;
-                sources.push((count, payload_bytes));
-                rows.try_reserve(matched.len())
-                    .map_err(|_| failure(ErrorCode::LimitExceeded, "reduction allocation limit"))?;
-                rows.extend(matched);
-                if rows.len() > limit {
-                    rows.select_nth_unstable_by(limit, |a, b| {
-                        query::compare_rows(&table, &payload.query, a, b)
-                    });
-                    rows.truncate(limit);
-                }
-
-                // Both inputs were charged before merging. Release the memory
-                // of discarded candidates before opening further partitions.
-                charges.push(part.charge);
-                let mut retained = snapshot_retained(&output_table, &rows)?;
-                if retained > budget {
-                    return Err(failure(ErrorCode::LimitExceeded, "reduction memory limit"));
-                }
-                for charge in &mut charges {
-                    let kept = retained.min(charge.bytes());
-                    if kept < charge.bytes() {
-                        charge.shrink_to(kept)?;
-                    }
-                    retained -= kept;
-                }
-                charges.retain(|charge| charge.bytes() != 0);
-                Ok(())
+                query::merge_collect_candidates(table, &query, &mut rows, part.value)?;
+                keep_charge(
+                    &mut charges,
+                    part.charge,
+                    snapshot_retained(&output_table, &rows)?,
+                    budget,
+                )
             },
         )
         .await?;
-        check_totals(sources.into_iter())?;
         if rows.is_empty() {
-            return query::reduce_collect(&table, &payload.query, &[]);
+            return Ok(rows);
         }
+        let table = table.clone();
+        let pool = self.worker_pool();
         let (result, _charge) = pool
             .submit_buffered(pool.request_id(), 1, charges, budget, move |_, _| {
-                query::reduce_collect(&table, &payload.query, &rows)
+                query::reduce_collect(&table, &query, &rows)
             })
             .await?
             .receive()
@@ -148,128 +214,96 @@ impl<B: ObjectStore + 'static> Engine<B> {
         Ok(result)
     }
 
-    pub async fn collect_aggregates(
+    async fn read_count(
         &self,
-        payload: QueryPayload,
-    ) -> Result<Vec<AggregateRow>, ProtocolError> {
-        let (table, entry, payload) = self.read_query_context(payload).await?;
-        if !payload.query.is_aggregate() {
-            return Err(failure(
-                ErrorCode::ValidationError,
-                "expected an aggregate query",
-            ));
+        snapshot: &TableSnapshot,
+        query: Query,
+    ) -> Result<u64, ProtocolError> {
+        let limit = query.limit.unwrap_or(u64::MAX);
+        if limit == 0 {
+            return Ok(0);
         }
-        self.reduce_aggregates(table, entry, payload.query, aggregate::reduce_collect)
-            .await
-    }
-
-    pub async fn count(&self, payload: QueryPayload) -> Result<u64, ProtocolError> {
-        let (table, entry, payload) = self.read_query_context(payload).await?;
-        if payload.query.is_aggregate() {
-            return self
-                .reduce_aggregates(table, entry, payload.query, aggregate::reduce_count)
-                .await;
-        }
-        let query = payload.query.clone();
-        let mut parts = Vec::new();
-        partition::for_each_downloaded(
-            self.worker_pool(),
-            self.storage(),
-            table,
-            partition::files(&entry),
-            |file| Some(file.clone()),
+        let mut total = 0u64;
+        self.for_each_shard(
+            snapshot,
             PartitionTask::Read(None),
+            false,
             move |_, table, file, read| {
-                let file = file.expect("count always selects a file");
                 let ReadInput::Downloaded(bytes, _) = read else {
-                    unreachable!("direct Parquet count bypasses the cache");
+                    unreachable!("count bypasses cache")
                 };
-                Ok((partition::count_downloaded(table, file, bytes, &query)?, 64))
+                let (_, _, count) =
+                    partition::count_downloaded(table, file.expect("count shard"), bytes, &query)?;
+                Ok((count, 0))
             },
             |_, part| {
-                parts.push(part);
+                total = total
+                    .checked_add(part.value)
+                    .ok_or_else(|| failure(ErrorCode::LimitExceeded, "count exceeds limit"))?;
                 Ok(())
             },
         )
         .await?;
-        check_totals(parts.iter().map(|part| (part.value.0, part.value.1)))?;
-        let total = parts.into_iter().try_fold(0u64, |sum, part| {
-            sum.checked_add(part.value.2)
-                .ok_or_else(|| failure(ErrorCode::LimitExceeded, "count exceeds limit"))
-        })?;
-        Ok(total.min(payload.query.limit.unwrap_or(u64::MAX)))
+        Ok(total.min(limit))
     }
 
-    async fn reduce_aggregates<T: Send + 'static>(
+    async fn read_aggregates<T: Send + 'static>(
         &self,
-        table: TableDescriptor,
-        entry: CatalogEntry,
-        query: crate::protocol::Query,
-        reduce: fn(
+        snapshot: &TableSnapshot,
+        query: Query,
+        finish: fn(
             &TableDescriptor,
-            &crate::protocol::Query,
-            Vec<aggregate::Groups>,
+            &Query,
+            [aggregate::Groups; 1],
             u64,
         ) -> Result<T, ProtocolError>,
     ) -> Result<T, ProtocolError> {
         let pool = self.worker_pool();
         let budget = pool.resources().task_memory_limit_bytes;
         let worker_query = query.clone();
-        let parts = partition::map_downloaded(
-            pool,
-            self.storage(),
-            table.clone(),
-            partition::files(&entry),
-            |file| Some(file.clone()),
+        let mut merged = aggregate::Groups::default();
+        let mut charges = Vec::new();
+        self.for_each_shard(
+            snapshot,
             PartitionTask::Aggregate(&query, self.partition_cache()),
+            true,
             move |_, table, file, read| {
                 let task_budget = crate::scheduling::task_memory_limit().unwrap_or(budget);
                 let group_budget = |count, payload| {
                     let input = crate::snapshot::memory_shape(table, count, payload, 0)?;
                     Ok::<_, ProtocolError>(task_budget.saturating_sub(input))
                 };
-                let (count, payload_bytes, groups) = match read {
-                    ReadInput::Cached(cached) => {
-                        let count = cached.row_count();
-                        let payload = cached.payload_bytes();
-                        let groups = aggregate::fold_arrow(
-                            table,
-                            &worker_query,
-                            query::parquet::cached_matches(&cached, &worker_query),
-                            group_budget(count, payload)?,
-                        )?;
-                        (count, payload, groups)
-                    }
+                let groups = match read {
+                    ReadInput::Cached(cached) => aggregate::fold_arrow(
+                        table,
+                        &worker_query,
+                        query::parquet::cached_matches(&cached, &worker_query),
+                        group_budget(cached.row_count(), cached.payload_bytes())?,
+                    )?,
                     ReadInput::Downloaded(bytes, builder) => {
-                        let file = file.expect("aggregate always selects a file");
-                        let loaded = partition::load_for_aggregate(table, file, bytes, builder)?;
-                        let count = loaded.rows.len();
-                        let payload = loaded.payload_bytes;
-                        let groups = aggregate::fold(
+                        let loaded = partition::load_for_aggregate(
                             table,
-                            &worker_query,
-                            loaded.rows,
-                            group_budget(count, payload)?,
+                            file.expect("aggregate shard"),
+                            bytes,
+                            builder,
                         )?;
-                        (count, payload, groups)
+                        let memory = group_budget(loaded.rows.len(), loaded.payload_bytes)?;
+                        aggregate::fold(table, &worker_query, loaded.rows, memory)?
                     }
                 };
                 let retained = groups.memory_bytes();
-                Ok(((count, payload_bytes, groups), retained))
+                Ok((groups, retained))
+            },
+            |_, part| {
+                aggregate::merge_into(&mut merged, part.value, &query, budget)?;
+                keep_charge(&mut charges, part.charge, merged.memory_bytes(), budget)
             },
         )
         .await?;
-        check_totals(parts.iter().map(|part| (part.value.0, part.value.1)))?;
-        if parts.is_empty() {
-            return reduce(&table, &query, Vec::new(), budget);
-        }
-        let (charges, groups) = parts
-            .into_iter()
-            .map(|part| (part.charge, part.value.2))
-            .unzip();
+        let table = snapshot.descriptor.clone();
         let (result, _charge) = pool
             .submit_buffered(pool.request_id(), 1, charges, budget, move |_, _| {
-                reduce(&table, &query, groups, budget)
+                finish(&table, &query, [merged], budget)
             })
             .await?
             .receive()
@@ -277,50 +311,92 @@ impl<B: ObjectStore + 'static> Engine<B> {
         Ok(result)
     }
 
-    /// Metadata only: never downloads or decodes referenced files.
-    pub async fn explain(&self, payload: QueryPayload) -> Result<String, ProtocolError> {
-        let (table, entry, payload) = self.read_query_context(payload).await?;
-        let mut explanation = query::explain(&table, &payload.query)?;
-        if let crate::storage::TableData::Partitioned { files } = entry.data {
-            explanation.push_str(&format!("\npartitions {}; worker execution", files.len()));
-            query::check_body_budget(&explanation)?;
-        }
-        Ok(explanation)
-    }
-
-    async fn read_query_context(
+    async fn for_each_shard<T, F, C>(
         &self,
-        payload: QueryPayload,
-    ) -> Result<(TableDescriptor, CatalogEntry, QueryPayload), ProtocolError> {
-        let catalog = self
+        snapshot: &TableSnapshot,
+        task: PartitionTask<'_>,
+        ordered: bool,
+        work: F,
+        mut consume: C,
+    ) -> Result<(), ProtocolError>
+    where
+        T: Send + 'static,
+        F: Fn(
+                ReadFile,
+                &TableDescriptor,
+                Option<&ReadFile>,
+                ReadInput<'_>,
+            ) -> Result<(T, u64), ProtocolError>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        C: FnMut(usize, Buffered<T>) -> Result<(), ProtocolError>,
+    {
+        let table = &snapshot.descriptor;
+        let pool = self.worker_pool();
+        let index = self
             .storage()
-            .load_catalog()
+            .open_range_index(table.id, &snapshot.index, table.schema[&table.key])
             .await
             .map_err(storage_failure)?;
-        let (table, entry) = resolve_table(&catalog.catalog, payload.table_id)?;
-        Operation::Collect(payload.clone()).validate_for_table(&table)?;
-        Ok((table, entry, payload))
-    }
-}
-
-fn check_totals(parts: impl Iterator<Item = (usize, usize)>) -> Result<(), ProtocolError> {
-    let mut rows = 0usize;
-    let mut bytes = 0usize;
-    let limit = || failure(ErrorCode::LimitExceeded, "table exceeds decoded limits");
-    for (count, payload) in parts {
-        rows = rows.checked_add(count).ok_or_else(limit)?;
-        bytes = bytes.checked_add(payload).ok_or_else(limit)?;
-        if rows > crate::protocol::MAX_TABLE_ROWS
-            || bytes > crate::protocol::MAX_DECODED_PAYLOAD_BYTES
-        {
-            return Err(limit());
+        let full = KeyRange {
+            lower: None,
+            upper: None,
+        };
+        let mut cursor = index.cursor(&full).map_err(storage_failure)?;
+        // A one-shard window for ordered folds merges floating-point partials
+        // in key order without buffering completed shards behind a slow read.
+        let parallelism = if ordered {
+            1
+        } else {
+            pool.worker_count().get().min(8)
+        };
+        let window = NonZeroUsize::new(parallelism).expect("positive worker window");
+        loop {
+            let page = cursor.next_page(window).await.map_err(storage_failure)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            let inputs = page
+                .into_iter()
+                .map(|located| ReadFile::Indexed(located.shard))
+                .enumerate()
+                .collect();
+            partition::for_each_downloaded(
+                pool,
+                self.storage(),
+                table.clone(),
+                inputs,
+                |file| Some(file.clone()),
+                task,
+                work.clone(),
+                &mut consume,
+            )
+            .await?;
         }
     }
-    Ok(())
 }
 
-fn failure(code: ErrorCode, message: &str) -> ProtocolError {
-    ProtocolError::new(code, message, Outcome::NotApplied)
+fn keep_charge(
+    charges: &mut Vec<MemoryCharge>,
+    incoming: MemoryCharge,
+    mut retained: u64,
+    budget: u64,
+) -> Result<(), ProtocolError> {
+    if retained > budget {
+        return Err(failure(ErrorCode::LimitExceeded, "reduction memory limit"));
+    }
+    charges.push(incoming);
+    for charge in charges.iter_mut() {
+        let kept = retained.min(charge.bytes());
+        if kept < charge.bytes() {
+            charge.shrink_to(kept)?;
+        }
+        retained -= kept;
+    }
+    charges.retain(|charge| charge.bytes() != 0);
+    Ok(())
 }
 
 fn snapshot_retained(table: &TableDescriptor, rows: &[Row]) -> Result<u64, ProtocolError> {

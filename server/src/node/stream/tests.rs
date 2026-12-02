@@ -412,8 +412,8 @@ impl Driver for GrantDriver {
         self.0.source(None).await
     }
 
-    async fn catalog(&self, source: &Source<Store>) -> Result<LoadedClusterCatalog, ProtocolError> {
-        self.0.catalog(source).await
+    async fn namespace(&self, source: &Source<Store>) -> Result<LoadedTableNamespace, ProtocolError> {
+        self.0.namespace(source).await
     }
 
     async fn commit(

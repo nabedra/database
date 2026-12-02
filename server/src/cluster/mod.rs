@@ -17,3 +17,5 @@ pub mod store;
 #[allow(dead_code)]
 pub(crate) mod startup_config;
 pub(crate) mod startup_material;
+
+pub(crate) mod olap;

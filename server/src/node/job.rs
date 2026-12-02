@@ -1,14 +1,14 @@
 //! Typed CONTROL records only. Parsing does not resolve catalogs or publish data.
 //! Use the bounded parse/encode entry points at the future framing boundary.
 use crate::{
-    partition_size::MAX_PARTITION_BYTES,
+    partition_size::{MAX_DECODED_PARTITION_BYTES, MAX_PARTITION_BYTES},
     protocol::{
         self, BatchPayload, ErrorCode, Key, KeyPayload, MAX_BATCH_ROWS, MAX_BODY_BYTES,
-        MAX_DECODED_PAYLOAD_BYTES, MAX_TABLE_ROWS, Operation, Query, QueryPayload, Request, Row,
-        RowPayload, TableDescriptor, UpdatePayload,
+        MAX_TABLE_ROWS, Operation, Query, QueryPayload, Request, Row, RowPayload, TableDescriptor,
+        UpdatePayload,
     },
     snapshot::MAX_ENCODED_SNAPSHOT_BYTES,
-    storage::{KeyRange, ObjectKey, PartitionFile},
+    storage::{IndexedShard, KeyRange, ObjectHash, ObjectKey, PartitionFile},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -17,8 +17,10 @@ use uuid::Uuid;
 
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 /// Escaped JSON row-array bound; the public response cap belongs to the reducer.
-pub const MAX_INTERNAL_ROW_BYTES: usize = 6 * MAX_DECODED_PAYLOAD_BYTES + 2;
-pub const MAX_PREPARATION_ROWS: usize = MAX_TABLE_ROWS + MAX_BATCH_ROWS;
+pub const MAX_INTERNAL_ROW_BYTES: usize = 6 * MAX_DECODED_PARTITION_BYTES + 2;
+// Every logical partition row costs at least eight bytes before column values.
+const MAX_PARTITION_ROWS: usize = MAX_DECODED_PARTITION_BYTES / 8;
+pub const MAX_PREPARATION_ROWS: usize = MAX_PARTITION_ROWS + MAX_BATCH_ROWS;
 pub const MAX_ERROR_BYTES: usize = 1024;
 pub const MAX_CATALOG_ETAG_BYTES: usize = 1024;
 
@@ -181,7 +183,16 @@ fn range<'de, D: Deserializer<'de>>(d: D) -> Result<KeyRange, D::Error> {
 record!(Snapshot {
     catalog_revision: u64,
     catalog_commit_id: Uuid,
-    catalog_etag: String
+    catalog_etag: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    table_capture: Option<TableCapture>
+});
+record!(TableCapture {
+    root: ObjectHash,
+    #[serde(deserialize_with="nullable")]
+    pin_id: Option<Uuid>,
+    #[serde(deserialize_with="nullable")]
+    object_sha256: Option<ObjectHash>
 });
 tagged!(FileInput {
     Legacy => "legacy" { object:String, row_count:u64 },
@@ -272,7 +283,7 @@ record!(JobEnvelope {
     attempt_id: Uuid,
     request_digest: String,
     snapshot: Snapshot,
-    ordinal: u32,
+    ordinal: u64,
     #[serde(deserialize_with = "protocol::deserialize_object")]
     table: TableDescriptor,
     task: Task
@@ -302,7 +313,7 @@ record!(ResultEnvelope {
     attempt_id: Uuid,
     request_digest: String,
     snapshot: Snapshot,
-    ordinal: u32,
+    ordinal: u64,
     result: JobResult
 });
 impl FileInput {
@@ -319,9 +330,9 @@ impl FileInput {
     }
     pub fn validate(&self, table: &TableDescriptor) -> Result<(), JobError> {
         table.validate().map_err(|_| invalid())?;
-        check(self.row_count() <= MAX_TABLE_ROWS as u64)?;
         match self {
-            Self::Legacy { object, .. } => {
+            Self::Legacy { object, row_count } => {
+                check(*row_count <= MAX_TABLE_ROWS as u64)?;
                 ObjectKey::parse_snapshot(object, table.id).map_err(|_| invalid())?;
             }
             Self::Partition {
@@ -337,16 +348,48 @@ impl FileInput {
                     .map_err(|_| invalid())?;
                 check(
                     *row_count > 0
+                        && *row_count <= MAX_PARTITION_ROWS as u64
                         && *byte_size > 0
                         && *byte_size <= MAX_PARTITION_BYTES as u64
                         && *payload_bytes > 0
-                        && *payload_bytes <= MAX_DECODED_PAYLOAD_BYTES as u64,
+                        && *payload_bytes <= MAX_DECODED_PARTITION_BYTES as u64,
                 )?;
             }
         }
         Ok(())
     }
 }
+/// Stable across transport attempts against the same captured shard.
+pub(super) fn logical_job_id(
+    table: Uuid,
+    root: ObjectHash,
+    lower: Option<&Key>,
+    object: Option<ObjectHash>,
+) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"nabedra/olap-shard-job/1");
+    hash.update(table.as_bytes());
+    hash.update(root.as_bytes());
+    match lower {
+        None => hash.update([0]),
+        Some(Key::Int64(key)) => {
+            hash.update([1]);
+            hash.update(key.to_be_bytes());
+        }
+        Some(Key::Utf8(key)) => {
+            hash.update([2]);
+            hash.update((key.len() as u64).to_be_bytes());
+            hash.update(key.as_bytes());
+        }
+    }
+    if let Some(object) = object {
+        hash.update(object.as_bytes());
+    }
+    let digest = hash.finalize();
+    Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix"))
+}
+
 impl From<PartitionFile> for FileInput {
     fn from(p: PartitionFile) -> Self {
         Self::Partition {
@@ -359,6 +402,83 @@ impl From<PartitionFile> for FileInput {
     }
 }
 impl JobEnvelope {
+    pub(crate) fn verify_file_bytes(&self, bytes: &[u8]) -> Result<(), JobError> {
+        if let Some(expected) = self
+            .snapshot
+            .table_capture
+            .as_ref()
+            .and_then(|c| c.object_sha256)
+            && ObjectHash::digest(bytes) != expected
+        {
+            return Err(JobError {
+                code: ErrorCode::StorageUnavailable,
+                message: "captured partition checksum mismatch".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) async fn validate_table_capture<B: crate::storage::ObjectStore>(
+        &self,
+        storage: &crate::storage::Storage<B>,
+        fence: crate::storage::CatalogFence,
+    ) -> super::http::Result<()> {
+        use super::http::unavailable;
+        let capture = self
+            .snapshot
+            .table_capture
+            .as_ref()
+            .ok_or_else(unavailable)?;
+        let snapshot = if let Some(pin_id) = capture.pin_id {
+            let pin = storage
+                .load_reader_pin(self.table.id, pin_id)
+                .await
+                .map_err(|_| unavailable())?;
+            if pin.fence().run_id != fence.run_id
+                || pin.fence().scheduler_term > fence.scheduler_term
+            {
+                return Err(unavailable());
+            }
+            pin.snapshot().clone()
+        } else {
+            // A write can read its current base without a long-lived reader
+            // pin. If DROP or a replacement wins, the attempt must replan or
+            // reconcile the winning head before it can commit.
+            let head = storage
+                .load_table_head(self.table.id)
+                .await
+                .map_err(|_| unavailable())?;
+            if head.state() != crate::storage::TableHeadState::Live || head.fence() != fence {
+                return Err(unavailable());
+            }
+            head.snapshot().clone()
+        };
+        if snapshot.descriptor != self.table || snapshot.index.root != capture.root {
+            return Err(unavailable());
+        }
+        let index = storage
+            .open_range_index(self.table.id, &snapshot.index, snapshot.index.key_type)
+            .await
+            .map_err(|_| unavailable())?;
+        match self.file() {
+            Some(file) => {
+                let located = index
+                    .shard_at(self.ordinal)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)?;
+                if Some(located.shard.object_sha256) != capture.object_sha256
+                    || &FileInput::from(located.shard.file) != file
+                {
+                    return Err(unavailable());
+                }
+            }
+            None if index.head().shard_count == 0 => {}
+            None => return Err(unavailable()),
+        }
+        Ok(())
+    }
+
     /// Native jobs use their accepted queue sequence. The full UUID hash is a
     /// compatibility key only for direct, non-native codec/unit callers.
     pub fn scheduler_request_id(&self) -> u64 {
@@ -387,6 +507,33 @@ impl JobEnvelope {
                 && safe(&self.snapshot.catalog_etag, MAX_CATALOG_ETAG_BYTES),
         )?;
         self.table.validate().map_err(|_| invalid())?;
+        if let Some(capture) = &self.snapshot.table_capture {
+            let lower = match self.file() {
+                Some(FileInput::Partition { range, .. }) => {
+                    check(capture.object_sha256.is_some())?;
+                    range.lower.as_ref()
+                }
+                None => {
+                    check(capture.object_sha256.is_none() && self.ordinal == 0)?;
+                    check(matches!(&self.task, Task::Prepare { range, .. }
+                        if range.lower.is_none() && range.upper.is_none()))?;
+                    None
+                }
+                _ => return Err(invalid()),
+            };
+            check(
+                capture.pin_id.is_none_or(|pin| !pin.is_nil())
+                    && (capture.pin_id.is_none() == matches!(self.task, Task::Prepare { .. }))
+                    && !self.table.column_ids.is_empty()
+                    && self.job_id
+                        == logical_job_id(
+                            self.table.id,
+                            capture.root,
+                            lower,
+                            capture.object_sha256,
+                        ),
+            )?;
+        }
         let ty = self.table.schema[&self.table.key];
         match &self.task {
             Task::Get { file, key } => {
@@ -511,8 +658,8 @@ impl ResultEnvelope {
                 bytes >= rows.checked_mul(8).ok_or_else(invalid)?
             })?;
             check(
-                rows <= MAX_TABLE_ROWS as u64
-                    && bytes <= MAX_DECODED_PAYLOAD_BYTES as u64
+                rows <= MAX_PARTITION_ROWS as u64
+                    && bytes <= MAX_DECODED_PARTITION_BYTES as u64
                     && Some(rows) == j.file().map(FileInput::row_count),
             )?;
             if let Some(FileInput::Partition { payload_bytes, .. }) = j.file() {
@@ -665,6 +812,30 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, JobError> {
 }
 
 impl PartMeta {
+    pub(super) fn indexed_shard(
+        &self,
+        table: Uuid,
+        commit: Uuid,
+        ordinal: u32,
+    ) -> Result<IndexedShard, JobError> {
+        check(digest(&self.content_digest))?;
+        let mut bytes = [0; 32];
+        for (byte, offset) in bytes.iter_mut().zip((0..64).step_by(2)) {
+            *byte = u8::from_str_radix(&self.content_digest[offset..offset + 2], 16)
+                .map_err(|_| invalid())?;
+        }
+        Ok(IndexedShard {
+            file: PartitionFile {
+                object: ObjectKey::partition(table, commit, ordinal).as_str().into(),
+                range: self.range.clone(),
+                row_count: self.row_count,
+                byte_size: self.byte_size,
+                payload_bytes: self.payload_bytes,
+            },
+            object_sha256: ObjectHash::from_bytes(bytes),
+        })
+    }
+
     pub fn validate(&self, table: &TableDescriptor) -> Result<(), JobError> {
         table.validate().map_err(|_| invalid())?;
         self.range
@@ -672,9 +843,9 @@ impl PartMeta {
             .map_err(|_| invalid())?;
         check(
             self.row_count > 0
-                && self.row_count <= MAX_TABLE_ROWS as u64
+                && self.row_count <= MAX_PARTITION_ROWS as u64
                 && self.payload_bytes > 0
-                && self.payload_bytes <= MAX_DECODED_PAYLOAD_BYTES as u64
+                && self.payload_bytes <= MAX_DECODED_PARTITION_BYTES as u64
                 && self.byte_size > 0
                 && self.byte_size <= MAX_PARTITION_BYTES as u64
                 && digest(&self.content_digest),
@@ -695,7 +866,7 @@ pub fn encode_part_meta(part: &PartMeta, table: &TableDescriptor) -> Result<Vec<
 }
 
 /// Constant-space metadata checks. Finish is mandatory even for null/zero counts.
-/// This does not verify Parquet lengths/digests, spool limits or final global/catalog limits.
+/// Parquet lengths, hashes and spool limits are checked by the payload owner.
 #[must_use = "metadata sequences must be finished before accepting a result"]
 pub struct PreparationValidator {
     table: TableDescriptor,
@@ -787,6 +958,24 @@ impl PreparationValidator {
 /// Checks an already decoded Get array, including its serialized escaped size.
 /// The framing layer must still enforce actual stream lengths and a terminal record.
 /// Returns JSON-array bytes without allocating a second serialized row buffer.
+pub(super) fn row_payload_bound(job: &JobEnvelope, rows: usize, physical: u64) -> usize {
+    let physical = physical as usize;
+    if job.snapshot.table_capture.is_none() {
+        return physical;
+    }
+    // A logical row can add missing nullable fields with zero value bytes.
+    // The pinned physical byte count still bounds all non-null value bytes.
+    let fields = job
+        .retained_rows_table()
+        .schema
+        .keys()
+        .map(|name| 8 + name.len())
+        .sum::<usize>();
+    physical
+        .saturating_add(rows.saturating_mul(fields))
+        .min(MAX_DECODED_PARTITION_BYTES)
+}
+
 pub fn validate_get_rows(
     result: &ResultEnvelope,
     job: &JobEnvelope,
@@ -806,7 +995,7 @@ pub fn validate_get_rows(
     };
     check(rows.len() == usize::from(*found))?;
     let payload = crate::snapshot::validate_rows(&job.table, rows).map_err(|_| invalid())?;
-    check(payload as u64 <= *source_payload_bytes)?;
+    check(payload <= row_payload_bound(job, rows.len(), *source_payload_bytes))?;
     if let Some(row) = rows.first() {
         check(match (&row[&job.table.key], key) {
             (protocol::Scalar::Int64(a), Key::Int64(b)) => a == b,
@@ -949,6 +1138,7 @@ mod queue_binding_tests {
                 catalog_revision: 1,
                 catalog_commit_id: Uuid::from_u128(8),
                 catalog_etag: "token".into(),
+                table_capture: None,
             },
             ordinal: 0,
             table,
@@ -973,6 +1163,44 @@ mod queue_binding_tests {
             },
         )
     }
+    #[test]
+    fn indexed_job_binds_file_bytes_and_preserves_a_wide_ordinal() {
+        let (mut job, _, _) = fixture();
+        let file = PartitionFile {
+            object: ObjectKey::partition(job.table.id, Uuid::from_u128(9), 0)
+                .as_str()
+                .into(),
+            range: KeyRange {
+                lower: Some(Key::Int64(0)),
+                upper: None,
+            },
+            row_count: 1,
+            byte_size: 4,
+            payload_bytes: 26,
+        };
+        let root = ObjectHash::digest(b"root");
+        let object = ObjectHash::digest(b"file");
+        job.job_id = logical_job_id(job.table.id, root, file.range.lower.as_ref(), Some(object));
+        job.snapshot.table_capture = Some(TableCapture {
+            root,
+            pin_id: Some(Uuid::from_u128(10)),
+            object_sha256: Some(object),
+        });
+        job.ordinal = u64::from(u32::MAX) + 1;
+        job.table.column_ids.insert("id".into(), 1);
+        job.task = Task::Get {
+            file: file.into(),
+            key: Key::Int64(1),
+        };
+        let decoded = parse_job(&encode_job(&job).unwrap()).unwrap();
+        assert_eq!(decoded, job);
+        assert!(decoded.verify_file_bytes(b"file").is_ok());
+        assert!(decoded.verify_file_bytes(b"fake").is_err());
+        job.snapshot.table_capture.as_mut().unwrap().object_sha256 =
+            Some(ObjectHash::digest(b"fake"));
+        assert!(job.validate().is_err());
+    }
+
     #[test]
     fn sl02_signed_binding_rejects_other_database_or_rotated_grant() {
         let (mut job, mut record, fence) = fixture();

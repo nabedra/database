@@ -14,6 +14,8 @@ fn fixture(key: &str) -> (TableDescriptor, PartitionFile, Vec<Row>, Vec<u8>) {
         name: "items".into(),
         key: key.into(),
         format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: Default::default(),
         schema: [
             ("id".into(), ColumnType::Int64),
             ("name".into(), ColumnType::Utf8),
@@ -361,11 +363,11 @@ fn partition_reads_reject_null_in_unselected_column() {
 }
 
 async fn identified(
-    engine: &crate::engine::Engine<crate::test_storage::Fake>,
+    engine: &crate::engine::Engine<crate::engine::partition_cache::tests::CountingStore>,
     fence: crate::storage::CatalogFence,
     operation: &str,
     payload: serde_json::Value,
-    snapshot: Option<crate::storage::LoadedClusterCatalog>,
+    snapshot: Option<crate::storage::ReaderPin>,
 ) -> serde_json::Value {
     let request = json!({
         "request_id": nabedra_rt::ids::uuid_v4(),
@@ -373,7 +375,11 @@ async fn identified(
         "payload": payload
     });
     let response = engine
-        .execute_identified(serde_json::to_vec(&request).unwrap(), fence, snapshot)
+        .execute_table_request(
+            &serde_json::to_vec(&request).unwrap(),
+            fence,
+            snapshot.as_ref(),
+        )
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
@@ -385,9 +391,8 @@ async fn identified(
 async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass() {
     use crate::{
         config::{ExecutionConfig, WorkerResources},
-        engine::Engine,
+        engine::{Engine, partition_cache::tests::CountingStore},
         storage::{CatalogFence, Namespace, Storage},
-        test_storage::Fake,
         worker_pool::WorkerPool,
     };
 
@@ -397,7 +402,10 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     )
     .unwrap();
     let mut engine = Engine::new(
-        Storage::new(Fake::default(), Namespace::new("reader-cache").unwrap()),
+        Storage::new(
+            CountingStore::default(),
+            Namespace::new("reader-cache").unwrap(),
+        ),
         pool,
         Default::default(),
     );
@@ -406,8 +414,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         scheduler_term: 1,
     };
     engine
-        .storage()
-        .initialize_fenced_cluster_catalog(fence, false)
+        .initialize_standalone_namespace(fence, false)
         .await
         .unwrap();
     assert!(
@@ -442,7 +449,13 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         None,
     )
     .await;
-    let original = engine.storage().load_cluster_catalog().await.unwrap();
+    let table_id = serde_json::from_value(id.clone()).unwrap();
+    let pin = || {
+        engine
+            .storage()
+            .pin_table_reader(table_id, fence, nabedra_rt::ids::uuid_v4())
+    };
+    let original = pin().await.unwrap();
     let mut collect = count_query(json!({"op":"ge","column":"rank","value":2}));
     collect.select = Some(vec!["name".into()]);
     collect.order_by = Some(OrderBy {
@@ -460,7 +473,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         column: None,
     }]);
 
-    let gets = || engine.storage().backend().state.lock().unwrap().gets;
+    let gets = || engine.storage().backend().shard_gets();
     let read = |operation: &'static str, query: &Query| {
         identified(
             &engine,
@@ -495,7 +508,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         None,
     )
     .await;
-    let replacement = engine.storage().load_cluster_catalog().await.unwrap();
+    let replacement = pin().await.unwrap();
     let before = gets();
     let payload = json!({"table_id": id, "query": aggregate});
     let cold = identified(
@@ -509,12 +522,24 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     assert_eq!(cold[0]["matched"], json!(3));
     assert_eq!(gets(), before + 1);
     assert_eq!(
-        identified(&engine, fence, "query.collect", payload, Some(replacement)).await,
+        identified(
+            &engine,
+            fence,
+            "query.collect",
+            payload,
+            Some(replacement.clone())
+        )
+        .await,
         cold,
     );
     assert_eq!(gets(), before + 1);
     assert_eq!(read("query.collect", &collect).await, expected);
     assert_eq!(gets(), before + 1);
+    engine.release_operation_pin(Some(&original)).await.unwrap();
+    engine
+        .release_operation_pin(Some(&replacement))
+        .await
+        .unwrap();
     drop(engine);
     workers.shutdown().await.unwrap();
 }

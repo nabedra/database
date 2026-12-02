@@ -14,8 +14,8 @@ use crate::{
     scheduling::{MemoryCharge, check_task_memory, with_task_limit},
     snapshot,
     storage::{
-        CatalogEntry, KeyRange, ObjectKey, ObjectStore, PartitionFile, Storage, StorageError,
-        TableData,
+        IndexedShard, KeyRange, ObjectHash, ObjectKey, ObjectStore, PartitionFile, Storage,
+        StorageError,
     },
     worker_pool::WorkerPool,
 };
@@ -26,23 +26,35 @@ use std::{cmp::Ordering, sync::Arc};
 pub(super) enum ReadFile {
     Legacy { object: String, row_count: u64 },
     Partition(PartitionFile),
+    Indexed(IndexedShard),
 }
 
-pub(super) fn files(entry: &CatalogEntry) -> Vec<(usize, ReadFile)> {
-    match &entry.data {
-        TableData::Legacy { snapshot } => vec![(
-            0,
-            ReadFile::Legacy {
-                object: snapshot.clone(),
-                row_count: entry.row_count,
-            },
-        )],
-        TableData::Partitioned { files } => files
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, f)| (i, ReadFile::Partition(f)))
-            .collect(),
+impl ReadFile {
+    fn partition(&self) -> Option<&PartitionFile> {
+        match self {
+            Self::Partition(file) => Some(file),
+            Self::Indexed(shard) => Some(&shard.file),
+            Self::Legacy { .. } => None,
+        }
+    }
+
+    fn digest(&self) -> Option<ObjectHash> {
+        match self {
+            Self::Indexed(shard) => Some(shard.object_sha256),
+            _ => None,
+        }
+    }
+
+    fn verify_bytes(&self, bytes: &[u8]) -> Result<(), ProtocolError> {
+        if let Some(file) = self.partition()
+            && bytes.len() as u64 != file.byte_size
+        {
+            return Err(corrupt());
+        }
+        if let Self::Indexed(shard) = self {
+            shard.verify_bytes(bytes).map_err(storage_failure)?;
+        }
+        Ok(())
     }
 }
 
@@ -59,42 +71,9 @@ pub(super) fn read_file_bytes<B: ObjectStore>(
     table: &TableDescriptor,
     file: &ReadFile,
 ) -> Result<Vec<u8>, ProtocolError> {
-    let (object, mut cap, count) = match file {
-        ReadFile::Legacy { object, row_count } => (
-            ObjectKey::parse_snapshot(object, table.id),
-            snapshot::MAX_ENCODED_SNAPSHOT_BYTES,
-            *row_count,
-        ),
-        ReadFile::Partition(f) => (
-            ObjectKey::parse_partition(&f.object, table.id),
-            MAX_PARTITION_BYTES,
-            f.row_count,
-        ),
-    };
-    let count = usize::try_from(count).map_err(|_| corrupt())?;
-    match file {
-        ReadFile::Partition(f) => {
-            cap = usize::try_from(f.byte_size).map_err(|_| corrupt())?;
-            snapshot::check_memory_shape(
-                table,
-                count,
-                usize::try_from(f.payload_bytes).map_err(|_| corrupt())?,
-                cap,
-            )?;
-        }
-        ReadFile::Legacy { .. } => {
-            cap = legacy_input_cap(table, count, cap)?;
-        }
-    }
-    let object = runtime
-        .block_on(storage.read(&object.map_err(storage_failure)?, cap))
-        .map_err(storage_failure)?;
-    if let ReadFile::Partition(f) = file
-        && object.bytes.len() as u64 != f.byte_size
-    {
-        return Err(corrupt());
-    }
-    Ok(object.bytes)
+    let budget = crate::scheduling::task_memory_limit().unwrap_or(u64::MAX);
+    let (object, cap) = download_shape(table, file, budget)?;
+    runtime.block_on(download_bytes(storage, file, &object, cap))
 }
 
 fn legacy_input_cap(
@@ -161,8 +140,12 @@ fn download_shape(
             })?;
             (ObjectKey::parse_snapshot(object, table.id), cap)
         }
-        ReadFile::Partition(f) => {
+        ReadFile::Partition(_) | ReadFile::Indexed(_) => {
+            let f = file.partition().expect("partition metadata");
             let cap = usize::try_from(f.byte_size).map_err(|_| corrupt())?;
+            if cap > MAX_PARTITION_BYTES {
+                return Err(corrupt());
+            }
             with_task_limit(budget, || {
                 snapshot::check_memory_shape(
                     table,
@@ -184,11 +167,7 @@ async fn download_bytes<B: ObjectStore>(
     cap: usize,
 ) -> Result<Vec<u8>, ProtocolError> {
     let object = storage.read(object, cap).await.map_err(storage_failure)?;
-    if let ReadFile::Partition(f) = file
-        && object.bytes.len() as u64 != f.byte_size
-    {
-        return Err(corrupt());
-    }
+    file.verify_bytes(&object.bytes)?;
     Ok(object.bytes)
 }
 
@@ -205,16 +184,18 @@ fn decode_file(
     file: &ReadFile,
     bytes: Bytes,
 ) -> Result<LoadedRows, ProtocolError> {
-    let count = match file {
-        ReadFile::Legacy { row_count, .. } => *row_count,
-        ReadFile::Partition(f) => f.row_count,
+    let (rows, payload_bytes) = if let Some(file) = file.partition() {
+        let rows = snapshot::decode_partition(table, bytes, file)?;
+        let payload = usize::try_from(file.payload_bytes).map_err(|_| corrupt())?;
+        (rows, payload)
+    } else {
+        let ReadFile::Legacy { row_count, .. } = file else {
+            unreachable!()
+        };
+        let rows = snapshot::decode(table, bytes, Some(*row_count))?;
+        let payload = validate_partition_rows(table, &rows, None)?;
+        (rows, payload)
     };
-    let rows = snapshot::decode(table, bytes, Some(count))?;
-    let partition = match file {
-        ReadFile::Partition(f) => Some((&f.range, f.payload_bytes)),
-        ReadFile::Legacy { .. } => None,
-    };
-    let payload_bytes = validate_partition_rows(table, &rows, partition)?;
     Ok(LoadedRows {
         rows,
         payload_bytes,
@@ -297,7 +278,7 @@ fn read_downloaded<T>(
     evaluate: impl FnOnce(Vec<Row>) -> T,
 ) -> Result<(usize, usize, T), ProtocolError> {
     let bytes = Bytes::from(bytes);
-    if let ReadFile::Partition(partition) = file
+    if let Some(partition) = file.partition()
         && let Some(result) = scan(partition, bytes.clone(), builder)
     {
         return Ok(result);
@@ -320,7 +301,7 @@ pub(super) fn load_for_aggregate(
 ) -> Result<LoadedRows, ProtocolError> {
     let bytes = Bytes::from(bytes);
     if builder.is_some()
-        && let ReadFile::Partition(file) = file
+        && let Some(file) = file.partition()
         && let Some((payload_bytes, rows)) =
             query::parquet::try_load(table, file, bytes.clone(), builder)
     {
@@ -342,14 +323,12 @@ pub(super) struct Buffered<T> {
 pub(super) enum PartitionTask<'a> {
     Read(Option<&'a Arc<PartitionCache>>),
     Aggregate(&'a Query, Option<&'a Arc<PartitionCache>>),
-    Rewrite,
 }
 
 impl<'a> PartitionTask<'a> {
     fn cache(self) -> Option<&'a Arc<PartitionCache>> {
         match self {
             Self::Read(cache) | Self::Aggregate(_, cache) => cache,
-            Self::Rewrite => None,
         }
     }
 
@@ -359,12 +338,9 @@ impl<'a> PartitionTask<'a> {
         file: Option<&ReadFile>,
         task_limit: u64,
     ) -> Result<u64, ProtocolError> {
-        let Some(ReadFile::Partition(file)) = file else {
+        let Some(file) = file.and_then(ReadFile::partition) else {
             return Ok(task_limit);
         };
-        if matches!(self, Self::Rewrite) {
-            return Ok(task_limit);
-        }
         let count = usize::try_from(file.row_count).map_err(|_| corrupt())?;
         let payload = usize::try_from(file.payload_bytes).map_err(|_| corrupt())?;
         let bytes = usize::try_from(file.byte_size).map_err(|_| corrupt())?;
@@ -386,95 +362,6 @@ impl<'a> PartitionTask<'a> {
         };
         Ok(peak)
     }
-}
-
-pub(super) async fn map_prepared<B, I, T, S, F>(
-    pool: &WorkerPool,
-    storage: &Storage<B>,
-    table: TableDescriptor,
-    inputs: Vec<(usize, I)>,
-    select: S,
-    task: PartitionTask<'_>,
-    work: F,
-) -> Result<Vec<Buffered<T>>, ProtocolError>
-where
-    B: ObjectStore,
-    I: Send + 'static,
-    T: Send + 'static,
-    S: Fn(&I) -> Option<ReadFile>,
-    F: Fn(I, LoadedRows) -> Result<(T, u64), ProtocolError> + Send + Sync + 'static,
-{
-    map_downloaded(
-        pool,
-        storage,
-        table,
-        inputs,
-        select,
-        task,
-        move |input, table, file, read| {
-            let ReadInput::Downloaded(bytes, _) = read else {
-                unreachable!("rewrite tasks bypass the cache");
-            };
-            let loaded = match file {
-                Some(file) => decode_downloaded(table, file, bytes)?,
-                None => LoadedRows {
-                    rows: Vec::new(),
-                    payload_bytes: 0,
-                },
-            };
-            work(input, loaded)
-        },
-    )
-    .await
-}
-
-pub(super) async fn map_downloaded<B, I, T, S, F>(
-    pool: &WorkerPool,
-    storage: &Storage<B>,
-    table: TableDescriptor,
-    inputs: Vec<(usize, I)>,
-    select: S,
-    task: PartitionTask<'_>,
-    work: F,
-) -> Result<Vec<Buffered<T>>, ProtocolError>
-where
-    B: ObjectStore,
-    I: Send + 'static,
-    T: Send + 'static,
-    S: Fn(&I) -> Option<ReadFile>,
-    F: Fn(I, &TableDescriptor, Option<&ReadFile>, ReadInput<'_>) -> Result<(T, u64), ProtocolError>
-        + Send
-        + Sync
-        + 'static,
-{
-    let mut output = Vec::new();
-    let mut retained = 0u64;
-    for_each_downloaded(
-        pool,
-        storage,
-        table,
-        inputs,
-        select,
-        task,
-        work,
-        |index, part| {
-            if matches!(task, PartitionTask::Aggregate(..)) {
-                retained = retained.saturating_add(part.charge.bytes());
-                if retained > pool.resources().task_memory_limit_bytes {
-                    return Err(ProtocolError::new(
-                        ErrorCode::LimitExceeded,
-                        "aggregate groups exceed task memory limit",
-                        Outcome::NotApplied,
-                    ));
-                }
-            }
-            output.push((index, part));
-            Ok(())
-        },
-    )
-    .await?;
-    output.sort_by_key(|(index, _)| *index);
-    Ok(output.into_iter().map(|(_, value)| value).collect())
 }
 
 /// Download under memory-only reservations, then acquire CPU using that memory.
@@ -509,14 +396,7 @@ where
     let mut error = None;
     let resources = pool.resources();
     let task_limit = resources.task_memory_limit_bytes;
-    let mut parallelism = pool.worker_count().get();
-    if matches!(task, PartitionTask::Rewrite) {
-        // Full-budget rewrites leave space for retained Parquet and the actor.
-        let slots = (resources.working_bytes() / task_limit)
-            .saturating_sub(1)
-            .max(1);
-        parallelism = parallelism.min(slots as usize);
-    }
+    let parallelism = pool.worker_count().get();
     loop {
         while error.is_none() && running.len() < parallelism {
             let Some((index, input)) = pending.next() else {
@@ -536,12 +416,17 @@ where
                     .scheduler()
                     .reserve_memory(request, 0, budget.min(task_limit))
                     .await?;
-                let cache = match selected.as_ref() {
-                    Some(ReadFile::Partition(file)) => task
-                        .cache()
-                        .and_then(|cache| prepare_cache(pool, cache, &table, file, &charge)),
-                    _ => None,
-                };
+                let cache = selected.as_ref().and_then(|selected| {
+                    let file = selected.partition()?;
+                    prepare_cache(
+                        pool,
+                        task.cache()?,
+                        &table,
+                        file,
+                        selected.digest(),
+                        &charge,
+                    )
+                });
                 // On an aborted download, drop the fill state before its charge.
                 let (extra, _guard, fill, cached) = match cache {
                     Some(CacheRead::Hit(pin)) => (None, None, None, Some(pin)),
@@ -562,10 +447,9 @@ where
                 // Only the async side owns the guard. If submission or receive
                 // is dropped, an executor-owned miss may finish but cannot fill.
                 let work = move || {
-                    let mut builder = match (&fill, &selected) {
-                        (Some(fill), Some(ReadFile::Partition(file))) => {
-                            PartitionBuilder::new(&table, file, fill.limit)
-                        }
+                    let mut builder = match (&fill, selected.as_ref().and_then(ReadFile::partition))
+                    {
+                        (Some(fill), Some(file)) => PartitionBuilder::new(&table, file, fill.limit),
                         _ => None,
                     };
                     let read = match cached {
@@ -632,10 +516,11 @@ fn prepare_cache(
     cache: &Arc<PartitionCache>,
     table: &TableDescriptor,
     file: &PartitionFile,
+    digest: Option<ObjectHash>,
     cold: &MemoryCharge,
 ) -> Option<CacheRead> {
     // At lookup there is no encoded input or query output alongside the key.
-    let key = cache.key(table, file, cold.bytes())?;
+    let key = cache.key_with_hash(table, file, digest, cold.bytes())?;
     if let Some(pin) = cache.lookup(&key) {
         return Some(CacheRead::Hit(pin));
     }

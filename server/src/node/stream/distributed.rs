@@ -19,7 +19,7 @@ use crate::{
     },
     protocol::{MAX_PREDICATE_DEPTH, ProtocolError},
     scheduling::{MemoryCharge, ResourceScheduler},
-    storage::{LoadedClusterCatalog, RuntimeStore, context::RequestContext},
+    storage::{LoadedTableNamespace, RuntimeStore, context::RequestContext},
     worker_pool::WorkerPool,
 };
 use axum::{
@@ -355,21 +355,21 @@ impl Driver for WorkerDriver {
         Ok(stage)
     }
 
-    async fn catalog(
+    async fn namespace(
         &self,
         source: &Source<RuntimeStore>,
-    ) -> Result<LoadedClusterCatalog, ProtocolError> {
+    ) -> Result<LoadedTableNamespace, ProtocolError> {
         let root = self.0.root().await?;
         if let Source::Worker {
             database: Some(grant),
             ..
         } = source
         {
-            self.0.owned_catalog(&root, grant).await
+            self.0.owned_namespace(&root, grant).await
         } else {
             self.0
                 .storage
-                .load_cluster_catalog()
+                .load_table_namespace()
                 .await
                 .map_err(|_| wire::unavailable())
         }
@@ -601,10 +601,13 @@ impl Worker {
         let _catalog = self.charge_stream_bootstrap(FENCE_READ_BYTES)?;
         let loaded = self
             .storage
-            .load_cluster_catalog()
+            .load_table_namespace()
             .await
             .map_err(|_| wire::unavailable())?;
-        let fence = loaded.catalog().fence.ok_or_else(wire::unavailable)?;
+        let fence = loaded.fence();
+        if loaded.is_frozen() || loaded.owner_cluster() != Some(root.cluster_id) {
+            return Err(wire::unavailable());
+        }
         if fence.scheduler_term != root.scheduler.scheduler_term {
             return Err(wire::unavailable());
         }

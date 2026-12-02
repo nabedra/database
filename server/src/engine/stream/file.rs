@@ -6,7 +6,7 @@ use crate::{
     protocol::{ErrorCode, ProtocolError, Row},
     scheduling::{MemoryCharge, with_task_limit},
     snapshot::{self, stream::ProjectedReader},
-    storage::{ObjectStore, Storage, StorageError, TableData},
+    storage::{ObjectKey, ObjectStore, PartitionFile, Storage, StorageError, TableData},
     worker_pool::WorkerPool,
 };
 use bytes::Bytes;
@@ -19,6 +19,8 @@ pub(super) struct OpenFile {
     file: usize,
     next_offset: u64,
     raw_end: u64,
+    file_rows: u64,
+    partition: Option<PartitionFile>,
     reader: Reader,
     charge: MemoryCharge,
 }
@@ -44,15 +46,24 @@ impl OpenFile {
         cursor: Cursor,
         file_budget: u64,
     ) -> Result<Self, ProtocolError> {
-        let file_rows = scan.file_rows(cursor.file)?;
+        let indexed = scan.indexed_shard(storage, cursor.file).await?;
+        let partition = indexed.as_ref().map(|shard| &shard.file).or_else(|| {
+            match &scan.data {
+                TableData::Partitioned { files } => files.get(cursor.file),
+                TableData::Legacy { .. } => None,
+            }
+        });
+        let file_rows = match partition {
+            Some(partition) => partition.row_count,
+            None => scan.file_rows(cursor.file)?,
+        };
         let read_rows = file_rows
             .checked_sub(cursor.raw_offset)
             .filter(|rows| *rows > 0)
             .ok_or_else(corrupt)?
             .min(cursor.raw_remaining);
-        let (max_bytes, charge_bytes) = match &scan.data {
-            TableData::Partitioned { files } => {
-                let file = files.get(cursor.file).ok_or_else(corrupt)?;
+        let (max_bytes, charge_bytes) = match partition {
+            Some(file) => {
                 let metadata = 128 * 1024 + (scan.table.schema.len() as u64) * 4096;
                 // Encoded input, bounded codec copies and projected Arrow
                 // buffers, plus schema, row maps and per-column decoder state.
@@ -67,7 +78,7 @@ impl OpenFile {
                     charged,
                 )
             }
-            TableData::Legacy { .. } => {
+            None => {
                 let count = usize::try_from(file_rows).map_err(|_| corrupt())?;
                 let base = snapshot::memory_shape(&scan.table, count, 0, 0)?;
                 let max_bytes = file_budget
@@ -79,7 +90,11 @@ impl OpenFile {
                 (max_bytes, file_budget)
             }
         };
-        let key = scan.file_key(cursor.file)?;
+        let key = match partition {
+            Some(partition) => ObjectKey::parse_partition(&partition.object, scan.table.id)
+                .map_err(storage_failure)?,
+            None => scan.file_key(cursor.file)?,
+        };
         // Do not wait with a partially filled output accumulator for another
         // stream to release a cached file. The worker can retry this batch
         // from its durable-in-RAM cursor when capacity next becomes available.
@@ -100,8 +115,12 @@ impl OpenFile {
                 storage_failure(failure)
             }
         })?;
-        if matches!(scan.data, TableData::Partitioned { .. }) && object.bytes.len() != max_bytes {
+        if partition.is_some() && object.bytes.len() != max_bytes {
             return Err(corrupt());
+        }
+
+        if let Some(shard) = &indexed {
+            shard.verify_bytes(&object.bytes).map_err(storage_failure)?;
         }
 
         Ok(Self {
@@ -110,6 +129,8 @@ impl OpenFile {
             file: cursor.file,
             next_offset: cursor.raw_offset,
             raw_end: cursor.raw_offset + read_rows,
+            file_rows,
+            partition: partition.cloned(),
             reader: Reader::Unchecked(Bytes::from(object.bytes)),
             charge,
         })
@@ -120,9 +141,7 @@ impl OpenFile {
             && self.table_id == scan.table.id
             && self.file == cursor.file
             && self.next_offset == cursor.raw_offset
-            && scan.file_rows(cursor.file).is_ok_and(|rows| {
-                self.raw_end == rows.min(cursor.raw_offset.saturating_add(cursor.raw_remaining))
-            })
+            && self.raw_end == self.file_rows.min(cursor.raw_offset.saturating_add(cursor.raw_remaining))
     }
 
     pub(super) fn read(
@@ -165,7 +184,7 @@ impl OpenFile {
 
         self.next_offset = cursor.raw_offset;
         if cursor.raw_offset == self.raw_end || cursor.exhausted() {
-            if cursor.raw_offset == scan.file_rows(cursor.file)? {
+            if cursor.raw_offset == self.file_rows {
                 cursor.file += 1;
                 cursor.raw_offset = 0;
             }
@@ -175,28 +194,28 @@ impl OpenFile {
     }
 
     fn open_reader(&self, scan: &PinnedScan, bytes: Bytes) -> Result<Reader, ProtocolError> {
-        match &scan.data {
-            TableData::Partitioned { files } => {
+        match &self.partition {
+            Some(partition) => {
                 #[cfg(test)]
                 if scan.force_full_scan {
                     // Decode every column and row group before applying the stream cursor.
                     let rows =
-                        snapshot::decode(&scan.table, bytes, Some(scan.file_rows(self.file)?))?;
+                        snapshot::decode(&scan.table, bytes, Some(self.file_rows))?;
                     return Ok(Reader::FullScan(rows));
                 }
                 let reader = ProjectedReader::open(
                     &scan.table,
                     bytes,
-                    files.get(self.file).ok_or_else(corrupt)?,
+                    partition,
                     scan.read_columns(),
                     self.next_offset,
                     self.raw_end - self.next_offset,
                 )?;
                 Ok(Reader::Projected(Box::new(reader)))
             }
-            TableData::Legacy { .. } => {
+            None => {
                 let mut rows =
-                    snapshot::decode(&scan.table, bytes, Some(scan.file_rows(self.file)?))
+                    snapshot::decode(&scan.table, bytes, Some(self.file_rows))
                         .map_err(|failure| {
                             if failure.code == ErrorCode::LimitExceeded {
                                 legacy_unsupported()

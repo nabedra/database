@@ -1,0 +1,20 @@
+id = "olap-sharded-process"
+module = "olap"
+kinds = ["D", "H", "R"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-STR-G01"]
+scenarios = ["U01", "M01", "R03", "ST01"]
+tiers = ["T1"]
+command = ["bash", "-ec", '''
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+python3 -m unittest discover -s scripts -p test_local_store.py
+cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap --bin nabedra-db
+python3 -u scripts/testing/realenv/rel_e2e_olap.py sharded --directory "$trial/sharded" ||
+  { tail -n 100 "$trial"/sharded/*.log >&2; exit 1; }
+python3 -u scripts/testing/realenv/rel_e2e_olap.py bytes --directory "$trial/bytes" ||
+  { tail -n 100 "$trial"/bytes/*.log >&2; exit 1; }
+''']
+cwd = "."
+timeout_s = 3600
+needs = ["python-orm"]
+result_parser = "exit-code"

@@ -1,14 +1,14 @@
 //! Process-local cache for admitted reads of captured immutable partitions.
 mod decoded;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(super) use decoded::{DecodedPartition, PartitionBuilder};
 
 use crate::{
     protocol::{Key, ProtocolError, TableDescriptor},
     scheduling::MemoryCharge,
-    storage::{Namespace, ObjectKey, PartitionFile},
+    storage::{Namespace, ObjectHash, ObjectKey, PartitionFile},
     worker_pool::{Job, WorkerPool},
 };
 use arrow_array::RecordBatch;
@@ -133,10 +133,21 @@ impl PartitionCache {
         self.charge.bytes()
     }
 
+    #[cfg(test)]
     pub(super) fn key(
         &self,
         table: &TableDescriptor,
         file: &PartitionFile,
+        admitted_bytes: u64,
+    ) -> Option<CacheKey> {
+        self.key_with_hash(table, file, None, admitted_bytes)
+    }
+
+    pub(super) fn key_with_hash(
+        &self,
+        table: &TableDescriptor,
+        file: &PartitionFile,
+        digest: Option<ObjectHash>,
         admitted_bytes: u64,
     ) -> Option<CacheKey> {
         let cap = self
@@ -155,6 +166,7 @@ impl PartitionCache {
             file.row_count,
             file.byte_size,
             file.payload_bytes,
+            digest,
         );
         // Measure the exact escaped encoding before allocating. A catalog
         // range can contain long UTF-8 bounds even when this file is small.

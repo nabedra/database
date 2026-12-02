@@ -136,6 +136,7 @@ struct Api {
     stream_frontend: crate::api::stream::Frontend,
     accepting: AtomicBool,
     cold_start: AtomicBool,
+    cold_fence: Mutex<Option<crate::storage::CatalogFence>>,
     authority_epoch: AtomicU64,
     new_run: AtomicBool,
     /// Latest readiness sample and when it was taken.
@@ -226,17 +227,34 @@ impl Api {
         use crate::storage::{CatalogFence, FenceTransition};
         let loaded = self
             .storage
-            .load_cluster_catalog()
+            .load_table_namespace()
             .await
             .map_err(|_| unavailable())?;
-        let old = loaded.catalog().fence;
+        let old = loaded.fence();
         let cold = self.cold_start.load(Ordering::Acquire);
         let control = self.load().await?;
-        if control.root().controller.owner_id != Some(owner.process_id)
+        if loaded.owner_cluster() != Some(control.root().cluster_id)
+            || control.root().controller.owner_id != Some(owner.process_id)
             || control.root().controller.epoch != owner.epoch
         {
             return Err(unavailable());
         }
+        let current_term = control.root().scheduler.scheduler_term;
+        // An acknowledged scheduler change can outlive a lost freeze or
+        // recovery reply. Reuse its term while completing the barrier.
+        if current_term != 0 && old.scheduler_term > current_term {
+            return Err(unavailable());
+        }
+        let pending_cold = *self.cold_fence.lock().unwrap();
+        if cold && pending_cold.is_none() && loaded.is_frozen()
+            && old.scheduler_term == current_term
+        {
+            self.storage.recover_table_namespace(old).await.map_err(|_| unavailable())?;
+            return Err(unavailable());
+        }
+        let pending = current_term > old.scheduler_term
+            || loaded.is_frozen()
+            || pending_cold == Some(old);
         let previous = control.root().scheduler.coordinator_node;
         let coordinator = previous
             .filter(|id| {
@@ -257,11 +275,11 @@ impl Api {
                     .map(|n| n.node_id)
             });
         let newly_owned = self.authority_epoch.load(Ordering::Acquire) != owner.epoch;
-        let advance = (newly_owned && old.is_some() && control.root().scheduler.scheduler_term > 0)
-            || cold
-            || (previous.is_some() && previous != coordinator);
-        let changed =
-            control.root().scheduler.scheduler_term == 0 || previous != coordinator || advance;
+        let advance = !pending
+            && ((newly_owned && current_term > 0) || cold
+                || (previous.is_some() && previous != coordinator));
+        let changed = !pending
+            && (current_term == 0 || previous != coordinator || advance);
         let term = if changed {
             let prepared =
                 super::store::PreparedScheduler::prepare(control, owner, coordinator, advance)
@@ -279,38 +297,37 @@ impl Api {
         } else {
             control.root().scheduler.scheduler_term
         };
-        if !cold && old.is_some_and(|f| f.scheduler_term == term) {
-            self.authority_epoch.store(owner.epoch, Ordering::Release);
-            return Ok(());
-        }
-        // Every catalog root carries a fence (format 6); nothing migrates.
-        let Some(previous_fence) = old else {
+        let next = if cold {
+            let mut pending = self.cold_fence.lock().unwrap();
+            *pending.get_or_insert_with(|| CatalogFence {
+                run_id: ids::uuid_v4(),
+                scheduler_term: term,
+            })
+        } else {
+            CatalogFence { run_id: old.run_id, scheduler_term: term }
+        };
+        if next.scheduler_term != term
+            || self.guard.lock().unwrap().check(sample()).ok() != Some(owner)
+        {
             return Err(unavailable());
-        };
-        let transition = if cold {
-            FenceTransition::ColdStart
-        } else {
-            FenceTransition::Takeover
-        };
-        let new_run = cold;
-        let run_id = if new_run {
-            ids::uuid_v4()
-        } else {
-            previous_fence.run_id
-        };
-        self.storage
-            .fence_cluster_catalog(
-                &loaded,
-                CatalogFence {
-                    run_id,
-                    scheduler_term: term,
+        }
+        if old != next {
+            self.storage.freeze_table_namespace(
+                old,
+                next,
+                if old.run_id == next.run_id {
+                    FenceTransition::Takeover
+                } else {
+                    FenceTransition::ColdStart
                 },
-                transition,
-            )
-            .await
-            .map_err(|_| unavailable())?;
-        if new_run {
+            ).await.map_err(|_| unavailable())?;
+        }
+        if old != next || loaded.is_frozen() {
+            self.storage.recover_table_namespace(next).await.map_err(|_| unavailable())?;
+        }
+        if cold {
             self.new_run.store(true, Ordering::Release);
+            *self.cold_fence.lock().unwrap() = None;
         }
         self.cold_start.store(false, Ordering::Release);
         self.authority_epoch.store(owner.epoch, Ordering::Release);
@@ -966,16 +983,22 @@ async fn run_initialization(State(api): State<Arc<Api>>, request: Request) -> Re
     let result = async {
         let loaded = api
             .storage
-            .load_cluster_catalog()
+            .load_table_namespace()
             .await
             .map_err(|_| unavailable())?;
         // A run that never had a verified queue holder has no queue to copy, also
         // after an API restart before its first worker or a lost create reply.
-        let allowed = api.new_run.load(Ordering::Acquire) || never_held(api.load().await?.root());
+        let control = api.load().await?;
+        if loaded.is_frozen() || loaded.owner_cluster() != Some(control.root().cluster_id)
+            || loaded.fence().scheduler_term != control.root().scheduler.scheduler_term
+        {
+            return Err(unavailable());
+        }
+        let allowed = api.new_run.load(Ordering::Acquire) || never_held(control.root());
         Ok::<_, protocol::ProtocolError>(EncodedResponse {
             status: 200,
             body: serde_json::to_vec(
-                &json!({"fence":loaded.catalog().fence,"initialization_allowed":allowed}),
+                &json!({"fence":(!loaded.is_frozen()).then(|| loaded.fence()),"initialization_allowed":allowed}),
             )
             .map_err(|_| invalid())?,
         })
@@ -1306,6 +1329,7 @@ async fn api_process(
         stream_frontend: crate::api::stream::Frontend::new()?,
         accepting: AtomicBool::new(false),
         cold_start: AtomicBool::new(cold_start),
+        cold_fence: Mutex::new(None),
         authority_epoch: AtomicU64::new(0),
         new_run: AtomicBool::new(initialization_new),
         readiness: Mutex::new(None),
@@ -1337,13 +1361,13 @@ async fn api_process(
         if !cold_start && !initialization_new {
             if let (Ok(control), Ok(catalog), Ok(now)) = (
                 api.load().await,
-                api.storage.load_cluster_catalog().await,
+                api.storage.load_table_namespace().await,
                 sample(),
             ) {
-                if follower_ready(
+                if catalog.owner_cluster() == Some(control.root().cluster_id) && follower_ready(
                     &control.root().controller,
                     control.root().scheduler.scheduler_term,
-                    catalog.catalog().fence,
+                    (!catalog.is_frozen()).then(|| catalog.fence()),
                     now.unix_ms(),
                     false,
                 ) {
@@ -1356,6 +1380,11 @@ async fn api_process(
         }
         time::sleep(Duration::from_millis(100)).await;
     }
+    let cleanup_run = if cold_start {
+        Some(api.storage.load_table_namespace().await.map_err(|_| unavailable())?.fence().run_id)
+    } else {
+        None
+    };
     let (stop, mut renew_stop) = watch::channel(false);
     let authorizer = authorizer.map(|listener| {
         task::spawn(provider_runtime::authorizer(
@@ -1370,6 +1399,34 @@ async fn api_process(
         loop {
             let _ = owner.ownership().await;
             tokio::select! { _ = renew_stop.changed() => break, _ = time::sleep(renewal_interval) => {} }
+        }
+    });
+    let owner = api.clone();
+    let mut maintenance_stop = stop.subscribe();
+    let maintenance = task::spawn(async move {
+        let mut after = None;
+        let mut last_fence = None;
+        loop {
+            tokio::select! {
+                _ = maintenance_stop.changed() => break,
+                _ = time::sleep(Duration::from_secs(2)) => {}
+            }
+            if owner.guard.lock().unwrap().check(sample()).is_err() {
+                continue;
+            }
+            let Ok(ns) = owner.storage.load_table_namespace().await else { continue };
+            if last_fence != Some(ns.fence()) {
+                after = None;
+                last_fence = Some(ns.fence());
+            }
+            match time::timeout(Duration::from_secs(10), super::olap::sweep_page(
+                &owner.storage, Some(owner.attached.root().cluster_id), ns.fence(), after, cleanup_run == Some(ns.fence().run_id),
+            )).await {
+                Ok(Ok(next)) => after = next,
+                Ok(Err(StorageError::Conflict)) => after = None,
+                Ok(Err(error)) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
+                Err(_) => eprintln!("nabedra-db: OLAP maintenance page timed out"),
+            }
         }
     });
     let owner = api.clone();
@@ -1435,6 +1492,7 @@ async fn api_process(
     api.submissions.stop_accepting();
     stop.send_replace(true);
     let (renewed, probed, sampled) = tokio::join!(renewal, probes, sampler);
+    let _ = maintenance.await;
     api.data.drain().await;
     api.controls.drain().await;
     api.submissions.drain().await;
@@ -1531,10 +1589,10 @@ impl Api {
         let end = time::now() + Duration::from_secs(2);
         let check = async {
             let control = self.load().await.ok()?;
-            let catalog = self.storage.load_cluster_catalog().await.ok()?;
+            let catalog = self.storage.load_table_namespace().await.ok()?;
             let now = sample().ok()?;
             let root = control.root();
-            if !serving(root, catalog.catalog().fence, now.unix_ms()) {
+            if catalog.owner_cluster() != Some(root.cluster_id) || !serving(root, (!catalog.is_frozen()).then(|| catalog.fence()), now.unix_ms()) {
                 return None;
             }
             match crate::node::queue_runtime::scheduler(root) {

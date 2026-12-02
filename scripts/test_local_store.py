@@ -206,6 +206,73 @@ class LocalStoreTests(unittest.TestCase):
         self.assertEqual(self.store.request('PUT', headers={'If-None-Match': '*'})[0], 412)
 
 
+class MaintenanceTests(unittest.TestCase):
+    def test_scoped_pagination_and_exact_deletion(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = StoreProcess(Path(temp.name) / 'store.sqlite', ('--namespace', 'test/'))
+        self.addCleanup(store.stop)
+        store.start()
+        prefix = 'test/tables/9a9859aa-6ffa-4779-9db4-fa9f28fcede1/'
+        neighbor = 'test/tables/9a9859aa-6ffa-4779-9db4-fa9f28fcede2/item'
+        heads = 'test/table-control/heads/'
+        first, second = prefix + 'a', prefix + 'b'
+
+        def put(key, match=None):
+            condition = {'If-None-Match': '*'} if match is None else {'If-Match': match}
+            status, headers, _ = store.request('PUT', '/v1/objects/' + key, b'data', condition)
+            self.assertEqual(status, 204)
+            return headers['ETag']
+
+        def post(operation, **fields):
+            return store.request('POST', '/v1/maintenance',
+                                 json.dumps({'operation': operation, **fields}).encode(),
+                                 {'Content-Type': 'application/json'})
+
+        def list_page(operation, **fields):
+            status, _, body = post(operation, **fields)
+            self.assertEqual(status, 200)
+            return json.loads(body)
+
+        old_tag = put(first)
+        newer_tag = put(first, old_tag)
+        put(second)
+        put(neighbor)
+        head = heads + 'record.json'
+        put(head)
+        params = dict(prefix=prefix, limit=1)
+        self.assertEqual(list_page('list_keys', after=None, **params), {'keys': [first], 'more': True})
+        self.assertEqual(list_page('list_keys', after=first, **params), {'keys': [second], 'more': False})
+        self.assertEqual(list_page('list_keys', prefix=heads, after=None, limit=1),
+                         {'keys': [head], 'more': False})
+        page = list_page('list_versions', cursor=None, **params)
+        self.assertEqual(page, {'versions': [{'key': first, 'version_id': newer_tag.strip('"')}],
+                                'next': {'key': first, 'version_id': newer_tag.strip('"')}})
+        self.assertEqual(post('delete_version', key=first, version_id=old_tag.strip('"'))[0], 204)
+        self.assertEqual(store.request('GET', '/v1/objects/' + first)[1]['ETag'], newer_tag)
+        for _ in range(2):
+            status, _, body = post('delete_version', **page['next'])
+            self.assertEqual((status, body), (204, b''))
+        self.assertEqual(store.request('GET', '/v1/objects/' + first)[0], 404)
+        tail = list_page('list_versions', cursor=page['next'], **params)
+        self.assertEqual([entry['key'] for entry in tail['versions']], [second])
+        self.assertIsNone(tail['next'])
+        self.assertEqual(store.request('GET', '/v1/objects/' + neighbor)[0], 200)
+        self.assertEqual(post('delete_version', key=head, version_id=old_tag.strip('"'))[0], 400)
+        self.assertEqual(post('list_versions', prefix=heads, cursor=None, limit=1)[0], 400)
+        self.assertEqual(post('list_versions', cursor={'key': neighbor, 'version_id': None}, **params)[0], 400)
+        self.assertEqual(post('list_keys', prefix='test2/' + prefix[5:], after=None, limit=1)[0], 400)
+        self.assertEqual(store.request('GET', '/v1/objects/test2/item')[0], 403)
+        for limit in (True, 0, 1001):
+            self.assertEqual(post('list_keys', prefix=prefix, after=None, limit=limit)[0], 400)
+        self.assertEqual(post('delete_version', key=second, version_id='g1\x00')[0], 400)
+        self.assertEqual(store.request('POST', '/v1/maintenance', b'{}',
+                                       {'Authorization': '', 'Content-Type': 'application/json'})[0], 401)
+        oversized = b' ' * (64 * 1024 + 1)
+        self.assertEqual(store.request('POST', '/v1/maintenance', oversized,
+                                       {'Content-Type': 'application/json'})[0], 413)
+
+
 FAULT = 'X-Nabedra-Test-Fault'
 
 

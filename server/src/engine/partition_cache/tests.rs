@@ -5,13 +5,51 @@ use crate::{
     engine::Engine,
     protocol::{ColumnType, TableFormat},
     scheduling::ResourceScheduler,
-    storage::{KeyRange, Storage},
+    storage::{Download, KeyRange, ObjectStore, Storage, StorageError, WriteCondition},
     test_storage::Fake,
     worker_pool::WorkerPool,
 };
 use arrow_array::{Int64Array, StringArray};
 use serde_json::{Value, json};
-use std::{future::Future, sync::mpsc, task::Context, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    task::Context,
+    time::Duration,
+};
+
+#[derive(Default)]
+pub(in crate::engine) struct CountingStore {
+    inner: Fake,
+    shard_gets: AtomicUsize,
+}
+
+impl CountingStore {
+    pub(in crate::engine) fn shard_gets(&self) -> usize {
+        self.shard_gets.load(Ordering::Relaxed)
+    }
+}
+
+impl ObjectStore for CountingStore {
+    async fn get(&self, key: &str) -> Result<Download, StorageError> {
+        if key.ends_with(".parquet") {
+            self.shard_gets.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get(key).await
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: WriteCondition<'_>,
+    ) -> Result<String, StorageError> {
+        self.inner.put(key, bytes, condition).await
+    }
+}
 
 fn resources() -> WorkerResources {
     WorkerResources {
@@ -38,6 +76,8 @@ fn fixture() -> (TableDescriptor, PartitionFile, RecordBatch) {
         .into(),
         key: "id".into(),
         format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: Default::default(),
     };
     let value = "é".repeat(1024);
     let batch = arrow_array::record_batch!(
@@ -333,15 +373,17 @@ fn request(operation: &str, payload: Value) -> Vec<u8> {
 async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
     let (pool, threads) =
         WorkerPool::start_with_resources(resources(), tokio::runtime::Handle::current()).unwrap();
-    let storage = Storage::new(Fake::default(), Namespace::new("cache-test").unwrap());
+    let storage = Storage::new(
+        CountingStore::default(),
+        Namespace::new("cache-test").unwrap(),
+    );
     let mut engine = Engine::new(storage, pool, Default::default());
     let fence = crate::storage::CatalogFence {
         run_id: nabedra_rt::ids::uuid_v4(),
         scheduler_term: 1,
     };
     engine
-        .storage()
-        .initialize_fenced_cluster_catalog(fence, false)
+        .initialize_standalone_namespace(fence, false)
         .await
         .unwrap();
     assert_eq!(engine.partition_cache_reserved_bytes(), 0);
@@ -351,7 +393,7 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
             .unwrap(),
         16 << 20
     );
-    assert!(engine.partition_cache().is_none());
+    assert!(engine.partition_cache().is_some());
 
     let create = engine
         .execute_identified(
@@ -385,17 +427,22 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
             .status,
         200
     );
-    let original = engine.storage().load_cluster_catalog().await.unwrap();
     let get = || request("table.get", json!({"table_id": table_id, "key": 1}));
-    let read = |catalog| async {
+    let get_operation = crate::protocol::parse_request(&get()).unwrap().operation;
+    let original = engine
+        .pin_operation(&get_operation, fence, nabedra_rt::ids::uuid_v4())
+        .await
+        .unwrap()
+        .unwrap();
+    let read = |pin| async {
         let response = engine
-            .execute_identified(get(), fence, Some(catalog))
+            .execute_table_request(&get(), fence, Some(&pin))
             .await
             .unwrap();
         assert_eq!(response.status, 200);
         serde_json::from_slice::<Value>(&response.body).unwrap()["data"]["text"].clone()
     };
-    let gets = || engine.storage().backend().state.lock().unwrap().gets;
+    let gets = || engine.storage().backend().shard_gets();
 
     let cold = gets();
     assert_eq!(read(original.clone()).await, "old");
@@ -421,7 +468,7 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
         let engine = &engine;
         async move {
             let response = engine
-                .execute_identified(input, fence, Some(capture))
+                .execute_table_request(&input, fence, Some(&capture))
                 .await
                 .unwrap();
             assert_eq!(response.status, 200);
@@ -462,13 +509,22 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
             .status,
         200
     );
-    let replacement = engine.storage().load_cluster_catalog().await.unwrap();
+    let replacement = engine
+        .pin_operation(&get_operation, fence, nabedra_rt::ids::uuid_v4())
+        .await
+        .unwrap()
+        .unwrap();
     let cold = gets();
     assert_eq!(read(replacement.clone()).await, "replacement");
     assert_eq!(gets(), cold + 1);
-    assert_eq!(read(original).await, "old");
-    assert_eq!(read(replacement).await, "replacement");
+    assert_eq!(read(original.clone()).await, "old");
+    assert_eq!(read(replacement.clone()).await, "replacement");
     assert_eq!(gets(), cold + 1);
+    engine.release_operation_pin(Some(&original)).await.unwrap();
+    engine
+        .release_operation_pin(Some(&replacement))
+        .await
+        .unwrap();
     drop(engine);
     threads.shutdown().await.unwrap();
 }

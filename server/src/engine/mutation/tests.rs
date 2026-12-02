@@ -244,7 +244,7 @@ fn validates_public_operations_before_lookup_or_changes() {
 }
 
 #[test]
-fn batch_and_resulting_row_limits_reject_without_truncation() {
+fn batch_limit_is_separate_from_table_growth() {
     let t = table();
     let rows: Vec<_> = (0..MAX_BATCH_ROWS as i64).map(row).collect();
     assert_eq!(
@@ -257,25 +257,8 @@ fn batch_and_resulting_row_limits_reject_without_truncation() {
     let mut excess = rows;
     excess.push(row(MAX_BATCH_ROWS as i64));
     rejects(&t, &batch(&t, excess), vec![], ErrorCode::LimitExceeded);
-    let full: Vec<_> = (0..MAX_TABLE_ROWS as i64).map(row).collect();
-    for op in [
-        insert(&t, row(-1)),
-        upsert(&t, row(-1)),
-        batch(&t, vec![row(-1), row(-2)]),
-    ] {
-        rejects(&t, &op, full.clone(), ErrorCode::LimitExceeded);
-    }
-    assert_eq!(
-        apply(&t, &upsert(&t, row(0)), full.clone())
-            .unwrap()
-            .rows
-            .len(),
-        MAX_TABLE_ROWS
-    );
-    let mut almost = full;
-    almost.pop();
-    assert_eq!(
-        apply(&t, &insert(&t, row(-1)), almost).unwrap().rows.len(),
-        MAX_TABLE_ROWS
-    );
+    const FORMER_TABLE_LIMIT: usize = 100_000;
+    let full: Vec<_> = (0..FORMER_TABLE_LIMIT as i64).map(row).collect();
+    let applied = apply(&t, &insert(&t, row(-1)), full).unwrap();
+    assert_eq!(applied.rows.len(), FORMER_TABLE_LIMIT + 1);
 }

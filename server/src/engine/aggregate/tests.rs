@@ -65,7 +65,7 @@ fn empty_global_and_grouped_queries() {
     let result = reduce_collect(&table, &query, [part], BUDGET).unwrap();
     assert_eq!(
         serde_json::to_string(&result).unwrap(),
-        r#"[{"n":0,"i_total":0,"f_total":0.0,"avg":null,"first":null,"last":null}]"#
+        r#"[{"n":0,"i_total":null,"f_total":null,"avg":null,"first":null,"last":null}]"#
     );
     assert_eq!(reduce_count(&table, &query, [], BUDGET).unwrap(), 1);
     query.limit = Some(0);

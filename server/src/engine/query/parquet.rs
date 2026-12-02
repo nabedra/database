@@ -2,8 +2,8 @@
 use crate::{
     engine::partition_cache::{PartitionBorrow, PartitionBuilder},
     protocol::{
-        ColumnType, ComparisonOp, Key, LogicalPredicate, Predicate, ProtocolError, Query, Row,
-        Scalar, TableDescriptor,
+        ColumnType, ComparisonOp, Key, LogicalPredicate, NullPredicate, Predicate, ProtocolError,
+        Query, Row, Scalar, TableDescriptor,
     },
     snapshot,
     storage::{KeyRange, PartitionFile},
@@ -43,9 +43,7 @@ fn scan(
         }
         source_rows += rows;
         // Check all columns, even if the operation has found everything it needs.
-        if source_rows > expected_rows
-            || batch.columns().iter().any(|array| array.null_count() != 0)
-        {
+        if source_rows > expected_rows {
             return None;
         }
         let keys = batch.column(key.index);
@@ -335,6 +333,12 @@ impl Column {
     fn compare<B: Borrow<RecordBatch>>(self, a: &BatchRow<B>, b: &BatchRow<B>) -> Ordering {
         let lhs = a.batch.borrow().column(self.index);
         let rhs = b.batch.borrow().column(self.index);
+        match (lhs.is_null(a.index), rhs.is_null(b.index)) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
         match self.ty {
             ColumnType::Utf8 => array::<StringArray>(lhs)
                 .value(a.index)
@@ -420,14 +424,21 @@ fn ordered<T: Ord>(
 }
 
 fn matches(predicate: &Predicate, batch: &RecordBatch, i: usize) -> bool {
+    evaluate(predicate, batch, i) == Some(true)
+}
+
+fn evaluate(predicate: &Predicate, batch: &RecordBatch, i: usize) -> Option<bool> {
+    let column = |name: &str| {
+        batch
+            .column_by_name(name)
+            .expect("validated predicate column")
+    };
     match predicate {
         Predicate::Comparison(p) => {
-            let index = batch
-                .schema_ref()
-                .fields()
-                .binary_search_by(|field| field.name().cmp(&p.column))
-                .expect("validated query and sorted snapshot schema");
-            let column = batch.column(index);
+            let column = column(&p.column);
+            if column.is_null(i) {
+                return None;
+            }
             let order = match &p.value {
                 Scalar::Utf8(value) => array::<StringArray>(column).value(i).cmp(value.as_str()),
                 Scalar::Int64(value) => array::<Int64Array>(column).value(i).cmp(value),
@@ -436,24 +447,45 @@ fn matches(predicate: &Predicate, batch: &RecordBatch, i: usize) -> bool {
                     .partial_cmp(value)
                     .expect("finite floats"),
                 Scalar::Bool(value) => array::<BooleanArray>(column).value(i).cmp(value),
+                Scalar::Null => return None,
             };
-            match p.op {
+            Some(match p.op {
                 ComparisonOp::Eq => order.is_eq(),
                 ComparisonOp::Ne => !order.is_eq(),
                 ComparisonOp::Lt => order.is_lt(),
-                ComparisonOp::Le => order.is_le(),
+                ComparisonOp::Le => !order.is_gt(),
                 ComparisonOp::Gt => order.is_gt(),
-                ComparisonOp::Ge => order.is_ge(),
-            }
+                ComparisonOp::Ge => !order.is_lt(),
+            })
         }
-        Predicate::Logical(LogicalPredicate::And { args }) => {
-            args.iter().all(|arg| matches(arg, batch, i))
+        Predicate::Null(p) => {
+            let is_null = column(p.column()).is_null(i);
+            Some(match p {
+                NullPredicate::IsNull { .. } => is_null,
+                NullPredicate::IsNotNull { .. } => !is_null,
+            })
         }
-        Predicate::Logical(LogicalPredicate::Or { args }) => {
-            args.iter().any(|arg| matches(arg, batch, i))
-        }
-        Predicate::Logical(LogicalPredicate::Not { arg }) => !matches(arg, batch, i),
+        Predicate::Logical(LogicalPredicate::And { args }) => evaluate_logic(args, batch, i, false),
+        Predicate::Logical(LogicalPredicate::Or { args }) => evaluate_logic(args, batch, i, true),
+        Predicate::Logical(LogicalPredicate::Not { arg }) => evaluate(arg, batch, i).map(|v| !v),
     }
+}
+
+fn evaluate_logic(
+    args: &[Predicate],
+    batch: &RecordBatch,
+    i: usize,
+    decisive: bool,
+) -> Option<bool> {
+    let mut result = Some(!decisive);
+    for arg in args {
+        match evaluate(arg, batch, i) {
+            Some(value) if value == decisive => return Some(decisive),
+            None => result = None,
+            _ => {}
+        }
+    }
+    result
 }
 
 #[cfg(test)]

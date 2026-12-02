@@ -1,15 +1,14 @@
 //! Pure synchronous evaluation shared by worker execution and query tests.
 //!
 //! Each entry point validates the descriptor and query. The snapshot loader must
-//! supply complete, schema-valid rows with finite floats and unique primary keys.
-//! Table row/payload limits belong to that loader; evaluation does not revalidate
-//! the table. `collect` bounds the serialized row array and `explain` bounds its
+//! supply schema-valid rows with finite floats and unique primary keys. `collect` bounds the serialized row array and `explain` bounds its
 //! serialized string. HTTP must also bound its
 //! final envelope, whose request ID and wrapper consume additional bytes.
 pub(super) mod parquet;
 
 use crate::protocol::{
-    ErrorCode, MAX_BODY_BYTES, MAX_RESULT_ROWS, Outcome, ProtocolError, Query, Row, TableDescriptor,
+    ErrorCode, MAX_BODY_BYTES, MAX_RESULT_ROWS, Outcome, ProtocolError, Query, Row, Scalar,
+    TableDescriptor,
 };
 pub(crate) use crate::query_semantics::{compare_rows, matches_filter};
 use std::{
@@ -48,7 +47,7 @@ pub(crate) fn retained_collect_table<'a>(
     let Some(select) = &query.select else {
         return Cow::Borrowed(table);
     };
-    let schema = select
+    let schema: crate::protocol::Schema = select
         .iter()
         .chain(std::iter::once(&table.key))
         .chain(query.order_by.iter().map(|order| &order.column))
@@ -57,6 +56,18 @@ pub(crate) fn retained_collect_table<'a>(
     Cow::Owned(TableDescriptor {
         id: table.id,
         name: table.name.clone(),
+        nullable_columns: table
+            .nullable_columns
+            .iter()
+            .filter(|column| schema.contains_key(*column))
+            .cloned()
+            .collect(),
+        column_ids: table
+            .column_ids
+            .iter()
+            .filter(|(column, _)| schema.contains_key(*column))
+            .map(|(column, id)| (column.clone(), *id))
+            .collect(),
         schema,
         key: table.key.clone(),
         format: table.format,
@@ -133,6 +144,25 @@ pub(super) fn local_count(query: &Query, rows: &[Row]) -> u64 {
     rows.iter().filter(|row| matches_filter(query, row)).count() as u64
 }
 
+/// Keep only the best global candidates after each completed shard. Both
+/// inputs must have been charged before merging.
+pub(crate) fn merge_collect_candidates(
+    table: &TableDescriptor,
+    query: &Query,
+    rows: &mut Vec<Row>,
+    incoming: Vec<Row>,
+) -> Result<(), ProtocolError> {
+    rows.try_reserve(incoming.len())
+        .map_err(|_| error(ErrorCode::LimitExceeded, "reduction allocation limit"))?;
+    rows.extend(incoming);
+    let limit = collect_candidate_limit(query);
+    if rows.len() > limit {
+        rows.select_nth_unstable_by(limit, |a, b| compare_rows(table, query, a, b));
+        rows.truncate(limit);
+    }
+    Ok(())
+}
+
 /// Apply global order, one limit, projection, and result budgets.
 pub(crate) fn reduce_collect(
     table: &TableDescriptor,
@@ -167,9 +197,15 @@ fn finish_collect(
         .map(|row| match &query.select {
             Some(columns) => columns
                 .iter()
-                .map(|c| (c.clone(), row[c].clone()))
+                .map(|c| (c.clone(), row.get(c).unwrap_or(&Scalar::Null).clone()))
                 .collect(),
-            None => row.clone(),
+            None => {
+                let mut row = row.clone();
+                for name in &table.nullable_columns {
+                    row.entry(name.clone()).or_insert(Scalar::Null);
+                }
+                row
+            }
         })
         .collect();
     // Count escaped JSON bytes through a bounded writer, without allocating a
@@ -283,6 +319,10 @@ fn error(code: ErrorCode, message: &str) -> ProtocolError {
 }
 
 pub(super) fn check_body_budget(value: &impl serde::Serialize) -> Result<(), ProtocolError> {
+    body_size(value).map(|_| ())
+}
+
+pub(super) fn body_size(value: &impl serde::Serialize) -> Result<usize, ProtocolError> {
     let mut budget = BodyBudget {
         remaining: MAX_BODY_BYTES,
     };
@@ -292,7 +332,8 @@ pub(super) fn check_body_budget(value: &impl serde::Serialize) -> Result<(), Pro
         } else {
             error(ErrorCode::InternalError, "result serialization failed")
         }
-    })
+    })?;
+    Ok(MAX_BODY_BYTES - budget.remaining)
 }
 
 struct BodyBudget {

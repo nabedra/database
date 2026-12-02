@@ -294,6 +294,7 @@ impl Recovery {
 
 pub(in crate::node) struct Registry {
     state: Mutex<State>,
+    pin_gates: Mutex<BTreeMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub(super) recovery: tokio::sync::Mutex<Option<Recovery>>,
     pub speculation: Arc<Semaphore>,
     pub outputs: Arc<Semaphore>,
@@ -414,6 +415,7 @@ impl Registry {
                 entries: BTreeMap::new(),
                 deliveries: BTreeMap::new(),
             }),
+            pin_gates: Mutex::new(BTreeMap::new()),
             recovery: tokio::sync::Mutex::new(None),
             speculation: Arc::new(Semaphore::new(1)),
             outputs: Arc::new(Semaphore::new(MAX_OUTPUT_SLOTS)),
@@ -540,6 +542,25 @@ impl Registry {
                 record.activity.clear();
             }
         }
+    }
+
+    pub(super) fn pin_gate(&self, pin: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.pin_gates.lock().unwrap();
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(&pin).and_then(|gate| gate.upgrade()) {
+            return gate;
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        gates.insert(pin, Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(super) fn uses_pin(&self, pin: Uuid, now: u64) -> bool {
+        self.state.lock().unwrap().entries.values().any(|record| {
+            record.entry.active(now)
+                && record.entry.scan.as_ref().and_then(|scan| scan.durable_pin())
+                    .is_some_and(|active| active.pin_id() == pin)
+        })
     }
 
     pub(super) fn get(&self, key: &Key) -> Option<Arc<Stored>> {

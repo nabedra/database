@@ -1,4 +1,4 @@
-//! Dispatch all thirteen operations over initialized storage and immutable snapshots.
+//! Execute OLAP operations over per-table immutable snapshots.
 //! Success values serialize directly as wire data; HTTP owns response envelopes.
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
@@ -17,12 +17,17 @@ pub(crate) mod stream;
 mod write;
 
 pub use aggregate::AggregateRow;
+pub(crate) use identified::operation_table_id;
 pub use mutation::MutationResult;
+pub(crate) use mutation::{
+    check_column_bindings, create_descriptor, evolve_snapshot, validate_row_mutation,
+};
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
 use partition_cache::PartitionCache;
 pub(crate) use query::{
-    collect_candidate_limit, explain as explain_query, reduce_collect, retained_collect_table,
+    collect_candidate_limit, explain as explain_query, merge_collect_candidates, reduce_collect,
+    retained_collect_table,
 };
 pub(crate) use query::{compare_rows, matches_filter};
 use serde::Serialize;
@@ -31,10 +36,8 @@ use std::sync::Arc;
 use crate::{
     commit::Coordinator,
     partition_size::PartitionSize,
-    protocol::{
-        self, CreatePayload, ErrorCode, Operation, Outcome, ProtocolError, Row, TableDescriptor,
-    },
-    storage::{CatalogEntry, ObjectStore, Storage, StorageError, TableData},
+    protocol::{self, ErrorCode, Operation, Outcome, ProtocolError, Row, TableDescriptor},
+    storage::{ObjectStore, Storage, StorageError, TableHeadState},
     worker_pool::WorkerPool,
 };
 use uuid::Uuid;
@@ -80,14 +83,7 @@ pub struct Engine<B: ObjectStore> {
     coordinator: Arc<Coordinator<B>>,
     worker_pool: WorkerPool,
     partition_size: PartitionSize,
-    partition_cache: Option<CacheScope>,
-}
-
-#[derive(Clone)]
-enum CacheScope {
-    #[cfg(any(test, feature = "s3"))]
-    Standalone(Arc<PartitionCache>),
-    CapturedRead(Arc<PartitionCache>),
+    partition_cache: Option<Arc<PartitionCache>>,
 }
 
 impl<B: ObjectStore> Clone for Engine<B> {
@@ -102,8 +98,8 @@ impl<B: ObjectStore> Clone for Engine<B> {
 }
 
 impl<B: ObjectStore> Engine<B> {
-    /// Storage must have completed startup initialization. Never initializes or
-    /// repairs metadata. Construct once, then clone Engine for shared execution.
+    /// Construct once, then clone Engine for shared execution. Serving startup
+    /// must initialize the standalone namespace before admitting operations.
     pub fn new(
         storage: Storage<B>,
         worker_pool: WorkerPool,
@@ -137,23 +133,19 @@ impl<B: ObjectStore> Engine<B> {
         let Some(cache) = PartitionCache::new(self.storage().namespace(), charge) else {
             return Ok(0);
         };
-        self.partition_cache = Some(CacheScope::Standalone(cache));
+        self.partition_cache = Some(cache);
         Ok(bytes)
     }
 
     pub(crate) fn partition_cache_reserved_bytes(&self) -> u64 {
         match &self.partition_cache {
-            #[cfg(any(test, feature = "s3"))]
-            Some(CacheScope::Standalone(cache)) => cache.reserved_bytes(),
+            Some(cache) => cache.reserved_bytes(),
             _ => 0,
         }
     }
 
     fn partition_cache(&self) -> Option<&Arc<PartitionCache>> {
-        match &self.partition_cache {
-            Some(CacheScope::CapturedRead(cache)) => Some(cache),
-            _ => None,
-        }
+        self.partition_cache.as_ref()
     }
 
     /// Shared partition dispatch handle. Startup retains its separate lifecycle owner.
@@ -166,38 +158,23 @@ impl<B: ObjectStore> Engine<B> {
         self.partition_size
     }
 
-    /// Execute one operation, preserving downstream errors without retry or
-    /// reclassification. Callers serialize this data into their bounded envelope.
-    /// Admitted mutations must be awaited through completion across disconnects.
+    /// Execute an operation without a caller-supplied request identity.
+    /// HTTP and the receipt runtime use the identified request entry point.
     pub async fn execute(&self, operation: Operation) -> Result<ExecuteResult, ProtocolError>
     where
         B: 'static,
     {
-        match operation {
-            Operation::Create(payload) => self.create(payload).await.map(ExecuteResult::Descriptor),
-            Operation::Describe(payload) => self
-                .describe(payload.name)
-                .await
-                .map(ExecuteResult::Descriptor),
-            Operation::List(_) => self.list().await.map(ExecuteResult::Descriptors),
-            Operation::Drop(payload) => {
-                self.drop(payload.table_id).await?;
-                Ok(ExecuteResult::Null)
-            }
-            operation @ (Operation::Insert(_)
-            | Operation::InsertMany(_)
-            | Operation::Update(_)
-            | Operation::Upsert(_)
-            | Operation::Delete(_)) => self.mutate(operation).await.map(ExecuteResult::Mutation),
-            Operation::Get(payload) => self.get(payload).await.map(ExecuteResult::Row),
-            Operation::Collect(payload) if payload.query.is_aggregate() => self
-                .collect_aggregates(payload)
-                .await
-                .map(ExecuteResult::AggregateRows),
-            Operation::Collect(payload) => self.collect(payload).await.map(ExecuteResult::Rows),
-            Operation::Count(payload) => self.count(payload).await.map(ExecuteResult::Count),
-            Operation::Explain(payload) => self.explain(payload).await.map(ExecuteResult::Explain),
+        operation.validate()?;
+        let fence = self.current_standalone_fence().await?;
+        if operation.is_mutation() {
+            return self.execute_new_mutation(operation, fence).await;
         }
+        let pin = self
+            .pin_operation(&operation, fence, nabedra_rt::ids::uuid_v4())
+            .await?;
+        let result = self.execute_read(operation, pin.as_ref()).await;
+        self.release_operation_pin(pin.as_ref()).await?;
+        result
     }
 
     /// Shared coordinator for later mutation methods and read-only inspection.
@@ -211,93 +188,57 @@ impl<B: ObjectStore> Engine<B> {
         self.coordinator.storage()
     }
 
-    /// Validate owned protocol input and publish a fresh identity with an
-    /// empty partition manifest. Returns only after confirmed catalog publication.
-    pub async fn create(&self, payload: CreatePayload) -> Result<TableDescriptor, ProtocolError> {
-        let session = self.coordinator.begin().await?;
-        let payload = self
-            .worker_pool
-            .submit(0, move |_, _| {
-                protocol::validate_schema(&payload.name, &payload.schema, &payload.key)?;
-                Ok(payload)
-            })
-            .await?
-            .receive()
-            .await?;
-        if session.catalog().tables.contains_key(&payload.name) {
-            return Err(failure(ErrorCode::Conflict, "table name already exists"));
-        }
-        let table = TableDescriptor {
-            id: nabedra_rt::ids::uuid_v4(),
-            name: payload.name,
-            schema: payload.schema,
-            key: payload.key,
-            format: payload.format,
-        };
-        let mut candidate = session.candidate();
-        candidate.tables.insert(
-            table.name.clone(),
-            CatalogEntry {
-                id: table.id,
-                schema: table.schema.clone(),
-                key: table.key.clone(),
-                format: table.format,
-                data: TableData::Partitioned { files: vec![] },
-                row_count: 0,
-            },
-        );
-        session.publish_partitions(candidate, vec![]).await?;
-        Ok(table)
-    }
-
-    /// Validate the name and perform exactly one fresh catalog load without
-    /// acquiring the mutation lock. The returned descriptor owns its metadata.
+    /// Resolve a live name through the namespace and read its bounded head.
     pub async fn describe(&self, name: String) -> Result<TableDescriptor, ProtocolError> {
         protocol::validate_identifier(&name)?;
-        let loaded = self
+        let namespace = self
             .storage()
-            .load_catalog()
+            .load_table_namespace()
             .await
             .map_err(storage_failure)?;
-        loaded
-            .catalog
-            .tables
-            .get(&name)
-            .map(|entry| entry.descriptor(&name))
-            .ok_or_else(not_found)
+        let id = namespace.resolve(&name).ok_or_else(not_found)?;
+        let head = self
+            .storage()
+            .load_table_head(id)
+            .await
+            .map_err(storage_failure)?;
+        if head.state() != TableHeadState::Live {
+            return Err(not_found());
+        }
+        Ok(head.snapshot().descriptor.clone())
     }
 
-    /// One fresh unlocked catalog load, in ascending table-name order.
+    /// Enumeration is bounded by the namespace and the wire response size.
     pub async fn list(&self) -> Result<Vec<TableDescriptor>, ProtocolError> {
-        let loaded = self
+        let namespace = self
             .storage()
-            .load_catalog()
+            .load_table_namespace()
             .await
             .map_err(storage_failure)?;
-        // Catalog uses a BTreeMap, whose iteration order is name order.
-        Ok(loaded
-            .catalog
-            .tables
-            .iter()
-            .map(|(name, entry)| entry.descriptor(name))
-            .collect())
-    }
-
-    /// Remove exactly the immutable ID from a fresh mutation session. Stale IDs
-    /// never resolve by name. Old snapshots remain available; no upload or delete.
-    pub async fn drop(&self, table_id: Uuid) -> Result<(), ProtocolError> {
-        let session = self.coordinator.begin().await?;
-        let name = session
-            .catalog()
-            .tables
-            .iter()
-            .find(|(_, entry)| entry.id == table_id)
-            .map(|(name, _)| name.clone())
-            .ok_or_else(not_found)?;
-        let mut candidate = session.candidate();
-        candidate.tables.remove(&name);
-        session.publish_partitions(candidate, vec![]).await?;
-        Ok(())
+        let mut bytes = 2usize;
+        let mut result = Vec::new();
+        for (_, binding) in namespace.bindings().filter(|(_, binding)| binding.visible) {
+            let head = self
+                .storage()
+                .load_table_head(binding.table_id)
+                .await
+                .map_err(storage_failure)?;
+            if head.state() == TableHeadState::Live {
+                let descriptor = &head.snapshot().descriptor;
+                let entry_bytes = query::body_size(descriptor)?;
+                bytes = bytes
+                    .checked_add(entry_bytes + usize::from(!result.is_empty()))
+                    .filter(|bytes| *bytes <= protocol::MAX_BODY_BYTES)
+                    .ok_or_else(|| {
+                        failure(
+                            ErrorCode::LimitExceeded,
+                            "table list exceeds response limit",
+                        )
+                    })?;
+                result.push(descriptor.clone());
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -312,8 +253,12 @@ fn not_found() -> ProtocolError {
 fn storage_failure(error: StorageError) -> ProtocolError {
     match error {
         StorageError::LimitExceeded => {
-            failure(ErrorCode::LimitExceeded, "catalog exceeds byte limit")
+            failure(ErrorCode::LimitExceeded, "storage object exceeds limit")
         }
-        _ => failure(ErrorCode::StorageUnavailable, "catalog is unavailable"),
+        StorageError::NotFound => not_found(),
+        _ => failure(
+            ErrorCode::StorageUnavailable,
+            "table storage is unavailable",
+        ),
     }
 }
