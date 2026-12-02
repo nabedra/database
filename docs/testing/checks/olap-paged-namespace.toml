@@ -1,0 +1,11 @@
+id = "olap-paged-namespace"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G04", "OLAP-G05", "OLAP-G06"]
+scenarios = ["T05", "T06", "U01"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/paged-namespace", "PagedNamespace", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"
