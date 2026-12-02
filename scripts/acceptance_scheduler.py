@@ -275,12 +275,7 @@ class Cluster:
         self.diagnostics = (self.root / 'diagnostics').open('wb')
         self.env = {'PATH': os.defpath, 'NABEDRA_STORE_TOKEN': 'scheduler-store-token'}
         self.database = self.root / 'objects.sqlite'
-        store = subprocess.Popen([sys.executable, str(Path(__file__).with_name('local_store.py')),
-                                  '--database', str(self.database), '--port', '0',
-                                  '--namespace', 'scheduler/'], env=self.env,
-                                 stdout=subprocess.PIPE, stderr=self.diagnostics)
-        self.children.append(store)
-        address = announcement(store)
+        address = self.start_store()
         self.backend = {'driver': 'http', 'options': {'base_url': f"http://{address['host']}:{address['port']}",
                          'namespace': 'scheduler/', 'token_file': 'token', 'ca_file': None}}
         (self.root / 'token').write_text('scheduler-store-token\n')
@@ -300,6 +295,14 @@ class Cluster:
               'tls': None, 'worker': self.template})
         self.workers = {}
         self.start_api()
+
+    def start_store(self):
+        store = subprocess.Popen([sys.executable, str(Path(__file__).with_name('local_store.py')),
+                                  '--database', str(self.database), '--port', '0',
+                                  '--namespace', 'scheduler/'], env=self.env,
+                                 stdout=subprocess.PIPE, stderr=self.diagnostics)
+        self.children.append(store)
+        return announcement(store)
 
     def start_api(self, cold=False):
         channel, child_channel = socket.socketpair()
