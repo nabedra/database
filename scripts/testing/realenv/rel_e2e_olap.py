@@ -191,10 +191,7 @@ class LocalCluster:
                 "namespace": f"runs/{run}/{self.identity}/"}}
         else:
             self.env["NABEDRA_STORE_TOKEN"] = STORE_TOKEN
-            self.store = self.spawn(sys.executable, str(ROOT / "scripts/local_store.py"),
-                                    "--database", str(self.root / "objects.sqlite"), "--port", "0",
-                                    "--namespace", "customer/")
-            address = announcement(self.store)
+            address = self.start_store()
             self.storage = {"driver": "http", "options": {
                 "base_url": f"http://{address['host']}:{address['port']}",
                 "namespace": "customer/", "token_file": "token", "ca_file": None}}
@@ -219,6 +216,12 @@ class LocalCluster:
         for index in range(self.count):
             self.start_worker(index)
         self.wait_ready()
+
+    def start_store(self):
+        self.store = self.spawn(sys.executable, str(ROOT / "scripts/local_store.py"),
+                                "--database", str(self.root / "objects.sqlite"), "--port", "0",
+                                "--namespace", "customer/")
+        return announcement(self.store)
 
     def spawn(self, *args, env=None, pass_fds=(), diagnostics=None):
         process = subprocess.Popen(args, env=env or self.env, pass_fds=pass_fds,

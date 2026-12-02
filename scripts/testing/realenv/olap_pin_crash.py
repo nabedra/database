@@ -1,21 +1,24 @@
 """Verify retired-table cleanup when a worker exits during a Parquet read."""
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import http.client
-import json
 from pathlib import Path
+import random
 import signal
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from acceptance_olap_streaming import StreamCluster, batch_path
+from acceptance_olap_streaming import CAPABILITIES, OPEN, batch_path, request
 from acceptance_scheduler import wait_for
 import local_store
+from rel_e2e_olap import Database, LocalCluster, QUERY, STORE_TOKEN, TOKEN
 
 
 class GatedStore(local_store.Handler):
@@ -29,104 +32,151 @@ class GatedStore(local_store.Handler):
         super().do_GET()
 
 
-class CrashCluster(StreamCluster):
+class CrashCluster(LocalCluster):
+    def __init__(self, binary, root, mid_read):
+        super().__init__(binary, root, 2, '4 KiB')
+        self.mid_read = mid_read
+        self.database = self.root / 'objects.sqlite'
+
     def start_store(self):
+        if not self.mid_read:
+            return super().start_store()
         # Only the test-hooks build accepts the shortened lifetime.
         self.env['NABEDRA_TEST_OLAP_STREAM_LIFETIME_MS'] = '90000'
         local_store.initialize(self.database)
-        self.store = local_store.StoreServer(('127.0.0.1', 0), self.database,
-                                            self.env['NABEDRA_STORE_TOKEN'], namespace='scheduler/')
-        self.store.RequestHandlerClass = GatedStore
-        self.store.table_path = None
-        self.store.entered = threading.Event()
-        self.store.resume = threading.Event()
-        self.store_thread = threading.Thread(target=self.store.serve_forever)
+        self.gated_store = local_store.StoreServer(
+            ('127.0.0.1', 0), self.database, STORE_TOKEN, namespace='customer/'
+        )
+        self.gated_store.RequestHandlerClass = GatedStore
+        self.gated_store.table_path = None
+        self.gated_store.entered = threading.Event()
+        self.gated_store.resume = threading.Event()
+        self.store_thread = threading.Thread(target=self.gated_store.serve_forever)
         self.store_thread.start()
-        host, port = self.store.server_address
+        host, port = self.gated_store.server_address
         return {'host': host, 'port': port}
 
     def close(self):
-        if hasattr(self, 'store'):
-            self.store.resume.set()
+        if hasattr(self, 'gated_store'):
+            self.gated_store.resume.set()
         try:
             super().close()
         finally:
             if hasattr(self, 'store_thread'):
-                self.store.shutdown()
+                self.gated_store.shutdown()
                 self.store_thread.join()
-                self.store.server_close()
+                self.gated_store.server_close()
 
     def objects(self, prefix):
         with closing(sqlite3.connect(self.database)) as db:
             return db.execute('SELECT key FROM objects WHERE key >= ? AND key < ?',
                               (prefix, prefix[:-1] + '0')).fetchall()
 
-    def single_object(self, key):
-        with closing(sqlite3.connect(self.database)) as db:
-            row = db.execute('SELECT body FROM objects WHERE key=?', (key,)).fetchone()
-            return json.loads(row[0]) if row else None
-
-    def execute(self, operation, payload):
-        receipt = self.terminal(self.submit(operation, payload))
-        assert receipt['state'] == 'succeeded', receipt
-        return receipt['result']
-
 
 def exercise(cluster):
-    for worker in (10, 20):
-        cluster.start_worker(worker, 1)
-    schema = {'name': 'mid_read', 'key': 'id', 'schema': {'id': 'int64', 'text': 'utf8'},
-              'format': 'parquet'}
-    table = cluster.execute('table.create', schema)['id']
-    rows = [{'id': key, 'text': str(key) * 8192} for key in range(4)]
-    assert cluster.execute('table.insert_many', {'table_id': table, 'rows': rows}) == len(rows)
-    prefix = f'scheduler/tables/{table}/'
-    assert len([key for key, in cluster.objects(prefix) if key.endswith('.parquet')]) >= 2
-    opened = cluster.open(cluster.open_body(table, depth=0, rows=1))
-    first = cluster.batch(opened, 0)
+    db = Database(cluster.url, TOKEN, mode='olap')
+    table_handle = db.create_table('mid_read', {'id': int, 'text': str}, key='id')
+    table = table_handle.id
+    rng = random.Random(1701)
+    rows = [{'id': key, 'text': base64.b64encode(rng.randbytes(8192)).decode('ascii')}
+            for key in range(4)]
+    assert table_handle.insert_many(rows) == len(rows)
+    prefix = f'customer/tables/{table}/'
+    assert len([key for key, in cluster.objects(prefix) if key.endswith('.parquet')]) == len(rows)
+
+    def fetch(method, path, body=None):
+        return request(cluster.url, method, path, TOKEN, body)
+
+    run = fetch('GET', CAPABILITIES).json()['run_id']
+    opened = fetch('POST', OPEN, {
+        'request_id': str(uuid.uuid4()), 'expected_run_id': run, 'table_id': table,
+        'query': QUERY, 'prefetch_batches': 0, 'batch_rows': 1, 'format': 'rows',
+        'drop_last': False, 'snapshot_id': None, 'shard': 0,
+    }).json(201)
+    first = fetch('POST', batch_path(opened, 0))
     assert first.json()['rows'] == rows[:1]
-    assert 0 < opened['expires_at'] - int(time.time() * 1000) <= 90000
-    cluster.execute('table.drop', {'table_id': table})
-    neighbor = cluster.execute('table.create', schema)['id']
-    assert neighbor != table
-    assert cluster.execute('table.insert_many', {'table_id': neighbor, 'rows': rows[:1]}) == 1
-    head = cluster.single_object(f'scheduler/table-control/heads/{table}.json')
+    if cluster.mid_read:
+        assert 0 < opened['expires_at'] - int(time.time() * 1000) <= 90000
+    table_handle.drop()
+    neighbor = db.create_table('mid_read', {'id': int, 'text': str}, key='id')
+    assert neighbor.id != table
+    assert neighbor.insert_many(rows[:1]) == 1
+    head = cluster.read_object(f'table-control/heads/{table}.json')
     pin, = head['pins']
-    activity_key = f'scheduler/table-control/stream-pin-activity/{table}/{pin}.json'
-    former = cluster.control()['scheduler']
-    process, _, _ = cluster.workers[former['coordinator_node']]
-    cluster.store.table_path = f'/v1/objects/{prefix}'
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(cluster.fetch, 'POST', batch_path(opened, 1))
+    activity_key = f'table-control/stream-pin-activity/{table}/{pin}.json'
+    former = cluster.read_object('cluster/control.json')['scheduler']
+    index = cluster.worker_ids.index(former['coordinator_node'])
+    process = cluster.workers[index]
+    if cluster.mid_read:
+        lose_read(cluster, process, prefix, activity_key, fetch, opened)
+    else:
+        process.kill()
+        assert process.wait(8) == -signal.SIGKILL
+
+    def recovered():
+        control = cluster.read_object('cluster/control.json')
+        catalog = cluster.read_object('catalog.json')
+        if not control or not catalog:
+            return False
+        leader = control['scheduler']
+        fence = catalog['fence']
+        return (leader['coordinator_node'] not in (None, former['coordinator_node'])
+                and leader['scheduler_term'] > former['scheduler_term']
+                and fence['run_id'] == run and fence['scheduler_term'] == leader['scheduler_term'])
+
+    wait_for(recovered, 'survivor did not acquire the original run', 55)
+    cluster.wait_ready()
+
+    def replay():
         try:
-            assert cluster.store.entered.wait(8), 'worker never reached the second shard'
-            assert cluster.single_object(activity_key)['readers'], 'read had no durable registration'
+            response = fetch('POST', batch_path(opened, 0))
+        except (OSError, http.client.HTTPException):
+            return False
+        if response.status in (429, 503):
+            return False
+        assert response.body == first.body, (response.status, response.body[:200])
+        return True
+    wait_for(replay, 'survivor did not replay the acknowledged batch', 25)
+    fetch('DELETE', batch_path(opened)).empty()
+    if cluster.mid_read:
+        assert cluster.objects(prefix), 'retired shards vanished before the stranded read expired'
+    wait_for(lambda: not cluster.objects(prefix), 'retired shards survived cleanup', 105)
+    assert neighbor.get(0) == rows[0]
+    print('passed: same-run replay, physical deletion and replacement isolation', flush=True)
+
+
+def lose_read(cluster, process, prefix, activity_key, fetch, opened):
+    cluster.gated_store.table_path = f'/v1/objects/{prefix}'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(fetch, 'POST', batch_path(opened, 1))
+        try:
+            assert cluster.gated_store.entered.wait(8), 'worker never reached the second shard'
+            assert cluster.read_object(activity_key)['readers'], 'read had no durable registration'
             process.kill()
             assert process.wait(8) == -signal.SIGKILL
         finally:
-            cluster.store.table_path = None
-            cluster.store.resume.set()
+            cluster.gated_store.table_path = None
+            cluster.gated_store.resume.set()
         try:
             failed = pending.result(30)
             assert failed.status != 200, 'the killed worker published the blocked batch'
         except (OSError, http.client.HTTPException):
             pass
-    cluster.takeover(former['coordinator_node'], former['scheduler_term'], opened['run_id'])
-    assert cluster.batch(opened, 0).body == first.body
-    cluster.fetch('DELETE', batch_path(opened)).empty()
-    assert cluster.objects(prefix), 'retired shard files vanished before the stranded read expired'
-    wait_for(lambda: not cluster.objects(prefix), 'retired shards survived the hard deadline', 105)
-    assert cluster.execute('table.get', {'table_id': neighbor, 'key': 0}) == rows[0]
-    print('passed: same-run replay, abandoned read expiry, physical deletion and replacement isolation')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True, type=Path)
+    parser.add_argument('--mid-read', action='store_true')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='olap-pin-crash-') as root:
-        cluster = CrashCluster(args.binary.resolve(), root)
+        cluster = CrashCluster(args.binary.resolve(), Path(root) / 'cluster', args.mid_read)
         try:
+            cluster.start()
             exercise(cluster)
+        except Exception:
+            for log in sorted(cluster.root.glob('*.log')):
+                print(f'{log.name}\n{log.read_text(errors="replace")[-4000:]}', file=sys.stderr)
+            raise
         finally:
             cluster.close()

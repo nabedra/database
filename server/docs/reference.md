@@ -412,6 +412,11 @@ Table data lives under `tables/<table_id>/`. Immutable Parquet shards have order
 
 Dropping a table retires its UUID and releases the name. Cleanup removes the retired generation's S3 objects after protected readers finish. Recreating the same name allocates a fresh UUID. Cleanup can resume after interruption and revisit a prefix if a delayed upload arrives. Control records outside the table folder retain the decisions needed for retry recovery.
 
+If a worker dies during a stream read, its registration can outlive the worker.
+The sweeper can reclaim those files once the stream reaches its original
+30-minute deadline and a four-second clock-skew allowance has elapsed.
+A reader that closes normally releases its protection as soon as its reads settle.
+
 Accepted requests deduplicate by their exact identity and body. An identical
 same-run submission attaches to a retained execution or receipt. A different
 body conflicts. After a read record retires, that ID can execute on a fresh
@@ -513,7 +518,7 @@ Historical implementation details are recorded in the notes for
 [operations HTTP](../notes/R09.md), [health](../notes/R09b.md),
 [S3/catalogs](../notes/R02.md) and [publication](../notes/R04.md).
 
-## Cluster process acceptance
+## Sharded OLAP demo
 
 For the format 7 demo, run the following from the repository root on Linux or
 WSL with Python 3.11+ and the repository Rust toolchain. This builds the OLAP
@@ -524,6 +529,8 @@ worker replacement, nullable schema changes and cleanup after DROP.
 ```sh
 PYTHONPATH="$PWD/orm/python/src" python3 scripts/testing/run_check.py --strict olap-sharded-process
 ```
+
+## Cluster process acceptance
 
 A local process acceptance runner starts a real HTTP object store, a supervised
 API and two manually enrolled worker processes with synthetic credentials. It

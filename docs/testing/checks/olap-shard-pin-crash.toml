@@ -5,10 +5,11 @@ guarantees = ["OLAP-G05", "OLAP-STR-G01", "OLAP-STR-G04"]
 scenarios = ["R04", "ST04"]
 tiers = ["T1"]
 command = ["bash", "-ec", """
+export PYTHONPATH="$PWD/orm/python/src"
 cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap,test-hooks --bin nabedra-db
-python3 scripts/testing/realenv/olap_pin_crash.py --binary server/target/release/nabedra-db
+python3 scripts/testing/realenv/olap_pin_crash.py --binary server/target/release/nabedra-db --mid-read
 """]
 cwd = "."
 timeout_s = 1800
-needs = []
+needs = ["python-orm"]
 result_parser = "exit-code"
