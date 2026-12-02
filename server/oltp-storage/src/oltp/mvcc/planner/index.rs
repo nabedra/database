@@ -720,3 +720,46 @@ fn exact_index_scalar(kind: protocol::ColumnType, scalar: &protocol::Scalar) -> 
             | (protocol::ColumnType::Utf8, protocol::Scalar::Utf8(_))
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Comparison, ComparisonOp, LogicalPredicate, Predicate, Scalar};
+    use serde_json::json;
+
+    #[test]
+    fn vs18_index_coverage_requires_projection_and_nested_filter_columns() {
+        let table: TableDescriptor = serde_json::from_value(json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": "docs", "format": "parquet", "key": "id",
+            "schema": {"id":"int64", "body":"utf8", "tag":"utf8"}
+        }))
+        .unwrap();
+        let query = protocol::Query {
+            select: Some(vec!["tag".into()]),
+            filter: Some(Predicate::Logical(LogicalPredicate::Not {
+                arg: Box::new(Predicate::Comparison(Comparison {
+                    op: ComparisonOp::Eq,
+                    column: "body".into(),
+                    value: Scalar::Utf8("missing".into()),
+                })),
+            })),
+            order_by: None,
+            limit: None,
+        };
+        let fields = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            required_columns(&table, &query, false),
+            fields(&["id", "body", "tag"])
+        );
+        assert_eq!(
+            required_columns(&table, &query, true),
+            fields(&["id", "body"])
+        );
+    }
+}

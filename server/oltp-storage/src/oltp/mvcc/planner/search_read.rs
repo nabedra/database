@@ -166,3 +166,6 @@ fn decode_row(
     reattach(&mut row, &table.descriptor, table.search.as_ref(), vectors)?;
     Ok(StoredRow(row))
 }
+
+#[cfg(test)]
+mod tests;

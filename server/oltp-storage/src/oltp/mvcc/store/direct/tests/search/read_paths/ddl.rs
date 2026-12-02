@@ -816,3 +816,5 @@ async fn vs14_c2b_ddl_build_sweep_accepts_a_full_routing_budget() {
         .unwrap();
     assert_eq!(building.groups.len(), limit);
 }
+
+mod planner_checks;

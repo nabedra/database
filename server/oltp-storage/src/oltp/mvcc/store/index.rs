@@ -486,3 +486,63 @@ fn committed_index_record<T: serde::de::DeserializeOwned>(
         Ok((value, version))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nabedra_oltp_types::types::Timestamp;
+
+    #[tokio::test]
+    async fn vs16_committed_index_record_reads_the_exact_head_version() {
+        let fixture =
+            super::super::tests::Fixture::open(Some(&nabedra_kv::fs::FaultFs::new())).await;
+        let parent = fixture.machine.store();
+        let group = parent
+            .pool()
+            .group(GroupIdentity {
+                kind: GroupKind::Catalog,
+                group_id: Uuid::from_u128(2),
+                ..parent.identity().clone()
+            })
+            .await
+            .unwrap();
+        let key = MvccKey::CatalogIndex {
+            table_id: Uuid::from_u128(3),
+            index_id: Uuid::from_u128(4),
+        };
+        let values = [("old", 9), ("new", 10)];
+        for (index, (value, version)) in values.into_iter().enumerate() {
+            row::seed_catalog_records_for_test(
+                &group,
+                AppliedPosition {
+                    term: 1,
+                    node_id: 1,
+                    index: 1 + index as u64,
+                },
+                Timestamp::new(version).unwrap(),
+                vec![(
+                    key.clone(),
+                    serde_json::value::to_raw_value(&value).unwrap(),
+                )],
+            )
+            .await
+            .unwrap();
+        }
+        let bytes = group
+            .read(
+                TransactionBudget {
+                    scratch_bytes: 64 << 10,
+                    batch_bytes: 0,
+                    output_bytes: 4096,
+                },
+                move |view| {
+                    let (value, version) = committed_index_record::<String>(view, &key)?;
+                    view.encode(&(value, version))
+                },
+            )
+            .await
+            .unwrap();
+        let got: (String, CommitTs) = serde_json::from_slice(bytes.as_slice()).unwrap();
+        assert_eq!(got, ("new".into(), Timestamp::new(10).unwrap()));
+    }
+}

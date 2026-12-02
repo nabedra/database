@@ -313,7 +313,13 @@ async fn catalog_fixture(
         schema_epoch: 1,
         routing_epoch: 1,
     };
+    let name = Text::try_from(record.descriptor.name.as_str()).unwrap();
     values.extend([
+        (
+            MvccKey::CatalogName { name },
+            serde_json::value::to_raw_value(&crate::oltp::mvcc::catalog::NameRecord { table_id })
+                .unwrap(),
+        ),
         (
             MvccKey::CatalogTable { table_id },
             serde_json::value::to_raw_value(&record).unwrap(),

@@ -352,3 +352,23 @@ fn vs18_generated_rows_split_into_the_stored_json_and_the_named_vectors() {
         assert!(search.valid(&group_columns()), "seed {seed}");
     }
 }
+
+#[test]
+fn vs18_sparse_storage_accepts_one_mib_and_rejects_larger_vectors() {
+    let shared = shared();
+    let column = SearchColumn {
+        id: SPARSE,
+        kind: VectorKind::Sparse,
+        dim: 0,
+        source: None,
+    };
+    let vector = |items| Vector::Sparse {
+        indices: (0..items as u32).collect(),
+        weights: vec![1.0; items],
+    };
+    let items = MAX_VECTOR_BYTES / 8;
+    let at_limit = stored(&shared, &column, &vector(items)).unwrap();
+    assert_eq!(at_limit.byte_len(), Some(MAX_VECTOR_BYTES));
+    let error = stored(&shared, &column, &vector(items + 1)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
+}
