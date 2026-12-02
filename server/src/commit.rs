@@ -304,3 +304,7 @@ fn storage_failure(error: StorageError) -> ProtocolError {
         _ => failure(ErrorCode::StorageUnavailable, "storage is unavailable"),
     }
 }
+
+/// Table-local publication for the sharded format. Its final CAS addresses only
+/// the captured table UUID. The legacy coordinator above serves legacy callers.
+pub use crate::storage::PreparedTablePublication;

@@ -9,12 +9,18 @@ mod control_decision;
 mod decision;
 mod decision_index;
 mod history;
+mod listing;
 mod publication;
+mod range_index;
+mod table_control;
 pub use control_decision::{ControlDecision, MAX_CONTROL_BODY_BYTES, MAX_CONTROL_DECISION_BYTES};
 pub use decision::{CatalogFence, ClusterCatalog, Decision, MAX_DECISION_BYTES};
 pub use decision_index::MAX_INDEX_PAGE_BYTES;
 pub use history::{FenceTransition, HistoryBudget, HistoryLookup, LoadedClusterCatalog};
+pub use listing::*;
 pub use publication::{PreparedPublication, PublicationOutcome};
+pub use range_index::*;
+pub use table_control::*;
 pub mod http;
 mod manifest;
 pub use http::HttpStore;
@@ -73,11 +79,51 @@ impl ObjectKey {
     pub fn heartbeat(incarnation: Uuid) -> Self {
         Self(format!("cluster/heartbeats/{incarnation}.json"))
     }
+    pub fn table_namespace() -> Self {
+        Self::catalog()
+    }
+    pub fn table_head(table: Uuid) -> Self {
+        Self(format!("table-control/heads/{table}.json"))
+    }
+    pub fn table_request(request: Uuid) -> Self {
+        Self(format!("table-control/requests/{request}.json"))
+    }
+    pub(super) fn table_create(table: Uuid) -> Self {
+        Self(format!("table-control/creates/{table}.json"))
+    }
+    pub(super) fn table_decision(table: Uuid, decision: Uuid) -> Self {
+        Self(format!("table-control/decisions/{table}/{decision}.json"))
+    }
+    pub(super) fn table_decision_page(table: Uuid, hash: &[u8; 32]) -> Self {
+        Self(format!(
+            "table-control/decision-index/{table}/{}.bin",
+            decision_index::hex(hash)
+        ))
+    }
+    pub(super) fn table_pin(table: Uuid, pin: Uuid) -> Self {
+        Self(format!("table-control/pins/{table}/{pin}.json"))
+    }
+    pub(super) fn table_pin_release(table: Uuid, pin: Uuid) -> Self {
+        Self(format!("table-control/pin-releases/{table}/{pin}.json"))
+    }
+    pub fn range_index_page(table: Uuid, hash: &[u8; 32]) -> Self {
+        Self(format!(
+            "tables/{table}/index/{}",
+            decision_index::hex(hash)
+        ))
+    }
+    pub fn range_index_key(table: Uuid, hash: &[u8; 32]) -> Self {
+        Self(format!(
+            "tables/{table}/index-keys/{}",
+            decision_index::hex(hash)
+        ))
+    }
     pub fn permits_match(&self) -> bool {
         self.0 == "catalog.json"
             || self.0 == "cluster/control.json"
             || self.0 == "cluster/bootstrap.json"
             || self.0.starts_with("cluster/heartbeats/")
+            || self.0.starts_with("table-control/heads/")
     }
     pub fn snapshot(table_id: Uuid, commit_id: Uuid) -> Self {
         Self(format!("tables/{table_id}/{commit_id}.parquet"))
@@ -124,6 +170,9 @@ impl ObjectKey {
             ("decisions/", Self::decision as fn(Uuid) -> Self),
             ("control-decisions/", Self::control_decision),
             ("cluster/heartbeats/", Self::heartbeat),
+            ("table-control/heads/", Self::table_head),
+            ("table-control/requests/", Self::table_request),
+            ("table-control/creates/", Self::table_create),
         ] {
             if let Some(id) = path
                 .strip_prefix(prefix)
@@ -138,12 +187,59 @@ impl ObjectKey {
                 };
             }
         }
+        if let Some(rest) = path.strip_prefix("table-control/") {
+            let (kind, rest) = rest.split_once('/').ok_or(StorageError::InvalidPath)?;
+            let (table, leaf) = rest.split_once('/').ok_or(StorageError::InvalidPath)?;
+            let table = Uuid::parse_str(table).map_err(|_| StorageError::InvalidPath)?;
+            let key = if kind == "decision-index" {
+                let hash = leaf
+                    .strip_suffix(".bin")
+                    .and_then(decision_index::parse_hex)
+                    .ok_or(StorageError::InvalidPath)?;
+                Self::table_decision_page(table, &hash)
+            } else {
+                let leaf = leaf
+                    .strip_suffix(".json")
+                    .ok_or(StorageError::InvalidPath)?;
+                let leaf = Uuid::parse_str(leaf).map_err(|_| StorageError::InvalidPath)?;
+                match kind {
+                    "decisions" => Self::table_decision(table, leaf),
+                    "pins" => Self::table_pin(table, leaf),
+                    "pin-releases" => Self::table_pin_release(table, leaf),
+                    _ => return Err(StorageError::InvalidPath),
+                }
+            };
+            return (key.as_str() == path)
+                .then_some(key)
+                .ok_or(StorageError::InvalidPath);
+        }
         let id = path
             .split('/')
             .nth(1)
             .and_then(|s| Uuid::parse_str(s).ok())
             .ok_or(StorageError::InvalidPath)?;
-        Self::parse_snapshot(path, id).or_else(|_| Self::parse_partition(path, id))
+        Self::parse_snapshot(path, id)
+            .or_else(|_| Self::parse_partition(path, id))
+            .or_else(|_| Self::parse_range_key(path))
+    }
+    fn parse_range_key(path: &str) -> Result<Self, StorageError> {
+        let path_parts = path
+            .strip_prefix("tables/")
+            .ok_or(StorageError::InvalidPath)?;
+        let (table, rest) = path_parts
+            .split_once('/')
+            .ok_or(StorageError::InvalidPath)?;
+        let table = Uuid::parse_str(table).map_err(|_| StorageError::InvalidPath)?;
+        let (kind, hash) = rest.split_once('/').ok_or(StorageError::InvalidPath)?;
+        let hash = decision_index::parse_hex(hash).ok_or(StorageError::InvalidPath)?;
+        let key = match kind {
+            "index" => Self::range_index_page(table, &hash),
+            "index-keys" => Self::range_index_key(table, &hash),
+            _ => return Err(StorageError::InvalidPath),
+        };
+        (key.as_str() == path)
+            .then_some(key)
+            .ok_or(StorageError::InvalidPath)
     }
     pub fn parse_snapshot(path: &str, table_id: Uuid) -> Result<Self, StorageError> {
         safe_path(path)?;
@@ -250,6 +346,48 @@ pub trait ObjectStore: Send + Sync {
         bytes: Vec<u8>,
         condition: WriteCondition<'_>,
     ) -> impl Future<Output = Result<String, StorageError>> + Send;
+
+    /// A strictly ordered key page beginning after the supplied full key.
+    fn list_keys(
+        &self,
+        _prefix: &str,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> impl Future<Output = Result<KeyPage, StorageError>> + Send {
+        async { Err(StorageError::Unavailable) }
+    }
+    /// List actual versions, including delete markers and unversioned null versions.
+    fn list_versions(
+        &self,
+        _prefix: &str,
+        _cursor: Option<&VersionCursor>,
+        _limit: usize,
+    ) -> impl Future<Output = Result<VersionPage, StorageError>> + Send {
+        async { Err(StorageError::Unavailable) }
+    }
+    /// Idempotent removal of the exact key/version, without making a delete marker.
+    fn delete_version(
+        &self,
+        _key: &str,
+        _version_id: &str,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Err(StorageError::Unavailable) }
+    }
+
+    /// Delete one bounded page. An error can leave any subset already removed.
+    fn delete_versions(
+        &self,
+        versions: &[ObjectVersion],
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async move {
+            listing::validate_limit(versions.len())?;
+            for version in versions {
+                self.delete_version(&version.key, &version.version_id)
+                    .await?;
+            }
+            Ok(())
+        }
+    }
 }
 
 pub struct Storage<B> {
@@ -328,8 +466,21 @@ impl<B: ObjectStore> Storage<B> {
     }
     pub async fn load_catalog(&self) -> Result<LoadedCatalog, StorageError> {
         let object = self.read(&ObjectKey::catalog(), MAX_CATALOG_BYTES).await?;
+        let catalog = Catalog::decode(&object.bytes).or_else(|error| {
+            #[derive(serde::Deserialize)]
+            struct Version {
+                format_version: u32,
+            }
+            if decision::object::<Version>(&object.bytes, MAX_CATALOG_BYTES)
+                .is_ok_and(|version| version.format_version == TABLE_NAMESPACE_FORMAT)
+            {
+                Err(StorageError::UnsupportedCatalog)
+            } else {
+                Err(error)
+            }
+        })?;
         Ok(LoadedCatalog {
-            catalog: Catalog::decode(&object.bytes)?,
+            catalog,
             etag: object.etag,
         })
     }

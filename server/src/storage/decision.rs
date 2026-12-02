@@ -259,7 +259,7 @@ fn required_nullable_string<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<String>, D::Error> {
     Option::<String>::deserialize(d)
 }
-fn object<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, StorageError> {
+pub(super) fn object<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, StorageError> {
     if bytes.len() > limit {
         return Err(StorageError::LimitExceeded);
     }
@@ -269,7 +269,7 @@ fn object<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, StorageE
     }
     serde_json::from_slice(bytes).map_err(|_| StorageError::InvalidCatalog)
 }
-fn bounded(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, StorageError> {
+pub(super) fn bounded(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, StorageError> {
     struct Writer {
         bytes: Vec<u8>,
         limit: usize,

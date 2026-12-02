@@ -77,10 +77,10 @@ impl HistoryBudget {
     pub(crate) fn deadline(&self) -> Instant {
         self.deadline
     }
-    fn caps(&self) -> (usize, usize) {
+    pub(super) fn caps(&self) -> (usize, usize) {
         (self.max_records, self.max_bytes)
     }
-    fn check_deadline(&self) -> Result<(), StorageError> {
+    pub(super) fn check_deadline(&self) -> Result<(), StorageError> {
         if nabedra_rt::time::now() >= self.deadline {
             Err(StorageError::Unavailable)
         } else {

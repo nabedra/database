@@ -1,12 +1,17 @@
 //! Authenticated conditional-object HTTP transport. No redirects or PUT retries.
 
 use super::{
-    Download, Namespace, ObjectAccessError, ObjectKey, ObjectStore, StorageError, WriteCondition,
+    Download, KeyPage, Namespace, ObjectAccessError, ObjectKey, ObjectStore, StorageError,
+    VersionCursor, VersionPage, WriteCondition,
+    listing::{
+        check_cursor, check_delete_version, check_list_prefix, validate_limit,
+        validate_version_page,
+    },
 };
 use crate::network::connector;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request, Uri,
     header::{self, HeaderMap, HeaderValue},
@@ -215,6 +220,14 @@ impl HttpStore {
         key: &str,
         bytes: Vec<u8>,
     ) -> Result<Request<Full<Bytes>>, StorageError> {
+        self.request_at(method, &format!("/v1/objects/{key}"), bytes)
+    }
+    fn request_at(
+        &self,
+        method: &str,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Request<Full<Bytes>>, StorageError> {
         let builder = Request::builder();
         #[cfg(test)]
         let builder = match self.test_faults.lock().unwrap().pop_front() {
@@ -223,7 +236,7 @@ impl HttpStore {
         };
         builder
             .method(method)
-            .uri(format!("{}/v1/objects/{key}", self.base))
+            .uri(format!("{}{path}", self.base))
             .header(header::AUTHORIZATION, self.authorization.clone())
             .header(header::CONTENT_LENGTH, bytes.len())
             .header(header::CONNECTION, "close")
@@ -257,6 +270,59 @@ impl HttpStore {
             etag,
         ))
     }
+
+    async fn maintenance(
+        &self,
+        operation: Maintenance<'_>,
+        expected_status: u16,
+    ) -> Result<Bytes, StorageError> {
+        // A whole page of 4 KiB ASCII keys, opaque IDs and JSON escapes.
+        const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+        let bytes = serde_json::to_vec(&operation).map_err(|_| StorageError::Configuration)?;
+        let mut request = self.request_at("POST", "/v1/maintenance", bytes)?;
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        nabedra_rt::time::timeout(REQUEST_TIMEOUT, async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| StorageError::Unavailable)?;
+            if response.status().as_u16() != expected_status {
+                return Err(StorageError::Unavailable);
+            }
+            Limited::new(response.into_body(), MAX_RESPONSE)
+                .collect()
+                .await
+                .map(|body| body.to_bytes())
+                .map_err(|_| StorageError::Unavailable)
+        })
+        .await
+        .map_err(|_| StorageError::Unavailable)?
+    }
+}
+/// The authenticated origin applies its own namespace grant to each operation.
+/// Results use KeyPage or VersionPage JSON. Deleting the exact version (including
+/// repeated deletes of an absent version) returns 204 with no body.
+#[derive(serde::Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum Maintenance<'a> {
+    ListKeys {
+        prefix: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    },
+    ListVersions {
+        prefix: &'a str,
+        cursor: Option<&'a VersionCursor>,
+        limit: usize,
+    },
+    DeleteVersion {
+        key: &'a str,
+        version_id: &'a str,
+    },
 }
 impl ObjectStore for HttpStore {
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
@@ -318,6 +384,76 @@ impl ObjectStore for HttpStore {
             _ => Err(StorageError::Ambiguous),
         }
     }
+
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<KeyPage, StorageError> {
+        check_list_prefix(&self.namespace, prefix, false)?;
+        validate_limit(limit)?;
+        if let Some(key) = after {
+            self.key(key)?;
+            if !key.starts_with(prefix) {
+                return Err(StorageError::InvalidPath);
+            }
+        }
+        let bytes = self
+            .maintenance(
+                Maintenance::ListKeys {
+                    prefix,
+                    after,
+                    limit,
+                },
+                200,
+            )
+            .await?;
+        let page: KeyPage =
+            serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidCatalog)?;
+        if page.keys.len() > limit || page.keys.is_empty() && page.more {
+            return Err(StorageError::InvalidCatalog);
+        }
+        let mut previous = after;
+        for key in &page.keys {
+            if !key.starts_with(prefix) || previous.is_some_and(|prev| prev >= key.as_str()) {
+                return Err(StorageError::InvalidCatalog);
+            }
+            previous = Some(key);
+        }
+        Ok(page)
+    }
+
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        cursor: Option<&VersionCursor>,
+        limit: usize,
+    ) -> Result<VersionPage, StorageError> {
+        check_list_prefix(&self.namespace, prefix, true)?;
+        validate_limit(limit)?;
+        check_cursor(prefix, cursor)?;
+        let bytes = self
+            .maintenance(
+                Maintenance::ListVersions {
+                    prefix,
+                    cursor,
+                    limit,
+                },
+                200,
+            )
+            .await?;
+        let page = serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidCatalog)?;
+        validate_version_page(prefix, cursor, limit, &page)?;
+        Ok(page)
+    }
+
+    async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {
+        check_delete_version(&self.namespace, key, version_id)?;
+        self.maintenance(Maintenance::DeleteVersion { key, version_id }, 204)
+            .await?;
+        Ok(())
+    }
 }
 struct DeadlineReader<R> {
     inner: Pin<Box<R>>,
@@ -341,3 +477,100 @@ impl<R: AsyncRead> AsyncRead for DeadlineReader<R> {
 
 #[cfg(test)]
 pub(crate) mod startup_tests;
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn maintenance_uses_scoped_pagination_and_exact_version_deletes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let namespace = Namespace::new("db").unwrap();
+        let prefix = format!("db/tables/{}/", uuid::Uuid::from_u128(1));
+        let key = format!("{prefix}file");
+        let store = HttpStore::new(&base, namespace, "test-token", None).unwrap();
+
+        let server_prefix = prefix.clone();
+        let server_key = key.clone();
+        let origin = tokio::spawn(async move {
+            let request_response = [
+                (
+                    json!({"operation":"list_versions","prefix":server_prefix,"cursor":null,"limit":1}),
+                    Some(json!({
+                        "versions":[{"key":server_key,"version_id":"opaque-version"}],
+                        "next":{"key":server_key,"version_id":"opaque-version"}
+                    })),
+                ),
+                (
+                    json!({"operation":"list_versions","prefix":server_prefix,"cursor":{"key":server_key,"version_id":"opaque-version"},"limit":1}),
+                    Some(
+                        json!({"versions":[{"key":server_key,"version_id":"delete-marker"}],"next":null}),
+                    ),
+                ),
+                (
+                    json!({"operation":"delete_version","key":server_key,"version_id":"delete-marker"}),
+                    None,
+                ),
+            ];
+            for (expected, reply) in request_response {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "POST /v1/maintenance HTTP/1.1\r\n");
+                let mut length: usize = 0;
+                let mut bearer = false;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    bearer |= line.eq_ignore_ascii_case("authorization: Bearer test-token\r\n");
+                }
+                assert!(bearer);
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                let response = match reply {
+                    Some(reply) => {
+                        let body = reply.to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    None => "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned(),
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let first = store.list_versions(&prefix, None, 1).await.unwrap();
+        assert_eq!(first.versions[0].version_id, "opaque-version");
+        let second = store
+            .list_versions(&prefix, first.next.as_ref(), 1)
+            .await
+            .unwrap();
+        assert_eq!(second.versions[0].version_id, "delete-marker");
+        assert_eq!(second.next, None);
+        assert_eq!(
+            store.delete_version("db/catalog.json", "null").await,
+            Err(StorageError::InvalidPath)
+        );
+        store
+            .delete_version(&key, &second.versions[0].version_id)
+            .await
+            .unwrap();
+        origin.await.unwrap();
+    }
+}

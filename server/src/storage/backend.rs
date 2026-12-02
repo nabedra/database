@@ -1,5 +1,8 @@
 //! A single distributed runtime supports either conditional object adapter.
-use super::{Download, HttpStore, ObjectAccessError, ObjectStore, StorageError, WriteCondition};
+use super::{
+    Download, HttpStore, KeyPage, ObjectAccessError, ObjectStore, ObjectVersion, StorageError,
+    VersionCursor, VersionPage, WriteCondition,
+};
 #[derive(Clone)]
 pub enum RuntimeStore {
     Http(HttpStore),
@@ -42,6 +45,52 @@ impl ObjectStore for RuntimeStore {
             Self::Fixture { backend, .. } => backend.put(key, bytes, condition).await,
             #[cfg(feature = "s3")]
             Self::S3(s) => s.put(key, bytes, condition).await,
+        }
+    }
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<KeyPage, StorageError> {
+        match self {
+            Self::Http(s) => s.list_keys(prefix, after, limit).await,
+            #[cfg(test)]
+            Self::Fixture { backend, .. } => backend.list_keys(prefix, after, limit).await,
+            #[cfg(feature = "s3")]
+            Self::S3(s) => s.list_keys(prefix, after, limit).await,
+        }
+    }
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        cursor: Option<&VersionCursor>,
+        limit: usize,
+    ) -> Result<VersionPage, StorageError> {
+        match self {
+            Self::Http(s) => s.list_versions(prefix, cursor, limit).await,
+            #[cfg(test)]
+            Self::Fixture { backend, .. } => backend.list_versions(prefix, cursor, limit).await,
+            #[cfg(feature = "s3")]
+            Self::S3(s) => s.list_versions(prefix, cursor, limit).await,
+        }
+    }
+    async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {
+        match self {
+            Self::Http(s) => s.delete_version(key, version_id).await,
+            #[cfg(test)]
+            Self::Fixture { backend, .. } => backend.delete_version(key, version_id).await,
+            #[cfg(feature = "s3")]
+            Self::S3(s) => s.delete_version(key, version_id).await,
+        }
+    }
+    async fn delete_versions(&self, versions: &[ObjectVersion]) -> Result<(), StorageError> {
+        match self {
+            Self::Http(s) => s.delete_versions(versions).await,
+            #[cfg(test)]
+            Self::Fixture { backend, .. } => backend.delete_versions(versions).await,
+            #[cfg(feature = "s3")]
+            Self::S3(s) => s.delete_versions(versions).await,
         }
     }
 }

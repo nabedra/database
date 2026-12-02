@@ -244,10 +244,12 @@ pub(crate) fn build_index(
     Ok(Some((root, out)))
 }
 
+type CacheKey = (Option<Uuid>, PageHash);
+
 #[derive(Default)]
 struct CacheInner {
-    pages: HashMap<PageHash, Arc<Page>>,
-    order: VecDeque<(PageHash, usize)>,
+    pages: HashMap<CacheKey, Arc<Page>>,
+    order: VecDeque<(CacheKey, usize)>,
     bytes: usize,
 }
 /// Validated pages by content hash. A hit still checks its route prefix.
@@ -256,10 +258,10 @@ pub(crate) struct PageCache {
     inner: Mutex<CacheInner>,
 }
 impl PageCache {
-    fn get(&self, hash: &PageHash) -> Option<Arc<Page>> {
+    fn get(&self, hash: &CacheKey) -> Option<Arc<Page>> {
         self.inner.lock().ok()?.pages.get(hash).cloned()
     }
-    fn insert(&self, hash: PageHash, size: usize, page: Arc<Page>) {
+    fn insert(&self, hash: CacheKey, size: usize, page: Arc<Page>) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
@@ -289,10 +291,18 @@ fn unavailable<T>(_: T) -> StorageError {
     StorageError::Unavailable
 }
 
+fn index_key(table: Option<Uuid>, hash: &PageHash) -> ObjectKey {
+    match table {
+        Some(table) => ObjectKey::table_decision_page(table, hash),
+        None => ObjectKey::decision_index_page(hash),
+    }
+}
+
 impl<B: ObjectStore> Storage<B> {
     /// Read and validate one page, from the cache when its hash is known.
-    pub(crate) async fn index_page(
+    async fn index_page(
         &self,
+        table: Option<Uuid>,
         hash: &PageHash,
         prefix: &[u8],
         deadline: Instant,
@@ -300,7 +310,7 @@ impl<B: ObjectStore> Storage<B> {
         caps: (usize, usize),
     ) -> Result<Arc<Page>, StorageError> {
         let depth = prefix.len();
-        if let Some(page) = self.index_cache.get(hash) {
+        if let Some(page) = self.index_cache.get(&(table, *hash)) {
             // The cached page was validated once. Recheck it against this path.
             page.check_route(prefix)?;
             return Ok(page);
@@ -315,10 +325,7 @@ impl<B: ObjectStore> Storage<B> {
             .ok_or(StorageError::LimitExceeded)?;
         let object = timeout_at(
             deadline,
-            self.read(
-                &ObjectKey::decision_index_page(hash),
-                MAX_INDEX_PAGE_BYTES.min(remaining),
-            ),
+            self.read(&index_key(table, hash), MAX_INDEX_PAGE_BYTES.min(remaining)),
         )
         .await
         .map_err(unavailable)?
@@ -333,7 +340,7 @@ impl<B: ObjectStore> Storage<B> {
         }
         let page = Arc::new(Page::decode(&object.bytes, depth, prefix)?);
         self.index_cache
-            .insert(*hash, object.bytes.len(), page.clone());
+            .insert((table, *hash), object.bytes.len(), page.clone());
         Ok(page)
     }
 
@@ -346,11 +353,24 @@ impl<B: ObjectStore> Storage<B> {
         reads: &mut Reads,
         caps: (usize, usize),
     ) -> Result<Option<Uuid>, StorageError> {
+        self.index_find_scoped(None, root, request, deadline, reads, caps)
+            .await
+    }
+
+    pub(crate) async fn index_find_scoped(
+        &self,
+        table: Option<Uuid>,
+        root: &PageHash,
+        request: Uuid,
+        deadline: Instant,
+        reads: &mut Reads,
+        caps: (usize, usize),
+    ) -> Result<Option<Uuid>, StorageError> {
         let route = *request.as_bytes();
         let mut hash = *root;
         for depth in 0..=LAST_DEPTH {
             let page = self
-                .index_page(&hash, &route[..depth], deadline, reads, caps)
+                .index_page(table, &hash, &route[..depth], deadline, reads, caps)
                 .await?;
             match page.get(route[depth]) {
                 None => return Ok(None),
@@ -373,6 +393,18 @@ impl<B: ObjectStore> Storage<B> {
         decision: Uuid,
         deadline: Instant,
     ) -> Result<(PageHash, NewPages), StorageError> {
+        self.index_insert_scoped(None, root, request, decision, deadline)
+            .await
+    }
+
+    pub(crate) async fn index_insert_scoped(
+        &self,
+        table: Option<Uuid>,
+        root: Option<PageHash>,
+        request: Uuid,
+        decision: Uuid,
+        deadline: Instant,
+    ) -> Result<(PageHash, NewPages), StorageError> {
         let mut out = NewPages::default();
         let Some(root) = root else {
             return Ok((build(&[(request, decision)], 0, &mut out)?, out));
@@ -388,7 +420,7 @@ impl<B: ObjectStore> Storage<B> {
         loop {
             let depth = path.len();
             let page = self
-                .index_page(&hash, &route[..depth], deadline, &mut reads, caps)
+                .index_page(table, &hash, &route[..depth], deadline, &mut reads, caps)
                 .await?;
             let slot = page.get(route[depth]);
             path.push(page);
@@ -429,8 +461,17 @@ impl<B: ObjectStore> Storage<B> {
         pages: NewPages,
         deadline: Instant,
     ) -> Result<(), StorageError> {
+        self.put_index_pages_scoped(None, pages, deadline).await
+    }
+
+    pub(crate) async fn put_index_pages_scoped(
+        &self,
+        table: Option<Uuid>,
+        pages: NewPages,
+        deadline: Instant,
+    ) -> Result<(), StorageError> {
         for (hash, bytes, page) in pages.pages {
-            let key = ObjectKey::decision_index_page(&hash);
+            let key = index_key(table, &hash);
             let size = bytes.len();
             let put = timeout_at(deadline, self.put(&key, bytes, WriteCondition::Create))
                 .await
@@ -447,7 +488,7 @@ impl<B: ObjectStore> Storage<B> {
                 }
                 Err(error) => return Err(error),
             }
-            self.index_cache.insert(hash, size, page);
+            self.index_cache.insert((table, hash), size, page);
         }
         Ok(())
     }
