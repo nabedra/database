@@ -1,0 +1,18 @@
+# Capacity check on f2d6b494: https://github.com/nabedra/database/actions/runs/46918301303
+id = "OLAP-RETIRED-DESCRIPTOR-BEFORE-FENCE"
+title = "Describing a dropped generation after cold restart returns a storage error"
+class = "stale-route-topology-schema"
+module = "olap"
+guarantees = ["OLAP-G04", "OLAP-G06"]
+scenarios = ["R04", "T05", "U01"]
+found_by = "acceptance"
+found_date = "2026-12-02"
+lowest_regression = "server/src/storage/table_control/tests.rs::retired_descriptor_is_not_found_after_name_reuse_and_cold_start"
+seed = "unknown"
+why_not_caught = "The original membership test described the captured UUID before a new fence. A retired head removed from the namespace keeps its earlier fence after takeover."
+invariant_added = "A retired UUID returns NotFound after cold restart and name reuse. The successor remains visible, and stale fences or object-store failures on live heads remain storage errors."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "zPy52"
+expires = "2027-01-02"

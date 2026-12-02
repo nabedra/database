@@ -2090,3 +2090,85 @@ async fn late_transient_recovery_failure_retries_without_rewalking_the_namespace
         1
     );
 }
+
+#[tokio::test]
+async fn retired_descriptor_is_not_found_after_name_reuse_and_cold_start() {
+    use crate::{
+        engine::{describe_exact, list_descriptors},
+        protocol::ErrorCode,
+    };
+
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let retired = id(10);
+    reserve(&store, fence(1), retired, "same", 100).await;
+    let original = store
+        .finish_table_create(fence(1), retired, "same")
+        .await
+        .unwrap();
+    let before_drop = store.load_table_namespace().await.unwrap();
+
+    drop_table(&store, original).await;
+    store.finish_table_drop(fence(1), retired).await.unwrap();
+    let successor = id(11);
+    reserve(&store, fence(1), successor, "same", 101).await;
+    store
+        .finish_table_create(fence(1), successor, "same")
+        .await
+        .unwrap();
+
+    let cold = CatalogFence {
+        run_id: id(2),
+        scheduler_term: 1,
+    };
+    let restarted = storage(backend.clone());
+    restarted
+        .freeze_table_namespace(fence(1), cold, FenceTransition::ColdStart)
+        .await
+        .unwrap();
+    let live = restarted.recover_table_namespace(cold).await.unwrap();
+    let tombstone = restarted.load_table_head(retired).await.unwrap();
+    assert_eq!(tombstone.state(), TableHeadState::Retired);
+    assert_eq!(tombstone.fence(), fence(1));
+
+    for expected in [None, Some(cold)] {
+        let gone = describe_exact(&restarted, &live, retired, expected)
+            .await
+            .unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+        assert_eq!(gone.status_code(), 404);
+        let current = describe_exact(&restarted, &live, successor, expected)
+            .await
+            .unwrap();
+        assert_eq!(current.id, successor);
+        assert_eq!(current.name, "same");
+    }
+    assert!(
+        list_descriptors(&restarted, &before_drop, Some(cold))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        describe_exact(&restarted, &live, successor, Some(fence(1)))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::StorageUnavailable
+    );
+    backend.inject(Rule::get(
+        &key(ObjectKey::table_head(successor)),
+        Fault::Status(503),
+    ));
+    assert_eq!(
+        describe_exact(&restarted, &live, successor, Some(cold))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::StorageUnavailable
+    );
+}

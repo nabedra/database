@@ -358,14 +358,18 @@ impl<B: ObjectStore> Storage<B> {
 
 /// A maintenance pass visits bounded object-version pages. It carries an
 /// unfinished reachability check across ticks if there are many cursor pins.
+/// Resume with storage for the same prefix and deployment.
 #[derive(Debug, Clone)]
-pub struct NamespaceSweepCursor(SweepStep);
+pub struct NamespaceSweepCursor {
+    namespace: String,
+    deployment: Uuid,
+    step: SweepStep,
+}
 
 #[derive(Debug, Clone)]
 enum SweepStep {
     Versions(SweepPrefix, Option<VersionCursor>),
     MarkPins {
-        deployment: Uuid,
         pending: Vec<PendingPage>,
         after: Option<String>,
         next: Option<VersionCursor>,
@@ -388,14 +392,13 @@ impl SweepPrefix {
         }
     }
 
-    fn resume(self, next: Option<VersionCursor>) -> Option<NamespaceSweepCursor> {
-        let step = match (self, next) {
+    fn resume(self, next: Option<VersionCursor>) -> Option<SweepStep> {
+        Some(match (self, next) {
             (phase, Some(key)) => SweepStep::Versions(phase, Some(key)),
             (Self::Pages, None) => SweepStep::Versions(Self::Pins, None),
             (Self::Pins, None) => SweepStep::Versions(Self::Cursors, None),
             (Self::Cursors, None) => return None,
-        };
-        Some(NamespaceSweepCursor(step))
+        })
     }
 }
 
@@ -428,6 +431,12 @@ impl<B: ObjectStore> Storage<B> {
         validate_limit(limit)?;
         let current = self.load_table_namespace().await?;
         current.check(fence, false)?;
+        let deployment = current.root.deployment;
+        if cursor.as_ref().is_some_and(|cursor| {
+            cursor.namespace != self.namespace.as_str() || cursor.deployment != deployment
+        }) {
+            return Err(StorageError::Conflict);
+        }
         if now >= current.root.generation_deadline {
             let mut root = current.root;
             root.rotate_generation(now);
@@ -437,34 +446,39 @@ impl<B: ObjectStore> Storage<B> {
             }
         }
 
-        match cursor
-            .map(|cursor| cursor.0)
+        let next = match cursor
+            .map(|cursor| cursor.step)
             .unwrap_or(SweepStep::Versions(SweepPrefix::Pages, None))
         {
             SweepStep::Versions(phase, after) => {
-                self.sweep_namespace_versions(fence, phase, after.as_ref(), limit, now)
-                    .await
+                self.sweep_namespace_versions(fence, deployment, phase, after.as_ref(), limit, now)
+                    .await?
             }
             SweepStep::MarkPins {
-                deployment,
                 pending,
                 after,
                 next,
             } => {
                 self.mark_namespace_pins(deployment, pending, after, next, limit, now)
-                    .await
+                    .await?
             }
-        }
+        };
+        Ok(next.map(|step| NamespaceSweepCursor {
+            namespace: self.namespace.as_str().to_owned(),
+            deployment,
+            step,
+        }))
     }
 
     async fn sweep_namespace_versions(
         &self,
         fence: CatalogFence,
+        deployment: Uuid,
         phase: SweepPrefix,
         after: Option<&VersionCursor>,
         limit: usize,
         now: u64,
-    ) -> Result<Option<NamespaceSweepCursor>, StorageError> {
+    ) -> Result<Option<SweepStep>, StorageError> {
         let prefix = format!("{}{}", self.namespace.as_str(), phase.relative());
         let page = self.backend.list_versions(&prefix, after, limit).await?;
         validate_version_page(&prefix, after, limit, &page)?;
@@ -495,7 +509,9 @@ impl<B: ObjectStore> Storage<B> {
         // each candidate outside this baseline's generation is now sealed.
         let baseline = self.load_table_namespace().await?;
         baseline.check(fence, false)?;
-        let deployment = baseline.root.deployment;
+        if baseline.root.deployment != deployment {
+            return Err(StorageError::Conflict);
+        }
         if matches!(phase, SweepPrefix::Pages) {
             let mut pending = Vec::new();
             for version in page.versions {
@@ -598,7 +614,7 @@ impl<B: ObjectStore> Storage<B> {
         next: Option<VersionCursor>,
         limit: usize,
         now: u64,
-    ) -> Result<Option<NamespaceSweepCursor>, StorageError> {
+    ) -> Result<Option<SweepStep>, StorageError> {
         let prefix = format!("{}{NAMESPACE_PINS_PREFIX}", self.namespace.as_str());
         let page = self
             .backend
@@ -649,12 +665,11 @@ impl<B: ObjectStore> Storage<B> {
             }
         }
         if page.more {
-            return Ok(Some(NamespaceSweepCursor(SweepStep::MarkPins {
-                deployment,
+            return Ok(Some(SweepStep::MarkPins {
                 pending,
                 after: last.map(str::to_owned),
                 next,
-            })));
+            }));
         }
 
         // A pin admitted after the baseline can retain only sealed pages
@@ -824,5 +839,115 @@ mod tests {
             .await
             .unwrap();
         assert!(storage.backend.versions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sweep_cursor_cannot_delete_a_foreign_namespace_page() {
+        use crate::storage::{NamespaceBinding, sim::SimObjectStore};
+
+        let backend = SimObjectStore::new();
+        // One backend serves both prefixes and accepts exact deletes for either.
+        let source = Storage::new(backend.clone(), Namespace::new("cursor-a/").unwrap());
+        let other = Storage::new(backend.clone(), Namespace::new("cursor-z/").unwrap());
+        let fence = CatalogFence {
+            run_id: Uuid::from_u128(1),
+            scheduler_term: 1,
+        };
+        let namespace = source
+            .initialize_table_namespace(fence, None)
+            .await
+            .unwrap();
+        let other_namespace = other.initialize_table_namespace(fence, None).await.unwrap();
+
+        let leaf = source
+            .edit_namespace_index(
+                None,
+                namespace.root.generation,
+                "old",
+                Some(NamespaceBinding {
+                    table_id: Uuid::from_u128(2),
+                    request_id: Uuid::from_u128(3),
+                    visible: true,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let leaf_key = format!(
+            "{}{}",
+            source.namespace.as_str(),
+            ObjectKey::namespace_name_page(leaf.generation, &leaf.first, &leaf.hash).as_str()
+        );
+        let now = now_ms();
+        let mut published = namespace.root;
+        published.names = Some(leaf);
+        published.rotate_generation(now);
+        let published = source
+            .replace_table_namespace(published, &namespace.etag)
+            .await
+            .unwrap();
+        let expires_at = continuation_expiry(now).unwrap();
+        // The first pin has no matching page. The second protects the old,
+        // formerly current leaf, after the first mark step records its cursor.
+        for (id, names) in [(4, None), (5, published.root.names.clone())] {
+            let pin = MembershipPin {
+                format_version: SNAPSHOT_FORMAT,
+                deployment: published.root.deployment,
+                names,
+                expires_at,
+            };
+            source
+                .write_immutable(
+                    &ObjectKey::namespace_pin(Uuid::from_u128(id)),
+                    bounded(&pin, SMALL_CONTROL_BYTES).unwrap(),
+                    SMALL_CONTROL_BYTES,
+                )
+                .await
+                .unwrap();
+        }
+        let mut released = published.root;
+        released.names = None;
+        released.rotate_generation(now);
+        source
+            .replace_table_namespace(released, &published.etag)
+            .await
+            .unwrap();
+        let mark = source
+            .sweep_namespace_metadata_at(fence, None, 1, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&mark.step, SweepStep::MarkPins { pending, .. } if pending[0].version.key == leaf_key)
+        );
+
+        let wrong_deployment = NamespaceSweepCursor {
+            deployment: other_namespace.root.deployment,
+            ..mark.clone()
+        };
+        assert!(matches!(
+            other
+                .sweep_namespace_metadata_at(fence, Some(mark.clone()), 1, now)
+                .await,
+            Err(StorageError::Conflict)
+        ));
+        assert!(matches!(
+            other
+                .sweep_namespace_metadata_at(fence, Some(wrong_deployment.clone()), 1, now)
+                .await,
+            Err(StorageError::Conflict)
+        ));
+        assert!(matches!(
+            source
+                .sweep_namespace_metadata_at(fence, Some(wrong_deployment), 1, now)
+                .await,
+            Err(StorageError::Conflict)
+        ));
+        assert!(backend.object(&leaf_key).is_some());
+        source
+            .sweep_namespace_metadata_at(fence, Some(mark), 1, now)
+            .await
+            .unwrap();
+        assert!(backend.object(&leaf_key).is_some());
     }
 }

@@ -1,0 +1,15 @@
+id = "OLAP-NAMESPACE-RECOVERY-PROGRESS"
+title = "A late temporary read failure can exhaust supervised recovery inactivity"
+class = "fence-lifecycle-order"
+module = "olap"
+guarantees = ["OLAP-G04", "OLAP-G07"]
+scenarios = ["R04", "R05", "T05"]
+found_by = "review"
+found_date = "2026-12-02"
+lowest_regression = "server/src/storage/table_control/tests.rs::late_transient_recovery_failure_retries_without_rewalking_the_namespace"
+seed = "unknown"
+why_not_caught = "The existing recovery fixtures separately covered restart and lease progress but did not make a successful prefix take longer than the inactivity window before a temporary failure."
+invariant_added = "With the same captured frozen root, transient I/O retries resume the current page, head, immutable stage or thaw. A recovery past the old inactivity window can complete without reading earlier heads again."
+fix_commits = ["5812131c4fe3e9d9975ea8414c7b6fcff2834818"]
+revert_patch_ok = false
+# The named regression passed at the fix in Actions run 46921549229.

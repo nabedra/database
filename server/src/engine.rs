@@ -253,10 +253,11 @@ async fn descriptor_head<B: ObjectStore>(
     fence: Option<CatalogFence>,
 ) -> Result<LoadedTableHead, ProtocolError> {
     let head = storage.load_table_head(id).await.map_err(storage_failure)?;
-    check_descriptor_fence(&head, fence)?;
     if head.state() != TableHeadState::Live {
         return Err(not_found());
     }
+    // A name released by DROP leaves its tombstone at the retiring fence.
+    check_descriptor_fence(&head, fence)?;
     Ok(head)
 }
 
@@ -382,16 +383,17 @@ pub(crate) async fn list_descriptors<B: ObjectStore>(
                 Err(StorageError::NotFound) => continue,
                 Err(error) => return Err(storage_failure(error)),
             };
-            check_descriptor_fence(&head, fence)?;
-            if head.state() == TableHeadState::Live {
-                let descriptor = &head.snapshot().descriptor;
-                let entry_bytes = query::body_size(descriptor)?;
-                bytes = bytes
-                    .checked_add(entry_bytes + usize::from(!result.is_empty()))
-                    .filter(|bytes| *bytes <= protocol::MAX_BODY_BYTES - 128)
-                    .ok_or_else(limit)?;
-                result.push(descriptor.clone());
+            if head.state() != TableHeadState::Live {
+                continue;
             }
+            check_descriptor_fence(&head, fence)?;
+            let descriptor = &head.snapshot().descriptor;
+            let entry_bytes = query::body_size(descriptor)?;
+            bytes = bytes
+                .checked_add(entry_bytes + usize::from(!result.is_empty()))
+                .filter(|bytes| *bytes <= protocol::MAX_BODY_BYTES - 128)
+                .ok_or_else(limit)?;
+            result.push(descriptor.clone());
         }
         let Some(next) = page.next else {
             return Ok(result);

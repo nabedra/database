@@ -1,0 +1,17 @@
+id = "OLAP-RANGE-INDEX-REWRITE-SCRATCH"
+title = "Deep range-index splices keep more decoded pages than the worker reserved"
+class = "other"
+module = "olap"
+guarantees = ["SCHED-G01"]
+scenarios = ["M01", "F03"]
+found_by = "review"
+found_date = "2026-12-02"
+lowest_regression = "server/src/storage/range_index/tests.rs::wide_comb_rewrite_reloads_evicted_parents_with_minimum_grant"
+seed = "unknown"
+why_not_caught = "The existing deep fixture used unary branches, which retain very little metadata even when the writer keeps the full path in memory."
+invariant_added = "A splice under the minimum grant reopens evicted parents from its captured root. A read fault or cancellation after leaf staging releases the grant without changing the captured root. Reopening and retrying produces the exact updated tree."
+fix_commits = ["5812131c4fe3e9d9975ea8414c7b6fcff2834818"]
+revert_patch_ok = false
+# The integrated regression passed at the fix in Actions run 46921549229.
+# An isolated reversion of the writer failed the wide-comb oracle. The full
+# multi-change commit was not reverted for corpus replay.

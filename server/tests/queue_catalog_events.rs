@@ -427,11 +427,11 @@ impl History {
             .await
             .unwrap();
         let stale = Decision {
-            version: 1,
+            version: 2,
             id: self.identity(),
             parent: base.decision_head(),
             base_revision: base.revision(),
-            revision: base.revision() + 1,
+            revision: base.revision().saturating_add(1),
             request_id: stale_id,
             request_body: String::from_utf8(stale_body).unwrap(),
             response_status: 200,

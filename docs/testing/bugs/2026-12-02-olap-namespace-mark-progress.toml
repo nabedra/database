@@ -1,0 +1,15 @@
+id = "OLAP-NAMESPACE-MARK-PROGRESS"
+title = "Slow namespace marks restart without reclaiming obsolete pages"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["F03", "M01"]
+found_by = "review"
+found_date = "2026-12-02"
+lowest_regression = "server/src/storage/table_control/tests.rs::long_namespace_marks_continue_alongside_ddl_and_table_sweeps"
+seed = "unknown"
+why_not_caught = "The original fixtures bounded the version and pin page sizes but did not make their combined reachability reads exceed the ten-second maintenance window."
+invariant_added = "An interrupted mark preserves live snapshots and candidates. A healthy mark completes beyond the former deadline while DDL and table maintenance still progress. A winning DDL publication also seals an overdue stage generation if the collector loses its CAS."
+fix_commits = ["5812131c4fe3e9d9975ea8414c7b6fcff2834818"]
+revert_patch_ok = false
+# The named regression passed at the fix in Actions run 46921549229.
