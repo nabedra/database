@@ -61,3 +61,7 @@ Reuse the existing tables/<uuid>/ prefix as the table folder. Namespace resoluti
 Use a fresh demo prefix with the new catalog format. Old writers reject the new root version. Startup validates format before enrollment or mutation. For a versioned test bucket, enumerate and delete only object versions and delete markers owned by the retired UUID. Handle partial batch-delete failures and pagination across retries. An empty version listing for that generation is the physical deletion oracle.
 
 The demo owner confirmed there is currently no deployed ECS environment. During development, exercise independent worker processes, S3-compatible storage, worker replacement and networked requests. Record real S3 separately when the repository test bucket is available. Record live ECS placement and worker replacement as pending until an ECS-on-EC2 environment exists.
+
+### Checked design revision
+
+GitHub Actions ran the four exhaustive T1 checks on ca718eb3081224f72ffabf6507125b53381802da. Each passed its baselines, coverage and named mutants. The checks cover finite model executions. Production peak decoder allocation, S3 object removal and distributed queries are verified separately in runtime acceptance. [Design run](https://github.com/nabedra/database/actions/runs/46865155658)

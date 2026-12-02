@@ -83,9 +83,11 @@ to finish.
 | Stream | Resolve and read the head, conditionally pin it, read the selected data, then release the pin. |
 | DROP and GC | One head CAS, one retirement-marker write and one namespace CAS, followed by repeated LIST/DELETE work for that UUID. |
 
-Immutable index traversal and staging are abstracted by sets and decision
-records. A sweep represents a complete pass, with LIST pagination, partial
-batch-delete errors and object versions left to the store integration.
+Publication uses append-shaped file sets and abstracts immutable index
+traversal and staging. Each request can leave one delayed data PUT, and the
+model retains retirement markers and replay metadata for its lifetime. A
+sweep represents a complete pass, with LIST pagination, partial batch-delete
+errors and object versions left to the store integration.
 The model assumes atomic metadata operations and durable storage. It omits
 storage corruption, torn writes, independent worker partitions and disk loss,
 pin leases and stream checkpoint transfer, concurrent CREATE claims, and
@@ -104,3 +106,40 @@ python3 scripts/testing/run_check.py olap-sharded-tables
 The check runs both baselines and every named config in [mutants](mutants/).
 Each mutant checks its designated property at bounds shared with its passing
 control.
+
+## Local TLC results
+
+The pinned TLC 1.8.0 jar completed both baselines through the repository
+runner. The results are local and unattested. The queue emptied in both
+runs, and all 28 actions had positive coverage. The smallest generated
+action count across the combined coverage report was 4,616.
+
+| Baseline | Distinct states | Depth | Verdict |
+| --- | ---: | ---: | --- |
+| `OlapShardedTables.cfg` | 580,617 | 29 | pass |
+| `OlapShardedTables.fence.cfg` | 340,071 | 27 | pass |
+
+Each mutant violated its expected property. The lengths below are in
+states as reported by TLC.
+
+| Mutant | Property | Counterexample states |
+| --- | --- | ---: |
+| `cross_table_cas` | `TableLocalCAS` | 8 |
+| `get_before_pin` | `ReadRequiresPin` | 3 |
+| `ignore_cas` | `PublishedDecisionsVisible` | 13 |
+| `no_rebase` | `WritesSettle` | 22 (lasso) |
+| `omit_decision` | `CommittedDecisionReachable` | 8 |
+| `one_sweep` | `RetiredPrefixDrains` | 12 (lasso) |
+| `publish_sealed` | `SealFencesPublication` | 9 |
+| `rebase_obsolete_writer` | `TermFencesPublication` | 11 |
+| `release_unsealed` | `ReleasedHeadIsSealed` | 3 |
+| `replay_by_name` | `ReplayIsExact` | 12 |
+| `retry_drop_by_name` | `ReleasedHeadIsSealed` | 7 |
+| `reuse_uuid` | `FreshGeneration` | 6 |
+| `skip_tombstone` | `DropCompletes` | 12 (lasso) |
+| `submit_partial` | `VisibleFilesExist` | 6 |
+| `sweep_by_name` | `VisibleFilesExist` | 6 |
+| `sweep_pinned` | `PinnedFilesExist` | 7 |
+| `sweep_tombstone` | `ReleasedHasMarker` | 5 |
+| `timeout_rejects` | `TimeoutNeedsProof` | 8 |
+| `unchecked_pin` | `PinLinearizes` | 4 |
