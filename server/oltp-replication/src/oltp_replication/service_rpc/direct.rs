@@ -245,6 +245,15 @@ pub trait DirectService: Send + Sync {
         handle: &'a Arc<crate::oltp::mvcc::store::ParticipantHandle>,
         request: DirectRequest,
     ) -> super::EndpointFuture<'a, ForwardResponse>;
+    /// Optional isolated reply arena for tests that force encoding pressure.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn reply_memory_for_test(
+        &self,
+        _request_id: Uuid,
+    ) -> Option<&nabedra_resources::memory::WorkerMemory> {
+        None
+    }
+
     /// The `direct` section of `/v1/runtime/stats`.
     fn stats(&self) -> serde_json::Value;
 }
@@ -405,15 +414,23 @@ pub(super) async fn serve(
 ) -> Result<ChargedBytes, ProtocolError> {
     let body = sections.section(0).ok_or_else(invalid_request)?.clone();
     let request = DirectRequest::received(session.group(), header, body)?;
-    let response = match installed(handle.resources()) {
+    let service = installed(handle.resources());
+    #[cfg(any(test, feature = "test-hooks"))]
+    let request_id = request.request_id;
+    let response = match &service {
         None => DirectResponse::Fallback {
             reason: FallbackReason::Inactive,
         },
         Some(service) if forward => service.forward(handle, request).await?,
         Some(service) => service.execute(handle, request).await?,
     };
-    handle
-        .resources()
+    let memory: &nabedra_resources::memory::WorkerMemory = handle.resources().as_ref();
+    #[cfg(any(test, feature = "test-hooks"))]
+    let memory = service
+        .as_ref()
+        .and_then(|service| service.reply_memory_for_test(request_id))
+        .unwrap_or(memory);
+    memory
         .encode_in(
             crate::oltp::pool::ByteClass::Data,
             &response,

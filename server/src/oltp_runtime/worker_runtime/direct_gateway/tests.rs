@@ -396,20 +396,27 @@ async fn d03_q05_bug1_direct_retry_without_content_length_replays_original_resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
-    use crate::oltp::mvcc::store::ParticipantHandle;
-    use crate::oltp::pool::{ByteClass, ChargedBuffer};
+    use crate::oltp::mvcc::{
+        MvccKey,
+        store::{LatestRead, ParticipantHandle, direct::DedupLookup},
+    };
     use crate::oltp_replication::authority::control::ServiceAction;
     use crate::oltp_replication::multiplex::EndpointFuture;
     use crate::oltp_replication::service_rpc::direct::{
-        self, DirectLink, DirectRequest, DirectResponse, DirectSendError, DirectService,
+        self, DirectData, DirectLink, DirectRequest, DirectResponse, DirectSendError, DirectService,
+    };
+    use crate::protocol::{ErrorCode, Key, Outcome};
+    use nabedra_resources::{
+        memory::{ByteClass, ChargedBuffer, SharedResourceConfig, WorkerMemory},
+        scheduling::ResourceScheduler,
     };
     use sha2::{Digest as _, Sha256};
-    use std::sync::Mutex;
 
     struct ReplyPressure {
         service: Arc<dyn DirectService>,
         id: Uuid,
-        hold: Mutex<Option<ChargedBuffer>>,
+        memory: Arc<WorkerMemory>,
+        _hold: ChargedBuffer,
     }
     impl DirectService for ReplyPressure {
         fn execute<'a>(
@@ -421,18 +428,10 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
                 let inject = request.request_id == self.id;
                 let response = self.service.execute(handle, request).await?;
                 if inject {
-                    assert!(matches!(response, DirectResponse::Done(_)), "{response:?}");
-                    let shared = handle.resources();
-                    let config = shared.config();
-                    let free = config.control_bytes
-                        - config.progress_bytes
-                        - shared.buffer_bytes_used(ByteClass::Data);
-                    let hold = shared.allocate_bytes(ByteClass::Data, free)?;
                     assert_eq!(
-                        shared.buffer_bytes_used(ByteClass::Data),
-                        config.control_bytes - config.progress_bytes
+                        response,
+                        DirectResponse::Done(DirectData::from_json("null").unwrap())
                     );
-                    *self.hold.lock().unwrap() = Some(hold);
                 }
                 Ok(response)
             })
@@ -444,6 +443,10 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
             request: DirectRequest,
         ) -> EndpointFuture<'a, DirectResponse> {
             self.service.forward(handle, request)
+        }
+
+        fn reply_memory_for_test(&self, request_id: Uuid) -> Option<&WorkerMemory> {
+            (request_id == self.id).then_some(self.memory.as_ref())
         }
 
         fn stats(&self) -> Value {
@@ -466,7 +469,9 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
                 json!({"table_id": table, "key": 7}),
             )
         };
-        assert_eq!(call(&app, get(), true).await.0, 200);
+        let (status, absent) = call(&app, get(), true).await;
+        assert_eq!(status, 200, "{absent:?}");
+        assert_eq!(absent["data"], Value::Null);
         let table_id = serde_json::from_value(table.clone()).unwrap();
         let route = runtime
             .direct_gateway_handle()
@@ -476,6 +481,10 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
             .unwrap();
         let range = &route.range;
         let shared = &runtime.services.shared;
+        let replica = direct::registered_replicas(shared)
+            .into_iter()
+            .find(|replica| replica.identity() == range.group())
+            .expect("local Data replica");
         let id = nabedra_rt::ids::uuid_v4();
         let insert = body(
             id,
@@ -484,6 +493,7 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
                 "table_id": table, "row": {"id": 7, "value": 1, "tag": "a"},
             }),
         );
+        let digest = Digest::from_bytes(Sha256::digest(&insert).into());
         let request = DirectRequest {
             database: runtime.services.scope.database.clone(),
             table_id,
@@ -491,7 +501,7 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
             routing_epoch: range.shard.routing_epoch,
             group: range.group().group_id,
             request_id: id,
-            digest: Digest::from_bytes(Sha256::digest(&insert).into()),
+            digest,
             body: shared.copy_bytes(&insert).unwrap(),
             deadline: Duration::from_secs(5),
         };
@@ -503,10 +513,34 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
             ServiceAction::DirectLeader,
         )
         .unwrap();
+        // This arena is used only to encode the selected reply. The mTLS
+        // receiver retains its own budget to read the typed error frame.
+        const ARENA_BYTES: usize = 4 << 10;
+        let config = SharedResourceConfig {
+            control_bytes: 2 * ARENA_BYTES,
+            progress_bytes: ARENA_BYTES,
+            ..Default::default()
+        };
+        let limits = WorkerResources::default();
+        let scheduler = ResourceScheduler::new(vec![(1, limits)]).unwrap();
+        let memory = Arc::new(
+            WorkerMemory::new(
+                config,
+                scheduler,
+                1,
+                limits.task_memory_limit_bytes as usize,
+                0,
+            )
+            .unwrap(),
+        );
+        let owner: Arc<dyn std::any::Any + Send + Sync> = memory.clone();
+        memory.bind_owner(Arc::downgrade(&owner));
+        let hold = memory.allocate_bytes(ByteClass::Data, ARENA_BYTES).unwrap();
         let pressure = Arc::new(ReplyPressure {
             service: direct::installed(shared).unwrap(),
             id,
-            hold: Mutex::new(None),
+            memory,
+            _hold: hold,
         });
         direct::install(shared, &(pressure.clone() as Arc<dyn DirectService>));
         let result = link
@@ -518,13 +552,65 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
             )
             .await;
         direct::install(shared, &pressure.service);
+        let Err(DirectSendError::Uncertain(error)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(error.code, ErrorCode::LimitExceeded);
+        assert_eq!(error.outcome, Outcome::Unknown);
+        let reply = DirectResponse::Done(DirectData::from_json("null").unwrap());
+        let requested = serde_json::to_vec(&reply).unwrap().len();
         assert!(
-            pressure.hold.lock().unwrap().take().is_some(),
-            "post-apply hold reached"
+            error.message.ends_with(&format!(
+                "byte arena insufficient bytes requested={requested} used={ARENA_BYTES} \
+                 capacity={ARENA_BYTES} waiting=0; encode class=Data requested={requested} \
+                 limit={} stage=reserve",
+                protocol::MAX_BODY_BYTES,
+            )),
+            "{error:?}"
         );
         drop(request);
         drop(link);
         drop(route);
+
+        let persisted = async || {
+            replica.direct_barrier().await.unwrap();
+            let dedup = replica
+                .direct_dedup_after_barrier(table_id, Key::Int64(7), id)
+                .await
+                .unwrap()
+                .expect("row's dedup record");
+            let LatestRead::Value {
+                version: Some(version),
+                value: Some(row),
+            } = replica
+                .direct_latest(MvccKey::Row {
+                    table_id,
+                    primary_key: Key::Int64(7),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("committed row is missing");
+            };
+            (
+                dedup,
+                version,
+                serde_json::from_str::<Value>(row.get()).unwrap(),
+            )
+        };
+        let before = persisted().await;
+        let DedupLookup::Committed {
+            digest: stored_digest,
+            commit_ts,
+            result: stored_reply,
+        } = &before.0
+        else {
+            panic!("expected committed dedup record: {:?}", before.0);
+        };
+        assert_eq!(*stored_digest, digest);
+        assert_eq!(*commit_ts, before.1);
+        assert_eq!(stored_reply.get(), "null");
+        assert_eq!(before.2, json!({"id": 7, "value": 1, "tag": "a"}));
         assert_eq!(call(&app, get(), true).await.1["data"]["value"], 1);
         assert_eq!(
             call(&app, insert, true).await,
@@ -539,14 +625,10 @@ async fn d10_o10_bug1_reply_capacity_after_apply_cannot_report_not_applied() {
         );
         let conflict = call(&app, changed, true).await;
         assert_eq!(conflict.0, 409, "{conflict:?}");
+        assert_eq!(conflict.1["error"]["code"], "conflict");
+        assert_eq!(persisted().await, before, "retry changed committed state");
+        drop(replica);
         runtime.drain().await.unwrap();
-        let Err(DirectSendError::Uncertain(error)) = result else {
-            panic!("{result:?}");
-        };
-        assert!(
-            error.message.contains("encode class=Data requested="),
-            "{error:?}"
-        );
     })
     .await
     .expect("reply pressure watchdog");
