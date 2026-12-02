@@ -24,6 +24,7 @@ mod embed;
 mod feed;
 mod fence;
 mod image;
+mod protocol_checks;
 mod read_paths;
 mod tail;
 mod write_path;

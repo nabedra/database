@@ -20,6 +20,7 @@ use crate::protocol::{
 use serde_json::{Value, json};
 
 mod ddl;
+mod storage;
 
 #[tokio::test]
 async fn vs17_search_row_reads_admit_the_exact_row_and_request_budgets() {
