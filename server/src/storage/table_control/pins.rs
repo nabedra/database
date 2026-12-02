@@ -6,6 +6,8 @@ use crate::storage::listing::{data_prefix, validate_limit, validate_version_page
 pub(super) const MAX_READER_PINS: usize = 1024;
 const CAS_ATTEMPTS: usize = 8;
 const MAX_STREAM_READERS: usize = 96;
+// The sweeper can be 2 seconds fast while a reader is 2 seconds slow.
+const STREAM_SWEEP_GRACE_MS: u64 = 4_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +16,8 @@ pub struct ReaderPin {
     pin_id: Uuid,
     fence: CatalogFence,
     snapshot: TableSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hard_expires_at: Option<u64>,
 }
 
 impl ReaderPin {
@@ -25,6 +29,15 @@ impl ReaderPin {
     }
     pub fn snapshot(&self) -> &TableSnapshot {
         &self.snapshot
+    }
+    pub(crate) fn hard_expires_at(&self) -> Option<u64> {
+        self.hard_expires_at
+    }
+
+    pub(crate) fn past_stream_sweep_cutoff(&self, now: u64) -> bool {
+        self.hard_expires_at
+            .and_then(|expiry| expiry.checked_add(STREAM_SWEEP_GRACE_MS))
+            .is_some_and(|cutoff| now >= cutoff)
     }
 
     fn validate(&self, table: Uuid, pin: Uuid) -> Result<(), StorageError> {
@@ -202,6 +215,27 @@ impl<B: ObjectStore> Storage<B> {
         expected: CatalogFence,
         pin_id: Uuid,
     ) -> Result<ReaderPin, StorageError> {
+        self.admit_reader_pin(table, expected, pin_id, None).await
+    }
+
+    pub(crate) async fn pin_table_stream(
+        &self,
+        table: Uuid,
+        expected: CatalogFence,
+        pin_id: Uuid,
+        hard_expires_at: u64,
+    ) -> Result<ReaderPin, StorageError> {
+        self.admit_reader_pin(table, expected, pin_id, Some(hard_expires_at))
+            .await
+    }
+
+    async fn admit_reader_pin(
+        &self,
+        table: Uuid,
+        expected: CatalogFence,
+        pin_id: Uuid,
+        hard_expires_at: Option<u64>,
+    ) -> Result<ReaderPin, StorageError> {
         if pin_id.is_nil() {
             return Err(StorageError::InvalidPath);
         }
@@ -217,7 +251,11 @@ impl<B: ObjectStore> Storage<B> {
                 Err(error) => return Err(error),
             }
             if base.head.pins.contains(&pin_id) {
-                return self.read_pin_record(table, pin_id).await;
+                let pin = self.read_pin_record(table, pin_id).await?;
+                if pin.hard_expires_at.is_some() != hard_expires_at.is_some() {
+                    return Err(StorageError::Conflict);
+                }
+                return Ok(pin);
             }
             if base.state() == TableHeadState::Retired {
                 return Err(StorageError::NotFound);
@@ -233,9 +271,14 @@ impl<B: ObjectStore> Storage<B> {
                 pin_id,
                 fence: expected,
                 snapshot: base.snapshot().clone(),
+                hard_expires_at,
             };
             self.write_immutable(&key, bounded(&pin, MAX_CATALOG_BYTES)?, MAX_CATALOG_BYTES)
                 .await?;
+            if hard_expires_at.is_some_and(|expiry| crate::node::queue_runtime::now_ms() >= expiry)
+            {
+                return Err(StorageError::Conflict);
+            }
             let mut head = base.head;
             head.advance()?;
             head.pins.insert(pin_id);
@@ -339,13 +382,43 @@ impl<B: ObjectStore> Storage<B> {
                     .read_stream_pin_activity(&ObjectKey::stream_pin_activity(table, pin_id))
                     .await?;
                 if !state.terminal || !state.readers.is_empty() {
-                    return Ok(false);
+                    return self
+                        .expire_stream_pin_at(table, pin_id, crate::node::queue_runtime::now_ms())
+                        .await;
                 }
                 self.release_reader_pin(table, pin_id).await?;
                 Ok(true)
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Reclaim an expired stream even when the owner exited before replicating
+    /// its handle. The head's release marker prevents renewed admission on live
+    /// tables, and terminal activity rejects delayed read registrations.
+    pub(super) async fn expire_stream_pin_at(
+        &self,
+        table: Uuid,
+        pin_id: Uuid,
+        now: u64,
+    ) -> Result<bool, StorageError> {
+        if !self
+            .read_pin_record(table, pin_id)
+            .await?
+            .past_stream_sweep_cutoff(now)
+        {
+            return Ok(false);
+        }
+        self.update_stream_pin(&ObjectKey::stream_pin_activity(table, pin_id), |state| {
+            if state.terminal {
+                return Ok(false);
+            }
+            state.terminal = true;
+            Ok(true)
+        })
+        .await?;
+        self.release_reader_pin(table, pin_id).await?;
+        Ok(true)
     }
 
     /// Delete one bounded page of physical object versions. Restart from the
@@ -356,13 +429,35 @@ impl<B: ObjectStore> Storage<B> {
         table: Uuid,
         limit: usize,
     ) -> Result<SweepOutcome, StorageError> {
+        self.sweep_retired_table_at(table, limit, crate::node::queue_runtime::now_ms())
+            .await
+    }
+
+    pub(crate) async fn sweep_retired_table_at(
+        &self,
+        table: Uuid,
+        limit: usize,
+        now: u64,
+    ) -> Result<SweepOutcome, StorageError> {
         validate_limit(limit)?;
-        let base = self.load_table_head(table).await?;
+        let mut base = self.load_table_head(table).await?;
         if base.state() != TableHeadState::Retired {
             return Err(StorageError::Conflict);
         }
         if !base.head.pins.is_empty() {
-            return Ok(SweepOutcome::Pinned);
+            let mut released = false;
+            for pin_id in base.reader_pins() {
+                if self.expire_stream_pin_at(table, pin_id, now).await? {
+                    released = true;
+                }
+            }
+            if !released {
+                return Ok(SweepOutcome::Pinned);
+            }
+            base = self.load_table_head(table).await?;
+            if !base.head.pins.is_empty() {
+                return Ok(SweepOutcome::Pinned);
+            }
         }
         let ns = self.load_table_namespace().await?;
         if ns

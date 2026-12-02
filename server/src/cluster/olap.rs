@@ -58,8 +58,7 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
     for table in controls.table_ids {
         let result = async {
             let head = storage.load_table_head(table).await?;
-            // A terminal stream fence can resume here after close crashes.
-            // Pin removal still requires settlement of every admitted read.
+            // Resume early stream releases once admitted reads have settled.
             if head.state() == TableHeadState::Retired {
                 storage.finish_table_drop(fence, table).await?;
             }
@@ -69,7 +68,10 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
                 }
                 if cold_start {
                     match storage.load_reader_pin(table, pin).await {
-                        Ok(active) if active.fence().run_id != fence.run_id => {
+                        Ok(active)
+                            if active.hard_expires_at().is_none()
+                                && active.fence().run_id != fence.run_id =>
+                        {
                             // Read the pin before checking authority. If a
                             // newer run had already acquired it, this check
                             // sees that run's namespace and refuses release.

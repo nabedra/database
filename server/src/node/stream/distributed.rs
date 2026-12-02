@@ -1,7 +1,7 @@
 //! Signed stream traffic, all-ready installation, and sealed join handoff.
 use super::{
-    Authority, Dependency, Driver, Entry, FENCE_READ_BYTES, Key, Registry, Source, Stored, Version,
-    call, check_dependency, now_ms, record_bytes,
+    Authority, Dependency, Driver, Entry, FENCE_READ_BYTES, Key, ReadFence, Registry, Source,
+    Stored, Version, call_fenced, check_commit, now_ms, record_bytes,
     state::{MAX_IDENTITIES, MAX_RECORD_BYTES, Recovery, RecoveryView},
     wire::{self, Batch, Capabilities, Error, Format, Opened, Reply, Request, SnapshotOpened},
 };
@@ -138,7 +138,7 @@ enum ControlReply {
     Capabilities(Capabilities),
     Opened(Opened),
     SnapshotOpened(SnapshotOpened),
-    Eof,
+    Eof { expires_at: u64 },
     Closed,
     Error { error: Error },
     Installed,
@@ -160,14 +160,16 @@ enum StreamPage {
     End,
 }
 
-impl From<Reply> for WorkerReply {
-    fn from(reply: Reply) -> Self {
+impl WorkerReply {
+    fn from_served(reply: Reply, fence: Option<&ReadFence>) -> Self {
         match reply {
             Reply::Capabilities(value) => Self::Control(ControlReply::Capabilities(value)),
             Reply::Opened(value) => Self::Control(ControlReply::Opened(value)),
             Reply::SnapshotOpened(value) => Self::Control(ControlReply::SnapshotOpened(value)),
             Reply::Batch(batch) => Self::Batch(batch),
-            Reply::Eof => Self::Control(ControlReply::Eof),
+            Reply::Eof => Self::Control(ControlReply::Eof {
+                expires_at: fence.expect("EOF has a stream fence").expires_at,
+            }),
             Reply::Closed => Self::Control(ControlReply::Closed),
         }
     }
@@ -179,6 +181,7 @@ pub(crate) async fn remote(
     root: &Control,
     request: Request,
     context: Option<RequestContext>,
+    check_authority: impl std::future::Future<Output = Result<(), ProtocolError>>,
 ) -> Result<Reply, Error> {
     let node = scheduler(root)?;
     let delivery = matches!(request, Request::Batch { .. }).then(nabedra_rt::ids::uuid_v4);
@@ -202,13 +205,39 @@ pub(crate) async fn remote(
                 .await;
     }
     let (reply, ()) = reply?;
+    let expires_at = match &reply {
+        WorkerReply::Control(ControlReply::Opened(value)) => Some(value.expires_at),
+        WorkerReply::Control(ControlReply::SnapshotOpened(value)) => Some(value.expires_at),
+        WorkerReply::Control(ControlReply::Eof { expires_at }) => Some(*expires_at),
+        WorkerReply::Batch(batch) => Some(batch.expires_at),
+        _ => None,
+    };
+    if let Some(expires_at) = expires_at {
+        let accepted = check_authority.await.map_err(Error::from).and_then(|()| {
+            if now_ms() < expires_at {
+                Ok(())
+            } else {
+                Err(Error::expired())
+            }
+        });
+        if let Err(error) = accepted {
+            if let Some(token) = delivery {
+                let _ = nabedra_rt::time::timeout(
+                    Duration::from_secs(2),
+                    release(client, signer, root, token),
+                )
+                .await;
+            }
+            return Err(error);
+        }
+    }
     match reply {
         WorkerReply::Control(ControlReply::Capabilities(value)) => Ok(Reply::Capabilities(value)),
         WorkerReply::Control(ControlReply::Opened(value)) => Ok(Reply::Opened(value)),
         WorkerReply::Control(ControlReply::SnapshotOpened(value)) => {
             Ok(Reply::SnapshotOpened(value))
         }
-        WorkerReply::Control(ControlReply::Eof) => Ok(Reply::Eof),
+        WorkerReply::Control(ControlReply::Eof { .. }) => Ok(Reply::Eof),
         WorkerReply::Control(ControlReply::Closed) => Ok(Reply::Closed),
         WorkerReply::Control(ControlReply::Error { error }) => Err(error),
         WorkerReply::Batch(mut batch) if delivery.is_some() => {
@@ -282,7 +311,7 @@ async fn exchange<T>(
         root,
         node,
         bytes,
-        response_cap.saturating_add(1),
+        response_cap.saturating_add(wire::BATCH_FRAME_PREFIX_BYTES),
         None,
         reserve_reply,
     )
@@ -294,8 +323,11 @@ async fn exchange<T>(
         0 => {
             WorkerReply::Control(serde_json::from_slice(&bytes[1..]).map_err(|_| wire::invalid())?)
         }
-        1 | 2 if bytes.len() > 1 => WorkerReply::Batch(Batch {
-            bytes: Bytes::from(bytes).slice(1..),
+        1 | 2 if bytes.len() > wire::BATCH_FRAME_PREFIX_BYTES => WorkerReply::Batch(Batch {
+            expires_at: u64::from_be_bytes(
+                bytes[1..wire::BATCH_FRAME_PREFIX_BYTES].try_into().unwrap(),
+            ),
+            bytes: Bytes::from(bytes).slice(wire::BATCH_FRAME_PREFIX_BYTES..),
             format: if marker == 1 {
                 Format::Rows
             } else {
@@ -394,7 +426,13 @@ impl Driver for WorkerDriver {
         if observed.term != authority.term || !self.registry().recovered(view) {
             return Err(wire::unavailable().into());
         }
-        check_dependency(self.registry(), dependency)?;
+        check_commit(
+            self.registry(),
+            &entry,
+            previous,
+            dependency.as_ref(),
+            now_ms(),
+        )?;
         let bytes = record_bytes(&entry)?;
         let stored = self
             .registry()
@@ -914,17 +952,15 @@ async fn handle(
     if stale_term {
         return Err(wire::unavailable());
     }
-    let batch_context = match &command {
+    let (context, delivery) = match &command {
         Command::StreamRequest {
-            context: Some(context),
-            delivery: Some(token),
-            ..
-        } => Some((context.clone(), *token)),
-        _ => None,
+            context, delivery, ..
+        } => (context.clone(), *delivery),
+        _ => (None, None),
     };
-    let mut reply = accept(worker, &root, sender, command)
+    let (mut reply, reply_fence) = accept(worker, &root, sender, command)
         .await
-        .unwrap_or_else(|error| WorkerReply::Control(ControlReply::Error { error }));
+        .unwrap_or_else(|error| (WorkerReply::Control(ControlReply::Error { error }), None));
     if expected == "stream_request" {
         let (authority, current) = worker.stream_authority().await?;
         if authority.term != root.scheduler.scheduler_term
@@ -933,44 +969,55 @@ async fn handle(
             return Err(wire::unavailable());
         }
         worker.queue.streams.observe(authority)?;
-        // Reading or replicating a batch can outlast its storage credentials.
-        if matches!(&reply, WorkerReply::Batch(_))
-            && let Some((context, token)) = batch_context
-            && let Err(error) = crate::request_queue::admission::validate_context(
-                &current.template,
-                Some(&context),
-                now_ms() / 1000,
-            )
-        {
-            worker.queue.streams.release_delivery(token);
-            reply = WorkerReply::Control(ControlReply::Error {
-                error: error.into(),
+        if let Some(fence) = reply_fence {
+            let now = now_ms();
+            let accepted = fence.check(&worker.queue.streams, now).and_then(|()| {
+                crate::request_queue::admission::validate_context(
+                    &current.template,
+                    context.as_ref(),
+                    now / 1000,
+                )?;
+                if let (WorkerReply::Batch(batch), Some(token)) = (&reply, delivery) {
+                    worker.queue.streams.hold_delivery(
+                        token,
+                        batch.bytes.clone(),
+                        authority,
+                        fence,
+                        now,
+                    )?;
+                }
+                Ok(())
             });
+            if let Err(error) = accepted {
+                reply = WorkerReply::Control(ControlReply::Error { error });
+            }
         }
     }
-    let (marker, body) = match reply {
+    let (prefix, body) = match reply {
         WorkerReply::Control(control) => {
             let len = queue_transport::encoded_len(&control, MAX_RECORD_BYTES + 4096)?;
             let charge = reserve(len as u64 + 4096)?;
             let bytes = queue_transport::encode_exact(&control, len)?;
             (
-                0,
+                Bytes::from_static(&[0]),
                 Bytes::from_owner(ChargedBytes {
                     bytes: Bytes::from(bytes),
                     _charge: charge,
                 }),
             )
         }
-        WorkerReply::Batch(batch) => (
-            if batch.format == Format::Rows { 1 } else { 2 },
-            batch.bytes,
-        ),
+        WorkerReply::Batch(batch) => {
+            let mut prefix = [0; wire::BATCH_FRAME_PREFIX_BYTES];
+            prefix[0] = if batch.format == Format::Rows { 1 } else { 2 };
+            prefix[1..].copy_from_slice(&batch.expires_at.to_be_bytes());
+            (Bytes::copy_from_slice(&prefix), batch.bytes)
+        }
     };
     let body = Bytes::from_owner(TransportBytes {
         bytes: body,
         _transport: transport,
     });
-    queue_transport::stream_reply(&worker.signer, &root, &headers, nonce, marker, body)
+    queue_transport::stream_reply(&worker.signer, &root, &headers, nonce, prefix, body)
 }
 
 struct ChargedBytes {
@@ -997,7 +1044,7 @@ async fn accept(
     root: &Control,
     sender: Option<Uuid>,
     command: Command,
-) -> Result<WorkerReply, Error> {
+) -> Result<(WorkerReply, Option<ReadFence>), Error> {
     let reply = match command {
         Command::StreamRequest {
             request,
@@ -1015,19 +1062,13 @@ async fn accept(
                 context.as_ref(),
                 now_ms() / 1000,
             )?;
-            let reply = call(
+            let (reply, fence) = call_fenced(
                 WorkerDriver(worker.clone(), root.scheduler.scheduler_term),
                 request,
                 context,
             )
             .await?;
-            if let (Reply::Batch(batch), Some(token)) = (&reply, delivery) {
-                worker
-                    .queue
-                    .streams
-                    .hold_delivery(token, batch.bytes.clone(), now_ms())?;
-            }
-            return Ok(WorkerReply::from(reply));
+            return Ok((WorkerReply::from_served(reply, fence.as_ref()), fence));
         }
         Command::StreamInstall { entry } => {
             let fence = worker.stream_fence(root).await?;
@@ -1101,14 +1142,24 @@ async fn accept(
                 return Err(wire::unauthorized().into());
             }
             if renew {
-                worker.queue.streams.renew_delivery(token, now_ms())?;
+                let (authority, current) = worker.stream_authority().await?;
+                if authority.term != root.scheduler.scheduler_term
+                    || stream_recovery_view(authority, &current)
+                        != stream_recovery_view(authority, root)
+                {
+                    return Err(wire::unavailable().into());
+                }
+                worker
+                    .queue
+                    .streams
+                    .renew_delivery(token, authority, now_ms())?;
             } else {
                 worker.queue.streams.release_delivery(token);
             }
             ControlReply::Released
         }
     };
-    Ok(WorkerReply::Control(reply))
+    Ok((WorkerReply::Control(reply), None))
 }
 
 #[cfg(test)]

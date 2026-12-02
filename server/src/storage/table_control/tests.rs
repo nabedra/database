@@ -11,6 +11,130 @@ use std::time::Duration;
 
 const NS: &str = "sharded/";
 
+#[tokio::test]
+async fn retired_stream_pin_cutoff_fences_missing_activity_and_spares_query() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "a", 100).await;
+    store
+        .finish_table_create(fence(1), table, "a")
+        .await
+        .unwrap();
+    let stream = id(300);
+    let query = id(301);
+    let expiry = crate::node::queue_runtime::now_ms() + 90_000;
+    // A worker can exit between durable pin admission and stream replication.
+    // Reclaim that slot even if the table remains live.
+    let orphan = id(299);
+    store
+        .pin_table_stream(table, fence(1), orphan, expiry)
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .expire_stream_pin_at(table, orphan, expiry + 3_999)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .expire_stream_pin_at(table, orphan, expiry + 4_000)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store.load_reader_pin(table, orphan).await,
+        Err(StorageError::NotFound)
+    ));
+    assert!(store.stream_pin_is_sealed(table, orphan).await.unwrap());
+    backend.inject(Rule::put(
+        &key(ObjectKey::table_head(table)),
+        Fault::LostResponse,
+    ));
+    let admitted = store
+        .pin_table_stream(table, fence(1), stream, expiry)
+        .await
+        .unwrap();
+    assert_eq!(admitted.hard_expires_at(), Some(expiry));
+    assert_eq!(
+        store
+            .pin_table_stream(table, fence(1), stream, expiry + 1)
+            .await
+            .unwrap(),
+        admitted
+    );
+    store
+        .pin_table_reader(table, fence(1), query)
+        .await
+        .unwrap();
+    let data = ObjectKey::partition(table, id(400), 0);
+    store
+        .put(&data, vec![1], WriteCondition::Create)
+        .await
+        .unwrap();
+    drop_table(&store, store.load_table_head(table).await.unwrap()).await;
+    store.finish_table_drop(fence(1), table).await.unwrap();
+
+    let activity = ObjectKey::stream_pin_activity(table, stream);
+    assert!(matches!(
+        store.read(&activity, 1024).await,
+        Err(StorageError::NotFound)
+    ));
+    assert_eq!(
+        store
+            .sweep_retired_table_at(table, 128, expiry + 3_999)
+            .await
+            .unwrap(),
+        SweepOutcome::Pinned
+    );
+    assert_eq!(
+        store.load_reader_pin(table, stream).await.unwrap(),
+        admitted
+    );
+    assert!(matches!(
+        store.read(&activity, 1024).await,
+        Err(StorageError::NotFound)
+    ));
+    assert_eq!(
+        store
+            .sweep_retired_table_at(table, 128, expiry + 4_000)
+            .await
+            .unwrap(),
+        SweepOutcome::Pinned
+    );
+    assert!(store.stream_pin_is_sealed(table, stream).await.unwrap());
+    assert_eq!(
+        store.begin_stream_pin_read(table, stream, 1, id(302)).await,
+        Err(StorageError::NotFound)
+    );
+    assert_eq!(
+        store.load_reader_pin(table, stream).await,
+        Err(StorageError::NotFound)
+    );
+    assert_eq!(
+        store
+            .load_reader_pin(table, query)
+            .await
+            .unwrap()
+            .hard_expires_at(),
+        None
+    );
+    assert_eq!(store.read(&data, 1).await.unwrap().bytes, vec![1]);
+    store.release_reader_pin(table, query).await.unwrap();
+    assert!(matches!(
+        store
+            .sweep_retired_table_at(table, 128, expiry + 4_000)
+            .await
+            .unwrap(),
+        SweepOutcome::Deleted(_)
+    ));
+}
+
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }

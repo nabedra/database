@@ -309,6 +309,10 @@ async fn execute<B: Backend>(
                     .release
                     .take()
                     .map(|token| DeliveryLease::new(state, token, deadline));
+                let expires_at = batch.expires_at;
+                if crate::node::queue_runtime::now_ms() >= expires_at {
+                    return Err(wire::Error::expired());
+                }
                 let size = batch.bytes.len();
                 if size == 0 || size > wire::MAX_BATCH_BYTES {
                     return Err(internal().into());
@@ -317,7 +321,7 @@ async fn execute<B: Backend>(
                     wire::Format::Rows => "application/json",
                     wire::Format::Arrow => "application/vnd.apache.arrow.stream",
                 };
-                let proxy_bytes = B::PROXY_BATCH_BYTES.min(size + 1);
+                let proxy_bytes = B::PROXY_BATCH_BYTES.min(size + wire::BATCH_FRAME_PREFIX_BYTES);
                 charge.shrink_to((proxy_bytes + 2 * EGRESS_CHUNK_BYTES) as u64)?;
                 let live = delivery.as_ref().map(|delivery| delivery.live.clone());
                 let bytes = Bytes::from_owner(Egress {
@@ -334,6 +338,7 @@ async fn execute<B: Backend>(
                             return None;
                         }
                         if nabedra_rt::time::now() >= deadline
+                            || crate::node::queue_runtime::now_ms() >= expires_at
                             || live
                                 .as_ref()
                                 .is_some_and(|status| !status.load(Ordering::Acquire))

@@ -402,6 +402,38 @@ pub struct Storage<B> {
     namespace: Namespace,
     index_cache: decision_index::PageCache,
 }
+
+struct CheckedReads<'a, B, F> {
+    backend: &'a B,
+    check: F,
+}
+
+impl<B, F, Fut> ObjectStore for CheckedReads<'_, B, F>
+where
+    B: ObjectStore,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Result<(), StorageError>> + Send,
+{
+    async fn get(&self, key: &str) -> Result<Download, StorageError> {
+        (self.check)().await?;
+        self.backend.get(key).await
+    }
+
+    async fn authorize_get(&self, key: &str) -> Result<(), ObjectAccessError> {
+        (self.check)().await.map_err(ObjectAccessError::Storage)?;
+        self.backend.authorize_get(key).await
+    }
+
+    async fn put(
+        &self,
+        _key: &str,
+        _bytes: Vec<u8>,
+        _condition: WriteCondition<'_>,
+    ) -> Result<String, StorageError> {
+        Err(StorageError::Unavailable)
+    }
+}
+
 impl<B: ObjectStore> Storage<B> {
     pub fn new(backend: B, namespace: Namespace) -> Self {
         Self {
@@ -417,6 +449,21 @@ impl<B: ObjectStore> Storage<B> {
     pub fn backend(&self) -> &B {
         &self.backend
     }
+
+    pub(crate) fn checked_reads<'a, F, Fut>(&'a self, check: F) -> Storage<impl ObjectStore + 'a>
+    where
+        F: Fn() -> Fut + Send + Sync + 'a,
+        Fut: Future<Output = Result<(), StorageError>> + Send,
+    {
+        Storage::new(
+            CheckedReads {
+                backend: &self.backend,
+                check,
+            },
+            self.namespace.clone(),
+        )
+    }
+
     pub async fn read(&self, key: &ObjectKey, max_bytes: usize) -> Result<Object, StorageError> {
         ObjectKey::parse_relative(key.as_str())?;
         let mut download = self

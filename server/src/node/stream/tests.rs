@@ -11,7 +11,7 @@ use crate::{
     worker_pool::WorkerThreads,
 };
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 const MIB: u64 = 1 << 20;
 
@@ -22,6 +22,8 @@ struct Store {
     partition_denied: AtomicBool,
     partition_unavailable: AtomicBool,
     lose_close_ack: AtomicBool,
+    clock: AtomicU64,
+    next_commit_ack: std::sync::Mutex<Option<Arc<ReadGate>>>,
 }
 impl ObjectStore for Store {
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
@@ -421,6 +423,17 @@ impl Driver for GrantDriver {
         self.0.pool()
     }
 
+    fn now(&self) -> u64 {
+        let now = self
+            .0
+            .engine
+            .storage()
+            .backend()
+            .clock
+            .load(Ordering::Acquire);
+        if now == 0 { now_ms() } else { now }
+    }
+
     async fn authority(&self) -> Result<Authority, ProtocolError> {
         self.0.authority().await
     }
@@ -455,6 +468,19 @@ impl Driver for GrantDriver {
             .0
             .commit(authority, entry, previous, dependency)
             .await?;
+        let gate = self
+            .0
+            .engine
+            .storage()
+            .backend()
+            .next_commit_ack
+            .lock()
+            .unwrap()
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.add_permits(1);
+            gate.release.acquire().await.unwrap().forget();
+        }
         if closing
             && self
                 .0
@@ -468,6 +494,171 @@ impl Driver for GrantDriver {
         }
         Ok(stored)
     }
+}
+
+#[tokio::test]
+async fn st04_blocked_stream_cannot_publish_after_hard_expiry() {
+    let (engine, threads, run, table) = seeded().await;
+    let local = Local::new();
+    local.registry.set_run(run, false).unwrap();
+    let driver = GrantDriver(LocalDriver {
+        registry: local.registry.clone(),
+        changes: local.changes.clone(),
+        engine: engine.clone(),
+        run,
+    });
+    let context = managed("stream-worker-test", "synthetic-secret");
+    let ask = |request| call(driver.clone(), request, Some(context.clone()));
+    let mut body = open(run, table, 0);
+    let Reply::SnapshotOpened(snapshot) = ask(Request::OpenSnapshot(OpenSnapshot {
+        request_id: nabedra_rt::ids::uuid_v4(),
+        expected_run_id: run,
+        table_id: table,
+        query: body.query.clone(),
+        shards: 1,
+    }))
+    .await
+    .unwrap() else {
+        panic!("snapshot did not open")
+    };
+    body.snapshot_id = Some(snapshot.snapshot_id);
+    let Reply::Opened(opened) = ask(Request::Open(body.clone())).await.unwrap() else {
+        panic!("stream did not attach")
+    };
+    assert_eq!(opened.expires_at, snapshot.expires_at);
+    let Reply::Opened(reopened) = ask(Request::Open(body.clone())).await.unwrap() else {
+        panic!("stream did not reopen")
+    };
+    assert_eq!(opened, reopened);
+    let key = Key {
+        scope: Scope::from_context(Some(&context)).unwrap(),
+        id: body.request_id,
+    };
+    let record = local.registry.get(&key).unwrap();
+    let pin = record
+        .entry
+        .scan
+        .as_ref()
+        .unwrap()
+        .durable_pin()
+        .unwrap()
+        .pin_id();
+
+    let storage = engine.storage();
+    operation(&engine, "table.drop", json!({"table_id": table})).await;
+    let gate = Arc::new(ReadGate::default());
+    *storage.backend().next_partition.lock().unwrap() = Some(gate.clone());
+    let batch = ask(request(&opened, 0));
+    tokio::pin!(batch);
+    assert!(futures_util::poll!(&mut batch).is_pending());
+    gate.entered
+        .try_acquire()
+        .expect("batch did not start its shard GET")
+        .forget();
+
+    storage
+        .backend()
+        .clock
+        .store(opened.expires_at, Ordering::Release);
+    assert_eq!(
+        storage
+            .sweep_retired_table_at(table, 128, opened.expires_at + 3_999)
+            .await
+            .unwrap(),
+        SweepOutcome::Pinned
+    );
+    assert!(matches!(
+        storage
+            .sweep_retired_table_at(table, 128, opened.expires_at + 4_000)
+            .await
+            .unwrap(),
+        SweepOutcome::Deleted(_)
+    ));
+    assert!(storage.stream_pin_is_sealed(table, pin).await.unwrap());
+    assert_eq!(
+        storage
+            .begin_stream_pin_read(table, pin, 1, nabedra_rt::ids::uuid_v4())
+            .await,
+        Err(StorageError::NotFound)
+    );
+    gate.release.add_permits(1);
+    assert_eq!(
+        nabedra_rt::time::timeout(Duration::from_secs(5), &mut batch)
+            .await
+            .unwrap()
+            .unwrap_err(),
+        Error::expired()
+    );
+    assert!(local.registry.get(&key).unwrap().entry.version == record.entry.version);
+    threads.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn st04_open_reply_rechecks_deadline_after_replica_wait() {
+    let (engine, threads, run, table) = seeded().await;
+    let local = Local::new();
+    local.registry.set_run(run, false).unwrap();
+    let driver = GrantDriver(LocalDriver {
+        registry: local.registry.clone(),
+        changes: local.changes.clone(),
+        engine: engine.clone(),
+        run,
+    });
+    let context = managed("stream-worker-test", "synthetic-secret");
+    let body = OpenSnapshot {
+        request_id: nabedra_rt::ids::uuid_v4(),
+        expected_run_id: run,
+        table_id: table,
+        query: open(run, table, 0).query,
+        shards: 1,
+    };
+    let key = Key {
+        scope: Scope::from_context(Some(&context)).unwrap(),
+        id: body.request_id,
+    };
+    let gate = Arc::new(ReadGate::default());
+    let backend = engine.storage().backend();
+    *backend.next_commit_ack.lock().unwrap() = Some(gate.clone());
+    let reply = call(
+        driver.clone(),
+        Request::OpenSnapshot(body.clone()),
+        Some(context.clone()),
+    );
+    tokio::pin!(reply);
+    assert!(futures_util::poll!(&mut reply).is_pending());
+    gate.entered
+        .try_acquire()
+        .expect("open did not reach replica wait")
+        .forget();
+    let record = local.registry.get(&key).unwrap();
+    backend
+        .clock
+        .store(record.entry.hard_expires_at(), Ordering::Release);
+    gate.release.add_permits(1);
+    assert_eq!(reply.await.unwrap_err(), Error::expired());
+    let pin = record.entry.scan.as_ref().unwrap().durable_pin().unwrap();
+    reclaim_expired(&driver, record.clone()).await.unwrap();
+    // Closing on the faster clock must honor the same grace as expiry.
+    let authority = driver.authority().await.unwrap();
+    assert!(
+        !release_stream_pin(&driver, authority, &record, Some(&key))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .storage()
+            .stream_pin_is_sealed(table, pin.pin_id())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        call(driver, Request::OpenSnapshot(body), Some(context))
+            .await
+            .unwrap_err(),
+        Error::expired()
+    );
+    threads.shutdown().await.unwrap();
 }
 
 #[tokio::test]

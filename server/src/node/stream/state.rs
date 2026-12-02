@@ -1,6 +1,6 @@
 //! Live-run leases, replay checkpoints and worker-local caches.
 use super::{
-    Authority,
+    Authority, ReadFence,
     wire::{self, Error, Format, Opened, SnapshotOpened},
 };
 use crate::{
@@ -37,7 +37,6 @@ const MAX_SNAPSHOTS_PER_SCOPE: usize = 8;
 const MAX_OUTPUT_SLOTS: usize = 48;
 const MAX_SPECULATIVE_SLOTS: usize = 8;
 pub(super) const IDLE_MS: u64 = 120_000;
-pub(super) const LIFETIME_MS: u64 = 30 * 60_000;
 const RETRY_MS: u64 = 120_000;
 const DELIVERY_MS: u64 = 1_500;
 const DELIVERY_LIFETIME_MS: u64 = 30_000;
@@ -149,7 +148,7 @@ pub(super) struct Entry {
     pub kind: Kind,
 }
 impl Entry {
-    fn handle_id(&self) -> Uuid {
+    pub(super) fn handle_id(&self) -> Uuid {
         match &self.kind {
             Kind::Stream(stream) => stream.opened.stream_id,
             Kind::Snapshot(snapshot) => snapshot.handle_id,
@@ -158,10 +157,17 @@ impl Entry {
 
     pub(super) fn active_until(&self) -> u64 {
         let cutoff = match &self.kind {
-            Kind::Stream(stream) => stream.opened.expires_at.min(self.idle_at),
-            Kind::Snapshot(snapshot) => snapshot.opened.expires_at,
+            Kind::Stream(_) => self.hard_expires_at().min(self.idle_at),
+            Kind::Snapshot(_) => self.hard_expires_at(),
         };
         cutoff.min(self.closed_at.unwrap_or(u64::MAX))
+    }
+
+    pub(super) fn hard_expires_at(&self) -> u64 {
+        match &self.kind {
+            Kind::Stream(stream) => stream.opened.expires_at,
+            Kind::Snapshot(snapshot) => snapshot.opened.expires_at,
+        }
     }
 
     pub(super) fn active(&self, now: u64) -> bool {
@@ -339,6 +345,8 @@ struct State {
 struct DeliveryHold {
     idle_at: u64,
     expires_at: u64,
+    authority: Authority,
+    fence: ReadFence,
     _bytes: Bytes,
 }
 pub(super) struct Stored {
@@ -526,6 +534,8 @@ impl Registry {
         &self,
         token: Uuid,
         bytes: Bytes,
+        authority: Authority,
+        fence: ReadFence,
         now: u64,
     ) -> Result<(), ProtocolError> {
         let mut state = self.state.lock().unwrap();
@@ -536,24 +546,49 @@ impl Registry {
         {
             return Err(wire::overloaded());
         }
+        let expires_at = fence
+            .expires_at
+            .min(now.saturating_add(DELIVERY_LIFETIME_MS));
         state.deliveries.insert(
             token,
             DeliveryHold {
-                idle_at: now.saturating_add(DELIVERY_MS),
-                expires_at: now.saturating_add(DELIVERY_LIFETIME_MS),
+                idle_at: expires_at.min(now.saturating_add(DELIVERY_MS)),
+                expires_at,
+                authority,
+                fence,
                 _bytes: bytes,
             },
         );
         Ok(())
     }
 
-    pub(super) fn renew_delivery(&self, token: Uuid, now: u64) -> Result<(), ProtocolError> {
+    pub(super) fn renew_delivery(
+        &self,
+        token: Uuid,
+        authority: Authority,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
         let mut state = self.state.lock().unwrap();
-        let hold = state
-            .deliveries
+        let State {
+            deliveries,
+            entries,
+            ..
+        } = &mut *state;
+        let hold = deliveries
             .get_mut(&token)
-            .filter(|hold| hold.idle_at > now)
+            .filter(|hold| hold.idle_at > now && hold.authority == authority)
             .ok_or_else(wire::unavailable)?;
+        let dependency = hold
+            .fence
+            .dependency
+            .as_ref()
+            .ok_or_else(wire::unavailable)?;
+        if entries
+            .get(&dependency.key)
+            .is_none_or(|record| !dependency.active(&record.entry, now))
+        {
+            return Err(wire::unavailable());
+        }
         hold.idle_at = hold.expires_at.min(now.saturating_add(DELIVERY_MS));
         Ok(())
     }
@@ -745,12 +780,22 @@ impl State {
             entry.compact(now);
         }
         let previous = self.entries.get(&entry.key);
+        if let Some(expiry) = entry
+            .scan
+            .as_ref()
+            .and_then(|scan| scan.durable_pin())
+            .and_then(ReaderPin::hard_expires_at)
+            && expiry != entry.hard_expires_at()
+        {
+            return Err(wire::conflict());
+        }
         if expect.is_some_and(|expect| expect != previous.map(|record| record.entry.version)) {
             return Err(wire::conflict());
         }
         if let Some(previous) = previous {
             if entry.identity != previous.entry.identity
                 || entry.handle_id() != previous.entry.handle_id()
+                || entry.hard_expires_at() != previous.entry.hard_expires_at()
             {
                 return Err(wire::conflict());
             }

@@ -760,7 +760,8 @@ impl Api {
     }
 }
 impl crate::api::stream::Backend for Api {
-    const PROXY_BATCH_BYTES: usize = crate::node::stream::wire::MAX_BATCH_BYTES + 1;
+    const PROXY_BATCH_BYTES: usize = crate::node::stream::wire::MAX_BATCH_BYTES
+        + crate::node::stream::wire::BATCH_FRAME_PREFIX_BYTES;
 
     fn frontend(&self) -> &crate::api::stream::Frontend {
         &self.stream_frontend
@@ -799,8 +800,32 @@ impl crate::api::stream::Backend for Api {
                 error
             }
         })?;
-        crate::node::stream::remote(&self.client, &self.signer, control.root(), request, context)
-            .await
+        let root = control.root();
+        let check_authority = async {
+            use crate::node::queue_runtime::scheduler;
+            let current = self.load().await?;
+            let current = current.root();
+            let previous_owner = scheduler(root)?;
+            let current_owner = scheduler(current)?;
+            if current.cluster_id != root.cluster_id
+                || current.scheduler.scheduler_term != root.scheduler.scheduler_term
+                || current_owner.node_id != previous_owner.node_id
+                || current_owner.incarnation != previous_owner.incarnation
+                || current_owner.session != previous_owner.session
+            {
+                return Err(unavailable());
+            }
+            Ok(())
+        };
+        crate::node::stream::remote(
+            &self.client,
+            &self.signer,
+            root,
+            request,
+            context,
+            check_authority,
+        )
+        .await
     }
     async fn renew(&self, token: Uuid) -> bool {
         let Ok(_charge) = self.pool.scheduler().charge_memory(0, 32 * 1024) else {
