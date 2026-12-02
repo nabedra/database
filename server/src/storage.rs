@@ -417,7 +417,8 @@ impl<B: ObjectStore> Storage<B> {
             .get(&format!("{}{}", self.namespace.as_str(), key.0))
             .await?;
         let mut bytes = Vec::new();
-        let mut chunk = [0_u8; 8192];
+        // Keep the scratch buffer out of the future embedded in each caller.
+        let mut chunk = vec![0_u8; 8192.min(max_bytes.saturating_add(1))];
         loop {
             // Probe at most one byte beyond the remaining budget to detect excess
             // without buffering an unbounded body, including when max_bytes is zero.

@@ -6,7 +6,7 @@ use crate::{
     executor::Executor,
     node::queue_runtime::{QueueCapture, capture_request, queue_capture, release_capture},
     protocol::{ErrorCode, Outcome, ProtocolError},
-    request_queue::{QueueLimits, Receipt, RequestQueue, RequestRecord},
+    request_queue::{QueueError, QueueLimits, Receipt, RequestQueue, RequestRecord, RequestState},
     storage::{CatalogFence, ObjectStore, StorageError},
 };
 use std::{
@@ -332,7 +332,11 @@ impl LocalQueue {
                     .await
                     .map_err(|_| unavailable())?;
                 if current.is_frozen() || current.fence() != fence {
-                    return Err(unavailable());
+                    return Err(ProtocolError::new(
+                        ErrorCode::OutcomeUnknown,
+                        "request run was fenced before result settlement",
+                        Outcome::Unknown,
+                    ));
                 }
             }
             Ok(encoded)
@@ -502,9 +506,22 @@ impl LocalQueue {
         let result = if loaded.fence() == current {
             result
         } else {
-            // A stale process can still resolve an exact durable decision.
-            // Its RAM queue cannot speak for either run after fencing.
-            Err(crate::request_queue::QueueError::NotFound)
+            match result {
+                // Unknown mutations stay reconciling. A terminal unknown read
+                // reports only the failure of this run's own request.
+                Ok(receipt)
+                    if receipt.state == RequestState::Failed
+                        && receipt.result.is_none()
+                        && receipt.error.as_ref().is_some_and(|error| {
+                            error.code == ErrorCode::OutcomeUnknown
+                                && error.outcome == Outcome::Unknown
+                        }) =>
+                {
+                    Ok(receipt)
+                }
+                // All other stale observations require an exact durable decision.
+                _ => Err(QueueError::NotFound),
+            }
         };
         match result {
             Ok(receipt) if receipt.state == crate::request_queue::RequestState::Reconciling => {
@@ -512,7 +529,7 @@ impl LocalQueue {
             }
             Ok(receipt) => Ok(receipt),
             Err(error)
-                if run != current.run_id || error == crate::request_queue::QueueError::NotFound =>
+                if run != current.run_id || error == QueueError::NotFound =>
             {
                 let observed = self
                     .state
@@ -1118,29 +1135,45 @@ mod tests {
     async fn q05_local_receipt_refuses_decision_for_conflicting_body() {
         let (engine, queue, fence, threads) = local_fixture("receipt-conflict/").await;
         let id = nabedra_rt::ids::uuid_v4();
-        let body = |table_id| {
+        let create = |request_id, name| {
             serde_json::to_vec(&serde_json::json!({
-                "request_id": id, "operation": "table.drop", "payload": {"table_id": table_id}
+                "request_id": request_id, "operation": "table.create",
+                "payload": {"name": name, "schema": {"id": "int64"}, "key": "id", "format": "parquet"}
             }))
             .unwrap()
         };
-        let original = body(nabedra_rt::ids::uuid_v4());
+        assert_eq!(
+            engine
+                .execute_table_request(&create(nabedra_rt::ids::uuid_v4(), "taken"), fence, None)
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+        // A rejected CREATE has a durable decision in the format-7 namespace.
+        let original = create(id, "taken");
         assert_eq!(
             engine
                 .execute_table_request(&original, fence, None)
                 .await
                 .unwrap()
                 .status,
-            404
+            409
         );
+        let decision = engine
+            .table_decision(id, Some(&original))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.response_status, 409);
+        assert_eq!(decision.request_body.as_bytes(), original);
         {
             let mut state = queue.state.lock().unwrap();
             let q = state.as_mut().unwrap();
-            let proposal = q.propose(body(nabedra_rt::ids::uuid_v4()), 0).unwrap();
+            let proposal = q.propose(create(id, "other"), 0).unwrap();
             q.acknowledge_version(id, proposal.version, queue.member)
                 .unwrap();
-            q.transition(id, crate::request_queue::RequestState::Reconciling)
-                .unwrap();
+            q.transition(id, RequestState::Reconciling).unwrap();
         }
         let receipt = queue.receipt(&engine, fence.run_id, id).await;
         assert!(matches!(receipt, Err(error) if error.code == ErrorCode::Conflict));
@@ -1301,11 +1334,6 @@ mod tests {
             let queue = LocalQueue::new(&engine, Default::default(), false).unwrap();
             let fence = queue.initialize(&engine).await.unwrap();
             let baseline = pool.scheduler().usage();
-            engine
-                .storage()
-                .backend()
-                .panic
-                .store(true, Ordering::SeqCst);
             let id = nabedra_rt::ids::uuid_v4();
             let body = serde_json::to_vec(
                 &serde_json::json!({"request_id":id,"operation":"table.list","payload":{}}),
@@ -1313,6 +1341,13 @@ mod tests {
             .unwrap();
             let record = queue.submit(engine.clone(), body).await.unwrap();
             assert!(record.accepted);
+            // On this current-thread test the actor first polls after submission
+            // yields. Arm the fault after the admission reads have completed.
+            engine
+                .storage()
+                .backend()
+                .panic
+                .store(true, Ordering::SeqCst);
             queue.executor().drain().await;
             assert!(queue.active.lock().unwrap().is_empty());
             let receipt = queue.receipt(&engine, fence.run_id, id).await.unwrap();

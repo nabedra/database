@@ -626,7 +626,14 @@ async fn st02_oversize_or_dropped_tail_returns_charges_and_preserves_cursor() {
 
 #[tokio::test]
 async fn st01_st02_u01_local_serve_streams_over_one_connection() {
-    use crate::{engine::Engine, executor::Executor, partition_size::PartitionSize, runtime};
+    use crate::{
+        engine::Engine,
+        executor::Executor,
+        partition_size::PartitionSize,
+        protocol::{BatchPayload, CreatePayload, Operation},
+        runtime,
+        storage::CatalogFence,
+    };
     use axum::http::{HeaderMap, Method, Request, StatusCode};
     use http_body_util::{BodyExt, Full};
     use hyper::client::conn::http1;
@@ -665,33 +672,36 @@ async fn st01_st02_u01_local_serve_streams_over_one_connection() {
     }
 
     timeout(Duration::from_secs(15), async {
-        let (fixture, workers) = ScanFixture::new();
-        let table = table();
-        let input: Vec<_> = (0..5).rev().map(|i| row(i, format!("id-{i}"))).collect();
-        let catalog = fixture.legacy(&table, &input).await;
-        // A format 6 root (the only format) over the legacy-layout table,
-        // fenced by an earlier run, so serve starts with --cold-start.
-        let mut root = crate::storage::ClusterCatalog::empty(
-            crate::storage::CatalogFence {
-                run_id: uuid::Uuid::from_u128(0xf3),
-                scheduler_term: 1,
-            },
-            None,
-        )
-        .unwrap();
-        root.revision = catalog.revision;
-        root.commit_id = catalog.commit_id;
-        root.tables = catalog.tables.clone();
-        fixture
-            .storage
-            .put(
-                &ObjectKey::catalog(),
-                root.encode().unwrap(),
-                WriteCondition::Create,
-            )
+        let storage = Storage::new(Fake::default(), Namespace::new("stream/").unwrap());
+        let (pool, workers) =
+            WorkerPool::start(NonZeroUsize::new(2).unwrap(), Handle::current()).unwrap();
+        let engine = Engine::new(storage, pool, PartitionSize::default());
+        let old_fence = CatalogFence {
+            run_id: uuid::Uuid::from_u128(0xf3),
+            scheduler_term: 1,
+        };
+        engine
+            .initialize_standalone_namespace(old_fence, false)
             .await
             .unwrap();
-        let engine = Engine::new(fixture.storage, fixture.pool, PartitionSize::default());
+        let schema = table();
+        let table = engine
+            .create(CreatePayload {
+                name: schema.name,
+                schema: schema.schema,
+                key: schema.key,
+                format: schema.format,
+                nullable_columns: schema.nullable_columns,
+            })
+            .await
+            .unwrap();
+        engine
+            .execute(Operation::InsertMany(BatchPayload {
+                table_id: table.id,
+                rows: (0..5).rev().map(|i| row(i, format!("id-{i}"))).collect(),
+            }))
+            .await
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
@@ -717,6 +727,7 @@ async fn st01_st02_u01_local_serve_streams_over_one_connection() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["cache-control"], "no-store");
         let caps: serde_json::Value = serde_json::from_slice(&caps).unwrap();
+        assert_ne!(caps["run_id"], old_fence.run_id.to_string());
         let (status, _, opened) = call(&mut conn, Method::POST, "/v1/streams", Some(json!({
             "request_id": nabedra_rt::ids::uuid_v4(), "expected_run_id": caps["run_id"], "table_id": table.id,
             "query": {"select":["id"],"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null},

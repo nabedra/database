@@ -2718,7 +2718,10 @@ impl Worker {
                         // reached publication before its error was delivered.
                         let mutation = crate::protocol::parse_request(&record.body)
                             .map_or(true, |request| request.operation.is_mutation());
-                        if let Err(mut error) = owner.run_queued(root.clone(), record).await {
+                        // Keep dispatch state out of the pump's retry task.
+                        if let Err(mut error) =
+                            Box::pin(owner.run_queued(root.clone(), record)).await
+                        {
                             error = reconcile_attempt_error(mutation, error);
                             let attempts = {
                                 let mut retry = owner.queue.retries.lock().unwrap();
@@ -3052,8 +3055,7 @@ pub(super) async fn handler(
         let reply = match command {
             Ok(command) => {
                 submit_started = matches!(command, Command::Submit { .. });
-                worker
-                    .queue_command(&root, sender, command)
+                Box::pin(worker.queue_command(&root, sender, command))
                     .await
                     .unwrap_or_else(|error| Reply::Error { error })
             }

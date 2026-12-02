@@ -345,7 +345,9 @@ impl Worker {
                 let id = operation.request_id;
                 let mut stream = work.owners.stream;
                 stream.ready().await.map_err(|_| unavailable())?;
-                let result = super::coordinator::execute(
+                // Keep the coordinator's state out of dispatch and the
+                // queue attempt that awaits it.
+                let result = Box::pin(super::coordinator::execute(
                     &self,
                     key,
                     data,
@@ -355,7 +357,7 @@ impl Worker {
                     *operation,
                     payload.bytes,
                     &mut stream,
-                )
+                ))
                 .await;
                 let encoded = match result {
                     Ok(v) => v,
