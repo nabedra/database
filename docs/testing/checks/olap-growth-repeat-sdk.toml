@@ -1,0 +1,11 @@
+id = "olap-growth-repeat-sdk"
+module = "olap"
+kinds = ["D", "H", "U"]
+guarantees = ["OLAP-G05", "OLAP-G06", "ORM-G02"]
+scenarios = ["T06", "U01", "U02"]
+tiers = ["T1"]
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "sdk"]
+cwd = "."
+timeout_s = 1800
+needs = ["node", "python-orm"]
+result_parser = "exit-code"

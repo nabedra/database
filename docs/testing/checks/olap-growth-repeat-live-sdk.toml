@@ -1,0 +1,11 @@
+id = "olap-growth-repeat-live-sdk"
+module = "olap"
+kinds = ["R"]
+guarantees = ["ORM-G02"]
+scenarios = ["O01", "T06"]
+tiers = ["T1"]
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "live-sdk"]
+cwd = "."
+timeout_s = 3600
+needs = ["node", "python-orm"]
+result_parser = "exit-code"

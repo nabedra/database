@@ -1,0 +1,11 @@
+id = "olap-growth-repeat-crates"
+module = "olap"
+kinds = ["U"]
+guarantees = ["OLAP-G06", "OLAP-G07", "SCHED-G01"]
+scenarios = ["U01", "M03"]
+tiers = ["T1"]
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "crates"]
+cwd = "."
+timeout_s = 1800
+needs = []
+result_parser = "exit-code"

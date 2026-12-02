@@ -1,0 +1,11 @@
+id = "olap-growth-repeat-integration"
+module = "olap"
+kinds = ["D", "H", "U"]
+guarantees = ["OLAP-G04", "OLAP-G05", "OLAP-G06", "OLAP-G07"]
+scenarios = ["R04", "T05", "T06", "U01"]
+tiers = ["T1"]
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "integration"]
+cwd = "."
+timeout_s = 3600
+needs = []
+result_parser = "exit-code"

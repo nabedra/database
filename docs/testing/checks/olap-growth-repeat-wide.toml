@@ -1,0 +1,14 @@
+id = "olap-growth-repeat-wide"
+module = "olap"
+kinds = ["D", "U"]
+guarantees = ["OLAP-G06", "OLAP-G07"]
+scenarios = ["M01", "U01"]
+tiers = ["T1"]
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "wide"]
+cwd = "."
+timeout_s = 7200
+needs = []
+result_parser = "exit-code"
+
+[env]
+CARGO_PROFILE_TEST_OPT_LEVEL = "2"
