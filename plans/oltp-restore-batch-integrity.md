@@ -53,4 +53,17 @@ The T1 [configuration](../specs/vector/restore/RestoreReplay.cfg) exhaustively c
 
 The reviewer checked the immutable plan draft and the OLTP-G11 and VEC-G10 register rows. The model covers both orders of conflicting in-cut images and both orders of byte-equivalent JSON and binary images alongside a sibling. It also checks the row, vectors, and derived embedding state together. Refusal leaves the entire target snapshot intact, including a sibling and previously installed rows. Its interleavings allow a valid install, a refused competing batch, and a retry of the original valid batch. The cases include absent and explicit empty search, split-only records, malformed ordering and column labels, and the unchanged cutoff rules.
 
-The draft T1 check was dispatched on `5859131e`. Attested checks on the reviewed model and user approval are pending.
+### Attested T1 results
+
+Both exhaustive checks passed on `25861ab9f5d1114109472e18c052033e0ddcfdfa` with no states left on queue. The repository's GitHub Actions workflow signed both evidence records, and `gh attestation verify` confirmed the tested source digest. [Run 46896997541](https://github.com/nabedra/database/actions/runs/46896997541)
+
+| Check | Distinct states | Depth | Actions covered | Minimum action count | Mutants caught |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `vector-restore-replay` | 1,170,025 | 13 | 7 | 258,753 | 9/9 |
+| `vector-blobs` | 2,776,848 | 30 | 17 | 117,222 | 9/9 |
+
+### Focused implementation checks
+
+The offline restore regression returned success and changed the target on pre-fix production code. On the fixed source at `b5c8db279dc5d957a5101f50a63d17097acff3c2`, the regression passed. The focused storage run passed all 28 search copy and restore tests and six archive history tests. The two offline restore tests passed 50 repetitions each.
+
+The regression exercised vector bytes, blob versions, and source versions with a sibling in both input orders, and checked the complete target snapshot after refusal. It also checked exact replays of installed rows, JSON and binary vector equivalence, absent and empty search, split-only records, malformed ordering and column labels, and the inclusive cut with future JSON and vector conflicts.
