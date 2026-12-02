@@ -127,6 +127,41 @@ async fn vs16_image_page_owns_every_reserved_record_slot() {
 }
 
 #[tokio::test]
+async fn vs16_image_page_owns_schema_and_cursor_in_addition_to_record_slots() {
+    let s = S::plain(Some(&FaultFs::new())).await;
+    let page = |after, search| ImagePage::Images {
+        group: s.f.group.clone(),
+        read_ts: ts(10),
+        images: Page::new(Vec::with_capacity(3)).unwrap(),
+        after,
+        exhausted: true,
+        search,
+    };
+    let bytes = |page| {
+        OwnedCommand::new_owned(page, s.f.shared(), ByteClass::Data)
+            .unwrap()
+            .decode_owner()
+            .unwrap()
+            .bytes()
+    };
+    let empty = bytes(page(None, None));
+    let cursor = MvccKey::Row {
+        table_id: s.f.table,
+        primary_key: Key::Utf8("z".repeat(512)),
+    };
+    let cursor_bytes = cursor.heap_bytes();
+    let schema = Box::new(SplitSearch {
+        schema: search_schema(),
+        closed_floor: None,
+    });
+    let schema_bytes = schema.heap_bytes();
+    assert_eq!(
+        bytes(page(Some(cursor), Some(schema))),
+        empty + cursor_bytes + schema_bytes
+    );
+}
+
+#[tokio::test]
 async fn vs16_image_pages_require_charged_rows_and_vectors() {
     let s = S::plain(Some(&FaultFs::new())).await;
     for (row_charged, vector_charged) in
