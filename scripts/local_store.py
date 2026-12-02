@@ -38,7 +38,9 @@ MAX_KEY = 4096
 MAX_MAINTENANCE_BODY = 64 * 1024
 MAX_LIST_PAGE = 1000
 WORKERS = 4
-QUEUE_SIZE = 8
+# Shard reads arrive in windows of 16 alongside control and receipt traffic.
+# Pending sockets have a deadline and only active workers read object bodies.
+QUEUE_SIZE = 64
 REQUEST_SECONDS = 15
 ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
 COMPONENT = re.compile(r'[A-Za-z0-9_.~-]+')
