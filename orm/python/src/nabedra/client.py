@@ -449,15 +449,20 @@ class RequestReceipt:
             raise ValidationError('Receipt wait durations must be positive and finite')
         deadline = time.monotonic() + timeout
         receipt = self
+        interval = poll_interval
         while not receipt.terminal:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TransportError('Receipt wait timed out; work remains queued', request_id=self.request_id)
-            time.sleep(min(poll_interval, remaining))
+            time.sleep(min(interval, remaining))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TransportError('Receipt wait timed out; work remains queued', request_id=self.request_id)
-            receipt = self._transport.receipt(self.run_id, self.request_id, timeout=remaining)
+            try:
+                receipt = self._transport.receipt(self.run_id, self.request_id, timeout=remaining)
+                interval = poll_interval
+            except _RETRYABLE_READ_ERRORS:
+                interval = max(poll_interval, min(_RETRY_CAP, max(_RETRY_BASE, 2 * interval)))
         return receipt
 
 

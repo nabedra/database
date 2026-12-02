@@ -30,21 +30,32 @@ fn partition_size_cli_rejects_invalid_values_and_shows_alias() {
             "64",
             "0 B",
             "1.0 MB",
-            "65 MiB",
-            "67108865B",
+            "81 MiB",
+            "83886081B",
             "1 GB",
             "1 B garbage",
         ] {
             let error = Cli::try_parse_from(["nabedra-db", "serve", flag, value]).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ValueValidation, "{flag} {value}");
-            assert!(error.to_string().contains("67108864 B (64 MiB)"));
+            assert!(
+                error.to_string().contains("83886080 B (80 MiB)"),
+                "{flag} {value}: {error}"
+            );
         }
+        let Command::Serve(options) = Cli::try_parse_from(["nabedra-db", "serve", flag, "80 MiB"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected serve")
+        };
+        assert_eq!(options.partition_size.bytes(), 83_886_080);
     }
     let help = Cli::try_parse_from(["nabedra-db", "serve", "--help"])
         .unwrap_err()
         .to_string();
     assert!(help.contains("--partition-size"));
     assert!(help.contains("--partition_size"));
+    assert!(help.contains("at most 80 MiB"));
 }
 
 #[test]
@@ -72,10 +83,7 @@ fn documented_commands_parse_into_existing_options() {
         assert_eq!(options.port, defaults.port);
         assert_eq!(options.workers, defaults.workers);
         assert_eq!(options.queue_size, defaults.queue_size);
-        assert_eq!(
-            options.partition_size.bytes(),
-            nabedra_database_server::partition_size::MAX_PARTITION_BYTES
-        );
+        assert_eq!(options.partition_size, defaults.partition_size);
         assert_eq!(options.tls_cert, defaults.tls_cert);
         assert_eq!(options.tls_key, defaults.tls_key);
     }

@@ -4,6 +4,7 @@ import { tableFromDescriptor, type Table } from "./table.js"
 import {
   floatToken,
   isJsonObject,
+  retryableRead,
   Transport,
   validDuration,
   type JsonObject,
@@ -119,14 +120,21 @@ export class RequestReceipt {
       requestId: this.requestId,
     })
     let receipt: RequestReceipt = this
+    let interval = pollInterval
     while (!receipt.terminal) {
       const remaining = deadline - performance.now() / 1000
       if (remaining <= 0) throw expired()
-      const waitMs = Math.min(2_147_483_647, Math.ceil(Math.min(pollInterval, remaining) * 1000))
+      const waitMs = Math.min(2_147_483_647, Math.ceil(Math.min(interval, remaining) * 1000))
       await delay(waitMs)
       const budget = deadline - performance.now() / 1000
       if (budget <= 0) throw expired()
-      receipt = await this.#observe(budget)
+      try {
+        receipt = await this.#observe(budget)
+        interval = pollInterval
+      } catch (error) {
+        if (!retryableRead(error)) throw error
+        interval = Math.max(pollInterval, Math.min(2, Math.max(0.1, interval * 2)))
+      }
     }
     return receipt
   }

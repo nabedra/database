@@ -44,10 +44,7 @@ fn defaults_and_explicit_options_use_storage_namespace() {
     assert_eq!(config.bucket(), "test-bucket");
     assert_eq!(config.token(), "private-bearer-value");
     assert_eq!(config.admission_limit(), 68);
-    assert_eq!(
-        config.options().partition_size.bytes(),
-        nabedra_database_server::partition_size::MAX_PARTITION_BYTES
-    );
+    assert_eq!(config.options().partition_size.bytes(), 67_108_864);
 
     let options = ServeOptions {
         host: "::1".parse().unwrap(),

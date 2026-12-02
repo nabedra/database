@@ -191,14 +191,41 @@ fn oversized_metadata_and_string_page_fail_before_arrow_allocation() {
     };
     let t = table();
     let original = encode(&t, &[row(1)]).unwrap();
-    let mut page = original.clone();
-    let pos = page
+    let mut corrupt = original.clone();
+    let pos = corrupt
         .windows("雪🌍".len())
         .position(|b| b == "雪🌍".as_bytes())
         .unwrap();
-    page[pos - 4..pos].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(&corrupt[pos - 4..pos], &("雪🌍".len() as u32).to_le_bytes());
+    corrupt[pos - 4..pos].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(
-        decode(&t, page.into(), None).unwrap_err().code,
+        decode(&t, corrupt.into(), None).unwrap_err().code,
+        ErrorCode::StorageUnavailable
+    );
+
+    let mut string_table = table();
+    string_table.key = "s".into();
+    string_table.schema = [("s".into(), ColumnType::Utf8)].into();
+    let field = arrow_schema::Field::new("s", arrow_schema::DataType::Utf8, false);
+    let valid_page = |len| {
+        stored_fixture(
+            vec![field.clone()],
+            vec![std::sync::Arc::new(arrow_array::StringArray::from(vec![
+                "x".repeat(len),
+            ]))],
+        )
+    };
+    assert_eq!(
+        decode(&string_table, valid_page(1), Some(1)).unwrap().len(),
+        1
+    );
+    // The string fits on disk, but its decoded allocation charge exceeds the budget.
+    let oversized_page = valid_page(MAX_DECODED_PARTITION_BYTES / 8);
+    assert!(oversized_page.len() < MAX_PARTITION_BYTES);
+    assert_eq!(
+        decode(&string_table, oversized_page, Some(1))
+            .unwrap_err()
+            .code,
         ErrorCode::LimitExceeded
     );
     let reader = SerializedFileReader::new(bytes::Bytes::from(original.clone())).unwrap();
@@ -281,7 +308,7 @@ fn partition_splits_preserve_typed_order_ranges_and_payload() {
         }
         let mut rows = vec![row(12), row(-9), row(2), row(-1), row(0), row(99)];
         for (r, s) in rows.iter_mut().zip(["雪", "é", "a", "🌍", "z", "Ω"]) {
-            r.insert("s".into(), Scalar::Utf8(s.repeat(100)));
+            r.insert("s".into(), Scalar::Utf8(s.repeat(256)));
         }
         let mut expected = rows.clone();
         expected.sort_by(|a, b| match (&a[&t.key], &b[&t.key]) {
@@ -300,7 +327,9 @@ fn partition_splits_preserve_typed_order_ranges_and_payload() {
                 upper: Some(Key::Int64(1000)),
             }
         };
-        let target = "1800 B".parse().unwrap();
+        let target: nabedra_database_server::partition_size::PartitionSize =
+            "1800 B".parse().unwrap();
+        assert!(encode(&t, &expected).unwrap().len() > target.bytes());
         let files = encode_partition_range(&t, rows.clone(), range.clone(), target).unwrap();
         assert!(files.len() > 1);
         assert_eq!(files.first().unwrap().range.lower, range.lower);
@@ -311,7 +340,7 @@ fn partition_splits_preserve_typed_order_ranges_and_payload() {
         );
         let mut decoded = Vec::new();
         for (i, file) in files.iter().enumerate() {
-            assert!(file.bytes.len() <= 1800 || file.row_count == 1);
+            assert!(file.bytes.len() <= target.bytes() || file.row_count == 1);
             assert!(file.bytes.len() <= MAX_PARTITION_BYTES);
             let batch = decode(&t, file.bytes.clone().into(), Some(file.row_count)).unwrap();
             for r in &batch {

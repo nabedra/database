@@ -78,6 +78,11 @@ def port():
         return listener.getsockname()[1]
 
 
+class ShardProbeDoor(FrontDoor):
+    # A worker's scan window, heartbeat and receipt polls share this TCP listener.
+    request_queue_size = 128
+
+
 class ShardReplyProbe(socketserver.BaseRequestHandler):
     """Forward real worker traffic and observe the first framed job reply."""
 
@@ -195,7 +200,7 @@ class LocalCluster:
         self.namespace = self.storage["options"]["namespace"]
         if self.sharded:
             for index in range(self.count):
-                door = FrontDoor()
+                door = ShardProbeDoor()
                 door.RequestHandlerClass = ShardReplyProbe
                 door.probe = None
                 self.worker_doors.append(door)

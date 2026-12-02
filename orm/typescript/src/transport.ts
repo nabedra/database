@@ -105,7 +105,7 @@ const retryBaseSeconds = 0.1
 const retryCapSeconds = 2
 
 /** Transient read failures that a fresh attempt can fix. Reads change nothing. */
-function retryableRead(error: unknown): boolean {
+export function retryableRead(error: unknown): boolean {
   return error instanceof TransportError || error instanceof OverloadedError || error instanceof StorageError
 }
 

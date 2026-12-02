@@ -32,6 +32,10 @@ class ReceiptsTests(unittest.TestCase):
                 if self.headers['Authorization'] != 'Bearer scope-token':
                     return self.respond(401, {'request_id': identity, 'error': {
                         'code': 'unauthorized', 'message': 'unauthorized', 'outcome': 'not_applied'}})
+                if cls.unavailable_polls:
+                    cls.unavailable_polls -= 1
+                    return self.respond(503, {'request_id': identity, 'error': {
+                        'code': 'storage_unavailable', 'message': 'busy', 'outcome': 'not_applied'}})
                 if cls.receipt_gate is not None:
                     cls.receipt_gate.wait(2)
                 if identity not in cls.requests or cls.expired:
@@ -73,6 +77,7 @@ class ReceiptsTests(unittest.TestCase):
         type(self).expired = False
         type(self).malformed_acceptance = False
         type(self).receipt_gate = None
+        type(self).unavailable_polls = 0
 
     def test_q04_reconnect_uses_receipt_without_resubmission(self):
         receipt = Database(self.url, 'scope-token').submit('table.list', {})
@@ -112,6 +117,15 @@ class ReceiptsTests(unittest.TestCase):
         self.assertEqual(terminal.result, [])
         self.assertEqual(terminal.request_id, receipt.request_id)
         self.assertEqual(len(self.seen), 2)
+
+    def test_wait_retries_only_the_receipt_after_temporary_unavailability(self):
+        receipt = Database(self.url, 'scope-token').submit('table.list', {})
+        type(self).unavailable_polls = 1
+        type(self).state, type(self).result = 'succeeded', []
+        self.assertEqual(receipt.wait(timeout=2, poll_interval=0.001).result, [])
+        self.assertEqual(len(self.seen), 3)
+        self.assertEqual(self.seen[1], self.seen[2])
+        self.assertIsNone(self.seen[1][2])
 
     def test_reject_result_in_nonterminal_state(self):
         receipt = Database(self.url, 'scope-token').submit('table.list', {})

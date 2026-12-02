@@ -1,10 +1,12 @@
 # Sharded OLAP tables for the ECS demo
 
-Status: proposed protocol under review. Base bc7d76ca.
+Status: design reviewed and model checked. Runtime acceptance in progress. Base bc7d76ca.
 
 ## Public behavior
 
 Existing insert, point lookup, streams and aggregates continue through both SDKs. A table can grow across any number of bounded shards. Keep request, batch, worker and individual result limits. Use checked counts at the wire boundary. A count of all source rows consumes constant reducer space. Fold partial aggregates as workers finish when the aggregate's numeric semantics permit it. Preserve deterministic merge order where required with a bounded scheduling window.
+
+A receipt wait observes an already accepted operation. If a poll encounters transient storage, transport or overload errors, both SDKs poll the same run and request ID with bounded backoff until the original wait deadline. A terminal receipt ends the wait. R04 covers the two-worker case.
 
 Add nullable non-key columns through add_column(name, type), drop non-key columns through drop_column(name). Create descriptors carry column nullability. Map explicit None/null to storage null for nullable columns and synthesize null for an absent physical column in an older shard. Validate missing required values before publication. COUNT(*) counts rows, COUNT(column) counts valid values, SUM/MIN/MAX of no valid values is null. Comparisons involving null return unknown and filters retain only true. Provide null predicates. Column identity survives schema versions and is never reused. Bind queued operations to schema identity, including drop and re-add.
 

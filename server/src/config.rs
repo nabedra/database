@@ -36,7 +36,7 @@ pub struct ServeOptions {
     /// Worker count. Config requires at least one worker.
     #[arg(long, default_value_t = ServeOptions::default().workers)]
     pub workers: usize,
-    /// Maximum partition size, with unit B, KB, MB, KiB or MiB (at most 64 MiB).
+    /// Target encoded partition size, with unit B, KB, MB, KiB or MiB (at most 80 MiB).
     #[arg(long, visible_alias = "partition_size", default_value_t = PartitionSize::default())]
     pub partition_size: PartitionSize,
     /// Maximum queued requests, including zero.
