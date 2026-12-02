@@ -149,7 +149,8 @@ impl CreateIntent {
         let Operation::Create(payload) = request.operation else {
             return Err(StorageError::InvalidCatalog);
         };
-        if decision.response_status != 200
+        if decision.version != Decision::TABLE_FORMAT
+            || decision.response_status != 200
             || decision.id.is_nil()
             || decision.base_revision != 0
             || decision.parent.is_some()
@@ -303,7 +304,7 @@ impl<B: ObjectStore> Storage<B> {
             HistoryLookup::IdentityConflict => return Err(StorageError::Conflict),
             HistoryLookup::Found(decision) => decision,
         };
-        if decision.base_revision == 0 {
+        if decision.parent.is_none() {
             self.prove_create_publication(&head, binding, &decision, budget, &mut reads, true)
                 .await?;
         } else if decision.response_status == 200 && head.state() == TableHeadState::Retired {
@@ -379,7 +380,8 @@ impl<B: ObjectStore> Storage<B> {
             .await?;
         let drop = Decision::decode(&stored.bytes)?;
         let request = parse_request(drop.request_body.as_bytes()).map_err(|_| invalid)?;
-        if drop.id != drop_id
+        if drop.version != Decision::TABLE_FORMAT
+            || drop.id != drop_id
             || drop.response_status != 200
             || drop.parent.is_none()
             || drop.base_revision < decision.revision
@@ -498,11 +500,24 @@ impl<B: ObjectStore> Storage<B> {
         &self,
         expected: CatalogFence,
     ) -> Result<LoadedTableNamespace, StorageError> {
+        self.recover_table_namespace_checked(expected, |_| {}, || async { Ok(()) })
+            .await
+    }
+
+    /// The supervised controller renews its lease during the walk, then holds
+    /// its control-publication guard across the exact namespace thaw CAS.
+    pub(crate) async fn recover_table_namespace_checked<A>(
+        &self,
+        expected: CatalogFence,
+        mut progress: impl FnMut(Option<&str>),
+        authorize_thaw: impl AsyncFnOnce() -> Result<A, StorageError>,
+    ) -> Result<LoadedTableNamespace, StorageError> {
         let base = self.load_table_namespace().await?;
         if base.fence() == expected && !base.is_frozen() {
             return Ok(base);
         }
         base.check(expected, true)?;
+        progress(None);
         let mut root = base.root.clone();
         let mut after = None;
         loop {
@@ -513,7 +528,10 @@ impl<B: ObjectStore> Storage<B> {
                 let loaded = self.adopt_table_head(&base, &name, binding).await?;
                 let replacement = match loaded.state() {
                     TableHeadState::Retired => None,
-                    TableHeadState::Live if binding.visible => continue,
+                    TableHeadState::Live if binding.visible => {
+                        progress(Some(&name));
+                        continue;
+                    }
                     TableHeadState::Live => Some(NamespaceBinding {
                         visible: true,
                         ..binding
@@ -522,12 +540,14 @@ impl<B: ObjectStore> Storage<B> {
                 root.names = self
                     .edit_namespace_index(root.names.as_ref(), root.generation, &name, replacement)
                     .await?;
+                progress(Some(&name));
             }
             let Some(next) = page.next else { break };
             after = Some(next);
         }
         root.frozen = false;
         root.advance();
+        let _authority = authorize_thaw().await?;
         self.replace_table_namespace(root, &base.etag).await
     }
 
@@ -793,7 +813,7 @@ impl<B: ObjectStore> Storage<B> {
                         return Err(StorageError::Conflict);
                     }
                     let mut head = base.head;
-                    head.advance()?;
+                    head.advance();
                     head.epoch = ns.root.epoch;
                     head.fence = ns.fence();
                     match self
@@ -851,10 +871,11 @@ impl<B: ObjectStore> Storage<B> {
             )
             .await?;
         let head = TableHead {
-            format_version: CONTROL_FORMAT,
+            format_version: TABLE_HEAD_FORMAT,
             epoch: ns.root.epoch,
             fence: ns.fence(),
             revision: decision.revision,
+            publication_nonce: nabedra_rt::ids::uuid_v4(),
             state: TableHeadState::Live,
             snapshot: intent.snapshot,
             decision_head: decision.id,

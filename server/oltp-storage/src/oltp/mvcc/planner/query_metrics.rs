@@ -174,9 +174,9 @@ impl<'a> QueryShape<'a> {
     fn new(query: &'a Query, primary: &str, count: bool) -> Self {
         let mut digest = Sha256::new();
         digest.update(b"nabedra/query-shape/v1\0");
-        digest.update([match query.limit {
+        digest.update([match &query.limit {
             None => 0,
-            Some(0) => 1,
+            Some(limit) if limit.is_zero() => 1,
             Some(_) => 2,
         }]);
         if !count {

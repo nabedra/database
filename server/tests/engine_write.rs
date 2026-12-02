@@ -224,7 +224,7 @@ async fn sharded_capacity_exceeds_the_old_table_limits() {
     );
 
     let last = row_count as i64 - 1;
-    query.query.limit = Some(2);
+    query.query.limit = Some(2_u64.into());
     query.query.order_by = Some(OrderBy {
         column: "id".into(),
         desc: true,
@@ -1124,7 +1124,7 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
         engine.count(query.clone()).await.unwrap().as_u64(),
         Some(40_000)
     );
-    query.query.limit = Some(2);
+    query.query.limit = Some(2_u64.into());
     assert_eq!(
         engine.collect(query.clone()).await.unwrap(),
         vec![Row::from([("extra".into(), Scalar::Null)]); 2]

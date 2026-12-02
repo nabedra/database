@@ -74,6 +74,9 @@ pub(super) fn check_list_prefix(
     {
         return Ok(());
     }
+    if versions && relative.starts_with(NAMESPACE_PINS_PREFIX) {
+        return ObjectKey::parse_relative(relative).map(drop);
+    }
     check_data_prefix(relative)
 }
 

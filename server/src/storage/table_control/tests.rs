@@ -173,11 +173,11 @@ fn decision(
     let request_id = id(request);
     let base_revision = base.map_or(0, LoadedTableHead::revision);
     Decision {
-        version: 1,
+        version: Decision::TABLE_FORMAT,
         id: id(commit),
         parent: base.and_then(LoadedTableHead::decision_head),
         base_revision,
-        revision: base_revision + 1,
+        revision: base_revision.saturating_add(1),
         request_id,
         request_body: json!({"request_id": request_id, "operation": operation, "payload": payload})
             .to_string(),
@@ -1334,7 +1334,7 @@ fn captured_page(root: &LoadedTableNamespace) -> ObjectKey {
 }
 
 #[tokio::test]
-async fn membership_pins_capture_old_generations_until_fixed_expiry() {
+async fn membership_pins_capture_old_generations_after_renewal_and_lost_cas_reply() {
     let backend = SimObjectStore::new();
     let store = storage(backend.clone());
     store
@@ -1349,10 +1349,17 @@ async fn membership_pins_capture_old_generations_until_fixed_expiry() {
             .await
             .unwrap();
     }
+    let fourth = id(103);
+    reserve(&store, fence(1), fourth, "d", 1_003).await;
+    store
+        .finish_table_create(fence(1), fourth, "d")
+        .await
+        .unwrap();
     let old = store.load_table_namespace().await.unwrap();
     let old_page = captured_page(&old);
+    let start = crate::node::queue_runtime::now_ms();
     let first = store
-        .namespace_membership_page(&old, None, 1)
+        .namespace_membership_page_with_clock(&old, None, 1, &|| start)
         .await
         .unwrap();
     assert_eq!(first.entries, vec![("a".to_owned(), id(100))]);
@@ -1370,17 +1377,36 @@ async fn membership_pins_capture_old_generations_until_fixed_expiry() {
         .await
         .unwrap();
     let live = restarted.recover_table_namespace(fence(2)).await.unwrap();
-    let now = crate::node::queue_runtime::now_ms();
-    sweep_namespace(&restarted, fence(2), now).await;
 
+    let minute = 60 * 1000;
+    let renewed = start + 14 * minute;
+    backend.inject(Rule::put(
+        "table-control/namespace-pins/",
+        Fault::LostResponse,
+    ));
+    let second = restarted
+        .namespace_membership_page_with_clock(&live, first.next, 1, &|| renewed)
+        .await
+        .unwrap();
+    assert_eq!(second.entries, vec![("b".into(), id(101))]);
+    assert!(second.next.is_some());
+
+    let later = start + 16 * minute;
+    sweep_namespace(&restarted, fence(2), later).await;
     assert!(backend.object(&key(old_page.clone())).is_some());
+    assert_eq!(
+        restarted
+            .namespace_membership_page_with_clock(&live, first.next, 1, &|| later)
+            .await,
+        Err(StorageError::NotFound)
+    );
     let tail = restarted
-        .namespace_membership_page(&live, first.next, 2)
+        .namespace_membership_page_with_clock(&live, second.next, 2, &|| later)
         .await
         .unwrap();
     assert_eq!(
         tail.entries,
-        vec![("b".into(), id(101)), ("c".into(), id(102))]
+        vec![("c".into(), id(102)), ("d".into(), id(103))]
     );
     assert!(tail.next.is_none());
     assert_eq!(
@@ -1388,11 +1414,11 @@ async fn membership_pins_capture_old_generations_until_fixed_expiry() {
         Some(id(110))
     );
 
-    sweep_namespace(&restarted, fence(2), now + 16 * 60 * 1_000).await;
+    sweep_namespace(&restarted, fence(2), start + 30 * minute).await;
     assert!(backend.object(&key(old_page)).is_none());
     assert_eq!(
         restarted
-            .namespace_membership_page(&live, first.next, 2)
+            .namespace_membership_page_with_clock(&live, second.next, 2, &|| start + 30 * minute)
             .await,
         Err(StorageError::NotFound)
     );
@@ -1535,4 +1561,244 @@ async fn maintenance_seals_a_staged_writer_and_resweeps_delayed_name_pages() {
         .finish_table_create(fence(1), id(10), "a")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn expiration_wins_against_a_delayed_membership_pin_renewal() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    for (name, table, request) in [("a", id(10), 100), ("b", id(11), 101), ("c", id(12), 102)] {
+        reserve(&store, fence(1), table, name, request).await;
+        store
+            .finish_table_create(fence(1), table, name)
+            .await
+            .unwrap();
+    }
+    let old = store.load_table_namespace().await.unwrap();
+    let old_page = captured_page(&old);
+    let now = crate::node::queue_runtime::now_ms();
+    let first = store
+        .namespace_membership_page_with_clock(&old, None, 1, &|| now)
+        .await
+        .unwrap();
+    let continuation = first.next.unwrap();
+    drop_table(&store, store.load_table_head(id(11)).await.unwrap()).await;
+    store.finish_table_drop(fence(1), id(11)).await.unwrap();
+
+    let clock = Arc::new(AtomicU64::new(now + 14 * 60 * 1_000));
+    let task_clock = clock.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    backend.inject(Rule::put(
+        "table-control/namespace-pins/",
+        Fault::Hold(gate.clone()),
+    ));
+    let reader = storage(backend.clone());
+    let live = reader.load_table_namespace().await.unwrap();
+    let pending = tokio::spawn(async move {
+        reader
+            .namespace_membership_page_with_clock(&live, Some(continuation), 1, &|| {
+                task_clock.load(Ordering::Acquire)
+            })
+            .await
+    });
+    wait_for_namespace_fault(&backend).await;
+    let expired = now + 16 * 60 * 1_000;
+    clock.store(expired, Ordering::Release);
+    sweep_namespace(&store, fence(1), expired).await;
+    assert!(backend.object(&key(old_page)).is_none());
+    gate.add_permits(1);
+    assert_eq!(pending.await.unwrap(), Err(StorageError::NotFound));
+    let live = store.load_table_namespace().await.unwrap();
+    assert_eq!(
+        store.namespace_resolve(&live, "c").await.unwrap(),
+        Some(id(12))
+    );
+    assert_eq!(
+        store
+            .namespace_membership_page_with_clock(&live, Some(continuation), 1, &|| expired)
+            .await,
+        Err(StorageError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn saturated_head_revision_preserves_commits_replay_and_fencing() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    let create = reserve(&store, fence(1), table, "a", 100).await;
+    let head = store
+        .finish_table_create(fence(1), table, "a")
+        .await
+        .unwrap();
+    let mut near_ceiling = head.head;
+    near_ceiling.revision = u64::MAX - 1;
+    store
+        .write_table_head(&near_ceiling, WriteCondition::Match(&head.etag))
+        .await
+        .unwrap();
+
+    let base = store.load_table_head(table).await.unwrap();
+    let (first, publication) = mutation(&store, base, 501, 201).await;
+    assert!(
+        matches!(publication.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(d) if d.base_revision == u64::MAX - 1 && d.revision == u64::MAX)
+    );
+    let base = store.load_table_head(table).await.unwrap();
+    let base_decision = base.decision_head();
+    let base_nonce = base.head.publication_nonce;
+    let (stale, pre_pin) = mutation(&store, base, 502, 202).await;
+
+    let pin = id(700);
+    store.pin_table_reader(table, fence(1), pin).await.unwrap();
+    store.release_reader_pin(table, pin).await.unwrap();
+    let base = store.load_table_head(table).await.unwrap();
+    assert_eq!(base.revision(), u64::MAX);
+    assert_eq!(base.decision_head(), base_decision);
+    assert_ne!(base.head.publication_nonce, base_nonce);
+    assert_eq!(
+        pre_pin.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::NeedsRecompute
+    );
+    assert_eq!(
+        store.replay_table_request(&stale, budget()).await.unwrap(),
+        None
+    );
+
+    let (second, publication) = mutation(&store, base, 503, 203).await;
+    backend.inject(Rule::put(
+        &key(ObjectKey::table_head(table)),
+        Fault::LostResponse,
+    ));
+    assert!(
+        matches!(publication.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(d) if d.base_revision == u64::MAX && d.revision == u64::MAX)
+    );
+    let base = store.load_table_head(table).await.unwrap();
+    let (obsolete, publication) = mutation(&store, base, 504, 204).await;
+    backend.inject(Rule::put(
+        &key(ObjectKey::table_head(table)),
+        Fault::DelayApply { steps: 1_000 },
+    ));
+    assert_eq!(
+        publication.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Unknown
+    );
+
+    store
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    let restarted = storage(backend.clone());
+    restarted.recover_table_namespace(fence(2)).await.unwrap();
+    backend.apply_delayed();
+    assert_eq!(
+        restarted
+            .replay_table_request(&obsolete, budget())
+            .await
+            .unwrap(),
+        None
+    );
+    let adopted = restarted.load_table_head(table).await.unwrap();
+    assert_eq!(adopted.fence(), fence(2));
+    assert_eq!(adopted.revision(), u64::MAX);
+    assert_eq!(adopted.decision_head(), Some(id(503)));
+    let (third, publication) = mutation(&restarted, adopted, 505, 205).await;
+    assert!(
+        matches!(publication.publish(&restarted, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(d) if d.parent == Some(id(503)) && d.revision == u64::MAX)
+    );
+
+    let latest = restarted.load_table_head(table).await.unwrap();
+    let drop = drop_table_with_request(&restarted, latest, 301).await;
+    restarted.finish_table_drop(fence(2), table).await.unwrap();
+    for binding in [create, first, second, third, drop] {
+        assert!(
+            restarted
+                .replay_table_request(&binding, budget())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_takeover_rechecks_authorization_after_adoption_and_cannot_thaw_a_successor() {
+    use std::sync::Arc;
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "a", 100).await;
+    let frozen = store
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .recover_table_namespace_checked(
+                fence(2),
+                |_| {},
+                || async { Err::<(), _>(StorageError::Conflict) },
+            )
+            .await,
+        Err(StorageError::Conflict)
+    );
+    assert_eq!(
+        store.load_table_head(table).await.unwrap().fence(),
+        fence(2)
+    );
+    assert_eq!(store.load_table_namespace().await.unwrap(), frozen);
+
+    let adopted = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let old_owner = storage(backend);
+    let (reached, allow) = (adopted.clone(), release.clone());
+    let obsolete = tokio::spawn(async move {
+        old_owner
+            .recover_table_namespace_checked(
+                fence(2),
+                |_| {},
+                || async {
+                    reached.add_permits(1);
+                    allow.acquire().await.unwrap().forget();
+                    Ok(())
+                },
+            )
+            .await
+    });
+    adopted.acquire().await.unwrap().forget();
+    let successor = store
+        .freeze_table_namespace(fence(2), fence(3), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    release.add_permits(1);
+    assert_eq!(obsolete.await.unwrap(), Err(StorageError::Conflict));
+    assert_eq!(store.load_table_namespace().await.unwrap(), successor);
+    store.recover_table_namespace(fence(3)).await.unwrap();
+    assert_eq!(
+        store
+            .resolve_table_name("a", fence(3))
+            .await
+            .unwrap()
+            .fence(),
+        fence(3)
+    );
 }

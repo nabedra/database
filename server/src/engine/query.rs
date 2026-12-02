@@ -7,8 +7,8 @@
 pub(super) mod parquet;
 
 use crate::protocol::{
-    ErrorCode, MAX_BODY_BYTES, MAX_RESULT_ROWS, Outcome, ProtocolError, Query, Row, Scalar,
-    TableDescriptor,
+    ErrorCode, ExactCount, MAX_BODY_BYTES, MAX_RESULT_ROWS, Outcome, ProtocolError, Query,
+    QueryLimit, Row, Scalar, TableDescriptor,
 };
 pub(crate) use crate::query_semantics::{compare_rows, matches_filter};
 use std::{
@@ -36,7 +36,7 @@ pub fn collect(
 
 /// Keep one extra candidate to detect the public result row limit after merging.
 pub(crate) fn collect_candidate_limit(query: &Query) -> usize {
-    limited_len(MAX_RESULT_ROWS + 1, query.limit)
+    limited_len(MAX_RESULT_ROWS + 1, query.limit_u64())
 }
 
 /// Columns needed to combine partition results and project the final rows.
@@ -179,7 +179,7 @@ fn finish_collect(
     query: &Query,
     mut matched: Vec<&Row>,
 ) -> Result<Vec<Row>, ProtocolError> {
-    let result_len = limited_len(matched.len(), query.limit);
+    let result_len = limited_len(matched.len(), query.limit_u64());
     if result_len > MAX_RESULT_ROWS {
         return Err(error(ErrorCode::LimitExceeded, "result exceeds 10000 rows"));
     }
@@ -220,7 +220,7 @@ fn finish_collect(
 pub fn count(table: &TableDescriptor, query: &Query, rows: &[Row]) -> Result<u64, ProtocolError> {
     validate(table, query)?;
     crate::snapshot::check_rows_memory(table, rows, 0)?;
-    let cap = query.limit.unwrap_or(u64::MAX);
+    let cap = query.limit_u64().unwrap_or(u64::MAX);
     let mut count = 0;
     for row in rows {
         if count == cap {
@@ -270,7 +270,10 @@ pub fn explain(table: &TableDescriptor, query: &Query) -> Result<String, Protoco
             }
             None => format!("{grouping} ASC"),
         };
-        let limit = query.limit.map_or_else(|| "none".into(), |n| n.to_string());
+        let limit = query
+            .limit
+            .as_ref()
+            .map_or_else(|| "none".into(), |n| n.to_string());
         let explanation = format!(
             "scan {} ({})\nfilter {filter}\naggregate group by {grouping}: {specs}\nsort {sort}\nlimit {limit}",
             table.name, table.id,
@@ -293,7 +296,10 @@ pub fn explain(table: &TableDescriptor, query: &Query) -> Result<String, Protoco
         table.id,
         filter,
         sort,
-        query.limit.map_or_else(|| "none".into(), |n| n.to_string()),
+        query
+            .limit
+            .as_ref()
+            .map_or_else(|| "none".into(), |n| n.to_string()),
         query
             .select
             .as_ref()
@@ -306,6 +312,13 @@ pub fn explain(table: &TableDescriptor, query: &Query) -> Result<String, Protoco
 fn validate(table: &TableDescriptor, query: &Query) -> Result<(), ProtocolError> {
     table.validate()?;
     query.validate(&table.schema)
+}
+
+pub(crate) fn limit_count(count: ExactCount, limit: Option<&QueryLimit>) -> ExactCount {
+    match limit {
+        Some(limit) => limit.cap_count(count),
+        None => count,
+    }
 }
 
 pub(super) fn limited_len(len: usize, limit: Option<u64>) -> usize {

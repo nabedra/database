@@ -307,11 +307,18 @@ export async function superviseApi(configPath: string, startup: ServeStartup, op
     const prepared = validateMessage(await readFrame(channel, deadline, interrupt.signal), "prepared", managed)
     onPrepared?.(prepared)
     await bounded(write(channel, frame({ version: 1, type: "activate" })), deadline, failure("startup_timeout"), interrupt.signal)
-    const ready = validateMessage(await readFrame(channel, deadline, interrupt.signal), "ready", managed)
+    let readyDeadline = deadline
+    let record = await readFrame(channel, readyDeadline, interrupt.signal)
+    while (hasFields(record, "version", "type", "cluster_id") && record.type === "recovering") {
+      if (record.version !== 1 || record.cluster_id !== prepared.cluster_id) throw failure()
+      readyDeadline = performance.now() + startupMs
+      record = await readFrame(channel, readyDeadline, interrupt.signal)
+    }
+    const ready = validateMessage(record, "ready", managed)
     if (ready.cluster_id !== prepared.cluster_id || ready.bound_url !== prepared.bound_url) throw failure()
     await onReady?.(ready)
     if (interrupt.signal.aborted) throw interrupt.signal.reason
-    await announce(announcement, ready.bound_url, deadline, interrupt.signal)
+    await announce(announcement, ready.bound_url, performance.now() + startupMs, interrupt.signal)
 
     validateMessage(await readFrame(channel, undefined, interrupt.signal), "fatal", managed)
     throw failure()

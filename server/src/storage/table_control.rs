@@ -26,6 +26,7 @@ pub use namespace_snapshot::{NamespaceMembershipPage, NamespaceSweepCursor};
 pub use pins::{ReaderPin, SweepOutcome};
 
 const CONTROL_FORMAT: u32 = 1;
+const TABLE_HEAD_FORMAT: u32 = 2;
 const SMALL_CONTROL_BYTES: usize = 4096;
 const MAX_REQUEST_BINDING_BYTES: usize = 32 * 1024;
 
@@ -113,7 +114,10 @@ struct TableHead {
     format_version: u32,
     epoch: u64,
     fence: CatalogFence,
+    // The sequence is advisory. The nonce keeps the ETag unique even when
+    // the sequence saturates or a reader pin is added and removed.
     revision: u64,
+    publication_nonce: Uuid,
     state: TableHeadState,
     snapshot: TableSnapshot,
     decision_head: Uuid,
@@ -123,7 +127,7 @@ struct TableHead {
 
 impl TableHead {
     fn validate(&self, table: Uuid) -> Result<(), StorageError> {
-        if self.format_version != CONTROL_FORMAT {
+        if self.format_version != TABLE_HEAD_FORMAT {
             return Err(StorageError::UnsupportedCatalog);
         }
         self.fence.validate()?;
@@ -132,6 +136,7 @@ impl TableHead {
         if self.snapshot.descriptor.id != table
             || self.epoch == 0
             || self.revision == 0
+            || self.publication_nonce.is_nil()
             || self.decision_head.is_nil()
             || self.pins.contains(&Uuid::nil())
             || self.pins.len() > pins::MAX_READER_PINS
@@ -145,12 +150,9 @@ impl TableHead {
         parse_hex(&self.decision_index).ok_or(StorageError::InvalidCatalog)
     }
 
-    fn advance(&mut self) -> Result<(), StorageError> {
-        self.revision = self
-            .revision
-            .checked_add(1)
-            .ok_or(StorageError::LimitExceeded)?;
-        Ok(())
+    fn advance(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        self.publication_nonce = nabedra_rt::ids::uuid_v4();
     }
 }
 
@@ -167,6 +169,7 @@ impl LoadedTableHead {
     pub fn table_id(&self) -> Uuid {
         self.snapshot().descriptor.id
     }
+    /// Advisory sequence. The ETag, fence and decision identity govern publication.
     pub fn revision(&self) -> u64 {
         self.head.revision
     }
@@ -435,7 +438,7 @@ impl<B: ObjectStore> Storage<B> {
             .lookup_table_history(head, binding, budget, &mut reads)
             .await?;
         if let HistoryLookup::Found(decision) = &found
-            && decision.base_revision == 0
+            && decision.parent.is_none()
         {
             self.prove_create_publication(head, binding, decision, budget, &mut reads, false)
                 .await?;
@@ -473,7 +476,8 @@ impl<B: ObjectStore> Storage<B> {
             .read_table_history_object(&key, super::MAX_DECISION_BYTES, budget, reads)
             .await?;
         let decision = Decision::decode(&object.bytes)?;
-        if decision.id != id
+        if decision.version != Decision::TABLE_FORMAT
+            || decision.id != id
             || decision.request_id != binding.request_id
             || decision.revision > head.revision()
             || !binding.matches_body(decision.request_body.as_bytes())
@@ -631,6 +635,7 @@ impl PreparedTablePublication {
             || binding.table_id != base.table_id()
             || binding.request_id != decision.request_id
             || !binding.matches_body(decision.request_body.as_bytes())
+            || decision.version != Decision::TABLE_FORMAT
             || decision.id.is_nil()
             || decision.parent != base.decision_head()
             || decision.base_revision != base.revision()
@@ -638,7 +643,7 @@ impl PreparedTablePublication {
             return Err(invalid);
         }
         let mut head = base.head.clone();
-        head.advance()?;
+        head.advance();
         if decision.revision != head.revision {
             return Err(invalid);
         }

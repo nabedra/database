@@ -310,7 +310,7 @@ async fn st01_partition_and_group_replay_matches_serial_query() {
         [3, 17, 19, 21, 23].map(|id| Scalar::Utf8(format!("row-{id}-é")))
     );
 
-    query.limit = Some(0);
+    query.limit = Some(0_u64.into());
     let zero = Arc::new(PinnedScan::capture(&catalog, table.id, query.clone()).unwrap());
     fixture.storage.backend().reads.lock().unwrap().clear();
     assert!(
@@ -774,4 +774,60 @@ async fn st01_st02_u01_local_serve_streams_over_one_connection() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn stream_checkpoint_preserves_limits_above_one_word() {
+    let limit = serde_json::from_str("18446744073709551616").unwrap();
+    let mut cursor = Cursor {
+        position: Position::indexed(RangeIndexPosition::first(), 0),
+        end: Position::end(),
+        matches_remaining: Some(limit),
+    };
+    cursor.visit(false);
+    assert!(!cursor.exhausted());
+    let wire = serde_json::to_vec(&cursor).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&wire).unwrap()["matches_remaining"]
+            .to_string(),
+        "18446744073709551616",
+    );
+    let mut resumed: Cursor = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(resumed, cursor);
+    resumed.visit(true);
+    assert_eq!(
+        resumed
+            .matches_remaining
+            .as_ref()
+            .and_then(QueryLimit::as_u64),
+        Some(u64::MAX)
+    );
+    resumed.visit(true);
+    assert_eq!(
+        resumed
+            .matches_remaining
+            .as_ref()
+            .and_then(QueryLimit::as_u64),
+        Some(u64::MAX - 1)
+    );
+    assert!(!resumed.exhausted());
+
+    for (wide, remaining) in [
+        ("10000000000000000000000000", "9999999999999999999999999"),
+        ("18446744073709551617", "18446744073709551616"),
+    ] {
+        resumed.matches_remaining = serde_json::from_str(wide).unwrap();
+        resumed.visit(true);
+        assert_eq!(
+            resumed.matches_remaining.as_ref().unwrap().to_string(),
+            remaining
+        );
+    }
+
+    resumed.matches_remaining = None;
+    resumed.visit(true);
+    assert!(!resumed.exhausted());
+    resumed.matches_remaining = Some(1_u64.into());
+    resumed.visit(true);
+    assert!(resumed.exhausted());
 }

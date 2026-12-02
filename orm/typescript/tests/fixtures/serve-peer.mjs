@@ -78,6 +78,14 @@ if (env.NABEDRA_TEST_SERVE_MODE === "fatal") {
   const bound = "http://127.0.0.1:" + authority.address().port
   send({ version: 1, type: "prepared", cluster_id: clusterId, bound_url: bound, authorize_url: bound + "/private/v1/authorize" })
   assert.deepEqual(await receive(), { version: 1, type: "activate" })
+  if (env.NABEDRA_TEST_SERVE_MODE === "foreign_recovery") {
+    send({ version: 1, type: "recovering", cluster_id: randomUUID() })
+    assert.deepEqual(await receive(), { version: 1, type: "shutdown" })
+    authority.close()
+    channel.destroy()
+    process.exit()
+  }
+  send({ version: 1, type: "recovering", cluster_id: clusterId })
   send({ version: 1, type: "ready", cluster_id: clusterId, bound_url: bound })
   const response = await fetch(init.bridge.url, {
     method: "POST",

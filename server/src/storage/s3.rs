@@ -387,23 +387,32 @@ impl ObjectStore for S3Store {
             .send()
             .await
             .map_err(|_| StorageError::Unavailable)?;
-        let version = |key: Option<&str>, id: Option<&str>| {
-            Ok(ObjectVersion {
-                key: key.ok_or(StorageError::InvalidCatalog)?.to_owned(),
-                version_id: id.ok_or(StorageError::InvalidCatalog)?.to_owned(),
-            })
+        let version = |key: Option<&str>, id: Option<&str>, latest: Option<bool>| {
+            Ok((
+                ObjectVersion {
+                    key: key.ok_or(StorageError::InvalidCatalog)?.to_owned(),
+                    version_id: id.ok_or(StorageError::InvalidCatalog)?.to_owned(),
+                },
+                latest.ok_or(StorageError::InvalidCatalog)?,
+            ))
         };
-        let versions = response
+        let mut versions = response
             .versions()
             .iter()
-            .map(|entry| version(entry.key(), entry.version_id()))
+            .map(|entry| version(entry.key(), entry.version_id(), entry.is_latest()))
             .chain(
                 response
                     .delete_markers()
                     .iter()
-                    .map(|entry| version(entry.key(), entry.version_id())),
+                    .map(|entry| version(entry.key(), entry.version_id(), entry.is_latest())),
             )
             .collect::<Result<Vec<_>, StorageError>>()?;
+        // The SDK exposes delete markers in a separate array. Recombine
+        // them with versions, placing the provider's current version first.
+        versions.sort_by(|(a, a_current), (b, b_current)| {
+            a.key.cmp(&b.key).then_with(|| b_current.cmp(a_current))
+        });
+        let versions = versions.into_iter().map(|(item, _)| item).collect();
         let next = if response
             .is_truncated()
             .ok_or(StorageError::InvalidCatalog)?

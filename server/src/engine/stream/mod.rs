@@ -10,7 +10,7 @@ use crate::{
     engine::partition::storage_failure,
     protocol::{
         ErrorCode, LogicalPredicate, MAX_BATCH_ROWS, MAX_BODY_BYTES, Outcome, Predicate,
-        ProtocolError, Query, TableDescriptor,
+        ProtocolError, Query, QueryLimit, TableDescriptor,
     },
     scheduling::MemoryCharge,
     storage::{
@@ -254,7 +254,7 @@ impl PinnedScan {
         Ok(Cursor {
             position: start,
             end,
-            matches_remaining: self.query.limit,
+            matches_remaining: self.query.limit.clone(),
         })
     }
 
@@ -312,7 +312,7 @@ impl PinnedScan {
         Ok(Cursor {
             position: position(shard),
             end: position(shard + 1),
-            matches_remaining: self.query.limit,
+            matches_remaining: self.query.limit.clone(),
         })
     }
 
@@ -514,7 +514,7 @@ impl Position {
 pub(crate) struct Cursor {
     position: Position,
     end: Position,
-    matches_remaining: Option<u64>,
+    matches_remaining: Option<QueryLimit>,
 }
 
 impl Cursor {
@@ -527,13 +527,18 @@ impl Cursor {
     }
 
     fn exhausted(&self) -> bool {
-        self.position == self.end || self.matches_remaining == Some(0)
+        self.position == self.end
+            || self
+                .matches_remaining
+                .as_ref()
+                .is_some_and(QueryLimit::is_zero)
     }
 
     fn visit(&mut self, matched: bool) {
         self.position.offset += 1;
         if let (true, Some(remaining)) = (matched, &mut self.matches_remaining) {
-            *remaining -= 1;
+            let visited = remaining.take_one();
+            debug_assert!(visited);
         }
     }
 

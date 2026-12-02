@@ -760,7 +760,7 @@ pub(crate) fn reduce_collect(
     memory_limit: u64,
 ) -> Result<Vec<AggregateRow>, ProtocolError> {
     let groups = merge(table, query, parts, memory_limit)?;
-    let len = super::query::limited_len(groups.len(), query.limit);
+    let len = super::query::limited_len(groups.len(), query.limit_u64());
     let columns: Arc<[String]> = query
         .group_by
         .iter()
@@ -848,7 +848,7 @@ pub(crate) fn reduce_count(
     memory_limit: u64,
 ) -> Result<ExactCount, ProtocolError> {
     let groups = merge(table, query, parts, memory_limit)?;
-    let len = super::query::limited_len(groups.len(), query.limit);
+    let len = super::query::limited_len(groups.len(), query.limit_u64());
     for group in groups.entries.into_values() {
         for value in finalize(query, group)? {
             value?;

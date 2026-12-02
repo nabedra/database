@@ -77,7 +77,7 @@ fn composed_typed_query_filters_orders_limits_then_projects() {
             .chunks(2)
             .map(|part| query::local_count(&q, part))
             .sum::<u64>()
-            .min(q.limit.unwrap()),
+            .min(q.limit_u64().unwrap()),
         2
     );
 }
@@ -138,13 +138,13 @@ fn result_boundary_and_count_limits_do_not_truncate() {
     );
     assert_eq!(query::count(&t, &all(), &many).unwrap(), 10_001);
     let mut q = all();
-    q.limit = Some(10_000);
+    q.limit = Some(10_000_u64.into());
     assert_eq!(query::collect(&t, &q, &many).unwrap().len(), 10_000);
     assert_eq!(query::count(&t, &q, &many).unwrap(), 10_000);
-    q.limit = Some(u64::MAX);
+    q.limit = Some(u64::MAX.into());
     assert_eq!(query::count(&t, &q, &many).unwrap(), 10_001);
     assert_eq!(query::collect(&t, &q, &rows()).unwrap().len(), 6);
-    q.limit = Some(0);
+    q.limit = Some(0_u64.into());
     assert!(query::collect(&t, &q, &many).unwrap().is_empty());
     assert_eq!(query::count(&t, &q, &many).unwrap(), 0);
 }
@@ -218,5 +218,27 @@ fn validates_public_inputs_and_explains_without_rows() {
     let plan = query::explain(&t, &all()).unwrap();
     for text in ["filter none", "sort id ASC", "limit none", "projection all"] {
         assert!(plan.contains(text), "{plan}");
+    }
+}
+
+#[test]
+fn count_limits_distinguish_machine_word_bounds_and_absence() {
+    use crate::protocol::{ExactCount, QueryLimit};
+    let mut total = ExactCount::from(u64::MAX);
+    for part in [1, 2] {
+        total += part;
+    }
+    for (wire, expected) in [
+        ("null", "18446744073709551618"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("18446744073709551616", "18446744073709551616"),
+        ("18446744073709551619", "18446744073709551618"),
+        ("100000000000000000000000000000000", "18446744073709551618"),
+    ] {
+        let limit: Option<QueryLimit> = serde_json::from_str(wire).unwrap();
+        assert_eq!(
+            query::limit_count(total.clone(), limit.as_ref()).to_string(),
+            expected
+        );
     }
 }

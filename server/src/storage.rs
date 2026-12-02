@@ -157,6 +157,7 @@ impl ObjectKey {
             || self.0.starts_with("cluster/heartbeats/")
             || self.0.starts_with("table-control/heads/")
             || self.0.starts_with("table-control/stream-pin-activity/")
+            || self.0.starts_with(listing::NAMESPACE_PINS_PREFIX)
     }
     pub fn snapshot(table_id: Uuid, commit_id: Uuid) -> Self {
         Self(format!("tables/{table_id}/{commit_id}.parquet"))
@@ -397,7 +398,8 @@ pub trait ObjectStore: Send + Sync {
     ) -> impl Future<Output = Result<KeyPage, StorageError>> + Send {
         async { Err(StorageError::Unavailable) }
     }
-    /// List actual versions, including delete markers and unversioned null versions.
+    /// List actual versions, including delete markers and unversioned null
+    /// versions. Order by key, with the current version first for each key.
     fn list_versions(
         &self,
         _prefix: &str,

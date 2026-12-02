@@ -275,6 +275,9 @@ class MaintenanceTests(unittest.TestCase):
             if scoped_prefix == pins:
                 self.assertEqual(list_page('list_keys', prefix=pins, after=None, limit=1),
                                  {'keys': [pin], 'more': False})
+                self.assertEqual(list_page('list_versions', prefix=pin, cursor=None, limit=2),
+                                 {'versions': [{'key': pin, 'version_id': etag.strip('"')}],
+                                  'next': None})
             else:
                 self.assertEqual(post('list_keys', prefix=scoped_prefix, after=None, limit=1)[0], 400)
             self.assertEqual(post('delete_version', key=entry, version_id=etag.strip('"'))[0], 204)

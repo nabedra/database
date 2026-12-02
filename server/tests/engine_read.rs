@@ -353,7 +353,7 @@ async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
         }
         install_index(&engine, &table, &shards).await;
         let mut limited = all(&table);
-        limited.query.limit = Some(1);
+        limited.query.limit = Some(1_u64.into());
         assert_eq!(
             engine.collect(limited.clone()).await.unwrap_err().code,
             ErrorCode::StorageUnavailable,
@@ -749,7 +749,7 @@ async fn grouped_aggregates_match_a_reference_across_partitions() {
         engine.count(payload.clone()).await.unwrap().as_u64(),
         Some(expected.len() as u64)
     );
-    payload.query.limit = Some(3);
+    payload.query.limit = Some(3_u64.into());
     let result = engine
         .execute(Operation::Collect(payload.clone()))
         .await
@@ -850,7 +850,7 @@ async fn dr10_top_n_across_shards_above_the_old_table_row_limit() {
 
     let mut payload = all(&table);
     payload.query.select = Some(vec!["id".into()]);
-    payload.query.limit = Some(100);
+    payload.query.limit = Some(100_u64.into());
     assert_eq!(
         engine.count(payload.clone()).await.unwrap().as_u64(),
         Some(100)
@@ -876,14 +876,14 @@ async fn dr10_top_n_across_shards_above_the_old_table_row_limit() {
         column: "c0".into(),
         desc: true,
     });
-    payload.query.limit = Some(10);
+    payload.query.limit = Some(10_u64.into());
     let expected: Vec<Row> = (0..row_count)
         .filter(|id| id % 17 == 16 && id % 2 == 0)
         .take(10)
         .map(|id| [("c1".into(), Scalar::Int64(id * 2))].into())
         .collect();
     assert_eq!(engine.collect(payload.clone()).await.unwrap(), expected);
-    payload.query.limit = Some(0);
+    payload.query.limit = Some(0_u64.into());
     assert!(engine.collect(payload).await.unwrap().is_empty());
     workers.shutdown().await.unwrap();
 }

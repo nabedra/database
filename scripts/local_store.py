@@ -110,9 +110,10 @@ def validate_scope(namespace, path, *, heads=False, prefix=False):
     category, table, suffix = relative.split('/', 2)
     if category == 'table-control' and table in NAMESPACE_METADATA:
         if prefix:
-            if suffix or (heads and table != 'namespace-pins'):
+            if not suffix and (not heads or table == 'namespace-pins'):
+                return
+            if heads or table != 'namespace-pins':
                 raise ValueError('invalid namespace metadata prefix')
-            return
         if table == 'namespace-pages':
             generation, first, filename = suffix.split('/')
             require_canonical_uuid(generation)
@@ -168,10 +169,16 @@ def maintenance(connection, namespace, request):
         raise ValueError('invalid cursor key')
     # Prefixes end in '/', so replacing it with '0' caps the indexed range.
     # The version cursor is exclusive by key for this single-version store.
-    rows = connection.execute(
-        'SELECT key, generation FROM objects WHERE key >= ? AND key < ? AND key > ? '
-        'ORDER BY key LIMIT ?', (prefix, prefix[:-1] + '0', after or '', limit + 1),
-    ).fetchall()
+    if prefix.endswith('/'):
+        rows = connection.execute(
+            'SELECT key, generation FROM objects WHERE key >= ? AND key < ? AND key > ? '
+            'ORDER BY key LIMIT ?', (prefix, prefix[:-1] + '0', after or '', limit + 1),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            'SELECT key, generation FROM objects WHERE key = ? AND key > ?',
+            (prefix, after or ''),
+        ).fetchall()
     more = len(rows) > limit
     if operation == 'list_keys':
         return {'keys': [key for key, _ in rows[:limit]], 'more': more}

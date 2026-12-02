@@ -143,6 +143,18 @@ def _message(value, expected, managed):
             raise _failure()
 
 
+def _receive_ready(owner, prepared, deadline, managed):
+    while True:
+        record = owner.receive(deadline)
+        if record.get('type') != 'recovering':
+            _message(record, 'ready', managed)
+            return record
+        _fields(record, 'version type cluster_id')
+        if type(record['version']) is not int or record['version'] != 1 or record['cluster_id'] != prepared['cluster_id']:
+            raise _failure()
+        deadline = time.monotonic() + _STARTUP_SECONDS
+
+
 class _Interrupted(Exception):
     pass
 
@@ -444,11 +456,10 @@ def run_process(config_path, startup, *, prepared, stop, _receipt=None, cold_sta
         _message(first, 'prepared', managed)
         prepared(first.copy())
         owner.send({'version': 1, 'type': 'activate'}, deadline)
-        ready = owner.receive(deadline)
-        _message(ready, 'ready', managed)
+        ready = _receive_ready(owner, first, deadline, managed)
         if any(ready[k] != first[k] for k in ('cluster_id', 'bound_url')):
             raise _failure()
-        owner.announce(ready['bound_url'], deadline)
+        owner.announce(ready['bound_url'], time.monotonic() + _FRAME_SECONDS)
         # No child messages are permitted after ready, apart from fatal failure.
         unexpected = owner.receive(None)
         _message(unexpected, 'fatal', managed)

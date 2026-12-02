@@ -71,7 +71,7 @@ fn empty_global_and_grouped_queries() {
         reduce_count(&table, &query, [], BUDGET).unwrap().as_u64(),
         Some(1)
     );
-    query.limit = Some(0);
+    query.limit = Some(0_u64.into());
     assert!(
         reduce_collect(&table, &query, [], BUDGET)
             .unwrap()
@@ -243,7 +243,7 @@ fn aggregate_body_group_and_memory_limits() {
             .code,
         ErrorCode::LimitExceeded
     );
-    query.limit = Some(3);
+    query.limit = Some(3_u64.into());
     let part = fold(&table, &query, data(), BUDGET).unwrap();
     assert_eq!(
         reduce_collect(&table, &query, [part], BUDGET)

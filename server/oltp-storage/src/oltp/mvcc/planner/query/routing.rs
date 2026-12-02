@@ -61,7 +61,7 @@ impl PrimaryConstraint {
             }
         }
 
-        if query.limit == Some(0) {
+        if query.limit_u64() == Some(0) {
             return Self::Empty;
         }
         let mut cmp = Comparisons::default();

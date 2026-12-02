@@ -1,6 +1,9 @@
 //! Wire data and validation only. Call `parse_request`, resolve a table, then
 //! `Operation::validate_for_table` before executing table-bound operations.
+mod query_limit;
+
 pub use crate::ExactCount;
+pub use query_limit::QueryLimit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -729,23 +732,17 @@ fn required_nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 ) -> Result<Option<T>, D::Error> {
     Option::deserialize(d)
 }
-fn required_nullable_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
-    // Check raw syntax before Serde can interpret private number/raw-value maps.
+fn required_nullable_limit<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<QueryLimit>, D::Error> {
     let raw = Box::<RawValue>::deserialize(d)?;
     let text = raw.get().trim();
     if text == "null" {
         return Ok(None);
     }
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(serde::de::Error::custom(
-            "limit must be null or a nonnegative integer",
-        ));
-    }
-    // The execution/count representation is u64. A larger requested limit
-    // includes every representable result, without imposing a table-size cap.
-    Ok(Some(text.bytes().fold(0_u64, |n, b| {
-        n.saturating_mul(10).saturating_add(u64::from(b - b'0'))
-    })))
+    QueryLimit::from_raw(text)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -760,9 +757,8 @@ pub struct Query {
     pub aggregates: Option<Vec<Aggregate>>,
     #[serde(deserialize_with = "required_nullable_object")]
     pub order_by: Option<OrderBy>,
-    /// Integer wire limits above u64::MAX saturate internally.
     #[serde(deserialize_with = "required_nullable_limit")]
-    pub limit: Option<u64>,
+    pub limit: Option<QueryLimit>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -933,6 +929,11 @@ fn required_nullable_aggregates<'de, D: Deserializer<'de>>(
         .map(|items| items.map(|items| items.into_iter().map(|item| item.0).collect()))
 }
 impl Query {
+    /// Project the limit only when the caller's row count already fits in a word.
+    pub fn limit_u64(&self) -> Option<u64> {
+        self.limit.as_ref().and_then(QueryLimit::as_u64)
+    }
+
     /// Whether either aggregate field is populated, including invalid combinations.
     pub fn is_aggregate(&self) -> bool {
         self.group_by.is_some() || self.aggregates.is_some()

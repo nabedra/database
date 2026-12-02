@@ -66,13 +66,11 @@ fn decision(
 ) -> Result<Decision, ProtocolError> {
     let base_revision = base.map_or(0, LoadedTableHead::revision);
     Ok(Decision {
-        version: 1,
+        version: Decision::TABLE_FORMAT,
         id,
         parent: base.and_then(LoadedTableHead::decision_head),
         base_revision,
-        revision: base_revision
-            .checked_add(1)
-            .ok_or_else(|| failure(ErrorCode::LimitExceeded, "table revision exhausted"))?,
+        revision: base_revision.saturating_add(1),
         request_id: request.request_id,
         request_body: String::from_utf8(bytes.to_vec()).map_err(|_| unavailable())?,
         response_status: encoded.status,

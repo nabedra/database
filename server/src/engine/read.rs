@@ -192,7 +192,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         snapshot: &TableSnapshot,
         query: Query,
     ) -> Result<Vec<Row>, ProtocolError> {
-        if query.limit == Some(0) {
+        if query.limit_u64() == Some(0) {
             return Ok(Vec::new());
         }
         let table = &snapshot.descriptor;
@@ -245,10 +245,13 @@ impl<B: ObjectStore + 'static> Engine<B> {
     async fn read_count(
         &self,
         snapshot: &TableSnapshot,
-        query: Query,
+        mut query: Query,
     ) -> Result<ExactCount, ProtocolError> {
-        let limit = query.limit.map(ExactCount::from);
-        if query.limit == Some(0) {
+        let limit = query.limit.take();
+        if limit
+            .as_ref()
+            .is_some_and(crate::protocol::QueryLimit::is_zero)
+        {
             return Ok(ExactCount::ZERO);
         }
         let mut total = ExactCount::ZERO;
@@ -270,10 +273,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             },
         )
         .await?;
-        Ok(match limit {
-            Some(limit) => total.min(limit),
-            None => total,
-        })
+        Ok(query::limit_count(total, limit.as_ref()))
     }
 
     async fn read_aggregates<T: Send + 'static>(

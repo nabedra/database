@@ -413,7 +413,8 @@ impl<B: ObjectStore> Storage<B> {
             }
         })?;
         let decision = Decision::decode(&object.bytes)?;
-        if decision.id != id
+        if decision.version != Decision::LEGACY_FORMAT
+            || decision.id != id
             || decision.request_id != request_id
             || decision.revision > loaded.catalog.revision
         {

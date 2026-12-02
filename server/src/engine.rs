@@ -29,8 +29,8 @@ pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
 use partition_cache::PartitionCache;
 pub(crate) use query::{
-    collect_candidate_limit, explain as explain_query, merge_collect_candidates, reduce_collect,
-    retained_collect_table,
+    collect_candidate_limit, explain as explain_query, limit_count, merge_collect_candidates,
+    reduce_collect, retained_collect_table,
 };
 pub(crate) use query::{compare_rows, matches_filter};
 use serde::Serialize;

@@ -656,13 +656,11 @@ fn decision(
 ) -> Result<Decision> {
     let base_revision = base.map_or(0, LoadedTableHead::revision);
     Ok(Decision {
-        version: 1,
+        version: Decision::TABLE_FORMAT,
         id: commit,
         parent: base.and_then(LoadedTableHead::decision_head),
         base_revision,
-        revision: base_revision
-            .checked_add(1)
-            .ok_or_else(|| error(ErrorCode::LimitExceeded))?,
+        revision: base_revision.saturating_add(1),
         request_id: id,
         request_body: std::str::from_utf8(bytes)
             .map_err(|_| invalid())?
@@ -1197,14 +1195,7 @@ impl ScanResult {
         if let Operation::Count(p) = &op
             && !p.query.is_aggregate()
         {
-            return Ok(response::encode_success(
-                id,
-                &ExecuteResult::Count(match p.query.limit {
-                    Some(limit) => count.min(ExactCount::from(limit)),
-                    None => count,
-                }),
-                false,
-            ));
+            return Ok(count_response(id, count, &p.query));
         }
         let _grant = peers.reduction_grant().await?;
         let budget = peers.worker.cpu.resources().task_memory_limit_bytes;
@@ -1245,6 +1236,35 @@ impl ScanResult {
                 .receive()
                 .await
         }
+    }
+}
+
+fn count_response(id: Uuid, count: ExactCount, query: &protocol::Query) -> EncodedResponse {
+    response::encode_success(
+        id,
+        &ExecuteResult::Count(engine::limit_count(count, query.limit.as_ref())),
+        false,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn distributed_count_response_uses_the_original_integer_limit() {
+    let count = ExactCount::from(u64::MAX) + &ExactCount::from(2);
+    for (wire, expected) in [
+        ("null", "18446744073709551617"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("18446744073709551616", "18446744073709551616"),
+        ("18446744073709551618", "18446744073709551617"),
+    ] {
+        let query = serde_json::from_str(&format!(
+            r#"{{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":{wire}}}"#,
+        ))
+        .unwrap();
+        let reply = count_response(Uuid::from_u128(1), count.clone(), &query);
+        assert_eq!(reply.status, 200);
+        let wire: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(wire["data"], expected);
     }
 }
 

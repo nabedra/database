@@ -2,7 +2,7 @@
 //! the coordinator; decoding an immutable object does not establish authority.
 use super::{Catalog, CatalogEntry, StorageError};
 use crate::protocol::{
-    ErrorCode, MAX_BODY_BYTES, MAX_CATALOG_BYTES, Outcome, ProtocolError, parse_request,
+    ErrorCode, MAX_BODY_BYTES, MAX_CATALOG_BYTES, Operation, Outcome, ProtocolError, parse_request,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -182,6 +182,9 @@ impl std::fmt::Debug for Decision {
     }
 }
 impl Decision {
+    pub(crate) const LEGACY_FORMAT: u32 = 1;
+    pub(crate) const TABLE_FORMAT: u32 = 2;
+
     pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
         let decision: Self = object(bytes, MAX_DECISION_BYTES)?;
         decision.validate()?;
@@ -196,14 +199,27 @@ impl Decision {
         if self.request_body.len() > MAX_BODY_BYTES || self.response_body.len() > MAX_BODY_BYTES {
             return Err(StorageError::LimitExceeded);
         }
-        if self.version != 1
-            || self.parent == Some(self.id)
-            || self.base_revision.checked_add(1) != Some(self.revision)
-        {
+        let next = match self.version {
+            Self::LEGACY_FORMAT => self.base_revision.checked_add(1),
+            Self::TABLE_FORMAT
+                if !self.id.is_nil()
+                    && !self.request_id.is_nil()
+                    && self.parent.is_none_or(|parent| !parent.is_nil())
+                    && self.parent.is_none() == (self.base_revision == 0) =>
+            {
+                Some(self.base_revision.saturating_add(1))
+            }
+            _ => None,
+        };
+        if self.parent == Some(self.id) || next != Some(self.revision) {
             return Err(invalid);
         }
         let request = parse_request(self.request_body.as_bytes()).map_err(|_| invalid)?;
-        if request.request_id != self.request_id || !request.operation.is_mutation() {
+        if request.request_id != self.request_id
+            || !request.operation.is_mutation()
+            || self.version == Self::TABLE_FORMAT
+                && self.parent.is_none() != matches!(&request.operation, Operation::Create(_))
+        {
             return Err(invalid);
         }
         if self.response_status == 200 {
