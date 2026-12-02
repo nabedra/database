@@ -271,16 +271,21 @@ async fn vs16_offline_restore_binds_its_schema_cut_and_replayed_images() {
 #[tokio::test]
 async fn vs16_offline_restore_rejects_conflicting_vector_images_in_one_batch() {
     let mut s = S::new().await;
-    for (key, at) in [(1, 10), (2, 20), (3, 30)] {
+    let plain = s.write(1, None, Some(serde_json::json!({"id": 1})), Vec::new());
+    assert_eq!(s.direct(10, plain).await, applied(10));
+    for (key, at) in [(2, 20), (3, 30), (4, 31)] {
         let write = s.write(
             key,
             None,
             Some(row(key, "body")),
-            vec![s.set(PLAIN, s.dense(1))],
+            vec![
+                s.set(PLAIN, s.dense(1)),
+                s.set(MULTI, s.value(VectorKind::Multi, &[2; 8])),
+            ],
         );
         assert_eq!(s.direct(at, write).await, applied(at));
     }
-    let source = images(&s, 30).await;
+    let source = images(&s, 31).await;
     let image_of = |key| {
         source
             .iter()
@@ -288,7 +293,7 @@ async fn vs16_offline_restore_rejects_conflicting_vector_images_in_one_batch() {
             .unwrap()
             .clone()
     };
-    let (other, prior, fresh) = (image_of(1), image_of(2), image_of(3));
+    let (other, prior, fresh, future) = (image_of(1), image_of(2), image_of(3), image_of(4));
     let scope = GroupImageScope {
         group: s.f.group.clone(),
         schema_epoch: 1,
@@ -342,7 +347,8 @@ async fn vs16_offline_restore_rejects_conflicting_vector_images_in_one_batch() {
     import(vec![prior.clone(), prior.clone()]).await.unwrap();
     let installed = restored.dump().await;
     assert_eq!(count_tag(&installed, VALUE), 1);
-    assert_eq!(count_tag(&installed, VECTOR), 1);
+    assert_eq!(count_tag(&installed, VECTOR), 2);
+    assert_eq!(count_tag(&installed, EMBED), 1);
     import(vec![prior.clone(), prior.clone()]).await.unwrap();
     assert_eq!(restored.dump().await, installed);
 
@@ -359,12 +365,110 @@ async fn vs16_offline_restore_rejects_conflicting_vector_images_in_one_batch() {
         assert_ne!(conflict.search, fresh.search);
         assert!(conflict.complete());
         assert!(conflict.search.as_ref().unwrap().fits(&schema));
-        let result = import(vec![other.clone(), fresh.clone(), conflict]).await;
-        let unchanged = restored.dump().await == installed;
-        assert!(
-            result.is_err() && unchanged,
-            "same-batch {label} conflict must reject atomically: {result:?}, unchanged={unchanged}"
-        );
-        assert_eq!(result.unwrap_err().code, ErrorCode::OutcomeUnknown);
+        for batch in [
+            vec![other.clone(), fresh.clone(), conflict.clone()],
+            vec![conflict, fresh.clone(), other.clone()],
+        ] {
+            let result = import(batch).await;
+            let unchanged = restored.dump().await == installed;
+            assert!(
+                result.is_err() && unchanged,
+                "same-batch {label} conflict must reject atomically: {result:?}, unchanged={unchanged}"
+            );
+            assert_eq!(result.unwrap_err().code, ErrorCode::OutcomeUnknown);
+        }
     }
+
+    let mut reversed = fresh.clone();
+    reversed.search.as_mut().unwrap().vectors.reverse();
+    let mut mislabeled = fresh.clone();
+    mislabeled.search.as_mut().unwrap().vectors[1].column = PLAIN;
+    for malformed in [reversed, mislabeled] {
+        assert!(!malformed.complete());
+        let error = import(vec![other.clone(), malformed]).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert_eq!(restored.dump().await, installed);
+    }
+
+    let [(_, future_vector), ..] = conflicts(&future);
+    import(vec![future.clone(), future_vector]).await.unwrap();
+    assert_eq!(
+        restored.dump().await,
+        installed,
+        "above-cut vectors are ignored"
+    );
+    let future_json = CommittedImage {
+        value: Some(s.f.json(row(4, "different"))),
+        ..future.clone()
+    };
+    let error = import(vec![other.clone(), future, future_json])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::OutcomeUnknown);
+    assert_eq!(
+        restored.dump().await,
+        installed,
+        "above-cut JSON conflicts still reject"
+    );
+
+    assert!(other.search.is_none());
+    let explicit_empty = CommittedImage {
+        search: Some(Box::new(RowImage {
+            blobs: Default::default(),
+            vectors: Vec::new(),
+            source: Default::default(),
+            records: Vec::new(),
+        })),
+        ..other.clone()
+    };
+    let mut binary = fresh.clone();
+    let vector = &mut binary.search.as_mut().unwrap().vectors[0].value;
+    let bytes = vector.to_bytes().unwrap();
+    let owner =
+        s.f.shared()
+            .reserve_scratch(ByteClass::Data, bytes.len() + 128)
+            .unwrap();
+    *vector = VectorValue::from_binary(vector.kind, &bytes, Arc::new(owner)).unwrap();
+
+    let batch = vec![other, explicit_empty, fresh.clone(), binary];
+    import(batch.clone()).await.unwrap();
+    let replayed = restored.dump().await;
+    assert_eq!(
+        count_tag(&replayed, VALUE),
+        3,
+        "include the row exactly at the restore cut"
+    );
+    assert_eq!(count_tag(&replayed, VECTOR), 4);
+    assert_eq!(count_tag(&replayed, EMBED), 2);
+    import(batch.into_iter().rev().collect()).await.unwrap();
+    assert_eq!(
+        restored.dump().await,
+        replayed,
+        "reverse-order replay is idempotent"
+    );
+
+    let mut with_record = fresh.clone();
+    with_record
+        .search
+        .as_mut()
+        .unwrap()
+        .records
+        .push(crate::oltp::mvcc::store::row::RecordImage {
+            column: EMBEDDED,
+            record: EmbedRecord {
+                source_version: fresh.commit_ts,
+                id: ts(100),
+                attempts: 0,
+                limit: 3,
+                generation: 1,
+                failed: None,
+            },
+        });
+    assert!(with_record.complete());
+    import(vec![fresh, with_record]).await.unwrap();
+    assert_eq!(
+        restored.dump().await,
+        replayed,
+        "offline restore keeps its derived embedding record"
+    );
 }

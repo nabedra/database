@@ -139,7 +139,12 @@ async fn install(
                 for pair in images.windows(2) {
                     let a = pair[0].image()?;
                     let b = pair[1].image()?;
-                    if a.key == b.key && a.commit_ts == b.commit_ts && a.value != b.value {
+                    if a.key == b.key
+                        && a.commit_ts == b.commit_ts
+                        && (a.value != b.value
+                            || (a.commit_ts <= historical.cut
+                                && !same_search_payload(a.search.as_deref(), b.search.as_deref())))
+                    {
                         return Err(recovery_unknown());
                     }
                 }
@@ -187,6 +192,18 @@ async fn install(
             },
         )
         .await
+}
+
+/// Offline restore derives embedding records from the column maps. Valid
+/// vector lists follow the same column order as their blob maps.
+fn same_search_payload(a: Option<&row::RowImage>, b: Option<&row::RowImage>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.blobs == b.blobs && a.source == b.source && a.vectors == b.vectors,
+        (Some(image), None) | (None, Some(image)) => {
+            image.blobs.is_empty() && image.source.is_empty() && image.vectors.is_empty()
+        }
+        (None, None) => true,
+    }
 }
 
 /// Installs images in (key, timestamp) order. A backup carries no embedding
