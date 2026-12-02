@@ -617,6 +617,7 @@ async fn vs17_a_call_at_the_limits_is_sent_in_bounded_chunks() {
     }))
     .unwrap();
     let outcomes = many(&gateway, &body, None).await.unwrap();
+    assert_eq!(outcomes.len(), 10_000);
     assert!(
         applied(&outcomes),
         "{:?}",
@@ -645,6 +646,7 @@ async fn vs17_rows_apply_on_both_sides_of_a_chunk_boundary() {
         .with_deadline(Duration::from_secs(30));
     let body = cluster.upsert_many(nabedra_rt::ids::uuid_v4(), rows(0..1_025, 0));
     let outcomes = many(&gateway, &body, None).await.unwrap();
+    assert_eq!(outcomes.len(), 1_025);
     assert!(
         applied(&outcomes),
         "{:?}",
