@@ -151,12 +151,12 @@ impl S3Store {
         // the identity and region and has no endpoint field.
         let region = aws_sdk_s3::config::Region::new(context.region().to_owned());
         let addressing = Addressing::process(|| async {
-            let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            let loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
                 .http_client(crate::aws_http::https_client())
                 .region(region.clone())
-                .no_credentials()
-                .load()
-                .await;
+                .no_credentials();
+            // Keep the one-time SDK loader out of the request grant future.
+            let config = Box::pin(loader.load()).await;
             Addressing::load(&config)
         })
         .await?;
