@@ -1,0 +1,12 @@
+# Exhaustive offline restore replay, atomic refusal and vector integrity.
+id = "vector-restore-replay"
+module = "vector"
+kinds = ["T"]
+guarantees = ["OLTP-G11", "VEC-G10"]
+scenarios = ["O19", "NS20", "VS16"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/vector/restore", "RestoreReplay", "--module", "vector"]
+cwd = "."
+timeout_s = 3600
+needs = ["tlc"]
+result_parser = "tlc"

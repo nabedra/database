@@ -14,7 +14,7 @@ Retain the durable snapshot checks for already installed versions and blobs. The
 
 | Guarantee | Scenario | Properties |
 | --- | --- | --- |
-| [OLTP-G11](../docs/testing/guarantees/oltp.md), Backups restore exactly to a transaction cut | O19, NS20 | `G11_ConflictIsAtomic`, `G11_ExactReplayAccepted` |
+| [OLTP-G11](../docs/testing/guarantees/oltp.md), Backups restore exactly to a transaction cut | O19, NS20 | `G11_ConflictIsAtomic`, `G11_ExactReplayAccepted`, `G11_AdmissionCompletes` |
 | [VEC-G10](../docs/testing/guarantees/vector.md), A vector value survives exactly wherever its row does | VS16 | `G10_RestoredPayloadExact` |
 
 ```mermaid
@@ -34,5 +34,19 @@ flowchart LR
 | Duplicate validation | Sort up to 128 inputs, then compare adjacent JSON | The same pass also compares in-cut duplicate vector payloads, with no new persistent data |
 
 Archive format, stored layout, wire protocol, and valid archive replay require no migration. Existing restored targets are not rewritten. Verification includes the focused storage regression for exact duplicates, conflicting payloads and an unrelated sibling in the same batch, and conflicts with a previously installed version. Verify semantic empty equality and invalid vector ordering at the implementation layer. Run the existing `vector-blobs` check and the new exhaustive check with named mutants that admit a conflict, change state on failure, or reject an exact replay.
+
+### Model bounds and counterfactuals
+
+The T1 [configuration](../specs/vector/restore/RestoreReplay.cfg) exhaustively checks four target ranges, two simultaneous clients, two attempts per client, one crash before apply and one lost reply. Both fault budgets can be spent in one history. The model admits batches of one to three images to distinguish a duplicate pair from its unrelated sibling. Two columns suffice to expose list ordering. It models one in-cut row version per key and a future version, with the wider history handled by `RowBlobs`. The native commit is an atomic action. The model omits decoder byte details and allocation because the Rust tests exercise the concrete encoding and storage statements.
+
+| Counterfactual | Property | Local TLC trace |
+| --- | --- | --- |
+| Admit an in-cut duplicate when only JSON matches (`prefix_json_only`) | `G11_ConflictIsAtomic` | 3 states, including the initial state |
+| Apply one sibling on refusal (`partial_refusal`) | `G11_ConflictIsAtomic` | 3 states |
+| Ignore a previously installed payload (`ignore_installed_payload`) | `G11_ConflictIsAtomic` | 5 states |
+| Ignore column order (`ignore_vector_order`) | `G11_ConflictIsAtomic` | 3 states |
+| Reject identical duplicates (`reject_exact_duplicate`) or use raw representation as identity (`compare_raw_images`) | `G11_ExactReplayAccepted` | 3 states each |
+| Drop vector bytes after successful admission (`drop_vector`) | `G10_RestoredPayloadExact` | 3 states |
+| Stop progressing a queued batch (`stall_admitted`) | `G11_AdmissionCompletes` | A stuttering lasso |
 
 Independent read and attested results are pending.

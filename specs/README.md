@@ -209,6 +209,7 @@ prove the pipeline end to end.
 | vector | `vector/embed/EmbedApply.tla` | VEC-G07 | `vector-embed` | [vector plan](../plans/oltp-vector.md) |
 | vector | `vector/lifecycle/IndexLifecycle.tla` | VEC-G08 | `vector-lifecycle` | [vector plan](../plans/oltp-vector.md) |
 | vector | `vector/blobs/RowBlobs.tla` | VEC-G10 | `vector-blobs` | [vector plan](../plans/oltp-vector.md) |
+| vector | `vector/restore/RestoreReplay.tla` | OLTP-G11, VEC-G10 | `vector-restore-replay` | [restore batch integrity](../plans/oltp-restore-batch-integrity.md) |
 | vector | `vector/activation/Activation.tla` | VEC-G14 | `vector-activation` | [vector plan](../plans/oltp-vector.md) |
 
 Existing protocols get a spec on next touch. Each vector spec has its own folder, because the runner applies every mutant of a folder to one spec.
