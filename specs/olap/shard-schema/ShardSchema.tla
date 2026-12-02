@@ -6,8 +6,9 @@ CONSTANTS WriterCount, ShardCount, MaxUploadFailures, Mutant
 Writers == 1..WriterCount
 Shards == 1..ShardCount
 Phases == {"legacy", "added", "renamed", "dropped", "readded"}
-WriteKinds == {"omit", "null", "value", "extend"}
-WriteStates == {"new", "pending", "committed", "conflict"}
+WriteKinds == {"omit", "null", "value", "extend", "missing_key"}
+Decided == {"committed", "conflict", "invalid"}
+WriteStates == {"new", "pending"} \cup Decided
 ColumnNames == {"key", "note", "memo", ""}
 Null == 0
 NoColumn == [id |-> 0, name |-> ""]
@@ -41,11 +42,13 @@ KeyValue(w, s) == 1 + w * ShardCount + s
 NoteValue(w, s) == 1 + KeyValue(w, s)
 Row(w, s, kind, column) ==
     [writer |-> w,
-     cells |-> {Cell(Key, KeyValue(w, s))} \cup
-               (IF kind = "omit" THEN {}
+     range |-> s,
+     cells |-> (IF kind = "missing_key" THEN {} ELSE {Cell(Key, KeyValue(w, s))}) \cup
+               (IF kind \in {"omit", "missing_key"} THEN {}
                 ELSE {Cell(column, IF kind = "null" THEN Null ELSE NoteValue(w, s))})]
 
-LegacyRows == [s \in Shards |-> {Row(0, s, "omit", NoColumn)}]
+LegacyRows == [s \in Shards |->
+    IF s = 1 THEN {Row(0, range, "omit", NoColumn) : range \in Shards} ELSE {}]
 
 VARIABLES history, writes, edit, uploadFailures, pin, scans
 
@@ -53,12 +56,15 @@ vars == <<history, writes, edit, uploadFailures, pin, scans>>
 Version == Len(history)
 TableHead == history[Version]
 
+PhysicalShards(head) == IF head.split THEN Shards ELSE {1}
+RowsForRange(head, s) == {row \in head.rows[IF head.split THEN s ELSE 1] : row.range = s}
+
 NewEdit == [base |-> 0, target |-> "legacy"]
 NewWrite == [status |-> "new", base |-> 0, kind |-> "omit",
              bound |-> NoColumn, encoded |-> NoColumn, uploaded |-> {}]
 
 Init ==
-    /\ history = <<[phase |-> "legacy", column |-> NoColumn, rows |-> LegacyRows,
+    /\ history = <<[phase |-> "legacy", column |-> NoColumn, split |-> FALSE, rows |-> LegacyRows,
                     base |-> 0, writer |-> 0, uploaded |-> {}]>>
     /\ writes = [w \in Writers |-> NewWrite]
     /\ edit = NewEdit
@@ -83,22 +89,25 @@ RetryEdit ==
 
 PublishEdit ==
     /\ edit.base # 0
-    /\ edit.base = Version
-    /\ history' = Append(history,
-           [phase |-> edit.target, column |-> EditedColumn(edit.target),
-            rows |-> TableHead.rows, base |-> edit.base, writer |-> 0, uploaded |-> {}])
+    /\ (edit.base = Version \/ Mutant = "skip_edit_cas")
+    /\ history' = Append(history, [history[edit.base] EXCEPT
+           !.phase = edit.target, !.column = EditedColumn(edit.target),
+           !.base = edit.base, !.writer = 0, !.uploaded = {}])
     /\ edit' = NewEdit
     /\ UNCHANGED <<writes, uploadFailures, pin, scans>>
 
 CaptureWrite(w, kind) ==
-    LET bound == CASE kind = "omit" -> NoColumn
+    LET bound == CASE kind \in {"omit", "missing_key"} -> NoColumn
                     [] kind = "extend" -> Note
                     [] OTHER -> TableHead.column
+        valid == kind # "missing_key" \/ Mutant = "skip_required_key"
     IN /\ writes[w].status = "new"
-       /\ CASE kind = "omit" -> TRUE
+       /\ CASE kind \in {"omit", "missing_key"} -> TRUE
              [] kind = "extend" -> TableHead.phase = "legacy"
              [] OTHER -> TableHead.column # NoColumn
-       /\ writes' = [writes EXCEPT ![w] =
+       /\ writes' = [writes EXCEPT ![w] = IF ~valid
+           THEN [NewWrite EXCEPT !.status = "invalid"]
+           ELSE
               [status |-> "pending", base |-> Version, kind |-> kind,
                bound |-> bound, encoded |-> bound, uploaded |-> {}]]
        /\ UNCHANGED <<history, edit, uploadFailures, pin, scans>>
@@ -111,7 +120,7 @@ RebaseColumn(write) ==
     ELSE write.bound
 
 WriteFits(write, column) ==
-    CASE write.kind = "omit" -> TRUE
+    CASE write.kind \in {"omit", "missing_key"} -> TRUE
       [] write.kind = "extend" -> TableHead.phase = "legacy"
       [] OTHER -> column.id = TableHead.column.id
 
@@ -147,8 +156,7 @@ PublishWrite(w) ==
     LET write == writes[w]
         base == history[write.base]
         extendsSchema == write.kind = "extend"
-        visible == IF extendsSchema /\ Mutant = "split_schema_data" THEN {}
-                   ELSE write.uploaded
+        visible == IF extendsSchema /\ Mutant = "split_schema_data" THEN {} ELSE write.uploaded
     IN /\ write.status = "pending"
        /\ (write.base = Version \/ Mutant = "skip_write_cas")
        /\ (write.uploaded = Shards \/
@@ -156,9 +164,11 @@ PublishWrite(w) ==
        /\ history' = Append(history,
               [phase |-> IF extendsSchema THEN "added" ELSE base.phase,
                column |-> IF extendsSchema THEN write.encoded ELSE base.column,
+               split |-> TRUE,
                rows |-> [s \in Shards |->
-                   base.rows[s] \cup (IF s \in visible
-                                      THEN {Row(w, s, write.kind, write.encoded)} ELSE {})],
+                   (IF Mutant = "drop_range_on_split" /\ ~base.split /\ s # 1
+                    THEN {} ELSE RowsForRange(base, s)) \cup
+                   (IF s \in visible THEN {Row(w, s, write.kind, write.encoded)} ELSE {})],
                base |-> write.base, writer |-> w, uploaded |-> write.uploaded])
        /\ writes' = [writes EXCEPT ![w].status = "committed", ![w].uploaded = {}]
        /\ UNCHANGED <<edit, uploadFailures, pin, scans>>
@@ -182,6 +192,7 @@ ScanShard(s) ==
         snapshot == history[revision]
         columns == VisibleColumns(snapshot.column)
     IN /\ pin # 0
+       /\ s \in PhysicalShards(history[pin])
        /\ s \notin {scan.shard : scan \in scans}
        /\ scans' = scans \cup
              {[shard |-> s, revision |-> revision, columns |-> columns,
@@ -193,8 +204,9 @@ ScanShard(s) ==
 Finished ==
     /\ TableHead.phase = "readded"
     /\ edit = NewEdit
-    /\ \A w \in Writers : writes[w].status \in {"committed", "conflict"}
-    /\ Cardinality(scans) = ShardCount
+    /\ \A w \in Writers : writes[w].status \in Decided
+    /\ pin # 0
+    /\ Cardinality(scans) = Cardinality(PhysicalShards(history[pin]))
     /\ UNCHANGED vars
 
 Next ==
@@ -223,14 +235,14 @@ Spec ==
 
 Columns == [id : 0..3, name : ColumnNames]
 Cells == [id : 1..3, name : ColumnNames, value : 0..(99 + WriterCount * ShardCount)]
-Rows == [writer : {0} \cup Writers, cells : SUBSET Cells]
+Rows == [writer : {0} \cup Writers, range : Shards, cells : SUBSET Cells]
+ResultRows == [writer : {0} \cup Writers, cells : SUBSET Cells]
 
 TypeOK ==
     /\ Version > 0
-    /\ \A v \in 1..Version :
-        history[v] \in [phase : Phases, column : Columns,
-                        rows : [Shards -> SUBSET Rows], base : 0..(v - 1),
-                        writer : {0} \cup Writers, uploaded : SUBSET Shards]
+    /\ TableHead \in [phase : Phases, column : Columns, split : BOOLEAN,
+                      rows : [Shards -> SUBSET Rows], base : 0..(Version - 1),
+                      writer : {0} \cup Writers, uploaded : SUBSET Shards]
     /\ writes \in [Writers -> [status : WriteStates, base : 0..Version,
                                 kind : WriteKinds, bound : Columns, encoded : Columns,
                                 uploaded : SUBSET Shards]]
@@ -238,21 +250,26 @@ TypeOK ==
     /\ uploadFailures \in 0..MaxUploadFailures
     /\ pin \in 0..Version
     /\ scans \subseteq [shard : Shards, revision : 1..Version,
-                        columns : SUBSET Columns, rows : SUBSET Rows]
+                        columns : SUBSET Columns, rows : SUBSET ResultRows]
 
 \* OLAP-G01 (T01/T02). A successful write installs exactly its complete
 \* shard set and intended schema in one revision. A pure edit keeps all rows.
+\* TLC checks each immutable revision when it becomes the head.
 G01_AtomicPublication ==
-    \A v \in 2..Version :
-        LET before == history[v - 1]
-            after == history[v]
+    IF Version = 1 THEN TRUE
+    ELSE
+        LET before == history[Version - 1]
+            after == TableHead
             w == after.writer
         IN IF w = 0
            THEN /\ after.phase \in AllowedEdits(before.phase)
+                /\ after.split = before.split
                 /\ after.rows = before.rows
            ELSE LET write == writes[w]
                     extendsSchema == write.kind = "extend"
+                    previousRows == UNION {before.rows[s] : s \in PhysicalShards(before)}
                 IN /\ after.uploaded = Shards
+                   /\ after.split
                    /\ IF extendsSchema
                        THEN /\ before.phase = "legacy"
                             /\ after.phase = "added"
@@ -261,30 +278,37 @@ G01_AtomicPublication ==
                             /\ after.column = before.column
                    /\ \A s \in Shards :
                        after.rows[s] =
-                           before.rows[s] \cup {Row(w, s, write.kind, write.encoded)}
+                           {row \in previousRows : row.range = s} \cup
+                           {Row(w, s, write.kind, write.encoded)}
+
+\* OLAP-G01 (T01/T06). Required values are validated before publication.
+RequiredKeyPresent ==
+    \A s \in PhysicalShards(TableHead) :
+        \A row \in TableHead.rows[s] :
+            \E cell \in row.cells : cell.id = Key.id /\ cell.value # Null
 
 \* OLAP-G02 (T03). The conditional write compares the table revision, not
 \* just the schema revision. This also covers two data writers on one schema.
 G02_HeadCAS ==
-    \A v \in 2..Version : history[v].base = v - 1
+    TableHead.base = Version - 1
 
 \* Draft OLAP identity guarantees (T03/T06, U01). Rename keeps the ID,
 \* re-add allocates a fresh ID, and a captured write never changes its target.
 StableColumnIds ==
-    \A v \in 1..Version : history[v].column = ExpectedColumn(history[v].phase)
+    TableHead.column = ExpectedColumn(TableHead.phase)
 
 StableWriteBindings ==
-    \A v \in 2..Version :
-        LET w == history[v].writer
-        IN IF w = 0 THEN TRUE
-           ELSE LET write == writes[w]
-                IN /\ write.encoded.id = write.bound.id
-                   /\ write.kind \in {"null", "value"} =>
-                          write.bound.id = history[v - 1].column.id
+    LET w == TableHead.writer
+    IN IF w = 0 THEN TRUE
+       ELSE LET write == writes[w]
+            IN /\ write.encoded.id = write.bound.id
+               /\ write.kind \in {"null", "value"} =>
+                      write.bound.id = history[Version - 1].column.id
 
 G06_PinnedSnapshot ==
     \A scan \in scans :
         /\ scan.revision = pin
+        /\ scan.shard \in PhysicalShards(history[pin])
         /\ scan.columns = VisibleColumns(history[pin].column)
 
 \* A missing stable ID reads as NULL, regardless of names or legacy layout.
@@ -305,6 +329,6 @@ G06_NullableProjection ==
 G02_PendingSettles ==
     /\ (edit.base # 0) ~> (edit = NewEdit)
     /\ \A w \in Writers :
-        (writes[w].status = "pending") ~> (writes[w].status \in {"committed", "conflict"})
+        (writes[w].status = "pending") ~> (writes[w].status \in Decided)
 
 =============================================================================

@@ -13,9 +13,9 @@ StopReasons == {"cancelled", "failed"}
 \* OLAP-G07 (M01/M02). Model wide, narrow and oversized shard jobs.
 \* Use overlapping allocation capacities for input, decode/sort and output.
 InputBytes == <<2, 1, 3>>
-DecodePeak == <<4, 3, 7>>
-EncodePeak == <<3, 2, 6>>
-Peak(k) == DecodePeak[k]
+DecodePeak == <<4, 2, 7>>
+EncodePeak == <<3, 3, 6>>
+Peak(k) == IF DecodePeak[k] >= EncodePeak[k] THEN DecodePeak[k] ELSE EncodePeak[k]
 
 VARIABLES limit, jobs
 
@@ -82,7 +82,8 @@ CancelQueued(k) ==
 SignalStop(k, reason) ==
     /\ jobs[k].status \in Active \ {"stopping"}
     /\ jobs' = [jobs EXCEPT ![k].status = "stopping", ![k].stop = reason,
-                           ![k].held = IF Mutant = "release_on_signal" THEN 0 ELSE @]
+                           ![k].held = IF Mutant = "release_on_signal" /\ jobs[k].owned > 0
+                                       THEN 0 ELSE @]
     /\ UNCHANGED limit
 
 Release(k) ==

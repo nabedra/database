@@ -53,3 +53,9 @@ Independent read, model coverage, mutants and attested check runs are pending.
 | Slow first shard plus retry and cancellation | Bound the ordered scheduling window. Identify partials by snapshot, logical shard and accepted attempt. Charge buffered partials and overlapping attempts until actual completion. Release once on disposal. Test delayed first partial, duplicate completion and cancellation under saturation. |
 
 The control objects required for replay and recovery belong under a reserved database prefix distinct from every table data prefix. A retired control head can serve as the permanent sweep record. A name resolves from the namespace; an existing SDK table handle resolves by UUID. The cold-start barrier is paid only on takeover. Trace safety at each crash cut independently of the ECS success-path workload.
+
+### Physical layout and rollout
+
+Reuse the existing tables/<uuid>/ prefix as the table folder. Namespace resolution maps a human name to this UUID once. Keep immutable Parquet shards and key-range manifest pages below the UUID prefix. Store control heads, retry bindings and retirement records in disjoint typed paths. Each worker uses the same S3 bucket and database prefix. ECS worker tasks use distinct node IDs, reachable advertised endpoints and the existing worker enrollment flow. Verify two distinct EC2 container instances and at least one successful shard job on each before claiming multi-host execution.
+
+Use a fresh demo prefix with the new catalog format. Old writers reject the new root version. Startup validates format before enrollment or mutation. For a versioned test bucket, enumerate and delete only object versions and delete markers owned by the retired UUID. Handle partial batch-delete failures and pagination across retries. An empty version listing for that generation is the physical deletion oracle.

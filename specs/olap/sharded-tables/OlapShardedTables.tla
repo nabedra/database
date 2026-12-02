@@ -1,7 +1,7 @@
 -------------------------- MODULE OlapShardedTables --------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Nil, Mutant, Readers, SecondTargets
+CONSTANTS Nil, Mutant, Readers, SecondTargets, FenceMain
 
 Names == {"main", "other"}
 Main == <<"main", 1>>
@@ -16,7 +16,8 @@ WriteFiles(t, r) == {Part(t, r, 1), Part(t, r, 2)}
 FileKeys == {InitialFile(t) : t \in Tables}
             \cup {Part(t, r, k) : t \in Tables, r \in Requests, k \in 1..2}
 Prefix(t) == {f \in FileKeys : f[1] = t}
-NewHead(t) == [phase |-> "open", rev |-> 0, files |-> {InitialFile(t)}]
+NewHead(t) == [phase |-> "open", rev |-> 0, term |-> 0, files |-> {InitialFile(t)}]
+ClosedRead == [table |-> Nil, rev |-> 0, files |-> {}, pinned |-> FALSE, phase |-> "closed"]
 
 ASSUME /\ SecondTargets \subseteq Names /\ SecondTargets # {}
        /\ Readers # {}
@@ -34,15 +35,20 @@ Init ==
     /\ writes = [r \in Requests |-> Nil]
     /\ reads = [p \in Readers |-> Nil]
     /\ service = [online |-> TRUE, crashed |-> FALSE, swept |-> {}]
-    /\ observed = [timedOut |-> Nil, lost |-> Nil, replays |-> {},
+    /\ observed = [bound |-> {Main, Other}, timedOut |-> FALSE, lost |-> Nil,
+                   replays |-> {}, dropReplayed |-> FALSE,
                    timeoutSafe |-> TRUE, replaySafe |-> TRUE]
 
 Open(t) == IF t \in Tables THEN heads[t] # Nil /\ heads[t].phase = "open" ELSE FALSE
 Sealed(t) == IF heads[t] = Nil THEN FALSE ELSE heads[t].phase = "sealed"
-Released(t) == heads[t] # Nil /\ names[t[1]] # t
+PeerRevision(t) == heads[IF t = Other THEN Main ELSE Other].rev
+NameReleased(t) == names[t[1]] # t
+Released(t) == t \in observed.bound /\ NameReleased(t)
 Pins(t) == {p \in Readers : IF reads[p] = Nil THEN FALSE
                              ELSE reads[p].table = t /\ reads[p].pinned}
 InPhase(r, phase) == IF writes[r] = Nil THEN FALSE ELSE writes[r].phase = phase
+SettledWrite(w, phase) ==
+    [w EXCEPT !.phase = phase, !.base = 0, !.peerBase = 0, !.baseFiles = {}]
 
 \* OLAP-G01/G02. An admitted request carries a durable UUID binding. The first
 \* file can already exist when its other PUT is queued. Only a head CAS
@@ -52,7 +58,9 @@ PrepareWrite(r, n) ==
     /\ writes[r] = Nil
     /\ Open(t)
     /\ writes' = [writes EXCEPT ![r] =
-          [table |-> t, base |-> heads[t].rev, baseFiles |-> heads[t].files,
+          [table |-> t, body |-> "original", term |-> heads[t].term,
+           base |-> heads[t].rev, peerBase |-> PeerRevision(t),
+           baseFiles |-> heads[t].files,
            phase |-> "prepared"]]
     /\ files' = files \cup {Part(t, r, 1)}
     /\ UNCHANGED <<names, heads, decisions, tombstones, reads, service, observed>>
@@ -78,46 +86,61 @@ ApplyHeadCAS(r) ==
         t == w.table
     IN
     /\ InPhase(r, "pending")
-    /\ (Open(t) /\ (w.base = heads[t].rev \/ Mutant = "ignore_cas"))
+    /\ (Open(t) /\ (w.base = heads[t].rev \/ Mutant = "ignore_cas")
+                /\ (Mutant # "cross_table_cas" \/ w.peerBase = PeerRevision(t)))
        \/ (Sealed(t) /\ Mutant = "publish_sealed")
     /\ heads' = [heads EXCEPT ![t].rev = @ + 1,
                               ![t].files = w.baseFiles \cup WriteFiles(t, r)]
     /\ decisions' = [decisions EXCEPT ![r] =
-          [table |-> t, body |-> "original", revision |-> heads'[t].rev]]
-    /\ writes' = [writes EXCEPT ![r].phase = "committed"]
+          [table |-> t, body |-> w.body, revision |-> heads'[t].rev]]
+    /\ writes' = [writes EXCEPT ![r] = SettledWrite(w, "committed")]
     /\ UNCHANGED <<names, files, tombstones, reads, service, observed>>
 
 RebaseWrite(r) ==
     LET t == writes[r].table IN
     /\ InPhase(r, "pending")
     /\ Open(t)
+    /\ writes[r].term = heads[t].term \/ Mutant = "rebase_obsolete_writer"
     /\ writes[r].base # heads[t].rev
+       \/ (Mutant = "cross_table_cas" /\ writes[r].peerBase # PeerRevision(t))
     /\ writes' = [writes EXCEPT ![r].base = heads[t].rev,
+                                ![r].peerBase = PeerRevision(t),
                                 ![r].baseFiles = heads[t].files,
-                                ![r].phase = "ready"]
+                                ![r].phase = IF Mutant = "no_rebase" THEN "stalled" ELSE "ready"]
     /\ UNCHANGED <<names, heads, files, decisions, tombstones, reads, service, observed>>
 
-RejectSealedWrite(r) ==
+RejectBlockedWrite(r) ==
+    LET w == writes[r] IN
     /\ InPhase(r, "pending")
-    /\ Sealed(writes[r].table)
-    /\ writes' = [writes EXCEPT ![r].phase = "rejected"]
+    /\ Sealed(w.table) \/ w.term # heads[w.table].term
+    /\ writes' = [writes EXCEPT ![r] = SettledWrite(@, "rejected")]
     /\ UNCHANGED <<names, heads, files, decisions, tombstones, reads, service, observed>>
 
-\* OLAP-G03/G05. An unresolved timeout is not a terminal decision. Exact
-\* retries locate the original UUID before consulting the reusable name.
+\* OLAP-G03/G05. Retries locate the original UUID before consulting the
+\* reusable name. Absence from a sealed head proves a pending CAS lost.
+Answer(kind, decision) == [kind |-> kind, decision |-> decision]
+
+UndecidedOutcome(w) ==
+    IF w.term # heads[w.table].term THEN "fenced"
+    ELSE IF Sealed(w.table) THEN "sealed" ELSE "unknown"
+
 Lookup(r, t, body) ==
     LET d == decisions[r] IN
-    IF d = Nil THEN "unknown"
-    ELSE IF d.table # t THEN "unknown"
-    ELSE IF d.body # body THEN "conflict"
-    ELSE d
+    IF writes[r].table # t THEN Answer("unknown", Nil)
+    ELSE IF body # writes[r].body THEN Answer("conflict", Nil)
+    ELSE IF d # Nil THEN Answer("committed", d)
+    ELSE Answer(UndecidedOutcome(writes[r]), Nil)
 
 Timeout(r) ==
     /\ InPhase(r, "pending")
-    /\ observed.timedOut = Nil
-    /\ LET answer == IF Mutant = "timeout_rejects" THEN "not_applied"
-                     ELSE Lookup(r, writes[r].table, "original")
-       IN observed' = [observed EXCEPT !.timedOut = r, !.timeoutSafe = answer = "unknown"]
+    /\ ~observed.timedOut
+    /\ LET t == writes[r].table
+           answer == IF Mutant = "timeout_rejects" THEN Answer("not_applied", Nil)
+                     ELSE Lookup(r, t, "original")
+       IN observed' = [observed EXCEPT !.timedOut = TRUE,
+                         !.timeoutSafe = answer.kind = "unknown"
+                                      \/ (answer.kind = "sealed" /\ Sealed(t))
+                                      \/ (answer.kind = "fenced" /\ writes[r].term # heads[t].term)]
     /\ UNCHANGED <<names, heads, files, decisions, tombstones, writes, reads, service>>
 
 LoseReply(r) ==
@@ -129,25 +152,32 @@ LoseReply(r) ==
 ReplayDecision(r, reason) ==
     LET t == writes[r].table
         route == IF Mutant = "replay_by_name" THEN names[t[1]] ELSE t
-        expected == decisions[r]
+        expected == IF InPhase(r, "committed") THEN Answer("committed", decisions[r])
+                    ELSE Answer(UndecidedOutcome(writes[r]), Nil)
     IN
-    /\ InPhase(r, "committed")
     /\ <<r, reason>> \notin observed.replays
     /\ observed' = [observed EXCEPT !.replays = @ \cup {<<r, reason>>},
                      !.replaySafe = @ /\ Lookup(r, route, "original") = expected
-                                      /\ Lookup(r, route, "different") = "conflict"]
+                                      /\ Lookup(r, route, "different") = Answer("conflict", Nil)]
     /\ UNCHANGED <<names, heads, files, decisions, tombstones, writes, reads, service>>
 
-RecoverLostReply(r) == observed.lost = r /\ ReplayDecision(r, "lost")
+RecoverLostReply(r) == service.online /\ observed.lost = r /\ ReplayDecision(r, "lost")
 
 ReplayAfterRecreate(r) ==
-    /\ InPhase(r, "committed")
+    /\ InPhase(r, "committed") \/ InPhase(r, "rejected")
     /\ writes[r].table = Main
     /\ names["main"] = Replacement
     /\ files \cap Prefix(Main) = {}
     /\ ReplayDecision(r, "recreated")
 
-\* OLAP-G04. The sealing CAS invalidates the captured revision and closes
+\* OLAP-G04. A representative per-table takeover CAS invalidates the
+\* previous revision. Rebase must still respect the immutable admission term.
+FenceHead ==
+    /\ FenceMain /\ Open(Main) /\ heads[Main].term = 0
+    /\ heads' = [heads EXCEPT ![Main].term = 1, ![Main].rev = @ + 1]
+    /\ UNCHANGED <<names, files, decisions, tombstones, writes, reads, service, observed>>
+
+\* The sealing CAS invalidates the captured revision and closes
 \* pin admission. The marker is durable before name release. Retry operates
 \* on the UUID and the release CAS compares the name's current UUID.
 SealHead ==
@@ -169,13 +199,26 @@ ReleaseName ==
     /\ names' = [names EXCEPT !["main"] = Nil]
     /\ UNCHANGED <<heads, files, decisions, tombstones, writes, reads, service, observed>>
 
+\* The UUID's head and initial data exist before the empty-name CAS.
+ProvisionReplacement ==
+    /\ names["main"] = Nil /\ heads[Replacement] = Nil
+    /\ heads' = [heads EXCEPT ![Replacement] = NewHead(Replacement)]
+    /\ files' = files \cup {InitialFile(Replacement)}
+    /\ UNCHANGED <<names, decisions, tombstones, writes, reads, service, observed>>
+
 Recreate ==
     LET t == IF Mutant = "reuse_uuid" THEN Main ELSE Replacement IN
-    /\ names["main"] = Nil /\ heads[Replacement] = Nil
+    /\ names["main"] = Nil /\ heads[Replacement] # Nil
     /\ names' = [names EXCEPT !["main"] = t]
-    /\ heads' = [heads EXCEPT ![t] = NewHead(t)]
-    /\ files' = files \cup {InitialFile(t)}
-    /\ UNCHANGED <<decisions, tombstones, writes, reads, service, observed>>
+    /\ observed' = [observed EXCEPT !.bound = @ \cup {t}]
+    /\ UNCHANGED <<heads, files, decisions, tombstones, writes, reads, service>>
+
+ReplayDrop ==
+    /\ service.online /\ NameReleased(Main) /\ Main \in tombstones
+    /\ names["main"] = Replacement /\ ~observed.dropReplayed
+    /\ names' = IF Mutant = "retry_drop_by_name" THEN [names EXCEPT !["main"] = Nil] ELSE names
+    /\ observed' = [observed EXCEPT !.dropReplayed = TRUE]
+    /\ UNCHANGED <<heads, files, decisions, tombstones, writes, reads, service>>
 
 \* OLAP-STR-G01. Name resolution is speculative. Register the exact head
 \* snapshot at the UUID authority before GET. A successful pin survives DROP
@@ -205,21 +248,25 @@ ReadSnapshot(p) ==
 
 CloseSnapshot(p) ==
     /\ reads[p] # Nil /\ reads[p].phase # "closed"
-    /\ reads' = [reads EXCEPT ![p].phase = "closed", ![p].pinned = FALSE]
+    /\ reads' = [reads EXCEPT ![p] = ClosedRead]
     /\ UNCHANGED <<names, heads, files, decisions, tombstones, writes, service, observed>>
 
 \* The scanner rereads durable tombstones after a crash. A sweep can run
 \* while an already authorized PUT is in flight, then run again after it
 \* lands. The marker and decision metadata are outside the swept prefix.
 Sweep ==
-    /\ service.online /\ Main \in tombstones /\ Released(Main)
+    /\ service.online /\ Main \in tombstones /\ NameReleased(Main)
     /\ Pins(Main) = {} \/ Mutant = "sweep_pinned"
     /\ files \cap Prefix(Main) # {}
     /\ Mutant # "one_sweep" \/ Main \notin service.swept
-    /\ files' = files \ Prefix(Main)
+    /\ files' = IF Mutant = "sweep_by_name" THEN {f \in files : f[1][1] # "main"}
+                ELSE files \ Prefix(Main)
     /\ tombstones' = IF Mutant = "sweep_tombstone" THEN tombstones \ {Main} ELSE tombstones
     /\ service' = [service EXCEPT !.swept = @ \cup {Main}]
     /\ UNCHANGED <<names, heads, decisions, writes, reads, observed>>
+
+FirstSweep == Main \notin service.swept /\ Sweep
+RepeatSweep == Main \in service.swept /\ Sweep
 
 CrashMaintenance ==
     /\ ~service.crashed
@@ -231,40 +278,51 @@ RestartMaintenance ==
     /\ service' = [service EXCEPT !.online = TRUE]
     /\ UNCHANGED <<names, heads, files, decisions, tombstones, writes, reads, observed>>
 
+WaitForClient ==
+    /\ service.online
+    /\ \A r \in Requests : ~InPhase(r, "pending") /\ ~InPhase(r, "uploading")
+    /\ UNCHANGED vars
+
 Next ==
     \/ \E r \in Requests : \E n \in Targets(r) : PrepareWrite(r, n)
     \/ \E r \in Requests :
            \/ SendPartPut(r) \/ DeliverPartPut(r) \/ SubmitHeadCAS(r)
-           \/ ApplyHeadCAS(r) \/ RebaseWrite(r) \/ RejectSealedWrite(r)
+           \/ ApplyHeadCAS(r) \/ RebaseWrite(r) \/ RejectBlockedWrite(r)
            \/ Timeout(r) \/ LoseReply(r) \/ RecoverLostReply(r) \/ ReplayAfterRecreate(r)
-    \/ SealHead \/ PersistTombstone \/ ReleaseName \/ Recreate
+    \/ FenceHead \/ SealHead \/ PersistTombstone \/ ReleaseName
+    \/ ProvisionReplacement \/ Recreate \/ ReplayDrop
     \/ \E p \in Readers : ResolveSnapshot(p) \/ PinSnapshot(p) \/ ReadSnapshot(p) \/ CloseSnapshot(p)
-    \/ Sweep \/ CrashMaintenance \/ RestartMaintenance
-    \/ UNCHANGED vars
+    \/ FirstSweep \/ RepeatSweep \/ CrashMaintenance \/ RestartMaintenance
+    \/ WaitForClient
+
+ResolveHeadCAS(r) == ApplyHeadCAS(r) \/ RebaseWrite(r) \/ RejectBlockedWrite(r)
 
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(RestartMaintenance)
     /\ WF_vars(PersistTombstone) /\ WF_vars(ReleaseName) /\ WF_vars(Sweep)
-    /\ \A r \in Requests : WF_vars(SendPartPut(r)) /\ WF_vars(DeliverPartPut(r))
+    /\ \A r \in Requests :
+        /\ WF_vars(SendPartPut(r)) /\ WF_vars(DeliverPartPut(r))
+        /\ WF_vars(SubmitHeadCAS(r)) /\ WF_vars(ResolveHeadCAS(r))
 
 TypeOK ==
     /\ names \in [Names -> Tables \cup {Nil}]
     /\ heads \in [Tables -> {Nil} \cup
-                  [phase : {"open", "sealed"}, rev : 0..3, files : SUBSET FileKeys]]
+                  [phase : {"open", "sealed"}, rev : 0..4, term : 0..1, files : SUBSET FileKeys]]
     /\ files \subseteq FileKeys /\ tombstones \subseteq Tables
     /\ decisions \in [Requests -> {Nil} \cup
-                      [table : Tables, body : {"original"}, revision : 1..3]]
+                      [table : Tables, body : {"original"}, revision : 1..4]]
     /\ writes \in [Requests -> {Nil} \cup
-                   [table : Tables, base : 0..3, baseFiles : SUBSET FileKeys,
-                    phase : {"prepared", "uploading", "ready", "pending", "committed", "rejected"}]]
-    /\ reads \in [Readers -> {Nil} \cup
-                  [table : Tables, rev : 0..3, files : SUBSET FileKeys,
-                   pinned : BOOLEAN, phase : {"selected", "reading", "closed"}]]
+                   [table : Tables, body : {"original"}, term : 0..1, base : 0..4, peerBase : 0..4,
+                    baseFiles : SUBSET FileKeys,
+                    phase : {"prepared", "uploading", "ready", "pending", "committed", "rejected", "stalled"}]]
+    /\ reads \in [Readers -> {Nil, ClosedRead} \cup
+                  [table : Tables, rev : 0..4, files : SUBSET FileKeys,
+                   pinned : BOOLEAN, phase : {"selected", "reading"}]]
     /\ service \in [online : BOOLEAN, crashed : BOOLEAN, swept : SUBSET Tables]
-    /\ observed \in [timedOut : Requests \cup {Nil}, lost : Requests \cup {Nil},
+    /\ observed \in [bound : SUBSET Tables, timedOut : BOOLEAN, lost : Requests \cup {Nil},
                      replays : SUBSET (Requests \X {"lost", "recreated"}),
-                     timeoutSafe : BOOLEAN, replaySafe : BOOLEAN]
+                     dropReplayed : BOOLEAN, timeoutSafe : BOOLEAN, replaySafe : BOOLEAN]
 
 VisibleFilesExist == \A t \in Tables : Open(t) => heads[t].files \subseteq files
 PublishedDecisionsVisible ==
@@ -272,7 +330,7 @@ PublishedDecisionsVisible ==
         LET d == decisions[r] IN
         IF d = Nil THEN TRUE ELSE Open(d.table) => WriteFiles(d.table, r) \subseteq heads[d.table].files
 
-TimeoutIsUnknown == observed.timeoutSafe
+TimeoutNeedsProof == observed.timeoutSafe
 ReplayIsExact == observed.replaySafe
 ReleasedHeadIsSealed == \A t \in Tables : Released(t) => Sealed(t)
 ReleasedHasMarker == \A t \in Tables : Released(t) => t \in tombstones
@@ -281,13 +339,24 @@ PinnedFilesExist == \A t \in Tables : \A p \in Pins(t) : reads[p].files \subsete
 
 FreshNameBinding ==
     \A n \in Names :
-        (names'[n] # Nil /\ names'[n] # names[n]) => heads[names'[n]] = Nil
+        (names'[n] # Nil /\ names'[n] # names[n]) => names'[n] \notin observed.bound
 FreshGeneration == [][FreshNameBinding]_vars
 
 CommitFromOpenHead ==
     \A r \in Requests :
         decisions'[r] # decisions[r] => Open(decisions'[r].table)
 SealFencesPublication == [][CommitFromOpenHead]_vars
+
+CommitFromCurrentTerm ==
+    \A r \in Requests :
+        decisions'[r] # decisions[r] => writes[r].term = heads[decisions'[r].table].term
+TermFencesPublication == [][CommitFromCurrentTerm]_vars
+
+RebaseOnOwnConflict ==
+    \A r \in Requests :
+        (InPhase(r, "pending") /\ InPhase(r, "ready")') =>
+            LET w == writes[r] IN w.base # heads[w.table].rev
+TableLocalCAS == [][RebaseOnOwnConflict]_vars
 
 PinFromCurrentHead ==
     \A p \in Readers :
@@ -298,6 +367,9 @@ PinFromCurrentHead ==
 PinLinearizes == [][PinFromCurrentHead]_vars
 
 DropCompletes == Sealed(Main) ~> Released(Main)
+WritesSettle ==
+    \A r \in Requests :
+        (writes[r] # Nil) ~> (InPhase(r, "committed") \/ InPhase(r, "rejected"))
 CanStillUpload(t) ==
     \E r \in Requests :
         (InPhase(r, "prepared") \/ InPhase(r, "uploading")) /\ writes[r].table = t
