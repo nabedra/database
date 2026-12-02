@@ -27,6 +27,7 @@ use axum::{
     routing::{get, post},
 };
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
@@ -600,23 +601,75 @@ async fn internal(State(worker): State<Arc<Worker>>, request: Request<Body>) -> 
             .unwrap()
     })
 }
+struct WorkerStartup {
+    started: Instant,
+    stage: &'static str,
+    stage_started: Instant,
+    enrollment_statuses: BTreeMap<u16, u32>,
+    enrollment_request_failures: u32,
+    enrollment_reply_failures: u32,
+    enrollment_max_request_ms: u128,
+}
+
+impl WorkerStartup {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            stage: "bootstrap",
+            stage_started: started,
+            enrollment_statuses: BTreeMap::new(),
+            enrollment_request_failures: 0,
+            enrollment_reply_failures: 0,
+            enrollment_max_request_ms: 0,
+        }
+    }
+
+    fn set_stage(&mut self, stage: &'static str) {
+        self.stage = stage;
+        self.stage_started = nabedra_rt::time::now();
+    }
+
+    fn log_failure(&self, code: ErrorCode) {
+        let now = nabedra_rt::time::now();
+        eprintln!(
+            "nabedra-db: worker failed stage={} code={code:?} elapsed_ms={} stage_ms={} enrollment_statuses={:?} enrollment_request_failures={} enrollment_reply_failures={} enrollment_max_request_ms={}",
+            self.stage,
+            now.saturating_duration_since(self.started).as_millis(),
+            now.saturating_duration_since(self.stage_started)
+                .as_millis(),
+            self.enrollment_statuses,
+            self.enrollment_request_failures,
+            self.enrollment_reply_failures,
+            self.enrollment_max_request_ms,
+        );
+    }
+}
+
 pub async fn run_worker(path: PathBuf) -> std::result::Result<(), &'static str> {
     let (cpu, threads) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .map_err(|_| "worker initialization failed")?;
-    let result = worker_process(path, cpu)
+    let mut startup = WorkerStartup::new(nabedra_rt::time::now());
+    let result = worker_process(path, cpu, &mut startup)
         .await
-        .map_err(|_| "worker runtime failed");
+        .map_err(|error| {
+            startup.log_failure(error.code);
+            "worker runtime failed"
+        });
     let joined = threads
         .shutdown()
         .await
         .map_err(|_| "worker shutdown failed");
     result.and(joined)
 }
-async fn worker_process(path: PathBuf, cpu_pool: WorkerPool) -> Result<()> {
-    let deadline = nabedra_rt::time::now() + Duration::from_secs(30);
+async fn worker_process(
+    path: PathBuf,
+    cpu_pool: WorkerPool,
+    startup: &mut WorkerStartup,
+) -> Result<()> {
+    let deadline = startup.started + Duration::from_secs(30);
     let ready = Arc::new(
         cpu(&cpu_pool, move |runtime| {
             prepare_bootstrap(&path, deadline.into_std())
@@ -625,6 +678,7 @@ async fn worker_process(path: PathBuf, cpu_pool: WorkerPool) -> Result<()> {
         })
         .await?,
     );
+    startup.set_stage("bind");
     let input = &ready.prepared.input.value;
     let namespace = match &input.template.storage {
         crate::cluster::configuration::Storage::Http(s) => &s.namespace,
@@ -695,6 +749,7 @@ async fn worker_process(path: PathBuf, cpu_pool: WorkerPool) -> Result<()> {
         "{}",
         serde_json::json!({"bound_url":format!("{}://{}",if ready.prepared.tls.is_some(){"https"}else{"http"},listener.local_addr().map_err(|_|unavailable())?),"resources":input.template.worker_resources(),"coordination_slots":super::queue_runtime::coordination_capacity(&input.template)?,"job_coordination_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"data_connection_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"queue_ingress_connection_slots":16,"queue_receipt_connection_slots":8,"queue_replica_connection_slots":8,"queue_bootstrap_connection_slots":4,"control_connection_slots":8,"header_connection_slots":24,"outgoing_stream_slots":super::queue_runtime::outgoing_capacity(&input.template)?,"control_threads":2,"network_threads":2,"blocking_threads":4,"control_transport_slots":8})
     );
+    startup.set_stage("enrollment");
     let coordination_slots = super::queue_runtime::coordination_capacity(&input.template)?;
     let enrollment=serde_json::to_vec(&serde_json::json!({"version":1,"cluster_id":input.cluster_id,"node_id":input.node_id,"request_id":input.request_id,"incarnation":incarnation,"session_id":session,"public_key":http::hex(&key.public_key()),"endpoint":input.advertise_url,"operation_slots":coordination_slots,"partition_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"queue_size":input.template.queue_size,"resources":input.template.worker_resources()})).map_err(|_|invalid())?;
     let unsigned = auth::EnrollmentUnsigned::decode(&enrollment).map_err(|_| invalid())?;
@@ -721,11 +776,23 @@ async fn worker_process(path: PathBuf, cpu_pool: WorkerPool) -> Result<()> {
                 )
                 .body(Body::from(enrollment.clone()))
                 .map_err(|_| invalid())?;
+            let request_started = nabedra_rt::time::now();
+            let response = client.request(request, deadline).await;
+            startup.enrollment_max_request_ms = startup.enrollment_max_request_ms.max(
+                nabedra_rt::time::now()
+                    .saturating_duration_since(request_started)
+                    .as_millis(),
+            );
+            let Ok(response) = response else {
+                startup.enrollment_request_failures += 1;
+                continue;
+            };
+            let status = response.status().as_u16();
+            *startup.enrollment_statuses.entry(status).or_default() += 1;
+            if status != 200 {
+                continue;
+            }
             let attempt = async {
-                let response = client.request(request, deadline).await?;
-                if response.status() != 200 {
-                    return Err(unavailable());
-                }
                 let length =
                     http::framing(response.headers(), 16 * 1024, false)?.ok_or_else(invalid)?;
                 let bytes = http::read_small(response.into_body(), length, deadline).await?;
@@ -744,12 +811,14 @@ async fn worker_process(path: PathBuf, cpu_pool: WorkerPool) -> Result<()> {
                 pin = Some(value);
                 break;
             }
+            startup.enrollment_reply_failures += 1;
         }
         if pin.is_none() {
             nabedra_rt::time::sleep(Duration::from_millis(100)).await;
         }
     }
     let pin = pin.ok_or_else(unavailable)?;
+    startup.set_stage("initialize");
     let partition_slots = super::queue_runtime::job_coordination_capacity(&input.template)?;
     let local = LocalAdmission::new_with_job_slots(
         input.cluster_id,
@@ -827,6 +896,7 @@ async fn worker_process(path: PathBuf, cpu_pool: WorkerPool) -> Result<()> {
         receiver.lock().unwrap().complete_initialization(process_ready,configured).map_err(|_|invalid())?;
         let tls=crate::runtime::retained_tls(ready.prepared.tls.as_ref())?;
         let worker=Arc::new(Worker{#[cfg(test)] test_job_barrier:Mutex::new(None),#[cfg(test)] test_terminal_replication_barrier:Mutex::new(None),ready,storage,registry,cpu:partition_pool.clone(),control_cpu:cpu_pool.clone(),control_budget,progress_budget,coordination_slots,signer,client,initialization,owners:owners.clone(),receiver,pin,process:Arc::new(process),operations:Executor::new(coordination_slots,0)?,partitions:Executor::new(partition_slots,0)?,controls:Executor::new(8,0)?,sending:Executor::new(partition_slots,0)?,operation_transport:Arc::new(Semaphore::new(coordination_slots)),partition_transport:Arc::new(Semaphore::new(partition_slots)),control_transport:Arc::new(Semaphore::new(8)),accepting:AtomicBool::new(true),queue:super::queue_runtime::QueueRuntime::new(),remote_scheduler:super::coordinator::RemoteScheduler::new()});
+        startup.set_stage("initialize_queue");
         worker.initialize_queue().await.inspect_err(|error| {
             eprintln!("nabedra-db: worker queue initialization failed: {error}");
         })?;
@@ -850,6 +920,7 @@ async fn worker_process(path: PathBuf, cpu_pool: WorkerPool) -> Result<()> {
         });
         let mut app=Router::new();for path in ["operations","jobs","readiness","dependencies/open","dependencies/close","drain"]{app=app.route(&format!("/internal/v1/{path}"),post(internal));}
         let app=app.route(super::queue_transport::PATH,post(super::queue_runtime::handler)).route(super::stream::PATH,post(super::stream::handler)).route("/health/live",get(||async{"true"})).with_state(worker.clone());
+        startup.set_stage("serve");
         let served=crate::runtime::serve_router_with_budget(listener,app,tls,partition_slots,async{crate::runtime::shutdown_signal().await;worker.accepting.store(false,Ordering::Release);worker.operations.stop_accepting();worker.partitions.stop_accepting();worker.controls.stop_accepting();}).await.map_err(|_|unavailable());
         worker.operations.drain().await;worker.partitions.drain().await;worker.controls.drain().await;worker.sending.drain().await;
         worker.queue.streams.stop();

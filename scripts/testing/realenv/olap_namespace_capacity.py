@@ -169,7 +169,38 @@ def cold_restart(cluster, retries):
     cluster.api.terminate()
     assert cluster.api.wait(30) == 0
     recovery_updates = cluster.start_api(cold=True, startup_timeout=120)
-    cluster.start_worker(0)
+    report("namespace-cold-api-ready", elapsed_seconds=time.monotonic() - started,
+           recovery_updates=recovery_updates)
+    worker_started = time.monotonic()
+    try:
+        cluster.start_worker(0)
+    except (AssertionError, OSError, subprocess.SubprocessError):
+        worker = cluster.workers.get(0)
+        details = {
+            "api_exit_code": cluster.api.poll(),
+            "worker_exit_code": worker.poll() if worker is not None else None,
+            "store_exit_code": cluster.store.poll() if cluster.store is not None else None,
+        }
+        try:
+            catalog = cluster.read_object("catalog.json") or {}
+            control = cluster.read_object("cluster/control.json") or {}
+            scheduler = control.get("scheduler", {})
+            node = next((node for node in control.get("nodes", [])
+                         if node["node_id"] == cluster.worker_ids[0]), {})
+            details.update(
+                catalog_term=catalog.get("fence", {}).get("scheduler_term"),
+                catalog_frozen=catalog.get("frozen"),
+                scheduler_term=scheduler.get("scheduler_term"),
+                has_coordinator=scheduler.get("coordinator_node") is not None,
+                worker_state=node.get("state"),
+                worker_registration=node.get("registration"),
+            )
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            details["snapshot_error"] = type(error).__name__
+        report("namespace-cold-worker-failed",
+               elapsed_seconds=time.monotonic() - worker_started, **details)
+        raise
+    report("namespace-cold-worker-ready", elapsed_seconds=time.monotonic() - worker_started)
 
     def accepts_membership():
         status, reply = call(cluster.url, "table.list_page", {"limit": 1, "cursor": None}, TOKEN, timeout=4)
