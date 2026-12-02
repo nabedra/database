@@ -62,15 +62,39 @@ class BenchmarkCluster(LoadCluster):
         return {'max_threads': threads, 'memory_limit_bytes': (512 + threads * 256) << 20,
                 'task_memory_limit_bytes': 256 << 20, 'control_memory_reserve_bytes': 128 << 20}
 
-    def manifest(self, name):
+    def read_object(self, key):
         with sqlite3.connect(self.database) as database:
-            body, = database.execute(
-                "SELECT body FROM objects WHERE key='scheduler/catalog.json'",
-            ).fetchone()
-        catalog = json.loads(body)
-        return catalog['commit_id'], {
-            STORE_PREFIX + file['object']: file for file in catalog['tables'][name]['data']['files']
-        }
+            body, = database.execute("SELECT body FROM objects WHERE key=?", ('scheduler/' + key,)).fetchone()
+        return json.loads(body)
+
+    def table_revision(self, table):
+        if self.catalog_format < 7:
+            return self.read_object('catalog.json')['commit_id']
+        return self.read_object(f'table-control/heads/{table.id}.json')['decision_head']
+
+    def wire_count(self, rows):
+        return str(rows) if self.catalog_format >= 8 else rows
+
+    def partitions(self, table, row_count):
+        if self.catalog_format < 7:
+            catalog = self.read_object('catalog.json')
+            return {STORE_PREFIX + file['object']: file for file in catalog['tables'][table.name]['data']['files']}
+        # Discover active partitions through the actual count jobs. Old and new
+        # range indexes have different encodings, and obsolete partition objects
+        # can remain in storage after a write.
+        identity = str(uuid.uuid4())
+        query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
+        status, reply = self.operation('query.count', dict(table_id=table.id, query=query), identity)
+        assert status == 200 and reply['data'] == self.wire_count(row_count), (status, reply)
+        files = {}
+        for record in self.traces(identity):
+            if record.get('task') == 'count' and record.get('status') == 200:
+                path = STORE_PREFIX + record['file']
+                partition = dict(byte_size=record['encoded_bytes'], payload_bytes=record['payload_bytes'],
+                                 row_count=record['rows'])
+                assert files.setdefault(path, partition) == partition, path
+        assert files and sum(partition['row_count'] for partition in files.values()) == row_count
+        return files
 
 
 def cgroup():
@@ -130,7 +154,7 @@ def ordinary_work(cluster, table, rows, rate, first_batch, stop):
         else:
             payload = {'table_id': table.id,
                        'query': {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}}
-            expected = len(rows)
+            expected = cluster.wire_count(len(rows))
         submitted = time.monotonic()
         identity = str(uuid.uuid4())
         envelope = {'request_id': identity, 'operation': operation, 'payload': payload}
@@ -268,7 +292,8 @@ def depth_summary(trials):
 def measure(cluster, observer, table, reference, workload, seed, result, save):
     db = Database(cluster.api_door.url, cluster.auth['data_token'], mode='olap', timeout=40)
     training, rows = seed_table(db, workload.name, workload.rows, workload.payload_width, seed)
-    catalog_commit, files = cluster.manifest(workload.name)
+    catalog_commit = cluster.table_revision(training)
+    files = cluster.partitions(training, len(rows))
     jitter = {path: workload.storage_jitter_ms[index % len(workload.storage_jitter_ms)] / 1000
               for index, path in enumerate(files)}
     cluster.store_door.partition_read_delay_seconds = lambda path: jitter.get(path, 0)
@@ -297,7 +322,7 @@ def measure(cluster, observer, table, reference, workload, seed, result, save):
                 save()
                 print(json.dumps(dict(workload=workload.name, depth=depth, repetition=repetition,
                                       emitted_rows=item['emitted_rows'], elapsed=item['elapsed_seconds'])), flush=True)
-    assert cluster.manifest(workload.name)[0] == catalog_commit
+    assert cluster.table_revision(training) == catalog_commit
     if workload.ordinary_rate:
         assert all(item['ordinary_completed_while_streaming'] > 0 for item in observed['summary_by_depth'])
 
@@ -359,6 +384,7 @@ def main():
                 return value
 
             result['capabilities'] = wait_for(capabilities, 'stream benchmark requires depth two')
+            cluster.catalog_format = cluster.read_object('catalog.json')['format_version']
             db = Database(cluster.api_door.url, cluster.auth['data_token'], mode='olap', timeout=25)
             reference_table, reference_rows = seed_table(db, 'ordinary', 192, (24, 80), args.seed)
             for workload in workloads:

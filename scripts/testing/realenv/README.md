@@ -5,6 +5,24 @@ The host needs Docker and its Compose plugin for K03, and kind and kubectl
 for EV06 and EV07. The kind node image runs Kubernetes 1.34, so use a kubectl
 client within one minor version.
 
+## OLAP namespace capacity
+
+The Linux T1 check `olap-namespace-capacity` builds an OLAP binary and exercises
+8,000 names through the Python and TypeScript SDKs. The same fixture accepts
+`--profile dense` for 12,000 names. To use an already-built release binary and
+TypeScript SDK, run the following from the repository root.
+
+```sh
+PYTHONPATH=orm/python/src python3 -u scripts/testing/realenv/olap_namespace_capacity.py \
+  --binary server/target/release/nabedra-db --directory /tmp/olap-namespace-capacity
+```
+
+The check compares the serialized size with both former limits, checks the
+legacy listing error, verifies pinned and fresh membership across concurrent
+DDL and a cold restart, and reports coordinator peak RSS, elapsed time, and
+any transient request errors. Its HTTP object store and process logs live in
+the output directory.
+
 ## Events on kind
 
 The test uses the Events image built by the repository's Docker CI job. Run
