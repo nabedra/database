@@ -10,9 +10,18 @@ const checkedHeaders = ["authorization", "content-type", "x-nabedra-database", "
 const requestIdMarker = "@request_id"
 
 async function runOlap(url, action, input) {
-  const db = new Database({ url, token: "fixture", mode: "olap", database: "analytics-v1", timeout: 2 })
+  const db = new Database({ url, token: "fixture", mode: "olap", database: "analytics-v1", timeout: 2,
+    readRetries: action === "membership" ? 1 : 0 })
   try {
+    if (action === "membership") {
+      return await Array.fromAsync(db.tableMemberships(), entry => ({ name: entry.name, table_id: entry.tableId }))
+    }
+    if (action === "describe_id") {
+      const table = await db.tableById(input.table_id)
+      return { name: table.name, table_id: table.id }
+    }
     const table = await db.table(input.table)
+    if (action === "count_unbounded") return bigintText(await table.query().count())
     if (action === "insert") {
       assert.equal(await table.insert({ id: input.insert_id, age: BigInt(input.insert_age), active: true }), undefined)
       return null
@@ -40,11 +49,7 @@ async function runOlap(url, action, input) {
     const query = table.where(col("age").ge(BigInt(input.minimum_age)), { active: true })
       .select("id", "age").orderBy("age", true).limit(input.limit)
     if (action === "collect") return (await query.collect()).map(row => ({ ...row, age: bigintText(row.age) }))
-    if (action === "count") {
-      const count = await query.count()
-      assert.ok(Number.isSafeInteger(count))
-      return String(count)
-    }
+    if (action === "count") return bigintText(await query.count())
     if (action === "explain") return await query.explain()
     throw new Error(`Unknown OLAP operation ${action}`)
   } finally {
@@ -53,6 +58,8 @@ async function runOlap(url, action, input) {
 }
 
 function aggregateResult(row) {
+  assert.equal(typeof row.people, "bigint")
+  if (row.first_id !== null) assert.equal(typeof row.first_id, "string")
   // Bigints become decimal text so both ORMs compare int64 values exactly.
   return Object.fromEntries(Object.entries(row).map(([name, value]) =>
     [name, typeof value === "bigint" ? String(value) : value]))

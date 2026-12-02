@@ -92,8 +92,8 @@ The application gateway treats it as untrusted input and authorizes access;
 the selector itself grants no storage permissions.
 
 `read_retries` (0 to 10, default 0) lets the client send a failed read again.
-It covers the ordinary read requests: table discovery (`db.table()`,
-`db.tables()`), `get`, and a query's `collect`, `count` and `explain`. It
+It covers table discovery, including each membership page, `get`, and a
+query's `collect`, `count` and `explain`. It
 retries them only after `TransportError`, `OverloadedError` or `StorageError`.
 Each retry is a new request with a new request ID, after a random backoff that
 doubles up to 2 seconds. The client starts each attempt within the shared
@@ -206,6 +206,8 @@ operations use the table ID.
 | --- | --- |
 | `db.create_table(name, schema, key, *, format="parquet", nullable_columns=())` | New `Table`; an existing name raises `ConflictError`. |
 | `db.table(name)` | One discovered `Table`; a missing name raises `NotFoundError`. |
+| `db.table_memberships(*, page_size=100)` | Incremental OLAP iterator of `TableMembership` values with `name` and `table_id`. |
+| `db.table_by_id(table_id)` | Current OLAP descriptor for this exact table ID; a dropped generation raises `NotFoundError`. |
 | `db.tables()` | `list[Table]` sorted by name; `[]` if none exist. |
 | `table.insert(row)` | `None`; an existing key raises `ConflictError`. |
 | `table.insert_many(rows)` | Inserted `int` count from one atomic request. |
@@ -240,6 +242,31 @@ Missing tables raise `NotFoundError`, including through old handles after a
 drop. Recreating the same name gives a new ID; existing handles and their queries
 remain stale. Obtain a new handle with `db.table(name)`. Dropping a table does
 not delete retained S3 snapshots.
+
+On OLAP, `table_memberships()` reads names in ascending order from a snapshot
+captured when iteration starts. Set `page_size` from 1 to 1,000 to bound the
+number of entries per request. A cursor expires after 15 minutes of inactivity.
+An expired cursor raises `NotFoundError` and ends the iterator. A new iterator
+captures a fresh snapshot.
+
+Membership stays fixed while you iterate. A name dropped and recreated during
+the scan keeps its captured ID in the iterator. Use `table_by_id()` to resolve
+that generation's current schema.
+
+```python
+from nabedra import NotFoundError
+
+for member in db.table_memberships(page_size=200):
+    try:
+        table = db.table_by_id(member.table_id)
+    except NotFoundError:
+        continue  # This generation was dropped.
+    print(member.name, table.schema)
+```
+
+`tables()` collects current descriptors by captured ID and skips dropped
+generations. On servers that do not support membership pages, including OLTP,
+it uses the existing descriptor-list endpoint.
 
 ## Queries and expressions
 
@@ -279,7 +306,7 @@ returns an equivalent query. Repeated `select`, `group_by`, `aggregate`,
 | `order_by(column, desc=False)` | New query ordering by one column; `desc` must be an exact `bool`. An unknown column raises `ValidationError` at the terminal call. |
 | `limit(n)` | New query with a nonnegative exact `int` limit. `bool` is invalid. The server treats values above `2**64 - 1` as that maximum. |
 | `collect()` | `list[Row]` containing exactly the selected columns, or all columns by default; `[]` for no matches. |
-| `count()` | Integer count of matching rows after the explicit limit. |
+| `count()` | Exact Python `int` count of matching rows after the explicit limit. |
 | `explain()` | Textual plan using metadata only; no data scan or timing measurements. |
 
 `group_by` and `aggregate` are described in [Aggregates](#aggregates).
@@ -500,9 +527,10 @@ column, such as `"2026-12-01"`, and group by it.
 Requests and responses are capped at 8 MiB of encoded JSON, including envelopes.
 Batches and collected results are capped at 10,000 rows and schemas at 128 columns. OLAP tables grow across shards, each with a 64 MiB decoded memory budget. A result must fit the receipt envelope on
 both routes. Byte and memory limits can be reached before row limits. The server remains authoritative for
-stored data and commit validation. `count()` accepts nonnegative counts above
-100,000 and still enforces the query's explicit limit. Older ORM releases reject
-larger counts and need an upgrade.
+stored data and commit validation. OLAP sends `count()` and `agg.count()` results
+as decimal strings. The query API decodes them to Python `int` values, including
+counts above `2**64 - 1`. The receipt result for a low-level `submit()` call
+keeps the decimal string.
 
 The table/query methods remain synchronous; receipt submission and polling let
 clients release their connections while work runs. Keyed operations route to one

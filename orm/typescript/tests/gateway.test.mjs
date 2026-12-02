@@ -204,6 +204,26 @@ test("SL06 and U02 reject malformed bodies, spoofed identities, and oversize req
   assert.throws(() => new Gateway({ clusterUrl: "http://localhost", token: "private" }), TypeError)
 })
 
+test("the gateway forwards membership reads and rejects invalid page inputs", async t => {
+  const { gateway, received } = await fixture(t, response => send(response))
+  gateway.middleware(authorize)
+  const sendRead = (name, payload) => gateway.handle({
+    ...operation, body: Buffer.from(JSON.stringify({ request_id: requestId, operation: name, payload })),
+  })
+  for (const payload of [{}, { limit: 1 }, { cursor: runId }, { limit: 1000, cursor: runId },
+    { limit: null, cursor: null }]) {
+    assert.equal((await sendRead("table.list_page", payload)).status, 200)
+    assert.deepEqual(JSON.parse(received.at(-1).body).payload, payload)
+  }
+  assert.equal((await sendRead("table.describe_id", { table_id: tableId })).status, 200)
+  assert.equal((await sendRead("table.describe_id", {})).status, 400)
+  for (const payload of [{ bad: 1 }, { limit: 0 }, { limit: 1001 }, { limit: true }, { limit: 1.5 },
+    { cursor: "bad" }]) {
+    assert.equal((await sendRead("table.list_page", payload)).status, 400)
+  }
+  assert.equal(received.length, 6)
+})
+
 test("the gateway checks the shape of aggregate queries", async () => {
   const { operationPayload } = await import(new URL("../dist/gatewayProtocol.js", import.meta.url).href)
   const tableId = "12345678-1234-4234-8234-123456789abc"
@@ -213,11 +233,15 @@ test("the gateway checks the shape of aggregate queries", async () => {
     order_by: { column: "revenue", desc: true }, limit: 20n,
   }
   operationPayload("query.collect", { table_id: tableId, query })
+  operationPayload("query.collect", { table_id: tableId, query: {
+    ...query, aggregates: [{ name: "n", fn: "count", column: "x" }],
+  } })
   const many = Array.from({ length: 65 }, (_, index) => ({ name: `a${index}`, fn: "min", column: "x" }))
   const changes = [
     { group_by: [] }, { group_by: ["x", "x"] }, { group_by: Array.from({ length: 17 }, (_, index) => `k${index}`) },
     { group_by: "x" }, { aggregates: [] }, { aggregates: many },
-    { aggregates: [{ name: "n", fn: "count", column: "x" }] }, { aggregates: [{ name: "n", fn: "sum", column: null }] },
+    { aggregates: [{ name: "n", fn: "count", column: "bad name" }] },
+    { aggregates: [{ name: "n", fn: "sum", column: null }] },
     { aggregates: [{ name: "n", fn: "median", column: "x" }] },
     { aggregates: [{ name: "bad name", fn: "count", column: null }] }, { aggregates: [{ name: "n", fn: "count" }] },
     { aggregates: [{ name: "n", fn: "count", column: null, extra: 1 }] },

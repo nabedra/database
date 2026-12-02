@@ -60,7 +60,7 @@ class DatabaseInterfaceTests(unittest.TestCase):
                     self.assertEqual(request.get_header('Authorization'), 'Bearer ' + expected)
                     self.assertEqual(request.get_header('X-nabedra-database'), 'tenant-a')
                     request_id = json.loads(request.data)['request_id']
-                    body = json.dumps({'request_id': request_id, 'data': []}).encode()
+                    body = json.dumps({'request_id': request_id, 'data': {'entries': [], 'next': None}}).encode()
                     return Mock(status=200, headers={'Content-Type': 'application/json'},
                                 read=Mock(return_value=body))
                 with patch.object(db._transport._opener, 'open', side_effect=respond):

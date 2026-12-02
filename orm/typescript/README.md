@@ -29,6 +29,11 @@ get a table handle from `createTable`, its types follow the schema, so the
 compiler checks the keys, rows, updates, filter objects and projections you
 pass to it.
 
+`Query.count()` returns an exact `bigint` after applying the query limit.
+OLAP uses decimal strings for counts, including `agg.count()` results, and
+the query API decodes them as `bigint`. The receipt result for a low-level
+`submit()` call keeps the decimal string.
+
 Building a query is synchronous, and anything that talks to the server returns
 a promise. For an HTTPS server with a private CA, pass `caFile`. Timeouts are
 in seconds.
@@ -53,6 +58,34 @@ its timeout budget and uses the remaining time as a socket timeout. A
 response that keeps arriving can finish later. To track accepted work, use
 `submit` and save both IDs for later calls to `receipt`. HTTP 429 on submission is retryable and means
 the operation was not applied.
+
+## Table discovery
+
+On OLAP, `tableMemberships(pageSize = 100)` yields `TableMembership` values in
+ascending name order from a snapshot captured when iteration starts. Each
+request can return up to `pageSize` entries, from 1 to 1,000. A cursor expires
+after 15 minutes of inactivity. An expired cursor raises `NotFoundError` and
+ends the iterator. A new iterator captures a fresh snapshot.
+
+A name dropped and recreated during the scan keeps its captured `tableId`.
+Use `tableById()` to resolve the current schema of that generation.
+
+```typescript
+import { NotFoundError } from "nabedra"
+
+for await (const member of db.tableMemberships(200)) {
+  try {
+    const table = await db.tableById(member.tableId)
+    console.log(member.name, table.schema)
+  } catch (error) {
+    if (!(error instanceof NotFoundError)) throw error
+  }
+}
+```
+
+`tables()` collects current descriptors by captured ID and skips dropped
+generations. On servers that do not support membership pages, including OLTP,
+it uses the existing descriptor-list endpoint.
 
 ## Nullable columns
 

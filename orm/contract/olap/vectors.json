@@ -1,12 +1,138 @@
 {
   "input": {
     "table": "users",
+    "table_id": "00000000-0000-0000-0000-000000000010",
     "minimum_age": "9007199254740993",
     "insert_age": "9223372036854775807",
     "insert_id": "雪",
     "limit": 2
   },
   "operations": {
+    "membership_first": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[{\"name\":\"accounts\",\"table_id\":\"00000000-0000-0000-0000-000000000009\"}],\"next\":\"00000000-0000-0000-0000-000000000100\"}}"
+      },
+      "result": null
+    },
+    "membership_empty": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100,\"cursor\":\"00000000-0000-0000-0000-000000000100\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[],\"next\":\"00000000-0000-0000-0000-000000000101\"}}"
+      },
+      "result": null
+    },
+    "membership_transient": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100,\"cursor\":\"00000000-0000-0000-0000-000000000101\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 503,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"storage_unavailable\",\"message\":\"try again\",\"outcome\":\"not_applied\"}}"
+      },
+      "result": null
+    },
+    "membership": {
+      "setup": [
+        "membership_first",
+        "membership_empty"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100,\"cursor\":\"00000000-0000-0000-0000-000000000101\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[{\"name\":\"users\",\"table_id\":\"00000000-0000-0000-0000-000000000010\"}],\"next\":null}}"
+      },
+      "result": [
+        {
+          "name": "accounts",
+          "table_id": "00000000-0000-0000-0000-000000000009"
+        },
+        {
+          "name": "users",
+          "table_id": "00000000-0000-0000-0000-000000000010"
+        }
+      ]
+    },
+    "describe_id": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.describe_id\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000010\",\"name\":\"users\",\"schema\":{\"id\":\"utf8\",\"age\":\"int64\",\"active\":\"bool\"},\"key\":\"id\",\"format\":\"parquet\",\"nullable_columns\":[\"age\"],\"column_ids\":{\"id\":1,\"age\":2,\"active\":3}}}"
+      },
+      "result": {
+        "name": "users",
+        "table_id": "00000000-0000-0000-0000-000000000010"
+      }
+    },
+    "count_unbounded": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":null,\"filter\":null,\"group_by\":null,\"aggregates\":null,\"order_by\":null,\"limit\":null}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"18446744073709551617\"}"
+      },
+      "result": "18446744073709551617"
+    },
     "describe": {
       "setup": [],
       "request": {
@@ -66,7 +192,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":2}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"2\"}"
       },
       "result": "2"
     },
@@ -151,15 +277,15 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"active\":true,\"people\":2,\"total_age\":9223372036854775806,\"mean_age\":4.611686018427388e+18,\"first_id\":\"雪\",\"oldest\":4611686018427387903}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"active\":true,\"people\":\"18446744073709551617\",\"total_age\":9223372036854775806,\"mean_age\":4.611686018427388e+18,\"first_id\":\"9007199254740993\",\"oldest\":4611686018427387903}]}"
       },
       "result": [
         {
           "active": true,
-          "people": "2",
+          "people": "18446744073709551617",
           "total_age": "9223372036854775806",
           "mean_age": 4.611686018427388e+18,
-          "first_id": "雪",
+          "first_id": "9007199254740993",
           "oldest": "4611686018427387903"
         }
       ]
@@ -180,7 +306,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"people\":0,\"total_age\":0,\"mean_age\":null,\"first_id\":null}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"people\":\"0\",\"total_age\":0,\"mean_age\":null,\"first_id\":null}]}"
       },
       "result": [
         {
@@ -193,6 +319,213 @@
     }
   },
   "cases": [
+    {
+      "name": "count exceeds u64 with exact decimal digits",
+      "operation": "count_unbounded"
+    },
+    {
+      "name": "count exceeds JavaScript's safe integer boundary",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"9007199254740993\"}"
+      },
+      "result": "9007199254740993"
+    },
+    {
+      "name": "OLTP numeric count keeps its exact u64 value",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":18446744073709551615}"
+      },
+      "result": "18446744073709551615"
+    },
+    {
+      "name": "OLTP numeric count must fit u64",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":18446744073709551616}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"01\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"01\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"-1\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"-1\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"+1\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"+1\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"1.0\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"1.0\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"1e1\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"1e1\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"1\\n\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"1\\n\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"١\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"١\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "membership follows ordered pages including an empty continuation",
+      "operation": "membership"
+    },
+    {
+      "name": "retry resends the same membership cursor",
+      "operation": "membership",
+      "setup": [
+        "membership_first",
+        "membership_empty",
+        "membership_transient"
+      ]
+    },
+    {
+      "name": "membership expiry reports not found without restarting",
+      "operation": "membership",
+      "response": {
+        "status": 404,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"not_found\",\"message\":\"table list cursor not found\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "NotFoundError",
+        "status_code": 404,
+        "code": "not_found",
+        "outcome": "not_applied"
+      }
+    },
+    {
+      "name": "membership checks ordering across empty pages",
+      "operation": "membership",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[{\"name\":\"accounts\",\"table_id\":\"00000000-0000-0000-0000-000000000009\"}],\"next\":null}}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "membership rejects an unchanged cursor",
+      "operation": "membership",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[],\"next\":\"00000000-0000-0000-0000-000000000101\"}}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "description takes an exact membership ID",
+      "operation": "describe_id"
+    },
+    {
+      "name": "description reports a dropped generation",
+      "operation": "describe_id",
+      "response": {
+        "status": 404,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"not_found\",\"message\":\"table not found\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "NotFoundError",
+        "status_code": 404,
+        "code": "not_found",
+        "outcome": "not_applied"
+      }
+    },
     {
       "name": "projected rows preserve int64 and Unicode",
       "operation": "collect"
@@ -319,7 +652,7 @@
       "operation": "count",
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":3}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"3\"}"
       },
       "error": {
         "type": "ProtocolError",
@@ -439,7 +772,7 @@
       "operation": "aggregate",
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"active\":true,\"people\":2,\"total_age\":2,\"mean_age\":null,\"first_id\":\"雪\",\"oldest\":1}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"active\":true,\"people\":\"2\",\"total_age\":2,\"mean_age\":null,\"first_id\":\"雪\",\"oldest\":1}]}"
       },
       "error": {
         "type": "ProtocolError",

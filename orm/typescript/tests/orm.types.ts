@@ -1,4 +1,4 @@
-import { DB, Database, Query, agg, col, type AggregateRow, type Scalar, type Table } from "nabedra"
+import { DB, Database, Query, agg, col, type AggregateRow, type Scalar, type Table, type TableMembership } from "nabedra"
 import { Cache, type CacheOptions } from "nabedra/cache"
 
 const cacheOptions: CacheOptions = { namespace: "catalog", timeoutMs: 250, poolSize: 4 }
@@ -23,6 +23,17 @@ await table.insert({ id: "ada", age: 25n, active: true, score: 100 })
 await table.update("ada", { age: 26n })
 await table.upsert({ id: "ada", age: 25n, active: true, score: 100 })
 const query = table.where(col("age").ge(18n), { active: true }).orderBy("age", true)
+const exactCount: bigint = await query.count()
+void exactCount
+// @ts-expect-error Counts cannot be assigned to numbers.
+const unsafeCount: number = await query.count()
+const memberships: AsyncIterableIterator<TableMembership> = db.tableMemberships(1)
+for await (const entry of memberships) {
+  const liveTable: Table = await db.tableById(entry.tableId)
+  void liveTable
+  // @ts-expect-error The membership identifies a captured table generation.
+  entry.tableId = "other"
+}
 const rows: { id: string; age: bigint }[] = await query.select("id", "age").collect()
 const stream = query.select("id").stream({ batchRows: 64 })
 for await (const batch of stream) {

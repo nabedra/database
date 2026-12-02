@@ -5,12 +5,15 @@ import { once } from "node:events"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { Database, Expr, LimitExceededError, ProtocolError, Query, UnknownOutcomeError, ValidationError, col } from "nabedra"
+import {
+  Database, Expr, LimitExceededError, NotFoundError, ProtocolError, Query, TableMembership, UnknownOutcomeError,
+  ValidationError, col,
+} from "nabedra"
 import { parseJson } from "../dist/transport.js"
 
 test("T06/U02 ORM wire contract, validation and batch bounds", { timeout: 30_000 }, async (t) => {
   const requests = []
-  const tableId = "12345678-1234-1234-1234-123456789aBC"
+  const tableId = "12345678-1234-1234-1234-123456789abc"
   const schema = { id: String, age: BigInt, score: Number, active: Boolean }
   const descriptor = { id: tableId, name: "users", schema: { id: "utf8", age: "int64", score: "float64", active: "bool" }, key: "id", format: "parquet" }
   const row = { id: "é", age: 9223372036854775807n, score: -0, active: true }
@@ -25,7 +28,8 @@ test("T06/U02 ORM wire contract, validation and batch bounds", { timeout: 30_000
     const data = override ?? ({
       "table.create": JSON.stringify(descriptor),
       "table.describe": JSON.stringify(descriptor),
-      "table.list": JSON.stringify([descriptor]),
+      "table.list_page": JSON.stringify({ entries: [{ name: "users", table_id: tableId }], next: null }),
+      "table.describe_id": JSON.stringify(descriptor),
       "table.insert": "null",
       "table.insert_many": String(payload.rows?.length),
       "table.get": rowJson,
@@ -33,7 +37,7 @@ test("T06/U02 ORM wire contract, validation and batch bounds", { timeout: 30_000
       "table.upsert": "null",
       "table.delete": "false",
       "query.collect": '[{"id":"é","age":9223372036854775807}]',
-      "query.count": "1",
+      "query.count": '"1"',
       "query.explain": '"plan"',
       "table.drop": "null",
     })[operation]
@@ -60,16 +64,16 @@ test("T06/U02 ORM wire contract, validation and batch bounds", { timeout: 30_000
   assert.equal(await users.delete("é"), false)
   const query = users.where(col("age").ge(18n), { active: true }).select("id", "age").orderBy("age", true).limit(2)
   assert.deepEqual(await query.collect(), [{ id: "é", age: 9223372036854775807n }])
-  assert.equal(await query.count(), 1)
+  assert.equal(await query.count(), 1n)
   assert.equal(await query.explain(), "plan")
   assert.equal(await users.drop(), undefined)
   const ts = requests.splice(0)
 
   assert.deepEqual(ts.map(({ operation }) => operation), [
-    "table.create", "table.describe", "table.list", "table.insert", "table.insert_many", "table.get",
-    "table.update", "table.upsert", "table.delete", "query.collect", "query.count", "query.explain", "table.drop",
+    "table.create", "table.describe", "table.list_page", "table.describe_id", "table.insert", "table.insert_many",
+    "table.get", "table.update", "table.upsert", "table.delete", "query.collect", "query.count", "query.explain", "table.drop",
   ])
-  assert.deepEqual(ts[6].payload.values, { score: 3 })
+  assert.deepEqual(ts[7].payload.values, { score: 3 })
   const pythonBinary = process.env.NABEDRA_TEST_PYTHON
   await t.test("matches the Python operation envelopes", { skip: !pythonBinary }, async () => {
     const workload = `
@@ -113,7 +117,7 @@ assert users.drop() is None
   assert.throws(() => users.update("é", { id: "changed" }), ValidationError)
   assert.throws(() => users.query().limit(2 ** 53), ValidationError)
   const safe = users.query().limit(2n ** 53n)
-  assert.equal(await safe.count(), 1)
+  assert.equal(await safe.count(), 1n)
   assert.equal(requests.pop().payload.query.limit, 2n ** 53n)
   for (const bad of [true, NaN, -1, 0.5]) assert.throws(() => users.query().limit(bad), ValidationError)
   const base = new Query(users).where({ active: true })
@@ -169,4 +173,76 @@ assert users.drop() is None
   assert.equal(requests.pop().bytes, byteLimit)
   assert.throws(() => users.insertMany([{ ...row, id: text + "a" }]), LimitExceededError)
   assert.equal(requests.length, 0)
+})
+
+test("membership remains lazy and preserves exact table generations across changes", async (t) => {
+  const users = "12345678-1234-4234-8234-123456789abc"
+  const accounts = "22345678-1234-4234-8234-123456789abc"
+  const cursor = "32345678-1234-4234-8234-123456789abc"
+  const nextCursor = "42345678-1234-4234-8234-123456789abc"
+  const replacement = "52345678-1234-4234-8234-123456789abc"
+  const descriptor = { name: "users", schema: { id: "utf8" }, key: "id", format: "parquet" }
+  const membership = (entries, next) => [200, { entries, next }]
+  const firstPage = membership([{ name: "accounts", table_id: accounts }], cursor)
+  const lastPage = membership([{ name: "users", table_id: users }], null)
+  const missing = [404, { code: "not_found", message: "Table not found", outcome: "not_applied" }]
+  const requests = []
+  const replies = []
+  const app = createServer(async (req, res) => {
+    const parts = []
+    for await (const chunk of req) parts.push(chunk)
+    const { request_id, operation, payload } = JSON.parse(Buffer.concat(parts))
+    requests.push({ operation, payload })
+    const [status, data] = replies.shift()
+    const body = JSON.stringify({ request_id, [status === 200 ? "data" : "error"]: data })
+    res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) })
+    res.end(body)
+  })
+  app.listen(0, "127.0.0.1")
+  await once(app, "listening")
+  const db = new Database({ url: `http://127.0.0.1:${app.address().port}`, token: "test" })
+  t.after(() => {
+    db.close()
+    app.close()
+  })
+
+  const iterator = db.tableMemberships(1)
+  assert.deepEqual(requests, [])
+  replies.push(firstPage)
+  assert.deepEqual(await iterator.next(), { value: new TableMembership("accounts", accounts), done: false })
+  assert.deepEqual(requests.at(-1), { operation: "table.list_page", payload: { limit: 1 } })
+  replies.push([200, { ...descriptor, id: replacement }])
+  assert.equal((await db.table("users")).id, replacement)
+  replies.push(membership([], nextCursor), lastPage)
+  const entry = (await iterator.next()).value
+  assert.deepEqual(entry, new TableMembership("users", users))
+  assert.deepEqual(requests.slice(-2).map(req => req.payload), [
+    { limit: 1, cursor }, { limit: 1, cursor: nextCursor },
+  ])
+  replies.push(missing)
+  await assert.rejects(db.tableById(entry.tableId), NotFoundError)
+  assert.deepEqual(requests.at(-1), { operation: "table.describe_id", payload: { table_id: users } })
+  assert.equal((await iterator.next()).done, true)
+
+  replies.push(firstPage, missing, lastPage, [200, { ...descriptor, id: users }])
+  assert.deepEqual((await db.tables()).map(table => [table.id, table.schema]), [[users, { id: String }]])
+  assert.deepEqual(requests.slice(-4).map(req => req.operation), [
+    "table.list_page", "table.describe_id", "table.list_page", "table.describe_id",
+  ])
+  replies.push(
+    [400, { code: "unsupported_operation", message: "OLAP only", outcome: "not_applied" }],
+    [200, [{ ...descriptor, id: replacement }]],
+  )
+  assert.deepEqual((await db.tables()).map(table => table.id), [replacement])
+  assert.deepEqual(requests.slice(-2).map(req => req.operation), ["table.list_page", "table.list"])
+
+  const before = requests.length
+  for (const size of [0, 1001, true, 1.5, "1"]) {
+    await assert.rejects(db.tableMemberships(size).next(), ValidationError)
+  }
+  await assert.rejects(db.tableById("bad"), ValidationError)
+  assert.equal(requests.length, before)
+
+  replies.push([200, { ...descriptor, id: replacement }])
+  await assert.rejects(db.tableById(users), ProtocolError)
 })

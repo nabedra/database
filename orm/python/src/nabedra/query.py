@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import dataclass
+from decimal import Decimal
+import re
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar, overload
 from collections.abc import Mapping
@@ -29,6 +31,17 @@ _AGGREGATE_TYPES = {
     "sum": (int, float), "avg": (int, float), "min": (int, float, str), "max": (int, float, str),
 }
 _TYPE_NAMES = {int: "int", float: "float", str: "str", bool: "bool"}
+_DECIMAL_COUNT = re.compile(r'0|[1-9][0-9]*')
+
+
+def _decode_count(value: object, *, allow_numeric: bool = False) -> int:
+    if type(value) is str and _DECIMAL_COUNT.fullmatch(value):
+        # Decimal converts long valid strings exactly without changing Python's
+        # process-wide limit on converting decimal strings to integers.
+        return int(value) if len(value) <= 20 else int(Decimal(value))
+    if allow_numeric and type(value) is int and 0 <= value < 2**64:
+        return value
+    raise ProtocolError('Expected an exact nonnegative count')
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
@@ -202,21 +215,23 @@ class Query(Generic[_R]):
             raise ValidationError("Aggregate queries cannot be streamed; use collect()")
         return self._selection if self._selection is not None else tuple(self._schema)
 
-    def _result_columns(self) -> list[tuple[str, type, bool]]:
-        """Return each result column with its type and whether it can be None."""
+    def _result_columns(self) -> list[tuple[str, type, bool, bool]]:
+        """Return each result column, its type, nullability and count encoding."""
         nullable_columns = self._table.nullable_columns
-        result = [(column, self._schema[column], column in nullable_columns) for column in self._group_by or ()]
+        result = [(column, self._schema[column], column in nullable_columns, False)
+                  for column in self._group_by or ()]
         for name, aggregate in self._aggregates or ():
-            if aggregate.fn == "count":
+            is_count = aggregate.fn == "count"
+            if is_count:
                 typ = int
             elif aggregate.fn == "avg":
                 typ = float
             else:
                 typ = self._schema[aggregate.column]
-            nullable = aggregate.fn != "count" and (
+            nullable = not is_count and (
                 self._group_by is None or aggregate.column in nullable_columns
             )
-            result.append((name, typ, nullable))
+            result.append((name, typ, nullable, is_count))
         return result
 
     @overload
@@ -267,7 +282,7 @@ class Query(Generic[_R]):
             column: self._schema[column] for column in self._selection
         }
         columns = self._result_columns()
-        expected = {name for name, _, _ in columns}
+        expected = {name for name, _, _, _ in columns}
         single_row = self._aggregates is not None and self._group_by is None
 
         def rows_result(data: object) -> list[_R]:
@@ -283,9 +298,16 @@ class Query(Generic[_R]):
             for row in data:
                 if type(row) is not dict or set(row) != expected:
                     raise ProtocolError('Row must contain exactly the result columns')
-                rows.append({name: None if nullable and row[name] is None
-                             else validate_value(row[name], typ, column=name)
-                             for name, typ, nullable in columns})
+                decoded = {}
+                for name, typ, nullable, is_count in columns:
+                    value = row[name]
+                    if is_count:
+                        decoded[name] = _decode_count(value)
+                    elif nullable and value is None:
+                        decoded[name] = None
+                    else:
+                        decoded[name] = validate_value(value, typ, column=name)
+                rows.append(decoded)
             return rows
 
         return self._table._transport.request(
@@ -299,10 +321,10 @@ class Query(Generic[_R]):
         wire = self._to_wire()
 
         def count_result(data: object) -> int:
-            if (type(data) is not int or data < 0
-                    or (self._limit is not None and data > self._limit)):
-                raise ProtocolError('Count must be a nonnegative integer within the query limit')
-            return data
+            count = _decode_count(data, allow_numeric=True)
+            if self._limit is not None and count > self._limit:
+                raise ProtocolError('Count exceeds the query limit')
+            return count
 
         return self._table._transport.request(
             'query.count', {'table_id': self._table.id, 'query': wire}, decode=count_result)
