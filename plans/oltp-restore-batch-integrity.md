@@ -46,7 +46,11 @@ The T1 [configuration](../specs/vector/restore/RestoreReplay.cfg) exhaustively c
 | Ignore a previously installed payload (`ignore_installed_payload`) | `G11_ConflictIsAtomic` | 5 states |
 | Ignore column order (`ignore_vector_order`) | `G11_ConflictIsAtomic` | 3 states |
 | Reject identical duplicates (`reject_exact_duplicate`) or use raw representation as identity (`compare_raw_images`) | `G11_ExactReplayAccepted` | 3 states each |
-| Drop vector bytes after successful admission (`drop_vector`) | `G10_RestoredPayloadExact` | 3 states |
+| Drop vector bytes (`drop_vector`) or the derived pending embedding (`drop_derived_embedding`) after admission | `G10_RestoredPayloadExact` | 3 states each |
 | Stop progressing a queued batch (`stall_admitted`) | `G11_AdmissionCompletes` | A stuttering lasso |
 
-Independent read and attested results are pending.
+### Independent read
+
+The reviewer checked the immutable plan draft and the OLTP-G11 and VEC-G10 register rows. The model covers both orders of conflicting in-cut images and both orders of byte-equivalent JSON and binary images alongside a sibling. It also checks the row, vectors, and derived embedding state together. Refusal leaves the entire target snapshot intact, including a sibling and previously installed rows. Its interleavings allow a valid install, a refused competing batch, and a retry of the original valid batch. The cases include absent and explicit empty search, split-only records, malformed ordering and column labels, and the unchanged cutoff rules.
+
+The draft T1 check was dispatched on `5859131e`. Attested checks on the reviewed model and user approval are pending.

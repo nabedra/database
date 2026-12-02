@@ -11,6 +11,7 @@ vars == <<durable, clients, crashes, lostReplies>>
 Targets == 1..TargetCount
 Clients == 1..2
 Keys == 1..2
+Columns == 1..2
 Cut == 2
 
 Vector(column, kind, payload, encoding) ==
@@ -38,7 +39,7 @@ FutureVectorConflict == [Future EXCEPT !.vectors[1].payload = "different"]
 FutureJsonConflict == [Future EXCEPT !.json = "different"]
 
 Batches == {
-    <<Good>>, <<Other>>, <<Good, Other>>, <<Good, Good>>, <<Good, Binary>>,
+    <<Good>>, <<Other>>, <<Good, Other>>, <<Good, Good>>, <<Other, Good, Binary>>, <<Binary, Good, Other>>,
     <<Plain, ExplicitEmpty>>, <<OneVector, WithRecord>>,
     <<Other, Good, VectorConflict>>, <<VectorConflict, Good, Other>>,
     <<Other, Good, BlobConflict>>, <<Other, Good, SourceConflict>>, <<Other, Good, JsonConflict>>,
@@ -50,8 +51,12 @@ Batches == {
 \* Projection to installed state. The accepted encoding and split-only records
 \* have no bearing on the restored row; both empty search forms project alike.
 ExactVector(v) == [column |-> v.column, kind |-> v.kind, payload |-> v.payload]
+DerivedEmbeddings(i) ==
+    [c \in {k \in Columns : i.source[k] # 0 /\ i.blobs[k] = 0} |->
+        [source |-> i.source[c], identity |-> Cut + 1]]
 Payload(i) == [json |-> i.json, blobs |-> i.blobs, source |-> i.source,
-               vectors |-> [v \in DOMAIN i.vectors |-> ExactVector(i.vectors[v])]]
+               vectors |-> [v \in DOMAIN i.vectors |-> ExactVector(i.vectors[v])],
+               pending |-> DerivedEmbeddings(i)]
 BlobColumns(i) == IF i.blobs[1] = 0
                   THEN IF i.blobs[2] = 0 THEN <<>> ELSE <<2>>
                   ELSE IF i.blobs[2] = 0 THEN <<1>> ELSE <<1, 2>>
@@ -102,15 +107,16 @@ Admit(b, snapshot) ==
     /\ Mutant # "compare_raw_images" \/
         \A i, j \in InCut(b) : SameVersion(b[i], b[j]) => b[i] = b[j]
 
-\* These two mutations inject a partial write on rejection or lose the first
-\* vector after validation. The expected projection has no mutant switch.
+\* These mutations inject a partial write on refusal or lose a component after
+\* validation. The expected projection has no mutant switch.
 FirstOnly(b, snapshot) == IF 1 \in InCut(b) /\ Valid(b[1])
                          THEN [snapshot EXCEPT ![b[1].key] = Payload(b[1])]
                          ELSE snapshot
 AppliedRows(b, snapshot) == LET installed == Install(b, snapshot) IN
-    IF Mutant = "drop_vector" /\ installed[1] # Missing /\ Len(installed[1].vectors) > 0
-    THEN [installed EXCEPT ![1].vectors = <<>>]
-    ELSE installed
+    IF installed[1] = Missing THEN installed ELSE
+        CASE Mutant = "drop_vector" -> [installed EXCEPT ![1].vectors = <<>>]
+          [] Mutant = "drop_derived_embedding" -> [installed EXCEPT ![1].pending = <<>>]
+          [] OTHER -> installed
 
 Apply(c) == /\ clients[c].phase = "queued"
             /\ IF Mutant = "stall_admitted"
