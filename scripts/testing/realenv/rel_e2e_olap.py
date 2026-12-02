@@ -140,7 +140,10 @@ class ShardReplyProbe(socketserver.BaseRequestHandler):
                     return False
                 if frame[0] != 1 or not 0 < size <= 64 * 1024:
                     return True
-                result = json.loads(response.read(size))
+                body = response.read(size)
+                if len(body) != size:
+                    return False
+                result = json.loads(body)
             except http.client.IncompleteRead:
                 return False
         if result["operation_id"] == probe[0] and result["result"]["kind"] == "count":
@@ -869,9 +872,25 @@ def cold_replay(db, cluster):
     original = created.result["id"]
     original_table = db.table(payload["name"])
     assert original_table.id == original
+    neighbor = fresh(db, "independent", {"id": int})
+    namespace = cluster.read_object("catalog.json")
+    assert namespace is not None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(target.insert_many, [{"id": key} for key in range(32)])
+                  for target in (original_table, neighbor)]
+        assert [write.result() for write in writes] == [32, 32]
+    neighbor_key = f"table-control/heads/{neighbor.id}.json"
+    saved_head = cluster.read_object(neighbor_key)
+    assert saved_head is not None
+    assert original_table.query().count() == 32
     evolved = original_table.add_column("label", str)
     assert evolved.nullable_columns == {"label"} and evolved.id == original
     assert evolved.drop_column("label").schema == original_table.schema
+    assert cluster.read_object(neighbor_key) == saved_head
+    assert cluster.read_object("catalog.json") == namespace
+    assert neighbor.query().count() == 32
+    neighbor.drop()
+    report("independent-table-commits", rows_per_table=32, verdict="pass")
     rejected = db.submit("table.create", payload).wait()
     assert rejected.state == "failed" and rejected.error["code"] == "conflict", rejected
     drop_payload = {"table_id": original}

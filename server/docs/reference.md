@@ -436,27 +436,26 @@ Schemas contain 1 to 128 columns. The base types are `utf8`, signed `int64`, fin
 
 Table row count and total payload can grow across shards. Object transport, worker admission and response limits apply independently. Use a stream for a result that exceeds the collect limit.
 
-Partition tasks use a conservative estimate of 768 bytes per cell, 256 bytes
-per row, four times the decoded payload and four times the encoded file size.
-Writes split a multi-row partition above three-eighths of the task budget
-(384 MiB of estimated memory on standalone defaults) or the configured Parquet
-byte target. This leaves room to prepare the next batch from the same key
-range. Use smaller batches if a wide input reaches the JSON or task memory
-ceiling. A limited row collect keeps at most the requested number of candidates
+Workers reserve memory for the encoded object, decoded data, query state and
+any mutation output. The writer splits rows to fit the decoded shard budget
+and the configured Parquet byte target. Use smaller batches if a wide input
+reaches the JSON or task memory ceiling. A limited row collect keeps at most the requested number of candidates
 per partition. The standalone reducer drops candidates outside the global limit
 as partitions finish. With `select`, it retains the selected columns, the sort
 column and the primary key used to break ties. The reducer charges the retained
 candidates to its request memory budget. A selective filter can reduce
 matching rows. A small response can still hit a task or result memory ceiling.
 
-Partitioning does not multiply table, request, batch or result limits.
 Oversized results return HTTP 413 `limit_exceeded` without truncation.
 Direct OLAP connections can use the authenticated
 [row streams and shared snapshots](../../orm/python/docs/streaming.md).
 The gateway forwards operations and receipts. `collect()` has no cursor.
 Partition jobs can run on separate workers in a supervised deployment.
-The server has no S3 garbage collection, general transactions across calls,
-SQL, joins or indexes.
+Dropping a table retires its UUID. Once its readers release their snapshots,
+the server deletes the objects, historical versions and delete markers under
+that table's data prefix. Recreating the name allocates a fresh UUID. Durable
+request decisions are stored separately for replay. General transactions
+across calls, SQL, joins and user-defined indexes are outside this API.
 
 ## Focused checks and live acceptance
 
@@ -466,7 +465,7 @@ For focused local HTTP, health and admission checks, run from the repository roo
 cargo test --locked --manifest-path server/Cargo.toml --test api --test health --test executor
 ```
 
-Live acceptance requires a built binary, Python 3.11+, the installed local ORM,
+The historical standalone acceptance runners below require a built binary, Python 3.11+, the installed local ORM,
 AWS CLI, and OpenSSL for the HTTPS lifecycle scenario. Install the ORM as shown
 in its guide. The sole actual acceptance target is `meshdb-testing` in
 `us-east-1`. The guarded runners explicitly load the repository `.env`, require
@@ -515,6 +514,16 @@ Historical implementation details are recorded in the notes for
 [S3/catalogs](../notes/R02.md) and [publication](../notes/R04.md).
 
 ## Cluster process acceptance
+
+For the format 7 demo, run the following from the repository root on Linux or
+WSL with Python 3.11+ and the repository Rust toolchain. This builds the OLAP
+server and starts fresh local worker processes and object storage. The checks
+cover independent table commits, cold replay, a million-row scan on two workers,
+worker replacement, nullable schema changes and cleanup after DROP.
+
+```sh
+PYTHONPATH="$PWD/orm/python/src" python3 scripts/testing/run_check.py --strict olap-sharded-process
+```
 
 A local process acceptance runner starts a real HTTP object store, a supervised
 API and two manually enrolled worker processes with synthetic credentials. It
