@@ -1,0 +1,11 @@
+id = "olap-shard-decoder-peak"
+module = "olap"
+kinds = ["U"]
+guarantees = ["OLAP-G07"]
+scenarios = ["M01"]
+tiers = ["T1"]
+command = ["cargo", "test", "--locked", "--no-default-features", "--features", "olap", "--test", "shard_memory", "--", "--nocapture"]
+cwd = "server"
+timeout_s = 1800
+needs = []
+result_parser = "cargo-test"

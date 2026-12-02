@@ -264,6 +264,10 @@ name = "snapshot"
 required-features = ["olap"]
 
 [[test]]
+name = "shard_memory"
+required-features = ["olap"]
+
+[[test]]
 name = "startup"
 required-features = ["olap"]
 

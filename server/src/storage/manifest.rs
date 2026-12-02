@@ -216,7 +216,7 @@ pub struct PartitionFile {
     pub row_count: u64,
     /// Actual length of the closed Parquet object, including its footer.
     pub byte_size: u64,
-    /// Decoded payload bytes, used for the table-wide aggregate limit.
+    /// Logical payload bytes in this shard at write time.
     pub payload_bytes: u64,
 }
 
