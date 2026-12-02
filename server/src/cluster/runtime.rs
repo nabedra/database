@@ -368,7 +368,9 @@ impl Api {
             self.recover_catalog(next, owner).await?;
         }
         let _changes = self.changes.lock().await;
-        self.validate_catalog_authority(owner, term).await?;
+        self.validate_catalog_authority(owner, term)
+            .await
+            .map_err(|_| unavailable())?;
         if cold {
             self.new_run.store(true, Ordering::Release);
             *self.cold_fence.lock().unwrap() = None;
@@ -387,11 +389,10 @@ impl Api {
                         .unwrap()
                         .observe(fence, last_name)
                 },
-                async || {
+                || async {
                     let changes = self.changes.lock().await;
                     self.validate_catalog_authority(owner, fence.scheduler_term)
-                        .await
-                        .map_err(|_| StorageError::Conflict)?;
+                        .await?;
                     Ok(changes)
                 },
             )
@@ -400,14 +401,21 @@ impl Api {
         Ok(())
     }
 
-    async fn validate_catalog_authority(&self, owner: Owner, term: u64) -> Result<()> {
-        let current = self.load().await?;
+    async fn validate_catalog_authority(
+        &self,
+        owner: Owner,
+        term: u64,
+    ) -> std::result::Result<(), StorageError> {
+        let current = self.load().await.map_err(|error| match error.code {
+            ErrorCode::ValidationError => StorageError::InvalidCatalog,
+            _ => StorageError::Unavailable,
+        })?;
         if current.root().controller.owner_id != Some(owner.process_id)
             || current.root().controller.epoch != owner.epoch
             || current.root().scheduler.scheduler_term != term
-            || self.guard.lock().unwrap().check(sample()).ok() != Some(owner)
+            || self.guard.lock().unwrap().check(sample())? != owner
         {
-            return Err(unavailable());
+            return Err(StorageError::Conflict);
         }
         Ok(())
     }
@@ -1565,41 +1573,40 @@ async fn api_process(
             stop.subscribe(),
         ))
     });
-    let owner = api.clone();
-    let mut maintenance_stop = stop.subscribe();
-    let maintenance = task::spawn(async move {
-        let mut cursor = super::olap::MaintenanceCursor::default();
-        loop {
-            tokio::select! {
-                _ = maintenance_stop.changed() => break,
-                _ = time::sleep(Duration::from_secs(2)) => {}
-            }
-            if owner.guard.lock().unwrap().check(sample()).is_err() {
-                continue;
-            }
-            let Ok(ns) = owner.storage.load_table_namespace().await else {
-                continue;
-            };
-            match time::timeout(
-                Duration::from_secs(10),
-                super::olap::sweep_page(
-                    &owner.storage,
-                    Some(owner.attached.root().cluster_id),
-                    ns.fence(),
-                    &mut cursor,
-                    cleanup_run == Some(ns.fence().run_id),
-                ),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(StorageError::Conflict)) => {
-                    cursor = super::olap::MaintenanceCursor::default()
+    let maintenance = super::olap::MaintenanceCursor::lanes().map(|mut cursor| {
+        let owner = api.clone();
+        let mut maintenance_stop = stop.subscribe();
+        task::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = maintenance_stop.changed() => break,
+                    _ = time::sleep(Duration::from_secs(2)) => {}
                 }
-                Ok(Err(error)) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
-                Err(_) => eprintln!("nabedra-db: OLAP maintenance page timed out"),
+                if owner.guard.lock().unwrap().check(sample()).is_err() {
+                    continue;
+                }
+                let ns = tokio::select! {
+                    _ = maintenance_stop.changed() => break,
+                    result = owner.storage.load_table_namespace() => result,
+                };
+                let Ok(ns) = ns else { continue };
+                let result = tokio::select! {
+                    _ = maintenance_stop.changed() => break,
+                    result = super::olap::sweep_page(
+                        &owner.storage,
+                        Some(owner.attached.root().cluster_id),
+                        ns.fence(),
+                        &mut cursor,
+                        cleanup_run == Some(ns.fence().run_id),
+                    ) => result,
+                };
+                match result {
+                    Ok(()) => {}
+                    Err(StorageError::Conflict) => cursor.reset(),
+                    Err(error) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
+                }
             }
-        }
+        })
     });
     let owner = api.clone();
     let mut repair_stop = stop.subscribe();
@@ -1681,7 +1688,9 @@ async fn api_process(
     api.submissions.stop_accepting();
     stop.send_replace(true);
     let (renewed, repaired, probed, sampled) = tokio::join!(renewal, fence_repair, probes, sampler);
-    let _ = maintenance.await;
+    for lane in maintenance {
+        let _ = lane.await;
+    }
     api.data.drain().await;
     api.controls.drain().await;
     api.submissions.drain().await;

@@ -496,8 +496,9 @@ impl JobEnvelope {
                     );
                     unavailable()
                 })?;
-                if Some(located.shard.object_sha256) != capture.object_sha256
-                    || &FileInput::from(located.shard.file) != file
+                let (shard, _endpoint_memory) = located.into_parts();
+                if Some(shard.object_sha256) != capture.object_sha256
+                    || &FileInput::from(shard.file) != file
                 {
                     self.count_failure("worker_index_shard", ErrorCode::StorageUnavailable);
                     return Err(unavailable());

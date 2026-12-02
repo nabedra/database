@@ -246,17 +246,20 @@ class LocalCluster:
         assert prepared["type"] == "prepared" and prepared["cluster_id"] == self.identity, prepared
         send(channel, {"version": 1, "type": "activate"})
         deadline = time.monotonic() + startup_timeout
+        recovery_updates = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("API did not finish cold recovery")
+                raise TimeoutError("API did not finish startup")
             channel.settimeout(remaining)
             message = receive(channel)
             assert message["version"] == 1 and message["cluster_id"] == self.identity, message
             if message["type"] == "ready":
-                break
-            assert cold and message["type"] == "recovering", message
-            report("api-recovering", cluster_id=self.identity, remaining_seconds=round(remaining, 2))
+                return recovery_updates
+            assert message["type"] == "recovering", message
+            recovery_updates += 1
+            report("api-recovering", cluster_id=self.identity, recovery_updates=recovery_updates,
+                   remaining_seconds=round(remaining, 2))
 
     def start_worker(self, index):
         url = self.worker_urls[index]

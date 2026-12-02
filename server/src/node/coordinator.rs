@@ -14,7 +14,7 @@ use crate::{
     storage::{
         Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, LoadedTableNamespace,
         LocatedShard, PreparedTablePublication, PublicationOutcome, RangeIndex, RangeIndexCursor,
-        RangeIndexHead, ReaderPin, RuntimeStore, Storage, StorageError, TableCreateReservation,
+        RangeIndexHead, RangeIndexPosition, ReaderPin, RuntimeStore, Storage, StorageError, TableCreateReservation,
         TableHeadState, TableRequestBinding, TableSnapshot,
     },
 };
@@ -1335,8 +1335,9 @@ async fn query(
                     break;
                 }
             };
-            let hash = located.shard.object_sha256;
-            let file = FileInput::from(located.shard.file);
+            let (shard, endpoint_memory) = located.into_parts();
+            let hash = shard.object_sha256;
+            let file = FileInput::from(shard.file);
             let task = match &op {
                 Operation::Get(p) => Task::Get {
                     file,
@@ -1353,7 +1354,11 @@ async fn query(
                 _ => unreachable!(),
             };
             let job = envelope(peers, snapshot, Some(pin.pin_id()), task, Some(hash));
-            running.push_back(peers.dispatch_job(job, &source));
+            let source = &source;
+            running.push_back(async move {
+                let _endpoint_memory = endpoint_memory;
+                peers.dispatch_job(job, source).await
+            });
         }
         let Some(received) = (match ready.pop_front() {
             Some(part) => Some(part),
@@ -1455,7 +1460,7 @@ async fn write_shards(
         .owners
         .fork_source(lease)
         .map_err(owner_error)?;
-    let mut pending = tasks.into_iter();
+    let mut pending = tasks.into_iter().enumerate();
     let mut running = FuturesUnordered::new();
     let frontier = peers.frontier().await?.clamp(1, SCAN_WINDOW);
     let mut replacements = BTreeMap::new();
@@ -1464,14 +1469,17 @@ async fn write_shards(
     let mut failure = None;
     loop {
         while failure.is_none() && running.len() < frontier {
-            let Some((lower, (task, hash))) = pending.next() else {
+            let Some((sequence, planned)) = pending.next() else {
                 break;
             };
-            let job = envelope(peers, snapshot, None, task, hash);
+            let job = envelope(peers, snapshot, None, planned.task, planned.hash);
             let source = &source;
-            running.push(async move { (lower, peers.dispatch_job(job, source).await) });
+            running.push(async move {
+                let _endpoint_memory = planned.endpoint_memory;
+                (sequence, planned.position, peers.dispatch_job(job, source).await)
+            });
         }
-        let Some((lower, received)) = running.next().await else {
+        let Some((sequence, position, received)) = running.next().await else {
             break;
         };
         let (received, mut child) = match received {
@@ -1509,7 +1517,7 @@ async fn write_shards(
                     .command(Command::UploadStaged(peers.data.storage()))
                     .await
                     .map_err(owner_error)?;
-                replacements.insert(lower, parts);
+                replacements.insert(sequence, (position, parts));
             }
             result = match effect {
                 job::Effect::Null {} => engine::MutationResult::Null,
@@ -1536,49 +1544,59 @@ async fn write_shards(
     Ok((index, result))
 }
 
-type MutationTasks = BTreeMap<Option<protocol::Key>, (Task, Option<crate::storage::ObjectHash>)>;
+struct PlannedShard {
+    position: RangeIndexPosition,
+    task: Task,
+    hash: Option<crate::storage::ObjectHash>,
+    endpoint_memory: [Option<crate::scheduling::MemoryCharge>; 2],
+}
 
 async fn plan_write(
     index: &RangeIndex<'_, RuntimeStore>,
     table: &TableDescriptor,
     operation: Operation,
     target_bytes: u64,
-) -> Result<(MutationTasks, Option<usize>)> {
-    fn task(
-        located: Option<LocatedShard>,
-        mutation: RowMutation,
-        target_bytes: u64,
-    ) -> (
-        Option<protocol::Key>,
-        (Task, Option<crate::storage::ObjectHash>),
-    ) {
-        let (lower, file, range, hash) = match located {
+) -> Result<(Vec<PlannedShard>, Option<usize>)> {
+    let task = |located: Option<LocatedShard>, mutation| {
+        let (position, file, range, hash, endpoint_memory) = match located {
             Some(located) => {
-                let range = located.shard.file.range.clone();
+                let position = located.lower_position.clone();
+                let (shard, source_memory) = located.into_parts();
+                let range = &shard.file.range;
+                let copy_memory = index
+                    .retain_range_copy(range.lower.as_ref(), range.upper.as_ref())
+                    .map_err(storage_error)?;
+                let range = range.clone();
                 (
-                    range.lower.clone(),
-                    Some(located.shard.file.into()),
+                    position,
+                    Some(shard.file.into()),
                     range,
-                    Some(located.shard.object_sha256),
+                    Some(shard.object_sha256),
+                    [source_memory, copy_memory],
                 )
             }
-            None => (None, None, FULL_RANGE, None),
-        };
-        (
-            lower,
-            (
-                Task::Prepare {
-                    file,
-                    range,
-                    mutation,
-                    target_bytes,
-                },
-                hash,
+            None => (
+                RangeIndexPosition::first(),
+                None,
+                FULL_RANGE,
+                None,
+                [None, None],
             ),
-        )
-    }
+        };
+        Ok::<_, ProtocolError>(PlannedShard {
+            position,
+            task: Task::Prepare {
+                file,
+                range,
+                mutation,
+                target_bytes,
+            },
+            hash,
+            endpoint_memory,
+        })
+    };
 
-    let mut tasks = BTreeMap::new();
+    let mut tasks = Vec::new();
     let batch_len = match operation {
         Operation::InsertMany(p) => {
             let n = p.rows.len();
@@ -1604,8 +1622,7 @@ async fn plan_write(
                             table_id: table.id,
                             rows: std::mem::take(&mut batch),
                         });
-                        let (lower, job) = task(located.take(), mutation, target_bytes);
-                        tasks.insert(lower, job);
+                        tasks.push(task(located.take(), mutation)?);
                     }
                     located = Some(
                         index
@@ -1622,8 +1639,7 @@ async fn plan_write(
                     table_id: table.id,
                     rows: batch,
                 });
-                let (lower, job) = task(located, mutation, target_bytes);
-                tasks.insert(lower, job);
+                tasks.push(task(located, mutation)?);
             }
             Some(n)
         }
@@ -1636,8 +1652,7 @@ async fn plan_write(
                 _ => return Err(invalid()),
             };
             let located = index.route(&key).await.map_err(storage_error)?;
-            let (lower, job) = task(located, mutation, target_bytes);
-            tasks.insert(lower, job);
+            tasks.push(task(located, mutation)?);
             None
         }
     };
@@ -1648,14 +1663,14 @@ async fn splice_changes(
     storage: &DataStorage,
     pool: &crate::worker_pool::WorkerPool,
     snapshot: &TableSnapshot,
-    replacements: BTreeMap<Option<protocol::Key>, Vec<IndexedShard>>,
+    replacements: BTreeMap<usize, (RangeIndexPosition, Vec<IndexedShard>)>,
 ) -> Result<RangeIndexHead> {
     let mut head = snapshot.index.clone();
     let id = snapshot.descriptor.id;
     // Right-to-left preserves the lower fence of every earlier rewrite.
-    for (lower, parts) in replacements.into_iter().rev() {
+    for (position, parts) in replacements.into_values().rev() {
         let index = engine::open_accounted_index(storage, pool, id, &head, false).await?;
-        head = engine::splice_shard(&index, lower.as_ref(), parts)
+        head = engine::splice_shard(&index, &position, parts)
             .await
             .map_err(storage_error)?;
     }

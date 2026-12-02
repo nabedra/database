@@ -168,7 +168,7 @@ def cold_restart(cluster, retries):
     cluster.stop_worker(0)
     cluster.api.terminate()
     assert cluster.api.wait(30) == 0
-    cluster.start_api(cold=True, startup_timeout=120)
+    recovery_updates = cluster.start_api(cold=True, startup_timeout=120)
     cluster.start_worker(0)
 
     def accepts_membership():
@@ -190,7 +190,7 @@ def cold_restart(cluster, retries):
     assert after["fence"]["scheduler_term"] > before["fence"]["scheduler_term"]
     assert not after["frozen"] and after["fence"]["scheduler_term"] == scheduler["scheduler_term"]
     report("namespace-cold-restart", elapsed_seconds=time.monotonic() - started,
-           after_fence=after["fence"], recovered=coordinator_peaks(cluster))
+           after_fence=after["fence"], recovery_updates=recovery_updates, recovered=coordinator_peaks(cluster))
 
 
 def verify_rows(cluster, db, table_id, retries):

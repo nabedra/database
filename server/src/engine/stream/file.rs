@@ -25,6 +25,7 @@ pub(super) struct OpenFile {
     partition: Option<PartitionFile>,
     reader: Reader,
     charge: MemoryCharge,
+    _endpoint_memory: Option<MemoryCharge>,
 }
 
 enum Reader {
@@ -55,6 +56,13 @@ impl OpenFile {
             FilePosition::Legacy(file) => (None, Some(*file)),
             FilePosition::End => return Err(corrupt()),
         };
+        let file_budget = file_budget
+            .checked_sub(
+                indexed
+                    .as_ref()
+                    .map_or(0, |located| located.endpoint_bytes()),
+            )
+            .ok_or_else(resource)?;
         let partition = indexed
             .as_ref()
             .map(|located| &located.shard.file)
@@ -150,6 +158,13 @@ impl OpenFile {
                 .map_err(storage_failure)?;
         }
 
+        let (partition, endpoint_memory) = match indexed {
+            Some(located) => {
+                let (shard, charge) = located.into_parts();
+                (Some(shard.file), charge)
+            }
+            None => (partition.cloned(), None),
+        };
         Ok(Self {
             catalog_commit: scan.catalog_commit,
             table_id: scan.table.id,
@@ -159,9 +174,10 @@ impl OpenFile {
             next_offset: cursor.position.offset,
             raw_end,
             file_rows,
-            partition: partition.cloned(),
+            partition,
             reader: Reader::Unchecked(Bytes::from(object.bytes)),
             charge,
+            _endpoint_memory: endpoint_memory,
         })
     }
 

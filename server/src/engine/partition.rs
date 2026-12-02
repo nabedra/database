@@ -14,7 +14,7 @@ use crate::{
     scheduling::{MemoryCharge, check_task_memory, with_task_limit},
     snapshot,
     storage::{
-        IndexedShard, KeyRange, ObjectHash, ObjectKey, ObjectStore, PartitionFile, Storage,
+        KeyRange, LocatedShard, ObjectHash, ObjectKey, ObjectStore, PartitionFile, Storage,
         StorageError,
     },
     worker_pool::WorkerPool,
@@ -26,28 +26,35 @@ use std::{cmp::Ordering, sync::Arc};
 pub(super) enum ReadFile {
     Legacy { object: String, row_count: u64 },
     Partition(PartitionFile),
-    Indexed(IndexedShard),
+    Indexed(Arc<LocatedShard>),
 }
 
 impl ReadFile {
+    fn endpoint_bytes(&self) -> u64 {
+        match self {
+            Self::Indexed(located) => located.endpoint_bytes(),
+            _ => 0,
+        }
+    }
+
     pub(super) fn partition(&self) -> Option<&PartitionFile> {
         match self {
             Self::Partition(file) => Some(file),
-            Self::Indexed(shard) => Some(&shard.file),
+            Self::Indexed(located) => Some(&located.shard.file),
             Self::Legacy { .. } => None,
         }
     }
 
     fn digest(&self) -> Option<ObjectHash> {
         match self {
-            Self::Indexed(shard) => Some(shard.object_sha256),
+            Self::Indexed(located) => Some(located.shard.object_sha256),
             _ => None,
         }
     }
 
     pub(super) fn verify_digest(&self, bytes: &[u8]) -> Result<(), ProtocolError> {
-        if let Self::Indexed(shard) = self {
-            shard.verify_bytes(bytes).map_err(storage_failure)?;
+        if let Self::Indexed(located) = self {
+            located.shard.verify_bytes(bytes).map_err(storage_failure)?;
         }
         Ok(())
     }
@@ -453,7 +460,6 @@ where
     let mut running = FuturesUnordered::new();
     let mut error = None;
     let resources = pool.resources();
-    let task_limit = resources.task_memory_limit_bytes;
     let parallelism = pool.worker_count().get();
     loop {
         while error.is_none() && running.len() < parallelism {
@@ -461,6 +467,8 @@ where
                 break;
             };
             let selected = select(&input);
+            let endpoints = selected.as_ref().map_or(0, ReadFile::endpoint_bytes);
+            let task_limit = resources.task_memory_limit_bytes.saturating_sub(endpoints);
             let budget = task.memory(&table, selected.as_ref(), task_limit);
             let work = work.clone();
             let table = table.clone();

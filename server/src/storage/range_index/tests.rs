@@ -32,14 +32,38 @@ struct Objects {
     creates: Vec<String>,
     reads: Vec<String>,
     ambiguous_create: bool,
+    read_fault_after_create: Option<(String, ReadFault)>,
+}
+
+enum ReadFault {
+    Fail,
+    Pause(Arc<tokio::sync::Notify>),
 }
 
 impl ObjectStore for MemoryStore {
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
-        let mut objects = self.0.lock().unwrap();
-        objects.reads.push(key.to_owned());
-        let bytes = objects.contents.get(key).ok_or(StorageError::NotFound)?;
-        Ok(Download::from_bytes(bytes.clone(), "test-etag".into()))
+        let fault = {
+            let mut objects = self.0.lock().unwrap();
+            objects.reads.push(key.to_owned());
+            if !objects.creates.is_empty()
+                && objects
+                    .read_fault_after_create
+                    .as_ref()
+                    .is_some_and(|(path, _)| path == key)
+            {
+                objects.read_fault_after_create.take().unwrap().1
+            } else {
+                let bytes = objects.contents.get(key).ok_or(StorageError::NotFound)?;
+                return Ok(Download::from_bytes(bytes.clone(), "test-etag".into()));
+            }
+        };
+        match fault {
+            ReadFault::Fail => Err(StorageError::Unavailable),
+            ReadFault::Pause(signal) => {
+                signal.notify_one();
+                std::future::pending().await
+            }
+        }
     }
 
     async fn put(
@@ -431,6 +455,75 @@ async fn cross_page_delete_and_replanning_preserve_other_shards() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn external_bounds_are_charged_together_and_follow_the_returned_shard() {
+    let st = storage();
+    let key_bytes = 384 * 1024;
+    let lower = Key::Utf8("a".repeat(key_bytes));
+    let upper = Key::Utf8("c".repeat(key_bytes));
+    let key = Key::Utf8("b".into());
+    let shards = [
+        shard(0, None, Some(lower.clone())),
+        shard(1, Some(lower), Some(upper.clone())),
+        shard(2, Some(upper), None),
+    ];
+    let head = st
+        .build_range_index(TABLE, ColumnType::Utf8, &shards)
+        .await
+        .unwrap();
+    let scheduler = ResourceScheduler::new(vec![(
+        0,
+        WorkerResources {
+            max_threads: 1,
+            memory_limit_bytes: 8 << 20,
+            task_memory_limit_bytes: 4 << 20,
+            control_memory_reserve_bytes: 1 << 20,
+        },
+    )])
+    .unwrap();
+
+    let scratch =
+        RangeIndexScratch::reserve(&scheduler, RangeIndexScratch::MINIMUM_BYTES, true).unwrap();
+    let index = st
+        .open_range_index_charged(TABLE, &head, head.key_type, scratch)
+        .await
+        .unwrap();
+    let root_bytes = scheduler.usage()[0].2;
+    assert_eq!(
+        index.route(&key).await.unwrap_err(),
+        StorageError::LimitExceeded
+    );
+    assert_eq!(scheduler.usage()[0].2, root_bytes);
+    let mut scan = index.cursor(&ALL).unwrap();
+    let window = NonZeroUsize::new(8).unwrap();
+    let first = scan.next_page(window).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].endpoint_bytes(), key_bytes as u64);
+    drop(first);
+    assert_eq!(
+        scan.next_page(window).await.unwrap_err(),
+        StorageError::LimitExceeded
+    );
+    assert_eq!(scheduler.usage()[0].2, root_bytes);
+    let object = scan.next_object().await.unwrap().unwrap();
+    assert_eq!(object.as_str(), shards[1].file.object);
+    assert_eq!(scheduler.usage()[0].2, root_bytes);
+    drop(scan);
+    drop(index);
+
+    let scratch = RangeIndexScratch::reserve(&scheduler, 2 << 20, true).unwrap();
+    let index = st
+        .open_range_index_charged(TABLE, &head, head.key_type, scratch)
+        .await
+        .unwrap();
+    let located = index.route(&key).await.unwrap().unwrap();
+    drop(index);
+    assert_eq!(located.shard, shards[1]);
+    assert_eq!(scheduler.usage()[0].2, (2 * key_bytes) as u64);
+    drop(located);
+    assert_eq!(scheduler.usage()[0].2, 0);
 }
 
 #[tokio::test]
@@ -903,6 +996,153 @@ async fn deep_paths_resume_after_evicted_ancestors_and_allow_mutation() {
         replacement
     );
     index.verify_metadata().await.unwrap();
+}
+
+#[tokio::test]
+async fn wide_comb_rewrite_reloads_evicted_parents_with_minimum_grant() {
+    const DEPTH: usize = 65;
+    const SIBLINGS: usize = MAX_ENTRIES - 1;
+    const SHARDS: usize = DEPTH * SIBLINGS + 1;
+    // The string contents alone exceed the grant if every ancestor lives
+    // until the tail leaf is written. Each ancestor also has decoded child
+    // records and would retain cloned output metadata for every prefix sibling.
+    assert!(DEPTH * SIBLINGS * INLINE_KEY_BYTES > RangeIndexScratch::MINIMUM_BYTES as usize);
+    fn fence(index: usize) -> Option<Key> {
+        (index != 0 && index < SHARDS)
+            .then(|| Key::Utf8(format!("{index:012}{}", "x".repeat(INLINE_KEY_BYTES - 12))))
+    }
+
+    let st = storage();
+    let io = IndexStore {
+        storage: &st,
+        table_id: TABLE,
+        key_type: ColumnType::Utf8,
+    };
+    let store_shard = async |ordinal: usize| {
+        let part = shard(ordinal as u32, fence(ordinal), fence(ordinal + 1));
+        let leaf = Page::Leaf(vec![Leaf {
+            lower: io
+                .encode_bound(part.file.range.lower.as_ref())
+                .await
+                .unwrap(),
+            upper: io
+                .encode_bound(part.file.range.upper.as_ref())
+                .await
+                .unwrap(),
+            object: part.file.object.clone(),
+            object_sha256: part.object_sha256,
+            row_count: part.file.row_count,
+            byte_size: part.file.byte_size,
+            payload_bytes: part.file.payload_bytes,
+        }]);
+        Child {
+            lower: leaf.lower().clone(),
+            hash: store_page(&st, &leaf),
+            totals: leaf.summarize(&io, false).await.unwrap(),
+        }
+    };
+    let mut tail = store_shard(SHARDS - 1).await;
+    let mut evicted_parent = tail.hash;
+    for level in (0..DEPTH).rev() {
+        let mut children = Vec::with_capacity(MAX_ENTRIES);
+        for ordinal in level * SIBLINGS..(level + 1) * SIBLINGS {
+            children.push(store_shard(ordinal).await);
+        }
+        evicted_parent = tail.hash;
+        children.push(tail);
+        let page = Page::Internal(children);
+        tail = Child {
+            lower: page.lower().clone(),
+            hash: store_page(&st, &page),
+            totals: page.summarize(&io, false).await.unwrap(),
+        };
+    }
+    let head = RangeIndexHead::new(tail.hash, tail.totals, ColumnType::Utf8);
+    let original = shard((SHARDS - 1) as u32, fence(SHARDS - 1), None);
+    let replacement = rewritten(&original, (SHARDS - 1) as u32);
+    let scheduler = ResourceScheduler::new(vec![(
+        0,
+        WorkerResources {
+            max_threads: 1,
+            memory_limit_bytes: 3 << 30,
+            task_memory_limit_bytes: 1 << 30,
+            control_memory_reserve_bytes: 256 << 20,
+        },
+    )])
+    .unwrap();
+    let open = || async {
+        let scratch =
+            RangeIndexScratch::reserve(&scheduler, RangeIndexScratch::MINIMUM_BYTES, false)
+                .unwrap();
+        st.open_range_index_charged(TABLE, &head, head.key_type, scratch)
+            .await
+            .unwrap()
+    };
+    let index = open().await;
+    {
+        let mut objects = st.backend().0.lock().unwrap();
+        objects.creates.clear();
+        objects.read_fault_after_create = Some((page_key(evicted_parent), ReadFault::Fail));
+    }
+    // The evicted parent must be fetched after staging the new leaf. The
+    // original stack retained all ancestors and ignored this injected fault.
+    assert_eq!(
+        index
+            .splice(&replacement.file.range, std::slice::from_ref(&replacement))
+            .await,
+        Err(StorageError::Unavailable)
+    );
+    assert_eq!(scheduler.usage()[0].2, RangeIndexScratch::MINIMUM_BYTES);
+    assert!(!st.backend().0.lock().unwrap().creates.is_empty());
+    drop(index);
+    assert_eq!(scheduler.usage()[0].2, 0);
+
+    let paused = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut objects = st.backend().0.lock().unwrap();
+        objects.creates.clear();
+        objects.read_fault_after_create =
+            Some((page_key(evicted_parent), ReadFault::Pause(paused.clone())));
+    }
+    let rewrite = async {
+        let index = open().await;
+        index
+            .splice(&replacement.file.range, std::slice::from_ref(&replacement))
+            .await
+    };
+    tokio::select! {
+        outcome = rewrite => panic!("rewrite finished ahead of the pause: {outcome:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified()) => result.unwrap(),
+    }
+    assert_eq!(scheduler.usage()[0].2, 0);
+
+    let index = open().await;
+    let key = fence(SHARDS - 1).unwrap();
+    assert_eq!(index.route(&key).await.unwrap().unwrap().shard, original);
+    let changed = index
+        .splice(&replacement.file.range, std::slice::from_ref(&replacement))
+        .await
+        .unwrap();
+    drop(index);
+    assert_eq!(scheduler.usage()[0].2, 0);
+    let updated = st
+        .open_range_index(TABLE, &changed, changed.key_type)
+        .await
+        .unwrap();
+    updated.verify_metadata().await.unwrap();
+    assert_eq!(
+        updated.route(&key).await.unwrap().unwrap().shard,
+        replacement
+    );
+    assert_eq!(
+        updated.totals().await.unwrap().shard_count.as_u64(),
+        Some(SHARDS as u64)
+    );
+    let (Page::Internal(before), Page::Internal(after)) = (page(&st, &head), page(&st, &changed))
+    else {
+        panic!("comb root changed shape");
+    };
+    assert_eq!(before[..SIBLINGS], after[..SIBLINGS]);
 }
 
 #[tokio::test]

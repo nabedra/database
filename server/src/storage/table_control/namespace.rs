@@ -74,6 +74,12 @@ impl TableNamespace {
         self.generation = nabedra_rt::ids::uuid_v4();
         self.generation_deadline = generation_deadline(now);
     }
+
+    fn seal_overdue_generation(&mut self, now: u64) {
+        if !self.frozen && now >= self.generation_deadline {
+            self.rotate_generation(now);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,12 +512,16 @@ impl<B: ObjectStore> Storage<B> {
 
     /// The supervised controller renews its lease during the walk, then holds
     /// its control-publication guard across the exact namespace thaw CAS.
-    pub(crate) async fn recover_table_namespace_checked<A>(
+    pub(crate) async fn recover_table_namespace_checked<A, F>(
         &self,
         expected: CatalogFence,
         mut progress: impl FnMut(Option<&str>),
-        authorize_thaw: impl AsyncFnOnce() -> Result<A, StorageError>,
-    ) -> Result<LoadedTableNamespace, StorageError> {
+        authorize_thaw: impl Fn() -> F + Send + Sync,
+    ) -> Result<LoadedTableNamespace, StorageError>
+    where
+        A: Send,
+        F: Future<Output = Result<A, StorageError>> + Send,
+    {
         let base = self.load_table_namespace().await?;
         if base.fence() == expected && !base.is_frozen() {
             return Ok(base);
@@ -522,10 +532,17 @@ impl<B: ObjectStore> Storage<B> {
         let mut after = None;
         loop {
             let page = self
-                .namespace_binding_page(&base, after.as_deref(), RECOVERY_PAGE_ENTRIES)
+                .retry_recovery_step(&base, || async {
+                    self.namespace_binding_page(&base, after.as_deref(), RECOVERY_PAGE_ENTRIES)
+                        .await
+                })
                 .await?;
             for (name, binding) in page.bindings {
-                let loaded = self.adopt_table_head(&base, &name, binding).await?;
+                let loaded = self
+                    .retry_recovery_step(&base, || async {
+                        self.adopt_table_head(&base, &name, binding).await
+                    })
+                    .await?;
                 let replacement = match loaded.state() {
                     TableHeadState::Retired => None,
                     TableHeadState::Live if binding.visible => {
@@ -538,7 +555,15 @@ impl<B: ObjectStore> Storage<B> {
                     }),
                 };
                 root.names = self
-                    .edit_namespace_index(root.names.as_ref(), root.generation, &name, replacement)
+                    .retry_recovery_step(&base, || async {
+                        self.edit_namespace_index(
+                            root.names.as_ref(),
+                            root.generation,
+                            &name,
+                            replacement,
+                        )
+                        .await
+                    })
                     .await?;
                 progress(Some(&name));
             }
@@ -547,8 +572,52 @@ impl<B: ObjectStore> Storage<B> {
         }
         root.frozen = false;
         root.advance();
-        let _authority = authorize_thaw().await?;
-        self.replace_table_namespace(root, &base.etag).await
+        self.retry_recovery_step(&base, || async {
+            let _authority = authorize_thaw().await?;
+            self.replace_table_namespace(root.clone(), &base.etag).await
+        })
+        .await
+    }
+
+    /// Retry an idempotent read, adoption or immutable stage at its current
+    /// position. Only a transient I/O failure enters the backoff loop.
+    async fn retry_recovery_step<T, F>(
+        &self,
+        base: &LoadedTableNamespace,
+        mut step: impl FnMut() -> F,
+    ) -> Result<T, StorageError>
+    where
+        F: Future<Output = Result<T, StorageError>> + Send,
+    {
+        fn transient<T>(result: &Result<T, StorageError>) -> bool {
+            matches!(
+                result,
+                Err(StorageError::Unavailable | StorageError::Ambiguous)
+            )
+        }
+
+        match step().await {
+            Err(StorageError::Unavailable | StorageError::Ambiguous) => {}
+            result => return result,
+        }
+        use std::time::Duration;
+        nabedra_rt::time::timeout(Duration::from_secs(30), async {
+            let mut delay = Duration::from_millis(100);
+            loop {
+                nabedra_rt::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+                let result = match self.load_table_namespace().await {
+                    Ok(current) if &current == base => step().await,
+                    Ok(_) => return Err(StorageError::Conflict),
+                    Err(error) => Err(error),
+                };
+                if !transient(&result) {
+                    return result;
+                }
+            }
+        })
+        .await
+        .map_err(|_| StorageError::Unavailable)?
     }
 
     /// Stage a recoverable, initially empty generation, then reserve its name.
@@ -896,9 +965,12 @@ impl<B: ObjectStore> Storage<B> {
 
     pub(super) async fn replace_table_namespace(
         &self,
-        root: TableNamespace,
+        mut root: TableNamespace,
         etag: &str,
     ) -> Result<LoadedTableNamespace, StorageError> {
+        // A winning DDL CAS also seals an overdue generation. A sweep can
+        // keep making progress even when concurrent writers win every CAS.
+        root.seal_overdue_generation(crate::node::queue_runtime::now_ms());
         match self
             .write_table_namespace(&root, WriteCondition::Match(etag))
             .await

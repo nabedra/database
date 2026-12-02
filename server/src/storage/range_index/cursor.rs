@@ -1,7 +1,7 @@
 use super::{
-    Bound, CACHED_PATH_PAGES, INVALID, IndexStore, Key, KeyRange, KeyView, LocatedShard,
-    ObjectHash, ObjectStore, Page, RangeIndex, RangeIndexPosition, RangeIndexTotals, StorageError,
-    StoredRangeIndexTotals, child_upper,
+    Bound, CACHED_PATH_PAGES, EndpointBudget, INVALID, IndexStore, Key, KeyRange, KeyView,
+    LocatedShard, ObjectHash, ObjectKey, ObjectStore, Page, RangeIndex, RangeIndexPosition,
+    RangeIndexTotals, StorageError, StoredRangeIndexTotals, child_upper,
     codec::{Leaf, MAX_ENTRIES},
     count::COUNT_OUTPUT_BYTES,
     keys::Endpoint,
@@ -21,6 +21,7 @@ pub struct RangeIndexCursor<'a, B> {
     query: &'a KeyRange,
     root: &'a Arc<Page>,
     root_hash: ObjectHash,
+    endpoint_budget: Option<&'a EndpointBudget>,
     seek: Option<SeekKey<'a>>,
     restart_at: Bound,
     started: bool,
@@ -118,6 +119,7 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
             query,
             root: &self.root,
             root_hash: self.head.root,
+            endpoint_budget: self.endpoint_budget(),
             seek,
             restart_at: None,
             started: false,
@@ -182,9 +184,18 @@ impl<B: ObjectStore> RangeIndexCursor<'_, B> {
         let Some(leaf) = self.peek_leaf().await? else {
             return Ok(None);
         };
-        let shard = leaf.resolve(self.io).await?;
+        let shard = leaf.resolve(self.io, self.endpoint_budget).await?;
         self.advance()?;
         Ok(Some(shard))
+    }
+
+    pub(crate) async fn next_object(&mut self) -> Result<Option<ObjectKey>, StorageError> {
+        let Some(leaf) = self.peek_leaf().await? else {
+            return Ok(None);
+        };
+        let object = ObjectKey::parse_partition(&leaf.object, self.io.table_id)?;
+        self.advance()?;
+        Ok(Some(object))
     }
 
     /// Return up to the requested count and at most one encoded page's entry
@@ -200,6 +211,7 @@ impl<B: ObjectStore> RangeIndexCursor<'_, B> {
             query: self.query,
             root: self.root,
             root_hash: self.root_hash,
+            endpoint_budget: self.endpoint_budget,
             seek: self.seek.clone(),
             restart_at: self.restart_at.clone(),
             started: self.started,
@@ -216,7 +228,7 @@ impl<B: ObjectStore> RangeIndexCursor<'_, B> {
             if !shards.is_empty() && bytes + size > TARGET_SCAN_PAGE_BYTES {
                 break;
             }
-            shards.push(leaf.resolve(cursor.io).await?);
+            shards.push(leaf.resolve(cursor.io, cursor.endpoint_budget).await?);
             bytes += size;
             cursor.advance()?;
         }

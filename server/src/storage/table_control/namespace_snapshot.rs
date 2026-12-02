@@ -431,7 +431,10 @@ impl<B: ObjectStore> Storage<B> {
         if now >= current.root.generation_deadline {
             let mut root = current.root;
             root.rotate_generation(now);
-            self.replace_table_namespace(root, &current.etag).await?;
+            match self.replace_table_namespace(root, &current.etag).await {
+                Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {}
+                Err(error) => return Err(error),
+            }
         }
 
         match cursor
@@ -465,12 +468,22 @@ impl<B: ObjectStore> Storage<B> {
         let prefix = format!("{}{}", self.namespace.as_str(), phase.relative());
         let page = self.backend.list_versions(&prefix, after, limit).await?;
         validate_version_page(&prefix, after, limit, &page)?;
-        let next = page.next.map(|mut marker| {
-            // The marker version itself might be deleted. Resume at the key
-            // boundary and revisit any other versions during the next pass.
-            marker.version_id = None;
-            marker
-        });
+        let next = match page.next {
+            // The provider's marker version may be deleted during this step.
+            // Resume after the last key actually examined, even if a provider
+            // reports a marker for the next key. Further versions of that key
+            // are revisited on a subsequent pass.
+            Some(_) => Some(VersionCursor {
+                key: page
+                    .versions
+                    .last()
+                    .ok_or(StorageError::InvalidCatalog)?
+                    .key
+                    .clone(),
+                version_id: None,
+            }),
+            None => None,
+        };
         if let Some(next) = &next
             && after.is_some_and(|after| next.key <= after.key)
         {

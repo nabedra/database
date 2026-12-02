@@ -165,6 +165,9 @@ impl<B: ObjectStore> IndexStore<'_, B> {
             Some(Endpoint::External(reference)) => {
                 let mut input = KeyBytes::external(*reference);
                 let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(reference.len as usize)
+                    .map_err(|_| StorageError::LimitExceeded)?;
                 loop {
                     let chunk = input.next(self).await?;
                     if chunk.is_empty() {

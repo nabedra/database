@@ -361,12 +361,21 @@ impl PinnedScan {
             }
             let (key, successor) = match file {
                 FilePosition::Indexed(ref position) => {
-                    let located = self.indexed_shard(storage, pool, position).await?;
-                    (
-                        ObjectKey::parse_partition(&located.shard.file.object, self.table.id)
-                            .map_err(storage_failure)?,
-                        FilePosition::after_indexed(located.upper_position),
+                    let pin = self.durable.as_ref().ok_or_else(corrupt)?;
+                    let index = crate::engine::open_accounted_index(
+                        storage,
+                        pool,
+                        self.table.id,
+                        &pin.snapshot().index,
+                        false,
                     )
+                    .await?;
+                    let (object, upper) = index
+                        .object_at_position(position)
+                        .await
+                        .map_err(storage_failure)?
+                        .ok_or_else(corrupt)?;
+                    (object, FilePosition::after_indexed(upper))
                 }
                 FilePosition::Legacy(file) => (
                     self.file_key(file)?,

@@ -1061,10 +1061,8 @@ async fn authorize_retained_read(
             upper: None,
         };
         let mut shards = root.cursor(&range).map_err(|_| unavailable())?;
-        while let Some(shard) = shards.next().await.map_err(|_| unavailable())? {
-            let key = ObjectKey::parse_partition(&shard.shard.file.object, table)
-                .map_err(|_| unavailable())?;
-            authorize(key).await?;
+        while let Some(object) = shards.next_object().await.map_err(|_| unavailable())? {
+            authorize(object).await?;
         }
     }
     Ok(())
@@ -2740,17 +2738,22 @@ impl Worker {
         })
     }
 
-    async fn scoped_maintenance(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    async fn scoped_maintenance(
+        self: Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+        mut cursor: crate::cluster::olap::MaintenanceCursor,
+    ) {
         let mut scope = None;
-        let mut cursor = crate::cluster::olap::MaintenanceCursor::default();
         while !*stop.borrow() {
             tokio::select! {
                 _ = stop.changed() => break,
                 _ = nabedra_rt::time::sleep(Duration::from_secs(2)) => {}
             }
-            let Ok(root) = self.root().await else {
-                continue;
+            let root = tokio::select! {
+                _ = stop.changed() => break,
+                root = self.root() => root,
             };
+            let Ok(root) = root else { continue };
             if !self.owns_queue_scheduler(&root) {
                 continue;
             }
@@ -2776,16 +2779,22 @@ impl Worker {
             };
             let Some((key, context)) = context else {
                 scope = None;
-                cursor = crate::cluster::olap::MaintenanceCursor::default();
+                cursor.reset();
                 continue;
             };
             if scope.as_ref() != Some(&key) {
-                cursor = crate::cluster::olap::MaintenanceCursor::default();
+                cursor.reset();
             }
             scope = Some(key);
             let page = async {
-                let grant = self.open_database(context).await.ok()?;
-                let namespace = self.owned_namespace(&root, &grant).await.ok()?;
+                let grant = self
+                    .open_database(context)
+                    .await
+                    .map_err(|_| StorageError::Unavailable)?;
+                let namespace = self
+                    .owned_namespace(&root, &grant)
+                    .await
+                    .map_err(|_| StorageError::Unavailable)?;
                 crate::cluster::olap::sweep_page(
                     &grant.storage(),
                     Some(root.cluster_id),
@@ -2794,10 +2803,15 @@ impl Worker {
                     false,
                 )
                 .await
-                .ok()
             };
-            if let Ok(None) = nabedra_rt::time::timeout(Duration::from_secs(10), page).await {
-                cursor = crate::cluster::olap::MaintenanceCursor::default();
+            let swept = tokio::select! {
+                _ = stop.changed() => break,
+                swept = page => swept,
+            };
+            match swept {
+                Ok(()) => {}
+                Err(StorageError::Conflict) => cursor.reset(),
+                Err(error) => eprintln!("nabedra-db: OLAP scoped maintenance will retry ({error})"),
             }
         }
     }
@@ -2806,8 +2820,17 @@ impl Worker {
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let sweeper = (!self.ready.prepared.input.value.template.mode.is_fixed())
-            .then(|| nabedra_rt::task::spawn(self.clone().scoped_maintenance(stop.clone())));
+        let sweeper = (!self.ready.prepared.input.value.template.mode.is_fixed()).then(|| {
+            let [tables, metadata] = crate::cluster::olap::MaintenanceCursor::lanes();
+            let state = self.clone();
+            let stop = stop.clone();
+            nabedra_rt::task::spawn(async move {
+                tokio::join!(
+                    state.clone().scoped_maintenance(stop.clone(), tables),
+                    state.scoped_maintenance(stop, metadata),
+                );
+            })
+        });
         let stream_reaper = super::stream::start_pin_reaper(&self, stop.clone());
         let mut tasks = tokio::task::JoinSet::new();
         loop {

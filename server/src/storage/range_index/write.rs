@@ -1,11 +1,12 @@
 use super::{
     Bound, Child, INVALID, IndexStore, IndexedShard, Key, KeyRange, Leaf,
     MAX_RANGE_INDEX_PAGE_BYTES, ObjectHash, ObjectKey, ObjectStore, Page, RangeIndex,
-    RangeIndexHead, Seek, Storage, StorageError, child_upper, codec::MAX_ENTRIES,
-    keys::MAX_KEY_BYTES,
+    RangeIndexHead, RangeIndexScratch, Storage, StorageError, child_upper,
+    codec::MAX_ENTRIES,
+    keys::{INLINE_KEY_BYTES, MAX_KEY_BYTES},
 };
 use crate::protocol::ColumnType;
-use std::{cmp::Ordering, collections::HashSet, sync::Arc};
+use std::{cmp::Ordering, mem::size_of, sync::Arc};
 use uuid::Uuid;
 
 const LIMIT: StorageError = StorageError::LimitExceeded;
@@ -82,6 +83,18 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         replacements: &[IndexedShard],
     ) -> Result<RangeIndexHead, StorageError> {
         span.validate(self.io.key_type)?;
+        let bytes = rewrite_scratch_bytes(replacements.len()).ok_or(LIMIT)?;
+        let _scratch = if let Some(scratch) = &self.scratch {
+            if bytes > scratch.endpoints.max_bytes {
+                return Err(LIMIT);
+            }
+            scratch
+                .endpoints
+                .reserve(bytes.saturating_sub(scratch.memory.bytes()))?
+        } else {
+            crate::scheduling::check_task_memory(bytes).map_err(|_| LIMIT)?;
+            None
+        };
         if span.lower.is_none() && span.upper.is_none() {
             return self
                 .io
@@ -93,11 +106,26 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
             return Err(INVALID);
         }
         self.io.validate_replacements(replacements)?;
-        let start = span
-            .lower
-            .as_ref()
-            .map_or(Seek::First, |key| Seek::Key(key.into(), false));
-        let (first, _) = self.lookup(start).await?.ok_or(INVALID)?;
+        let root = RewriteNode {
+            child: Child {
+                lower: None,
+                hash: self.head.root,
+                totals: self.head.totals,
+            },
+            upper: None,
+        };
+        let mut rewrite = Rewrite {
+            io: &self.io,
+            root,
+            root_page: &self.root,
+            span,
+            replacement: Replacement {
+                shards: replacements,
+                lower: None,
+                upper: None,
+            },
+        };
+        let first = rewrite.edge_leaf(Edge::Lower).await?;
         self.io
             .check_same_bound(&first.lower, span.lower.as_ref())
             .await?;
@@ -108,14 +136,7 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         {
             first.upper
         } else {
-            let (last, _) = self
-                .lookup(
-                    span.upper
-                        .as_ref()
-                        .map_or(Seek::Last, |key| Seek::Key(key.into(), true)),
-                )
-                .await?
-                .ok_or(INVALID)?;
+            let last = rewrite.edge_leaf(Edge::Upper).await?;
             self.io
                 .check_same_bound(&last.upper, span.upper.as_ref())
                 .await?;
@@ -128,30 +149,21 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         self.io
             .check_same_bound(&upper, replacement_last.file.range.upper.as_ref())
             .await?;
-        let mut rewrite = Rewrite {
-            io: &self.io,
-            span,
-            replacement: Replacement {
-                shards: replacements,
-                lower: first.lower,
-                upper,
-            },
-        };
-        let (mut children, collapsed) = rewrite.pages(self.head.root, self.root.clone()).await?;
+        rewrite.replacement.lower = first.lower;
+        rewrite.replacement.upper = upper;
+        let (mut children, collapsed) = rewrite.pages().await?;
         while children.len() > 1 {
             children = self.io.write_branches(children, None).await?;
         }
         let mut root = children.pop().ok_or(INVALID)?;
         // Deletions can leave a root with one child. Drop redundant root levels.
         if collapsed {
-            let mut visited = HashSet::new();
+            let mut path = Descent::new(root.hash);
             loop {
-                if !visited.insert(root.hash) {
-                    return Err(INVALID);
-                }
                 match self.io.load(&root, &None).await? {
                     Page::Internal(mut children) if children.len() == 1 => {
                         root = children.pop().ok_or(INVALID)?;
+                        path.advance(root.hash)?;
                     }
                     _ => break,
                 }
@@ -159,6 +171,18 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         }
         Ok(self.io.head(root))
     }
+}
+
+fn rewrite_scratch_bytes(replacements: usize) -> Option<u64> {
+    // At most the captured root, one immediate ancestor, and the active
+    // page are decoded at once. Allow another page for read and write I/O.
+    const PAGES: usize = 8 * MAX_RANGE_INDEX_PAGE_BYTES;
+    const CHILD: usize = size_of::<Child>() + INLINE_KEY_BYTES;
+    let split_children = replacements.div_ceil(MAX_ENTRIES).checked_add(1)?;
+    let merged_children = MAX_ENTRIES.checked_add(split_children)?.checked_add(1)?;
+    let vectors = merged_children.checked_mul(2)?.checked_mul(CHILD)?;
+    let bytes = PAGES.checked_add(vectors)?;
+    Some(RangeIndexScratch::MINIMUM_BYTES.max(u64::try_from(bytes).ok()?))
 }
 
 impl<B: ObjectStore> IndexStore<'_, B> {
@@ -269,7 +293,7 @@ impl<B: ObjectStore> IndexStore<'_, B> {
         }
         let width = split_width(children.len());
         let mut input = children.into_iter();
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(input.len().div_ceil(width));
         while input.len() > 0 {
             let page = Page::Internal(input.by_ref().take(width).collect());
             result.push(self.write_page(page, previous).await?);
@@ -314,80 +338,304 @@ fn split_width(count: usize) -> usize {
 
 struct Rewrite<'a, 'b, B> {
     io: &'a IndexStore<'a, B>,
+    root: RewriteNode,
+    root_page: &'a Arc<Page>,
     span: &'b KeyRange,
     replacement: Replacement<'b>,
 }
 
-struct RewriteFrame {
-    hash: ObjectHash,
-    page: Arc<Page>,
+#[derive(Clone)]
+struct RewriteNode {
+    child: Child,
     upper: Bound,
-    index: usize,
-    output: Vec<Child>,
 }
 
-impl RewriteFrame {
-    fn new(hash: ObjectHash, page: Arc<Page>, upper: Bound) -> Self {
+impl RewriteNode {
+    fn child_at(&self, entries: &[Child], index: usize) -> Self {
         Self {
-            hash,
-            page,
-            upper,
-            index: 0,
-            output: Vec::new(),
+            child: entries[index].clone(),
+            upper: child_upper(entries, index, &self.upper).clone(),
         }
     }
 }
 
+struct RewriteParent {
+    node: RewriteNode,
+    page: Arc<Page>,
+    index: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Edge {
+    Lower,
+    Upper,
+}
+
+#[derive(Clone, Copy)]
+enum Keep {
+    Both,
+    Prefix,
+    Suffix,
+}
+
+/// Detect a repeated page hash without holding the already-read path.
+struct Descent {
+    checkpoint: ObjectHash,
+    window: usize,
+    walked: usize,
+}
+
+impl Descent {
+    fn new(checkpoint: ObjectHash) -> Self {
+        Self {
+            checkpoint,
+            window: 1,
+            walked: 0,
+        }
+    }
+
+    fn advance(&mut self, next: ObjectHash) -> Result<(), StorageError> {
+        if next == self.checkpoint {
+            return Err(INVALID);
+        }
+        self.walked += 1;
+        if self.walked == self.window {
+            self.checkpoint = next;
+            self.window = self.window.saturating_mul(2);
+            self.walked = 0;
+        }
+        Ok(())
+    }
+}
+
 impl<B: ObjectStore> Rewrite<'_, '_, B> {
-    async fn pages(
-        &mut self,
-        root_hash: ObjectHash,
-        root: Arc<Page>,
-    ) -> Result<(Vec<Child>, bool), StorageError> {
-        let mut stack = vec![RewriteFrame::new(root_hash, root, None)];
-        let mut path = HashSet::new();
-        path.insert(root_hash);
-        while let Some(frame) = stack.last_mut() {
-            if let Page::Internal(children) = frame.page.as_ref()
-                && let Some(child) = children.get(frame.index)
-            {
-                let upper = child_upper(children, frame.index, &frame.upper);
-                frame.index += 1;
-                if !self.io.overlaps(self.span, &child.lower, upper).await? {
-                    frame.output.push(child.clone());
-                } else if !self.replacement.shards.is_empty()
-                    || !self.covers(&child.lower, upper).await?
-                {
-                    if !path.insert(child.hash) {
-                        return Err(INVALID);
-                    }
-                    let page = Arc::new(self.io.load(child, upper).await?);
-                    let next = RewriteFrame::new(child.hash, page, upper.clone());
-                    stack.push(next);
+    async fn load(&self, node: &RewriteNode) -> Result<Arc<Page>, StorageError> {
+        if node.child.hash == self.root.child.hash {
+            if node.child != self.root.child || node.upper.is_some() {
+                return Err(INVALID);
+            }
+            return Ok(self.root_page.clone());
+        }
+        Ok(Arc::new(self.io.load(&node.child, &node.upper).await?))
+    }
+
+    async fn edge_index<T>(
+        &self,
+        entries: &[T],
+        edge: Edge,
+        lower: impl Fn(&T) -> &Bound,
+    ) -> Result<usize, StorageError> {
+        if entries.is_empty() {
+            return Err(INVALID);
+        }
+        let (bound, strict) = match edge {
+            Edge::Lower => (&self.span.lower, false),
+            Edge::Upper => (&self.span.upper, true),
+        };
+        match bound {
+            Some(key) => {
+                self.io
+                    .predecessor(entries, Some(key.into()), strict, lower)
+                    .await
+            }
+            None if strict => Ok(entries.len() - 1),
+            None => Ok(0),
+        }
+    }
+
+    async fn edge_leaf(&self, edge: Edge) -> Result<Leaf, StorageError> {
+        let mut node = self.root.clone();
+        let mut path = Descent::new(node.child.hash);
+        loop {
+            match self.load(&node).await?.as_ref() {
+                Page::Leaf(entries) => {
+                    let index = self.edge_index(entries, edge, |entry| &entry.lower).await?;
+                    return Ok(entries[index].clone());
                 }
+                Page::Internal(entries) => {
+                    let index = self.edge_index(entries, edge, |entry| &entry.lower).await?;
+                    node = node.child_at(entries, index);
+                    path.advance(node.child.hash)?;
+                }
+            }
+        }
+    }
+
+    /// Only the two boundary paths can contain surviving entries. Seek each
+    /// boundary in the captured root and keep the intervening pages out of
+    /// both the decoded working set and the replacement tree.
+    async fn pages(&mut self) -> Result<(Vec<Child>, bool), StorageError> {
+        let root = self.root.clone();
+        let mut node = root.clone();
+        let mut parent = None;
+        let mut path = Descent::new(node.child.hash);
+        loop {
+            let page = self.load(&node).await?;
+            let Page::Internal(entries) = page.as_ref() else {
+                let Page::Leaf(entries) = page.as_ref() else {
+                    return Err(INVALID);
+                };
+                let output = self.leaves(entries, node.child.hash).await?;
+                drop(page);
+                return self
+                    .ascend(&root, node, parent, Edge::Lower, Keep::Both, output)
+                    .await;
+            };
+            let first = self
+                .edge_index(entries, Edge::Lower, |entry| &entry.lower)
+                .await?;
+            let last = self
+                .edge_index(entries, Edge::Upper, |entry| &entry.lower)
+                .await?;
+            if first > last {
+                return Err(INVALID);
+            }
+            let first_node = node.child_at(entries, first);
+            path.advance(first_node.child.hash)?;
+            if first == last {
+                parent = Some(RewriteParent {
+                    node,
+                    page,
+                    index: first,
+                });
+                node = first_node;
                 continue;
             }
 
-            let frame = stack.pop().ok_or(INVALID)?;
-            path.remove(&frame.hash);
-            let is_root = stack.is_empty();
-            let (output, collapsed) = match frame.page.as_ref() {
-                Page::Leaf(entries) => (self.leaves(entries, frame.hash).await?, false),
-                Page::Internal(_) if is_root && frame.output.len() == 1 => (frame.output, true),
-                Page::Internal(_) => (
-                    self.io
-                        .write_branches(frame.output, Some(frame.hash))
-                        .await?,
-                    false,
-                ),
-            };
-            if let Some(parent) = stack.last_mut() {
-                parent.output.extend(output);
+            let last_node = node.child_at(entries, last);
+            // The immutable divergence page can be reloaded after both
+            // children. Holding it here would add another retained page.
+            drop(page);
+            drop(parent.take());
+            let left = self.boundary(first_node, Edge::Lower, Keep::Prefix).await?;
+            let right = if self
+                .covers(&last_node.child.lower, &last_node.upper)
+                .await?
+            {
+                Vec::new()
             } else {
-                return Ok((output, collapsed));
+                self.boundary(last_node, Edge::Upper, Keep::Suffix).await?
+            };
+            let page = self.load(&node).await?;
+            let Page::Internal(entries) = page.as_ref() else {
+                return Err(INVALID);
+            };
+            let children = merge_children(&entries[..first], left, right, &entries[last + 1..])?;
+            let (output, collapsed) = self.pack(&node, children).await?;
+            drop(page);
+            if collapsed {
+                return Ok((output, true));
+            }
+            return self
+                .ascend(&root, node, None, Edge::Lower, Keep::Both, output)
+                .await;
+        }
+    }
+
+    async fn boundary(
+        &mut self,
+        top: RewriteNode,
+        edge: Edge,
+        keep: Keep,
+    ) -> Result<Vec<Child>, StorageError> {
+        let mut node = top.clone();
+        let mut parent = None;
+        let mut path = Descent::new(node.child.hash);
+        loop {
+            let page = self.load(&node).await?;
+            match page.as_ref() {
+                Page::Leaf(entries) => {
+                    let output = self.leaves(entries, node.child.hash).await?;
+                    drop(page);
+                    return self
+                        .ascend(&top, node, parent, edge, keep, output)
+                        .await
+                        .map(|(output, _)| output);
+                }
+                Page::Internal(entries) => {
+                    let index = self.edge_index(entries, edge, |entry| &entry.lower).await?;
+                    let child = node.child_at(entries, index);
+                    path.advance(child.child.hash)?;
+                    parent = Some(RewriteParent { node, page, index });
+                    node = child;
+                }
             }
         }
-        Err(INVALID)
+    }
+
+    async fn ascend(
+        &self,
+        top: &RewriteNode,
+        mut node: RewriteNode,
+        mut cached_parent: Option<RewriteParent>,
+        edge: Edge,
+        keep: Keep,
+        mut output: Vec<Child>,
+    ) -> Result<(Vec<Child>, bool), StorageError> {
+        while node.child.hash != top.child.hash {
+            let parent = match cached_parent.take() {
+                Some(parent) => parent,
+                None => self.parent_of(top, node.child.hash, edge).await?,
+            };
+            let Page::Internal(entries) = parent.page.as_ref() else {
+                return Err(INVALID);
+            };
+            let prefix = match keep {
+                Keep::Both | Keep::Prefix => &entries[..parent.index],
+                Keep::Suffix => &[],
+            };
+            let suffix = match keep {
+                Keep::Both | Keep::Suffix => &entries[parent.index + 1..],
+                Keep::Prefix => &[],
+            };
+            let children = merge_children(prefix, output, Vec::new(), suffix)?;
+            (output, node) = match self.pack(&parent.node, children).await? {
+                (output, true) => return Ok((output, true)),
+                (output, false) => (output, parent.node),
+            };
+        }
+        Ok((output, false))
+    }
+
+    /// Deep rewrites retrace an immutable boundary path to recover the
+    /// parent. The usual one- and two-level trees need no extra page reads.
+    async fn parent_of(
+        &self,
+        top: &RewriteNode,
+        target: ObjectHash,
+        edge: Edge,
+    ) -> Result<RewriteParent, StorageError> {
+        let mut node = top.clone();
+        let mut path = Descent::new(node.child.hash);
+        loop {
+            let page = self.load(&node).await?;
+            let Page::Internal(entries) = page.as_ref() else {
+                return Err(INVALID);
+            };
+            let index = self.edge_index(entries, edge, |entry| &entry.lower).await?;
+            let child = node.child_at(entries, index);
+            path.advance(child.child.hash)?;
+            if child.child.hash == target {
+                return Ok(RewriteParent { node, page, index });
+            }
+            node = child;
+        }
+    }
+
+    async fn pack(
+        &self,
+        node: &RewriteNode,
+        children: Vec<Child>,
+    ) -> Result<(Vec<Child>, bool), StorageError> {
+        if node.child.hash == self.root.child.hash && children.len() == 1 {
+            return Ok((children, true));
+        }
+        Ok((
+            self.io
+                .write_branches(children, Some(node.child.hash))
+                .await?,
+            false,
+        ))
     }
 
     async fn covers(&self, lower: &Bound, upper: &Bound) -> Result<bool, StorageError> {
@@ -465,4 +713,22 @@ impl<B: ObjectStore> Rewrite<'_, '_, B> {
         }
         Ok(children)
     }
+}
+
+fn merge_children(
+    prefix: &[Child],
+    left: Vec<Child>,
+    right: Vec<Child>,
+    suffix: &[Child],
+) -> Result<Vec<Child>, StorageError> {
+    let len = [prefix.len(), left.len(), right.len(), suffix.len()]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or(LIMIT)?;
+    let mut children = Vec::with_capacity(len);
+    children.extend_from_slice(prefix);
+    children.extend(left);
+    children.extend(right);
+    children.extend_from_slice(suffix);
+    Ok(children)
 }

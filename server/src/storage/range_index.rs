@@ -36,6 +36,28 @@ const INVALID: StorageError = StorageError::InvalidCatalog;
 pub(crate) struct RangeIndexScratch {
     memory: MemoryCharge,
     cache_pages: usize,
+    endpoints: EndpointBudget,
+}
+
+struct EndpointBudget {
+    scheduler: ResourceScheduler,
+    max_bytes: u64,
+    headroom: u64,
+}
+
+impl EndpointBudget {
+    fn reserve(&self, bytes: u64) -> Result<Option<MemoryCharge>, StorageError> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        if bytes > self.max_bytes {
+            return Err(StorageError::LimitExceeded);
+        }
+        self.scheduler
+            .charge_memory_with_headroom(0, bytes, self.headroom)
+            .map(Some)
+            .map_err(|_| StorageError::LimitExceeded)
+    }
 }
 
 impl RangeIndexScratch {
@@ -69,16 +91,21 @@ impl RangeIndexScratch {
                 Outcome::NotApplied,
             ));
         }
-        let task_budget = task_budget.min(Self::MAXIMUM_BYTES);
+        let cache_budget = task_budget.min(Self::MAXIMUM_BYTES);
         let mut pages = if cache_path { CACHED_PATH_PAGES } else { 1 };
         while pages > 0 {
             let bytes = Self::for_pages(pages);
-            if bytes <= task_budget
+            if bytes <= cache_budget
                 && let Ok(memory) = scheduler.charge_memory_with_headroom(0, bytes, headroom)
             {
                 return Ok(Self {
                     memory,
                     cache_pages: pages,
+                    endpoints: EndpointBudget {
+                        scheduler: scheduler.clone(),
+                        max_bytes: task_budget,
+                        headroom,
+                    },
                 });
             }
             pages /= 2;
@@ -116,11 +143,49 @@ impl RangeIndexScratch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocatedShard {
     pub shard: IndexedShard,
     pub lower_position: RangeIndexPosition,
     pub upper_position: Option<RangeIndexPosition>,
+    endpoint_memory: Option<MemoryCharge>,
+}
+
+impl LocatedShard {
+    pub(crate) fn endpoint_bytes(&self) -> u64 {
+        external_key_bytes(self.shard.file.range.lower.as_ref())
+            + external_key_bytes(self.shard.file.range.upper.as_ref())
+    }
+
+    pub(crate) fn into_parts(self) -> (IndexedShard, Option<MemoryCharge>) {
+        (self.shard, self.endpoint_memory)
+    }
+}
+
+impl std::fmt::Debug for LocatedShard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocatedShard")
+            .field("shard", &self.shard)
+            .field("lower_position", &self.lower_position)
+            .field("upper_position", &self.upper_position)
+            .finish()
+    }
+}
+
+impl PartialEq for LocatedShard {
+    fn eq(&self, other: &Self) -> bool {
+        self.shard == other.shard
+            && self.lower_position == other.lower_position
+            && self.upper_position == other.upper_position
+    }
+}
+
+impl Eq for LocatedShard {}
+
+fn external_key_bytes(key: Option<&Key>) -> u64 {
+    match key {
+        Some(Key::Utf8(key)) if key.len() > INLINE_KEY_BYTES => key.len() as u64,
+        _ => 0,
+    }
 }
 
 /// A shard's lower fence within a separately authenticated snapshot. Long
@@ -222,6 +287,10 @@ impl<B: ObjectStore> Storage<B> {
 }
 
 impl<B: ObjectStore> RangeIndex<'_, B> {
+    fn endpoint_budget(&self) -> Option<&EndpointBudget> {
+        self.scratch.as_ref().map(|scratch| &scratch.endpoints)
+    }
+
     pub fn head(&self) -> &RangeIndexHead {
         &self.head
     }
@@ -236,12 +305,12 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         let Some((leaf, _)) = self.lookup(Seek::Key(key.into(), false)).await? else {
             return Ok(None);
         };
-        Ok(Some(leaf.resolve(&self.io).await?))
+        Ok(Some(leaf.resolve(&self.io, self.endpoint_budget()).await?))
     }
 
     pub async fn first_shard(&self) -> Result<Option<LocatedShard>, StorageError> {
         match self.lookup(Seek::First).await? {
-            Some((leaf, _)) => Ok(Some(leaf.resolve(&self.io).await?)),
+            Some((leaf, _)) => Ok(Some(leaf.resolve(&self.io, self.endpoint_budget()).await?)),
             None => Ok(None),
         }
     }
@@ -252,6 +321,40 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         &self,
         position: &RangeIndexPosition,
     ) -> Result<Option<LocatedShard>, StorageError> {
+        let Some(leaf) = self.leaf_at_position(position).await? else {
+            return Ok(None);
+        };
+        Ok(Some(leaf.resolve(&self.io, self.endpoint_budget()).await?))
+    }
+
+    pub(crate) async fn object_at_position(
+        &self,
+        position: &RangeIndexPosition,
+    ) -> Result<Option<(ObjectKey, Option<RangeIndexPosition>)>, StorageError> {
+        let Some(leaf) = self.leaf_at_position(position).await? else {
+            return Ok(None);
+        };
+        let object = ObjectKey::parse_partition(&leaf.object, self.io.table_id)?;
+        let upper = leaf.upper.map(|endpoint| RangeIndexPosition {
+            endpoint: Some(endpoint),
+        });
+        Ok(Some((object, upper)))
+    }
+
+    pub(crate) fn retain_range_copy(
+        &self,
+        lower: Option<&Key>,
+        upper: Option<&Key>,
+    ) -> Result<Option<MemoryCharge>, StorageError> {
+        let bytes = external_key_bytes(lower) + external_key_bytes(upper);
+        self.endpoint_budget()
+            .map_or(Ok(None), |budget| budget.reserve(bytes))
+    }
+
+    async fn leaf_at_position(
+        &self,
+        position: &RangeIndexPosition,
+    ) -> Result<Option<Leaf>, StorageError> {
         position.validate(self.io.key_type)?;
         let seek = position
             .endpoint
@@ -263,7 +366,7 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         if leaf.lower != position.endpoint {
             return Err(INVALID);
         }
-        Ok(Some(leaf.resolve(&self.io).await?))
+        Ok(Some(leaf))
     }
 
     pub async fn compare_positions(
@@ -288,7 +391,7 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
             return Ok(None);
         };
         self.io.check_same_bound(&leaf.upper, Some(fence)).await?;
-        Ok(Some(leaf.resolve(&self.io).await?))
+        Ok(Some(leaf.resolve(&self.io, self.endpoint_budget()).await?))
     }
 
     /// Resolve an exact zero-based row rank into a shard and a shard-local offset.
@@ -299,7 +402,10 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         let Some((leaf, offset)) = self.seek_row_leaf(row).await? else {
             return Ok(None);
         };
-        Ok(Some((leaf.resolve(&self.io).await?, offset)))
+        Ok(Some((
+            leaf.resolve(&self.io, self.endpoint_budget()).await?,
+            offset,
+        )))
     }
 
     pub async fn seek_row_position(
@@ -339,7 +445,6 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
                     }
                     let (index, offset) = match &mut seek {
                         Seek::First => (0, 0),
-                        Seek::Last => (entries.len() - 1, 0),
                         Seek::Key(key, strict) => {
                             let index = self
                                 .io
@@ -368,7 +473,6 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
                     }
                     let child_index = match &mut seek {
                         Seek::First => 0,
-                        Seek::Last => children.len() - 1,
                         Seek::Key(key, strict) => {
                             self.io
                                 .predecessor(children, Some(*key), *strict, |child| &child.lower)
@@ -400,7 +504,6 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
 
 enum Seek<'a> {
     First,
-    Last,
     Key(KeyView<'a>, bool),
     Row(ExactCount),
 }

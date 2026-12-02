@@ -3,6 +3,7 @@
 use crate::{
     migration_interchange::{ArchiveHeader, ArchiveSummary, ArchiveWriter, SourceEngine},
     protocol::{ErrorCode, Outcome, ProtocolError},
+    scheduling::with_task_limit,
     storage::{
         KeyRange, LoadedTableNamespace, ObjectKey, ObjectStore, Storage, TableHeadState,
         TableSnapshot,
@@ -28,6 +29,7 @@ pub async fn export_offline<B: ObjectStore + Clone + Send + Sync + 'static>(
     destination: &Path,
 ) -> Result<ArchiveSummary, ProtocolError> {
     let destination = destination.to_path_buf();
+    let task_budget = pool.resources().task_memory_limit_bytes;
     pool.submit(0, move |_, runtime| {
         let captured = runtime
             .block_on(storage.read(&ObjectKey::catalog(), crate::protocol::MAX_CATALOG_BYTES))
@@ -101,31 +103,43 @@ pub async fn export_offline<B: ObjectStore + Clone + Send + Sync + 'static>(
                     upper: None,
                 };
                 let mut cursor = index.cursor(&all).map_err(|_| storage_error())?;
-                while let Some(located) = runtime
-                    .block_on(cursor.next())
-                    .map_err(|_| storage_error())?
+                while let Some(located) =
+                    runtime
+                        .block_on(cursor.next())
+                        .map_err(|error| match error {
+                            crate::storage::StorageError::LimitExceeded => endpoint_limit(),
+                            _ => storage_error(),
+                        })?
                 {
-                    let shard = located.shard;
-                    let file = &shard.file;
-                    let length = usize::try_from(file.byte_size).map_err(|_| storage_error())?;
-                    crate::snapshot::check_memory_shape(
-                        table,
-                        usize::try_from(file.row_count).map_err(|_| storage_error())?,
-                        usize::try_from(file.payload_bytes).map_err(|_| storage_error())?,
-                        length,
-                    )?;
-                    let key = ObjectKey::parse_partition(&file.object, table.id)
-                        .map_err(|_| storage_error())?;
-                    let object = runtime
-                        .block_on(storage.read(&key, length))
-                        .map_err(|_| storage_error())?;
-                    shard
-                        .verify_bytes(&object.bytes)
-                        .map_err(|_| storage_error())?;
-                    let rows = crate::snapshot::decode_partition(table, object.bytes.into(), file)?;
-                    for row in rows {
-                        writer.row(row)?;
-                    }
+                    let file_budget = task_budget
+                        .checked_sub(located.endpoint_bytes())
+                        .ok_or_else(endpoint_limit)?;
+                    with_task_limit(file_budget, || {
+                        let shard = located.shard;
+                        let file = &shard.file;
+                        let length =
+                            usize::try_from(file.byte_size).map_err(|_| storage_error())?;
+                        crate::snapshot::check_memory_shape(
+                            table,
+                            usize::try_from(file.row_count).map_err(|_| storage_error())?,
+                            usize::try_from(file.payload_bytes).map_err(|_| storage_error())?,
+                            length,
+                        )?;
+                        let key = ObjectKey::parse_partition(&file.object, table.id)
+                            .map_err(|_| storage_error())?;
+                        let object = runtime
+                            .block_on(storage.read(&key, length))
+                            .map_err(|_| storage_error())?;
+                        shard
+                            .verify_bytes(&object.bytes)
+                            .map_err(|_| storage_error())?;
+                        let rows =
+                            crate::snapshot::decode_partition(table, object.bytes.into(), file)?;
+                        for row in rows {
+                            writer.row(row)?;
+                        }
+                        Ok::<_, ProtocolError>(())
+                    })?;
                 }
                 if ExactCount::from(writer.end_table()?.rows) != total {
                     return Err(storage_error());
@@ -182,6 +196,13 @@ fn storage_error() -> ProtocolError {
         ErrorCode::StorageUnavailable,
         "offline OLAP export failed",
         Outcome::Unknown,
+    )
+}
+fn endpoint_limit() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::LimitExceeded,
+        "offline export exceeds worker memory for shard boundaries",
+        Outcome::NotApplied,
     )
 }
 fn conflict() -> ProtocolError {

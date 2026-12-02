@@ -1,7 +1,7 @@
 use super::{
-    Bound, INVALID, IndexStore, IndexedShard, KeyRange, LocatedShard, MAX_RANGE_INDEX_PAGE_BYTES,
-    ObjectHash, ObjectKey, ObjectStore, RangeIndexPosition, RangeIndexTotals, StorageError,
-    StoredCount, StoredRangeIndexTotals,
+    Bound, EndpointBudget, INVALID, IndexStore, IndexedShard, KeyRange, LocatedShard,
+    MAX_RANGE_INDEX_PAGE_BYTES, ObjectHash, ObjectKey, ObjectStore, RangeIndexPosition,
+    RangeIndexTotals, StorageError, StoredCount, StoredRangeIndexTotals,
     count::PageCount,
     keys::{Endpoint, ExternalKey, INLINE_KEY_BYTES, MAX_KEY_BYTES},
 };
@@ -70,14 +70,32 @@ impl Leaf {
     pub(super) async fn resolve<B: ObjectStore>(
         &self,
         io: &IndexStore<'_, B>,
+        budget: Option<&EndpointBudget>,
     ) -> Result<LocatedShard, StorageError> {
         use super::super::PartitionFile;
 
+        let bytes = [&self.lower, &self.upper]
+            .into_iter()
+            .map(|bound| match bound {
+                Some(Endpoint::External(reference)) => u64::from(reference.len),
+                _ => 0,
+            })
+            .sum();
+        let endpoint_memory = match budget {
+            Some(budget) => budget.reserve(bytes)?,
+            None => {
+                // Offline callers can already own a full worker task grant.
+                crate::scheduling::check_task_memory(bytes)
+                    .map_err(|_| StorageError::LimitExceeded)?;
+                None
+            }
+        };
         let range = KeyRange {
             lower: io.resolve(&self.lower).await?,
             upper: io.resolve(&self.upper).await?,
         };
         Ok(LocatedShard {
+            endpoint_memory,
             lower_position: RangeIndexPosition {
                 endpoint: self.lower.clone(),
             },

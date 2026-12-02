@@ -42,21 +42,46 @@ pub(crate) async fn replay<B: ObjectStore>(
         .map_err(|_| unavailable())
 }
 
-#[derive(Default)]
 pub(crate) struct MaintenanceCursor {
     fence: Option<CatalogFence>,
-    tables: Option<Uuid>,
-    metadata: Option<NamespaceSweepCursor>,
+    position: MaintenancePosition,
+}
+
+enum MaintenancePosition {
+    Tables(Option<Uuid>),
+    Namespace(Option<NamespaceSweepCursor>),
 }
 
 impl MaintenanceCursor {
+    pub(crate) fn lanes() -> [Self; 2] {
+        [
+            MaintenancePosition::Tables(None),
+            MaintenancePosition::Namespace(None),
+        ]
+        .map(|position| Self {
+            fence: None,
+            position,
+        })
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.fence = None;
+        match &mut self.position {
+            MaintenancePosition::Tables(after) => *after = None,
+            MaintenancePosition::Namespace(after) => *after = None,
+        }
+    }
+
     pub(crate) fn complete(&self) -> bool {
-        self.tables.is_none() && self.metadata.is_none()
+        match &self.position {
+            MaintenancePosition::Tables(after) => after.is_none(),
+            MaintenancePosition::Namespace(after) => after.is_none(),
+        }
     }
 }
 
-/// Schedule one bounded page from each listing on each tick.
-
+/// Each lane runs independently. Slow reachability checks leave table
+/// maintenance and lease renewal free to progress.
 pub(crate) async fn sweep_page<B: ObjectStore>(
     storage: &Storage<B>,
     owner: Option<Uuid>,
@@ -69,32 +94,40 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
         return Err(StorageError::Conflict);
     }
     if cursor.fence != Some(fence) {
-        *cursor = MaintenanceCursor {
-            fence: Some(fence),
-            ..MaintenanceCursor::default()
-        };
+        cursor.reset();
+        cursor.fence = Some(fence);
     }
-    let MaintenanceCursor {
-        tables, metadata, ..
-    } = cursor;
-    let (tables, ()) = tokio::join!(
-        async {
-            *tables = sweep_tables(storage, owner, fence, *tables, cold_start).await?;
-            Ok::<_, StorageError>(())
-        },
-        async {
-            match storage
-                .sweep_namespace_metadata(fence, metadata.clone(), 16)
-                .await
-            {
-                Ok(next) => *metadata = next,
-                Err(error) => {
-                    eprintln!("nabedra-db: OLAP namespace maintenance will retry ({error})");
+    match &mut cursor.position {
+        MaintenancePosition::Tables(after) => {
+            *after = nabedra_rt::time::timeout(
+                Duration::from_secs(10),
+                sweep_tables(storage, owner, fence, *after, cold_start),
+            )
+            .await
+            .map_err(|_| StorageError::Unavailable)??;
+        }
+        MaintenancePosition::Namespace(after) => {
+            // Every store request has its own deadline. A mark may complete
+            // enough healthy I/O to exceed the table lane's page timeout.
+            // A shutdown or wrong fence drops it before reusing its cursor.
+            let mark = storage.sweep_namespace_metadata(fence, after.clone(), 16);
+            let fence_changed = async {
+                loop {
+                    nabedra_rt::time::sleep(Duration::from_secs(2)).await;
+                    if let Ok(ns) = storage.load_table_namespace().await
+                        && (ns.is_frozen() || ns.fence() != fence || ns.owner_cluster() != owner)
+                    {
+                        break;
+                    }
                 }
-            }
-        },
-    );
-    tables
+            };
+            *after = tokio::select! {
+                result = mark => result?,
+                () = fence_changed => return Err(StorageError::Conflict),
+            };
+        }
+    }
+    Ok(())
 }
 
 async fn sweep_tables<B: ObjectStore>(

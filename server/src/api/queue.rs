@@ -98,37 +98,36 @@ impl LocalQueue {
             .map_err(|e| e.protocol())?;
         *self.state.lock().unwrap() = Some(queue);
         *self.fence.lock().unwrap() = Some(fence);
-        let mut stop = self.maintenance_stop.subscribe();
         let cold_start = self.cold_start;
-        let engine = engine.clone();
-        nabedra_rt::task::spawn(async move {
-            let mut cursor = crate::cluster::olap::MaintenanceCursor::default();
-            loop {
-                tokio::select! {
-                    _ = stop.changed() => break,
-                    _ = nabedra_rt::time::sleep(Duration::from_secs(2)) => {}
-                }
-                match nabedra_rt::time::timeout(
-                    Duration::from_secs(10),
-                    crate::cluster::olap::sweep_page(
-                        engine.storage(),
-                        None,
-                        fence,
-                        &mut cursor,
-                        cold_start,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(StorageError::Conflict)) => break,
-                    Ok(Err(error)) => {
-                        eprintln!("nabedra-db: OLAP maintenance will retry ({error})")
+        for mut cursor in crate::cluster::olap::MaintenanceCursor::lanes() {
+            let engine = engine.clone();
+            let mut stop = self.maintenance_stop.subscribe();
+            nabedra_rt::task::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = nabedra_rt::time::sleep(Duration::from_secs(2)) => {}
                     }
-                    Err(_) => eprintln!("nabedra-db: OLAP maintenance page timed out"),
+                    let result = tokio::select! {
+                        _ = stop.changed() => break,
+                        result = crate::cluster::olap::sweep_page(
+                            engine.storage(),
+                            None,
+                            fence,
+                            &mut cursor,
+                            cold_start,
+                        ) => result,
+                    };
+                    match result {
+                        Ok(()) => {}
+                        Err(StorageError::Conflict) => break,
+                        Err(error) => {
+                            eprintln!("nabedra-db: OLAP maintenance will retry ({error})")
+                        }
+                    }
                 }
-            }
-        });
+            });
+        }
         Ok(fence)
     }
     pub(super) async fn submit<B: ObjectStore + 'static>(

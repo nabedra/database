@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use nabedra_protocol::ExactCount;
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, sync::Arc};
 
 impl<B: ObjectStore + 'static> Engine<B> {
     pub(super) async fn execute_read(
@@ -166,7 +166,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             self.worker_pool(),
             self.storage(),
             table.clone(),
-            vec![(0, ReadFile::Indexed(located.shard))],
+            vec![(0, ReadFile::Indexed(Arc::new(located)))],
             |file| Some(file.clone()),
             PartitionTask::Read(self.partition_cache()),
             move |_, table, file, read| {
@@ -430,7 +430,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             }
             let inputs = page
                 .into_iter()
-                .map(|located| ReadFile::Indexed(located.shard))
+                .map(|located| ReadFile::Indexed(Arc::new(located)))
                 .enumerate()
                 .collect();
             partition::for_each_downloaded(
