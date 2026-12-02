@@ -502,6 +502,90 @@ async fn vs14_c2b_index_lifecycle_fences_search_ranges_before_returning() {
     assert_eq!(probe.schema.unwrap().epoch, record.search.unwrap().epoch);
 }
 
+/// Applies a run fence between the handle's authority read and the first
+/// `moves` search proposals, using the same log as the search fence.
+struct MovingAuthority {
+    inner: ParticipantHandle,
+    initial: Authority,
+    moves: u64,
+    proposals: AtomicU64,
+}
+
+impl Consensus<ParticipantCommand, ParticipantReply> for MovingAuthority {
+    fn propose(
+        &self,
+        command: OwnedCommand<ParticipantCommand>,
+    ) -> ParticipantFuture<'_, Applied<ParticipantReply>> {
+        Box::pin(async move {
+            let attempt = self.proposals.fetch_add(1, AtomicOrdering::Relaxed);
+            assert!(attempt < 3, "search fence made a fourth proposal");
+            let ParticipantCommand::SearchFence(fence) = command.payload()? else {
+                panic!("expected a search fence");
+            };
+            let current = Authority {
+                owner_term: self.initial.owner_term + attempt,
+                ..self.initial
+            };
+            assert_eq!(
+                fence.authority, current,
+                "proposal must use refreshed authority"
+            );
+            if attempt < self.moves {
+                let next = Authority {
+                    owner_term: current.owner_term + 1,
+                    ..current
+                };
+                self.inner
+                    .fence_current(Uuid::from_u128(u128::from(attempt + 1)), current, next)
+                    .await?;
+            }
+            self.inner.propose(command).await
+        })
+    }
+
+    fn ensure_linearizable(&self) -> ParticipantFuture<'_, ReadBarrier> {
+        self.inner.local_consensus().ensure_linearizable()
+    }
+}
+
+async fn search_fence_with_moving_authority(moves: u64) -> SearchReply {
+    let s = S::plain(Some(&FaultFs::new())).await;
+    let machine = s.f.machine();
+    let consensus = Arc::new(MovingAuthority {
+        inner: ParticipantHandle::new(
+            machine.clone(),
+            Arc::new(TestApply::new(machine.clone(), s.f.replica.index)),
+        ),
+        initial: s.f.authority,
+        moves,
+        proposals: AtomicU64::new(0),
+    });
+    let handle = ParticipantHandle::new(machine.clone(), consensus.clone());
+    let ParticipantCommand::SearchFence(mut fence) = s.fence_command(1, columns()) else {
+        unreachable!();
+    };
+    fence.authority.owner_term = 0;
+    let reply = handle.search_fence(fence).await.unwrap();
+    assert_eq!(consensus.proposals.load(AtomicOrdering::Relaxed), 3);
+    reply
+}
+
+#[tokio::test]
+async fn vs14_search_fence_refreshes_authority_and_succeeds_on_third_attempt() {
+    assert!(matches!(
+        search_fence_with_moving_authority(2).await,
+        SearchReply::Fenced { epoch: 1, .. }
+    ));
+}
+
+#[tokio::test]
+async fn vs14_search_fence_returns_stale_authority_after_three_attempts() {
+    assert!(matches!(
+        search_fence_with_moving_authority(3).await,
+        SearchReply::Rejected(Fault::StaleAuthority)
+    ));
+}
+
 struct Script {
     probes: Mutex<VecDeque<SearchProbe>>,
     refuse_fence: bool,
