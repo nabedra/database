@@ -167,8 +167,8 @@ def write(path, value):
     path.chmod(0o600)
 
 
-def call(base, operation, payload, token, request_id=None):
-    conn = http.client.HTTPConnection(*target(base), timeout=30)
+def call(base, operation, payload, token, request_id=None, *, timeout=30):
+    conn = http.client.HTTPConnection(*target(base), timeout=timeout)
     try:
         body = json.dumps({"request_id": request_id or str(uuid.uuid4()),
                            "operation": operation, "payload": payload})

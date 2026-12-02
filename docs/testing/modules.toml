@@ -190,6 +190,7 @@ paths = [
   "scripts/test_local_store.py",
   "scripts/testing/olap_capacity.py",
   "scripts/testing/realenv/rel_e2e_olap.py",
+  "scripts/testing/realenv/olap_namespace_capacity.*",
   "scripts/benchmark_olap_compare.py",
   "scripts/benchmark_olap_compare/**",
   "scripts/testing/s3/**",

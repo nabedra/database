@@ -1,0 +1,20 @@
+id = "olap-namespace-capacity"
+module = "olap"
+kinds = ["D", "H", "R"]
+guarantees = ["OLAP-G04", "OLAP-G05", "OLAP-G06"]
+scenarios = ["R04", "T05", "T06", "U01"]
+tiers = ["T1"]
+command = ["bash", "-ec", '''
+export PYTHONPATH="$PWD/orm/python/src"
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+npm ci --prefix orm/typescript --no-audit --no-fund
+npm run --prefix orm/typescript build
+cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap --bin nabedra-db
+python3 -u scripts/testing/realenv/olap_namespace_capacity.py --directory "$trial/capacity" ||
+  { tail -n 100 "$trial/capacity/cluster/"*.log >&2; exit 1; }
+''']
+cwd = "."
+timeout_s = 3600
+needs = ["node", "python-orm"]
+result_parser = "exit-code"

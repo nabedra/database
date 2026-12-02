@@ -228,10 +228,10 @@ class LocalCluster:
         self.children.append(process)
         return process
 
-    def start_api(self, *, cold=False):
+    def start_api(self, *, cold=False, startup_timeout=50):
         channel, child_channel = socket.socketpair()
         self.channels.append(channel)
-        channel.settimeout(50)
+        channel.settimeout(startup_timeout)
         extra = ["--cold-start"] if cold else []
         with child_channel:
             self.api = self.spawn(self.binary, "api", "--config", str(self.root / "api.json"),
