@@ -2313,7 +2313,7 @@ async fn o16_d06_a_split_barrier_lets_the_freeze_succeed_under_steady_direct_loa
         Vec::<ParticipantCommand>::new(),
     )));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut writers = Vec::new();
+    let mut writers = nabedra_rt::task::JoinSet::new();
     for writer in 0..3i64 {
         let machine = f.machine().clone();
         let shared = f.shared().clone();
@@ -2322,7 +2322,7 @@ async fn o16_d06_a_split_barrier_lets_the_freeze_succeed_under_steady_direct_loa
         let stop = stop.clone();
         let template = f.put(0, None, 1);
         let row_of = f.key(0);
-        writers.push(nabedra_rt::task::spawn(async move {
+        writers.spawn(async move {
             let (mut applied_count, mut refused) = (0u64, 0u64);
             let mut n = 0i64;
             while !stop.load(AtomicOrdering::SeqCst) {
@@ -2355,7 +2355,7 @@ async fn o16_d06_a_split_barrier_lets_the_freeze_succeed_under_steady_direct_loa
                 tokio::task::yield_now().await;
             }
             (applied_count, refused)
-        }));
+        });
     }
     let submit = |command: ParticipantCommand| {
         let machine = f.machine().clone();
@@ -2369,50 +2369,69 @@ async fn o16_d06_a_split_barrier_lets_the_freeze_succeed_under_steady_direct_loa
             reply
         }
     };
-    nabedra_rt::time::sleep(Duration::from_millis(100)).await;
-    // Without the barrier, a cut allocated before more commits apply fails.
-    let early = split_bindings(&f, nabedra_rt::ids::uuid_v4(), source.load(AtomicOrdering::SeqCst));
-    // At most one commit per writer took its timestamp before the cut was read,
-    // so once four more entries apply at least one of them is above the cut.
-    // Wait for that instead of sleeping, which fails on a loaded host.
-    let start = log.lock().await.0;
-    while log.lock().await.0 < start + 4 {
-        nabedra_rt::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(
-        submit(ParticipantCommand::SplitFreeze {
-            authority: f.authority,
-            children: Box::new(early),
-        })
-        .await,
-        ParticipantReply::Rejected(Fault::DirectCommitAboveCut)
-    );
-    // The coordinator: barrier, then the cut, then the freeze.
-    let split_id = nabedra_rt::ids::uuid_v4();
-    assert_eq!(
-        submit(pause(&f, split_id, true)).await,
-        ParticipantReply::DirectPaused {
-            split_id,
-            paused: true
+    let coordinate_split = async {
+        nabedra_rt::time::sleep(Duration::from_millis(100)).await;
+        // Without the barrier, a cut allocated before more commits apply fails.
+        let early = split_bindings(
+            &f,
+            nabedra_rt::ids::uuid_v4(),
+            source.load(AtomicOrdering::SeqCst),
+        );
+        // At most one commit per writer took its timestamp before the cut was read,
+        // so once four more entries apply at least one of them is above the cut.
+        // Wait for that instead of sleeping, which fails on a loaded host.
+        let start = log.lock().await.0;
+        while log.lock().await.0 < start + 4 {
+            nabedra_rt::time::sleep(Duration::from_millis(5)).await;
         }
-    );
-    // Writers keep going (and are refused) while the cut is fetched.
-    nabedra_rt::time::sleep(Duration::from_millis(50)).await;
-    let cut = source.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-    nabedra_rt::time::sleep(Duration::from_millis(50)).await;
-    assert!(matches!(
-        submit(ParticipantCommand::SplitFreeze {
-            authority: f.authority,
-            children: Box::new(split_bindings(&f, split_id, cut)),
-        })
-        .await,
-        ParticipantReply::SplitSourceFrozen(_)
-    ));
-    nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            submit(ParticipantCommand::SplitFreeze {
+                authority: f.authority,
+                children: Box::new(early),
+            })
+            .await,
+            ParticipantReply::Rejected(Fault::DirectCommitAboveCut)
+        );
+        // The coordinator: barrier, then the cut, then the freeze.
+        let split_id = nabedra_rt::ids::uuid_v4();
+        assert_eq!(
+            submit(pause(&f, split_id, true)).await,
+            ParticipantReply::DirectPaused {
+                split_id,
+                paused: true
+            }
+        );
+        // Writers keep going (and are refused) while the cut is fetched.
+        nabedra_rt::time::sleep(Duration::from_millis(50)).await;
+        let cut = source.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        nabedra_rt::time::sleep(Duration::from_millis(50)).await;
+        assert!(matches!(
+            submit(ParticipantCommand::SplitFreeze {
+                authority: f.authority,
+                children: Box::new(split_bindings(&f, split_id, cut)),
+            })
+            .await,
+            ParticipantReply::SplitSourceFrozen(_)
+        ));
+        nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::select! {
+        biased;
+        completed = writers.join_next() => {
+            completed
+                .expect("split barrier test has writer tasks")
+                .expect("direct writer failed while testing the split barrier");
+            panic!("direct writer stopped before the coordinator requested it");
+        }
+        // Allow for a loaded CI runner, but finish well before the mutation test deadline.
+        result = nabedra_rt::time::timeout(Duration::from_secs(60), coordinate_split) => {
+            result.expect("split coordinator stalled while direct writers were running");
+        }
+    }
     stop.store(true, AtomicOrdering::SeqCst);
     let (mut applied_total, mut refused_total) = (0, 0);
-    for writer in writers {
-        let (applied_count, refused) = writer.await.unwrap();
+    while let Some(writer) = writers.join_next().await {
+        let (applied_count, refused) = writer.expect("direct writer failed while shutting down");
         applied_total += applied_count;
         refused_total += refused;
     }
