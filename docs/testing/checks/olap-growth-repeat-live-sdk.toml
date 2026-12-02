@@ -1,9 +1,10 @@
 id = "olap-growth-repeat-live-sdk"
-module = "olap"
+module = "orm-typescript"
 kinds = ["R"]
 guarantees = ["ORM-G02"]
-scenarios = ["O01", "T06"]
+scenarios = ["O01"]
 tiers = ["T1"]
+# Both SDKs run against an actual standalone OLTP process.
 command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "live-sdk"]
 cwd = "."
 timeout_s = 3600

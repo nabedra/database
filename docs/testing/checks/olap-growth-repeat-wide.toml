@@ -1,9 +1,10 @@
 id = "olap-growth-repeat-wide"
 module = "olap"
-kinds = ["D", "U"]
-guarantees = ["OLAP-G06", "OLAP-G07"]
-scenarios = ["M01", "U01"]
+kinds = ["U"]
+guarantees = ["OLAP-G06"]
+scenarios = []
 tiers = ["T1"]
+# Engine fixtures check the exact results of operations on wide shards and large tables.
 command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "wide"]
 cwd = "."
 timeout_s = 7200
