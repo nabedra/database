@@ -2000,6 +2000,7 @@ mod queue_response_tests {
             stream_frontend: crate::api::stream::Frontend::new().unwrap(),
             accepting: AtomicBool::new(true),
             cold_start: AtomicBool::new(false),
+            cold_fence: Mutex::new(None),
             authority_epoch: AtomicU64::new(0),
             new_run: AtomicBool::new(false),
             readiness: Mutex::new(None),

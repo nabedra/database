@@ -111,7 +111,7 @@ pub(crate) async fn download_file_reserving<B: ObjectStore>(
 ) -> Result<DownloadedFile, ProtocolError> {
     let budget = pool.resources().task_memory_limit_bytes;
     let reserve = reserve.min(budget);
-    let (object, cap) = download_shape(table, &file, budget)?;
+    let (object, cap) = download_shape(table, &file, reserve)?;
     let charge = pool.scheduler().reserve_memory(request, 0, reserve).await?;
     let bytes = download_bytes(storage, &file, &object, cap).await?;
     Ok(DownloadedFile {

@@ -20,7 +20,7 @@ pub use aggregate::AggregateRow;
 pub(crate) use identified::operation_table_id;
 pub use mutation::MutationResult;
 pub(crate) use mutation::{
-    check_column_bindings, create_descriptor, evolve_snapshot, validate_row_mutation,
+    create_descriptor, evolve_snapshot, staged_part_memory, validate_row_mutation,
 };
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
@@ -195,7 +195,7 @@ impl<B: ObjectStore> Engine<B> {
             .storage()
             .load_table_namespace()
             .await
-            .map_err(storage_failure)?;
+            .map_err(partition::storage_failure)?;
         let id = namespace.resolve(&name).ok_or_else(not_found)?;
         let head = self
             .storage()
@@ -214,7 +214,7 @@ impl<B: ObjectStore> Engine<B> {
             .storage()
             .load_table_namespace()
             .await
-            .map_err(storage_failure)?;
+            .map_err(partition::storage_failure)?;
         let mut bytes = 2usize;
         let mut result = Vec::new();
         for (_, binding) in namespace.bindings().filter(|(_, binding)| binding.visible) {

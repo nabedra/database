@@ -3,7 +3,7 @@
 use nabedra_database_server::{
     engine::Engine,
     partition_size::PartitionSize,
-    protocol::ErrorCode,
+    protocol::{ErrorCode, Key, KeyPayload, parse_request},
     storage::*,
     worker_pool::{WorkerPool, WorkerThreads},
 };
@@ -15,24 +15,13 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::{
-    sync::Semaphore,
-    time::{Duration, Instant},
-};
+use tokio::{sync::Semaphore, time::Duration};
 use uuid::Uuid;
 #[path = "support/storage.rs"]
 mod fake;
 use fake::Fake;
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
-}
-fn budget() -> HistoryBudget {
-    HistoryBudget::new(
-        100,
-        8 * 1024 * 1024,
-        Instant::now() + Duration::from_secs(10),
-    )
-    .unwrap()
 }
 fn fence(run: u128, term: u64) -> CatalogFence {
     CatalogFence {
@@ -42,20 +31,6 @@ fn fence(run: u128, term: u64) -> CatalogFence {
 }
 fn body(n: u128, op: &str, payload: Value) -> Vec<u8> {
     serde_json::to_vec(&json!({"request_id":id(n),"operation":op,"payload":payload})).unwrap()
-}
-fn decision(base: &LoadedClusterCatalog, n: u128) -> Decision {
-    Decision {
-        version: 1,
-        id: id(n),
-        parent: base.catalog().decision_head,
-        base_revision: base.catalog().revision,
-        revision: base.catalog().revision + 1,
-        request_id: id(n + 1000),
-        request_body: String::from_utf8(body(n + 1000, "table.drop", json!({"table_id":id(999)})))
-            .unwrap(),
-        response_status: 200,
-        response_body: format!(r#"{{"request_id":"{}","data":null}}"#, id(n + 1000)),
-    }
 }
 struct Gate {
     entered: Semaphore,
@@ -81,7 +56,7 @@ impl Gate {
 #[derive(Default)]
 struct Gated {
     fake: Fake,
-    root: Mutex<Option<Arc<Gate>>>,
+    head: Mutex<Option<(String, Arc<Gate>)>>,
     fail_table_at: AtomicUsize,
     table_attempts: AtomicUsize,
 }
@@ -95,16 +70,19 @@ impl ObjectStore for Gated {
         bytes: Vec<u8>,
         condition: WriteCondition<'_>,
     ) -> Result<String, StorageError> {
-        if key.contains("/tables/") {
+        if key.ends_with(".parquet") {
             let attempt = self.table_attempts.fetch_add(1, Ordering::SeqCst) + 1;
             if self.fail_table_at.load(Ordering::SeqCst) == attempt {
                 return Err(StorageError::Unavailable);
             }
         }
-        let gate = if key.ends_with("/catalog.json") {
-            self.root.lock().unwrap().take()
-        } else {
-            None
+        let gate = {
+            let mut head = self.head.lock().unwrap();
+            if head.as_ref().is_some_and(|(path, _)| path == key) {
+                head.take().map(|(_, gate)| gate)
+            } else {
+                None
+            }
         };
         if let Some(g) = gate.as_ref().filter(|g| !g.after_apply) {
             g.stop().await;
@@ -116,57 +94,96 @@ impl ObjectStore for Gated {
         }
         result
     }
-}
-async fn delayed_order(after_apply: bool) {
-    let s = Storage::new(Gated::default(), Namespace::new("fenced").unwrap());
-    let old = s
-        .initialize_fenced_cluster_catalog(test_fence(), false)
-        .await
-        .unwrap();
-    let old = s
-        .fence_cluster_catalog(&old, fence(1, 1), FenceTransition::ColdStart)
-        .await
-        .unwrap();
-    let d = decision(&old, 10);
-    let pending = PreparedPublication::prepare_fenced(
-        old.clone(),
-        old.catalog().tables.clone(),
-        d.clone(),
-        fence(1, 1),
-    )
-    .unwrap();
-    let gate = Gate::new(after_apply);
-    *s.backend().root.lock().unwrap() = Some(gate.clone());
-    let (outcome, ()) = tokio::join!(pending.publish(&s, budget()), async {
-        gate.wait().await;
-        let current = s.load_cluster_catalog().await.unwrap();
-        let new = s
-            .fence_cluster_catalog(&current, fence(2, 1), FenceTransition::ColdStart)
-            .await
-            .unwrap();
-        assert_eq!(new.catalog().fence, Some(fence(2, 1)));
-        gate.release.add_permits(1);
-    });
-    let current = s.load_cluster_catalog().await.unwrap();
-    assert_eq!(current.catalog().fence, Some(fence(2, 1)));
-    if after_apply {
-        assert_eq!(outcome.unwrap(), PublicationOutcome::Terminal(d.clone()));
-        assert_eq!(
-            s.lookup_decision_by_id(&current, d.request_id, budget())
-                .await
-                .unwrap(),
-            Some(d)
-        );
-    } else {
-        assert_eq!(outcome.unwrap(), PublicationOutcome::NeedsRecompute);
-        assert!(
-            s.lookup_decision_by_id(&current, d.request_id, budget())
-                .await
-                .unwrap()
-                .is_none()
-        );
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<KeyPage, StorageError> {
+        self.fake.list_keys(prefix, after, limit).await
     }
 }
+async fn delayed_order(after_apply: bool) {
+    let storage = Storage::new(Gated::default(), Namespace::new("fenced").unwrap());
+    let (pool, threads) = WorkerPool::start(
+        NonZeroUsize::new(2).unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let engine = Engine::new(storage, pool, PartitionSize::default());
+    engine
+        .initialize_standalone_namespace(fence(1, 1), false)
+        .await
+        .unwrap();
+    let created = engine
+        .execute_table_request(&body(9, "table.create", create_items()), fence(1, 1), None)
+        .await
+        .unwrap();
+    assert_eq!(created.status, 200);
+    let table = engine.describe("items".into()).await.unwrap();
+    let gate = Gate::new(after_apply);
+    let store = engine.storage();
+    *store.backend().head.lock().unwrap() = Some((
+        format!("fenced/{}", ObjectKey::table_head(table.id).as_str()),
+        gate.clone(),
+    ));
+    let insert = body(
+        10,
+        "table.insert",
+        json!({"table_id":table.id,"row":{"id":1,"text":"old"}}),
+    );
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            engine.execute_table_request(&insert, fence(1, 1), None),
+            async {
+                gate.wait().await;
+                engine
+                    .initialize_standalone_namespace(fence(2, 1), true)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    store.load_table_head(table.id).await.unwrap().fence(),
+                    fence(2, 1)
+                );
+                gate.release.add_permits(1);
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        store.load_table_namespace().await.unwrap().fence(),
+        fence(2, 1)
+    );
+    let receipt = engine.table_decision(id(10), Some(&insert)).await.unwrap();
+    if after_apply {
+        let response = outcome.unwrap();
+        assert_eq!(response.status, 200);
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.response_body.as_bytes(), response.body);
+        let replay = engine
+            .execute_table_request(&insert, fence(2, 1), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (replay.status, replay.body),
+            (response.status, response.body)
+        );
+    } else {
+        assert_eq!(outcome.err().unwrap().code, ErrorCode::OutcomeUnknown);
+        assert!(receipt.is_none());
+    }
+    let row = engine
+        .get(KeyPayload {
+            table_id: table.id,
+            key: Key::Int64(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(row.is_some(), after_apply);
+    threads.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn t05_delayed_old_put_after_cold_fence_fails_same_cas() {
     delayed_order(false).await;
@@ -177,23 +194,25 @@ async fn t04_t05_applied_put_before_cold_fence_survives_lost_reply() {
 }
 async fn engine() -> (Engine<Fake>, WorkerThreads) {
     let s = Storage::new(Fake::default(), Namespace::new("fenced").unwrap());
-    let old = s
-        .initialize_fenced_cluster_catalog(test_fence(), false)
-        .await
-        .unwrap();
-    s.fence_cluster_catalog(&old, fence(1, 1), FenceTransition::ColdStart)
-        .await
-        .unwrap();
     let (pool, threads) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    (Engine::new(s, pool, PartitionSize::default()), threads)
+    let engine = Engine::new(s, pool, PartitionSize::default());
+    engine
+        .initialize_standalone_namespace(fence(1, 1), false)
+        .await
+        .unwrap();
+    (engine, threads)
 }
+fn create_items() -> Value {
+    json!({"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"})
+}
+
 async fn run(e: &Engine<Fake>, n: u128, op: &str, payload: Value) -> (u16, Value) {
     let r = e
-        .execute_identified(body(n, op, payload), fence(1, 1), None)
+        .execute_table_request(&body(n, op, payload), fence(1, 1), None)
         .await
         .unwrap();
     (r.status, serde_json::from_slice(&r.body).unwrap())
@@ -213,7 +232,8 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
         200
     );
     assert_eq!(run(&e, 101, "table.insert_many", batch).await.0, 200);
-    let before = e.storage().load_cluster_catalog().await.unwrap();
+    let id: Uuid = serde_json::from_value(table.clone()).unwrap();
+    let before = e.storage().load_table_head(id).await.unwrap();
     let conflict =
         json!({"table_id":table,"rows":[{"id":3,"text":"c"},{"id":1,"text":"duplicate"}]});
     assert_eq!(
@@ -221,8 +241,9 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
         409
     );
     assert_eq!(run(&e, 102, "table.insert_many", conflict).await.0, 409);
-    let after = e.storage().load_cluster_catalog().await.unwrap();
-    assert_eq!(before.catalog().tables, after.catalog().tables);
+    let after = e.storage().load_table_head(id).await.unwrap();
+    assert_eq!(before.snapshot(), after.snapshot());
+    assert_eq!(after.revision(), before.revision() + 1);
     assert_eq!(
         run(
             &e,
@@ -234,12 +255,17 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
         .1["data"],
         json!(0)
     );
-    let pin = e.storage().load_cluster_catalog().await.unwrap();
     let query = body(
         104,
         "query.count",
         json!({"table_id":table,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}),
     );
+    let request = parse_request(&query).unwrap();
+    let pin = e
+        .pin_operation(&request.operation, fence(1, 1), request.request_id)
+        .await
+        .unwrap()
+        .unwrap();
     run(
         &e,
         105,
@@ -248,16 +274,17 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
     )
     .await;
     let old = e
-        .execute_identified(query, fence(1, 1), Some(pin))
+        .execute_table_request(&query, fence(1, 1), Some(&pin))
         .await
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&old.body).unwrap()["data"],
         2
     );
+    e.release_operation_pin(Some(&pin)).await.unwrap();
     let wrong = e
-        .execute_identified(
-            body(100, "table.drop", json!({"table_id":table})),
+        .execute_table_request(
+            &body(100, "table.drop", json!({"table_id":table})),
             fence(1, 1),
             None,
         )
@@ -275,9 +302,7 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
             .iter()
             .all(|k| k.ends_with("catalog.json")
                 || k.contains("/tables/")
-                || k.contains("/decisions/")
-                // OLAP-1: immutable decision index pages.
-                || k.contains("/decision-index/"))
+                || k.contains("/table-control/"))
     );
     threads.shutdown().await.unwrap();
 }
@@ -291,9 +316,12 @@ async fn t03_concurrent_local_creates_recompute_cas_loser() {
         run(&e, 101, "table.create", second)
     );
     assert_eq!((a.0, b.0), (200, 200));
-    let root = e.storage().load_cluster_catalog().await.unwrap();
-    assert_eq!(root.catalog().tables.len(), 2);
-    assert_eq!(root.catalog().revision, 2);
+    let namespace = e.storage().load_table_namespace().await.unwrap();
+    assert_eq!(namespace.bindings().count(), 2);
+    for name in ["alpha", "beta"] {
+        let id = namespace.resolve(name).unwrap();
+        assert_eq!(e.storage().load_table_head(id).await.unwrap().revision(), 1);
+    }
     threads.shutdown().await.unwrap();
 }
 
@@ -301,22 +329,20 @@ async fn t03_concurrent_local_creates_recompute_cas_loser() {
 async fn t01_t02_local_upload_failure_leaves_entire_prior_catalog_visible() {
     for failed_upload in [1, 2] {
         let s = Storage::new(Gated::default(), Namespace::new("fenced").unwrap());
-        let old = s
-            .initialize_fenced_cluster_catalog(test_fence(), false)
-            .await
-            .unwrap();
-        s.fence_cluster_catalog(&old, fence(1, 1), FenceTransition::ColdStart)
-            .await
-            .unwrap();
         let (pool, threads) = WorkerPool::start(
             NonZeroUsize::new(2).unwrap(),
             tokio::runtime::Handle::current(),
         )
         .unwrap();
         let e = Engine::new(s, pool, "4 KiB".parse().unwrap());
+        e.initialize_standalone_namespace(fence(1, 1), false)
+            .await
+            .unwrap();
         let created=e.execute_identified(body(100,"table.create",json!({"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"})),fence(1,1),None).await.unwrap();
         let table = serde_json::from_slice::<Value>(&created.body).unwrap()["data"]["id"].clone();
-        let before = e.storage().load_cluster_catalog().await.unwrap();
+        let id: Uuid = serde_json::from_value(table.clone()).unwrap();
+        let before = e.storage().load_table_head(id).await.unwrap();
+        let namespace = e.storage().load_table_namespace().await.unwrap();
         e.storage()
             .backend()
             .fail_table_at
@@ -337,8 +363,8 @@ async fn t01_t02_local_upload_failure_leaves_entire_prior_catalog_visible() {
             .await
             .is_err()
         );
-        let after = e.storage().load_cluster_catalog().await.unwrap();
-        assert_eq!(before, after);
+        assert_eq!(e.storage().load_table_head(id).await.unwrap(), before);
+        assert_eq!(e.storage().load_table_namespace().await.unwrap(), namespace);
         assert_eq!(
             e.storage().backend().table_attempts.load(Ordering::SeqCst),
             failed_upload
@@ -352,7 +378,7 @@ async fn t01_t02_local_upload_failure_leaves_entire_prior_catalog_visible() {
             .unwrap()
             .objects
             .keys()
-            .filter(|k| k.contains("/tables/"))
+            .filter(|k| k.ends_with(".parquet"))
             .count();
         assert_eq!(object_count, failed_upload - 1);
         threads.shutdown().await.unwrap();
@@ -360,7 +386,7 @@ async fn t01_t02_local_upload_failure_leaves_entire_prior_catalog_visible() {
 }
 
 #[tokio::test]
-async fn r04_bootstrap_creates_v4_directly_attaches_and_cold_fences_once() {
+async fn format_6_storage_bootstraps_attaches_and_cold_fences_once() {
     let s = Storage::new(Fake::default(), Namespace::new("bootstrap").unwrap());
     s.backend().state.lock().unwrap().lose_put_response = true;
     let created = s
@@ -436,102 +462,83 @@ async fn olap_1_older_catalog_formats_are_refused() {
     }
 }
 
-// OLAP-3: a mutation whose candidate root exceeds the 1 MiB catalog cap is a
-// definite limit. It must publish a replayable 413 decision with unchanged
-// tables, never answer `outcome_unknown` (the old local and queued paths).
-fn filler(n: usize, name_len: usize) -> (String, CatalogEntry) {
-    let table_id = Uuid::from_u128(0x10_0000 + n as u128);
-    let object = ObjectKey::snapshot(table_id, Uuid::from_u128(0x20_0000 + n as u128));
-    let entry: CatalogEntry = serde_json::from_value(json!({"id":table_id,"schema":{"id":"int64"},"key":"id","format":"parquet","data":{"layout":"legacy","snapshot":object.as_str()},"row_count":0})).unwrap();
-    (format!("f{n:05}{}", "x".repeat(name_len)), entry)
-}
+// A CREATE beyond the namespace byte budget must preserve existing heads,
+// return a definite 413 and keep that outcome replayable for its request ID.
 #[tokio::test]
-async fn olap_3_root_over_the_catalog_cap_is_a_replayable_413() {
+async fn olap_3_overfull_namespace_create_is_a_replayable_413() {
+    use nabedra_database_server::protocol::MAX_CATALOG_BYTES;
+
     let (e, threads) = engine().await;
+    assert_eq!(run(&e, 1, "table.create", create_items()).await.0, 200);
     let s = e.storage();
-    let created =
-        json!({"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"});
-    let (status, _) = run(&e, 1, "table.create", created.clone()).await;
-    assert_eq!(status, 200);
-    let items = s.load_cluster_catalog().await.unwrap().catalog().tables["items"].clone();
-    // The next create adds one entry shaped like `items`. Pad the root so that
-    // the legacy private catalog of the local engine still fits the cap and
-    // the published cluster root (fence, head and index) does not.
-    let base = s.load_cluster_catalog().await.unwrap();
-    let mut tables = base.catalog().tables.clone();
-    let size = |tables: &std::collections::BTreeMap<String, CatalogEntry>| {
-        let mut with_new = tables.clone();
-        with_new.insert("other".into(), items.clone());
-        let mut root = base.catalog().clone();
-        root.tables = with_new.clone();
-        root.revision += 1;
-        let cluster = serde_json::to_vec(&root).unwrap().len();
-        let legacy = serde_json::to_vec(&json!({"format_version":2,"revision":root.revision,"commit_id":root.commit_id,"tables":with_new})).unwrap().len();
-        (cluster, legacy)
+    let items = e.describe("items".into()).await.unwrap();
+    let head = s.load_table_head(items.id).await.unwrap();
+    let key = ObjectKey::table_namespace();
+    let stored = s.read(&key, MAX_CATALOG_BYTES).await.unwrap();
+    let mut root: Value = serde_json::from_slice(&stored.bytes).unwrap();
+    let target = MAX_CATALOG_BYTES - 128;
+    let base_size = serde_json::to_vec(&root).unwrap().len();
+    let filler = |n: usize| {
+        json!({"table_id":id(0x10_0000 + n as u128),
+        "request_id":id(0x20_0000 + n as u128),"visible":true})
     };
-    let cap = 1024 * 1024;
-    // Fillers of one name length all add the same bytes, so size the padding
-    // directly: n fillers stay under the cap, and the last name's extra
-    // characters end one byte above it.
-    let empty = size(&tables).0;
-    let (name, entry) = filler(0, 0);
-    tables.insert(name.clone(), entry);
-    let each = size(&tables).0 - empty;
-    tables.remove(&name);
-    let n = (cap - empty) / each;
-    for i in 0..n {
-        let (name, entry) = filler(i, 0);
-        tables.insert(name, entry);
-    }
-    // Spread the missing bytes over the last names, 32 characters each,
-    // within the table name limit.
-    let mut pad = cap + 1 - size(&tables).0;
-    let mut i = n;
-    while pad > 0 {
-        i -= 1;
-        let extra = pad.min(32);
-        tables.remove(&filler(i, 0).0);
-        let (name, entry) = filler(i, extra);
-        tables.insert(name, entry);
+    // Compute the exact bytes for each entry, then pad names to the target.
+    root["names"]["f00000"] = filler(0);
+    let entry_size = serde_json::to_vec(&root).unwrap().len() - base_size;
+    let count = (target - base_size) / entry_size;
+    let mut pad = target - base_size - count * entry_size;
+    let names = root["names"].as_object_mut().unwrap();
+    names.remove("f00000");
+    for n in 0..count {
+        let extra = pad.min(58);
+        names.insert(format!("f{n:05}{}", "x".repeat(extra)), filler(n));
         pad -= extra;
     }
-    let (cluster, legacy) = size(&tables);
-    assert!(
-        cluster > cap && legacy <= cap,
-        "window: cluster {cluster}, legacy {legacy}"
-    );
-    let mut root = base.catalog().clone();
-    root.tables = tables.clone();
-    s.put(
-        &ObjectKey::catalog(),
-        root.encode().unwrap(),
-        WriteCondition::Match(base.etag()),
-    )
-    .await
-    .unwrap();
-    let before = s.load_cluster_catalog().await.unwrap();
-    let other =
-        json!({"name":"other","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"});
-    let first = e
-        .execute_identified(body(2, "table.create", other.clone()), fence(1, 1), None)
-        .await;
-    let first = first.expect("a definite limit, not outcome_unknown");
-    assert_eq!(
-        first.status,
-        413,
-        "{}",
-        String::from_utf8_lossy(&first.body)
-    );
-    let after = s.load_cluster_catalog().await.unwrap();
-    assert_eq!(after.catalog().tables, before.catalog().tables);
-    assert_eq!(after.catalog().revision, before.catalog().revision + 1);
-    // The decision is durable: a replay returns the same bytes.
-    let replay = e
-        .execute_identified(body(2, "table.create", other), fence(1, 1), None)
+    let bytes = serde_json::to_vec(&root).unwrap();
+    assert_eq!(bytes.len(), target);
+    s.put(&key, bytes, WriteCondition::Match(&stored.etag))
         .await
         .unwrap();
-    assert_eq!((replay.status, replay.body), (first.status, first.body));
-    drop(e);
+    let before = s.load_table_namespace().await.unwrap();
+    let other = "n".repeat(64);
+    let request = body(
+        2,
+        "table.create",
+        json!({"name":other,"schema":{"id":"int64"},"key":"id","format":"parquet"}),
+    );
+    let first = e.execute_table_request(&request, fence(1, 1), None).await;
+    let status = |response: &Result<
+        nabedra_database_server::api::response::EncodedResponse,
+        nabedra_database_server::protocol::ProtocolError,
+    >| {
+        match response {
+            Ok(response) => response.status,
+            Err(error) => error.status_code(),
+        }
+    };
+    assert_eq!(status(&first), 413);
+    let binding = s.load_table_request(id(2)).await.unwrap();
+    let retry = e.execute_table_request(&request, fence(1, 1), None).await;
+    assert_eq!(status(&retry), 413);
+    assert_eq!(s.load_table_request(id(2)).await.unwrap(), binding);
+    let after = s.load_table_namespace().await.unwrap();
+    assert_eq!(
+        after.bindings().collect::<Vec<_>>(),
+        before.bindings().collect::<Vec<_>>()
+    );
+    assert_eq!(s.load_table_head(items.id).await.unwrap(), head);
+    assert_eq!(
+        s.load_table_head(binding.table_id()).await.err(),
+        Some(StorageError::NotFound)
+    );
+    let decision = e
+        .table_decision(id(2), Some(&request))
+        .await
+        .unwrap()
+        .expect("a definite 413 must be recoverable from the namespace decision index");
+    let retry = retry.unwrap();
+    assert_eq!(decision.response_status, retry.status);
+    assert_eq!(decision.response_body.as_bytes(), retry.body);
     threads.shutdown().await.unwrap();
 }
 

@@ -124,7 +124,11 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
     if let Some(file) = captured.as_ref().and_then(ReadFile::partition) {
         let reader = partition::read_memory(&job.table, file)?;
         return match &job.task {
-            Task::Prepare { mutation, target_bytes, .. } => mutation::rewrite_memory(
+            Task::Prepare {
+                mutation,
+                target_bytes,
+                ..
+            } => mutation::rewrite_memory(
                 &job.table,
                 file,
                 &mutation.operation(),
@@ -136,7 +140,8 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
                 file.row_count,
                 file.payload_bytes,
                 reader + IO_BUFFER_BYTES,
-            ).ok_or_else(limit),
+            )
+            .ok_or_else(limit),
             Task::Collect { query, .. } => reader
                 .checked_add(partition::collect_memory(&job.table, file, query)?)
                 .ok_or_else(limit),
@@ -294,10 +299,19 @@ fn run_file(
             budget.saturating_sub(IO_BUFFER_BYTES),
             &mut None,
         )?;
-        return output.accept_aggregate(job, source_rows as u64, source_payload_bytes as u64, groups);
+        return output.accept_aggregate(
+            job,
+            source_rows as u64,
+            source_payload_bytes as u64,
+            groups,
+        );
     }
     if let (
-        Task::Prepare { mutation, target_bytes, .. },
+        Task::Prepare {
+            mutation,
+            target_bytes,
+            ..
+        },
         Some(file),
     ) = (&job.task, file.and_then(ReadFile::partition))
     {
@@ -307,10 +321,17 @@ fn run_file(
             Bytes::from(bytes),
             &mutation.operation(),
             partition_size(*target_bytes)?,
-            |result, changed| output.prepared(job, effect(result), changed).map_err(output_error),
-            |producer, part| output.check(job)
-                .and_then(|()| producer.push(part))
-                .map_err(output_error),
+            |result, changed| {
+                output
+                    .prepared(job, effect(&result), changed)
+                    .map_err(output_error)
+            },
+            |producer, part| {
+                output
+                    .check(job)
+                    .and_then(|()| producer.push(part))
+                    .map_err(output_error)
+            },
         )?;
         return output.accept_prepared(job, producer.finish()?);
     }
@@ -408,14 +429,20 @@ fn run_loaded(
 
 fn partition_size(bytes: u64) -> Result<PartitionSize, ProtocolError> {
     format!("{bytes}B").parse().map_err(|_| {
-        ProtocolError::new(ErrorCode::ValidationError, "invalid shard target", Outcome::NotApplied)
+        ProtocolError::new(
+            ErrorCode::ValidationError,
+            "invalid shard target",
+            Outcome::NotApplied,
+        )
     })
 }
 
 fn effect(result: &mutation::MutationResult) -> Effect {
     match *result {
         mutation::MutationResult::Null => Effect::Null {},
-        mutation::MutationResult::Count(value) => Effect::Count { value: value as u64 },
+        mutation::MutationResult::Count(value) => Effect::Count {
+            value: value as u64,
+        },
         mutation::MutationResult::Found(value) => Effect::Found { value },
     }
 }

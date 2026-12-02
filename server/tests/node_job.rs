@@ -1,7 +1,11 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
 use nabedra_database_server::node::job::{
-    PartMeta, PreparationValidator, encode_job, encode_part_meta, encode_result, parse_get_rows,
-    parse_job, parse_part_meta, parse_result, validate_get_rows,
+    MAX_PREPARATION_ROWS, PartMeta, PreparationValidator, encode_job, encode_part_meta,
+    encode_result, parse_get_rows, parse_job, parse_part_meta, parse_result, validate_get_rows,
+};
+use nabedra_database_server::{
+    partition_size::{MAX_DECODED_PARTITION_BYTES, MAX_ENCODED_PARTITION_BYTES},
+    protocol::MAX_BATCH_ROWS,
 };
 use serde_json::{Value, json};
 
@@ -160,8 +164,8 @@ fn preparation_metadata_and_mutation_contracts() {
             }
             validator.finish().unwrap();
         }
-        // Individual outputs must remain readable; the coordinator checks the
-        // final table-wide row/payload limits after combining preparations.
+        // Each output has its own bounds, and a preparation still has the
+        // aggregate row limit of one source shard plus one request batch.
         if kind == "insert_many" {
             let mut left = part.clone();
             left["row_count"] = json!(55000);
@@ -180,13 +184,17 @@ fn preparation_metadata_and_mutation_contracts() {
             v.push(&l).unwrap();
             v.push(&right).unwrap();
             v.finish().unwrap();
-            right.row_count = 55001;
+            let shard_rows = (MAX_PREPARATION_ROWS - MAX_BATCH_ROWS) as u64;
+            let mut l = l;
+            l.row_count = shard_rows;
+            l.payload_bytes = MAX_DECODED_PARTITION_BYTES as u64;
+            right.row_count = MAX_BATCH_ROWS as u64 + 1;
             let mut v = PreparationValidator::new(&r, &j).unwrap();
             v.push(&l).unwrap();
             assert!(v.push(&right).is_err());
         }
         let mut bad_part = part;
-        bad_part["byte_size"] = json!(67108865_u64);
+        bad_part["byte_size"] = json!(MAX_ENCODED_PARTITION_BYTES + 1);
         assert!(parse_part_meta(&serde_json::to_vec(&bad_part).unwrap(), &j.table).is_err());
         for pointer in [
             "/task/payload/mutation/payload/table_id",
@@ -342,7 +350,7 @@ fn preparation_metadata_stream_scales_and_requires_complete_cover() {
         }
         v.finish().unwrap(); // Encoded aggregate exceeds 80 MiB deliberately.
     }
-    assert!(control(110_001).is_err());
+    assert!(control(MAX_PREPARATION_ROWS as u32 + 1).is_err());
     let p: PartMeta = serde_json::from_value(json!({"range":{"lower":null,"upper":null},"row_count":1,"payload_bytes":64,"byte_size":1024,"content_digest":"a".repeat(64)})).unwrap();
     let wire = serde_json::to_string(&p).unwrap();
     for bad in [
@@ -383,4 +391,45 @@ fn preparation_metadata_stream_scales_and_requires_complete_cover() {
     let mut v = PreparationValidator::new(&r, &j).unwrap();
     v.push(&left).unwrap();
     assert!(v.push(&right).is_err());
+}
+
+#[test]
+fn captured_shard_job_binds_the_table_schema_pin_and_digest() {
+    let mut wire = job(json!({
+        "kind":"get",
+        "payload":{
+            "file":{"kind":"partition","payload":{
+                "object":"tables/00000000-0000-0000-0000-000000000006/00000000-0000-0000-0000-000000000007/0.parquet",
+                "range":{"lower":null,"upper":null},"row_count":1,"byte_size":1024,"payload_bytes":64
+            }},
+            "key":1
+        }
+    }));
+    wire["table"]["nullable_columns"] = json!(["score"]);
+    wire["table"]["column_ids"] = json!({"id":1,"score":7});
+    wire["snapshot"]["table_capture"] = json!({
+        "root":"61".repeat(32),
+        "pin_id":"00000000-0000-0000-0000-000000000010",
+        "object_sha256":"62".repeat(32)
+    });
+    wire["job_id"] = json!("21c717f4-c158-31ca-489b-22afd8be8d06");
+    let parse = |value: &Value| parse_job(&serde_json::to_vec(value).unwrap());
+    let first = parse(&wire).unwrap();
+    assert_eq!(parse_job(&encode_job(&first).unwrap()).unwrap(), first);
+    let mut retry = wire.clone();
+    retry["attempt_id"] = json!("00000000-0000-0000-0000-000000000011");
+    assert_eq!(parse(&retry).unwrap().job_id, first.job_id);
+    for (field, invalid) in [
+        ("/snapshot/table_capture/root", json!("63".repeat(32))),
+        (
+            "/snapshot/table_capture/object_sha256",
+            json!("63".repeat(32)),
+        ),
+        ("/snapshot/table_capture/pin_id", Value::Null),
+        ("/table/column_ids", json!({})),
+    ] {
+        let mut bad = wire.clone();
+        *bad.pointer_mut(field).unwrap() = invalid;
+        assert!(parse(&bad).is_err(), "{field}");
+    }
 }

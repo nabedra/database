@@ -1,6 +1,9 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
 use nabedra_database_server::{
-    partition_size::MAX_PARTITION_BYTES, protocol::*, snapshot::*, storage::KeyRange,
+    partition_size::{MAX_DECODED_PARTITION_BYTES, MAX_PARTITION_BYTES},
+    protocol::*,
+    snapshot::*,
+    storage::KeyRange,
 };
 use uuid::Uuid;
 
@@ -10,6 +13,8 @@ fn table() -> TableDescriptor {
         name: "items".into(),
         key: "id".into(),
         format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: Default::default(),
         schema: [
             ("id".into(), ColumnType::Int64),
             ("s".into(), ColumnType::Utf8),
@@ -84,40 +89,37 @@ fn invalid_rows_and_stored_data_are_sanitized() {
     assert!(decode(&wrong, bytes.into(), None).is_err());
 }
 #[test]
-fn row_and_payload_limits() {
+fn shard_encoding_bounds_decoded_rows_and_string_storage() {
     let mut t = table();
     t.schema = [("id".into(), ColumnType::Int64)].into();
     let rows: Vec<Row> = (0..MAX_TABLE_ROWS)
         .map(|i| [("id".into(), Scalar::Int64(i as i64))].into())
         .collect();
     assert!(validate_rows(&t, &rows).is_ok());
-    let mut excess = rows;
-    excess.push(excess[0].clone());
     assert_eq!(
-        validate_rows(&t, &excess).unwrap_err().code,
+        encode(&t, &rows).unwrap_err().code,
         ErrorCode::LimitExceeded
     );
+    assert_eq!(
+        validate_rows(&t, &[rows[0].clone(), rows[0].clone()])
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+
     t.schema.insert("s".into(), ColumnType::Utf8);
-    let base: Row = [
+    let oversized: Row = [
         ("id".into(), Scalar::Int64(0)),
-        ("s".into(), Scalar::Utf8(String::new())),
+        (
+            "s".into(),
+            Scalar::Utf8("x".repeat(MAX_DECODED_PARTITION_BYTES / 8)),
+        ),
     ]
     .into();
-    let overhead = validate_rows(&t, std::slice::from_ref(&base)).unwrap();
-    let mut boundary = base;
-    boundary.insert(
-        "s".into(),
-        Scalar::Utf8("x".repeat(MAX_DECODED_PAYLOAD_BYTES - overhead)),
-    );
+    let shape = std::slice::from_ref(&oversized);
+    assert!(validate_rows(&t, shape).unwrap() < MAX_DECODED_PARTITION_BYTES);
     assert_eq!(
-        validate_rows(&t, std::slice::from_ref(&boundary)).unwrap(),
-        MAX_DECODED_PAYLOAD_BYTES
-    );
-    if let Scalar::Utf8(s) = boundary.get_mut("s").unwrap() {
-        s.push('x');
-    }
-    assert_eq!(
-        encode(&t, &[boundary]).unwrap_err().code,
+        encode(&t, shape).unwrap_err().code,
         ErrorCode::LimitExceeded
     );
 }
@@ -384,40 +386,32 @@ fn partition_real_hard_cap_splits_multiple_rows_and_rejects_singleton() {
         ]
         .into()
     };
-    let overhead = validate_rows(&t, &[empty_row(0), empty_row(1)]).unwrap();
-    let rows: Vec<Row> = (0..2)
+    let rows: Vec<_> = (0..2)
         .map(|id| {
             let mut row = empty_row(id);
-            row.insert(
-                "s".into(),
-                Scalar::Utf8("x".repeat((MAX_PARTITION_BYTES - overhead) / 2)),
-            );
+            row.insert("s".into(), Scalar::Utf8("x".repeat(5 * 1024 * 1024)));
             row
         })
         .collect();
-    assert_eq!(validate_rows(&t, &rows).unwrap(), MAX_DECODED_PAYLOAD_BYTES);
-    // The decoded candidate fits, but the real closed codec output crosses the
-    // file cap. The default target equals the cap, so this proves a hard split.
-    assert!(encode(&t, &rows).unwrap().len() > MAX_PARTITION_BYTES);
+    assert!(validate_rows(&t, &rows).unwrap() < MAX_DECODED_PARTITION_BYTES);
+    assert_eq!(
+        encode(&t, &rows).unwrap_err().code,
+        ErrorCode::LimitExceeded
+    );
     let files = encode_partition_range(&t, rows, range.clone(), Default::default()).unwrap();
     assert_eq!(files.len(), 2);
-    assert!(
-        files
-            .iter()
-            .all(|f| f.row_count == 1 && f.bytes.len() <= MAX_PARTITION_BYTES)
-    );
-    drop(files);
+    for (id, file) in files.into_iter().enumerate() {
+        assert_eq!(file.row_count, 1);
+        assert!(file.bytes.len() <= MAX_PARTITION_BYTES);
+        let decoded = decode(&t, file.bytes.into(), Some(1)).unwrap();
+        assert_eq!(decoded[0]["id"], Scalar::Int64(id as i64));
+        assert_eq!(decoded[0]["s"], Scalar::Utf8("x".repeat(5 * 1024 * 1024)));
+    }
     let mut row = empty_row(0);
-    let overhead = validate_rows(&t, std::slice::from_ref(&row)).unwrap();
     row.insert(
         "s".into(),
-        Scalar::Utf8("x".repeat(MAX_PARTITION_BYTES - overhead)),
+        Scalar::Utf8("x".repeat(MAX_DECODED_PARTITION_BYTES / 8)),
     );
-    assert_eq!(
-        validate_rows(&t, std::slice::from_ref(&row)).unwrap(),
-        MAX_DECODED_PAYLOAD_BYTES
-    );
-    assert!(encode(&t, std::slice::from_ref(&row)).unwrap().len() > MAX_PARTITION_BYTES);
     let e = encode_partition_range(&t, vec![row], range, Default::default()).unwrap_err();
     assert_eq!(e.code, ErrorCode::LimitExceeded);
     assert_eq!(e.outcome, Outcome::NotApplied);

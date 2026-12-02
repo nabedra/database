@@ -207,22 +207,24 @@ impl<B: ObjectStore + 'static> Engine<B> {
             let storage = self.coordinator().clone();
             let worker_table = table.clone();
             let target = self.partition_size();
-            let (applied, changed, mut replacements, next_object_ordinal) = pool
-                .submit_precharged(request_id, 1, charge, move |_, runtime| {
+            let budget = charge.bytes();
+            let (
+                (applied, changed, mut replacements, next_object_ordinal, metadata_bytes),
+                mut charge,
+            ) = pool
+                .submit_buffered(request_id, 1, vec![charge], budget, move |_, runtime| {
                     let mut shards = Vec::new();
-                    let mut metadata_bytes = 0u64;
+                    let mut metadata_bytes = 0;
+                    let indexed = file.is_some();
                     let mut emit = |part| {
+                        metadata_bytes += mutation::staged_part_memory(&part.range);
+                        if !indexed {
+                            crate::scheduling::check_task_memory(metadata_bytes)?;
+                        }
                         let key = ObjectKey::partition(table_id, decision_id, object_ordinal);
                         object_ordinal = object_ordinal.checked_add(1).ok_or_else(ordinal_limit)?;
                         let shard =
                             runtime.block_on(stage_partition(storage.storage(), key, part))?;
-                        metadata_bytes = metadata_bytes
-                            .checked_add(
-                                256 + key_bytes(&shard.file.range.lower)
-                                    + key_bytes(&shard.file.range.upper),
-                            )
-                            .ok_or_else(ordinal_limit)?;
-                        crate::scheduling::check_task_memory(metadata_bytes)?;
                         shards.push(shard);
                         Ok(())
                     };
@@ -235,17 +237,18 @@ impl<B: ObjectStore + 'static> Engine<B> {
                             Bytes::from(bytes),
                             &job,
                             target,
-                            |result, changed| Ok((result.clone(), changed)),
+                            |result, changed| Ok((result, changed)),
                             |_, part| emit(part),
                         )?
                     } else {
                         apply_and_encode(&worker_table, &job, Vec::new(), range, target, &mut emit)?
                     };
-                    Ok((result, changed, shards, object_ordinal))
+                    Ok((result, changed, shards, object_ordinal, metadata_bytes))
                 })
                 .await?
                 .receive()
                 .await?;
+            charge.shrink_to(metadata_bytes)?;
             object_ordinal = next_object_ordinal;
             if !matches!(operation, Operation::InsertMany(_)) {
                 result = applied;
@@ -320,13 +323,6 @@ async fn stage_partition<B: ObjectStore>(
         .await
         .map_err(partition::storage_failure)?;
     Ok(shard)
-}
-
-fn key_bytes(key: &Option<crate::protocol::Key>) -> u64 {
-    match key {
-        Some(crate::protocol::Key::Utf8(value)) => value.len() as u64,
-        _ => 0,
-    }
 }
 
 fn ordinal_limit() -> ProtocolError {

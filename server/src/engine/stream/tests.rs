@@ -46,6 +46,8 @@ impl ObjectStore for Store {
 
 fn table() -> TableDescriptor {
     TableDescriptor {
+        column_ids: Default::default(),
+        nullable_columns: Default::default(),
         id: nabedra_rt::ids::uuid_v4(),
         name: "stream_rows".into(),
         key: "id".into(),

@@ -163,6 +163,7 @@ fn verify_closed_file(
     payload: &SpoolPayload,
 ) -> Result<(), JobError> {
     check(payload.len() == meta.byte_size)?;
+    crate::scheduling::check_task_memory(4 * meta.byte_size).map_err(JobError::from)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(usize::try_from(meta.byte_size).map_err(|_| invalid())?)
@@ -313,7 +314,10 @@ pub struct PreparedResult {
 }
 impl PreparedResult {
     pub(crate) fn memory_bytes(&self) -> u64 {
-        4096 + self.parts().into_iter().flatten()
+        4096 + self
+            .parts()
+            .into_iter()
+            .flatten()
             .map(|part| staged_part_memory(&part.meta.range))
             .sum::<u64>()
     }

@@ -96,12 +96,10 @@ async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survive
         assert_eq!(rejected["error"]["code"], "overloaded");
         let run = engine
             .storage()
-            .load_cluster_catalog()
+            .load_table_namespace()
             .await
             .unwrap()
-            .catalog()
-            .fence
-            .unwrap()
+            .fence()
             .run_id;
         let path = format!("/v1/requests/{run}/{id}");
         assert_eq!(
@@ -157,17 +155,7 @@ async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survive
         assert_eq!(terminal(app.clone(), &path).await["state"], "succeeded");
         tasks.drain().await;
         ingress.drain().await;
-        assert_eq!(
-            engine
-                .storage()
-                .load_cluster_catalog()
-                .await
-                .unwrap()
-                .catalog()
-                .tables
-                .len(),
-            1
-        );
+        assert_eq!(engine.list().await.unwrap().len(), 1);
         assert_eq!(pool.scheduler().usage(), vec![(0, 0, base)]);
         threads.shutdown().await.unwrap();
     })
@@ -242,9 +230,16 @@ async fn q04_q05_u01_accepted_work_outlives_its_transport_and_deduplicates() {
     let done = terminal(app, &path).await;
     assert_eq!(done["state"], "succeeded");
     assert_eq!(done["result"]["name"], "items");
-    let catalog = engine.storage().load_cluster_catalog().await.unwrap();
-    assert_eq!(catalog.catalog().tables.len(), 1);
-    assert!(catalog.catalog().decision_head.is_some());
+    let tables = engine.list().await.unwrap();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].name, "items");
+    let head = engine
+        .storage()
+        .load_table_head(tables[0].id)
+        .await
+        .unwrap();
+    let decision = engine.table_decision(id, None).await.unwrap().unwrap();
+    assert_eq!(head.decision_head(), Some(decision.id));
     tasks.stop_accepting();
     tasks.drain().await;
     threads.shutdown().await.unwrap();
@@ -318,16 +313,89 @@ async fn q06_r04_receipts_reconcile_commits_and_expired_reads_are_explicit() {
     assert_eq!(status, 200);
     assert_eq!(abandoned["state"], "abandoned");
     assert!(abandoned["result"].is_null());
+    assert_eq!(engine.list().await.unwrap().len(), 1);
+    tasks.stop_accepting();
+    tasks.drain().await;
+    threads.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn t06_replays_create_conflict_and_drop_after_standalone_cold_start() {
+    let storage = Storage::new(Fake::default(), Namespace::new("create-replay/").unwrap());
+    let (pool, threads) = WorkerPool::start(
+        NonZeroUsize::new(1).unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let engine = Engine::new(storage, pool, PartitionSize::default());
+    let start = |cold_start| {
+        api::router_configured(
+            engine.clone(),
+            Executor::new(4, 4).unwrap(),
+            "test-token".into(),
+            ExecutionConfig::default(),
+            cold_start,
+        )
+        .unwrap()
+    };
+    let (app, tasks) = start(false);
+    let first = create(Uuid::new_v4(), "replay_name");
+    let rejected = create(Uuid::new_v4(), "replay_name");
+    let operation = "/v1/operations";
+    let (status, created) = send(app.clone(), operation, Some(first.clone()), "test-token").await;
+    assert_eq!(status, 200);
+    let original_table = created["data"]["id"].clone();
+    let (status, conflict) =
+        send(app.clone(), operation, Some(rejected.clone()), "test-token").await;
+    assert_eq!(status, 409);
+    let drop = json!({"request_id":Uuid::new_v4(),"operation":"table.drop",
+                      "payload":{"table_id":original_table}});
+    let (status, dropped) = send(app, operation, Some(drop.clone()), "test-token").await;
+    assert_eq!(status, 200);
+    let fence = engine
+        .storage()
+        .load_table_namespace()
+        .await
+        .unwrap()
+        .fence();
+    tasks.stop_accepting();
+    tasks.drain().await;
+
+    let (app, tasks) = start(true);
+    let receipt_path = format!(
+        "/v1/requests/{}/{}",
+        fence.run_id,
+        rejected["request_id"].as_str().unwrap()
+    );
+    let (status, receipt) = send(app.clone(), &receipt_path, None, "test-token").await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["state"], "failed");
+    assert_eq!(receipt["error"], conflict["error"]);
     assert_eq!(
-        engine
-            .storage()
-            .load_cluster_catalog()
-            .await
-            .unwrap()
-            .catalog()
-            .tables
-            .len(),
-        1
+        send(app.clone(), operation, Some(rejected), "test-token").await,
+        (StatusCode::CONFLICT, conflict)
+    );
+
+    let (status, replacement) = send(
+        app.clone(),
+        operation,
+        Some(create(Uuid::new_v4(), "replay_name")),
+        "test-token",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_ne!(replacement["data"]["id"], original_table);
+    assert_eq!(
+        send(app.clone(), operation, Some(first), "test-token").await,
+        (StatusCode::OK, created)
+    );
+    assert_eq!(
+        send(app, operation, Some(drop), "test-token").await,
+        (StatusCode::OK, dropped)
+    );
+    assert_eq!(
+        engine.list().await.unwrap()[0].id.to_string(),
+        replacement["data"]["id"]
     );
     tasks.stop_accepting();
     tasks.drain().await;

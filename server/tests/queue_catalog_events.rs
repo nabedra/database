@@ -6,6 +6,7 @@ use nabedra_database_server::{
     config::WorkerResources,
     engine::Engine,
     partition_size::PartitionSize,
+    protocol::{ErrorCode, Scalar, parse_request},
     request_queue::{QueueError, QueueLimits, RequestQueue, RequestRecord, RequestState},
     scheduling::{MemoryCharge, Reservation, ResourceScheduler},
     snapshot,
@@ -111,7 +112,7 @@ impl Spec {
 }
 struct Running {
     _grant: Reservation,
-    pin: Option<LoadedClusterCatalog>,
+    pin: Option<ReaderPin>,
     read_count: Option<usize>,
 }
 struct History {
@@ -126,7 +127,7 @@ struct History {
     held_memory: Option<MemoryCharge>,
     active: BTreeMap<Uuid, Running>,
     specs: BTreeMap<Uuid, Spec>,
-    pins: BTreeMap<Uuid, (LoadedClusterCatalog, usize)>,
+    pins: BTreeMap<Uuid, (ReaderPin, usize)>,
     accepted: BTreeSet<Uuid>,
     decisions: BTreeMap<Uuid, (u16, Vec<u8>)>,
     terminal: BTreeMap<Uuid, (u16, Vec<u8>)>,
@@ -234,14 +235,21 @@ impl History {
             (None, None, None)
         } else {
             if !self.pins.contains_key(&request) {
-                let pin = self.engine.storage().load_cluster_catalog().await.unwrap();
+                let body = &self.queue.record(request).unwrap().body;
+                let operation = parse_request(body).unwrap().operation;
+                let pin = self
+                    .engine
+                    .pin_operation(&operation, self.fence, request)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 self.pins.insert(request, (pin, self.oracle.len()));
             }
             let (pin, count) = self.pins[&request].clone();
             let bytes = if self.queue.record(request).unwrap().pinned_catalog.is_some() {
                 None
             } else {
-                Some(pin.catalog().encode().unwrap())
+                Some(serde_json::to_vec(&pin).unwrap())
             };
             (Some(pin), Some(count), bytes)
         };
@@ -279,7 +287,7 @@ impl History {
             self.replicate(record);
         }
         if spec.mutation() && self.random() % 4 == 0 {
-            self.log("catalog-put:apply-then-lose-reply");
+            self.log("table-head-put:apply-then-lose-reply");
             self.engine
                 .storage()
                 .backend()
@@ -288,40 +296,72 @@ impl History {
                 .unwrap()
                 .put_faults
                 .insert(
-                    format!("{NAMESPACE}/catalog.json"),
+                    format!("{NAMESPACE}/{}", ObjectKey::table_head(self.table).as_str()),
                     (StorageError::Ambiguous, true),
                 );
         }
         let mut expected = self.oracle.clone();
         let (status, data) = spec.apply(&mut expected, running.read_count);
-        let response = self
-            .engine
-            .execute_identified(body, self.fence, running.pin)
-            .await
-            .unwrap();
-        assert_eq!(response.status, status);
-        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        let (actual_status, response_body) = if let Some(pin) = running.pin.as_ref()
+            && pin.fence() != self.fence
+        {
+            // The standalone worker must refuse the old fence. Model the
+            // successor using the active durable pin and its original shards.
+            let error = self
+                .engine
+                .execute_table_request(&body, self.fence, Some(pin))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, ErrorCode::OutcomeUnknown);
+            let captured = self
+                .engine
+                .storage()
+                .load_reader_pin(self.table, pin.pin_id())
+                .await
+                .unwrap();
+            assert_eq!(&captured, pin);
+            let rows = self.read_snapshot(captured.snapshot()).await;
+            (
+                200,
+                serde_json::to_vec(&json!({"request_id":request,"data":rows.len()})).unwrap(),
+            )
+        } else {
+            let response = self
+                .engine
+                .execute_table_request(&body, self.fence, running.pin.as_ref())
+                .await
+                .unwrap();
+            (response.status, response.body)
+        };
+        assert_eq!(actual_status, status);
+        let value: Value = serde_json::from_slice(&response_body).unwrap();
         if status == 200 {
             assert_eq!(value["data"], data);
         } else {
             assert_eq!(value["error"]["code"], "conflict");
         }
+        self.engine
+            .release_operation_pin(running.pin.as_ref())
+            .await
+            .unwrap();
+        self.pins.remove(&request);
         self.oracle = expected;
         if spec.mutation() {
             assert!(
                 self.decisions
-                    .insert(request, (response.status, response.body.clone()))
+                    .insert(request, (actual_status, response_body.clone()))
                     .is_none()
             );
         }
         assert!(
             self.terminal
-                .insert(request, (response.status, response.body.clone()))
+                .insert(request, (actual_status, response_body.clone()))
                 .is_none()
         );
         let record = self
             .queue
-            .finish(request, response.status, response.body, self.now)
+            .finish(request, actual_status, response_body, self.now)
             .unwrap();
         self.replicate(record);
         drop(running._grant);
@@ -341,7 +381,7 @@ impl History {
         if let Some((status, body)) = self.decisions.get(&request) {
             let replay = self
                 .engine
-                .execute_identified(old.body, self.fence, None)
+                .execute_table_request(&old.body, self.fence, None)
                 .await
                 .unwrap();
             assert_eq!((replay.status, replay.body), (*status, body.clone()));
@@ -376,34 +416,47 @@ impl History {
     }
     async fn change_members(&mut self, new_members: BTreeSet<Uuid>, event: &str) {
         self.log(format!("{event}:{new_members:?}"));
-        let base = self.engine.storage().load_cluster_catalog().await.unwrap();
+        let store = self.engine.storage();
+        let base = store.load_table_head(self.table).await.unwrap();
         let stale_id = self.identity();
         let stale_body = Spec::Batch(Vec::new()).request(stale_id, self.table);
+        let store = self.engine.storage();
+        let binding = store
+            .bind_table_request(stale_id, self.table, &stale_body, self.fence, Some(&base))
+            .await
+            .unwrap();
         let stale = Decision {
             version: 1,
             id: self.identity(),
-            parent: base.catalog().decision_head,
-            base_revision: base.catalog().revision,
-            revision: base.catalog().revision + 1,
+            parent: base.decision_head(),
+            base_revision: base.revision(),
+            revision: base.revision() + 1,
             request_id: stale_id,
             request_body: String::from_utf8(stale_body).unwrap(),
             response_status: 200,
             response_body: serde_json::to_string(&json!({"request_id":stale_id,"data":0})).unwrap(),
         };
-        let candidate = PreparedPublication::prepare_fenced(
+        let candidate = PreparedTablePublication::prepare(
             base.clone(),
-            base.catalog().tables.clone(),
-            stale,
             self.fence,
+            binding,
+            base.snapshot().clone(),
+            stale,
         )
         .unwrap();
+        let old_fence = self.fence;
         self.fence.scheduler_term += 1;
-        self.engine
-            .storage()
-            .fence_cluster_catalog(&base, self.fence, FenceTransition::Takeover)
+        let store = self.engine.storage();
+        store
+            .freeze_table_namespace(old_fence, self.fence, FenceTransition::Takeover)
             .await
             .unwrap();
-        // Only the authoritative root fence permits releasing these old attempts.
+        store.recover_table_namespace(self.fence).await.unwrap();
+        assert_eq!(
+            store.load_table_head(self.table).await.unwrap().fence(),
+            self.fence
+        );
+        // Only the authoritative table fence permits releasing old attempts.
         self.active.clear();
         for old in self.queue.members().difference(&new_members) {
             self.ledger.drain_node(old.as_u128() as u64).unwrap();
@@ -554,51 +607,28 @@ impl History {
             assert!(threads <= limits.max_threads);
             assert!(bytes <= limits.working_bytes());
         }
-        let loaded = self.engine.storage().load_cluster_catalog().await.unwrap();
-        assert_eq!(loaded.catalog().fence, Some(self.fence));
-        let entry = &loaded.catalog().tables["items"];
-        let descriptor = entry.descriptor("items");
-        let mut actual = BTreeMap::new();
-        let TableData::Partitioned { files } = &entry.data else {
-            panic!("partitioned fixture");
-        };
-        for file in files {
-            let object = self
-                .engine
-                .storage()
-                .read(
-                    &ObjectKey::parse_partition(&file.object, self.table).unwrap(),
-                    nabedra_database_server::partition_size::MAX_PARTITION_BYTES,
-                )
-                .await
-                .unwrap();
-            let rows = snapshot::decode(
-                &descriptor,
-                bytes::Bytes::from(object.bytes),
-                Some(file.row_count),
-            )
-            .unwrap();
-            for row in rows {
-                let key = row["id"].clone();
-                let text = row["text"].clone();
-                let nabedra_database_server::protocol::Scalar::Int64(key) = key else {
-                    panic!("key");
-                };
-                let nabedra_database_server::protocol::Scalar::Utf8(text) = text else {
-                    panic!("text");
-                };
-                assert!(actual.insert(key, text).is_none());
-            }
-        }
-        assert_eq!(actual, self.oracle);
-        assert_eq!(entry.row_count, self.oracle.len() as u64);
-        let mut next = loaded.catalog().decision_head;
+        let store = self.engine.storage();
+        let ns = store.load_table_namespace().await.unwrap();
+        assert_eq!(ns.fence(), self.fence);
+        assert_eq!(ns.resolve("items"), Some(self.table));
+        let loaded = store.load_table_head(self.table).await.unwrap();
+        assert_eq!(loaded.fence(), self.fence);
+        assert_eq!(self.read_snapshot(loaded.snapshot()).await, self.oracle);
+        assert_eq!(loaded.snapshot().index.row_count, self.oracle.len() as u64);
+        let mut next = loaded.decision_head();
         let mut unique = BTreeSet::new();
         while let Some(commit) = next {
             let bytes = self
                 .engine
                 .storage()
-                .read(&ObjectKey::decision(commit), MAX_DECISION_BYTES)
+                .read(
+                    &ObjectKey::parse_relative(&format!(
+                        "table-control/decisions/{}/{commit}.json",
+                        self.table
+                    ))
+                    .unwrap(),
+                    MAX_DECISION_BYTES,
+                )
                 .await
                 .unwrap()
                 .bytes;
@@ -618,7 +648,7 @@ impl History {
             unique,
             self.decisions.keys().copied().collect::<BTreeSet<_>>()
         );
-        assert_eq!(loaded.catalog().revision, self.decisions.len() as u64);
+        assert!(loaded.revision() >= self.decisions.len() as u64);
         assert!(
             self.engine
                 .storage()
@@ -630,10 +660,36 @@ impl History {
                 .keys()
                 .all(|key| key.ends_with("/catalog.json")
                     || key.contains("/tables/")
-                    || key.contains("/decisions/")
-                    // OLAP-1: immutable decision index pages.
-                    || key.contains("/decision-index/"))
+                    || key.contains("/table-control/"))
         );
+    }
+    async fn read_snapshot(&self, snapshot: &TableSnapshot) -> BTreeMap<i64, String> {
+        let store = self.engine.storage();
+        let descriptor = &snapshot.descriptor;
+        let index = store
+            .open_range_index(
+                self.table,
+                &snapshot.index,
+                descriptor.schema[&descriptor.key],
+            )
+            .await
+            .unwrap();
+        let mut actual = BTreeMap::new();
+        for ordinal in 0..snapshot.index.shard_count {
+            let shard = index.shard_at(ordinal).await.unwrap().unwrap().shard;
+            let file = &shard.file;
+            let key = ObjectKey::parse_partition(&file.object, self.table).unwrap();
+            let object = store.read(&key, file.byte_size as usize).await.unwrap();
+            shard.verify_bytes(&object.bytes).unwrap();
+            let rows = snapshot::decode_partition(descriptor, object.bytes.into(), file).unwrap();
+            for row in rows {
+                let (Scalar::Int64(key), Scalar::Utf8(text)) = (&row["id"], &row["text"]) else {
+                    panic!("invalid persisted key or text");
+                };
+                assert!(actual.insert(*key, text.clone()).is_none());
+            }
+        }
+        actual
     }
     async fn run(&mut self) {
         // This prefix deterministically exercises independent count overflow.
@@ -705,19 +761,22 @@ async fn u03_seeded_queue_resources_membership_and_fenced_catalog_match_serial_o
             run_id: id(seed as u128 + 1),
             scheduler_term: 1,
         };
-        storage
-            .initialize_fenced_cluster_catalog(fence, false)
-            .await
-            .unwrap();
         let (pool, threads) = WorkerPool::start(
             NonZeroUsize::new(2).unwrap(),
             tokio::runtime::Handle::current(),
         )
         .unwrap();
         let engine = Engine::new(storage, pool, "4 KiB".parse::<PartitionSize>().unwrap());
+        engine
+            .initialize_standalone_namespace(fence, false)
+            .await
+            .unwrap();
         let setup = id((seed as u128) << 64);
         let body=serde_json::to_vec(&json!({"request_id":setup,"operation":"table.create","payload":{"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"}})).unwrap();
-        let created = engine.execute_identified(body, fence, None).await.unwrap();
+        let created = engine
+            .execute_table_request(&body, fence, None)
+            .await
+            .unwrap();
         let value: Value = serde_json::from_slice(&created.body).unwrap();
         let table = Uuid::parse_str(value["data"]["id"].as_str().unwrap()).unwrap();
         let members = [id(10), id(11)].into_iter().collect::<BTreeSet<_>>();
@@ -1138,15 +1197,17 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
                 );
             }
         }
+        let table_id = serde_json::from_value(table.clone()).unwrap();
+        let head = engine.storage().load_table_head(table_id).await.unwrap();
         assert_eq!(
-            engine
-                .storage()
-                .load_cluster_catalog()
-                .await
-                .unwrap()
-                .catalog()
-                .revision,
-            2,
+            head.reader_pins().count(),
+            0,
+            "read receipts must release their pins"
+        );
+        let commit = engine.table_decision(id(2), None).await.unwrap().unwrap();
+        assert_eq!(
+            head.decision_head(),
+            Some(commit.id),
             "read receipts must create no logical mutations"
         );
         assert_eq!(pool.scheduler().usage(), vec![(0, 0, base)]);

@@ -27,6 +27,11 @@ fn operation_roundtrips_and_error_envelopes() {
         ("table.describe", json!({"name":"users"})),
         ("table.list", json!({})),
         ("table.drop", json!({"table_id":ID})),
+        (
+            "table.add_column",
+            json!({"table_id":ID,"column":"notes","type":"utf8"}),
+        ),
+        ("table.drop_column", json!({"table_id":ID,"column":"age"})),
         ("table.insert", json!({"table_id":ID,"row":row})),
         ("table.insert_many", json!({"table_id":ID,"rows":[row]})),
         ("table.get", json!({"table_id":ID,"key":"a"})),
@@ -135,7 +140,7 @@ fn strict_shapes_and_operation_classification() {
             "query.collect",
             json!({"table_id":ID,"query":query(json!({"op":"eq","column":"id","value":"a","extra":true}),Value::Null)}),
         ),
-        ("table.insert", json!({"table_id":ID,"row":{"id":null}})),
+        ("table.insert", json!({"table_id":ID,"row":{"id":[]}})),
         ("table.get", json!({"table_id":ID,"key":true})),
     ] {
         assert_eq!(
@@ -184,6 +189,8 @@ fn schema_rows_and_exact_scalars() {
         json!({"id":"a","age":1.0,"score":1.0,"active":true}),
         json!({"id":"a","age":true,"score":1.0,"active":true}),
         json!({"id":"a","age":1,"score":1,"active":true}),
+        json!({"id":null,"age":1,"score":1.0,"active":true}),
+        json!({"id":"a","age":null,"score":1.0,"active":true}),
         json!({"id":"a"}),
         json!({"id":"a","extra":1}),
     ] {
@@ -217,7 +224,6 @@ fn schema_rows_and_exact_scalars() {
         "9223372036854775808",
         "-9223372036854775809",
         "1e400",
-        "null",
         "{}",
         "[]",
     ] {
@@ -228,6 +234,7 @@ fn schema_rows_and_exact_scalars() {
         "9223372036854775807",
         "1.0",
         "true",
+        "null",
         "\"literal code is only a string\"",
     ] {
         assert!(serde_json::from_str::<Scalar>(raw).is_ok(), "{raw}");
@@ -375,7 +382,7 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
         (r#"{"$serde_json::private::RawValue":"1"}"#, None),
         ("{}", None),
         ("[]", None),
-        ("null", None),
+        ("null", Some(Scalar::Null)),
     ];
     for (literal, expected) in cases {
         let scalar = serde_json::from_str::<Scalar>(literal);
@@ -408,7 +415,7 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
                 t.schema = [(
                     "id".into(),
                     match expected {
-                        Scalar::Int64(_) => ColumnType::Int64,
+                        Scalar::Int64(_) | Scalar::Null => ColumnType::Int64,
                         Scalar::Float64(_) => ColumnType::Float64,
                         Scalar::Utf8(_) => ColumnType::Utf8,
                         Scalar::Bool(_) => ColumnType::Bool,
@@ -432,6 +439,9 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
                                     LogicalPredicate::And { args } | LogicalPredicate::Or { args },
                                 ) => &args[0],
                                 Predicate::Logical(LogicalPredicate::Not { arg }) => arg,
+                                Predicate::Null(_) => {
+                                    panic!("comparison syntax decoded as a null predicate")
+                                }
                             };
                         }
                     }
@@ -540,4 +550,43 @@ fn count_requests_and_results_have_no_legacy_table_ceiling() {
         let decoded: SuccessResponse<u64> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded.data, n);
     }
+}
+
+#[test]
+fn nullable_descriptor_rows_and_predicates_use_the_olap_wire_contract() {
+    let descriptor = json!({
+        "id": ID, "name": "users", "schema": {"id":"utf8","age":"int64"},
+        "key":"id", "format":"parquet", "nullable_columns":["age"],
+        "column_ids":{"id":1,"age":7}
+    });
+    let table: TableDescriptor = serde_json::from_value(descriptor.clone()).unwrap();
+    table.validate().unwrap();
+    assert_eq!(serde_json::to_value(&table).unwrap(), descriptor);
+    for row in [json!({"id":"a","age":null}), json!({"id":"a"})] {
+        let req = request("table.insert", json!({"table_id":ID,"row":row})).unwrap();
+        req.operation.validate_for_table(&table).unwrap();
+    }
+    let mut invalid = table.clone();
+    invalid.column_ids.insert("age".into(), 1);
+    assert!(invalid.validate().is_err());
+    invalid = table.clone();
+    invalid.nullable_columns.insert("id".into());
+    assert!(invalid.validate().is_err());
+    for op in ["is_null", "is_not_null"] {
+        let payload =
+            json!({"table_id":ID,"query":query(json!({"op":op,"column":"age"}),Value::Null)});
+        let req = request("query.collect", payload.clone()).unwrap();
+        req.operation.validate_for_table(&table).unwrap();
+        assert_eq!(serde_json::to_value(req).unwrap()["payload"], payload);
+    }
+    let payload = json!({"table_id":ID,"query":query(json!({"op":"eq","column":"age","value":null}), Value::Null)});
+    let req = request("query.collect", payload.clone()).unwrap();
+    req.operation.validate_for_table(&table).unwrap();
+    assert_eq!(serde_json::to_value(&req).unwrap()["payload"], payload);
+    assert_eq!(
+        parse_oltp_request(&serde_json::to_vec(&req).unwrap())
+            .unwrap_err()
+            .code,
+        ErrorCode::ValidationError
+    );
 }

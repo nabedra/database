@@ -90,7 +90,7 @@ pub(crate) fn validate_row_mutation(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 /// Serializes directly as wire data: insert/upsert null, batch count, or
 /// update/delete found status. Found status is independent of `changed`.

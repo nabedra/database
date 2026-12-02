@@ -230,7 +230,7 @@ def render_summary(results, artifact_prefix):
     """Create the first-pass evidence section for the benchmark methodology page."""
     runs = ordered_runs(results)
     nabedra_sizes = [run["rows"] for run in runs
-                     if run["engine"] in ("nabedra", "nabedra-1gib") and run["status"] == "ok"]
+                     if run["engine"] in ("nabedra", "nabedra-1gib") and run.get("status") == "ok"]
     scale = max(nabedra_sizes or [run["rows"] for run in runs], default=0)
     scale_runs = [run for run in runs if run["rows"] == scale]
     lines = [
