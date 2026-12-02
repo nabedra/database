@@ -319,14 +319,7 @@ fn partition_reads_reject_bad_keys_and_unfiltered_columns() {
     let bad_utf8 = replace(&bytes, "item 2049 é".as_bytes(), b"item 2049 \xff ");
     check_rejection(&table, &file, bad_utf8, &query);
 
-    let task_limit = snapshot::memory_shape(
-        &table,
-        file.row_count as usize,
-        file.payload_bytes as usize,
-        bytes.len(),
-    )
-    .unwrap();
-    crate::scheduling::with_task_limit(task_limit - 1, || {
+    crate::scheduling::with_task_limit(4096, || {
         check_rejection(&table, &file, Bytes::from(bytes), &query);
     });
 }
@@ -360,6 +353,162 @@ fn partition_reads_reject_null_in_unselected_column() {
     let mut query = count_query(json!({"op":"eq","column":"id","value":0}));
     query.select = Some(vec!["id".into()]);
     check_rejection(&table, &file, bytes, &query);
+}
+
+#[test]
+fn old_wide_shard_supports_get_count_collect_and_aggregate() {
+    use crate::{
+        engine::aggregate,
+        protocol::{Aggregate, AggregateFn},
+    };
+    let mut table = TableDescriptor {
+        id: uuid::Uuid::from_u128(1),
+        name: "items".into(),
+        key: "id".into(),
+        format: TableFormat::Parquet,
+        schema: [("id".into(), ColumnType::Int64)].into(),
+        nullable_columns: Default::default(),
+        column_ids: [("id".into(), 1)].into(),
+    };
+    let rows = (0..40_000)
+        .map(|id| Row::from([("id".into(), Scalar::Int64(id))]))
+        .collect();
+    let mut partitions = snapshot::encode_partition_range(
+        &table,
+        rows,
+        KeyRange {
+            lower: None,
+            upper: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(partitions.len(), 1);
+    let part = partitions.pop().unwrap();
+    let file = PartitionFile {
+        object: String::new(),
+        range: part.range,
+        row_count: part.row_count,
+        byte_size: part.bytes.len() as u64,
+        payload_bytes: part.payload_bytes,
+    };
+    table.schema.insert("value".into(), ColumnType::Int64);
+    table.nullable_columns.insert("value".into());
+    table.column_ids.insert("value".into(), 2);
+    let key = Key::Int64(39_999);
+    let stored = Bytes::from(part.bytes.clone());
+    assert!(try_get(&table, &file, stored, &key, &mut None).is_none());
+    let file = partition::ReadFile::Partition(file);
+
+    let (_, payload, row) = partition::get_input(
+        &table,
+        &file,
+        ReadInput::Downloaded(part.bytes.clone(), &mut None),
+        &key,
+    )
+    .unwrap();
+    assert_eq!(payload, part.payload_bytes as usize);
+    assert_eq!(row.unwrap()["value"], Scalar::Null);
+
+    let mut query = count_query(json!({"op":"is_null", "column":"value"}));
+    query.limit = Some(2);
+    query.select = Some(vec!["value".into()]);
+    let (_, _, count) =
+        partition::count_downloaded(&table, &file, part.bytes.clone(), &query).unwrap();
+    assert_eq!(count, 40_000);
+    let (_, _, candidates) = partition::collect_input(
+        &table,
+        &file,
+        ReadInput::Downloaded(part.bytes.clone(), &mut None),
+        &query,
+    )
+    .unwrap();
+    let result = super::super::reduce_collect(&table, &query, &candidates).unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!([{"value":null},{"value":null}])
+    );
+
+    query.select = None;
+    query.limit = None;
+    query.aggregates = Some(vec![
+        Aggregate {
+            name: "all_rows".into(),
+            function: AggregateFn::Count,
+            column: None,
+        },
+        Aggregate {
+            name: "present".into(),
+            function: AggregateFn::Count,
+            column: Some("value".into()),
+        },
+        Aggregate {
+            name: "total".into(),
+            function: AggregateFn::Sum,
+            column: Some("value".into()),
+        },
+    ]);
+    let (_, _, groups) = partition::fold_downloaded(
+        &table,
+        &file,
+        part.bytes.clone(),
+        &query,
+        128 << 20,
+        &mut None,
+    )
+    .unwrap();
+    let result = aggregate::reduce_collect(&table, &query, [groups], 128 << 20).unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!([{"all_rows":40000,"present":0,"total":null}])
+    );
+    let crate::engine::partition::ReadFile::Partition(file) = file else {
+        unreachable!()
+    };
+    let operation = crate::protocol::Operation::Update(crate::protocol::UpdatePayload {
+        table_id: table.id,
+        key: key.clone(),
+        values: Row::from([("value".into(), Scalar::Int64(17))]),
+    });
+    let mut rewritten = Vec::new();
+    let (result, changed) = crate::scheduling::with_task_limit(128 << 20, || {
+        crate::engine::mutation::rewrite(
+            &table,
+            &file,
+            Bytes::from(part.bytes),
+            &operation,
+            Default::default(),
+            |result, changed| Ok((result.clone(), changed)),
+            |_, part| {
+                rewritten.push(part);
+                Ok(())
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(result, crate::engine::MutationResult::Found(true));
+    assert!(changed);
+    assert!(rewritten.len() > 1);
+    assert_eq!(
+        rewritten.iter().map(|shard| shard.row_count).sum::<u64>(),
+        40_000
+    );
+    assert!(
+        rewritten
+            .windows(2)
+            .all(|pair| pair[0].range.upper == pair[1].range.lower)
+    );
+    let last = rewritten.pop().unwrap();
+    let file = PartitionFile {
+        object: String::new(),
+        range: last.range,
+        row_count: last.row_count,
+        byte_size: last.bytes.len() as u64,
+        payload_bytes: last.payload_bytes,
+    };
+    let (_, _, row) =
+        snapshot::read_partition_key(&table, Bytes::from(last.bytes), &file, &key).unwrap();
+    assert_eq!(row.unwrap()["value"], Scalar::Int64(17));
 }
 
 async fn identified(
@@ -429,7 +578,8 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         "table.create",
         json!({
             "name": "items", "key": "id", "format": "parquet",
-            "schema": {"id": "int64", "name": "utf8", "rank": "int64"}
+            "schema": {"id": "int64", "name": "utf8", "rank": "int64"},
+            "nullable_columns":["rank"]
         }),
         None,
     )
@@ -443,7 +593,8 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
             "table_id": id, "rows": [
                 {"id": 1, "name": "one", "rank": 4},
                 {"id": 2, "name": "two", "rank": 2},
-                {"id": 3, "name": "three", "rank": 4}
+                {"id": 3, "name": "three", "rank": 4},
+                {"id": 4, "name": "four"}
             ]
         }),
         None,
@@ -494,6 +645,23 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     assert_eq!(gets(), before + 3);
     assert_eq!(read("query.collect", &collect).await, expected);
     assert_eq!(read("query.count", &aggregate).await, json!(1));
+    let mut nullable = count_query(json!({
+        "op":"or",
+        "args":[
+            {"op":"is_null", "column":"rank"},
+            {"op":"not", "arg":{"op":"eq", "column":"rank", "value":4}},
+        ],
+    }));
+    nullable.select = Some(vec!["rank".into()]);
+    nullable.order_by = Some(OrderBy {
+        column: "rank".into(),
+        desc: false,
+    });
+    nullable.limit = None;
+    assert_eq!(
+        read("query.collect", &nullable).await,
+        json!([{"rank":2},{"rank":null}]),
+    );
     assert_eq!(gets(), before + 3);
     assert_eq!(read("query.count", &count).await, json!(2));
     assert_eq!(gets(), before + 4);

@@ -31,6 +31,7 @@ pub(crate) mod stream;
 pub(crate) use partition::encode_partition_range_each;
 pub use partition::{EncodedPartition, encode_partition_range};
 pub(crate) use read::partition_batches;
+pub(crate) use stream::{read_partition_key, scan_partition_batches};
 
 /// Storage and transport callers cap the closed object before collecting it.
 pub const MAX_ENCODED_SNAPSHOT_BYTES: usize = MAX_ENCODED_PARTITION_BYTES;

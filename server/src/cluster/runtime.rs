@@ -246,15 +246,19 @@ impl Api {
             return Err(unavailable());
         }
         let pending_cold = *self.cold_fence.lock().unwrap();
-        if cold && pending_cold.is_none() && loaded.is_frozen()
+        if cold
+            && pending_cold.is_none()
+            && loaded.is_frozen()
             && old.scheduler_term == current_term
         {
-            self.storage.recover_table_namespace(old).await.map_err(|_| unavailable())?;
+            self.storage
+                .recover_table_namespace(old)
+                .await
+                .map_err(|_| unavailable())?;
             return Err(unavailable());
         }
-        let pending = current_term > old.scheduler_term
-            || loaded.is_frozen()
-            || pending_cold == Some(old);
+        let pending =
+            current_term > old.scheduler_term || loaded.is_frozen() || pending_cold == Some(old);
         let previous = control.root().scheduler.coordinator_node;
         let coordinator = previous
             .filter(|id| {
@@ -276,10 +280,10 @@ impl Api {
             });
         let newly_owned = self.authority_epoch.load(Ordering::Acquire) != owner.epoch;
         let advance = !pending
-            && ((newly_owned && current_term > 0) || cold
+            && ((newly_owned && current_term > 0)
+                || cold
                 || (previous.is_some() && previous != coordinator));
-        let changed = !pending
-            && (current_term == 0 || previous != coordinator || advance);
+        let changed = !pending && (current_term == 0 || previous != coordinator || advance);
         let term = if changed {
             let prepared =
                 super::store::PreparedScheduler::prepare(control, owner, coordinator, advance)
@@ -304,7 +308,10 @@ impl Api {
                 scheduler_term: term,
             })
         } else {
-            CatalogFence { run_id: old.run_id, scheduler_term: term }
+            CatalogFence {
+                run_id: old.run_id,
+                scheduler_term: term,
+            }
         };
         if next.scheduler_term != term
             || self.guard.lock().unwrap().check(sample()).ok() != Some(owner)
@@ -312,18 +319,32 @@ impl Api {
             return Err(unavailable());
         }
         if old != next {
-            self.storage.freeze_table_namespace(
-                old,
-                next,
-                if old.run_id == next.run_id {
-                    FenceTransition::Takeover
-                } else {
-                    FenceTransition::ColdStart
-                },
-            ).await.map_err(|_| unavailable())?;
+            self.storage
+                .freeze_table_namespace(
+                    old,
+                    next,
+                    if old.run_id == next.run_id {
+                        FenceTransition::Takeover
+                    } else {
+                        FenceTransition::ColdStart
+                    },
+                )
+                .await
+                .map_err(|_| unavailable())?;
         }
         if old != next || loaded.is_frozen() {
-            self.storage.recover_table_namespace(next).await.map_err(|_| unavailable())?;
+            self.storage
+                .recover_table_namespace(next)
+                .await
+                .map_err(|_| unavailable())?;
+        }
+        let current = self.load().await?;
+        if current.root().controller.owner_id != Some(owner.process_id)
+            || current.root().controller.epoch != owner.epoch
+            || current.root().scheduler.scheduler_term != term
+            || self.guard.lock().unwrap().check(sample()).ok() != Some(owner)
+        {
+            return Err(unavailable());
         }
         if cold {
             self.new_run.store(true, Ordering::Release);
@@ -1364,13 +1385,15 @@ async fn api_process(
                 api.storage.load_table_namespace().await,
                 sample(),
             ) {
-                if catalog.owner_cluster() == Some(control.root().cluster_id) && follower_ready(
-                    &control.root().controller,
-                    control.root().scheduler.scheduler_term,
-                    (!catalog.is_frozen()).then(|| catalog.fence()),
-                    now.unix_ms(),
-                    false,
-                ) {
+                if catalog.owner_cluster() == Some(control.root().cluster_id)
+                    && follower_ready(
+                        &control.root().controller,
+                        control.root().scheduler.scheduler_term,
+                        (!catalog.is_frozen()).then(|| catalog.fence()),
+                        now.unix_ms(),
+                        false,
+                    )
+                {
                     break;
                 }
             }
@@ -1381,7 +1404,14 @@ async fn api_process(
         time::sleep(Duration::from_millis(100)).await;
     }
     let cleanup_run = if cold_start {
-        Some(api.storage.load_table_namespace().await.map_err(|_| unavailable())?.fence().run_id)
+        Some(
+            api.storage
+                .load_table_namespace()
+                .await
+                .map_err(|_| unavailable())?
+                .fence()
+                .run_id,
+        )
     } else {
         None
     };
@@ -1414,14 +1444,25 @@ async fn api_process(
             if owner.guard.lock().unwrap().check(sample()).is_err() {
                 continue;
             }
-            let Ok(ns) = owner.storage.load_table_namespace().await else { continue };
+            let Ok(ns) = owner.storage.load_table_namespace().await else {
+                continue;
+            };
             if last_fence != Some(ns.fence()) {
                 after = None;
                 last_fence = Some(ns.fence());
             }
-            match time::timeout(Duration::from_secs(10), super::olap::sweep_page(
-                &owner.storage, Some(owner.attached.root().cluster_id), ns.fence(), after, cleanup_run == Some(ns.fence().run_id),
-            )).await {
+            match time::timeout(
+                Duration::from_secs(10),
+                super::olap::sweep_page(
+                    &owner.storage,
+                    Some(owner.attached.root().cluster_id),
+                    ns.fence(),
+                    after,
+                    cleanup_run == Some(ns.fence().run_id),
+                ),
+            )
+            .await
+            {
                 Ok(Ok(next)) => after = next,
                 Ok(Err(StorageError::Conflict)) => after = None,
                 Ok(Err(error)) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
@@ -1592,7 +1633,13 @@ impl Api {
             let catalog = self.storage.load_table_namespace().await.ok()?;
             let now = sample().ok()?;
             let root = control.root();
-            if catalog.owner_cluster() != Some(root.cluster_id) || !serving(root, (!catalog.is_frozen()).then(|| catalog.fence()), now.unix_ms()) {
+            if catalog.owner_cluster() != Some(root.cluster_id)
+                || !serving(
+                    root,
+                    (!catalog.is_frozen()).then(|| catalog.fence()),
+                    now.unix_ms(),
+                )
+            {
                 return None;
             }
             match crate::node::queue_runtime::scheduler(root) {

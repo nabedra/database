@@ -43,6 +43,7 @@ pub(super) struct Shard {
     pub(super) count: usize,
     pub(super) payload: usize,
     decoded: Decoded,
+    batch_decode: Decoded,
 }
 
 impl Shard {
@@ -64,7 +65,7 @@ impl Shard {
         );
         let count = usize::try_from(metadata.file_metadata().num_rows()).map_err(|_| stored())?;
         let mut decoded = Decoded::new(resident, count, shape.columns)?;
-        charge(decoded, bytes.len())?;
+        decoded.bytes()?;
         if expected_rows.is_some_and(|expected| expected != count as u64) {
             return Err(stored());
         }
@@ -76,7 +77,7 @@ impl Shard {
             count,
             &mut decoded,
         )?;
-        charge(decoded, bytes.len())?;
+        let batch_decode = decoded.for_batches(count, shape.columns);
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
         let metadata =
             ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(|_| stored())?;
@@ -94,6 +95,7 @@ impl Shard {
             count,
             payload,
             decoded,
+            batch_decode,
         })
     }
 
@@ -129,32 +131,25 @@ impl Shard {
                 None => missing += 1,
             }
         }
-        // A consumer of partition_batches may retain every batch (e.g. the
-        // cache). Streaming retains only its current batch and one row.
-        let mut peak = self.decoded;
         let batch_size = if retain_all {
+            let mut peak = self.decoded;
+            peak.add_cells(rows.len(), missing)?;
+            charge(peak, self.bytes.len())?;
             FULL_BATCH_ROWS
-        } else if missing == 0 {
-            PROJECTED_BATCH_ROWS
         } else {
-            // Reserve enough for a bounded projection even when an added
-            // column is the only column requested.
+            // Charge the current projection only. The physical preflight has
+            // independently checked the full on-disk shard shape.
             (1..=PROJECTED_BATCH_ROWS)
                 .rev()
                 .find(|&n| {
-                    let mut candidate = peak;
-                    candidate.add_missing(rows.len().min(n), missing).is_ok()
+                    let mut candidate = self.batch_decode;
+                    candidate
+                        .add_batch(rows.len().min(n), columns.len())
+                        .is_ok()
                         && charge(candidate, self.bytes.len()).is_ok()
                 })
                 .ok_or_else(limit)?
         };
-        let retained = if retain_all {
-            rows.len()
-        } else {
-            rows.len().min(batch_size)
-        };
-        peak.add_missing(retained, missing)?;
-        charge(peak, self.bytes.len())?;
 
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
             self.bytes.clone(),

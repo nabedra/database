@@ -66,9 +66,17 @@ async fn bind(
     store: &Storage<SimObjectStore>,
     table: Uuid,
     decision: &Decision,
+    fence: CatalogFence,
+    head: Option<&LoadedTableHead>,
 ) -> TableRequestBinding {
     store
-        .bind_table_request(decision.request_id, table, decision.request_body.as_bytes())
+        .bind_table_request(
+            decision.request_id,
+            table,
+            decision.request_body.as_bytes(),
+            fence,
+            head,
+        )
         .await
         .unwrap()
 }
@@ -80,6 +88,24 @@ async fn reserve(
     name: &str,
     request: u128,
 ) -> TableRequestBinding {
+    let (binding, snapshot, decision) = create_candidate(store, fence, table, name, request).await;
+    assert!(matches!(
+        store
+            .reserve_table(fence, &binding, name, snapshot, decision)
+            .await
+            .unwrap(),
+        TableCreateReservation::Reserved(_)
+    ));
+    binding
+}
+
+async fn create_candidate(
+    store: &Storage<SimObjectStore>,
+    fence: CatalogFence,
+    table: Uuid,
+    name: &str,
+    request: u128,
+) -> (TableRequestBinding, TableSnapshot, Decision) {
     let descriptor = TableDescriptor {
         id: table,
         name: name.into(),
@@ -108,12 +134,8 @@ async fn reserve(
     );
     decision.response_body =
         json!({"request_id": decision.request_id, "data": &snapshot.descriptor}).to_string();
-    let binding = bind(store, table, &decision).await;
-    store
-        .reserve_table(fence, &binding, name, snapshot, decision)
-        .await
-        .unwrap();
-    binding
+    let binding = bind(store, table, &decision, fence, None).await;
+    (binding, snapshot, decision)
 }
 
 async fn mutation(
@@ -132,7 +154,7 @@ async fn mutation(
             "table_id": table, "row": {"id": 1},
         }),
     );
-    let binding = bind(store, table, &decision).await;
+    let binding = bind(store, table, &decision, head.fence(), Some(&head)).await;
     let snapshot = head.snapshot().clone();
     let fence = head.fence();
     let prepared =
@@ -150,7 +172,7 @@ async fn drop_table(store: &Storage<SimObjectStore>, head: LoadedTableHead) -> T
         "table.drop",
         json!({"table_id": table}),
     );
-    let binding = bind(store, table, &decision).await;
+    let binding = bind(store, table, &decision, head.fence(), Some(&head)).await;
     let fence = head.fence();
     let prepared =
         PreparedTablePublication::prepare_drop(head, fence, binding.clone(), decision).unwrap();
@@ -221,6 +243,30 @@ async fn takeover_recovers_reserved_create_without_a_head_and_fences_old_puts() 
             .unwrap(),
         HistoryLookup::Absent
     );
+    let rebased = decision(
+        610,
+        201,
+        Some(&head_b),
+        "table.insert",
+        json!({
+            "table_id": b, "row": {"id": 1},
+        }),
+    );
+    let binding = restarted
+        .load_table_request(binding.request_id())
+        .await
+        .unwrap();
+    assert_eq!(binding.admitted_fence(), Some(fence(1)));
+    assert!(matches!(
+        PreparedTablePublication::prepare(
+            head_b.clone(),
+            fence(2),
+            binding,
+            head_b.snapshot().clone(),
+            rebased
+        ),
+        Err(StorageError::Conflict)
+    ));
 }
 
 #[tokio::test]
@@ -234,7 +280,7 @@ async fn independent_heads_and_replay_survive_lost_reply_drop_and_recreate() {
     let old = id(10);
     let other = id(11);
     let successor = id(12);
-    reserve(&store, fence(1), old, "a", 100).await;
+    let create = reserve(&store, fence(1), old, "a", 100).await;
     reserve(&store, fence(1), other, "b", 101).await;
     let left = store.finish_table_create(fence(1), old, "a").await.unwrap();
     let right = store
@@ -286,6 +332,11 @@ async fn independent_heads_and_replay_survive_lost_reply_drop_and_recreate() {
         restarted.load_table_namespace().await.unwrap().resolve("a"),
         Some(successor)
     );
+    restarted
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    restarted.recover_table_namespace(fence(2)).await.unwrap();
     let original = restarted
         .load_table_request(binding.request_id())
         .await
@@ -298,7 +349,13 @@ async fn independent_heads_and_replay_survive_lost_reply_drop_and_recreate() {
         matches!(restarted.lookup_table_decision(&retired, &original, budget()).await.unwrap(), HistoryLookup::Found(d) if d.id == id(610))
     );
     assert!(
+        matches!(restarted.replay_table_request(&original, budget()).await.unwrap(), Some(d) if d.id == id(610))
+    );
+    assert!(
         matches!(restarted.lookup_table_decision(&retired, &drop_binding, budget()).await.unwrap(), HistoryLookup::Found(d) if d.id == id(650))
+    );
+    assert!(
+        matches!(restarted.replay_table_request(&create, budget()).await.unwrap(), Some(d) if d.id == id(600))
     );
     let replacement = restarted.load_table_head(successor).await.unwrap();
     assert_eq!(
@@ -307,6 +364,453 @@ async fn independent_heads_and_replay_survive_lost_reply_drop_and_recreate() {
             .await
             .unwrap(),
         HistoryLookup::IdentityConflict
+    );
+}
+
+#[tokio::test]
+async fn cold_start_cannot_rebind_an_uncommitted_mutation_to_the_new_run() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "a", 100).await;
+    let head = store
+        .finish_table_create(fence(1), table, "a")
+        .await
+        .unwrap();
+    let (binding, prepared) = mutation(&store, head, 610, 201).await;
+    let (creating, empty, create) = create_candidate(&store, fence(1), id(11), "b", 101).await;
+    backend.inject(Rule::put(
+        &key(ObjectKey::catalog()),
+        Fault::DelayApply { steps: 1000 },
+    ));
+    assert_eq!(
+        store
+            .reserve_table(fence(1), &creating, "b", empty.clone(), create.clone())
+            .await,
+        Err(StorageError::Ambiguous)
+    );
+    backend.inject(Rule::put(
+        &key(ObjectKey::table_head(table)),
+        Fault::DelayApply { steps: 1000 },
+    ));
+    assert_eq!(
+        prepared.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Unknown
+    );
+
+    let next = CatalogFence {
+        run_id: id(2),
+        scheduler_term: 1,
+    };
+    let restarted = storage(backend.clone());
+    restarted
+        .freeze_table_namespace(fence(1), next, FenceTransition::ColdStart)
+        .await
+        .unwrap();
+    restarted.recover_table_namespace(next).await.unwrap();
+    backend.apply_delayed();
+    assert_eq!(
+        restarted
+            .reserve_table(next, &creating, "b", empty, create)
+            .await,
+        Err(StorageError::Conflict)
+    );
+    assert_eq!(
+        restarted.resolve_table_name("b", next).await,
+        Err(StorageError::NotFound)
+    );
+    let fresh = restarted.resolve_table_name("a", next).await.unwrap();
+    let candidate = decision(
+        611,
+        201,
+        Some(&fresh),
+        "table.insert",
+        json!({
+            "table_id": table, "row": {"id": 1},
+        }),
+    );
+    let original = bind(&restarted, table, &candidate, next, Some(&fresh)).await;
+    assert_eq!(original, binding);
+    assert_eq!(
+        restarted
+            .replay_table_request(&original, budget())
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        PreparedTablePublication::prepare(
+            fresh.clone(),
+            next,
+            original,
+            fresh.snapshot().clone(),
+            candidate
+        ),
+        Err(StorageError::Conflict)
+    ));
+    assert_eq!(restarted.load_table_head(table).await.unwrap(), fresh);
+}
+
+async fn alter(
+    store: &Storage<SimObjectStore>,
+    base: LoadedTableHead,
+    decision: Decision,
+    next: TableSnapshot,
+) -> LoadedTableHead {
+    let table = base.table_id();
+    let fence = base.fence();
+    let binding = bind(store, table, &decision, fence, Some(&base)).await;
+    let prepared = PreparedTablePublication::prepare(base, fence, binding, next, decision).unwrap();
+    assert!(matches!(
+        prepared.publish(store, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(_)
+    ));
+    store.load_table_head(table).await.unwrap()
+}
+
+#[tokio::test]
+async fn delayed_drop_column_cannot_remove_a_readded_column() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "a", 100).await;
+    let head = store
+        .finish_table_create(fence(1), table, "a")
+        .await
+        .unwrap();
+    let add = |head, commit, request| {
+        decision(
+            commit,
+            request,
+            Some(head),
+            "table.add_column",
+            json!({"table_id": table, "column": "v", "type": "int64"}),
+        )
+    };
+    let drop = |head, commit, request| {
+        decision(
+            commit,
+            request,
+            Some(head),
+            "table.drop_column",
+            json!({"table_id": table, "column": "v"}),
+        )
+    };
+    let mut with_v = head.snapshot().clone();
+    with_v
+        .descriptor
+        .schema
+        .insert("v".into(), ColumnType::Int64);
+    with_v.descriptor.nullable_columns.insert("v".into());
+    with_v.descriptor.column_ids.insert("v".into(), 2);
+    with_v.last_column_id = 2;
+    let head = alter(&store, head.clone(), add(&head, 610, 201), with_v.clone()).await;
+    let stale = drop(&head, 611, 202);
+    let binding = bind(&store, table, &stale, fence(1), Some(&head)).await;
+    let mut without_v = head.snapshot().clone();
+    without_v.descriptor.schema.remove("v");
+    without_v.descriptor.nullable_columns.remove("v");
+    without_v.descriptor.column_ids.remove("v");
+    let prepared = PreparedTablePublication::prepare(
+        head.clone(),
+        fence(1),
+        binding,
+        without_v.clone(),
+        stale.clone(),
+    )
+    .unwrap();
+    backend.inject(Rule::put(
+        &key(ObjectKey::table_head(table)),
+        Fault::DelayApply { steps: 1000 },
+    ));
+    assert_eq!(
+        prepared.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Unknown
+    );
+    let head = alter(
+        &store,
+        head.clone(),
+        drop(&head, 612, 203),
+        without_v.clone(),
+    )
+    .await;
+    with_v.descriptor.column_ids.insert("v".into(), 3);
+    with_v.last_column_id = 3;
+    let head = alter(&store, head.clone(), add(&head, 613, 204), with_v).await;
+    backend.apply_delayed();
+
+    let restarted = storage(backend);
+    let rebased = drop(&head, 614, 202);
+    let binding = bind(&restarted, table, &rebased, fence(1), Some(&head)).await;
+    assert!(!binding.matches_body(format!("{} ", stale.request_body).as_bytes()));
+    assert_eq!(binding.admitted_schema().unwrap().column_ids["v"], 2);
+    assert_eq!(
+        restarted
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        None
+    );
+    without_v.last_column_id = 3;
+    assert!(matches!(
+        PreparedTablePublication::prepare(
+            head.clone(),
+            fence(1),
+            binding.clone(),
+            without_v,
+            rebased.clone()
+        ),
+        Err(StorageError::Conflict)
+    ));
+    let mut rejection = rebased;
+    rejection.response_status = 409;
+    rejection.response_body = json!({
+        "request_id": rejection.request_id,
+        "error": {"code": "conflict", "outcome": "not_applied", "message": "schema changed"}
+    })
+    .to_string();
+    let prepared = PreparedTablePublication::prepare(
+        head.clone(),
+        fence(1),
+        binding.clone(),
+        head.snapshot().clone(),
+        rejection.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.publish(&restarted, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(rejection.clone())
+    );
+    assert_eq!(
+        restarted
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        Some(rejection)
+    );
+    assert_eq!(
+        restarted
+            .load_table_head(table)
+            .await
+            .unwrap()
+            .snapshot()
+            .descriptor
+            .column_ids["v"],
+        3
+    );
+}
+
+#[tokio::test]
+async fn create_replay_waits_for_exact_name_publication() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    let binding = reserve(&store, fence(1), table, "a", 100).await;
+    let catalog = key(ObjectKey::catalog());
+    backend.inject(Rule::put(&catalog, Fault::EmbeddedError));
+    assert_eq!(
+        store.finish_table_create(fence(1), table, "a").await,
+        Err(StorageError::Ambiguous)
+    );
+
+    let restarted = storage(backend.clone());
+    let head = restarted.load_table_head(table).await.unwrap();
+    assert_eq!(
+        restarted.resolve_table_name("a", fence(1)).await,
+        Err(StorageError::NotFound)
+    );
+    assert_eq!(
+        restarted
+            .lookup_table_decision(&head, &binding, budget())
+            .await,
+        Err(StorageError::Ambiguous)
+    );
+    backend.inject(Rule::put(&catalog, Fault::EmbeddedError));
+    assert_eq!(
+        restarted.replay_table_request(&binding, budget()).await,
+        Err(StorageError::Ambiguous)
+    );
+    backend.inject(Rule::put(&catalog, Fault::LostResponse));
+    let success = restarted
+        .replay_table_request(&binding, budget())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(success.response_status, 200);
+    assert_eq!(
+        restarted
+            .resolve_table_name("a", fence(1))
+            .await
+            .unwrap()
+            .table_id(),
+        table
+    );
+}
+
+#[tokio::test]
+async fn create_conflict_is_durable_across_lost_reply_drop_recreate_and_takeover() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "a", 100).await;
+    let head = store
+        .finish_table_create(fence(1), table, "a")
+        .await
+        .unwrap();
+    let (binding, snapshot, candidate) = create_candidate(&store, fence(1), id(11), "a", 101).await;
+    backend.inject(Rule::put(&key(ObjectKey::catalog()), Fault::LostResponse));
+    let TableCreateReservation::Rejected(expected) = store
+        .reserve_table(fence(1), &binding, "a", snapshot.clone(), candidate.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("occupied name must settle as a conflict");
+    };
+    assert_eq!(expected.response_status, 409);
+
+    drop_table(&store, head).await;
+    store.finish_table_drop(fence(1), table).await.unwrap();
+    let restarted = storage(backend);
+    let binding = restarted
+        .load_table_request(binding.request_id())
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.load_table_head(binding.table_id()).await,
+        Err(StorageError::NotFound)
+    );
+    let mut different_bytes = candidate.clone();
+    different_bytes.request_body.push(' ');
+    assert_eq!(
+        restarted
+            .reserve_table(fence(1), &binding, "a", snapshot.clone(), different_bytes)
+            .await,
+        Err(StorageError::InvalidCatalog)
+    );
+    assert_eq!(
+        restarted
+            .reserve_table(fence(1), &binding, "a", snapshot, candidate)
+            .await
+            .unwrap(),
+        TableCreateReservation::Rejected(expected.clone())
+    );
+    assert_eq!(
+        restarted.load_table_namespace().await.unwrap().resolve("a"),
+        None
+    );
+    let successor = id(12);
+    reserve(&restarted, fence(1), successor, "a", 102).await;
+    restarted
+        .finish_table_create(fence(1), successor, "a")
+        .await
+        .unwrap();
+    restarted
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    restarted.recover_table_namespace(fence(2)).await.unwrap();
+    assert_eq!(
+        restarted
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        Some(expected)
+    );
+    assert_eq!(
+        restarted
+            .resolve_table_name("a", fence(2))
+            .await
+            .unwrap()
+            .table_id(),
+        successor
+    );
+}
+
+#[tokio::test]
+async fn delayed_create_rejection_loses_to_name_release_and_retry() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "a", 100).await;
+    let head = store
+        .finish_table_create(fence(1), table, "a")
+        .await
+        .unwrap();
+    let successor = id(11);
+    let (binding, snapshot, candidate) =
+        create_candidate(&store, fence(1), successor, "a", 101).await;
+    backend.inject(Rule::put(
+        &key(ObjectKey::catalog()),
+        Fault::DelayApply { steps: 1000 },
+    ));
+    assert_eq!(
+        store
+            .reserve_table(fence(1), &binding, "a", snapshot.clone(), candidate.clone())
+            .await,
+        Err(StorageError::Ambiguous)
+    );
+    assert_eq!(backend.delayed_len(), 1);
+    assert_eq!(
+        store
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        None
+    );
+
+    drop_table(&store, head).await;
+    store.finish_table_drop(fence(1), table).await.unwrap();
+    let restarted = storage(backend.clone());
+    assert!(matches!(
+        restarted
+            .reserve_table(fence(1), &binding, "a", snapshot, candidate)
+            .await
+            .unwrap(),
+        TableCreateReservation::Reserved(_)
+    ));
+    backend.apply_delayed();
+    let result = restarted
+        .replay_table_request(&binding, budget())
+        .await
+        .unwrap();
+    assert_eq!(result, None);
+    restarted
+        .finish_table_create(fence(1), successor, "a")
+        .await
+        .unwrap();
+    let result = restarted
+        .replay_table_request(&binding, budget())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.response_status, 200);
+    assert_eq!(
+        restarted
+            .resolve_table_name("a", fence(1))
+            .await
+            .unwrap()
+            .table_id(),
+        successor
     );
 }
 
@@ -563,7 +1067,7 @@ async fn missing_staged_range_root_cannot_be_published() {
             "table_id": table, "row": {"id": 1},
         }),
     );
-    let binding = bind(&store, table, &decision).await;
+    let binding = bind(&store, table, &decision, fence(1), Some(&base)).await;
     let mut snapshot = base.snapshot().clone();
     snapshot.index.root = crate::storage::ObjectHash::digest(b"absent staged root");
     let attempt =

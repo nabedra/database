@@ -1,6 +1,7 @@
 //! Name reservation and takeover. A frozen namespace is one stable enumeration;
 //! the final CAS publishes recovered names and reopens admission together.
 use super::*;
+use crate::protocol::{ErrorCode, ErrorResponse, Outcome, ProtocolError};
 
 pub const TABLE_NAMESPACE_FORMAT: u32 = 7;
 const MAX_CREATE_BYTES: usize = 2 * super::super::MAX_DECISION_BYTES + MAX_CATALOG_BYTES;
@@ -14,6 +15,12 @@ pub struct NamespaceBinding {
     pub visible: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableCreateReservation {
+    Reserved(NamespaceBinding),
+    Rejected(Decision),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TableNamespace {
@@ -24,6 +31,9 @@ struct TableNamespace {
     fence: CatalogFence,
     frozen: bool,
     names: BTreeMap<String, NamespaceBinding>,
+    /// Radix index from rejected request IDs to their immutable CREATE intents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    create_rejections: Option<String>,
 }
 
 impl TableNamespace {
@@ -32,6 +42,7 @@ impl TableNamespace {
             return Err(StorageError::UnsupportedCatalog);
         }
         self.fence.validate()?;
+        self.rejection_root()?;
         if self.owner_cluster.is_some_and(|id| id.is_nil())
             || self.epoch == 0
             || self.revision < self.epoch
@@ -57,6 +68,13 @@ impl TableNamespace {
             .checked_add(1)
             .ok_or(StorageError::LimitExceeded)?;
         Ok(())
+    }
+
+    fn rejection_root(&self) -> Result<Option<PageHash>, StorageError> {
+        self.create_rejections
+            .as_deref()
+            .map(|hash| parse_hex(hash).ok_or(StorageError::InvalidCatalog))
+            .transpose()
     }
 }
 
@@ -132,9 +150,30 @@ struct CreateIntent {
     format_version: u32,
     snapshot: TableSnapshot,
     decision: Decision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_conflict_body: Option<String>,
 }
 
 impl CreateIntent {
+    fn new(snapshot: TableSnapshot, decision: Decision) -> Result<Self, StorageError> {
+        let error = ProtocolError::new(
+            ErrorCode::Conflict,
+            "table name already exists",
+            Outcome::NotApplied,
+        );
+        let body = serde_json::to_string(&ErrorResponse {
+            request_id: Some(decision.request_id),
+            error,
+        })
+        .map_err(|_| StorageError::InvalidCatalog)?;
+        Ok(Self {
+            format_version: CONTROL_FORMAT,
+            snapshot,
+            decision,
+            name_conflict_body: Some(body),
+        })
+    }
+
     fn validate(&self, binding: &TableRequestBinding, name: &str) -> Result<(), StorageError> {
         if self.format_version != CONTROL_FORMAT {
             return Err(StorageError::UnsupportedCatalog);
@@ -156,6 +195,7 @@ impl CreateIntent {
             || descriptor.id != binding.table_id
             || name != descriptor.name
             || descriptor.name != payload.name
+            || binding.admission.is_some() && binding.create_name() != Some(name)
             || descriptor.schema != payload.schema
             || descriptor.format != payload.format
             || descriptor.key != payload.key
@@ -166,6 +206,16 @@ impl CreateIntent {
             return Err(StorageError::InvalidCatalog);
         }
         Ok(())
+    }
+
+    fn reject(self) -> Result<Decision, StorageError> {
+        let mut decision = self.decision;
+        decision.response_status = ErrorCode::Conflict.status_code();
+        decision.response_body = self
+            .name_conflict_body
+            .ok_or(StorageError::InvalidCatalog)?;
+        decision.validate()?;
+        Ok(decision)
     }
 }
 
@@ -190,6 +240,128 @@ impl<B: ObjectStore> Storage<B> {
             root,
             etag: nonempty(stored.etag, StorageError::Unavailable)?,
         })
+    }
+
+    /// Resolve only durable terminal results. Callers with a request body must
+    /// verify its exact bytes against the binding before invoking this method.
+    pub async fn replay_table_request(
+        &self,
+        binding: &TableRequestBinding,
+        budget: HistoryBudget,
+    ) -> Result<Option<Decision>, StorageError> {
+        let deadline = budget.deadline();
+        let mut reads = Reads {
+            records: 0,
+            bytes: 0,
+        };
+        if binding.create_name().is_some() {
+            let ns = deadline_read(deadline, self.load_table_namespace()).await?;
+            if let Some(decision) = self
+                .lookup_create_rejection(&ns, binding, budget, &mut reads)
+                .await?
+            {
+                return Ok(Some(decision));
+            }
+        }
+        let head = match deadline_read(deadline, self.load_table_head(binding.table_id)).await {
+            Ok(head) => head,
+            Err(StorageError::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let decision = match self
+            .lookup_table_history(&head, binding, budget, &mut reads)
+            .await?
+        {
+            HistoryLookup::Absent => return Ok(None),
+            HistoryLookup::IdentityConflict => return Err(StorageError::Conflict),
+            HistoryLookup::Found(decision) => decision,
+        };
+        if decision.base_revision == 0 {
+            self.prove_create_publication(&head, binding, &decision, budget, &mut reads, true)
+                .await?;
+        } else if decision.response_status == 200 && head.state() == TableHeadState::Retired {
+            let request = parse_request(decision.request_body.as_bytes())
+                .map_err(|_| StorageError::InvalidCatalog)?;
+            if matches!(request.operation, Operation::Drop(_)) {
+                deadline_read(
+                    deadline,
+                    self.finish_table_drop(head.fence(), head.table_id()),
+                )
+                .await?;
+            }
+        }
+        Ok(Some(decision))
+    }
+
+    pub(super) async fn prove_create_publication(
+        &self,
+        head: &LoadedTableHead,
+        binding: &TableRequestBinding,
+        decision: &Decision,
+        budget: HistoryBudget,
+        reads: &mut Reads,
+        finish: bool,
+    ) -> Result<(), StorageError> {
+        let invalid = StorageError::InvalidCatalog;
+        let request = parse_request(decision.request_body.as_bytes()).map_err(|_| invalid)?;
+        let Operation::Create(create) = request.operation else {
+            return Err(invalid);
+        };
+        let name = &create.name;
+        let table = head.table_id();
+        if decision.response_status != 200
+            || name != &head.snapshot().descriptor.name
+            || binding.admission.is_some() && binding.create_name() != Some(name)
+        {
+            return Err(invalid);
+        }
+        let deadline = budget.deadline();
+        let fresh;
+        let retired = if head.state() == TableHeadState::Retired {
+            head
+        } else {
+            let ns = deadline_read(deadline, self.load_table_namespace()).await?;
+            if let Some(entry) = ns
+                .binding(name)
+                .filter(|entry| entry.table_id == table && entry.request_id == binding.request_id)
+            {
+                if entry.visible {
+                    return Ok(());
+                }
+                if finish && !ns.is_frozen() {
+                    deadline_read(deadline, self.finish_table_create(ns.fence(), table, name))
+                        .await?;
+                    return Ok(());
+                }
+                return Err(StorageError::Ambiguous);
+            }
+            // The namespace was read after this head. A DROP may have won
+            // in between, and its generation may already have been replaced.
+            fresh = deadline_read(deadline, self.load_table_head(table))
+                .await
+                .map_err(referenced)?;
+            &fresh
+        };
+        if retired.state() != TableHeadState::Retired {
+            return Err(StorageError::Ambiguous);
+        }
+        let drop_id = retired.head.decision_head;
+        let key = ObjectKey::table_decision(table, drop_id);
+        let stored = self
+            .read_table_history_object(&key, super::super::MAX_DECISION_BYTES, budget, reads)
+            .await?;
+        let drop = Decision::decode(&stored.bytes)?;
+        let request = parse_request(drop.request_body.as_bytes()).map_err(|_| invalid)?;
+        if drop.id != drop_id
+            || drop.response_status != 200
+            || drop.parent.is_none()
+            || drop.base_revision < decision.revision
+            || drop.revision > retired.revision()
+            || !matches!(request.operation, Operation::Drop(payload) if payload.table_id == table)
+        {
+            return Err(invalid);
+        }
+        Ok(())
     }
 
     /// Resolve a live name for admission under the currently installed fence.
@@ -228,6 +400,7 @@ impl<B: ObjectStore> Storage<B> {
                     fence,
                     frozen: false,
                     names: BTreeMap::new(),
+                    create_rejections: None,
                 };
                 match self
                     .write_table_namespace(&root, WriteCondition::Create)
@@ -335,36 +508,51 @@ impl<B: ObjectStore> Storage<B> {
         name: &str,
         snapshot: TableSnapshot,
         decision: Decision,
-    ) -> Result<NamespaceBinding, StorageError> {
+    ) -> Result<TableCreateReservation, StorageError> {
+        let intent = CreateIntent::new(snapshot, decision)?;
+        intent.validate(binding, name)?;
         let persisted = self.load_table_request(binding.request_id).await?;
         if &persisted != binding {
             return Err(StorageError::Conflict);
         }
         let table = binding.table_id;
         let base = self.load_table_namespace().await?;
+        let budget = HistoryBudget::new(
+            64,
+            MAX_CREATE_BYTES + 64 * super::super::MAX_INDEX_PAGE_BYTES,
+            nabedra_rt::time::now() + std::time::Duration::from_secs(30),
+        )?;
+        let mut reads = Reads {
+            records: 0,
+            bytes: 0,
+        };
+        if let Some(rejected) = self
+            .lookup_create_rejection(&base, binding, budget, &mut reads)
+            .await?
+        {
+            return Ok(TableCreateReservation::Rejected(rejected));
+        }
         base.check(expected, false)?;
+        if binding.admitted_fence() != Some(expected) || binding.create_name() != Some(name) {
+            return Err(StorageError::Conflict);
+        }
         let reserved = NamespaceBinding {
             table_id: table,
             request_id: binding.request_id,
             visible: false,
         };
-        if let Some(existing) = base.binding(name) {
-            if existing.table_id == table && existing.request_id == binding.request_id {
-                return Ok(existing);
-            }
-            return Err(StorageError::Conflict);
+        let existing = base.binding(name);
+        if let Some(existing) = existing
+            && existing.table_id == table
+            && existing.request_id == binding.request_id
+        {
+            return Ok(TableCreateReservation::Reserved(existing));
         }
         match self.load_table_head(table).await {
             Ok(_) => return Err(StorageError::Conflict),
             Err(StorageError::NotFound) => {}
             Err(error) => return Err(error),
         }
-        let intent = CreateIntent {
-            format_version: CONTROL_FORMAT,
-            snapshot,
-            decision,
-        };
-        intent.validate(binding, name)?;
         self.open_range_index(
             table,
             &intent.snapshot.index,
@@ -372,16 +560,65 @@ impl<B: ObjectStore> Storage<B> {
         )
         .await
         .map_err(referenced)?;
+        let intent = self.stage_create_intent(binding, name, intent).await?;
         let mut root = base.root;
         root.advance()?;
-        root.names.insert(name.to_owned(), reserved);
-        bounded(&root, MAX_CATALOG_BYTES)?;
+        let result = if existing.is_some() {
+            // Reservation and rejection compete on the same namespace CAS.
+            // Only a rejection reachable through that CAS can settle a receipt.
+            let (index, pages) = self
+                .index_insert_scoped(
+                    None,
+                    root.rejection_root()?,
+                    binding.request_id,
+                    table,
+                    budget.deadline(),
+                )
+                .await?;
+            root.create_rejections = Some(hex(&index));
+            self.put_index_pages_scoped(None, pages, budget.deadline())
+                .await?;
+            TableCreateReservation::Rejected(intent.reject()?)
+        } else {
+            root.names.insert(name.to_owned(), reserved);
+            TableCreateReservation::Reserved(reserved)
+        };
+        match self.replace_table_namespace(root, &base.etag).await {
+            Ok(_) => Ok(result),
+            Err(error @ (StorageError::Conflict | StorageError::Ambiguous)) => {
+                let fresh = self.load_table_namespace().await?;
+                if let Some(rejected) = self
+                    .lookup_create_rejection(&fresh, binding, budget, &mut reads)
+                    .await?
+                {
+                    return Ok(TableCreateReservation::Rejected(rejected));
+                }
+                match fresh.binding(name) {
+                    Some(found)
+                        if found.table_id == table && found.request_id == binding.request_id =>
+                    {
+                        Ok(TableCreateReservation::Reserved(found))
+                    }
+                    _ => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn stage_create_intent(
+        &self,
+        binding: &TableRequestBinding,
+        name: &str,
+        intent: CreateIntent,
+    ) -> Result<CreateIntent, StorageError> {
+        let table = binding.table_id;
         let key = ObjectKey::table_create(table);
         match self
             .write_immutable(&key, bounded(&intent, MAX_CREATE_BYTES)?, MAX_CREATE_BYTES)
             .await
         {
-            Ok(()) => {}
+            Ok(()) => Ok(intent),
             Err(StorageError::Conflict) => {
                 // A retry can carry another candidate decision ID. Keep the
                 // original durable intent that matches this request and snapshot.
@@ -394,24 +631,46 @@ impl<B: ObjectStore> Storage<B> {
                 if existing.snapshot != intent.snapshot {
                     return Err(StorageError::Conflict);
                 }
-            }
-            Err(error) => return Err(error),
-        }
-        match self.replace_table_namespace(root, &base.etag).await {
-            Ok(_) => Ok(reserved),
-            Err(error @ (StorageError::Conflict | StorageError::Ambiguous)) => {
-                let fresh = self.load_table_namespace().await?;
-                match fresh.binding(name) {
-                    Some(found)
-                        if found.table_id == table && found.request_id == binding.request_id =>
-                    {
-                        Ok(found)
-                    }
-                    _ => Err(error),
-                }
+                Ok(existing)
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn lookup_create_rejection(
+        &self,
+        ns: &LoadedTableNamespace,
+        binding: &TableRequestBinding,
+        budget: HistoryBudget,
+        reads: &mut Reads,
+    ) -> Result<Option<Decision>, StorageError> {
+        let (Some(name), Some(root)) = (binding.create_name(), ns.root.rejection_root()?) else {
+            return Ok(None);
+        };
+        let Some(table) = self
+            .index_find_scoped(
+                None,
+                &root,
+                binding.request_id,
+                budget.deadline(),
+                reads,
+                budget.caps(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if table != binding.table_id {
+            return Err(StorageError::InvalidCatalog);
+        }
+        let key = ObjectKey::table_create(table);
+        let stored = self
+            .read_table_history_object(&key, MAX_CREATE_BYTES, budget, reads)
+            .await?;
+        let intent: CreateIntent = object(&stored.bytes, MAX_CREATE_BYTES)?;
+        intent.validate(binding, name)?;
+        budget.check_deadline()?;
+        Ok(Some(intent.reject()?))
     }
 
     pub async fn finish_table_create(

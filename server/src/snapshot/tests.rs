@@ -349,3 +349,177 @@ fn projected_reads_bound_null_expansion_to_the_current_batch() {
     }
     assert!(reader.next_row(&after).is_err());
 }
+
+#[test]
+fn ordinary_reads_of_a_populated_shard_survive_a_nullable_add() {
+    let mut before = table();
+    before.schema.remove("text");
+    before.column_ids.insert("id".into(), 1);
+    let rows = (0..40_000)
+        .map(|id| Row::from([("id".into(), Scalar::Int64(id))]))
+        .collect::<Vec<_>>();
+    let bytes: Bytes = encode(&before, &rows).unwrap().into();
+    let file = file(&before, &rows, &bytes);
+    drop(rows);
+
+    let mut after = before;
+    after.schema.insert("added".into(), ColumnType::Utf8);
+    after.column_ids.insert("added".into(), 2);
+    after.nullable_columns.insert("added".into());
+    assert_eq!(
+        decode_partition(&after, bytes.clone(), &file)
+            .unwrap_err()
+            .code,
+        ErrorCode::LimitExceeded
+    );
+    assert_eq!(
+        partition_batches(&after, bytes.clone(), file.row_count)
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::LimitExceeded
+    );
+
+    let physical = (40_000, file.payload_bytes as usize);
+    crate::scheduling::with_task_limit(35 << 20, || {
+        let key = Key::Int64(39_999);
+        assert_eq!(
+            read_partition_key(&after, bytes.clone(), &file, &key).unwrap(),
+            (
+                physical.0,
+                physical.1,
+                Some(Row::from([
+                    ("added".into(), Scalar::Null),
+                    ("id".into(), Scalar::Int64(39_999)),
+                ])),
+            )
+        );
+        assert_eq!(
+            read_partition_key(&after, bytes.clone(), &file, &Key::Int64(40_000)).unwrap(),
+            (physical.0, physical.1, None)
+        );
+
+        for projection in [vec![], vec![0], vec![1], vec![1, 0, 0]] {
+            let mut seen = 0;
+            let stats =
+                scan_partition_batches(&after, bytes.clone(), &file, projection.clone(), |batch| {
+                    if projection.contains(&0) {
+                        assert_eq!(batch.schema_ref().field(0).name(), "added");
+                        assert_eq!(batch.column(0).null_count(), batch.num_rows());
+                    }
+                    if projection.contains(&1) {
+                        let index = usize::from(projection.contains(&0));
+                        assert_eq!(batch.schema_ref().field(index).name(), "id");
+                        let keys = batch
+                            .column(index)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap();
+                        assert!(
+                            keys.values()
+                                .iter()
+                                .copied()
+                                .eq(seen..seen + batch.num_rows() as i64)
+                        );
+                    }
+                    assert!(batch.num_rows() <= 64);
+                    seen += batch.num_rows() as i64;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(stats, physical);
+            assert_eq!(seen, 40_000);
+        }
+    });
+}
+
+#[test]
+fn bounded_lookup_of_a_near_limit_shard_can_expand_a_wide_row() {
+    let mut before = table();
+    before.column_ids = [("id".into(), 1), ("text".into(), 2)].into();
+    let metadata = budget::writer_metadata(2, true).unwrap();
+    let text_len = (MAX_DECODED_PARTITION_BYTES - metadata - 2_048) / 8;
+    let rows = [row(3, "x".repeat(text_len))];
+    let bytes: Bytes = encode(&before, &rows).unwrap().into();
+    let file = file(&before, &rows, &bytes);
+    let mut after = before;
+    for id in 3..=protocol::MAX_SCHEMA_COLUMNS as u64 {
+        let name = format!("added_{id}");
+        after.schema.insert(name.clone(), ColumnType::Int64);
+        after.column_ids.insert(name.clone(), id);
+        after.nullable_columns.insert(name);
+    }
+
+    assert_eq!(
+        decode_partition(&after, bytes.clone(), &file)
+            .unwrap_err()
+            .code,
+        ErrorCode::LimitExceeded
+    );
+    let (_, payload, found) = read_partition_key(&after, bytes, &file, &Key::Int64(3)).unwrap();
+    let found = found.unwrap();
+    assert_eq!(payload as u64, file.payload_bytes);
+    assert_eq!(found.len(), after.schema.len());
+    assert_eq!(found["text"], rows[0]["text"]);
+    assert!(
+        after
+            .nullable_columns
+            .iter()
+            .all(|name| found[name] == Scalar::Null)
+    );
+}
+
+#[test]
+fn projected_partition_reads_verify_the_physical_file_and_every_key() {
+    let mut table = table();
+    table.schema.insert("id".into(), ColumnType::Utf8);
+    table.column_ids = [("id".into(), 1), ("text".into(), 2)].into();
+    let make_row = |key: &str| {
+        Row::from([
+            ("id".into(), Scalar::Utf8(key.into())),
+            ("text".into(), Scalar::Utf8("entry".into())),
+        ])
+    };
+    let sorted = [make_row("alpha"), make_row("omega")];
+    let bytes: Bytes = encode(&table, &sorted).unwrap().into();
+    let part = file(&table, &sorted, &bytes);
+    let sought = Key::Utf8("alpha".into());
+    assert_eq!(
+        read_partition_key(&table, bytes.clone(), &part, &sought)
+            .unwrap()
+            .2,
+        Some(sorted[0].clone())
+    );
+
+    let reversed = [sorted[1].clone(), sorted[0].clone()];
+    let unordered: Bytes = encode(&table, &reversed).unwrap().into();
+    let reversed_part = file(&table, &reversed, &unordered);
+    let mut wrong_payload = part.clone();
+    wrong_payload.payload_bytes += 1;
+    let mut wrong_size = part.clone();
+    wrong_size.byte_size -= 1;
+    let mut wrong_range = part;
+    wrong_range.range.upper = Some(Key::Utf8("omega".into()));
+
+    for (bytes, part) in [
+        (unordered, reversed_part),
+        (bytes.clone(), wrong_payload),
+        (bytes.clone(), wrong_size),
+        (bytes, wrong_range),
+    ] {
+        assert_eq!(
+            read_partition_key(&table, bytes.clone(), &part, &sought)
+                .unwrap_err()
+                .code,
+            ErrorCode::StorageUnavailable
+        );
+        assert_eq!(
+            scan_partition_batches(&table, bytes, &part, [1], |_| {
+                panic!("verify the entire partition before visiting batches")
+            })
+            .unwrap_err()
+            .code,
+            ErrorCode::StorageUnavailable
+        );
+    }
+}

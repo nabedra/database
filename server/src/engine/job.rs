@@ -18,6 +18,7 @@ use crate::{
     snapshot,
     storage::{ObjectStore, PartitionFile, Storage},
 };
+use bytes::Bytes;
 
 pub(crate) fn run_captured<B: ObjectStore>(
     runtime: &WorkerRuntime,
@@ -119,6 +120,29 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
             Outcome::NotApplied,
         )
     };
+    let captured = captured_file(job);
+    if let Some(file) = captured.as_ref().and_then(ReadFile::partition) {
+        let reader = partition::read_memory(&job.table, file)?;
+        return match &job.task {
+            Task::Prepare { mutation, target_bytes, .. } => mutation::rewrite_memory(
+                &job.table,
+                file,
+                &mutation.operation(),
+                partition_size(*target_bytes)?,
+            ),
+            _ if job.task.aggregate_query().is_some() => aggregate::fold_memory(
+                &job.table,
+                job.task.aggregate_query().expect("aggregate task"),
+                file.row_count,
+                file.payload_bytes,
+                reader + IO_BUFFER_BYTES,
+            ).ok_or_else(limit),
+            Task::Collect { query, .. } => reader
+                .checked_add(partition::collect_memory(&job.table, file, query)?)
+                .ok_or_else(limit),
+            _ => Ok(reader.max(4096)),
+        };
+    }
     let file = match &job.task {
         Task::Get { file, .. } | Task::Collect { file, .. } | Task::Count { file, .. } => {
             Some(file)
@@ -172,17 +196,11 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
     Ok(input.max(fold))
 }
 
-/// What a captured job reserves on its worker. A read (get, collect, count)
-/// reserves its estimate, at most the task budget: its output never exceeds
-/// its decoded input. Reserving the whole budget for every partition read let
-/// two small reads refuse each other on a small worker, although the
-/// coordinator's ledger, which charges the estimate, had placed both there.
-/// An aggregate's estimate includes the group table. A mutation also encodes
-/// replacement partitions up to their target size,
-/// and a legacy file has no byte counts: both reserve the whole budget.
+/// Partition estimates include overlapping output or rewrite work. A legacy
+/// file has no byte counts and uses the worker's whole task budget.
 fn captured_reservation(job: &JobEnvelope, task_limit: u64) -> u64 {
-    if matches!(job.task, Task::Prepare { .. })
-        || matches!(captured_file(job), Some(ReadFile::Legacy { .. }))
+    if matches!(captured_file(job), Some(ReadFile::Legacy { .. }))
+        || matches!(job.task, Task::Prepare { file: None, .. })
     {
         return task_limit;
     }
@@ -265,6 +283,37 @@ fn run_file(
     bytes: Vec<u8>,
     output: &mut LocalOutput<'_>,
 ) -> Result<ResultEnvelope, JobError> {
+    job.verify_file_bytes(&bytes)?;
+    if let (Some(file), Some(query)) = (file, job.task.aggregate_query()) {
+        let budget = crate::scheduling::task_memory_limit().unwrap_or(u64::MAX);
+        let (source_rows, source_payload_bytes, groups) = partition::fold_downloaded(
+            &job.table,
+            file,
+            bytes,
+            query,
+            budget.saturating_sub(IO_BUFFER_BYTES),
+            &mut None,
+        )?;
+        return output.accept_aggregate(job, source_rows as u64, source_payload_bytes as u64, groups);
+    }
+    if let (
+        Task::Prepare { mutation, target_bytes, .. },
+        Some(file),
+    ) = (&job.task, file.and_then(ReadFile::partition))
+    {
+        let producer = mutation::rewrite(
+            &job.table,
+            file,
+            Bytes::from(bytes),
+            &mutation.operation(),
+            partition_size(*target_bytes)?,
+            |result, changed| output.prepared(job, effect(result), changed).map_err(output_error),
+            |producer, part| output.check(job)
+                .and_then(|()| producer.push(part))
+                .map_err(output_error),
+        )?;
+        return output.accept_prepared(job, producer.finish()?);
+    }
     let (result, rows) = match (&job.task, file) {
         (Task::Get { key, .. }, Some(file)) => {
             let (source_rows, source_payload_bytes, row) = partition::get_input(
@@ -324,25 +373,8 @@ fn run_loaded(
     loaded: Option<partition::LoadedRows>,
     output: &mut LocalOutput<'_>,
 ) -> Result<ResultEnvelope, JobError> {
-    let (rows, source_payload_bytes) =
-        loaded.map_or((Vec::new(), 0), |v| (v.rows, v.payload_bytes as u64));
-    let source_rows = rows.len() as u64;
+    let rows = loaded.map_or_else(Vec::new, |v| v.rows);
     output.check(job)?;
-    if let Some(query) = job.task.aggregate_query() {
-        let input =
-            snapshot::memory_shape(&job.table, rows.len(), source_payload_bytes as usize, 0)
-                .map_err(|e| failure(e.code))?;
-        let budget = crate::scheduling::task_memory_limit().unwrap_or(u64::MAX);
-        let group_budget = budget
-            .checked_sub(input.max(IO_BUFFER_BYTES))
-            .ok_or_else(|| failure(ErrorCode::LimitExceeded))?;
-        let groups =
-            aggregate::fold(&job.table, query, rows, group_budget).map_err(|e| JobError {
-                code: e.code,
-                message: e.message,
-            })?;
-        return output.accept_aggregate(job, source_rows, source_payload_bytes, groups);
-    }
     let Task::Prepare {
         mutation,
         range,
@@ -354,20 +386,9 @@ fn run_loaded(
     };
     let changed =
         mutation::apply(&job.table, &mutation.operation(), rows).map_err(JobError::from)?;
-    let effect = match changed.result {
-        mutation::MutationResult::Null => Effect::Null {},
-        mutation::MutationResult::Count(value) => Effect::Count {
-            value: value as u64,
-        },
-        mutation::MutationResult::Found(value) => Effect::Found { value },
-    };
-    let mut producer = output.prepared(job, effect, changed.changed)?;
+    let mut producer = output.prepared(job, effect(&changed.result), changed.changed)?;
     if changed.changed {
-        let size =
-            usize::try_from(*target_bytes).map_err(|_| failure(ErrorCode::ValidationError))?;
-        let target: PartitionSize = format!("{size}B")
-            .parse()
-            .map_err(|_| failure(ErrorCode::ValidationError))?;
+        let target = partition_size(*target_bytes)?;
         snapshot::encode_partition_range_each(
             &job.table,
             changed.rows,
@@ -377,14 +398,30 @@ fn run_loaded(
                 output
                     .check(job)
                     .and_then(|()| producer.push(part))
-                    .map_err(|e| {
-                        ProtocolError::new(e.code, "local output rejected", Outcome::NotApplied)
-                    })
+                    .map_err(output_error)
             },
         )
         .map_err(JobError::from)?;
     }
     output.accept_prepared(job, producer.finish()?)
+}
+
+fn partition_size(bytes: u64) -> Result<PartitionSize, ProtocolError> {
+    format!("{bytes}B").parse().map_err(|_| {
+        ProtocolError::new(ErrorCode::ValidationError, "invalid shard target", Outcome::NotApplied)
+    })
+}
+
+fn effect(result: &mutation::MutationResult) -> Effect {
+    match *result {
+        mutation::MutationResult::Null => Effect::Null {},
+        mutation::MutationResult::Count(value) => Effect::Count { value: value as u64 },
+        mutation::MutationResult::Found(value) => Effect::Found { value },
+    }
+}
+
+fn output_error(error: JobError) -> ProtocolError {
+    ProtocolError::new(error.code, error.message, Outcome::NotApplied)
 }
 
 fn failure(code: ErrorCode) -> JobError {

@@ -47,12 +47,13 @@ impl OpenFile {
         file_budget: u64,
     ) -> Result<Self, ProtocolError> {
         let indexed = scan.indexed_shard(storage, cursor.file).await?;
-        let partition = indexed.as_ref().map(|shard| &shard.file).or_else(|| {
-            match &scan.data {
+        let partition = indexed
+            .as_ref()
+            .map(|shard| &shard.file)
+            .or_else(|| match &scan.data {
                 TableData::Partitioned { files } => files.get(cursor.file),
                 TableData::Legacy { .. } => None,
-            }
-        });
+            });
         let file_rows = match partition {
             Some(partition) => partition.row_count,
             None => scan.file_rows(cursor.file)?,
@@ -67,16 +68,25 @@ impl OpenFile {
                 let metadata = 128 * 1024 + (scan.table.schema.len() as u64) * 4096;
                 // Encoded input, bounded codec copies and projected Arrow
                 // buffers, plus schema, row maps and per-column decoder state.
-                let charged = file
+                let length = usize::try_from(file.byte_size).map_err(|_| corrupt())?;
+                let encoded = file
                     .byte_size
                     .checked_mul(5)
                     .and_then(|bytes| bytes.checked_add(metadata))
-                    .filter(|bytes| *bytes <= file_budget)
                     .ok_or_else(resource)?;
-                (
-                    usize::try_from(file.byte_size).map_err(|_| corrupt())?,
-                    charged,
-                )
+                let charged = if indexed.is_some() {
+                    // An evolved logical schema can be much wider than the stored
+                    // shard. Projected batches share the codec's decoded budget.
+                    encoded
+                        .checked_add(crate::partition_size::MAX_DECODED_PARTITION_BYTES as u64)
+                        .ok_or_else(resource)?
+                } else {
+                    encoded
+                };
+                if charged > file_budget {
+                    return Err(resource());
+                }
+                (length, charged)
             }
             None => {
                 let count = usize::try_from(file_rows).map_err(|_| corrupt())?;
@@ -141,7 +151,10 @@ impl OpenFile {
             && self.table_id == scan.table.id
             && self.file == cursor.file
             && self.next_offset == cursor.raw_offset
-            && self.raw_end == self.file_rows.min(cursor.raw_offset.saturating_add(cursor.raw_remaining))
+            && self.raw_end
+                == self
+                    .file_rows
+                    .min(cursor.raw_offset.saturating_add(cursor.raw_remaining))
     }
 
     pub(super) fn read(
@@ -199,8 +212,7 @@ impl OpenFile {
                 #[cfg(test)]
                 if scan.force_full_scan {
                     // Decode every column and row group before applying the stream cursor.
-                    let rows =
-                        snapshot::decode(&scan.table, bytes, Some(self.file_rows))?;
+                    let rows = snapshot::decode(&scan.table, bytes, Some(self.file_rows))?;
                     return Ok(Reader::FullScan(rows));
                 }
                 let reader = ProjectedReader::open(
@@ -214,15 +226,15 @@ impl OpenFile {
                 Ok(Reader::Projected(Box::new(reader)))
             }
             None => {
-                let mut rows =
-                    snapshot::decode(&scan.table, bytes, Some(self.file_rows))
-                        .map_err(|failure| {
-                            if failure.code == ErrorCode::LimitExceeded {
-                                legacy_unsupported()
-                            } else {
-                                failure
-                            }
-                        })?;
+                let mut rows = snapshot::decode(&scan.table, bytes, Some(self.file_rows)).map_err(
+                    |failure| {
+                        if failure.code == ErrorCode::LimitExceeded {
+                            legacy_unsupported()
+                        } else {
+                            failure
+                        }
+                    },
+                )?;
                 rows.sort_unstable_by(|a, b| compare_rows(&scan.table, &scan.query, a, b));
                 Ok(Reader::Legacy(rows))
             }

@@ -830,6 +830,45 @@ def receipts(db):
     report("receipt-summary", verdict="pass", request_id=request_id, replay=second.state)
 
 
+def cold_replay(db, cluster):
+    payload = {"name": f"replay_{uuid.uuid4().hex[:10]}", "schema": {"id": "int64"},
+               "key": "id", "format": "parquet"}
+    created = db.submit("table.create", payload).wait()
+    assert created.state == "succeeded", created
+    original = created.result["id"]
+    assert db.table(payload["name"]).id == original
+    rejected = db.submit("table.create", payload).wait()
+    assert rejected.state == "failed" and rejected.error["code"] == "conflict", rejected
+    drop_payload = {"table_id": original}
+    dropped = db.submit("table.drop", drop_payload).wait()
+    assert dropped.state == "succeeded", dropped
+
+    for index in range(cluster.count):
+        cluster.stop_worker(index)
+    cluster.api.terminate()
+    assert cluster.api.wait(30) == 0
+    cluster.start_api(cold=True)
+    for index in range(cluster.count):
+        cluster.start_worker(index)
+    cluster.wait_ready()
+
+    assert rejected.poll() == rejected
+    retry = db.submit("table.create", payload, request_id=rejected.request_id).wait()
+    assert retry.run_id != rejected.run_id
+    assert retry.state == "failed" and retry.error == rejected.error, retry
+    replacement = db.submit("table.create", payload).wait()
+    assert replacement.state == "succeeded" and replacement.result["id"] != original
+    for previous, operation, body in [(created, "table.create", payload),
+                                      (dropped, "table.drop", drop_payload)]:
+        assert previous.poll() == previous
+        retry = db.submit(operation, body, request_id=previous.request_id).wait()
+        assert retry.state == previous.state and retry.result == previous.result, retry
+    table = db.table(payload["name"])
+    assert table.id == replacement.result["id"]
+    table.drop()
+    report("cold-replay", verdict="pass", workers=cluster.count, retired=original)
+
+
 def health(cluster):
     if cluster is None:
         raise ValueError("health case requires the local documented cluster")
@@ -1143,14 +1182,15 @@ def dashboard(db, url, token, cluster, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=("docs-static", "docs", "edge", "rows", "bytes", "stream", "sharded",
-                                         "receipts", "wire", "receipt-wire", "health",
+                                         "receipts", "replay", "wire", "receipt-wire", "health",
                                          "dashboard", "all-smoke"))
     parser.add_argument("--binary", type=Path, default=ROOT / "server/target/release/nabedra-db")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--doc-revision", help="verify docs-static against a Git revision")
     parser.add_argument("--url")
     parser.add_argument("--s3", action="store_true", help="run sharded against the dedicated S3 test bucket")
-    parser.add_argument("--workers", type=int, help="worker count, default 2 for sharded and 1 otherwise")
+    parser.add_argument("--workers", type=int,
+                        help="worker count, default 2 for sharded and replay and 1 otherwise")
     parser.add_argument("--partition-size", default="1 MiB")
     parser.add_argument("--rows", type=int, default=10_000)
     parser.add_argument("--event-rows", type=int, help="override the initial events table row count")
@@ -1169,11 +1209,13 @@ def main():
     if args.url and args.restart:
         parser.error("restart requires a managed local cluster")
     if args.workers is None:
-        args.workers = 2 if args.case == "sharded" else 1
+        args.workers = 2 if args.case in ("sharded", "replay") else 1
     if args.workers < 1:
         parser.error("--workers must be positive")
     if args.case == "sharded" and (args.url or not 2 <= args.workers <= 4):
         parser.error("sharded requires a managed process cluster with two to four workers")
+    if args.case == "replay" and args.url:
+        parser.error("replay requires a managed process cluster")
     if args.s3 and args.case != "sharded":
         parser.error("--s3 requires the sharded case")
     if args.s3 and not os.environ.get("NABEDRA_TEST_S3_BUCKET"):
@@ -1191,6 +1233,7 @@ def main():
                  "dashboard": lambda: dashboard(client, url, token, cluster, args)}
         selected = [args.case] if args.case != "all-smoke" else list(cases)[:-1]
         cases["sharded"] = lambda: sharded_demo(client, cluster)
+        cases["replay"] = lambda: cold_replay(client, cluster)
         if args.case == "all-smoke" and cluster is None:
             selected.remove("health")
         for case in selected:

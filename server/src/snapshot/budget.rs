@@ -4,6 +4,8 @@ use super::{MAX_DECODED_PARTITION_BYTES, ProtocolError, Row, Scalar, TableDescri
 const ROW_BYTES: usize = 256;
 const CELL_BYTES: usize = 768;
 const STRING_COPIES: usize = 8;
+const BATCH_READER_CELL_BYTES: usize = 512;
+const BATCH_STRING_COPIES: usize = 6;
 const FIXED_BYTES: usize = 16 * 1024;
 
 /// Row and cell charges cover the output Vec, sparsely populated BTree nodes,
@@ -14,6 +16,7 @@ const FIXED_BYTES: usize = 16 * 1024;
 #[derive(Clone, Copy)]
 pub(super) struct Decoded {
     bytes: usize,
+    string_bytes: usize,
 }
 
 impl Decoded {
@@ -26,11 +29,32 @@ impl Decoded {
             .checked_mul(per_row)
             .and_then(|data| data.checked_add(resident))
             .ok_or_else(limit)?;
-        Ok(Self { bytes })
+        Ok(Self {
+            bytes,
+            string_bytes: 0,
+        })
     }
 
     pub(super) fn add_strings(&mut self, bytes: usize) -> Result<(), ProtocolError> {
-        self.add_repeated(bytes, STRING_COPIES)
+        self.add_repeated(bytes, STRING_COPIES)?;
+        self.string_bytes += bytes;
+        Ok(())
+    }
+
+    /// Keep a shard-wide allowance for Parquet reader state and Arrow buffers.
+    /// Bounded reads release the allowance for retained physical output and
+    /// writer staging. Six copies still cover string buffer growth and the
+    /// transient owned strings used for key validation and single-row reads.
+    pub(super) fn for_batches(mut self, physical_rows: usize, physical_columns: usize) -> Self {
+        self.bytes -= physical_rows * physical_columns * (CELL_BYTES - BATCH_READER_CELL_BYTES)
+            + self.string_bytes * (STRING_COPIES - BATCH_STRING_COPIES);
+        self
+    }
+
+    pub(super) fn add_batch(&mut self, rows: usize, columns: usize) -> Result<(), ProtocolError> {
+        // Also allow for the projected schema when no rows are requested.
+        self.add_cells(rows.max(1), columns)?;
+        self.add_repeated(rows, ROW_BYTES)
     }
 
     fn add_repeated(&mut self, bytes: usize, copies: usize) -> Result<(), ProtocolError> {
@@ -42,7 +66,7 @@ impl Decoded {
         Ok(())
     }
 
-    pub(super) fn add_missing(&mut self, rows: usize, columns: usize) -> Result<(), ProtocolError> {
+    pub(super) fn add_cells(&mut self, rows: usize, columns: usize) -> Result<(), ProtocolError> {
         self.add_repeated(rows.checked_mul(columns).ok_or_else(limit)?, CELL_BYTES)
     }
 

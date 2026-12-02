@@ -3,7 +3,6 @@ use super::*;
 use crate::{
     config::WorkerResources,
     partition_size::PartitionSize,
-    protocol::parse_request,
     storage::{CatalogFence, Download, Namespace, ObjectAccessError, StorageError, WriteCondition},
     test_storage::{Fake, ReadGate},
     worker_pool::WorkerThreads,
@@ -64,12 +63,12 @@ async fn seeded() -> (Engine<Store>, WorkerThreads, Uuid, Uuid) {
     );
     let run = nabedra_rt::ids::uuid_v4();
     storage
-        .initialize_fenced_cluster_catalog(
+        .initialize_table_namespace(
             CatalogFence {
                 run_id: run,
                 scheduler_term: 1,
             },
-            false,
+            None,
         )
         .await
         .unwrap();
@@ -108,12 +107,9 @@ async fn operation(engine: &Engine<Store>, name: &str, payload: Value) -> Value 
     let request =
         json!({"request_id": nabedra_rt::ids::uuid_v4(), "operation": name, "payload": payload});
     let bytes = serde_json::to_vec(&request).unwrap();
-    let operation = parse_request(&bytes).unwrap().operation;
-    let catalog = engine.storage().load_cluster_catalog().await.unwrap();
-    let fence = catalog.catalog().fence.unwrap();
-    let pinned = (!operation.is_mutation()).then_some(catalog);
+    let namespace = engine.storage().load_table_namespace().await.unwrap();
     let result = engine
-        .execute_identified(bytes, fence, pinned)
+        .execute_table_request(&bytes, namespace.fence(), None)
         .await
         .unwrap();
     let value: Value = serde_json::from_slice(&result.body).unwrap();
@@ -412,7 +408,10 @@ impl Driver for GrantDriver {
         self.0.source(None).await
     }
 
-    async fn namespace(&self, source: &Source<Store>) -> Result<LoadedTableNamespace, ProtocolError> {
+    async fn namespace(
+        &self,
+        source: &Source<Store>,
+    ) -> Result<LoadedTableNamespace, ProtocolError> {
         self.0.namespace(source).await
     }
 

@@ -129,7 +129,13 @@ impl ArrowBatch {
             scan.output_columns()
                 .iter()
                 .zip(&columns)
-                .map(|(name, column)| Field::new(name, column.data_type(), scan.table.nullable_columns.contains(name)))
+                .map(|(name, column)| {
+                    Field::new(
+                        name,
+                        column.data_type(),
+                        scan.table.nullable_columns.contains(name),
+                    )
+                })
                 .collect::<Vec<_>>(),
         ));
         Self {
@@ -159,7 +165,8 @@ impl ArrowBatch {
                     Scalar::Int64(_) | Scalar::Float64(_) => 8,
                     Scalar::Bool(_) => usize::from(row_index.is_multiple_of(8)),
                 };
-                sum.checked_add(bytes + validity).filter(|sum| *sum <= limit)
+                sum.checked_add(bytes + validity)
+                    .filter(|sum| *sum <= limit)
             });
         let Some(payload) = payload else {
             return false;

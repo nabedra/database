@@ -407,10 +407,9 @@ async fn create<B: ObjectStore>(
         Err(StorageError::Conflict) => None,
         Err(error) => return Err(control_result(Err(error)).unwrap_err()),
     };
-    if created
-        .as_ref()
-        .is_none_or(|c| c.fence() != fence || c.owner_cluster() != Some(initial.cluster_id) || c.is_frozen())
-    {
+    if created.as_ref().is_none_or(|c| {
+        c.fence() != fence || c.owner_cluster() != Some(initial.cluster_id) || c.is_frozen()
+    }) {
         // Another server created a catalog first: take back our record, refuse.
         withdraw(storage, &ours).await;
         return Err(refused(INCOMPLETE_SETUP));

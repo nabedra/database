@@ -1,13 +1,17 @@
 //! Backend-neutral validation, schema evolution, and shard-local row mutation.
 use crate::{
     protocol::{
-        CreatePayload, ErrorCode, Key, LogicalPredicate, Operation, Outcome, Predicate,
-        ProtocolError, Row, Scalar, TableDescriptor,
+        CreatePayload, ErrorCode, Key, Operation, Outcome, ProtocolError, Row, Scalar,
+        TableDescriptor,
     },
     storage::TableSnapshot,
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
+
+mod rewrite;
+pub(crate) use rewrite::staged_part_memory;
+pub(super) use rewrite::{rewrite, rewrite_memory};
 
 pub(crate) fn create_descriptor(
     id: Uuid,
@@ -68,81 +72,6 @@ pub(crate) fn evolve_snapshot(
     Ok(next)
 }
 
-/// A retry may use the current schema only while every originally bound column
-/// still identifies the same live column. Unreferenced additions are compatible.
-pub(crate) fn check_column_bindings(
-    captured: &TableDescriptor,
-    current: &TableDescriptor,
-    operation: &Operation,
-) -> Result<(), ProtocolError> {
-    let conflict = || {
-        error(
-            ErrorCode::Conflict,
-            "operation schema changed after admission",
-        )
-    };
-    if captured.id != current.id || captured.key != current.key {
-        return Err(conflict());
-    }
-    let check = |name: &str| {
-        if captured.column_ids.get(name) == current.column_ids.get(name)
-            && captured.schema.get(name) == current.schema.get(name)
-        {
-            Ok(())
-        } else {
-            Err(conflict())
-        }
-    };
-    check(&captured.key)?;
-    match operation {
-        Operation::DropColumn(p) => check(&p.column),
-        Operation::AddColumn(p) => check(&p.column),
-        Operation::Update(p) => p.values.keys().try_for_each(|name| check(name)),
-        Operation::Insert(_) | Operation::Upsert(_) | Operation::InsertMany(_) => {
-            captured.schema.keys().try_for_each(|name| check(name))
-        }
-        Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => {
-            let query = &p.query;
-            if let Some(predicate) = &query.filter {
-                check_predicate_columns(predicate, &check)?;
-            }
-            if let Some(order) = &query.order_by {
-                check(&order.column)?;
-            }
-            if let Some(columns) = &query.select {
-                columns.iter().try_for_each(|name| check(name))?;
-            } else if matches!(operation, Operation::Collect(_)) && !query.is_aggregate() {
-                captured.schema.keys().try_for_each(|name| check(name))?;
-            }
-            for column in query.group_by.iter().flatten().chain(
-                query
-                    .aggregates
-                    .iter()
-                    .flatten()
-                    .filter_map(|spec| spec.column.as_ref()),
-            ) {
-                check(column)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn check_predicate_columns(
-    predicate: &Predicate,
-    check: &impl Fn(&str) -> Result<(), ProtocolError>,
-) -> Result<(), ProtocolError> {
-    match predicate {
-        Predicate::Comparison(p) => check(&p.column),
-        Predicate::Null(p) => check(p.column()),
-        Predicate::Logical(LogicalPredicate::And { args } | LogicalPredicate::Or { args }) => args
-            .iter()
-            .try_for_each(|arg| check_predicate_columns(arg, check)),
-        Predicate::Logical(LogicalPredicate::Not { arg }) => check_predicate_columns(arg, check),
-    }
-}
-
 pub(crate) fn validate_row_mutation(
     table: &TableDescriptor,
     operation: &Operation,
@@ -161,7 +90,7 @@ pub(crate) fn validate_row_mutation(
     Ok(())
 }
 
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 /// Serializes directly as wire data: insert/upsert null, batch count, or
 /// update/delete found status. Found status is independent of `changed`.

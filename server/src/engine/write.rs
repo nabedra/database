@@ -6,10 +6,11 @@ use crate::{
     protocol::{BatchPayload, ErrorCode, Operation, ProtocolError},
     snapshot::{self, EncodedPartition},
     storage::{
-        IndexedShard, KeyRange, ObjectHash, ObjectKey, ObjectStore, PartitionFile, RangeIndexHead,
-        Storage, TableSnapshot, WriteCondition,
+        IndexedShard, KeyRange, LocatedShard, ObjectHash, ObjectKey, ObjectStore, PartitionFile,
+        RangeIndexHead, Storage, TableSnapshot, WriteCondition,
     },
 };
+use bytes::Bytes;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -90,13 +91,28 @@ impl<B: ObjectStore + 'static> Engine<B> {
         match operation {
             Operation::InsertMany(batch) => {
                 result = mutation::MutationResult::Count(batch.rows.len());
-                for row in &batch.rows {
+                let mut rows: Vec<_> = batch.rows.iter().collect();
+                rows.sort_unstable_by(|a, b| {
+                    crate::query_semantics::compare(&a[&table.key], &b[&table.key])
+                });
+                let mut routed: Option<LocatedShard> = None;
+                for row in rows {
                     let key = partition::row_key(table, row);
-                    let ordinal = index
-                        .route(&key)
-                        .await
-                        .map_err(partition::storage_failure)?
-                        .map_or(0, |located| located.ordinal);
+                    if base.index.shard_count != 0 {
+                        let same_shard = routed
+                            .as_ref()
+                            .map(|located| located.shard.file.range.contains(&key, key_type))
+                            .transpose()
+                            .map_err(partition::storage_failure)?
+                            .unwrap_or(false);
+                        if !same_shard {
+                            routed = index
+                                .route(&key)
+                                .await
+                                .map_err(partition::storage_failure)?;
+                        }
+                    }
+                    let ordinal = routed.as_ref().map_or(0, |located| located.ordinal);
                     let job = jobs.entry(ordinal).or_insert_with(|| {
                         Operation::InsertMany(BatchPayload {
                             table_id,
@@ -160,18 +176,21 @@ impl<B: ObjectStore + 'static> Engine<B> {
             let range = file
                 .as_ref()
                 .map_or_else(|| FULL_RANGE, |file| file.file.range.clone());
+            let lower = range.lower.clone();
             let pool = self.worker_pool();
             let request_id = pool.request_id();
             let task_budget = pool.resources().task_memory_limit_bytes;
             let input = match file {
                 Some(file) => {
+                    let reserve =
+                        mutation::rewrite_memory(table, &file.file, &job, self.partition_size())?;
                     let downloaded = partition::download_file_reserving(
                         store,
                         pool,
                         request_id,
                         table,
                         partition::ReadFile::Indexed(file),
-                        task_budget,
+                        reserve,
                     )
                     .await?;
                     let (file, bytes, charge) = downloaded.into_parts();
@@ -190,44 +209,39 @@ impl<B: ObjectStore + 'static> Engine<B> {
             let target = self.partition_size();
             let (applied, changed, mut replacements, next_object_ordinal) = pool
                 .submit_precharged(request_id, 1, charge, move |_, runtime| {
-                    let rows = match file {
-                        Some((file, bytes)) => {
-                            partition::decode_downloaded(&worker_table, &file, bytes)?.rows
-                        }
-                        None => Vec::new(),
-                    };
-                    let applied = mutation::apply(&worker_table, &job, rows)?;
                     let mut shards = Vec::new();
                     let mut metadata_bytes = 0u64;
-                    if applied.changed {
-                        snapshot::encode_partition_range_each(
+                    let mut emit = |part| {
+                        let key = ObjectKey::partition(table_id, decision_id, object_ordinal);
+                        object_ordinal = object_ordinal.checked_add(1).ok_or_else(ordinal_limit)?;
+                        let shard =
+                            runtime.block_on(stage_partition(storage.storage(), key, part))?;
+                        metadata_bytes = metadata_bytes
+                            .checked_add(
+                                256 + key_bytes(&shard.file.range.lower)
+                                    + key_bytes(&shard.file.range.upper),
+                            )
+                            .ok_or_else(ordinal_limit)?;
+                        crate::scheduling::check_task_memory(metadata_bytes)?;
+                        shards.push(shard);
+                        Ok(())
+                    };
+                    let (result, changed) = if let Some((file, bytes)) = file {
+                        let descriptor = file.partition().expect("indexed mutation shard");
+                        file.verify_digest(&bytes)?;
+                        mutation::rewrite(
                             &worker_table,
-                            applied.rows,
-                            range,
+                            descriptor,
+                            Bytes::from(bytes),
+                            &job,
                             target,
-                            |part| {
-                                let key =
-                                    ObjectKey::partition(table_id, decision_id, object_ordinal);
-                                object_ordinal =
-                                    object_ordinal.checked_add(1).ok_or_else(ordinal_limit)?;
-                                let shard = runtime.block_on(stage_partition(
-                                    storage.storage(),
-                                    key,
-                                    part,
-                                ))?;
-                                metadata_bytes = metadata_bytes
-                                    .checked_add(
-                                        256 + key_bytes(&shard.file.range.lower)
-                                            + key_bytes(&shard.file.range.upper),
-                                    )
-                                    .ok_or_else(ordinal_limit)?;
-                                crate::scheduling::check_task_memory(metadata_bytes)?;
-                                shards.push(shard);
-                                Ok(())
-                            },
-                        )?;
-                    }
-                    Ok((applied.result, applied.changed, shards, object_ordinal))
+                            |result, changed| Ok((result.clone(), changed)),
+                            |_, part| emit(part),
+                        )?
+                    } else {
+                        apply_and_encode(&worker_table, &job, Vec::new(), range, target, &mut emit)?
+                    };
+                    Ok((result, changed, shards, object_ordinal))
                 })
                 .await?
                 .receive()
@@ -248,13 +262,8 @@ impl<B: ObjectStore + 'static> Engine<B> {
                     .await
                     .map_err(partition::storage_failure)?
                 {
-                    let removed = index
-                        .shard_at(ordinal)
-                        .await
-                        .map_err(partition::storage_failure)?
-                        .ok_or_else(ordinal_limit)?;
                     span.end = end.checked_add(1).ok_or_else(ordinal_limit)?;
-                    right.shard.file.range.lower = removed.shard.file.range.lower;
+                    right.shard.file.range.lower = lower;
                     replacements.push(right.shard);
                 } else {
                     let mut left = index
@@ -274,6 +283,21 @@ impl<B: ObjectStore + 'static> Engine<B> {
         }
         Ok((result, next))
     }
+}
+
+fn apply_and_encode(
+    table: &crate::protocol::TableDescriptor,
+    operation: &Operation,
+    rows: Vec<crate::protocol::Row>,
+    range: KeyRange,
+    target: crate::partition_size::PartitionSize,
+    emit: impl FnMut(EncodedPartition) -> Result<(), ProtocolError>,
+) -> Result<(mutation::MutationResult, bool), ProtocolError> {
+    let applied = mutation::apply(table, operation, rows)?;
+    if applied.changed {
+        snapshot::encode_partition_range_each(table, applied.rows, range, target, emit)?;
+    }
+    Ok((applied.result, applied.changed))
 }
 
 async fn stage_partition<B: ObjectStore>(

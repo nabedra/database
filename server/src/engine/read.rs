@@ -175,7 +175,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let mut rows = Vec::new();
         self.for_each_shard(
             snapshot,
-            PartitionTask::Read(self.partition_cache()),
+            PartitionTask::Collect(&query, self.partition_cache()),
             false,
             move |_, table, file, read| {
                 let (_, _, rows) = partition::collect_input(
@@ -269,26 +269,23 @@ impl<B: ObjectStore + 'static> Engine<B> {
             true,
             move |_, table, file, read| {
                 let task_budget = crate::scheduling::task_memory_limit().unwrap_or(budget);
-                let group_budget = |count, payload| {
-                    let input = crate::snapshot::memory_shape(table, count, payload, 0)?;
-                    Ok::<_, ProtocolError>(task_budget.saturating_sub(input))
-                };
                 let groups = match read {
                     ReadInput::Cached(cached) => aggregate::fold_arrow(
                         table,
                         &worker_query,
                         query::parquet::cached_matches(&cached, &worker_query),
-                        group_budget(cached.row_count(), cached.payload_bytes())?,
+                        task_budget,
                     )?,
                     ReadInput::Downloaded(bytes, builder) => {
-                        let loaded = partition::load_for_aggregate(
+                        let (_, _, groups) = partition::fold_downloaded(
                             table,
                             file.expect("aggregate shard"),
                             bytes,
+                            &worker_query,
+                            task_budget,
                             builder,
                         )?;
-                        let memory = group_budget(loaded.rows.len(), loaded.payload_bytes)?;
-                        aggregate::fold(table, &worker_query, loaded.rows, memory)?
+                        groups
                     }
                 };
                 let retained = groups.memory_bytes();

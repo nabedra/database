@@ -14,10 +14,8 @@ use super::*;
 use crate::{
     config::WorkerResources,
     partition_size::PartitionSize,
-    protocol::parse_request,
     storage::{
-        CatalogFence, Download, FenceTransition, Namespace, StorageError, TableData,
-        WriteCondition,
+        CatalogFence, Download, FenceTransition, KeyRange, Namespace, StorageError, WriteCondition,
         sim::{Fault, SimObjectStore},
     },
     worker_pool::WorkerThreads,
@@ -91,16 +89,13 @@ async fn operation(engine: &Engine<Counted>, name: &str, payload: Value) -> Resu
     let request =
         json!({"request_id": nabedra_rt::ids::uuid_v4(), "operation": name, "payload": payload});
     let bytes = serde_json::to_vec(&request).unwrap();
-    let operation = parse_request(&bytes).unwrap().operation;
-    let catalog = engine
+    let namespace = engine
         .storage()
-        .load_cluster_catalog()
+        .load_table_namespace()
         .await
-        .map_err(|error| format!("catalog load failed: {error:?}"))?;
-    let fence = catalog.catalog().fence.unwrap();
-    let pinned = (!operation.is_mutation()).then_some(catalog);
+        .map_err(|error| format!("namespace load failed: {error:?}"))?;
     let result = engine
-        .execute_identified(bytes, fence, pinned)
+        .execute_table_request(&bytes, namespace.fence(), None)
         .await
         .map_err(|error| format!("{name} failed: {error:?}"))?;
     let value: Value = serde_json::from_slice(&result.body).unwrap();
@@ -126,12 +121,12 @@ impl World {
         let writer_storage = storage(None);
         let run = nabedra_rt::ids::uuid_v4();
         writer_storage
-            .initialize_fenced_cluster_catalog(
+            .initialize_table_namespace(
                 CatalogFence {
                     run_id: run,
                     scheduler_term: 1,
                 },
-                false,
+                None,
             )
             .await
             .unwrap();
@@ -216,38 +211,43 @@ impl World {
 
     /// The pinned manifest's partition objects, in scan order, with row counts.
     async fn files(&self) -> Vec<(String, u64)> {
-        let catalog = self.engine.storage().load_cluster_catalog().await.unwrap();
-        let entry = catalog
-            .catalog()
-            .tables
-            .values()
-            .find(|entry| entry.id == self.table)
-            .unwrap();
-        match &entry.data {
-            TableData::Partitioned { files } => files
-                .iter()
-                .map(|file| (file.object.clone(), file.row_count))
-                .collect(),
-            TableData::Legacy { .. } => Vec::new(),
-        }
-    }
-
-    /// A takeover fence: same run, next scheduler term.
-    async fn takeover(&mut self) {
-        let base = self.engine.storage().load_cluster_catalog().await.unwrap();
-        self.term += 1;
-        self.engine
-            .storage()
-            .fence_cluster_catalog(
-                &base,
-                CatalogFence {
-                    run_id: self.run,
-                    scheduler_term: self.term,
-                },
-                FenceTransition::Takeover,
+        let storage = self.engine.storage();
+        let head = storage.load_table_head(self.table).await.unwrap();
+        let snapshot = head.snapshot();
+        let index = storage
+            .open_range_index(
+                self.table,
+                &snapshot.index,
+                snapshot.descriptor.schema[&snapshot.descriptor.key],
             )
             .await
             .unwrap();
+        let range = KeyRange {
+            lower: None,
+            upper: None,
+        };
+        let mut cursor = index.cursor(&range).unwrap();
+        let mut files = Vec::new();
+        while let Some(shard) = cursor.next().await.unwrap() {
+            files.push((shard.shard.file.object, shard.shard.file.row_count));
+        }
+        files
+    }
+
+    /// Takeover retains the run and its pinned snapshots.
+    async fn takeover(&mut self) {
+        let storage = self.engine.storage();
+        let base = storage.load_table_namespace().await.unwrap();
+        self.term += 1;
+        let next = CatalogFence {
+            run_id: self.run,
+            scheduler_term: self.term,
+        };
+        storage
+            .freeze_table_namespace(base.fence(), next, FenceTransition::Takeover)
+            .await
+            .unwrap();
+        storage.recover_table_namespace(next).await.unwrap();
     }
 
     /// Every worker stopped. A new run starts on the same committed data.
@@ -255,11 +255,10 @@ impl World {
         self.run = nabedra_rt::ids::uuid_v4();
         self.term = 1;
         self.engine
-            .storage()
-            .initialize_fenced_cluster_catalog(
+            .initialize_standalone_namespace(
                 CatalogFence {
                     run_id: self.run,
-                    scheduler_term: 1,
+                    scheduler_term: self.term,
                 },
                 true,
             )

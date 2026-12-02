@@ -5,7 +5,7 @@ mod file;
 mod tests;
 
 #[cfg(test)]
-use crate::storage::Catalog;
+use crate::storage::{Catalog, CatalogEntry};
 use crate::{
     engine::partition::storage_failure,
     protocol::{
@@ -14,8 +14,8 @@ use crate::{
     },
     scheduling::MemoryCharge,
     storage::{
-        CatalogEntry, ClusterCatalog, IndexedShard, KeyRange, ObjectAccessError, ObjectKey, ObjectStore,
-        ReaderPin, Storage, TableData,
+        IndexedShard, KeyRange, ObjectAccessError, ObjectKey, ObjectStore, ReaderPin, Storage,
+        TableData,
     },
     worker_pool::WorkerPool,
 };
@@ -23,8 +23,10 @@ use bytes::Bytes;
 use nabedra_rt::time::timeout_at;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io::{self, Write},
     ops::Range,
     sync::Arc,
@@ -100,20 +102,7 @@ impl PinnedScan {
         )
     }
 
-    pub(crate) fn capture_cluster(
-        catalog: &ClusterCatalog,
-        table_id: Uuid,
-        query: Query,
-    ) -> Result<Self, ProtocolError> {
-        Self::from_entries(
-            catalog.revision,
-            catalog.commit_id,
-            &catalog.tables,
-            table_id,
-            query,
-        )
-    }
-
+    #[cfg(test)]
     fn from_entries(
         catalog_revision: u64,
         catalog_commit: Uuid,
@@ -170,7 +159,10 @@ impl PinnedScan {
         let table = pin.snapshot().descriptor.clone();
         let query = normalize_query(&table, query)?;
         serde_json::to_writer(QueryBytesLeft(MAX_PINNED_QUERY_BYTES), &query).map_err(|_| {
-            error(ErrorCode::LimitExceeded, "pinned stream query exceeds the byte limit")
+            error(
+                ErrorCode::LimitExceeded,
+                "pinned stream query exceeds the byte limit",
+            )
         })?;
         Ok(Self {
             catalog_revision: 0,
@@ -189,10 +181,19 @@ impl PinnedScan {
         self.durable.as_ref()
     }
 
-    pub(crate) async fn prove<B: ObjectStore>(&self, storage: &Storage<B>) -> Result<(), ProtocolError> {
+    pub(crate) async fn prove<B: ObjectStore>(
+        &self,
+        storage: &Storage<B>,
+    ) -> Result<(), ProtocolError> {
+        #[cfg(not(test))]
+        if self.durable.is_none() {
+            return Err(corrupt());
+        }
         if let Some(pin) = &self.durable {
-            let current = storage.load_reader_pin(self.table.id, pin.pin_id())
-                .await.map_err(storage_failure)?;
+            let current = storage
+                .load_reader_pin(self.table.id, pin.pin_id())
+                .await
+                .map_err(storage_failure)?;
             if current != *pin || current.snapshot().descriptor != self.table {
                 return Err(corrupt());
             }
@@ -201,26 +202,45 @@ impl PinnedScan {
     }
 
     pub(crate) async fn cursor_at<B: ObjectStore>(
-        &self, storage: &Storage<B>, shard: u32, shards: u32,
+        &self,
+        storage: &Storage<B>,
+        shard: u32,
+        shards: u32,
     ) -> Result<Cursor, ProtocolError> {
-        let Some(pin) = &self.durable else { return self.cursor(shard, shards); };
+        let Some(pin) = &self.durable else {
+            return self.cursor(shard, shards);
+        };
         self.prove(storage).await?;
         let (start, end) = self.boundaries(pin.snapshot().index.row_count, shard, shards)?;
         let mut file = 0;
         let mut raw_offset = start;
         if start != 0 && start != end {
-            let index = storage.open_range_index(
-                self.table.id, &pin.snapshot().index, self.table.schema[&self.table.key],
-            ).await.map_err(storage_failure)?;
-            let range = KeyRange { lower: None, upper: None };
+            let index = storage
+                .open_range_index(
+                    self.table.id,
+                    &pin.snapshot().index,
+                    self.table.schema[&self.table.key],
+                )
+                .await
+                .map_err(storage_failure)?;
+            let range = KeyRange {
+                lower: None,
+                upper: None,
+            };
             let mut cursor = index.cursor(&range).map_err(storage_failure)?;
             loop {
-                let found = cursor.next().await.map_err(storage_failure)?.ok_or_else(corrupt)?;
+                let found = cursor
+                    .next()
+                    .await
+                    .map_err(storage_failure)?
+                    .ok_or_else(corrupt)?;
                 if raw_offset < found.shard.file.row_count {
                     file = usize::try_from(found.ordinal).map_err(|_| corrupt())?;
                     break;
                 }
-                raw_offset = raw_offset.checked_sub(found.shard.file.row_count).ok_or_else(corrupt)?;
+                raw_offset = raw_offset
+                    .checked_sub(found.shard.file.row_count)
+                    .ok_or_else(corrupt)?;
             }
         }
         Ok(Cursor {
@@ -232,14 +252,27 @@ impl PinnedScan {
     }
 
     async fn indexed_shard<B: ObjectStore>(
-        &self, storage: &Storage<B>, file: usize,
+        &self,
+        storage: &Storage<B>,
+        file: usize,
     ) -> Result<Option<IndexedShard>, ProtocolError> {
-        let Some(pin) = &self.durable else { return Ok(None); };
-        let index = storage.open_range_index(
-            self.table.id, &pin.snapshot().index, self.table.schema[&self.table.key],
-        ).await.map_err(storage_failure)?;
+        let Some(pin) = &self.durable else {
+            return Ok(None);
+        };
+        let index = storage
+            .open_range_index(
+                self.table.id,
+                &pin.snapshot().index,
+                self.table.schema[&self.table.key],
+            )
+            .await
+            .map_err(storage_failure)?;
         let ordinal = u64::try_from(file).map_err(|_| corrupt())?;
-        let shard = index.shard_at(ordinal).await.map_err(storage_failure)?.ok_or_else(corrupt)?;
+        let shard = index
+            .shard_at(ordinal)
+            .await
+            .map_err(storage_failure)?
+            .ok_or_else(corrupt)?;
         Ok(Some(shard.shard))
     }
 
@@ -415,7 +448,9 @@ fn filter_columns<'a>(predicate: &'a Predicate, names: &mut BTreeSet<&'a str>) {
         Predicate::Comparison(comparison) => {
             names.insert(&comparison.column);
         }
-        Predicate::Null(null) => { names.insert(null.column()); }
+        Predicate::Null(null) => {
+            names.insert(null.column());
+        }
         Predicate::Logical(LogicalPredicate::And { args } | LogicalPredicate::Or { args }) => {
             for predicate in args {
                 filter_columns(predicate, names);

@@ -1,7 +1,7 @@
 //! Synchronous prepared-file production and reception. Received sequences still
 //! require the frame adapter to verify STREAM_END and real EOF.
 use crate::{
-    engine::validate_partition_rows,
+    engine::staged_part_memory,
     node::{
         frame::MAX_DATA_BYTES,
         job::{
@@ -12,6 +12,7 @@ use crate::{
     },
     protocol::{ErrorCode, TableDescriptor},
     snapshot,
+    storage::PartitionFile,
 };
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -173,9 +174,14 @@ fn verify_closed_file(
         .map_err(|_| invalid())?;
     check(bytes.len() as u64 == meta.byte_size)?;
     check(content_digest(&bytes) == meta.content_digest)?;
-    let rows =
-        snapshot::decode(table, Bytes::from(bytes), Some(meta.row_count)).map_err(|_| invalid())?;
-    validate_partition_rows(table, &rows, Some((&meta.range, meta.payload_bytes)))
+    let file = PartitionFile {
+        object: String::new(),
+        range: meta.range.clone(),
+        row_count: meta.row_count,
+        byte_size: meta.byte_size,
+        payload_bytes: meta.payload_bytes,
+    };
+    snapshot::scan_partition_batches(table, Bytes::from(bytes), &file, [], |_| Ok(()))
         .map_err(|_| invalid())?;
     Ok(())
 }
@@ -306,6 +312,12 @@ pub struct PreparedResult {
     parts: Option<Vec<ValidatedPart>>,
 }
 impl PreparedResult {
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        4096 + self.parts().into_iter().flatten()
+            .map(|part| staged_part_memory(&part.meta.range))
+            .sum::<u64>()
+    }
+
     pub(crate) fn parts(&self) -> Option<&[ValidatedPart]> {
         self.parts.as_deref()
     }

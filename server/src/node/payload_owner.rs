@@ -1567,6 +1567,7 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
                         )
                         .map_err(|_| OwnerError::Invalid)?
                     }
+                    Processor::AcceptedPrepared(prepared) => prepared.memory_bytes(),
                     _ => 4096,
                 }
             };
@@ -2610,6 +2611,7 @@ impl PayloadOwners {
                                 )
                                 .map_err(|_| OwnerError::Invalid)?
                             }
+                            Processor::AcceptedPrepared(prepared) => prepared.memory_bytes(),
                             _ => 4096,
                         }
                     };

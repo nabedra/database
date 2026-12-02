@@ -100,6 +100,37 @@ fn fixture() -> (TableDescriptor, PartitionFile, RecordBatch) {
     (table, file, batch)
 }
 
+#[test]
+fn nullable_arrays_survive_an_independent_cache_copy() {
+    let (mut table, file, _) = fixture();
+    table.schema.insert("active".into(), ColumnType::Bool);
+    table.schema.insert("score".into(), ColumnType::Float64);
+    table.schema.insert("units".into(), ColumnType::Int64);
+    table.nullable_columns.extend([
+        "active".into(),
+        "score".into(),
+        "text".into(),
+        "units".into(),
+    ]);
+    let batch = arrow_array::record_batch!(
+        ("active", Boolean, [None, Some(false)]),
+        ("id", Int64, [1, 2]),
+        ("score", Float64, [Some(-0.0), None]),
+        ("text", Utf8, [None, Some("")]),
+        ("units", Int64, [None, Some(0)])
+    )
+    .unwrap();
+    let mut builder = PartitionBuilder::new(&table, &file, 128 << 10).unwrap();
+    builder.push(&batch).unwrap();
+    let cached = builder.finish().unwrap();
+    let copied = &cached.batches()[0];
+    assert_eq!(copied.column(0).null_count(), 1);
+    assert_eq!(copied.column(2).null_count(), 1);
+    assert_eq!(copied.column(3).null_count(), 1);
+    assert_eq!(copied.column(4).null_count(), 1);
+    assert_eq!(copied.columns(), batch.columns());
+}
+
 fn decoded(
     cache: &PartitionCache,
     table: &TableDescriptor,
@@ -434,13 +465,17 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
         .await
         .unwrap()
         .unwrap();
-    let read = |pin| async {
-        let response = engine
-            .execute_table_request(&get(), fence, Some(&pin))
-            .await
-            .unwrap();
-        assert_eq!(response.status, 200);
-        serde_json::from_slice::<Value>(&response.body).unwrap()["data"]["text"].clone()
+    let read = |pin| {
+        let engine = &engine;
+        let body = get();
+        async move {
+            let response = engine
+                .execute_table_request(&body, fence, Some(&pin))
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<Value>(&response.body).unwrap()["data"]["text"].clone()
+        }
     };
     let gets = || engine.storage().backend().shard_gets();
 

@@ -12,10 +12,10 @@ use crate::{
     engine::{self, ExecuteResult, aggregate},
     protocol::{self, ErrorCode, Operation, Outcome, ProtocolError, Request, TableDescriptor},
     storage::{
-        Decision, HistoryBudget, HistoryLookup, IndexedShard, KeyRange, LoadedTableHead,
-        LoadedTableNamespace, LocatedShard, PreparedTablePublication, PublicationOutcome,
-        RangeIndex, RangeIndexCursor, RangeIndexHead, ReaderPin, RuntimeStore, Storage,
-        StorageError, TableHeadState, TableRequestBinding, TableSnapshot,
+        Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, LoadedTableNamespace,
+        LocatedShard, PreparedTablePublication, PublicationOutcome, RangeIndex, RangeIndexCursor,
+        RangeIndexHead, ReaderPin, RuntimeStore, Storage, StorageError, TableCreateReservation,
+        TableHeadState, TableRequestBinding, TableSnapshot,
     },
 };
 use futures_util::{
@@ -532,11 +532,11 @@ async fn execute_inner(
 ) -> Result<EncodedResponse> {
     peers.current().await?;
     let storage = peers.data.storage();
-    let ns = peers.namespace(&storage).await?;
     if request.operation.is_mutation() {
         let captured = super::queue_runtime::request_mutation_schema(record)?;
         return mutate(peers, &storage, request, bytes, lease, captured.as_ref()).await;
     }
+    let ns = peers.namespace(&storage).await?;
     let id = request.request_id;
     let value = match request.operation {
         Operation::Describe(p) => {
@@ -609,20 +609,9 @@ async fn request_binding(
     match storage.load_table_request(id).await {
         Ok(binding) if binding.matches_body(bytes) => Ok(binding),
         Ok(_) => Err(identity_conflict()),
-        Err(StorageError::NotFound) => {
-            let table = engine::operation_table_id(&request.operation)
-                .unwrap_or_else(nabedra_rt::ids::uuid_v4);
-            storage
-                .bind_table_request(id, table, bytes)
-                .await
-                .map_err(|err| {
-                    if err == StorageError::Conflict {
-                        identity_conflict()
-                    } else {
-                        storage_error(err)
-                    }
-                })
-        }
+        // Only first admission may bind a request. A recovered record with
+        // no durable binding cannot acquire a new fence or schema here.
+        Err(StorageError::NotFound) => Err(unknown()),
         Err(err) => Err(storage_error(err)),
     }
 }
@@ -652,63 +641,15 @@ fn decision(
     })
 }
 
-async fn lookup(
+async fn replay(
     storage: &DataStorage,
-    head: &LoadedTableHead,
     binding: &TableRequestBinding,
     budget: HistoryBudget,
 ) -> Result<Option<Decision>> {
-    match storage
-        .lookup_table_decision(head, binding, budget)
+    storage
+        .replay_table_request(binding, budget)
         .await
-        .map_err(|_| unavailable())?
-    {
-        HistoryLookup::Found(result) => Ok(Some(result)),
-        HistoryLookup::Absent => Ok(None),
-        HistoryLookup::IdentityConflict => Err(identity_conflict()),
-    }
-}
-
-async fn finish_mutation(
-    peers: &Peers<'_>,
-    storage: &DataStorage,
-    operation: &Operation,
-    table: Uuid,
-    decision: Decision,
-) -> Result<EncodedResponse> {
-    if decision.response_status != 200 {
-        return Ok(terminal(decision));
-    }
-    for attempt in 1..=CAS_ATTEMPTS {
-        let result = match operation {
-            Operation::Create(p) => {
-                let ns = peers.namespace(storage).await?;
-                match ns.binding(&p.name) {
-                    Some(entry) if entry.table_id == table && !entry.visible => storage
-                        .finish_table_create(peers.fence, table, &p.name)
-                        .await
-                        .map(|_| ()),
-                    Some(entry) if entry.table_id == table => Ok(()),
-                    // A replay can outlive the name and its replacement.
-                    _ => match storage.load_table_head(table).await {
-                        Ok(head) if head.state() == TableHeadState::Retired => Ok(()),
-                        Ok(_) => Err(StorageError::InvalidCatalog),
-                        Err(err) => Err(err),
-                    },
-                }
-            }
-            Operation::Drop(_) => storage.finish_table_drop(peers.fence, table).await,
-            _ => Ok(()),
-        };
-        match result {
-            Ok(()) => return Ok(terminal(decision)),
-            Err(StorageError::Conflict | StorageError::Ambiguous) if attempt < CAS_ATTEMPTS => {
-                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
-            }
-            Err(_) => return Err(unknown()),
-        }
-    }
-    Err(unknown())
+        .map_err(|_| unknown())
 }
 
 async fn create(
@@ -722,26 +663,13 @@ async fn create(
 ) -> Result<EncodedResponse> {
     let id = binding.table_id();
     for attempt in 1..=CAS_ATTEMPTS {
-        match storage.load_table_head(id).await {
-            Ok(head) => {
-                let found = lookup(storage, &head, binding, budget)
-                    .await?
-                    .ok_or_else(unavailable)?;
-                return finish_mutation(peers, storage, &request.operation, id, found).await;
+        if attempt > 1 {
+            if let Some(found) = replay(storage, binding, budget).await? {
+                return Ok(terminal(found));
             }
-            Err(StorageError::NotFound) => {}
-            Err(err) => return Err(storage_error(err)),
+            peers.namespace(storage).await?;
         }
-        let ns = peers.namespace(storage).await?;
-        if ns
-            .binding(&payload.name)
-            .is_some_and(|entry| entry.table_id != id)
-        {
-            return Err(http::operation_error(
-                ErrorCode::Conflict,
-                "table name already exists",
-            ));
-        }
+        peers.current().await?;
         let descriptor = engine::create_descriptor(id, payload)?;
         let encoded = response::encode_success(
             request.request_id,
@@ -772,7 +700,8 @@ async fn create(
             .reserve_table(peers.fence, binding, &payload.name, snapshot, candidate)
             .await
         {
-            Ok(_) => {}
+            Ok(TableCreateReservation::Reserved(_)) => {}
+            Ok(TableCreateReservation::Rejected(found)) => return Ok(terminal(found)),
             Err(StorageError::Conflict | StorageError::Ambiguous) => {
                 nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
                 continue;
@@ -783,19 +712,18 @@ async fn create(
             .finish_table_create(peers.fence, id, &payload.name)
             .await
         {
-            Ok(head) => {
-                let found = lookup(storage, &head, binding, budget)
-                    .await?
-                    .ok_or_else(unavailable)?;
-                return Ok(terminal(found));
-            }
-            Err(StorageError::Conflict | StorageError::Ambiguous) => {
-                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
-            }
+            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {}
             Err(err) => return Err(storage_error(err)),
         }
+        if let Some(found) = replay(storage, binding, budget).await? {
+            return Ok(terminal(found));
+        }
+        nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
     }
-    Err(unknown())
+    replay(storage, binding, budget)
+        .await?
+        .map(terminal)
+        .ok_or_else(unknown)
 }
 
 async fn mutate(
@@ -809,6 +737,42 @@ async fn mutate(
     let deadline = nabedra_rt::time::now() + Duration::from_secs(60);
     let budget = HistoryBudget::new(4096, 64 * 1024 * 1024, deadline).map_err(storage_error)?;
     let binding = request_binding(storage, &request, bytes).await?;
+    if let Some(found) = replay(storage, &binding, budget).await? {
+        return Ok(terminal(found));
+    }
+    peers.namespace(storage).await?;
+    let admitted = binding.admitted_fence().ok_or_else(unknown)?;
+    if admitted != peers.fence {
+        if admitted.run_id == peers.fence.run_id
+            && admitted.scheduler_term > peers.fence.scheduler_term
+        {
+            return Err(unknown());
+        }
+        if !matches!(request.operation, Operation::Create(_)) {
+            let head = storage
+                .load_table_head(binding.table_id())
+                .await
+                .map_err(|_| unknown())?;
+            if head.state() != TableHeadState::Retired && head.fence() != peers.fence {
+                return Err(unknown());
+            }
+        }
+        // Replay again after observing the completed barrier. A last PUT from
+        // the original term can commit between the first read and recovery.
+        if let Some(found) = replay(storage, &binding, budget).await? {
+            return Ok(terminal(found));
+        }
+        return Ok(response::encode_error(
+            Some(request.request_id),
+            http::operation_error(
+                ErrorCode::NotFound,
+                "mutation was fenced before publication",
+            ),
+        ));
+    }
+    if bound.is_some_and(|schema| binding.admitted_schema() != Some(schema)) {
+        return Err(unknown());
+    }
     if let Operation::Create(payload) = &request.operation {
         return create(peers, storage, &request, bytes, &binding, budget, payload).await;
     }
@@ -816,8 +780,10 @@ async fn mutate(
     let operation = &request.operation;
     for attempt in 1..=CAS_ATTEMPTS {
         let base = storage.load_table_head(id).await.map_err(table_error)?;
-        if let Some(result) = lookup(storage, &base, &binding, budget).await? {
-            return finish_mutation(peers, storage, operation, id, result).await;
+        if attempt > 1 || base.state() != TableHeadState::Live || base.fence() != peers.fence {
+            if let Some(found) = replay(storage, &binding, budget).await? {
+                return Ok(terminal(found));
+            }
         }
         if base.state() != TableHeadState::Live {
             return Err(not_found());
@@ -825,29 +791,34 @@ async fn mutate(
         if base.fence() != peers.fence {
             return Err(unknown());
         }
-        let bound = bound.ok_or_else(not_found)?;
+        peers.current().await?;
         let commit = nabedra_rt::ids::uuid_v4();
         let outcome = publish_attempt(
-            peers, storage, &request, bytes, lease, &binding, base, bound, commit, budget,
+            peers, storage, &request, bytes, lease, &binding, base, commit, budget,
         )
         .await?;
         match outcome {
             PublicationOutcome::IdentityConflict => return Err(identity_conflict()),
             PublicationOutcome::Unknown => {
-                let fresh = storage.load_table_head(id).await.map_err(|_| unknown())?;
                 let deadline = nabedra_rt::time::now() + Duration::from_secs(5);
                 let budget =
                     HistoryBudget::new(4096, 64 * 1024 * 1024, deadline).map_err(|_| unknown())?;
-                if let Some(result) = lookup(storage, &fresh, &binding, budget).await? {
-                    return finish_mutation(peers, storage, operation, id, result).await;
-                }
-                return Err(unknown());
+                return replay(storage, &binding, budget)
+                    .await?
+                    .map(terminal)
+                    .ok_or_else(unknown);
             }
             PublicationOutcome::NeedsRecompute => {
                 nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
             }
             PublicationOutcome::Terminal(result) => {
-                return finish_mutation(peers, storage, operation, id, result).await;
+                if result.response_status == 200 && matches!(operation, Operation::Drop(_)) {
+                    return replay(storage, &binding, budget)
+                        .await?
+                        .map(terminal)
+                        .ok_or_else(unknown);
+                }
+                return Ok(terminal(result));
             }
         }
     }
@@ -863,14 +834,21 @@ async fn publish_attempt(
     lease: &mut PayloadLease,
     binding: &TableRequestBinding,
     base: LoadedTableHead,
-    bound: &TableDescriptor,
     commit: Uuid,
     budget: HistoryBudget,
 ) -> Result<PublicationOutcome> {
     let op = &request.operation;
     let calculated: Result<(TableSnapshot, ExecuteResult)> = async {
         let snapshot = base.snapshot();
-        engine::check_column_bindings(bound, &snapshot.descriptor, op)?;
+        binding
+            .check_columns(op, &snapshot.descriptor)
+            .map_err(|err| match err {
+                StorageError::Conflict => http::operation_error(
+                    ErrorCode::Conflict,
+                    "operation schema changed after admission",
+                ),
+                _ => storage_error(err),
+            })?;
         match op {
             Operation::Drop(_) => Ok((snapshot.clone(), ExecuteResult::Null)),
             Operation::AddColumn(_) | Operation::DropColumn(_) => {

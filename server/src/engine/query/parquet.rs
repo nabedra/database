@@ -1,6 +1,9 @@
 //! Point lookups and queries over fully validated partition batches.
 use crate::{
-    engine::partition_cache::{PartitionBorrow, PartitionBuilder},
+    engine::{
+        aggregate::{self, Groups},
+        partition_cache::{PartitionBorrow, PartitionBuilder},
+    },
     protocol::{
         ColumnType, ComparisonOp, Key, LogicalPredicate, NullPredicate, Predicate, ProtocolError,
         Query, Row, Scalar, TableDescriptor,
@@ -12,7 +15,12 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
 };
 use bytes::Bytes;
-use std::{borrow::Borrow, cmp::Ordering, sync::Arc};
+use std::{
+    borrow::Borrow,
+    cmp::Ordering,
+    collections::{BTreeSet, BinaryHeap},
+    sync::Arc,
+};
 
 /// Visit every batch of a bounded download whose length has been checked.
 /// On validation failure, callers use the row decoder to preserve error
@@ -61,6 +69,7 @@ fn scan(
     (source_rows == expected_rows).then_some((source_rows, payload))
 }
 
+#[cfg(test)]
 pub(in crate::engine) fn try_count(
     table: &TableDescriptor,
     file: &PartitionFile,
@@ -77,6 +86,123 @@ pub(in crate::engine) fn try_count(
         };
     })?;
     Some((source_rows, payload, matched_rows as u64))
+}
+
+fn predicate_columns<'a>(predicate: &'a Predicate, names: &mut BTreeSet<&'a str>) {
+    match predicate {
+        Predicate::Comparison(p) => {
+            names.insert(&p.column);
+        }
+        Predicate::Null(p) => {
+            names.insert(p.column());
+        }
+        Predicate::Logical(LogicalPredicate::And { args } | LogicalPredicate::Or { args }) => {
+            for arg in args {
+                predicate_columns(arg, names);
+            }
+        }
+        Predicate::Logical(LogicalPredicate::Not { arg }) => predicate_columns(arg, names),
+    }
+}
+
+pub(in crate::engine) fn count_projected(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    bytes: Bytes,
+    query: &Query,
+) -> Result<(usize, usize, u64), ProtocolError> {
+    let mut names = BTreeSet::new();
+    if let Some(filter) = &query.filter {
+        predicate_columns(filter, &mut names);
+    }
+    let columns = table
+        .schema
+        .keys()
+        .enumerate()
+        .filter_map(|(index, name)| names.contains(name.as_str()).then_some(index));
+    let mut count = 0u64;
+    let (source, payload) =
+        snapshot::scan_partition_batches(table, bytes, file, columns, |batch| {
+            count += matching_indices(query, batch).count() as u64;
+            Ok(())
+        })?;
+    Ok((source, payload, count))
+}
+
+pub(in crate::engine) fn collect_projected(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    bytes: Bytes,
+    query: &Query,
+    output_limit: u64,
+) -> Result<(usize, usize, Vec<Row>), ProtocolError> {
+    let retained = super::retained_collect_table(table, query);
+    let mut names: BTreeSet<&str> = retained.schema.keys().map(String::as_str).collect();
+    if let Some(filter) = &query.filter {
+        predicate_columns(filter, &mut names);
+    }
+    let mut kept = Vec::new();
+    let mut columns = Vec::new();
+    for (index, entry) in table
+        .schema
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| names.contains(name.as_str()))
+    {
+        if retained.schema.contains_key(entry.0) {
+            kept.push((columns.len(), entry));
+        }
+        columns.push(index);
+    }
+    let limit = super::collect_candidate_limit(query);
+    let mut candidates: BinaryHeap<(super::OrderedRow<'_>, usize)> = BinaryHeap::new();
+    let mut payload_bytes = 0usize;
+    let (source, payload) =
+        snapshot::scan_partition_batches(table, bytes, file, columns, |batch| {
+            if limit == 0 {
+                return Ok(());
+            }
+            for index in matching_indices(query, batch) {
+                let candidate = BatchRow { batch, index };
+                let payload = candidate.payload(kept.iter().copied());
+                crate::scheduling::with_task_limit(output_limit, || {
+                    snapshot::check_memory_shape(
+                        &retained,
+                        candidates.len() + 1,
+                        payload_bytes + payload,
+                        0,
+                    )
+                })?;
+                let row = super::OrderedRow {
+                    row: candidate.materialize(kept.iter().copied())?,
+                    table,
+                    query,
+                };
+                if candidates.len() < limit {
+                    candidates.push((row, payload));
+                    payload_bytes += payload;
+                } else if let Some(mut worst) = candidates.peek_mut()
+                    && row < worst.0
+                {
+                    payload_bytes = payload_bytes + payload - worst.1;
+                    *worst = (row, payload);
+                }
+            }
+            Ok(())
+        })?;
+    let candidates = candidates
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(row, _)| row.row)
+        .collect();
+    Ok((source, payload, candidates))
+}
+
+fn matching_indices<'a>(
+    query: &'a Query,
+    batch: &'a RecordBatch,
+) -> impl Iterator<Item = usize> + 'a {
+    (0..batch.num_rows()).filter(|&i| query.filter.as_ref().is_none_or(|p| matches(p, batch, i)))
 }
 
 pub(in crate::engine) fn try_get(
@@ -155,24 +281,68 @@ pub(in crate::engine) fn cached_collect(
     collector.finish(table)
 }
 
-pub(in crate::engine) fn try_load(
+pub(in crate::engine) fn fold_partition(
     table: &TableDescriptor,
     file: &PartitionFile,
     bytes: Bytes,
+    query: &Query,
+    memory_limit: u64,
     builder: &mut Option<PartitionBuilder>,
-) -> Option<(usize, Vec<Row>)> {
-    let mut rows = Some(Vec::new());
-    let (_, payload) = scan(table, file, bytes, builder, |batch| {
-        if let Some(loaded) = &mut rows
-            && append_rows(table, &batch, loaded).is_none()
-        {
-            rows = None;
+) -> Result<(usize, usize, Groups), ProtocolError> {
+    if builder.is_some() {
+        let mut groups = Groups::default();
+        let mut group_result = Ok(());
+        if let Some((source, payload)) = scan(table, file, bytes.clone(), builder, |batch| {
+            if group_result.is_ok() {
+                group_result = aggregate::fold_arrow_into(
+                    &mut groups,
+                    table,
+                    query,
+                    matching_indices(query, &batch).map(|row| (&batch, row)),
+                    memory_limit,
+                );
+            }
+        }) {
+            group_result?;
+            return Ok((source, payload, groups));
         }
-    })?;
-    Some((payload, rows?))
+        *builder = None;
+    }
+    let mut names: BTreeSet<&str> = query
+        .group_by
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .chain(
+            query
+                .aggregates
+                .iter()
+                .flatten()
+                .filter_map(|spec| spec.column.as_deref()),
+        )
+        .collect();
+    if let Some(filter) = &query.filter {
+        predicate_columns(filter, &mut names);
+    }
+    let columns = table
+        .schema
+        .keys()
+        .enumerate()
+        .filter_map(|(index, name)| names.contains(name.as_str()).then_some(index));
+    let mut groups = Groups::default();
+    let (source, payload) =
+        snapshot::scan_partition_batches(table, bytes, file, columns, |batch| {
+            aggregate::fold_arrow_into(
+                &mut groups,
+                table,
+                query,
+                matching_indices(query, batch).map(|row| (batch, row)),
+                memory_limit,
+            )
+        })?;
+    Ok((source, payload, groups))
 }
 
-/// The aggregate fold cannot outlive this borrow of the resident entry.
 pub(in crate::engine) fn cached_matches<'a>(
     cached: &'a PartitionBorrow,
     query: &'a Query,
@@ -182,18 +352,6 @@ pub(in crate::engine) fn cached_matches<'a>(
             .filter(move |&i| query.filter.as_ref().is_none_or(|p| matches(p, batch, i)))
             .map(move |i| (batch, i))
     })
-}
-
-fn append_rows(table: &TableDescriptor, batch: &RecordBatch, rows: &mut Vec<Row>) -> Option<()> {
-    rows.try_reserve(batch.num_rows()).ok()?;
-    for index in 0..batch.num_rows() {
-        rows.push(
-            BatchRow { batch, index }
-                .materialize(table.schema.iter().enumerate())
-                .ok()?,
-        );
-    }
-    Some(())
 }
 
 struct Collector<'a, B> {
@@ -294,13 +452,34 @@ fn row_order<B: Borrow<RecordBatch>>(
     }
 }
 
-struct BatchRow<B> {
-    batch: B,
-    index: usize,
+pub(in crate::engine) struct BatchRow<B> {
+    pub batch: B,
+    pub index: usize,
 }
 
 impl<B: Borrow<RecordBatch>> BatchRow<B> {
-    fn materialize<'a>(
+    pub(in crate::engine) fn payload<'a>(
+        &self,
+        columns: impl Iterator<Item = (usize, (&'a String, &'a ColumnType))>,
+    ) -> usize {
+        8 + columns
+            .map(|(i, (name, ty))| {
+                let column = self.batch.borrow().column(i);
+                let value = if column.is_null(self.index) {
+                    0
+                } else {
+                    match ty {
+                        ColumnType::Utf8 => array::<StringArray>(column).value(self.index).len(),
+                        ColumnType::Bool => 1,
+                        ColumnType::Int64 | ColumnType::Float64 => 8,
+                    }
+                };
+                8 + name.len() + value
+            })
+            .sum::<usize>()
+    }
+
+    pub(in crate::engine) fn materialize<'a>(
         &self,
         columns: impl Iterator<Item = (usize, (&'a String, &'a ColumnType))>,
     ) -> Result<Row, ProtocolError> {

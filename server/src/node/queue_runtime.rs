@@ -12,7 +12,10 @@ use crate::{
     request_queue::{
         QueueLimits, QueueSnapshot, Receipt, RequestKey, RequestQueue, RequestRecord, RequestState,
     },
-    storage::{CatalogFence, LoadedTableNamespace, ObjectStore, ReaderPin, RuntimeStore, Storage, StorageError, TableHeadState},
+    storage::{
+        CatalogFence, LoadedTableNamespace, ObjectStore, ReaderPin, RuntimeStore, Storage,
+        StorageError, TableHeadState,
+    },
 };
 use axum::{
     body::Body,
@@ -26,7 +29,6 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use uuid::Uuid;
-
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,7 +273,9 @@ impl Reply {
                 receipt: Receipt,
             }
             let wire: WireReceipt = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-            Ok(Self::Receipt { receipt: wire.receipt })
+            Ok(Self::Receipt {
+                receipt: wire.receipt,
+            })
         } else {
             serde_json::from_slice(bytes).map_err(|_| invalid())
         }
@@ -453,7 +457,8 @@ impl QueueRuntime {
             JoinReset::Stream => &mut floor.stream,
         };
         if JoinBase::of(root) != base
-            || slot.is_some_and(|seen| seen.cluster != base.cluster || seen.revision >= base.revision)
+            || slot
+                .is_some_and(|seen| seen.cluster != base.cluster || seen.revision >= base.revision)
         {
             return Err(unavailable());
         }
@@ -651,23 +656,46 @@ impl QueueRuntime {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum RequestCapture {
+pub(crate) enum QueueCapture {
     NoSnapshot,
-    Reader { table: Uuid, pin: Uuid },
-    Mutation { schema: crate::protocol::TableDescriptor },
+    Reader {
+        table: Uuid,
+        pin: Uuid,
+        index: crate::storage::RangeIndexHead,
+    },
+    Mutation {
+        schema: crate::protocol::TableDescriptor,
+    },
 }
 
-pub(crate) fn request_capture(record: &RequestRecord) -> Result<Option<RequestCapture>> {
-    record.pinned_catalog.as_deref()
+pub(crate) fn queue_capture(record: &RequestRecord) -> Result<Option<QueueCapture>> {
+    record
+        .pinned_catalog
+        .as_deref()
         .map(|bytes| serde_json::from_slice(bytes).map_err(|_| invalid()))
         .transpose()
+}
+
+/// The partition dispatcher needs only the replicated pin identity. Receipt
+/// authorization also decodes the captured index from the same queue record.
+pub(super) enum RequestCapture {
+    Reader { table: Uuid, pin: Uuid },
+}
+
+pub(super) fn request_capture(record: &RequestRecord) -> Result<Option<RequestCapture>> {
+    Ok(match queue_capture(record)? {
+        Some(QueueCapture::Reader { table, pin, .. }) => {
+            Some(RequestCapture::Reader { table, pin })
+        }
+        _ => None,
+    })
 }
 
 pub(super) fn request_mutation_schema(
     record: &RequestRecord,
 ) -> Result<Option<crate::protocol::TableDescriptor>> {
-    Ok(match request_capture(record)? {
-        Some(RequestCapture::Mutation { schema }) => Some(schema),
+    Ok(match queue_capture(record)? {
+        Some(QueueCapture::Mutation { schema }) => Some(schema),
         _ => None,
     })
 }
@@ -676,16 +704,20 @@ pub(super) async fn request_reader_pin(
     record: &RequestRecord,
     storage: &Storage<RuntimeStore>,
 ) -> Result<Option<ReaderPin>> {
-    let Some(RequestCapture::Reader { table, pin }) = request_capture(record)? else {
+    let Some(QueueCapture::Reader { table, pin, index }) = queue_capture(record)? else {
         return Ok(None);
     };
     let operation = crate::protocol::parse_request(&record.body)?.operation;
     if reader_table(&operation) != Some(table) {
         return Err(invalid());
     }
-    let active = storage.load_reader_pin(table, pin).await.map_err(|_| unavailable())?;
+    let active = storage
+        .load_reader_pin(table, pin)
+        .await
+        .map_err(|_| unavailable())?;
     if active.fence().run_id != record.run_id
         || active.fence().scheduler_term > record.scheduler_term
+        || active.snapshot().index != index
     {
         return Err(unavailable());
     }
@@ -695,8 +727,9 @@ pub(super) async fn request_reader_pin(
 pub(crate) fn reader_table(operation: &crate::protocol::Operation) -> Option<Uuid> {
     use crate::protocol::Operation;
     match operation {
-        Operation::Get(_) | Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_) =>
-            crate::engine::operation_table_id(operation),
+        Operation::Get(_) | Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_) => {
+            crate::engine::operation_table_id(operation)
+        }
         _ => None,
     }
 }
@@ -705,47 +738,165 @@ pub(crate) async fn capture_request<B: ObjectStore>(
     storage: &Storage<B>,
     fence: CatalogFence,
     bytes: &[u8],
-) -> Result<RequestCapture> {
+) -> Result<QueueCapture> {
     let request = crate::protocol::parse_request(bytes)?;
+    let conflict = || http::failure(crate::protocol::ErrorCode::Conflict);
+    // A durable mutation identity remains reserved even after all queue
+    // copies expire. This check also rejects a read reusing that identity.
+    let previous = match storage.load_table_request(request.request_id).await {
+        Ok(binding) if !binding.matches_body(bytes) => return Err(conflict()),
+        Ok(binding) => Some(binding),
+        Err(StorageError::NotFound) => None,
+        Err(_) => return Err(unavailable()),
+    };
     if request.operation.is_mutation() {
-        // Resolve an earlier decision before inspecting a possibly retired head.
-        if crate::cluster::olap::decision(storage, request.request_id, Some(bytes)).await?.is_some() {
-            return Ok(RequestCapture::NoSnapshot);
-        }
-        if matches!(request.operation, crate::protocol::Operation::Create(_)) {
-            storage.bind_table_request(request.request_id, nabedra_rt::ids::uuid_v4(), bytes)
-                .await.map_err(|error| {
-                    if error == StorageError::Conflict { http::failure(crate::protocol::ErrorCode::Conflict) }
-                    else { unavailable() }
-                })?;
+        let map_binding = |error| {
+            if error == StorageError::Conflict {
+                conflict()
+            } else {
+                unavailable()
+            }
+        };
+        let binding = if let Some(binding) = previous {
+            if crate::cluster::olap::replay(storage, &binding)
+                .await?
+                .is_some()
+            {
+                return Ok(QueueCapture::NoSnapshot);
+            }
+            binding
+        } else if matches!(request.operation, crate::protocol::Operation::Create(_)) {
+            storage
+                .bind_table_request(
+                    request.request_id,
+                    nabedra_rt::ids::uuid_v4(),
+                    bytes,
+                    fence,
+                    None,
+                )
+                .await
+                .map_err(map_binding)?
         } else if let Some(table) = crate::engine::operation_table_id(&request.operation) {
             let head = match storage.load_table_head(table).await {
                 Ok(head) => head,
-                Err(StorageError::NotFound) => return Ok(RequestCapture::NoSnapshot),
+                Err(StorageError::NotFound) => {
+                    return Err(http::failure(crate::protocol::ErrorCode::NotFound));
+                }
                 Err(_) => return Err(unavailable()),
             };
-            storage.bind_table_request(request.request_id, table, bytes).await.map_err(|error| {
-                if error == StorageError::Conflict { http::failure(crate::protocol::ErrorCode::Conflict) }
-                else { unavailable() }
-            })?;
-            if head.state() == TableHeadState::Live && head.fence() == fence {
-                return Ok(RequestCapture::Mutation { schema: head.snapshot().descriptor.clone() });
+            if head.state() != TableHeadState::Live {
+                return Err(http::failure(crate::protocol::ErrorCode::NotFound));
             }
+            if head.fence() != fence {
+                return Err(unavailable());
+            }
+            storage
+                .bind_table_request(request.request_id, table, bytes, fence, Some(&head))
+                .await
+                .map_err(map_binding)?
+        } else {
+            return Err(invalid());
+        };
+        let admitted = binding.admitted_fence().ok_or_else(unavailable)?;
+        if admitted != fence {
+            let current = storage
+                .load_table_namespace()
+                .await
+                .map_err(|_| unavailable())?;
+            if current.is_frozen()
+                || current.fence() != fence
+                || (admitted.run_id == fence.run_id
+                    && admitted.scheduler_term > fence.scheduler_term)
+            {
+                return Err(unavailable());
+            }
+            // Recheck after the completed barrier. A last PUT from the
+            // original term can win before the generation is fenced.
+            if crate::cluster::olap::replay(storage, &binding)
+                .await?
+                .is_some()
+            {
+                return Ok(QueueCapture::NoSnapshot);
+            }
+            return Err(http::operation_error(
+                crate::protocol::ErrorCode::NotFound,
+                "mutation was fenced before publication",
+            ));
+        }
+        if let Some(schema) = binding.admitted_schema() {
+            return Ok(QueueCapture::Mutation {
+                schema: schema.clone(),
+            });
         }
     } else if let Some(table) = reader_table(&request.operation) {
         let pin = nabedra_rt::ids::uuid_v4();
-        storage.pin_table_reader(table, fence, pin).await.map_err(|error| match error {
-            StorageError::NotFound => http::failure(crate::protocol::ErrorCode::NotFound),
-            StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
-            _ => unavailable(),
-        })?;
-        return Ok(RequestCapture::Reader { table, pin });
+        let active =
+            storage
+                .pin_table_reader(table, fence, pin)
+                .await
+                .map_err(|error| match error {
+                    StorageError::NotFound => http::failure(crate::protocol::ErrorCode::NotFound),
+                    StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
+                    _ => unavailable(),
+                })?;
+        return Ok(QueueCapture::Reader {
+            table,
+            pin,
+            index: active.snapshot().index.clone(),
+        });
     }
-    Ok(RequestCapture::NoSnapshot)
+    Ok(QueueCapture::NoSnapshot)
 }
 
-pub(crate) async fn release_capture<B: ObjectStore>(storage: &Storage<B>, capture: Option<RequestCapture>) {
-    if let Some(RequestCapture::Reader { table, pin }) = capture
+async fn authorize_retained_read(
+    storage: &Storage<RuntimeStore>,
+    record: &RequestRecord,
+) -> Result<()> {
+    use crate::storage::{KeyRange, ObjectAccessError, ObjectKey};
+    let operation = crate::protocol::parse_request(&record.body)?.operation;
+    if operation.is_mutation() {
+        return Ok(());
+    }
+    let authorize = |key| async move {
+        storage
+            .authorize_object(&key)
+            .await
+            .map_err(|error| match error {
+                ObjectAccessError::Denied => {
+                    http::failure(crate::protocol::ErrorCode::Unauthorized)
+                }
+                ObjectAccessError::Storage(_) => unavailable(),
+            })
+    };
+    if let Some(table) = crate::engine::operation_table_id(&operation) {
+        authorize(ObjectKey::table_head(table)).await?;
+    }
+    if let Some(QueueCapture::Reader { table, index, .. }) = queue_capture(record)? {
+        let root_key = ObjectKey::range_index_page(table, index.root.as_bytes());
+        authorize(root_key).await?;
+        let root = storage
+            .open_range_index(table, &index, index.key_type)
+            .await
+            .map_err(|_| unavailable())?;
+        let range = KeyRange {
+            lower: None,
+            upper: None,
+        };
+        let mut shards = root.cursor(&range).map_err(|_| unavailable())?;
+        while let Some(shard) = shards.next().await.map_err(|_| unavailable())? {
+            let key = ObjectKey::parse_partition(&shard.shard.file.object, table)
+                .map_err(|_| unavailable())?;
+            authorize(key).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn release_capture<B: ObjectStore>(
+    storage: &Storage<B>,
+    capture: Option<QueueCapture>,
+) {
+    if let Some(QueueCapture::Reader { table, pin, .. }) = capture
         && let Err(error) = storage.release_reader_pin(table, pin).await
     {
         eprintln!("nabedra-db: OLAP reader pin release for {table} will need recovery ({error})");
@@ -1124,13 +1275,18 @@ impl Worker {
         let loaded = if root.template.mode.is_fixed() {
             storage.load_table_namespace().await
         } else {
-            storage.initialize_table_namespace(fence, Some(root.cluster_id)).await
-        }.map_err(|_| unavailable())?;
+            storage
+                .initialize_table_namespace(fence, Some(root.cluster_id))
+                .await
+        }
+        .map_err(|_| unavailable())?;
         if loaded.owner_cluster() != Some(root.cluster_id) {
             return Err(http::failure(crate::protocol::ErrorCode::Unauthorized));
         }
         if loaded.fence() != fence {
-            if root.template.mode.is_fixed() || loaded.fence().scheduler_term >= fence.scheduler_term {
+            if root.template.mode.is_fixed()
+                || loaded.fence().scheduler_term >= fence.scheduler_term
+            {
                 return Err(unavailable());
             }
             let transition = if loaded.fence().run_id == fence.run_id {
@@ -1140,12 +1296,17 @@ impl Worker {
             } else {
                 return Err(unavailable());
             };
-            storage.freeze_table_namespace(loaded.fence(), fence, transition)
-                .await.map_err(|_| unavailable())?;
+            storage
+                .freeze_table_namespace(loaded.fence(), fence, transition)
+                .await
+                .map_err(|_| unavailable())?;
         } else if !loaded.is_frozen() {
             return Ok(loaded);
         }
-        storage.recover_table_namespace(fence).await.map_err(|_| unavailable())
+        storage
+            .recover_table_namespace(fence)
+            .await
+            .map_err(|_| unavailable())
     }
     pub(super) async fn initialize_queue(&self) -> Result<()> {
         if self.try_initialize_queue().await? {
@@ -1180,7 +1341,9 @@ impl Worker {
             .await
             .map_err(|_| unavailable())?;
         let fence = loaded.fence();
-        if loaded.is_frozen() || loaded.owner_cluster() != Some(root.cluster_id) { return Err(unavailable()); }
+        if loaded.is_frozen() || loaded.owner_cluster() != Some(root.cluster_id) {
+            return Err(unavailable());
+        }
         if fence.scheduler_term != root.scheduler.scheduler_term {
             return Err(unavailable());
         }
@@ -1434,7 +1597,9 @@ impl Worker {
             .await
             .map_err(|_| unavailable())?;
         let fence = catalog.fence();
-        if catalog.is_frozen() || catalog.owner_cluster() != Some(root.cluster_id) { return Err(unavailable()); }
+        if catalog.is_frozen() || catalog.owner_cluster() != Some(root.cluster_id) {
+            return Err(unavailable());
+        }
         if fence.scheduler_term != root.scheduler.scheduler_term {
             return Err(unavailable());
         }
@@ -1948,7 +2113,10 @@ impl Worker {
                         .load_table_namespace()
                         .await
                         .map_err(|_| unavailable())?;
-                    if catalog.is_frozen() || catalog.owner_cluster() != Some(root.cluster_id) || catalog.fence() != fence {
+                    if catalog.is_frozen()
+                        || catalog.owner_cluster() != Some(root.cluster_id)
+                        || catalog.fence() != fence
+                    {
                         return Err(unavailable());
                     }
                     self.queue.observe_fence(fence);
@@ -1985,6 +2153,14 @@ impl Worker {
                     let authorized = async {
                         let grant = self.queue_data_for_record(&record).await?;
                         self.owned_namespace(root, &grant).await?;
+                        let operation = crate::protocol::parse_request(&record.body)?.operation;
+                        if reader_table(&operation).is_some()
+                            && request_reader_pin(&record, &grant.storage())
+                                .await?
+                                .is_none()
+                        {
+                            return Err(unavailable());
+                        }
                         Ok::<(), crate::protocol::ProtocolError>(())
                     }
                     .await;
@@ -2046,26 +2222,60 @@ impl Worker {
                 } else {
                     None
                 };
-                // Customer I/O cannot hold the global admission/join seal.
-                let _serial = self.queue.lock_changes().await;
-                self.refresh_queue(root).await?;
                 let fresh_context = context.clone();
                 let parsed = crate::protocol::parse_request(&body)?;
-                let key = RequestKey::new(parsed.request_id, context.as_ref()).map_err(|_| invalid())?;
-                let data = fresh_grant.as_ref().map(|grant| grant.storage())
+                let key =
+                    RequestKey::new(parsed.request_id, context.as_ref()).map_err(|_| invalid())?;
+                let data = fresh_grant
+                    .as_ref()
+                    .map(|grant| grant.storage())
                     .unwrap_or_else(|| self.storage.clone());
                 let fence = self.queue.fence()?;
+                let ready = data
+                    .load_table_namespace()
+                    .await
+                    .map_err(|_| unavailable())?;
+                if ready.is_frozen()
+                    || ready.owner_cluster() != Some(root.cluster_id)
+                    || ready.fence() != fence
+                    || fence.scheduler_term != root.scheduler.scheduler_term
+                {
+                    return Err(unavailable());
+                }
                 let existed = self.queue.record(key.clone()).ok();
-                let capture = if existed.is_none() {
+                let mut capture = if existed.is_none() {
                     Some(capture_request(&data, fence, &body).await?)
                 } else {
                     None
                 };
-                let metadata = capture.as_ref().map(serde_json::to_vec).transpose().map_err(|_| invalid())?;
+                // Capture may wait on customer storage. Enter the global seal
+                // only to verify authority and install the prepared record.
+                let _serial = self.queue.lock_changes().await;
+                if let Err(error) = self.refresh_queue(root).await {
+                    release_capture(&data, capture).await;
+                    return Err(error);
+                }
+                if self.queue.fence()? != fence {
+                    release_capture(&data, capture).await;
+                    return Err(unavailable());
+                }
+                if self.queue.record(key.clone()).is_ok() {
+                    release_capture(&data, capture.take()).await;
+                } else if capture.is_none() {
+                    // A read receipt expired between capture and install. A
+                    // fresh submission will allocate a new snapshot lifetime.
+                    return Err(unavailable());
+                }
+                let metadata = capture
+                    .as_ref()
+                    .map(serde_json::to_vec)
+                    .transpose()
+                    .map_err(|_| invalid())?;
                 let proposal = (|| {
                     let mut queue = self.queue.queue.lock().unwrap();
                     let q = queue.as_mut().ok_or_else(unavailable)?;
-                    let mut record = q.propose_with_context(body, context, now_ms())
+                    let mut record = q
+                        .propose_with_context(body, context, now_ms())
                         .map_err(|e| e.protocol())?;
                     if let Some(metadata) = metadata {
                         // This successor is still unaccepted and exists only
@@ -2178,6 +2388,12 @@ impl Worker {
                 if loaded.is_frozen() {
                     return Err(unavailable());
                 }
+                let current = self.queue.fence()?;
+                if current.scheduler_term != root.scheduler.scheduler_term
+                    || !self.owns_queue_scheduler(root)
+                {
+                    return Err(unavailable());
+                }
                 let result = {
                     let q = self.queue.queue.lock().unwrap();
                     let q = q.as_ref().ok_or_else(unavailable)?;
@@ -2206,9 +2422,10 @@ impl Worker {
                     )
                 }) {
                     let observed = self.queue.record(key.clone())?;
-                    if let Some(decision) = crate::cluster::olap::decision(
-                        &storage, request_id, Some(&observed.body),
-                    ).await? {
+                    if let Some(decision) =
+                        crate::cluster::olap::decision(&storage, request_id, Some(&observed.body))
+                            .await?
+                    {
                         let receipt = decision_receipt(run_id, request_id, &decision)?;
                         let finished = {
                             let mut lock = self.queue.queue.lock().unwrap();
@@ -2225,7 +2442,18 @@ impl Worker {
                     }
                 }
                 match result {
-                    Ok(receipt) => Ok(Reply::Receipt { receipt }),
+                    Ok(receipt) => {
+                        if fresh_grant.is_some() && receipt.state == RequestState::Succeeded {
+                            let record = self.queue.record(key.clone())?;
+                            nabedra_rt::time::timeout(
+                                Duration::from_secs(30),
+                                authorize_retained_read(&storage, &record),
+                            )
+                            .await
+                            .map_err(|_| unavailable())??;
+                        }
+                        Ok(Reply::Receipt { receipt })
+                    }
                     Err(error)
                         if matches!(
                             error,
@@ -2246,12 +2474,20 @@ impl Worker {
                                 }
                             }
                         }
-                        let observed = self.queue.record(key.clone()).ok();
-                        let body = observed.as_ref()
-                            .filter(|record| !record.body.is_empty()).map(|r| r.body.as_slice());
-                        if let Some(d) = crate::cluster::olap::decision(&storage, request_id, body).await? {
+                        let observed = (run_id == current.run_id)
+                            .then(|| self.queue.record(key.clone()).ok())
+                            .flatten();
+                        let body = observed
+                            .as_ref()
+                            .filter(|record| !record.body.is_empty())
+                            .map(|r| r.body.as_slice());
+                        if let Some(d) =
+                            crate::cluster::olap::decision(&storage, request_id, body).await?
+                        {
                             if run_id == self.queue.fence()?.run_id
-                                && observed.as_ref().is_some_and(|r| http::digest(d.request_body.as_bytes()) != r.digest)
+                                && observed.as_ref().is_some_and(|r| {
+                                    http::digest(d.request_body.as_bytes()) != r.digest
+                                })
                             {
                                 return Err(http::failure(crate::protocol::ErrorCode::Conflict));
                             }
@@ -2333,10 +2569,81 @@ impl Worker {
         })
     }
 
+    async fn scoped_maintenance(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let mut scope = None;
+        let mut after = None;
+        while !*stop.borrow() {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = nabedra_rt::time::sleep(Duration::from_secs(2)) => {}
+            }
+            let Ok(root) = self.root().await else {
+                continue;
+            };
+            if !self.owns_queue_scheduler(&root) {
+                continue;
+            }
+            let context = {
+                let queue = self.queue.queue.lock().unwrap();
+                queue.as_ref().and_then(|q| {
+                    q.records()
+                        .filter_map(|record| {
+                            let context = record.context.as_ref()?;
+                            let identity = context.storage_key().ok()?;
+                            if context.validate(now_ms() / 1000).is_err()
+                                || scope.as_ref().is_some_and(|last| {
+                                    &identity < last || (&identity == last && after.is_none())
+                                })
+                            {
+                                return None;
+                            }
+                            Some((identity, context))
+                        })
+                        .min_by(|(a, _), (b, _)| a.cmp(b))
+                        .map(|(key, context)| (key, context.clone()))
+                })
+            };
+            let Some((key, context)) = context else {
+                scope = None;
+                after = None;
+                continue;
+            };
+            if scope.as_ref() != Some(&key) {
+                after = None;
+            }
+            scope = Some(key);
+            let page = async {
+                let Ok(grant) = self.open_database(context).await else {
+                    return None;
+                };
+                let Ok(namespace) = self.owned_namespace(&root, &grant).await else {
+                    return None;
+                };
+                crate::cluster::olap::sweep_page(
+                    &grant.storage(),
+                    Some(root.cluster_id),
+                    namespace.fence(),
+                    after,
+                    false,
+                )
+                .await
+                .ok()
+                .flatten()
+            };
+            after = nabedra_rt::time::timeout(Duration::from_secs(10), page)
+                .await
+                .ok()
+                .flatten();
+        }
+    }
+
     pub(super) async fn queue_pump(
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
+        let sweeper = (!self.ready.prepared.input.value.template.mode.is_fixed())
+            .then(|| nabedra_rt::task::spawn(self.clone().scoped_maintenance(stop.clone())));
+        let stream_reaper = super::stream::start_pin_reaper(&self, stop.clone());
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             if *stop.borrow() {
@@ -2465,6 +2772,10 @@ impl Worker {
             tokio::select! {_=stop.changed()=>{},_=self.queue.changed.notified()=>{},_=tasks.join_next(),if !tasks.is_empty()=>{},_=nabedra_rt::time::sleep(Duration::from_millis(100))=>{}}
         }
         while tasks.join_next().await.is_some() {}
+        let _ = stream_reaper.await;
+        if let Some(sweeper) = sweeper {
+            let _ = sweeper.await;
+        }
         Ok(())
     }
     pub(super) async fn run_queued(
@@ -2500,7 +2811,7 @@ impl Worker {
         // An inaccessible target must not block unrelated database admission.
         let grant = self.queue_data_for_record(&record).await?;
         let storage = grant.storage();
-        let namespace = self.owned_namespace(&root, &grant).await?;
+        self.owned_namespace(&root, &grant).await?;
         // A join seal must cover the first recoverable read snapshot as well as
         // new identities. No compute permit exists while this handshake waits.
         let starting = self.queue.lock_changes().await;
@@ -2520,12 +2831,15 @@ impl Worker {
             record.state,
             RequestState::Queued | RequestState::Reconciling
         ) {
-            let pin = if record.pinned_catalog.is_some() {
-                None
-            } else {
-                let capture = capture_request(&storage, namespace.fence(), &record.body).await?;
-                Some(serde_json::to_vec(&capture).map_err(|_| invalid())?)
-            };
+            if record.pinned_catalog.is_none()
+                && !crate::protocol::parse_request(&record.body)?
+                    .operation
+                    .is_mutation()
+            {
+                // Recovered reads need the original pin. Mutations can
+                // reconcile from the binding without recapturing admission.
+                return Err(unavailable());
+            }
             let started = self
                 .queue
                 .queue
@@ -2533,7 +2847,7 @@ impl Worker {
                 .unwrap()
                 .as_mut()
                 .ok_or_else(unavailable)?
-                .start(id.clone(), pin)
+                .start(id.clone(), None)
                 .map_err(|e| e.protocol())?;
             self.replicate_record(&root, started).await?
         } else {
@@ -2592,9 +2906,13 @@ impl Worker {
             }
             return Err(error);
         }
-        let current = storage.load_table_namespace().await.map_err(|_| unavailable())?;
+        let current = storage
+            .load_table_namespace()
+            .await
+            .map_err(|_| unavailable())?;
         if self.queue.fence()? != attempt_fence
-            || current.is_frozen() || current.fence() != attempt_fence
+            || current.is_frozen()
+            || current.fence() != attempt_fence
         {
             return Err(unavailable());
         }
@@ -2632,10 +2950,17 @@ impl Worker {
             q.finish_for_replication(id.clone(), status, body, now_ms())
                 .map_err(|e| e.protocol())?
         };
-        let capture = request_capture(&finished)?;
+        let capture = queue_capture(&finished)?;
         self.replicate_record(&root, finished).await?;
         // Settlement and all terminal copies succeeded before storage release.
-        release_capture(&storage, capture).await;
+        if let Some(QueueCapture::Reader { table, pin, .. }) = &capture
+            && storage
+                .load_reader_pin(*table, *pin)
+                .await
+                .is_ok_and(|active| active.fence() == attempt_fence)
+        {
+            release_capture(&storage, capture).await;
+        }
         Ok(())
     }
 }
@@ -3248,7 +3573,11 @@ mod join_tests {
             match receipt.state {
                 RequestState::Succeeded => {
                     assert_eq!(
-                        receipt.result.as_ref().and_then(|v| serde_json::from_str::<String>(v.get()).ok()).as_deref(),
+                        receipt
+                            .result
+                            .as_ref()
+                            .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                            .as_deref(),
                         Some(data.as_str())
                     );
                     succeeded += 1;
@@ -3383,7 +3712,11 @@ mod join_tests {
             let receipt = queue.lookup(id(50), key.clone(), 2).unwrap();
             assert_eq!(receipt.state, RequestState::Succeeded);
             assert_eq!(
-                receipt.result.as_ref().and_then(|v| serde_json::from_str::<String>(v.get()).ok()).as_deref(),
+                receipt
+                    .result
+                    .as_ref()
+                    .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                    .as_deref(),
                 Some(data.as_str())
             );
         }

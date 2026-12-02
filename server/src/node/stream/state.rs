@@ -294,7 +294,7 @@ impl Recovery {
 
 pub(in crate::node) struct Registry {
     state: Mutex<State>,
-    pin_gates: Mutex<BTreeMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    pin_gates: Mutex<BTreeMap<Uuid, std::sync::Weak<tokio::sync::RwLock<()>>>>,
     pub(super) recovery: tokio::sync::Mutex<Option<Recovery>>,
     pub speculation: Arc<Semaphore>,
     pub outputs: Arc<Semaphore>,
@@ -336,6 +336,17 @@ impl Drop for Delivery {
         self.0.delivering.store(false, Ordering::Release);
     }
 }
+fn compact_record(record: &Stored, now: u64) -> Arc<Stored> {
+    let mut entry = record.entry.clone();
+    entry.compact(now);
+    Arc::new(Stored {
+        entry,
+        activity: record.activity.clone(),
+        _identity: record._identity.clone(),
+        retained: None,
+    })
+}
+
 impl Activity {
     pub(super) fn delivery(self: &Arc<Self>) -> Result<Delivery, ProtocolError> {
         self.delivering
@@ -544,21 +555,59 @@ impl Registry {
         }
     }
 
-    pub(super) fn pin_gate(&self, pin: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn pin_gate(&self, pin: Uuid) -> Arc<tokio::sync::RwLock<()>> {
         let mut gates = self.pin_gates.lock().unwrap();
         gates.retain(|_, gate| gate.strong_count() > 0);
         if let Some(gate) = gates.get(&pin).and_then(|gate| gate.upgrade()) {
             return gate;
         }
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
         gates.insert(pin, Arc::downgrade(&gate));
         gate
+    }
+
+    pub(super) fn expired_pin(&self, after: Option<&Key>, now: u64) -> Option<Arc<Stored>> {
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .values()
+            .find(|record| {
+                after.is_none_or(|key| record.entry.key > *key)
+                    && !record.entry.active(now)
+                    && record
+                        .entry
+                        .scan
+                        .as_ref()
+                        .and_then(|scan| scan.durable_pin())
+                        .is_some()
+            })
+            .cloned()
+    }
+
+    pub(super) fn forget_expired_pin(&self, pin: Uuid, now: u64) {
+        let mut state = self.state.lock().unwrap();
+        for record in state.entries.values_mut() {
+            if !record.entry.active(now)
+                && record
+                    .entry
+                    .scan
+                    .as_ref()
+                    .and_then(|scan| scan.durable_pin())
+                    .is_some_and(|active| active.pin_id() == pin)
+            {
+                *record = compact_record(record, now);
+            }
+        }
     }
 
     pub(super) fn uses_pin(&self, pin: Uuid, now: u64) -> bool {
         self.state.lock().unwrap().entries.values().any(|record| {
             record.entry.active(now)
-                && record.entry.scan.as_ref().and_then(|scan| scan.durable_pin())
+                && record
+                    .entry
+                    .scan
+                    .as_ref()
+                    .and_then(|scan| scan.durable_pin())
                     .is_some_and(|active| active.pin_id() == pin)
         })
     }
@@ -763,16 +812,18 @@ impl State {
                 record.activity.clear();
                 return false;
             }
-            if !record.entry.active(now) && record.entry.scan.is_some() {
-                let mut entry = record.entry.clone();
-                entry.compact(now);
+            if !record.entry.active(now) {
                 record.activity.clear();
-                *record = Arc::new(Stored {
-                    entry,
-                    activity: record.activity.clone(),
-                    _identity: record._identity.clone(),
-                    retained: None,
-                });
+                // Keep the charged descriptor until the I/O owner has
+                // drained the pin or the bounded receipt lifetime ends.
+                if record
+                    .entry
+                    .scan
+                    .as_ref()
+                    .is_some_and(|scan| scan.durable_pin().is_none())
+                {
+                    *record = compact_record(record, now);
+                }
             }
             true
         });

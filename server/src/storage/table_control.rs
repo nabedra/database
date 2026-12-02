@@ -1,8 +1,8 @@
 //! One conditional publication head per table UUID. Namespace changes use a
 //! separate root, and retirement keeps all replay records outside the data prefix.
 use super::{
-    CatalogFence, Decision, FenceTransition, HistoryBudget, HistoryLookup, ObjectKey, ObjectStore,
-    PublicationOutcome, RangeIndexHead, Storage, StorageError, WriteCondition,
+    CatalogFence, Decision, FenceTransition, HistoryBudget, HistoryLookup, Object, ObjectKey,
+    ObjectStore, PublicationOutcome, RangeIndexHead, Storage, StorageError, WriteCondition,
     decision::{bounded, object},
     decision_index::{PageHash, Reads, hex, page_hash, parse_hex},
 };
@@ -18,11 +18,13 @@ mod namespace;
 mod pins;
 pub use namespace::{
     LoadedTableNamespace, NamespaceBinding, NamespaceBindingPage, TABLE_NAMESPACE_FORMAT,
+    TableCreateReservation,
 };
 pub use pins::{ReaderPin, SweepOutcome};
 
 const CONTROL_FORMAT: u32 = 1;
 const SMALL_CONTROL_BYTES: usize = 4096;
+const MAX_REQUEST_BINDING_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,7 +182,7 @@ impl LoadedTableHead {
     }
 }
 
-/// A caller-supplied request ID permanently selects the admitted table generation.
+/// A request ID permanently selects the exact body, generation, and admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableRequestBinding {
@@ -188,6 +190,22 @@ pub struct TableRequestBinding {
     request_id: Uuid,
     table_id: Uuid,
     body_sha256: String,
+    // Older bindings can resolve committed results but cannot authorize new work.
+    admission: Option<RequestAdmission>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestAdmission {
+    fence: CatalogFence,
+    target: RequestTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RequestTarget {
+    Create(String),
+    Mutation(TableDescriptor),
 }
 
 impl TableRequestBinding {
@@ -201,6 +219,64 @@ impl TableRequestBinding {
         self.body_sha256 == hex(&page_hash(bytes))
     }
 
+    pub fn admitted_fence(&self) -> Option<CatalogFence> {
+        self.admission.as_ref().map(|admission| admission.fence)
+    }
+
+    pub fn admitted_schema(&self) -> Option<&TableDescriptor> {
+        match &self.admission.as_ref()?.target {
+            RequestTarget::Mutation(schema) => Some(schema),
+            RequestTarget::Create(_) => None,
+        }
+    }
+
+    fn create_name(&self) -> Option<&str> {
+        match &self.admission.as_ref()?.target {
+            RequestTarget::Create(name) => Some(name),
+            RequestTarget::Mutation(_) => None,
+        }
+    }
+
+    /// Compare the IDs of all columns selected by the original operation.
+    /// Missing names are also bound, so a later ADD cannot make them usable.
+    pub fn check_columns(
+        &self,
+        operation: &Operation,
+        current: &TableDescriptor,
+    ) -> Result<(), StorageError> {
+        let conflict = StorageError::Conflict;
+        let original = self.admitted_schema().ok_or(conflict)?;
+        if table_target(operation)? != Some(current.id)
+            || original.id != current.id
+            || original.key != current.key
+        {
+            return Err(conflict);
+        }
+        let same = |name: &str| {
+            original.column_ids.get(name) == current.column_ids.get(name)
+                && original.schema.get(name) == current.schema.get(name)
+        };
+        let complete = || original.schema.keys().all(|name| same(name));
+        let stable = same(&original.key)
+            && match operation {
+                Operation::AddColumn(p) => same(&p.column),
+                Operation::DropColumn(p) => same(&p.column),
+                Operation::Update(p) => p.values.keys().all(|name| same(name)),
+                Operation::Insert(p) | Operation::Upsert(p) => {
+                    complete() && p.row.keys().all(|name| same(name))
+                }
+                Operation::InsertMany(p) => {
+                    complete()
+                        && p.rows
+                            .iter()
+                            .flat_map(|row| row.keys())
+                            .all(|name| same(name))
+                }
+                _ => true,
+            };
+        if stable { Ok(()) } else { Err(conflict) }
+    }
+
     fn validate(&self, request_id: Uuid) -> Result<(), StorageError> {
         if self.format_version != CONTROL_FORMAT {
             return Err(StorageError::UnsupportedCatalog);
@@ -211,6 +287,22 @@ impl TableRequestBinding {
             || parse_hex(&self.body_sha256).is_none()
         {
             return Err(StorageError::InvalidCatalog);
+        }
+        if let Some(admission) = &self.admission {
+            admission.fence.validate()?;
+            match &admission.target {
+                RequestTarget::Create(name) => crate::protocol::validate_identifier(name)
+                    .map_err(|_| StorageError::InvalidCatalog)?,
+                RequestTarget::Mutation(schema) => {
+                    schema
+                        .validate()
+                        .map_err(|_| StorageError::InvalidCatalog)?;
+                    if schema.id != self.table_id || schema.column_ids.len() != schema.schema.len()
+                    {
+                        return Err(StorageError::InvalidCatalog);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -251,9 +343,12 @@ impl<B: ObjectStore> Storage<B> {
         request_id: Uuid,
     ) -> Result<TableRequestBinding, StorageError> {
         let stored = self
-            .read(&ObjectKey::table_request(request_id), SMALL_CONTROL_BYTES)
+            .read(
+                &ObjectKey::table_request(request_id),
+                MAX_REQUEST_BINDING_BYTES,
+            )
             .await?;
-        let binding: TableRequestBinding = object(&stored.bytes, SMALL_CONTROL_BYTES)?;
+        let binding: TableRequestBinding = object(&stored.bytes, MAX_REQUEST_BINDING_BYTES)?;
         binding.validate(request_id)?;
         Ok(binding)
     }
@@ -265,6 +360,8 @@ impl<B: ObjectStore> Storage<B> {
         request_id: Uuid,
         table_id: Uuid,
         request_body: &[u8],
+        fence: CatalogFence,
+        head: Option<&LoadedTableHead>,
     ) -> Result<TableRequestBinding, StorageError> {
         if request_body.len() > MAX_BODY_BYTES {
             return Err(StorageError::LimitExceeded);
@@ -274,17 +371,32 @@ impl<B: ObjectStore> Storage<B> {
         if request.request_id != request_id || target.is_some_and(|id| id != table_id) {
             return Err(StorageError::Conflict);
         }
+        let target_proof = match (&request.operation, head) {
+            (Operation::Create(payload), None) => RequestTarget::Create(payload.name.clone()),
+            (_, Some(head))
+                if target == Some(head.table_id())
+                    && head.fence() == fence
+                    && head.state() == TableHeadState::Live =>
+            {
+                RequestTarget::Mutation(head.snapshot().descriptor.clone())
+            }
+            _ => return Err(StorageError::Conflict),
+        };
         let binding = TableRequestBinding {
             format_version: CONTROL_FORMAT,
             request_id,
             table_id,
             body_sha256: hex(&page_hash(request_body)),
+            admission: Some(RequestAdmission {
+                fence,
+                target: target_proof,
+            }),
         };
         binding.validate(request_id)?;
         match self
             .put(
                 &ObjectKey::table_request(request_id),
-                bounded(&binding, SMALL_CONTROL_BYTES)?,
+                bounded(&binding, MAX_REQUEST_BINDING_BYTES)?,
                 WriteCondition::Create,
             )
             .await
@@ -312,43 +424,51 @@ impl<B: ObjectStore> Storage<B> {
         binding: &TableRequestBinding,
         budget: HistoryBudget,
     ) -> Result<HistoryLookup, StorageError> {
-        budget.check_deadline()?;
-        if binding.table_id != head.table_id() {
-            return Ok(HistoryLookup::IdentityConflict);
-        }
         let mut reads = Reads {
             records: 0,
             bytes: 0,
         };
-        let caps = budget.caps();
+        let found = self
+            .lookup_table_history(head, binding, budget, &mut reads)
+            .await?;
+        if let HistoryLookup::Found(decision) = &found
+            && decision.base_revision == 0
+        {
+            self.prove_create_publication(head, binding, decision, budget, &mut reads, false)
+                .await?;
+        }
+        Ok(found)
+    }
+
+    async fn lookup_table_history(
+        &self,
+        head: &LoadedTableHead,
+        binding: &TableRequestBinding,
+        budget: HistoryBudget,
+        reads: &mut Reads,
+    ) -> Result<HistoryLookup, StorageError> {
+        budget.check_deadline()?;
+        if binding.table_id != head.table_id() {
+            return Ok(HistoryLookup::IdentityConflict);
+        }
         let Some(id) = self
             .index_find_scoped(
                 Some(head.table_id()),
                 &head.head.index_root()?,
                 binding.request_id,
                 budget.deadline(),
-                &mut reads,
-                caps,
+                reads,
+                budget.caps(),
             )
             .await?
         else {
             budget.check_deadline()?;
             return Ok(HistoryLookup::Absent);
         };
-        let cap = caps
-            .1
-            .checked_sub(reads.bytes)
-            .ok_or(StorageError::LimitExceeded)?;
-        if reads.records >= caps.0 || cap == 0 {
-            return Err(StorageError::LimitExceeded);
-        }
         let key = ObjectKey::table_decision(head.table_id(), id);
-        let object = deadline_read(
-            budget.deadline(),
-            self.read(&key, cap.min(super::MAX_DECISION_BYTES)),
-        )
-        .await
-        .map_err(referenced)?;
+        let object = self
+            .read_table_history_object(&key, super::MAX_DECISION_BYTES, budget, reads)
+            .await?;
         let decision = Decision::decode(&object.bytes)?;
         if decision.id != id
             || decision.request_id != binding.request_id
@@ -359,6 +479,28 @@ impl<B: ObjectStore> Storage<B> {
         }
         budget.check_deadline()?;
         Ok(HistoryLookup::Found(decision))
+    }
+
+    async fn read_table_history_object(
+        &self,
+        key: &ObjectKey,
+        limit: usize,
+        budget: HistoryBudget,
+        reads: &mut Reads,
+    ) -> Result<Object, StorageError> {
+        let (max_records, max_bytes) = budget.caps();
+        let remaining = max_bytes
+            .checked_sub(reads.bytes)
+            .ok_or(StorageError::LimitExceeded)?;
+        if reads.records >= max_records || remaining == 0 {
+            return Err(StorageError::LimitExceeded);
+        }
+        let object = deadline_read(budget.deadline(), self.read(key, remaining.min(limit)))
+            .await
+            .map_err(referenced)?;
+        reads.records += 1;
+        reads.bytes += object.bytes.len();
+        Ok(object)
     }
 
     async fn write_table_head(
@@ -470,7 +612,10 @@ impl PreparedTablePublication {
         decision: Decision,
         drop: bool,
     ) -> Result<Self, StorageError> {
-        if base.fence() != expected || base.state() != TableHeadState::Live {
+        if base.fence() != expected
+            || binding.admitted_fence() != Some(expected)
+            || base.state() != TableHeadState::Live
+        {
             return Err(StorageError::Conflict);
         }
         let invalid = StorageError::InvalidCatalog;
@@ -495,6 +640,7 @@ impl PreparedTablePublication {
             return Err(invalid);
         }
         if decision.response_status == 200 {
+            binding.check_columns(&request.operation, &base.snapshot().descriptor)?;
             base.snapshot()
                 .validate_change(&snapshot, &request.operation)?;
         } else if &snapshot != base.snapshot() {

@@ -4,10 +4,10 @@ use crate::{
     config::{STANDALONE_EXECUTION_WORKING_BYTES, StandaloneQueueBudget},
     engine::Engine,
     executor::Executor,
+    node::queue_runtime::{QueueCapture, capture_request, queue_capture, release_capture},
     protocol::{ErrorCode, Outcome, ProtocolError},
     request_queue::{QueueLimits, Receipt, RequestQueue, RequestRecord},
     storage::{CatalogFence, ObjectStore, StorageError},
-    node::queue_runtime::{RequestCapture, capture_request, release_capture, request_capture},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -58,7 +58,10 @@ impl LocalQueue {
             state: Mutex::new(None),
             initialization: AsyncMutex::new(()),
             submissions: AsyncMutex::new(()),
-            proposed: CatalogFence { run_id: nabedra_rt::ids::uuid_v4(), scheduler_term: 1 },
+            proposed: CatalogFence {
+                run_id: nabedra_rt::ids::uuid_v4(),
+                scheduler_term: 1,
+            },
             maintenance_stop: tokio::sync::watch::channel(false).0,
             changed: Notify::new(),
             member: nabedra_rt::ids::uuid_v4(),
@@ -80,7 +83,9 @@ impl LocalQueue {
         if let Some(fence) = *self.fence.lock().unwrap() {
             return Ok(fence);
         }
-        let fence = engine.initialize_standalone_namespace(self.proposed, self.cold_start).await?;
+        let fence = engine
+            .initialize_standalone_namespace(self.proposed, self.cold_start)
+            .await?;
         let term = fence.scheduler_term;
         let limits = QueueLimits {
             max_pending_requests: self.config.max_pending_requests as usize,
@@ -105,11 +110,21 @@ impl LocalQueue {
                 }
                 match nabedra_rt::time::timeout(
                     Duration::from_secs(10),
-                    crate::cluster::olap::sweep_page(engine.storage(), None, fence, after, cold_start),
-                ).await {
+                    crate::cluster::olap::sweep_page(
+                        engine.storage(),
+                        None,
+                        fence,
+                        after,
+                        cold_start,
+                    ),
+                )
+                .await
+                {
                     Ok(Ok(next)) => after = next,
                     Ok(Err(StorageError::Conflict)) => break,
-                    Ok(Err(error)) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
+                    Ok(Err(error)) => {
+                        eprintln!("nabedra-db: OLAP maintenance will retry ({error})")
+                    }
                     Err(_) => eprintln!("nabedra-db: OLAP maintenance page timed out"),
                 }
             }
@@ -142,8 +157,15 @@ impl LocalQueue {
         let mutation = parsed.operation.is_mutation();
         drop(parsed);
         let _submission = self.submissions.lock().await;
-        let namespace = engine.storage().load_table_namespace().await.map_err(|_| unavailable())?;
-        if namespace.is_frozen() || namespace.owner_cluster().is_some() || namespace.fence() != fence {
+        let namespace = engine
+            .storage()
+            .load_table_namespace()
+            .await
+            .map_err(|_| unavailable())?;
+        if namespace.is_frozen()
+            || namespace.owner_cluster().is_some()
+            || namespace.fence() != fence
+        {
             return Err(unavailable());
         }
         {
@@ -170,11 +192,23 @@ impl LocalQueue {
         // releases its admission guard. Reject here, before installing or ACKing
         // a new identity, rather than accepting a request without an owner.
         let admitted = self.tasks.try_admit()?;
-        let existing = self.state.lock().unwrap().as_ref().and_then(|q| q.record(id)).is_some();
-        let capture = if existing { None } else {
+        let existing = self
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|q| q.record(id))
+            .is_some();
+        let capture = if existing {
+            None
+        } else {
             Some(capture_request(engine.storage(), fence, &body).await?)
         };
-        let metadata = capture.as_ref().map(serde_json::to_vec).transpose().map_err(|_| unavailable())?;
+        let metadata = capture
+            .as_ref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|_| unavailable())?;
         let proposal = {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
@@ -190,7 +224,7 @@ impl LocalQueue {
                 return Err(error.protocol());
             }
         };
-        let capture = request_capture(&proposal)?;
+        let capture = queue_capture(&proposal)?;
         let cleanup_engine = engine.clone();
         let bytes = proposal.body.clone();
         self.active.lock().unwrap().insert(id);
@@ -217,7 +251,7 @@ impl LocalQueue {
                 .as_mut()
                 .ok_or_else(unavailable)?
                 .discard_unaccepted(id, proposal.version);
-            release_capture(cleanup_engine.storage(), request_capture(&proposal)?).await;
+            release_capture(cleanup_engine.storage(), queue_capture(&proposal)?).await;
             return Err(error);
         }
         // The detached task and all its resource ownership exist before this ACK.
@@ -245,7 +279,7 @@ impl LocalQueue {
         fence: CatalogFence,
         id: Uuid,
         mutation: bool,
-        capture: Option<RequestCapture>,
+        capture: Option<QueueCapture>,
     ) -> Result<(), ProtocolError> {
         let _read_slot = if mutation {
             None
@@ -263,8 +297,14 @@ impl LocalQueue {
             )
             .await?;
         let result = async {
-            let pinned = if let Some(RequestCapture::Reader { table, pin }) = &capture {
-                Some(engine.storage().load_reader_pin(*table, *pin).await.map_err(|_| unavailable())?)
+            let pinned = if let Some(QueueCapture::Reader { table, pin, .. }) = &capture {
+                Some(
+                    engine
+                        .storage()
+                        .load_reader_pin(*table, *pin)
+                        .await
+                        .map_err(|_| unavailable())?,
+                )
             } else {
                 None
             };
@@ -277,15 +317,20 @@ impl LocalQueue {
             }
             let encoded = if mutation {
                 let schema = match &capture {
-                    Some(RequestCapture::Mutation { schema }) => Some(schema),
+                    Some(QueueCapture::Mutation { schema }) => Some(schema),
                     _ => None,
                 };
-                self.settle_mutation(&engine, bytes, fence, id, schema).await?
+                self.settle_mutation(&engine, bytes, fence, id, schema)
+                    .await?
             } else {
                 retry_read(|| engine.execute_table_request(&bytes, fence, pinned.as_ref())).await?
             };
             if !mutation {
-                let current = engine.storage().load_table_namespace().await.map_err(|_| unavailable())?;
+                let current = engine
+                    .storage()
+                    .load_table_namespace()
+                    .await
+                    .map_err(|_| unavailable())?;
                 if current.is_frozen() || current.fence() != fence {
                     return Err(unavailable());
                 }
@@ -306,7 +351,8 @@ impl LocalQueue {
         {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
-            let record = q.finish(id, encoded.status, encoded.body, now())
+            let record = q
+                .finish(id, encoded.status, encoded.body, now())
                 .map_err(|error| error.protocol())?;
             q.acknowledge_version(id, record.version, self.member)
                 .map_err(|error| error.protocol())?;
@@ -437,6 +483,15 @@ impl LocalQueue {
         id: Uuid,
     ) -> Result<Receipt, ProtocolError> {
         let current = self.initialize(engine).await?;
+        let loaded = engine
+            .storage()
+            .load_table_namespace()
+            .await
+            .map_err(|_| unavailable())?;
+        if loaded.is_frozen() || loaded.owner_cluster().is_some() {
+            return Err(unavailable());
+        }
+
         let result = self
             .state
             .lock()
@@ -444,6 +499,13 @@ impl LocalQueue {
             .as_ref()
             .ok_or_else(unavailable)?
             .lookup(run, id, now());
+        let result = if loaded.fence() == current {
+            result
+        } else {
+            // A stale process can still resolve an exact durable decision.
+            // Its RAM queue cannot speak for either run after fencing.
+            Err(crate::request_queue::QueueError::NotFound)
+        };
         match result {
             Ok(receipt) if receipt.state == crate::request_queue::RequestState::Reconciling => {
                 self.settle_receipt(engine, receipt).await
@@ -452,16 +514,24 @@ impl LocalQueue {
             Err(error)
                 if run != current.run_id || error == crate::request_queue::QueueError::NotFound =>
             {
-                let loaded = engine.storage().load_table_namespace().await.map_err(|_| unavailable())?;
-                let observed = self.state.lock().unwrap().as_ref()
+                let observed = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .as_ref()
                     .and_then(|q| q.record(id))
                     .map(|r| (r.body.clone(), r.digest.clone()));
-                let body = observed.as_ref().filter(|(body, _)| !body.is_empty())
-                    .filter(|_| run == current.run_id).map(|(body, _)| body.as_slice());
+                let body = observed
+                    .as_ref()
+                    .filter(|(body, _)| !body.is_empty())
+                    .filter(|_| run == current.run_id)
+                    .map(|(body, _)| body.as_slice());
                 if let Some(d) = engine.table_decision(id, body).await? {
-                    if run == current.run_id && observed.as_ref().is_some_and(|(_, digest)| {
-                        &crate::node::http::digest(d.request_body.as_bytes()) != digest
-                    }) {
+                    if run == current.run_id
+                        && observed.as_ref().is_some_and(|(_, digest)| {
+                            &crate::node::http::digest(d.request_body.as_bytes()) != digest
+                        })
+                    {
                         return Err(crate::request_queue::QueueError::Conflict.protocol());
                     }
                     return Receipt::from_response(
@@ -476,18 +546,14 @@ impl LocalQueue {
                     )
                     .map_err(|_| unavailable());
                 }
+                if loaded.fence() != current {
+                    return Err(ProtocolError::new(
+                        ErrorCode::StorageUnavailable,
+                        "this serve process was fenced by a newer run",
+                        Outcome::Unknown,
+                    ));
+                }
                 if run != current.run_id {
-                    // A serve process that outlived a newer run's cold start
-                    // still caches the old fence. It cannot tell an old run
-                    // from the newer one: only a current fence may answer
-                    // `abandoned` (SCHED-11, the local twin of OLAP-2).
-                    if loaded.is_frozen() || loaded.owner_cluster().is_some() || loaded.fence() != current {
-                        return Err(ProtocolError::new(
-                            ErrorCode::StorageUnavailable,
-                            "this serve process was fenced by a newer run",
-                            Outcome::Unknown,
-                        ));
-                    }
                     return Ok(Receipt {
                         run_id: run,
                         request_id: id,
@@ -507,10 +573,18 @@ impl LocalQueue {
         engine: &Engine<B>,
         receipt: Receipt,
     ) -> Result<Receipt, ProtocolError> {
-        let body = self.state.lock().unwrap().as_ref()
+        let body = self
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
             .and_then(|q| q.record(receipt.request_id))
-            .ok_or_else(unavailable)?.body.clone();
-        let Some(decision) = engine.table_decision(receipt.request_id, Some(&body)).await?
+            .ok_or_else(unavailable)?
+            .body
+            .clone();
+        let Some(decision) = engine
+            .table_decision(receipt.request_id, Some(&body))
+            .await?
         else {
             return Ok(receipt);
         };
@@ -692,8 +766,8 @@ mod tests {
             .unwrap()
         };
         let created = engine
-            .execute_identified(
-                request(
+            .execute_table_request(
+                &request(
                     "table.create",
                     json!({
                         "name": "events", "key": "id", "format": "parquet",
@@ -710,8 +784,8 @@ mod tests {
             ["id"]
             .clone();
         let inserted = engine
-            .execute_identified(
-                request(
+            .execute_table_request(
+                &request(
                     "table.insert_many",
                     json!({
                         "table_id": table_id,
@@ -978,14 +1052,18 @@ mod tests {
         assert_eq!(receipt.state, crate::request_queue::RequestState::Abandoned);
         // A newer serve cold-starts and fences the catalog. A client asks this
         // stale process about a live request of the newer run.
-        let loaded = engine.storage().load_cluster_catalog().await.unwrap();
+        let loaded = engine.storage().load_table_namespace().await.unwrap();
         let newer = CatalogFence {
             run_id: nabedra_rt::ids::uuid_v4(),
             scheduler_term: fence.scheduler_term + 1,
         };
         engine
             .storage()
-            .fence_cluster_catalog(&loaded, newer, crate::storage::FenceTransition::ColdStart)
+            .freeze_table_namespace(
+                loaded.fence(),
+                newer,
+                crate::storage::FenceTransition::ColdStart,
+            )
             .await
             .unwrap();
         let answer = queue
@@ -1049,7 +1127,7 @@ mod tests {
         let original = body(nabedra_rt::ids::uuid_v4());
         assert_eq!(
             engine
-                .execute_identified(original, fence, None)
+                .execute_table_request(&original, fence, None)
                 .await
                 .unwrap()
                 .status,
@@ -1111,25 +1189,32 @@ mod tests {
             }))
             .unwrap()
         };
+        let create = engine.execute_table_request(
+            &request(
+                nabedra_rt::ids::uuid_v4(), "table.create",
+                serde_json::json!({"name":"retired", "key":"id", "format":"parquet", "schema":{"id":"int64"}}),
+            ), fence, None,
+        ).await.unwrap();
+        assert_eq!(create.status, 200);
+        let create: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+        let table_id: uuid::Uuid = serde_json::from_value(create["data"]["id"].clone()).unwrap();
         let mutation = nabedra_rt::ids::uuid_v4();
-        let missing_table = nabedra_rt::ids::uuid_v4();
         let mutation_body = request(
             mutation,
             "table.drop",
-            serde_json::json!({"table_id":missing_table}),
+            serde_json::json!({"table_id":table_id}),
         );
         let first = queue
             .submit(engine.clone(), mutation_body.clone())
             .await
             .unwrap();
-        assert_eq!(queue.wait(&engine, &first).await.unwrap().status, 404);
+        assert_eq!(queue.wait(&engine, &first).await.unwrap().status, 200);
         let durable_revision = engine
             .storage()
-            .load_cluster_catalog()
+            .load_table_head(table_id)
             .await
             .unwrap()
-            .catalog()
-            .revision;
+            .revision();
 
         let id = nabedra_rt::ids::uuid_v4();
         for round in 0..256 {
@@ -1178,21 +1263,20 @@ mod tests {
             .receipt(&engine, fence.run_id, mutation)
             .await
             .unwrap();
-        assert_eq!(receipt.error.unwrap().status_code(), 404);
+        assert_eq!(receipt.state, crate::request_queue::RequestState::Succeeded);
         let replay = queue.submit(engine.clone(), mutation_body).await.unwrap();
         assert!(
             replay.sequence > first.sequence,
             "replay must reach durable history"
         );
-        assert_eq!(queue.wait(&engine, &replay).await.unwrap().status, 404);
+        assert_eq!(queue.wait(&engine, &replay).await.unwrap().status, 200);
         assert_eq!(
             engine
                 .storage()
-                .load_cluster_catalog()
+                .load_table_head(table_id)
                 .await
                 .unwrap()
-                .catalog()
-                .revision,
+                .revision(),
             durable_revision,
             "replay must not publish another decision"
         );

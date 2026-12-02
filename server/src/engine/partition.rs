@@ -30,7 +30,7 @@ pub(super) enum ReadFile {
 }
 
 impl ReadFile {
-    fn partition(&self) -> Option<&PartitionFile> {
+    pub(super) fn partition(&self) -> Option<&PartitionFile> {
         match self {
             Self::Partition(file) => Some(file),
             Self::Indexed(shard) => Some(&shard.file),
@@ -45,12 +45,7 @@ impl ReadFile {
         }
     }
 
-    fn verify_bytes(&self, bytes: &[u8]) -> Result<(), ProtocolError> {
-        if let Some(file) = self.partition()
-            && bytes.len() as u64 != file.byte_size
-        {
-            return Err(corrupt());
-        }
+    pub(super) fn verify_digest(&self, bytes: &[u8]) -> Result<(), ProtocolError> {
         if let Self::Indexed(shard) = self {
             shard.verify_bytes(bytes).map_err(storage_failure)?;
         }
@@ -73,7 +68,9 @@ pub(super) fn read_file_bytes<B: ObjectStore>(
 ) -> Result<Vec<u8>, ProtocolError> {
     let budget = crate::scheduling::task_memory_limit().unwrap_or(u64::MAX);
     let (object, cap) = download_shape(table, file, budget)?;
-    runtime.block_on(download_bytes(storage, file, &object, cap))
+    let bytes = runtime.block_on(download_bytes(storage, file, &object, cap))?;
+    file.verify_digest(&bytes)?;
+    Ok(bytes)
 }
 
 fn legacy_input_cap(
@@ -146,14 +143,7 @@ fn download_shape(
             if cap > MAX_PARTITION_BYTES {
                 return Err(corrupt());
             }
-            with_task_limit(budget, || {
-                snapshot::check_memory_shape(
-                    table,
-                    usize::try_from(f.row_count).map_err(|_| corrupt())?,
-                    usize::try_from(f.payload_bytes).map_err(|_| corrupt())?,
-                    cap,
-                )
-            })?;
+            with_task_limit(budget, || check_task_memory(4 * cap as u64))?;
             (ObjectKey::parse_partition(&f.object, table.id), cap)
         }
     };
@@ -167,7 +157,11 @@ async fn download_bytes<B: ObjectStore>(
     cap: usize,
 ) -> Result<Vec<u8>, ProtocolError> {
     let object = storage.read(object, cap).await.map_err(storage_failure)?;
-    file.verify_bytes(&object.bytes)?;
+    if let Some(file) = file.partition()
+        && object.bytes.len() as u64 != file.byte_size
+    {
+        return Err(corrupt());
+    }
     Ok(object.bytes)
 }
 
@@ -176,6 +170,7 @@ pub(crate) fn decode_downloaded(
     file: &ReadFile,
     bytes: Vec<u8>,
 ) -> Result<LoadedRows, ProtocolError> {
+    file.verify_digest(&bytes)?;
     decode_file(table, file, Bytes::from(bytes))
 }
 
@@ -224,7 +219,16 @@ pub(super) fn get_input(
             file,
             bytes,
             builder,
-            |file, bytes, builder| query::parquet::try_get(table, file, bytes, key, builder),
+            |file, bytes, builder| {
+                if builder.is_some()
+                    && let Some(result) =
+                        query::parquet::try_get(table, file, bytes.clone(), key, builder)
+                {
+                    return Ok(result);
+                }
+                *builder = None;
+                snapshot::read_partition_key(table, bytes, file, key)
+            },
             |rows| rows.into_iter().find(|row| row_key(table, row) == *key),
         ),
     }
@@ -247,7 +251,27 @@ pub(super) fn collect_input(
             file,
             bytes,
             builder,
-            |file, bytes, builder| query::parquet::try_collect(table, file, bytes, query, builder),
+            |file, bytes, builder| {
+                let reader = read_memory(table, file)?;
+                let output = collect_memory(table, file, query)?;
+                let task = crate::scheduling::task_memory_limit()
+                    .unwrap_or_else(|| reader.saturating_add(output));
+                let (reader, output) = split_read_memory(reader, output, task);
+                with_task_limit(reader, || {
+                    if builder.is_some()
+                        && let Some(result) =
+                            query::parquet::try_collect(table, file, bytes.clone(), query, builder)
+                    {
+                        let retained = query::retained_collect_table(table, query);
+                        with_task_limit(output, || {
+                            snapshot::check_rows_memory(&retained, &result.2, 0)
+                        })?;
+                        return Ok(result);
+                    }
+                    *builder = None;
+                    query::parquet::collect_projected(table, file, bytes, query, output)
+                })
+            },
             |rows| query::local_collect(table, query, rows),
         ),
     }
@@ -264,7 +288,7 @@ pub(super) fn count_downloaded(
         file,
         bytes,
         &mut None,
-        |file, bytes, _| query::parquet::try_count(table, file, bytes, query),
+        |file, bytes, _| query::parquet::count_projected(table, file, bytes, query),
         |rows| query::local_count(query, &rows),
     )
 }
@@ -274,16 +298,17 @@ fn read_downloaded<T>(
     file: &ReadFile,
     bytes: Vec<u8>,
     builder: &mut Option<PartitionBuilder>,
-    scan: impl FnOnce(&PartitionFile, Bytes, &mut Option<PartitionBuilder>) -> Option<(usize, usize, T)>,
+    scan: impl FnOnce(
+        &PartitionFile,
+        Bytes,
+        &mut Option<PartitionBuilder>,
+    ) -> Result<(usize, usize, T), ProtocolError>,
     evaluate: impl FnOnce(Vec<Row>) -> T,
 ) -> Result<(usize, usize, T), ProtocolError> {
     let bytes = Bytes::from(bytes);
-    if let Some(partition) = file.partition()
-        && let Some(result) = scan(partition, bytes.clone(), builder)
-    {
-        return Ok(result);
+    if let Some(partition) = file.partition() {
+        return scan(partition, bytes, builder);
     }
-    // A row-decoder fallback never publishes a partially verified Arrow copy.
     *builder = None;
     let loaded = decode_file(table, file, bytes)?;
     Ok((
@@ -293,25 +318,65 @@ fn read_downloaded<T>(
     ))
 }
 
-pub(super) fn load_for_aggregate(
+pub(crate) fn fold_downloaded(
     table: &TableDescriptor,
     file: &ReadFile,
     bytes: Vec<u8>,
+    query: &Query,
+    task_budget: u64,
     builder: &mut Option<PartitionBuilder>,
-) -> Result<LoadedRows, ProtocolError> {
+) -> Result<(usize, usize, aggregate::Groups), ProtocolError> {
     let bytes = Bytes::from(bytes);
-    if builder.is_some()
-        && let Some(file) = file.partition()
-        && let Some((payload_bytes, rows)) =
-            query::parquet::try_load(table, file, bytes.clone(), builder)
-    {
-        return Ok(LoadedRows {
-            rows,
-            payload_bytes,
+    if let Some(file) = file.partition() {
+        let decode = read_memory(table, file)?;
+        let groups = aggregate::fold_memory(table, query, file.row_count, file.payload_bytes, 0)
+            .unwrap_or(u64::MAX);
+        let (reader, output) = split_read_memory(decode, groups, task_budget);
+        return with_task_limit(reader, || {
+            query::parquet::fold_partition(table, file, bytes, query, output, builder)
         });
     }
-    *builder = None;
-    decode_file(table, file, bytes)
+    let loaded = decode_file(table, file, bytes)?;
+    let count = loaded.rows.len();
+    let input = snapshot::memory_shape(table, count, loaded.payload_bytes, 0)?;
+    let folded = aggregate::fold(table, query, loaded.rows, task_budget.saturating_sub(input))?;
+    Ok((count, loaded.payload_bytes, folded))
+}
+
+pub(super) fn read_memory(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+) -> Result<u64, ProtocolError> {
+    let count = usize::try_from(file.row_count).map_err(|_| corrupt())?;
+    let payload = usize::try_from(file.payload_bytes).map_err(|_| corrupt())?;
+    let bytes = usize::try_from(file.byte_size).map_err(|_| corrupt())?;
+    let codec_peak = crate::partition_size::MAX_DECODED_PARTITION_BYTES as u64
+        + file.byte_size.saturating_mul(4);
+    // Schema identities allow physical columns that the captured table has
+    // dropped. Their decoder allowance cannot be inferred from its live width.
+    if !table.column_ids.is_empty() {
+        return Ok(codec_peak);
+    }
+    Ok(snapshot::memory_shape(table, count, payload, bytes)?.min(codec_peak))
+}
+
+/// Keep output growth separate from the decoder. Under smaller task limits
+/// the codec can fit smaller batches, and the reducer checks actual growth.
+pub(super) fn split_read_memory(reader: u64, output: u64, task: u64) -> (u64, u64) {
+    let output = output
+        .min(task / 2)
+        .max(output.min(task.saturating_sub(reader)));
+    (reader.min(task - output), output)
+}
+
+pub(super) fn collect_memory(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    query: &Query,
+) -> Result<u64, ProtocolError> {
+    let retained = query::retained_collect_table(table, query);
+    let count = (file.row_count as usize).min(query::collect_candidate_limit(query) + 1);
+    snapshot::memory_shape(&retained, count, file.payload_bytes as usize, 0)
 }
 
 pub(super) struct Buffered<T> {
@@ -322,13 +387,14 @@ pub(super) struct Buffered<T> {
 #[derive(Clone, Copy)]
 pub(super) enum PartitionTask<'a> {
     Read(Option<&'a Arc<PartitionCache>>),
+    Collect(&'a Query, Option<&'a Arc<PartitionCache>>),
     Aggregate(&'a Query, Option<&'a Arc<PartitionCache>>),
 }
 
 impl<'a> PartitionTask<'a> {
     fn cache(self) -> Option<&'a Arc<PartitionCache>> {
         match self {
-            Self::Read(cache) | Self::Aggregate(_, cache) => cache,
+            Self::Read(cache) | Self::Collect(_, cache) | Self::Aggregate(_, cache) => cache,
         }
     }
 
@@ -341,26 +407,16 @@ impl<'a> PartitionTask<'a> {
         let Some(file) = file.and_then(ReadFile::partition) else {
             return Ok(task_limit);
         };
-        let count = usize::try_from(file.row_count).map_err(|_| corrupt())?;
-        let payload = usize::try_from(file.payload_bytes).map_err(|_| corrupt())?;
-        let bytes = usize::try_from(file.byte_size).map_err(|_| corrupt())?;
-        let decode = snapshot::memory_shape(table, count, payload, bytes)?;
+        let decode = read_memory(table, file)?;
         let peak = match self {
             Self::Aggregate(query, _) => {
-                let loaded = snapshot::memory_shape(table, count, payload, 0)?;
-                let fold = aggregate::fold_memory(
-                    table,
-                    query,
-                    file.row_count,
-                    file.payload_bytes,
-                    loaded,
-                )
-                .unwrap_or(u64::MAX);
-                decode.max(fold.min(task_limit))
+                aggregate::fold_memory(table, query, file.row_count, file.payload_bytes, decode)
+                    .unwrap_or(u64::MAX)
             }
-            _ => decode,
+            Self::Collect(query, _) => decode.saturating_add(collect_memory(table, file, query)?),
+            Self::Read(_) => decode,
         };
-        Ok(peak)
+        Ok(peak.min(task_limit))
     }
 }
 
@@ -454,7 +510,12 @@ where
                     };
                     let read = match cached {
                         Some(pin) => ReadInput::Cached(pin),
-                        None => ReadInput::Downloaded(bytes, &mut builder),
+                        None => {
+                            if let Some(file) = &selected {
+                                file.verify_digest(&bytes)?;
+                            }
+                            ReadInput::Downloaded(bytes, &mut builder)
+                        }
                     };
                     let (value, retained) = work(input, &table, selected.as_ref(), read)?;
                     if let Some(fill) = fill

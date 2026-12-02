@@ -4,9 +4,9 @@ use crate::{
     api::response::{self, EncodedResponse},
     protocol::{CreatePayload, ErrorResponse, Request, SuccessResponse, TablePayload},
     storage::{
-        CatalogFence, Decision, FenceTransition, HistoryBudget, HistoryLookup,
-        LoadedClusterCatalog, LoadedTableHead, PreparedTablePublication, PublicationOutcome,
-        ReaderPin, TableRequestBinding, TableSnapshot,
+        CatalogFence, Decision, FenceTransition, HistoryBudget, LoadedClusterCatalog,
+        LoadedTableHead, PreparedTablePublication, PublicationOutcome, ReaderPin,
+        TableCreateReservation, TableRequestBinding, TableSnapshot,
     },
 };
 use tokio::time::Duration;
@@ -74,6 +74,11 @@ fn decision(
         response_status: encoded.status,
         response_body: String::from_utf8(encoded.body).map_err(|_| unavailable())?,
     })
+}
+
+enum MutationAdmission<'a> {
+    Direct,
+    Queued(Option<&'a TableDescriptor>),
 }
 
 impl<B: ObjectStore + 'static> Engine<B> {
@@ -151,18 +156,15 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let Some(id) = operation_table_id(operation).filter(|_| !operation.is_mutation()) else {
             return Ok(None);
         };
-        let pin = self
-            .storage()
-            .pin_table_reader(id, fence, pin_id)
-            .await
-            .map_err(|error| {
-                if matches!(error, StorageError::Conflict) {
-                    unavailable()
-                } else {
-                    storage_failure(error)
-                }
-            })?;
-        Ok(Some(pin))
+        let storage = self.storage();
+        match storage.pin_table_reader(id, fence, pin_id).await {
+            Ok(pin) => Ok(Some(pin)),
+            Err(StorageError::Conflict) => match storage.load_table_head(id).await {
+                Ok(head) if head.state() == TableHeadState::Retired => Err(not_found()),
+                _ => Err(unavailable()),
+            },
+            Err(error) => Err(storage_failure(error)),
+        }
     }
 
     pub async fn release_operation_pin(
@@ -197,73 +199,14 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .await
     }
 
-    async fn lookup(
-        &self,
-        head: &LoadedTableHead,
-        binding: &TableRequestBinding,
-        budget: HistoryBudget,
-    ) -> Result<Option<Decision>, ProtocolError> {
-        match self
-            .storage()
-            .lookup_table_decision(head, binding, budget)
-            .await
-            .map_err(|_| unavailable())?
-        {
-            HistoryLookup::Absent => Ok(None),
-            HistoryLookup::Found(decision) => Ok(Some(decision)),
-            HistoryLookup::IdentityConflict => Err(identity_conflict()),
-        }
-    }
-
     async fn replay_table_decision(
         &self,
         binding: &TableRequestBinding,
         budget: HistoryBudget,
     ) -> Result<Option<Decision>, ProtocolError> {
-        let head = match self.storage().load_table_head(binding.table_id()).await {
-            Ok(head) => head,
-            Err(StorageError::NotFound) => return Ok(None),
-            Err(_) => return Err(unavailable()),
-        };
-        let Some(decision) = self.lookup(&head, binding, budget).await? else {
-            return Ok(None);
-        };
-        if decision.response_status == 200 {
-            let request = protocol::parse_request(decision.request_body.as_bytes())?;
-            self.finish_name_change(&request.operation, &head).await?;
-        }
-        Ok(Some(decision))
-    }
-
-    async fn finish_name_change(
-        &self,
-        operation: &Operation,
-        head: &LoadedTableHead,
-    ) -> Result<(), ProtocolError> {
-        let storage = self.storage();
-        match operation {
-            Operation::Create(payload) if head.state() == TableHeadState::Live => {
-                let ns = storage
-                    .load_table_namespace()
-                    .await
-                    .map_err(|_| unavailable())?;
-                if ns
-                    .binding(&payload.name)
-                    .is_some_and(|binding| binding.table_id == head.table_id() && !binding.visible)
-                {
-                    storage
-                        .finish_table_create(head.fence(), head.table_id(), &payload.name)
-                        .await
-                        .map_err(|_| unavailable())?;
-                }
-            }
-            Operation::Drop(_) => storage
-                .finish_table_drop(head.fence(), head.table_id())
-                .await
-                .map_err(|_| unavailable())?,
-            _ => {}
-        }
-        Ok(())
+        Box::pin(self.storage().replay_table_request(binding, budget))
+            .await
+            .map_err(|_| unavailable())
     }
 
     /// Queue entry point for exact request bytes and a captured reader pin.
@@ -275,7 +218,13 @@ impl<B: ObjectStore + 'static> Engine<B> {
     ) -> Result<EncodedResponse, ProtocolError> {
         let request = protocol::parse_request(body)?;
         if request.operation.is_mutation() {
-            return self.execute_mutation(&request, body, fence, None).await;
+            return Box::pin(self.execute_mutation(
+                &request,
+                body,
+                fence,
+                MutationAdmission::Direct,
+            ))
+            .await;
         }
         if self.current_standalone_fence().await? != fence {
             return Err(unavailable());
@@ -327,7 +276,8 @@ impl<B: ObjectStore + 'static> Engine<B> {
         if !request.operation.is_mutation() {
             return Err(failure(ErrorCode::ValidationError, "expected a mutation"));
         }
-        self.execute_mutation(&request, body, fence, captured).await
+        Box::pin(self.execute_mutation(&request, body, fence, MutationAdmission::Queued(captured)))
+            .await
     }
 
     async fn execute_mutation(
@@ -335,29 +285,43 @@ impl<B: ObjectStore + 'static> Engine<B> {
         request: &Request,
         body: &[u8],
         fence: CatalogFence,
-        captured: Option<&TableDescriptor>,
+        admission: MutationAdmission<'_>,
     ) -> Result<EncodedResponse, ProtocolError> {
         let budget = history_budget()?;
         let storage = self.storage();
         let id = request.request_id;
         let binding = match storage.load_table_request(id).await {
-            Ok(binding) => {
-                if !binding.matches_body(body) {
-                    return Err(identity_conflict());
-                }
-                if let Some(decision) = self.replay_table_decision(&binding, budget).await? {
-                    return Ok(terminal(decision));
-                }
-                binding
-            }
+            Ok(binding) => binding,
             Err(StorageError::NotFound) => {
                 if self.current_standalone_fence().await? != fence {
                     return Err(unavailable());
                 }
-                let table_id =
-                    operation_table_id(&request.operation).unwrap_or_else(nabedra_rt::ids::uuid_v4);
+                // An accepted queue record can execute only the binding
+                // created by its true admission, even after a retry or restart.
+                if matches!(admission, MutationAdmission::Queued(_)) {
+                    return Err(unavailable());
+                }
+                let (table_id, head) = match operation_table_id(&request.operation) {
+                    Some(table_id) => {
+                        let head = storage.load_table_head(table_id).await.map_err(|error| {
+                            if error == StorageError::NotFound {
+                                not_found()
+                            } else {
+                                unavailable()
+                            }
+                        })?;
+                        if head.state() != TableHeadState::Live {
+                            return Err(not_found());
+                        }
+                        if head.fence() != fence {
+                            return Err(unavailable());
+                        }
+                        (table_id, Some(head))
+                    }
+                    None => (nabedra_rt::ids::uuid_v4(), None),
+                };
                 storage
-                    .bind_table_request(id, table_id, body)
+                    .bind_table_request(id, table_id, body, fence, head.as_ref())
                     .await
                     .map_err(|err| {
                         if err == StorageError::Conflict {
@@ -369,16 +333,30 @@ impl<B: ObjectStore + 'static> Engine<B> {
             }
             Err(_) => return Err(unavailable()),
         };
+        if !binding.matches_body(body) {
+            return Err(identity_conflict());
+        }
+
         let table_id = binding.table_id();
-        let mut captured = captured.cloned();
         for attempt in 1..=3 {
             if attempt != 1 {
                 nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt - 1)).await;
-                if let Some(decision) = self.replay_table_decision(&binding, budget).await? {
-                    return Ok(terminal(decision));
-                }
             }
-            if self.current_standalone_fence().await? != fence {
+            if let Some(decision) = self.replay_table_decision(&binding, budget).await? {
+                return Ok(terminal(decision));
+            }
+            if let MutationAdmission::Queued(Some(captured)) = admission
+                && binding.admitted_schema() != Some(captured)
+            {
+                return Err(unavailable());
+            }
+            if binding.admitted_fence() != Some(fence)
+                || self
+                    .current_standalone_fence()
+                    .await
+                    .map_err(|_| unavailable())?
+                    != fence
+            {
                 return Err(unavailable());
             }
             if let Operation::Create(payload) = &request.operation {
@@ -391,34 +369,33 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 continue;
             }
 
-            let base = match storage.load_table_head(table_id).await {
-                Ok(base) => base,
-                Err(StorageError::NotFound) => return Err(not_found()),
-                Err(_) => return Err(unavailable()),
-            };
-            if let Some(decision) = self.lookup(&base, &binding, budget).await? {
-                if decision.response_status == 200 {
-                    self.finish_name_change(&request.operation, &base).await?;
-                }
-                return Ok(terminal(decision));
-            }
+            let base = storage
+                .load_table_head(table_id)
+                .await
+                .map_err(|_| unavailable())?;
             if base.state() != TableHeadState::Live {
+                // A different request retired the generation. Recheck history
+                // on the sealed generation before reporting a missing table.
+                if let Some(decision) = self.replay_table_decision(&binding, budget).await? {
+                    return Ok(terminal(decision));
+                }
                 return Err(not_found());
             }
             if base.fence() != fence {
                 return Err(unavailable());
             }
             let snapshot = base.snapshot();
-            let original = captured.get_or_insert_with(|| snapshot.descriptor.clone());
             let decision_id = nabedra_rt::ids::uuid_v4();
-            let planned =
-                match check_column_bindings(original, &snapshot.descriptor, &request.operation) {
-                    Ok(()) => {
-                        self.prepare_mutation(snapshot, &request.operation, decision_id)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
+            let planned = match binding.check_columns(&request.operation, &snapshot.descriptor) {
+                Ok(()) => {
+                    Box::pin(self.prepare_mutation(snapshot, &request.operation, decision_id)).await
+                }
+                Err(StorageError::Conflict) => Err(failure(
+                    ErrorCode::Conflict,
+                    "operation schema changed after admission",
+                )),
+                Err(_) => return Err(unavailable()),
+            };
             let (encoded, next) = match planned {
                 Ok((result, next)) => (response::encode_success(id, &result, false), next),
                 Err(error) if matches!(error.status_code(), 400 | 404 | 409 | 413) => {
@@ -435,8 +412,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 PreparedTablePublication::prepare(base, fence, binding.clone(), next, decision)
             }
             .map_err(|_| unavailable())?;
-            match prepared
-                .publish(storage, budget)
+            match Box::pin(prepared.publish(storage, budget))
                 .await
                 .map_err(|_| unavailable())?
             {
@@ -444,16 +420,17 @@ impl<B: ObjectStore + 'static> Engine<B> {
                     if decision.response_status == 200
                         && matches!(request.operation, Operation::Drop(_))
                     {
-                        storage
-                            .finish_table_drop(fence, table_id)
-                            .await
-                            .map_err(|_| unavailable())?;
+                        return self
+                            .replay_table_decision(&binding, budget)
+                            .await?
+                            .map(terminal)
+                            .ok_or_else(unavailable);
                     }
                     return Ok(terminal(decision));
                 }
                 PublicationOutcome::IdentityConflict => return Err(identity_conflict()),
                 PublicationOutcome::NeedsRecompute => {}
-                PublicationOutcome::Unknown => return Err(unavailable()),
+                PublicationOutcome::Unknown => break,
             }
         }
         self.replay_table_decision(&binding, budget)
@@ -488,37 +465,26 @@ impl<B: ObjectStore + 'static> Engine<B> {
             return Err(response_error(&encoded)?);
         }
         let decision = decision(request, body, None, nabedra_rt::ids::uuid_v4(), encoded)?;
-        match storage
-            .reserve_table(fence, binding, &payload.name, snapshot, decision)
+        match Box::pin(storage.reserve_table(fence, binding, &payload.name, snapshot, decision))
             .await
         {
-            Ok(_) => {}
+            Ok(TableCreateReservation::Reserved(_)) => {}
+            Ok(TableCreateReservation::Rejected(decision)) => return Ok(Some(decision)),
             Err(StorageError::Conflict | StorageError::Ambiguous) => {
-                if let Some(decision) = self.replay_table_decision(binding, budget).await? {
-                    return Ok(Some(decision));
-                }
-                let ns = storage
-                    .load_table_namespace()
-                    .await
-                    .map_err(|_| unavailable())?;
-                if ns.fence() == fence
-                    && !ns.is_frozen()
-                    && ns
-                        .binding(&payload.name)
-                        .is_some_and(|other| other.table_id != table_id)
-                {
-                    return Err(failure(ErrorCode::Conflict, "table name already exists"));
-                }
-                return Ok(None);
+                return self.replay_table_decision(binding, budget).await;
             }
-            Err(error) => return Err(storage_failure(error)),
+            Err(StorageError::LimitExceeded) => {
+                return Err(storage_failure(StorageError::LimitExceeded));
+            }
+            Err(_) => return Err(unavailable()),
         }
         match storage
             .finish_table_create(fence, table_id, &payload.name)
             .await
         {
-            Ok(head) => self.lookup(&head, binding, budget).await,
-            Err(StorageError::Conflict | StorageError::Ambiguous) => Ok(None),
+            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
+                self.replay_table_decision(binding, budget).await
+            }
             Err(_) => Err(unavailable()),
         }
     }
@@ -581,4 +547,283 @@ fn response_error(encoded: &EncodedResponse) -> Result<ProtocolError, ProtocolEr
     serde_json::from_slice::<ErrorResponse>(&encoded.body)
         .map(|response| response.error)
         .map_err(|_| unavailable())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        storage::{Namespace, ObjectKey},
+        test_storage::Fake,
+    };
+    use serde_json::{Value, json};
+
+    fn request(operation: &str, payload: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "request_id": nabedra_rt::ids::uuid_v4(),
+            "operation": operation,
+            "payload": payload,
+        }))
+        .unwrap()
+    }
+
+    async fn execute(
+        engine: &Engine<Fake>,
+        fence: CatalogFence,
+        body: &[u8],
+        pin: Option<&ReaderPin>,
+    ) -> Value {
+        let response = engine
+            .execute_table_request(body, fence, pin)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        body["data"].clone()
+    }
+
+    #[tokio::test]
+    async fn standalone_replays_dropped_generation_and_keeps_old_pins() {
+        let (pool, workers) = WorkerPool::start_with_resources(
+            crate::config::WorkerResources::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let engine = Engine::new(
+            Storage::new(Fake::default(), Namespace::new("sharded").unwrap()),
+            pool,
+            "1 B".parse().unwrap(),
+        );
+        let storage = engine.storage();
+        let fence = CatalogFence {
+            run_id: nabedra_rt::ids::uuid_v4(),
+            scheduler_term: 1,
+        };
+        assert_eq!(
+            engine
+                .initialize_standalone_namespace(fence, false)
+                .await
+                .unwrap(),
+            fence
+        );
+        let create = || {
+            request(
+                "table.create",
+                json!({
+                    "name":"t", "schema":{"id":"int64", "value":"utf8"}, "key":"id",
+                    "format":"parquet", "nullable_columns":["value"],
+                }),
+            )
+        };
+        let original_create = create();
+        let descriptor = execute(&engine, fence, &original_create, None).await;
+        let table_id: Uuid = serde_json::from_value(descriptor["id"].clone()).unwrap();
+        let insert = request(
+            "table.insert_many",
+            json!({
+                "table_id":table_id, "rows":[{"id":1},{"id":2,"value":"old"},{"id":3}],
+            }),
+        );
+        let head_key = format!("sharded/{}", ObjectKey::table_head(table_id).as_str());
+        storage
+            .backend()
+            .state
+            .lock()
+            .unwrap()
+            .put_faults
+            .insert(head_key, (StorageError::Ambiguous, true));
+        assert_eq!(execute(&engine, fence, &insert, None).await, 3);
+        assert!(
+            storage
+                .load_table_head(table_id)
+                .await
+                .unwrap()
+                .snapshot()
+                .index
+                .shard_count
+                > 1
+        );
+        assert_eq!(execute(&engine, fence, &insert, None).await, 3);
+        let namespace_writes = || {
+            storage
+                .backend()
+                .state
+                .lock()
+                .unwrap()
+                .put_keys
+                .iter()
+                .filter(|key| key.as_str() == "sharded/catalog.json")
+                .count()
+        };
+        let name_writes = namespace_writes();
+
+        let get = request("table.get", json!({"table_id":table_id, "key":2}));
+        let get_op = protocol::parse_request(&get).unwrap().operation;
+        let old_pin = engine
+            .pin_operation(&get_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            execute(&engine, fence, &get, Some(&old_pin)).await,
+            json!({"id":2, "value":"old"})
+        );
+        let stale_update = request(
+            "table.update",
+            json!({"table_id":table_id, "key":2, "values":{"value":"stale"}}),
+        );
+        let stale_id = protocol::parse_request(&stale_update).unwrap().request_id;
+        let admitted_head = storage.load_table_head(table_id).await.unwrap();
+        storage
+            .bind_table_request(
+                stale_id,
+                table_id,
+                &stale_update,
+                fence,
+                Some(&admitted_head),
+            )
+            .await
+            .unwrap();
+        let drop_column = request(
+            "table.drop_column",
+            json!({"table_id":table_id, "column":"value"}),
+        );
+        let old_id = descriptor["column_ids"]["value"].as_u64().unwrap();
+        execute(&engine, fence, &drop_column, None).await;
+        let add_column = request(
+            "table.add_column",
+            json!({"table_id":table_id, "column":"value", "type":"utf8"}),
+        );
+        let evolved = execute(&engine, fence, &add_column, None).await;
+        assert!(evolved["column_ids"]["value"].as_u64().unwrap() > old_id);
+        let new_pin = engine
+            .pin_operation(&get_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            execute(&engine, fence, &get, Some(&new_pin)).await,
+            json!({"id":2, "value":null})
+        );
+        engine.release_operation_pin(Some(&new_pin)).await.unwrap();
+
+        let error = engine
+            .execute_table_mutation(&stale_update, fence, Some(&old_pin.snapshot().descriptor))
+            .await
+            .unwrap();
+        assert_eq!(error.status, 409);
+        assert_eq!(
+            engine
+                .execute_table_request(&stale_update, fence, None)
+                .await
+                .unwrap()
+                .body,
+            error.body
+        );
+
+        let delete = request("table.delete", json!({"table_id":table_id, "key":3}));
+        assert_eq!(execute(&engine, fence, &delete, None).await, true);
+        let collect = request(
+            "query.collect",
+            json!({
+                "table_id":table_id, "query":{
+                    "select":["id", "value"], "filter":{"op":"is_null", "column":"value"},
+                    "order_by":null, "limit":null, "group_by":null, "aggregates":null,
+                },
+            }),
+        );
+        let collect_op = protocol::parse_request(&collect).unwrap().operation;
+        let pin = engine
+            .pin_operation(&collect_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            execute(&engine, fence, &collect, Some(&pin)).await,
+            json!([{"id":1,"value":null},{"id":2,"value":null}])
+        );
+        engine.release_operation_pin(Some(&pin)).await.unwrap();
+        assert_eq!(namespace_writes(), name_writes);
+
+        let conflicting_create = create();
+        let rejection = engine
+            .execute_table_request(&conflicting_create, fence, None)
+            .await
+            .unwrap();
+        assert_eq!(rejection.status, 409);
+
+        let drop = request("table.drop", json!({"table_id":table_id}));
+        assert_eq!(execute(&engine, fence, &drop, None).await, Value::Null);
+        let replacement = execute(&engine, fence, &create(), None).await;
+        assert_ne!(replacement["id"], descriptor["id"]);
+        assert_eq!(
+            execute(&engine, fence, &get, Some(&old_pin)).await,
+            json!({"id":2,"value":"old"})
+        );
+        engine.release_operation_pin(Some(&old_pin)).await.unwrap();
+
+        let replacement_id: Uuid = serde_json::from_value(replacement["id"].clone()).unwrap();
+        let abandoned = request(
+            "table.insert",
+            json!({
+                "table_id":replacement_id, "row":{"id":7},
+            }),
+        );
+        let abandoned_id = protocol::parse_request(&abandoned).unwrap().request_id;
+        let admitted_head = storage.load_table_head(replacement_id).await.unwrap();
+        storage
+            .bind_table_request(
+                abandoned_id,
+                replacement_id,
+                &abandoned,
+                fence,
+                Some(&admitted_head),
+            )
+            .await
+            .unwrap();
+        let restart = CatalogFence {
+            run_id: nabedra_rt::ids::uuid_v4(),
+            scheduler_term: 1,
+        };
+        assert_eq!(
+            engine
+                .initialize_standalone_namespace(restart, true)
+                .await
+                .unwrap(),
+            restart
+        );
+        assert_eq!(
+            execute(&engine, restart, &original_create, None).await,
+            descriptor
+        );
+        assert_eq!(execute(&engine, restart, &insert, None).await, 3);
+        assert_eq!(execute(&engine, restart, &drop, None).await, Value::Null);
+        assert_eq!(
+            engine
+                .execute_table_request(&conflicting_create, restart, None)
+                .await
+                .unwrap()
+                .body,
+            rejection.body,
+        );
+        let replay = engine
+            .execute_table_request(&abandoned, restart, None)
+            .await;
+        assert!(matches!(replay, Err(error) if error.outcome == Outcome::Unknown));
+        assert_eq!(
+            storage
+                .load_table_head(replacement_id)
+                .await
+                .unwrap()
+                .snapshot()
+                .index
+                .row_count,
+            0
+        );
+        assert_eq!(
+            engine.list().await.unwrap()[0].id.to_string(),
+            replacement["id"].as_str().unwrap()
+        );
+        workers.shutdown().await.unwrap();
+    }
 }

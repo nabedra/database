@@ -581,12 +581,23 @@ pub(super) fn fold_arrow<'a>(
     memory_limit: u64,
 ) -> Result<Groups, ProtocolError> {
     let mut groups = Groups::default();
+    fold_arrow_into(&mut groups, table, query, rows, memory_limit)?;
+    Ok(groups)
+}
+
+pub(super) fn fold_arrow_into<'a>(
+    groups: &mut Groups,
+    table: &TableDescriptor,
+    query: &Query,
+    rows: impl IntoIterator<Item = (&'a RecordBatch, usize)>,
+    memory_limit: u64,
+) -> Result<(), ProtocolError> {
     for (batch, row) in rows {
-        fold_row(&mut groups, table, query, memory_limit, |column| {
+        fold_row(groups, table, query, memory_limit, |column| {
             ScalarRef::from_arrow(batch, column, row)
         })?;
     }
-    Ok(groups)
+    Ok(())
 }
 
 fn fold_row<'a>(

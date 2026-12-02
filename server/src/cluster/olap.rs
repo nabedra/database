@@ -1,10 +1,9 @@
 //! Runtime access to sharded OLAP control records.
 use crate::{
     node::http::{Result, failure, unavailable},
-    protocol::{ErrorCode, Operation},
+    protocol::ErrorCode,
     storage::{
-        CatalogFence, Decision, HistoryBudget, HistoryLookup, ObjectStore, Storage, StorageError,
-        TableHeadState,
+        CatalogFence, Decision, HistoryBudget, ObjectStore, Storage, StorageError, TableHeadState,
     },
 };
 use std::time::Duration;
@@ -23,40 +22,23 @@ pub(crate) async fn decision<B: ObjectStore>(
     if exact_body.is_some_and(|body| !binding.matches_body(body)) {
         return Err(failure(ErrorCode::Conflict));
     }
-    let head = match storage.load_table_head(binding.table_id()).await {
-        Ok(head) => head,
-        Err(StorageError::NotFound) => return Ok(None),
-        Err(_) => return Err(unavailable()),
-    };
+    replay(storage, &binding).await
+}
+
+pub(crate) async fn replay<B: ObjectStore>(
+    storage: &Storage<B>,
+    binding: &crate::storage::TableRequestBinding,
+) -> Result<Option<Decision>> {
     let budget = HistoryBudget::new(
         4096,
         64 << 20,
         nabedra_rt::time::now() + Duration::from_secs(30),
     )
     .map_err(|_| unavailable())?;
-    let decision = match storage.lookup_table_decision(&head, &binding, budget).await {
-        Ok(HistoryLookup::Found(decision)) => decision,
-        Ok(HistoryLookup::Absent) => return Ok(None),
-        Ok(HistoryLookup::IdentityConflict) => return Err(failure(ErrorCode::Conflict)),
-        Err(_) => return Err(unavailable()),
-    };
-    if decision.response_status == 200 {
-        match crate::protocol::parse_request(decision.request_body.as_bytes())?.operation {
-            Operation::Create(create) if head.state() == TableHeadState::Live => {
-                let namespace = storage.load_table_namespace().await.map_err(|_| unavailable())?;
-                if namespace.binding(&create.name).is_some_and(|b| {
-                    b.table_id == head.table_id() && !b.visible
-                }) {
-                    storage.finish_table_create(head.fence(), head.table_id(), &create.name)
-                        .await.map_err(|_| unavailable())?;
-                }
-            }
-            Operation::Drop(_) => storage.finish_table_drop(head.fence(), head.table_id())
-                .await.map_err(|_| unavailable())?,
-            _ => {}
-        }
-    }
-    Ok(Some(decision))
+    storage
+        .replay_table_request(binding, budget)
+        .await
+        .map_err(|_| unavailable())
 }
 
 /// Schedule a bounded page on each tick. The cursor cycles even after an
@@ -88,6 +70,16 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
                 if cold_start {
                     match storage.load_reader_pin(table, pin).await {
                         Ok(active) if active.fence().run_id != fence.run_id => {
+                            // Read the pin before checking authority. If a
+                            // newer run had already acquired it, this check
+                            // sees that run's namespace and refuses release.
+                            let current = storage.load_table_namespace().await?;
+                            if current.fence() != fence
+                                || current.is_frozen()
+                                || current.owner_cluster() != owner
+                            {
+                                return Err(StorageError::Conflict);
+                            }
                             storage.release_reader_pin(table, pin).await?;
                         }
                         Ok(_) | Err(StorageError::NotFound) => {}
@@ -99,7 +91,8 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
                 storage.sweep_retired_table(table, 128).await?;
             }
             Ok::<_, StorageError>(())
-        }.await;
+        }
+        .await;
         if let Err(error) = result {
             eprintln!("nabedra-db: OLAP maintenance for {table} will retry ({error})");
         }

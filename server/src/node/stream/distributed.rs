@@ -451,6 +451,33 @@ impl Driver for WorkerDriver {
     }
 }
 
+pub(in crate::node) fn start_pin_reaper(
+    worker: &Arc<Worker>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let worker = worker.clone();
+    nabedra_rt::task::spawn(async move {
+        let mut after = None;
+        while !*stop.borrow() {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = nabedra_rt::time::sleep(Duration::from_secs(1)) => {}
+            }
+            if let Some(record) = worker.queue.streams.expired_pin(after.as_ref(), now_ms()) {
+                after = Some(record.entry.key.clone());
+                let driver = WorkerDriver(worker.clone(), record.entry.version.term);
+                let _ = nabedra_rt::time::timeout(
+                    Duration::from_secs(5),
+                    super::reclaim_expired(&driver, record),
+                )
+                .await;
+            } else {
+                after = None;
+            }
+        }
+    })
+}
+
 impl Worker {
     pub(in crate::node) async fn recover_streams_before_handoff(
         &self,

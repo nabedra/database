@@ -1,8 +1,8 @@
 id = "olap-sharded-process"
 module = "olap"
 kinds = ["D", "H", "R"]
-guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-STR-G01"]
-scenarios = ["U01", "M01", "ST01", "ST02"]
+guarantees = ["OLAP-G05", "OLAP-G06", "OLAP-G07", "OLAP-STR-G01"]
+scenarios = ["R04", "T06", "U01", "M01", "ST01", "ST02"]
 tiers = ["T1"]
 command = ["bash", "-ec", '''
 trial=$(mktemp -d)
@@ -13,7 +13,7 @@ python3 scripts/testing/repeat_gate.py - <<'JSON'
   "id":"MaintenanceTests::test_scoped_pagination_and_exact_deletion"}]
 JSON
 cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap --bin nabedra-db
-for scenario in rows bytes sharded; do
+for scenario in rows bytes replay sharded; do
   python3 -u scripts/testing/realenv/rel_e2e_olap.py "$scenario" --directory "$trial/$scenario" ||
     { tail -n 100 "$trial/$scenario"/*.log >&2; exit 1; }
 done
