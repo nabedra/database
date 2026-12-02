@@ -341,19 +341,30 @@ async fn st03_close_releases_in_progress_prefetch() {
         operation(&engine, "table.get", json!({"table_id": table, "key": 9})).await,
         json!({"id": 9, "text": "row-9"})
     );
-    let closed = local
-        .call(
+    let closed = {
+        let closing = local.call(
             &engine,
             run,
             Request::Close {
                 run_id: run,
                 stream_id: opened.stream_id,
             },
-        )
-        .await
-        .unwrap();
+        );
+        tokio::pin!(closing);
+        // Draining a local object read precedes release of the table pin.
+        // Let the store finish the read once close has reached that barrier.
+        tokio::select! {
+            biased;
+            _ = &mut closing => panic!("close released the active reader"),
+            _ = std::future::ready(()) => {}
+        }
+        gate.release.add_permits(1);
+        nabedra_rt::time::timeout(Duration::from_secs(5), closing)
+            .await
+            .expect("close did not finish after the active prefetch drained")
+            .unwrap()
+    };
     assert!(matches!(closed, Reply::Closed));
-    gate.release.add_permits(1);
     settled(&activity).await;
     assert!(ready(&activity).is_empty());
     assert_eq!(local.registry.outputs.available_permits(), total_outputs);
