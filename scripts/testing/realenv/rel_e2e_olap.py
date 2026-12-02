@@ -5,6 +5,7 @@ Run from the repository root with the checkout ORM installed in a venv.
 The default local cluster runs the documented conditional HTTP store fixture.
 The sharded case runs a million rows through two or more real worker processes.
 With --s3 it uses NABEDRA_TEST_S3_BUCKET and standard AWS credentials instead.
+S3 needs the AWS CLI and permission to list and delete object versions.
 Use --url and NABEDRA_TOKEN to run individual cases against a standalone server.
 """
 import argparse
@@ -594,7 +595,7 @@ def verify_demo_scan(db, table, cluster, checksum, stage):
     stream_rows = decoded_bytes = 0
     with table.query().select("id", "bucket", "payload").stream(batch_rows=4096) as batches:
         for batch in batches:
-            assert 0 < len(batch) <= 4096
+            assert 0 < len(batch) == min(4096, DEMO_ROWS - stream_rows)
             for row in batch:
                 assert row["id"] == stream_rows and row["bucket"] == stream_rows % DEMO_GROUPS
                 data = row["payload"].encode()
@@ -602,7 +603,8 @@ def verify_demo_scan(db, table, cluster, checksum, stage):
                 decoded_bytes += len(data)
                 stream_rows += 1
     digest = actual.hexdigest()
-    assert stream_rows == DEMO_ROWS and decoded_bytes == DEMO_ROWS * len(demo_payload(0)) > 64 << 20
+    assert stream_rows == DEMO_ROWS
+    assert decoded_bytes == DEMO_ROWS * len(demo_payload(0)) and decoded_bytes > (64 << 20)
     assert digest == checksum, (stage, digest, checksum)
     report("sharded-scan", stage=stage, rows=stream_rows, decoded_bytes=decoded_bytes,
            sha256=digest, shards=len(shards), workers=workers, groups=grouped)
@@ -664,15 +666,23 @@ def sharded_demo(db, cluster):
     ]
     report("sharded-schema", table_id=table.id, verdict="pass")
 
-    assert cluster.has_data_versions(table.id), "missing live data before drop"
-    table.drop()
-    replacement = db.create_table(table.name, schema, key="id")
-    assert replacement.id != table.id
     survivor = {"id": 0, "bucket": 0, "payload": "replacement"}
-    replacement.insert(survivor)
-    assert cluster.has_data_versions(replacement.id)
+    head_key = f"table-control/heads/{table.id}.json"
+    with table.query().select("id", "payload").stream(batch_rows=1, prefetch_batches=0) as pinned:
+        assert next(pinned) == [{"id": 0, "payload": demo_payload(0)}]
+        assert cluster.has_data_versions(table.id), "missing live data before drop"
+        pins = set(cluster.read_object(head_key)["pins"])
+        assert pins, "stream open did not pin the live head"
+        table.drop()
+        replacement = db.create_table(table.name, schema, key="id")
+        assert replacement.id != table.id
+        replacement.insert(survivor)
+        head = cluster.read_object(head_key)
+        assert head["state"] == "retired" and pins.intersection(head["pins"])
+        assert cluster.has_data_versions(table.id) and cluster.has_data_versions(replacement.id)
+        assert next(pinned) == [{"id": 1, "payload": demo_payload(1)}]
     wait_for(lambda: not cluster.has_data_versions(table.id), "retired versions were not swept", 180)
-    assert cluster.read_object(f"table-control/heads/{table.id}.json")["state"] == "retired"
+    assert cluster.read_object(head_key)["state"] == "retired"
     expected(NotFoundError, lambda: table.get(0), "sharded-retired-handle")
     assert replacement.query().collect() == [survivor]
     assert cluster.has_data_versions(replacement.id)
@@ -1162,8 +1172,8 @@ def main():
         args.workers = 2 if args.case == "sharded" else 1
     if args.workers < 1:
         parser.error("--workers must be positive")
-    if args.case == "sharded" and (args.url or args.workers < 2):
-        parser.error("sharded requires a managed process cluster with at least two workers")
+    if args.case == "sharded" and (args.url or not 2 <= args.workers <= 4):
+        parser.error("sharded requires a managed process cluster with two to four workers")
     if args.s3 and args.case != "sharded":
         parser.error("--s3 requires the sharded case")
     if args.s3 and not os.environ.get("NABEDRA_TEST_S3_BUCKET"):

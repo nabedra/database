@@ -1,4 +1,4 @@
-{"schema":"nabedra.catalog/1","count":3520,"tests":[
+{"schema":"nabedra.catalog/1","count":3521,"tests":[
 {"file":"orm/python/tests/events/test_client.py","hash":"202d453fc9458842","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_ack_uses_exact_offset_and_rejects_foreign_delivery_before_request","lang":"python"},
 {"file":"orm/python/tests/events/test_client.py","hash":"1c426c67dd348a60","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_claim_reuses_uuid_after_missing_response","lang":"python"},
 {"file":"orm/python/tests/events/test_client.py","hash":"b8d2b5c0d984c70e","id":"orm/python/tests/events/test_client.py::ClientWireTests::test_error_metadata_and_duplicate_fields","lang":"python"},
@@ -350,6 +350,7 @@
 {"file":"scripts/test_lifecycle_cleanup.py","hash":"baf29e4d83868516","id":"scripts/test_lifecycle_cleanup.py::CleanupTest::test_tls_cleanup_depends_on_observed_exit","lang":"python"},
 {"file":"scripts/test_local_store.py","hash":"ac48077dad479c38","id":"scripts/test_local_store.py::LocalStoreTests::test_conditional_tcp_storage_and_restart","lang":"python"},
 {"file":"scripts/test_local_store.py","hash":"6f58bf3d0776015c","id":"scripts/test_local_store.py::LocalStoreTests::test_post_commit_response_loss_is_recovered_by_get","lang":"python"},
+{"file":"scripts/test_local_store.py","hash":"6715f842c4b63bf5","id":"scripts/test_local_store.py::MaintenanceTests::test_scoped_pagination_and_exact_deletion","lang":"python"},
 {"file":"scripts/test_local_store.py","hash":"d73334892739dcad","id":"scripts/test_local_store.py::TestFaultTests::test_delayed_apply_checks_its_condition_late","lang":"python"},
 {"file":"scripts/test_local_store.py","hash":"5c5e2a8f91e9a845","id":"scripts/test_local_store.py::TestFaultTests::test_get_faults","lang":"python"},
 {"file":"scripts/test_local_store.py","hash":"0f7903dc8d264bae","id":"scripts/test_local_store.py::TestFaultTests::test_header_is_ignored_without_the_flag","lang":"python"},

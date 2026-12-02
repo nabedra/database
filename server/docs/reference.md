@@ -43,9 +43,7 @@ A configured provider can establish a new empty run only after fresh inventory
 proves that every retained member stopped, as described in
 [provider configuration](../../docs/testing/provisioning-adapters.md).
 
-A brand new namespace creates a fenced format 6 catalog. Format 6 is the only
-catalog format: a root of any other format is refused at startup and never
-migrated.
+A fresh OLAP deployment initializes a fenced format 7 namespace. Use a fresh prefix when moving from a format 6 catalog.
 
 For local `serve`, `--execution-config PATH` and `--resources-config PATH` read
 strict JSON configuration objects matching
@@ -556,7 +554,7 @@ distributed idle proof.
 
 ## Existing storage and cluster compatibility
 
-OLAP 0.3.0 accepts fenced catalog format 6. Reuse an existing prefix only with
+The sharded OLAP engine accepts namespace format 7. Reuse an existing prefix only with
 a compatible catalog and the original deployment identity. Preserve the
 configuration, auth file, cluster name and worker template settings for a
 supervised deployment. Reopen native data with native `nabedra-db serve`.

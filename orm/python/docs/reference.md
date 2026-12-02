@@ -511,21 +511,13 @@ Queries scan partitions on persistent local OS worker threads and combine
 results with global ordering, ascending-primary-key ties, limit, projection and
 count semantics. Worker count is independent of partition count and can change
 on restart. A fenced worker scheduler shares compute and memory across requests.
-Mutation preparation produces private immutable files, then one conditional
-catalog update publishes the full operation and its durable decision.
+Mutation preparation writes immutable shard and index objects. A conditional update to the table head publishes the operation and its durable decision.
 
-Partitions do not multiply the limits above. New closed Parquet files, including
-metadata, have a 64 MiB hard cap of 67,108,864 bytes. A singleton may exceed a
-smaller configured target but never the cap; an impossible file fails the whole
-mutation. Empty tables have no files. A new target affects new or rewritten
-ranges without repacking unchanged files. OLAP opens fenced catalog format 6.
-It supports both Legacy and Partitioned table layouts. A data change rewrites
-a Legacy table as Partitioned. The server refuses older catalog formats.
-Historical objects remain in S3 with no garbage collection.
+Each Parquet shard has a decoded memory budget of 64 MiB. The writer splits rows by primary-key range to fit the budget. A single row that exceeds it fails the mutation. Dropping a table retires its UUID. Cleanup reclaims that generation's data after its readers finish. Use a fresh format 7 namespace for the demo.
 
 The API provides atomic batches, basic aggregates and direct OLAP row
 and Arrow snapshot streaming. General transactions across calls, joins,
-schema migrations, model decorators, relationships and indexes are unavailable.
+model decorators, relationships and indexes are unavailable.
 
 See the [server guide](https://github.com/nabedra/database/blob/main/server/docs/reference.md#configuration)
 for size syntax and worker configuration, and the
