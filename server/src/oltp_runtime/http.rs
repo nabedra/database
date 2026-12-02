@@ -885,6 +885,85 @@ mod tests {
         assert_eq!(script.submits.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn nullable_schema_wire_requests_are_rejected_before_oltp_admission() {
+        use serde_json::json;
+
+        let script = Arc::new(Script::new(
+            Ok(()),
+            ProtocolError::from(RequestError::Unreachable),
+        ));
+        let app = router_for(script.clone(), TOKEN.into(), DATABASE.into()).unwrap();
+        let table_id = nabedra_rt::ids::uuid_v4();
+        let query = |filter| {
+            json!({"table_id": table_id, "query": {
+                "filter": filter, "select": null, "group_by": null, "aggregates": null,
+                "order_by": null, "limit": null
+            }})
+        };
+        let cases = [
+            (
+                "table.create",
+                json!({
+                    "name": "items", "schema": {"id": "int64", "value": "int64"},
+                    "key": "id", "format": "parquet", "nullable_columns": ["value"]
+                }),
+                "validation_error",
+            ),
+            (
+                "table.insert",
+                json!({
+                    "table_id": table_id, "row": {"id": 1, "value": null}
+                }),
+                "validation_error",
+            ),
+            (
+                "query.collect",
+                query(json!({
+                    "op": "not", "arg": {"op": "is_not_null", "column": "value"}
+                })),
+                "validation_error",
+            ),
+            (
+                "query.count",
+                query(json!({
+                    "op": "eq", "column": "value", "value": null
+                })),
+                "validation_error",
+            ),
+            (
+                "table.add_column",
+                json!({
+                    "table_id": table_id, "column": "value", "type": "int64"
+                }),
+                "unsupported_operation",
+            ),
+            (
+                "table.drop_column",
+                json!({
+                    "table_id": table_id, "column": "value"
+                }),
+                "unsupported_operation",
+            ),
+        ];
+        for (operation, payload, code) in cases {
+            let request_id = nabedra_rt::ids::uuid_v4();
+            let body =
+                json!({"request_id": request_id, "operation": operation, "payload": payload})
+                    .to_string();
+            assert!(protocol::parse_request(body.as_bytes()).is_ok(), "{body}");
+            let (status, result) = send(app.clone(), body).await;
+            assert_eq!(status, 400, "{operation}: {result}");
+            assert_eq!(result["request_id"], json!(request_id));
+            assert_eq!(result["error"]["code"], code, "{operation}: {result}");
+            assert_eq!(
+                result["error"]["outcome"], "not_applied",
+                "{operation}: {result}"
+            );
+        }
+        assert_eq!(script.submits.load(Ordering::SeqCst), 0);
+    }
+
     /// PERF1 (BENCH2 limit 1; O03, D01): direct requests waiting on their
     /// leader's commit do not hold the queued lane's two workers. Before the
     /// fix, two in flight held both workers, two more waited and the fifth

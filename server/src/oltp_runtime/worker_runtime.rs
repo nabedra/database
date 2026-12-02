@@ -1301,7 +1301,7 @@ impl WorkerRuntime {
                     })
                     .ok_or_else(unknown)?;
                 let owner = Arc::new(resources.reserve_scratch(ByteClass::Data, budget)?);
-                let request = protocol::parse_request(body.as_ref())?;
+                let request = protocol::parse_oltp_request(body.as_ref())?;
                 Ok((request, owner))
             })
             .await

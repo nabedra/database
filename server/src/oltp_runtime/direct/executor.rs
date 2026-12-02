@@ -319,7 +319,7 @@ impl DirectExecutor {
                 "direct request digest differs from its body",
             )));
         }
-        let parsed = protocol::parse_request(request.body.as_slice()).map_err(failed)?;
+        let parsed = protocol::parse_oltp_request(request.body.as_slice()).map_err(failed)?;
         if parsed.request_id != request.request_id {
             return Err(failed(invalid("direct request id differs from its body")));
         }

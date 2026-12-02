@@ -267,6 +267,8 @@ impl OutcomeTable {
             key: self.key.as_str().to_owned(),
             format: TableFormat::Parquet,
             schema,
+            nullable_columns: Default::default(),
+            column_ids: BTreeMap::new(),
         };
         descriptor.validate()?;
         Ok(descriptor)

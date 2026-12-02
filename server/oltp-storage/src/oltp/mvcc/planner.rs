@@ -225,10 +225,7 @@ impl NativePlanner {
     ) -> Result<PlannedOperation, PlanError> {
         let operation = self
             .cpu(owner.clone(), move || {
-                if let Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) = &operation
-                {
-                    p.query.validate_oltp()?;
-                }
+                operation.validate_oltp()?;
                 operation.validate()?;
                 Ok(operation)
             })
@@ -637,6 +634,8 @@ impl NativePlanner {
             schema: payload.schema,
             key: payload.key,
             format: payload.format,
+            nullable_columns: Default::default(),
+            column_ids: BTreeMap::new(),
         };
         descriptor.validate()?;
         let guard = self
@@ -1151,7 +1150,11 @@ fn table_id(op: &Operation) -> Option<Uuid> {
         Operation::Get(p) | Operation::Delete(p) => Some(p.table_id),
         Operation::Update(p) => Some(p.table_id),
         Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => Some(p.table_id),
-        _ => None,
+        Operation::Create(_)
+        | Operation::Describe(_)
+        | Operation::List(_)
+        | Operation::AddColumn(_)
+        | Operation::DropColumn(_) => None,
     }
 }
 fn key_sort(key: &Key) -> Vec<u8> {

@@ -236,6 +236,14 @@ fn hash_predicate<'a>(
                 }
             }
         }
+        Predicate::Null(test) => {
+            let tag = match test {
+                crate::protocol::NullPredicate::IsNull { .. } => b"z",
+                crate::protocol::NullPredicate::IsNotNull { .. } => b"Z",
+            };
+            digest.update(tag);
+            identifier(test.column(), digest);
+        }
         Predicate::Logical(LogicalPredicate::And { args }) => {
             digest.update(b"a");
             for predicate in args {

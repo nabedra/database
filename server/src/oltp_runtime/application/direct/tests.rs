@@ -185,6 +185,8 @@ fn descriptor(table: Uuid) -> TableDescriptor {
         ]),
         key: "id".into(),
         format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: BTreeMap::new(),
     }
 }
 
