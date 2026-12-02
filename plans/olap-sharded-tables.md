@@ -1,4 +1,4 @@
-﻿# Sharded OLAP tables for the ECS demo
+# Sharded OLAP tables for the ECS demo
 
 Status: proposed protocol under review. Base bc7d76ca.
 
@@ -18,7 +18,7 @@ SDK -> API -> scheduler -> coordinator -> workers on ECS/EC2
 recovery worker ----------------- S3 retired table records and paged deletion
 ```
 
-A namespace entry binds the user name to a UUID. A bounded table head commits the schema, partition-index root, durable decision index and table fence in a single conditional replace. Each index page is bounded and immutable. Copy only affected search paths. Stage new shards and pages before publishing. CAS losers replan from the winning head. Name changes may contend at the namespace. Operations on distinct live tables must have no shared publication CAS.
+The [range-index appendix](olap-shard-index.md) defines page boundaries, routing, split behavior and the ordered scan window. A namespace entry binds the user name to a UUID. A bounded table head commits the schema, partition-index root, durable decision index and table fence in a single conditional replace. Each index page is bounded and immutable. Copy only affected search paths. Stage new shards and pages before publishing. CAS losers replan from the winning head. CREATE first reserves a UUID in a non-visible namespace entry under the current term. It then initializes the control head and finally publishes the name by conditional replacement of that reservation. Recovery handles a reservation with an absent head. Name changes may contend at the namespace. Operations on distinct live tables must have no shared publication CAS.
 
 A run or term change must fence every affected table before new-run admission for it. Reading the global term and then publishing to an unchanged table head leaves a stale-writer race. Recovery must retain the original table and request identity after a lost reply and after the table is gone. Keep replay records required after deletion outside the deleted prefix. Resolve ambiguous publication from durable history before classifying a retry.
 
@@ -39,7 +39,7 @@ Trace OLAP-G01–G05 across independent heads and run fences, OLAP-STR-G01 and r
 
 On ECS across two or more distinct EC2 hosts, load one million known rows exceeding 64 MiB total, verify grouped aggregates and streaming checksums, and observe work on multiple workers. Repeat after worker replacement. Demonstrate independent table commits under concurrent writes and verify S3 listings after drop. Record actual deployment, dataset, SHA, host placement and measurements.
 
-Independent read, model coverage, mutants and attested check runs are pending.
+The independent review is recorded below. The model check IDs are olap-sharded-tables, olap-shard-fence, olap-shard-schema and olap-shard-admission. Local model runs and mutant traces are documented beside the specs. CI evidence must match the final design commit.
 
 ### Independent Astra review and required failure cuts
 
@@ -59,3 +59,5 @@ The control objects required for replay and recovery belong under a reserved dat
 Reuse the existing tables/<uuid>/ prefix as the table folder. Namespace resolution maps a human name to this UUID once. Keep immutable Parquet shards and key-range manifest pages below the UUID prefix. Store control heads, retry bindings and retirement records in disjoint typed paths. Each worker uses the same S3 bucket and database prefix. ECS worker tasks use distinct node IDs, reachable advertised endpoints and the existing worker enrollment flow. Verify two distinct EC2 container instances and at least one successful shard job on each before claiming multi-host execution.
 
 Use a fresh demo prefix with the new catalog format. Old writers reject the new root version. Startup validates format before enrollment or mutation. For a versioned test bucket, enumerate and delete only object versions and delete markers owned by the retired UUID. Handle partial batch-delete failures and pagination across retries. An empty version listing for that generation is the physical deletion oracle.
+
+The demo owner confirmed there is currently no deployed ECS environment. During development, exercise independent worker processes, S3-compatible storage, worker replacement and networked requests. Record real S3 separately when the repository test bucket is available. Record live ECS placement and worker replacement as pending until an ECS-on-EC2 environment exists.

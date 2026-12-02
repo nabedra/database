@@ -213,6 +213,10 @@ prove the pipeline end to end.
 | testing | `selftest/TwoPhase.tla` | none: the tooling self-test | `specs-selftest`, `specs-selftest-trace`, `specs-selftest-large` | none |
 | olap | `olap/partition-cache/PartitionCache.tla` | OLAP-G01, OLAP-G06, OLAP-G07, OLAP-G08, SCHED-G01 | `olap-partition-cache` | [Worker-local partition cache](../plans/olap-warm-read-latency.md) |
 | olap | `olap/partition-cache-budget/PartitionCacheBudget.tla` | OLAP-G07, SCHED-G01 | `olap-partition-cache-budget` | [Standalone cache budget](olap/partition-cache-budget/README.md) |
+| olap | `olap/shard-fence/ShardFence.tla` | OLAP-G02 through OLAP-G05, SCHED-G04 | `olap-shard-fence` | [Per-table term takeover](olap/shard-fence/README.md) |
+| olap | `olap/shard-schema/ShardSchema.tla` | OLAP-G01, OLAP-G02, OLAP-G06 | `olap-shard-schema` | [Schema evolution](olap/shard-schema/README.md) |
+| olap | `olap/shard-schema/admission/ShardAdmission.tla` | OLAP-G07, SCHED-G01 | `olap-shard-admission` | [Shard memory](olap/shard-schema/README.md) |
+| olap | `olap/sharded-tables/OlapShardedTables.tla` | OLAP-G01 through OLAP-G05, OLAP-STR-G01 | `olap-sharded-tables` | [Sharded table lifecycle](olap/sharded-tables/README.md) |
 | sim | `sim/disk/SimDisk.tla` | Disk fault model | `sim-sim-disk` | [Simulator design review](sim/README.md) |
 | sim | `sim/net/SimNet.tla` | Stream fault model | `sim-sim-net` | [Simulator design review](sim/README.md) |
 | sim | `sim/net-rpc/SimNetRpc.tla` | RPC fault model | `sim-sim-net-rpc` | [Simulator design review](sim/README.md) |

@@ -99,7 +99,8 @@ ReleaseName ==
 \* Submission snapshots the target head alone. A store PUT may outlive
 \* the issuing workers and the namespace term under which it was sent.
 Accept(r, t) ==
-    /\ Serving /\ Bound(t) /\ heads[t].state = "live" /\ heads[t].term = Term
+    /\ Serving \/ (Mutant = "admit_before_barrier" /\ workers > 0)
+    /\ Bound(t) /\ heads[t].state = "live" /\ heads[t].term = Term
     /\ requests[r].phase = "unused"
     /\ requests' = [requests EXCEPT ![r] =
                          [EmptyRequest EXCEPT !.table = t, !.term = Term, !.phase = "queued"]]
@@ -132,11 +133,22 @@ ApplyMutation(r, lost) ==
 DeliverMutation(r) == ApplyMutation(r, FALSE)
 LoseMutationReply(r) == ApplyMutation(r, TRUE)
 
+\* The client can time out before the store has ordered the PUT. The
+\* in-flight PUT still races the fence after this observation.
+TimeoutMutation(r) ==
+    /\ requests[r].put # None /\ requests[r].phase = "queued"
+    /\ requests' = [requests EXCEPT ![r].phase = "uncertain",
+                   ![r].receipt = IF Mutant = "false_not_applied"
+                                  THEN [outcome |-> "not_applied", table |-> requests[r].table]
+                                  ELSE None]
+    /\ UNCHANGED <<ns, heads, creates, recovery, mode, workers, ownerPaused>>
+
 RejectMutationCAS(r) ==
     /\ requests[r].put # None
     /\ LET h == heads[requests[r].table] IN
        h.state # "live" \/ ~MatchesHead(requests[r].put, h)
-    /\ requests' = [requests EXCEPT ![r].put = None]
+    /\ requests' = [requests EXCEPT ![r].put = None,
+                       ![r].phase = IF Pending(r) THEN "queued" ELSE @]
     /\ UNCHANGED <<ns, heads, creates, recovery, mode, workers, ownerPaused>>
 
 RestartCoordinator(r) ==
@@ -148,10 +160,7 @@ ResolveLostReply(r) ==
     /\ Serving /\ requests[r].phase \in {"uncertain", "lookup"}
     /\ LET t == requests[r].table IN
        /\ Decided(r, t)
-       /\ requests' = [requests EXCEPT ![r].phase = "done",
-                          ![r].receipt = IF Mutant = "false_not_applied"
-                                          THEN [outcome |-> "not_applied", table |-> t]
-                                          ELSE Committed(t)]
+       /\ requests' = [requests EXCEPT ![r].phase = "done", ![r].receipt = Committed(t)]
     /\ UNCHANGED <<ns, heads, creates, recovery, mode, workers, ownerPaused>>
 
 ResolveRetired(r) ==
@@ -165,7 +174,8 @@ ReplayAfterRecreate(r) ==
     /\ Serving /\ requests[r].table = Original /\ Bound(Replacement)
     /\ heads[Replacement].state = "live" /\ Decided(r, Original)
     /\ requests[r].replay = None
-    /\ LET t == IF Mutant = "replay_by_name" THEN ns.names[Main].table ELSE requests[r].table
+    /\ LET t == IF Mutant = "replay_by_name" /\ requests[r].phase \in {"uncertain", "lookup"}
+                THEN ns.names[Main].table ELSE requests[r].table
        IN requests' = [requests EXCEPT ![r].replay =
                            IF Decided(r, t) THEN Committed(t) ELSE Abandoned(t)]
     /\ UNCHANGED <<ns, heads, creates, recovery, mode, workers, ownerPaused>>
@@ -255,7 +265,8 @@ Next ==
     \/ SealOriginal \/ ReleaseName
     \/ \E r \in Requests, t \in Generations : Accept(r, t)
     \/ \E r \in Requests : SubmitMutation(r) \/ DeliverMutation(r) \/ LoseMutationReply(r)
-                             \/ RejectMutationCAS(r) \/ RestartCoordinator(r) \/ ResolveLostReply(r)
+                             \/ TimeoutMutation(r) \/ RejectMutationCAS(r)
+                             \/ RestartCoordinator(r) \/ ResolveLostReply(r)
                              \/ ResolveRetired(r) \/ ReplayAfterRecreate(r)
     \/ StopWorker \/ PauseOwner \/ BeginTakeover
     \/ ReadBindingPage \/ ReadHeadForFence \/ RetryFenceCAS \/ PublishFence \/ ResumeAdmission
@@ -303,6 +314,10 @@ G04_BarrierCoversBindings ==
                 IF heads[b.table].state = "absent" THEN b.term = Term
                 ELSE heads[b.table].term = Term
 
+G04_AdmissionAfterBarrier ==
+    [][\A r \in Requests :
+        (requests[r].phase = "unused" /\ requests'[r].phase # "unused") => ~Recovering]_vars
+
 \* Compare the submitting writer's snapshot with the pre-state of the
 \* precise head it changed. Namespace term advance alone has no effect.
 G04_TableFenceOrdersPUT ==
@@ -318,13 +333,15 @@ G04_TakeoverCompletes == Recovering ~> ~Recovering
 \* original control head even after the name resolves to a new UUID.
 G05_ReplayOriginal ==
     \A r \in Requests :
-        requests[r].replay # None => requests[r].replay = Committed(requests[r].table)
+        LET q == requests[r] IN
+        q.replay # None => q.replay = Committed(q.table) /\ Decided(r, q.table)
 
 \* SCHED-G04/R02/R04/R05. Warm takeover keeps queued work even if only
 \* one copy survives. Cold start settles old receipts from durable heads
 \* only after all heads are fenced, leaving no runnable old work.
 S04_WarmKeepsPending ==
-    [][(mode = "warm" /\ Recovering /\ ~Recovering') =>
+    [][((mode = "warm" /\ Recovering /\ ~Recovering') \/
+        (mode = "old" /\ workers' \in 1..(workers - 1))) =>
          \A r \in Requests : Pending(r) => Pending(r)']_vars
 
 S04_ColdSettlesOldWork ==

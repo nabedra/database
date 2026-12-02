@@ -104,3 +104,30 @@ python3 scripts/testing/tla_check.py specs/olap/shard-schema/admission ShardAdmi
 
 Each mutant names the property it must break in its config. The runner
 checks the unmutated control and reports the counterexample length.
+
+## Local results
+
+Pinned TLC 1.8.0 completed both exhaustive searches and checked liveness.
+These results are local and unattested.
+
+| Model | Distinct states | Depth | Actions reached | Mutants caught |
+| --- | ---: | ---: | ---: | ---: |
+| ShardSchema | 733,556 | 23 | 11 | 12 |
+| ShardAdmission | 8,372 | 13 | 9 | 7 |
+
+| Property | Mutant and counterexample length in states |
+| --- | --- |
+| `G01_AtomicPublication` | `partial_shards` (4), `split_schema_data` (5), `drop_range_on_split` (5) |
+| `RequiredKeyPresent` | `skip_required_key` (5) |
+| `G02_HeadCAS` | `skip_edit_cas` (7), `skip_write_cas` (7) |
+| `G02_PendingSettles` | `stall_stale_write` (7, lasso) |
+| `StableColumnIds` | `reuse_dropped_id` (7) |
+| `StableWriteBindings` | `rebind_by_name` (12) |
+| `G06_PinnedSnapshot` | `read_latest_head` (5) |
+| `G06_NullableProjection` | `default_missing` (5), `read_by_name` (9) |
+| `G01_WorkerFits` | `ignore_worker_limit` (5) |
+| `G01_ShardFits` | `ignore_shard_limit` (5) |
+| `G07_ReserveBeforeGrowth` | `charge_input_only` (3) |
+| `G07_SettlementOwnsGrant` | `leak_grant` (5), `release_on_signal` (5) |
+| `G07_RejectsOnlyImpossible` | `reject_on_contention` (5) |
+| `G07_AdmittedWorkSettles` | `stall_cleanup` (8, lasso) |
