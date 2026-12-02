@@ -23,12 +23,13 @@ LIVE_NODE = "orm/typescript/tests/live.test.mjs"
 LOCAL_STORE = "scripts/test_local_store.py"
 HTTP_STORE = "server/tests/http_store.rs"
 HTTP_COMPONENT = "server/src/storage/http.rs"
+ELECTION = "scripts/testing/realenv/test_olap_election.py"
 WIDE = {
     "alter_keeps_an_old_wide_shard_readable_and_rewritable",
     "dr10_top_n_across_shards_above_the_old_table_row_limit",
     "sharded_capacity_exceeds_the_old_table_limits",
 }
-LANES = ("crates", "library", "integration", "wide", "sdk", "live-sdk", "http-store")
+LANES = ("crates", "library", "integration", "wide", "sdk", "live-sdk", "http-store", "election")
 
 
 def load_tests():
@@ -51,6 +52,8 @@ def load_tests():
 
 def lane_for(test):
     file = test["file"]
+    if file == ELECTION:
+        return "election"
     if file == LIVE_NODE:
         return "live-sdk"
     if file in {HTTP_COMPONENT, HTTP_STORE, LOCAL_STORE}:
@@ -67,7 +70,7 @@ def lane_for(test):
 
 
 def real_case(test):
-    return test["file"] in {LIVE_NODE, LOCAL_STORE, HTTP_STORE}
+    return test["file"] in {ELECTION, LIVE_NODE, LOCAL_STORE, HTTP_STORE}
 
 
 def compile_tests(package, selectors, features):
@@ -211,7 +214,7 @@ def main():
         for test in selected:
             print(f"{5 if real_case(test) else 50}x {test['id']}")
         return 0
-    if args.lane in {"sdk", "live-sdk"}:
+    if args.lane in {"sdk", "live-sdk", "election"}:
         prepare_sdk(args.lane == "live-sdk")
     rust = [test for test in selected if language(test) == "rust"]
     scripts = [test for test in selected if language(test) != "rust"]

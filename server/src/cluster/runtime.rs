@@ -55,6 +55,7 @@ type Result<T> = http::Result<T>;
 mod provider_runtime;
 #[path = "receipt_observation.rs"]
 mod receipt_observation;
+mod unassigned;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -253,7 +254,7 @@ impl Api {
         Ok(owner)
     }
 
-    async fn ensure_catalog_fence(&self, owner: Owner) -> Result<()> {
+    async fn ensure_catalog_fence(&self, owner: Owner) -> Result<LoadedControl> {
         use crate::storage::FenceTransition;
         let _recovery = self.catalog_recovery.lock().await;
         let changes = self.changes.lock().await;
@@ -291,30 +292,33 @@ impl Api {
         let pending =
             current_term > old.scheduler_term || loaded.is_frozen() || pending_cold == Some(old);
         let previous = control.root().scheduler.coordinator_node;
-        let coordinator = previous
-            .filter(|id| {
-                control.root().nodes.iter().any(|n| {
-                    n.node_id == *id
-                        && n.state == NodeState::Ready
-                        && n.registration == Registration::Verified
+        // A cold run starts vacant even when the previous Ready record
+        // remains during heartbeat grace. An already unassigned term can
+        // only be filled by exact, current-run evidence.
+        let coordinator = if cold || previous.is_none() {
+            None
+        } else {
+            control
+                .root()
+                .nodes
+                .iter()
+                .filter(|node| {
+                    node.state == NodeState::Ready && node.registration == Registration::Verified
                 })
-            })
-            .or_else(|| {
-                control
-                    .root()
-                    .nodes
-                    .iter()
-                    .find(|n| {
-                        n.state == NodeState::Ready && n.registration == Registration::Verified
-                    })
-                    .map(|n| n.node_id)
-            });
+                .min_by_key(|node| (Some(node.node_id) != previous, node.node_id))
+                .map(|node| node.node_id)
+        };
         let newly_owned = self.authority_epoch.load(Ordering::Acquire) != owner.epoch;
-        let advance = !pending
-            && ((newly_owned && current_term > 0)
-                || cold
-                || (previous.is_some() && previous != coordinator));
-        let changed = !pending && (current_term == 0 || previous != coordinator || advance);
+        // A pending older transition with a retained assignment cannot open
+        // the explicit cold run. Supersede it with an unassigned term.
+        let cold_displaces_incumbent = cold && pending_cold.is_none() && previous.is_some();
+        let advance = cold_displaces_incumbent
+            || (!pending
+                && ((newly_owned && current_term > 0)
+                    || cold
+                    || (previous.is_some() && previous != coordinator)));
+        let changed = cold_displaces_incumbent
+            || (!pending && (current_term == 0 || previous != coordinator || advance));
         let term = if changed {
             let prepared =
                 super::store::PreparedScheduler::prepare(control, owner, coordinator, advance)
@@ -368,16 +372,20 @@ impl Api {
             self.recover_catalog(next, owner).await?;
         }
         let _changes = self.changes.lock().await;
-        self.validate_catalog_authority(owner, term)
+        let control = self
+            .validate_catalog_authority(owner, term)
             .await
             .map_err(|_| unavailable())?;
         if cold {
+            if control.root().scheduler.coordinator_node.is_some() {
+                return Err(unavailable());
+            }
             self.new_run.store(true, Ordering::Release);
             *self.cold_fence.lock().unwrap() = None;
             self.cold_start.store(false, Ordering::Release);
         }
         self.authority_epoch.store(owner.epoch, Ordering::Release);
-        Ok(())
+        Ok(control)
     }
     async fn recover_catalog(&self, fence: CatalogFence, owner: Owner) -> Result<()> {
         self.storage
@@ -405,7 +413,7 @@ impl Api {
         &self,
         owner: Owner,
         term: u64,
-    ) -> std::result::Result<(), StorageError> {
+    ) -> std::result::Result<LoadedControl, StorageError> {
         let current = self.load().await.map_err(|error| match error.code {
             ErrorCode::ValidationError => StorageError::InvalidCatalog,
             _ => StorageError::Unavailable,
@@ -417,7 +425,7 @@ impl Api {
         {
             return Err(StorageError::Conflict);
         }
-        Ok(())
+        Ok(current)
     }
 
     async fn publish(
@@ -533,11 +541,12 @@ impl Api {
         auth::EnrollmentReply::decode(&bytes).map_err(|_| invalid())?;
         Ok(bytes)
     }
-    async fn probe(&self, root: Control, node: Node) -> Result<()> {
+    async fn probe_readiness(&self, root: Control, node: Node) -> Result<ReadinessInput> {
         let challenge = ids::uuid_v4();
         let initial = serde_json::to_vec(&json!({"version":1,"challenge":challenge}))
             .map_err(|_| invalid())?;
         let signer = self.signer.clone();
+        let expected_cluster = root.cluster_id;
         let endpoint = node.endpoint.clone().ok_or_else(unavailable)?;
         let context = cpu(&self.pool, {
             let node = node.clone();
@@ -565,6 +574,29 @@ impl Api {
         if checked.challenge() != challenge || !checked.initialized() {
             return Err(unavailable());
         }
+        Ok(ReadinessInput {
+            cluster_id: expected_cluster,
+            member: node,
+            observation: reply.observation().clone(),
+            challenge,
+            verified_challenge: checked.challenge(),
+            initialized: checked.initialized(),
+        })
+    }
+
+    async fn probe(&self, loaded: &LoadedControl, node: Node) -> Result<()> {
+        let root = loaded.root();
+        if root.scheduler.coordinator_node.is_none() {
+            // Existing Ready holders may own this run's queue. The vacant
+            // repair task first authenticates those copies or retires stale
+            // registrations. A Starting worker cannot skip the join seal.
+            if !crate::node::queue_runtime::members(root).is_empty() {
+                return Err(unavailable());
+            }
+            return self.probe_unassigned(loaded, node).await;
+        }
+        let node_id = node.node_id;
+        let input = self.probe_readiness(root.clone(), node).await?;
         let serial = self.changes.lock().await;
         let loaded = self.load().await?;
         let owner = self
@@ -575,19 +607,9 @@ impl Api {
             .map_err(|_| unavailable())?;
         let root = loaded.root().clone();
         use crate::node::queue_runtime::{Command, JoinBase, Reply};
-        let node_id = node.node_id;
-        let observation = reply.observation().clone();
         let candidate = cpu(&self.pool, {
             let root = root.clone();
             move |_| {
-                let input = ReadinessInput {
-                    cluster_id: root.cluster_id,
-                    member: node,
-                    observation,
-                    challenge,
-                    verified_challenge: challenge,
-                    initialized: true,
-                };
                 ready_candidate(&root, owner, &input, ids::uuid_v4()).map_err(|_| unavailable())
             }
         })
@@ -1109,7 +1131,9 @@ async fn run_initialization(State(api): State<Arc<Api>>, request: Request) -> Re
         {
             return Err(unavailable());
         }
-        let allowed = api.new_run.load(Ordering::Acquire) || never_held(control.root());
+        let allowed = (control.root().scheduler.coordinator_node.is_none()
+            && api.new_run.load(Ordering::Acquire))
+            || never_held(control.root());
         Ok::<_, protocol::ProtocolError>(EncodedResponse {
             status: 200,
             body: serde_json::to_vec(
@@ -1620,7 +1644,11 @@ async fn api_process(
             if let Ok(current) = current {
                 tokio::select! {
                     _ = repair_stop.changed() => break,
-                    _ = owner.ensure_catalog_fence(current) => {}
+                    _ = async {
+                        if let Ok(loaded) = owner.ensure_catalog_fence(current).await {
+                            owner.probe_unassigned_holders(&loaded).await;
+                        }
+                    } => {}
                 }
             }
         }
@@ -1637,7 +1665,7 @@ async fn api_process(
                     if *probe_stop.borrow() {
                         break;
                     }
-                    let _ = owner.probe(root.clone(), node.clone()).await;
+                    let _ = owner.probe(&loaded, node.clone()).await;
                 }
             }
             let _ = owner.observe_losses().await;

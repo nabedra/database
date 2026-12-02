@@ -3,10 +3,13 @@ use crate::{
     cluster::{
         controller::{Owner, OwnershipObservation},
         member::{Drain, NodeState},
-        membership::{ReadinessInput, RegistrationPlan, ready_candidate, registration_plan},
+        membership::{
+            ReadinessInput, RegistrationPlan, ready_candidate, registration_plan,
+            unassigned_candidate,
+        },
     },
     node::auth::{EnrollmentProof, verify_enrollment},
-    storage::{Download, Namespace},
+    storage::{CatalogFence, Download, Namespace},
     test_storage::{Fake, ReadGate},
 };
 use nabedra_rt::{task, time};
@@ -277,33 +280,44 @@ async fn committed_reply_loss_exact_or_later_root_and_binding_retry() {
 fn registered() -> Control {
     candidate(&root(), 10).into_parts().2
 }
-fn ready(c: &Control) -> MembershipCandidate {
-    let evidence = ReadinessInput {
+fn readiness(c: &Control) -> ReadinessInput {
+    ReadinessInput {
         cluster_id: c.cluster_id,
         member: c.nodes[0].clone(),
         observation: OwnershipObservation::new(c).unwrap(),
         challenge: id(99),
         verified_challenge: id(99),
         initialized: true,
-    };
-    ready_candidate(c, owner(), &evidence, id(12)).unwrap()
+    }
+}
+fn ready(c: &Control) -> MembershipCandidate {
+    ready_candidate(c, owner(), &readiness(c), id(12)).unwrap()
 }
 #[tokio::test]
 async fn gated_registration_and_readiness_lose_to_takeover_drain_or_replacement() {
-    for mode in 0..4 {
-        let c = if mode < 2 { root() } else { registered() };
+    for mode in 0..6 {
+        let mut c = if mode < 2 { root() } else { registered() };
+        let fence = CatalogFence {
+            run_id: id(11),
+            scheduler_term: 3,
+        };
+        if mode >= 4 {
+            c.scheduler.scheduler_term = fence.scheduler_term;
+        }
         let s = Arc::new(store(&c));
         let base = s.load_control(deadline()).await.unwrap();
         let proposed = if mode < 2 {
             candidate(&c, 10)
-        } else {
+        } else if mode < 4 {
             ready(&c)
+        } else {
+            unassigned_candidate(&c, owner(), &readiness(&c), fence, fence.run_id, id(12)).unwrap()
         };
         let p = PreparedMembership::prepare(base.clone(), proposed).unwrap();
         let mut winner = c.clone();
         winner.revision += 1;
         winner.change_id = id(50);
-        if mode == 0 {
+        if matches!(mode, 0 | 4) {
             winner = ownership_candidate(
                 &c,
                 OwnershipChange::Acquire { process_id: id(91) },
@@ -311,7 +325,7 @@ async fn gated_registration_and_readiness_lose_to_takeover_drain_or_replacement(
                 id(50),
             )
             .unwrap();
-        } else if mode == 3 {
+        } else if matches!(mode, 3 | 5) {
             winner.nodes[0].state = NodeState::Lost;
             winner.validate().unwrap();
             let RegistrationPlan::Change(replacement) =

@@ -200,9 +200,7 @@ class LocalCluster:
         self.namespace = self.storage["options"]["namespace"]
         if self.sharded:
             for index in range(self.count):
-                door = ShardProbeDoor()
-                door.RequestHandlerClass = ShardReplyProbe
-                door.probe = None
+                door = self.make_worker_door()
                 self.worker_doors.append(door)
                 self.worker_urls[index] = door.url
         write(self.root / "auth", {"data_token": TOKEN, "admin_token": "a" * 43,
@@ -215,6 +213,12 @@ class LocalCluster:
         for index in range(self.count):
             self.start_worker(index)
         self.wait_ready()
+
+    def make_worker_door(self):
+        door = ShardProbeDoor()
+        door.RequestHandlerClass = ShardReplyProbe
+        door.probe = None
+        return door
 
     def start_store(self):
         self.store = self.spawn(sys.executable, str(ROOT / "scripts/local_store.py"),

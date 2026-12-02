@@ -193,6 +193,94 @@ fn expiry(c: &Control) -> ExpiryInput {
     }
 }
 #[test]
+fn unassigned_election_keeps_term_and_retires_only_the_proved_old_run() {
+    let mut unassigned =
+        change(registration_plan(&root(true), owner(), &proof(&claims(None)), id(10)).unwrap());
+    let fence = CatalogFence {
+        run_id: id(24),
+        scheduler_term: 3,
+    };
+    unassigned.scheduler.scheduler_term = fence.scheduler_term;
+    // A prior API may publish readiness and crash before assigning the term.
+    let incumbent = ready_candidate(&unassigned, owner(), &readiness(&unassigned), id(11))
+        .unwrap()
+        .result;
+    let mut joining = claims(None);
+    joining["node_id"] = json!(id(13));
+    joining["incarnation"] = json!(id(14));
+    joining["session_id"] = json!(id(15));
+    let vacant = change(registration_plan(&incumbent, owner(), &proof(&joining), id(12)).unwrap());
+    let incumbent_proof = readiness(&vacant);
+    let mut joining_proof = readiness(&vacant);
+    joining_proof.member = vacant.nodes[1].clone();
+
+    assert!(matches!(
+        unassigned_candidate(
+            &vacant,
+            owner(),
+            &joining_proof,
+            fence,
+            fence.run_id,
+            id(17)
+        ),
+        Err(StorageError::Conflict)
+    ));
+    let warm_repair = unassigned_candidate(
+        &vacant,
+        owner(),
+        &incumbent_proof,
+        fence,
+        fence.run_id,
+        id(16),
+    )
+    .unwrap()
+    .result;
+    assert_eq!(warm_repair.scheduler.scheduler_term, fence.scheduler_term);
+    assert_eq!(
+        warm_repair.scheduler.coordinator_node,
+        Some(vacant.nodes[0].node_id)
+    );
+    assert_eq!(warm_repair.nodes, vacant.nodes);
+
+    let retired = unassigned_candidate(&vacant, owner(), &incumbent_proof, fence, id(23), id(16))
+        .unwrap()
+        .result;
+    assert_eq!(retired.nodes[0].state, NodeState::Lost);
+    assert_eq!(retired.nodes[0].incarnation, vacant.nodes[0].incarnation);
+    assert_eq!(retired.scheduler, vacant.scheduler);
+    assert!(matches!(
+        unassigned_candidate(
+            &retired,
+            owner(),
+            &joining_proof,
+            fence,
+            fence.run_id,
+            id(17)
+        ),
+        Err(StorageError::Conflict)
+    ));
+    joining_proof.observation = OwnershipObservation::new(&retired).unwrap();
+    let first = unassigned_candidate(
+        &retired,
+        owner(),
+        &joining_proof,
+        fence,
+        fence.run_id,
+        id(17),
+    )
+    .unwrap()
+    .result;
+    assert_eq!(first.nodes[0], retired.nodes[0]);
+    assert_eq!(first.nodes[1].state, NodeState::Ready);
+    assert_eq!(first.nodes[1].registration, Registration::Verified);
+    assert_eq!(first.scheduler.scheduler_term, fence.scheduler_term);
+    assert_eq!(
+        first.scheduler.coordinator_node,
+        Some(first.nodes[1].node_id)
+    );
+}
+
+#[test]
 fn managed_eligibility_and_exact_retry_conflicts() {
     let p = proof(&claims(Some(id(6))));
     for state in [

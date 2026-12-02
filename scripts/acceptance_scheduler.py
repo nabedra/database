@@ -132,6 +132,7 @@ class GateForward:
             path = first[0].split(b' ')[1].decode()
             operation = None
             sender = receiver = None
+            signed_queue = any(line.lower().startswith(b'x-nabedra-queue-signature: ') for line in first[1:])
             for line in first[1:]:
                 name, value = line.split(b':', 1)
                 if name.lower() == b'x-nabedra-auth':
@@ -143,7 +144,8 @@ class GateForward:
                     self.trace = {'command': claims['command'], 'class': claims['class'],
                                   'sender': claims['sender_node'], 'receiver': claims['receiver'],
                                   'sender_process': claims['sender_process'], 'term': claims['scheduler_term'],
-                                  'started': time.monotonic(), 'finished': None}
+                                  'receiver_incarnation': claims['receiver_incarnation'],
+                                  'signed': signed_queue, 'started': time.monotonic(), 'finished': None}
                     with self.server.lock:
                         self.server.queue_requests.append(self.trace)
                         refuse_snapshot = (claims['command'] == 'snapshot'
@@ -181,9 +183,9 @@ class GateForward:
                 header, body = read_http_message(self.request, header, cap=reply_cap)
                 exchange = stream_exchange(json.loads(body), self.trace, header)
             if self.trace and self.trace['command'] == 'snapshot' and self.server.snapshot_exchange:
+                header, body = read_http_message(self.request, header)
+                self.trace['snapshot_after'] = json.loads(body).get('after')
                 exchange = self.server.snapshot_exchange(self.trace)
-                if exchange is not None:
-                    header, _ = read_http_message(self.request, header)
             if exchange is not None and not exchange.before():
                 return
             with socket.create_connection(self.server.target, timeout=5) as upstream:

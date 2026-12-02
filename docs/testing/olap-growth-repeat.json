@@ -2,7 +2,7 @@
   "schema": "nabedra.olap-growth-repeat/1",
   "base": "1489baea10e618b6f4c543e07088ca0d00f643b5",
   "selection": "fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6",
-  "count": 123,
+  "count": 127,
   "follow_up": {
     "server/src/storage/table_control/tests.rs": [
       "ddl_fast_paths_save_object_requests_with_identical_durable_receipts",
@@ -19,6 +19,16 @@
     ],
     "server/tests/http_store.rs": [
       "local_store_batch_deletes_only_exact_versions"
+    ],
+    "scripts/testing/realenv/test_olap_election.py": [
+      "ElectionTests::test_slow_cold_election_reuses_the_adopted_term_for_first_verified_holder",
+      "ElectionTests::test_same_run_vacancy_and_warm_takeover_keep_accepted_and_committed_receipts"
+    ],
+    "server/src/cluster/membership/tests.rs": [
+      "unassigned_election_keeps_term_and_retires_only_the_proved_old_run"
+    ],
+    "server/src/cluster/store/membership/tests.rs": [
+      "gated_registration_and_readiness_lose_to_takeover_drain_or_replacement"
     ]
   },
   "files": {

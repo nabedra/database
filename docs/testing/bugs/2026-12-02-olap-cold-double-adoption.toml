@@ -1,0 +1,20 @@
+id = "OLAP-COLD-DOUBLE-ADOPTION"
+title = "A retained cold coordinator can force a second namespace adoption during enrollment"
+class = "fence-lifecycle-order"
+module = "olap"
+guarantees = ["OLAP-G04", "OLAP-G07", "SCHED-G04"]
+scenarios = ["R01", "R03", "R04", "T05"]
+found_by = "acceptance"
+found_date = "2026-12-02"
+lowest_regression = "specs/olap/cold-coordinator/ColdCoordinator.tla::SingleColdAdoption"
+seed = "unknown"
+why_not_caught = "Small namespace restarts finished the extra adoption within the worker enrollment deadline. The capacity profile makes the heartbeat grace and a second full adoption exceed that deadline."
+invariant_added = "An explicit supervised cold activation publishes a vacant scheduler term before adoption. The first current-run worker is verified and assigned at that same term, and an exact old-run proof cannot elect or retire a replacement incarnation."
+status = "open"
+owner = "OLAP runtime"
+expires = "2026-12-09"
+fix_commits = []
+revert_patch_ok = false
+# Worker enrollment exited on 0e6c63ba in Actions run 46981061209.
+# The stale election rule reproduced two adoption waves in 10 states in
+# hosted design verification at 7cc6731a (Actions run 46986657773).

@@ -1287,6 +1287,34 @@ pub(crate) fn scheduler(root: &Control) -> Result<&Node> {
         })
         .ok_or_else(unavailable)
 }
+/// A nonce-bound empty page identifies the existing queue run and needs no
+/// new wire command. No sequence can exceed this exclusive lower bound.
+pub(crate) async fn probe_queue_run(
+    client: &http::HttpClient,
+    signer: &http::Signer,
+    root: &Control,
+    member: &Node,
+) -> Result<Uuid> {
+    let command = Command::Snapshot {
+        after: Some(u64::MAX),
+    };
+    let bytes = serde_json::to_vec(&command).map_err(|_| invalid())?;
+    // The response can include every member UUID but no request records.
+    let bytes =
+        queue_transport::exchange_bounded(client, signer, root, member, bytes, 128 * 1024).await?;
+    match Reply::decode(&bytes, false)? {
+        Reply::Snapshot { snapshot, done }
+            if done
+                && snapshot.records.is_empty()
+                && snapshot.scheduler_term <= root.scheduler.scheduler_term
+                && !snapshot.run_id.is_nil() =>
+        {
+            Ok(snapshot.run_id)
+        }
+        _ => Err(unavailable()),
+    }
+}
+
 pub(crate) fn coordination_capacity(
     template: &crate::cluster::configuration::Template,
 ) -> Result<usize> {

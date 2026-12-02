@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import random
 import select
+import signal
 import subprocess
 import threading
 import time
@@ -110,7 +111,8 @@ def verify_membership(actual, expected, stage, sdk):
 
 
 @contextmanager
-def typescript_membership(cluster, work, stage, expected, retired_id, live_name, live_id, *, held=False):
+def typescript_membership(cluster, work, stage, expected, retired_id, live_name, live_id, *,
+                          held=False, page_size=PAGE_SIZE):
     oracle = work / f"{stage}.json"
     oracle.write_bytes(encode({"expected": expected, "retiredId": retired_id,
                                "liveName": live_name, "liveId": live_id}))
@@ -118,7 +120,7 @@ def typescript_membership(cluster, work, stage, expected, retired_id, live_name,
     stderr = work / f"{stage}-typescript.log"
     with stderr.open("w+", encoding="utf-8") as diagnostics:
         child = subprocess.Popen(
-            ["node", str(script), cluster.url, TOKEN, str(PAGE_SIZE), str(oracle), str(int(held))],
+            ["node", str(script), cluster.url, TOKEN, str(page_size), str(oracle), str(int(held))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
         )
         try:
@@ -165,12 +167,22 @@ def cold_restart(cluster, retries):
     peaks = coordinator_peaks(cluster)
     started = time.monotonic()
     report("namespace-cold-start", before_fence=before["fence"], before=peaks)
-    cluster.stop_worker(0)
     cluster.api.terminate()
     assert cluster.api.wait(30) == 0
+    incumbent = cluster.workers[0]
+    incumbent.kill()
+    assert incumbent.wait(10) == -signal.SIGKILL
+    dead = cluster.node(0)
+    assert (dead["state"], dead["registration"]) == ("ready", "verified"), dead["state"]
     recovery_updates = cluster.start_api(cold=True, startup_timeout=120)
+    ready = cluster.read_object("catalog.json")
+    expected_term = before["fence"]["scheduler_term"] + 1
+    ready_control = cluster.read_object("cluster/control.json")["scheduler"]
+    assert ready_control["coordinator_node"] is None, ready_control
+    assert ready_control["scheduler_term"] == ready["fence"]["scheduler_term"] == expected_term, ready_control
+    assert not ready["frozen"] and ready["epoch"] == before["epoch"] + 1
     report("namespace-cold-api-ready", elapsed_seconds=time.monotonic() - started,
-           recovery_updates=recovery_updates)
+           recovery_updates=recovery_updates, fence=ready["fence"])
     worker_started = time.monotonic()
     try:
         cluster.start_worker(0)
@@ -218,8 +230,12 @@ def cold_restart(cluster, retries):
     assert before["deployment"] == after["deployment"]
     assert before["owner_cluster"] == after["owner_cluster"] == cluster.identity
     assert before["fence"]["run_id"] != after["fence"]["run_id"]
-    assert after["fence"]["scheduler_term"] > before["fence"]["scheduler_term"]
-    assert not after["frozen"] and after["fence"]["scheduler_term"] == scheduler["scheduler_term"]
+    assert after["fence"] == ready["fence"] and after["epoch"] == ready["epoch"], (ready["fence"], after["fence"])
+    assert not after["frozen"] and scheduler["scheduler_term"] == expected_term
+    assert scheduler["coordinator_node"] == cluster.worker_ids[0], scheduler
+    holder = cluster.node(0)
+    assert (holder["state"], holder["registration"]) == ("ready", "verified")
+    assert holder["incarnation"] != dead["incarnation"]
     report("namespace-cold-restart", elapsed_seconds=time.monotonic() - started,
            after_fence=after["fence"], recovery_updates=recovery_updates, recovered=coordinator_peaks(cluster))
 
