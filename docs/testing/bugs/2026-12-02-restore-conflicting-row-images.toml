@@ -1,0 +1,14 @@
+id = "VEC-BUG-restore-conflicting-row-images"
+title = "Offline restore can install conflicting vector images for the same row version in one batch"
+class = "other"
+module = "oltp"
+guarantees = ["OLTP-G11", "VEC-G10"]
+scenarios = ["O19", "VS16"]
+found_by = "review"
+found_date = "2026-12-02"
+lowest_regression = "server/oltp-storage/src/oltp/mvcc/store/direct/tests/search/copies/offline.rs::vs16_offline_restore_rejects_conflicting_vector_images_in_one_batch"
+seed = "unknown"
+why_not_caught = "The previous regression sent conflicting vector images in separate restore transactions, where the second transaction could see the committed row and vector."
+invariant_added = "One restore batch accepts identical copies of a row version and rejects any conflicting row or vector payload without changing the target."
+fix_commits = ["b5c8db279dc5d957a5101f50a63d17097acff3c2"]
+revert_patch_ok = false

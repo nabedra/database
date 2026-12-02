@@ -1,7 +1,10 @@
 use super::*;
-use crate::oltp::backup::{
-    history::{GroupImageScope, HistoryReader, HistoryScope, HistoryWriter},
-    restore::{OfflineRestoreTarget, RestorePlanValidator, VerifiedRestorePlan},
+use crate::oltp::{
+    backup::{
+        history::{GroupImageScope, HistoryReader, HistoryScope, HistoryWriter},
+        restore::{OfflineRestoreTarget, RestorePlanValidator, VerifiedRestorePlan},
+    },
+    pool::GroupStore,
 };
 use nabedra_oltp_types::{
     authority::{ArchiveClosureStatement, BackupOwnerRef, identity_inventory_seed},
@@ -80,6 +83,49 @@ fn owned(shared: &WorkerSharedResources, image: CommittedImage) -> OwnedImage {
     OwnedImage::from_base(frame, shared).unwrap()
 }
 
+fn restore_schema() -> SearchSchema {
+    SearchSchema {
+        epoch: 1,
+        high: MULTI,
+        columns: columns(),
+        serving: Vec::new(),
+        text: Vec::new(),
+        names: Vec::new(),
+    }
+}
+
+async fn open_offline_target(
+    s: &S,
+    cut: CommitTs,
+) -> (Dir, Arc<OfflineRestoreTarget>, GroupStore, Replica) {
+    let dir =
+        Dir(std::env::temp_dir().join(format!("offline-restore-{}", nabedra_rt::ids::uuid_v4())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let target =
+        Arc::new(OfflineRestoreTarget::claim(&dir.0, &verified_restore_plan(s, cut)).unwrap());
+    let identity = target.statement().target_pool.clone();
+    let target_shared = shared();
+    let pool = OltpPool::open_development(
+        target.stage().join("pool"),
+        identity.clone(),
+        target_shared.clone(),
+    )
+    .unwrap();
+    let store = pool
+        .group(GroupIdentity {
+            cluster_id: identity.cluster_id,
+            ..s.f.group.clone()
+        })
+        .await
+        .unwrap();
+    let restored = Replica {
+        machine: ParticipantMachine::new(store.clone()).unwrap(),
+        shared: target_shared,
+        index: 0,
+    };
+    (dir, target, store, restored)
+}
+
 #[tokio::test]
 async fn vs16_offline_restore_binds_its_schema_cut_and_replayed_images() {
     let mut s = S::new().await;
@@ -103,14 +149,7 @@ async fn vs16_offline_restore_binds_its_schema_cut_and_replayed_images() {
             .clone()
     };
     let first = image_of(1);
-    let schema = SearchSchema {
-        epoch: 1,
-        high: MULTI,
-        columns: columns(),
-        serving: Vec::new(),
-        text: Vec::new(),
-        names: Vec::new(),
-    };
+    let schema = restore_schema();
     let cut = ts(20);
     let scope = GroupImageScope {
         group: s.f.group.clone(),
@@ -119,31 +158,8 @@ async fn vs16_offline_restore_binds_its_schema_cut_and_replayed_images() {
         span: full_span(),
     };
 
-    let dir =
-        Dir(std::env::temp_dir().join(format!("offline-restore-{}", nabedra_rt::ids::uuid_v4())));
-    std::fs::create_dir(&dir.0).unwrap();
-    let target =
-        Arc::new(OfflineRestoreTarget::claim(&dir.0, &verified_restore_plan(&s, cut)).unwrap());
-    let identity = target.statement().target_pool.clone();
-    let target_shared = shared();
-    let pool = OltpPool::open_development(
-        target.stage().join("pool"),
-        identity.clone(),
-        target_shared.clone(),
-    )
-    .unwrap();
-    let store = pool
-        .group(GroupIdentity {
-            cluster_id: identity.cluster_id,
-            ..s.f.group.clone()
-        })
-        .await
-        .unwrap();
-    let mut restored = Replica {
-        machine: ParticipantMachine::new(store.clone()).unwrap(),
-        shared: target_shared.clone(),
-        index: 0,
-    };
+    let (_dir, target, store, mut restored) = open_offline_target(&s, cut).await;
+    let target_shared = restored.shared.clone();
     for _ in 0..2 {
         restore::install_search_schema(
             &store,
@@ -249,5 +265,210 @@ async fn vs16_offline_restore_binds_its_schema_cut_and_replayed_images() {
             .unwrap()
             .version,
         None
+    );
+}
+
+#[tokio::test]
+async fn vs16_offline_restore_rejects_conflicting_vector_images_in_one_batch() {
+    let mut s = S::new().await;
+    let plain = s.write(1, None, Some(serde_json::json!({"id": 1})), Vec::new());
+    assert_eq!(s.direct(10, plain).await, applied(10));
+    for (key, at) in [(2, 20), (3, 30), (4, 31)] {
+        let write = s.write(
+            key,
+            None,
+            Some(row(key, "body")),
+            vec![
+                s.set(PLAIN, s.dense(1)),
+                s.set(MULTI, s.value(VectorKind::Multi, &[2; 8])),
+            ],
+        );
+        assert_eq!(s.direct(at, write).await, applied(at));
+    }
+    let source = images(&s, 31).await;
+    let image_of = |key| {
+        source
+            .iter()
+            .find(|image| image.key == s.f.key(key))
+            .unwrap()
+            .clone()
+    };
+    let (other, prior, fresh, future) = (image_of(1), image_of(2), image_of(3), image_of(4));
+    let scope = GroupImageScope {
+        group: s.f.group.clone(),
+        schema_epoch: 1,
+        routing_epoch: 1,
+        span: full_span(),
+    };
+    let (_dir, target, store, restored) = open_offline_target(&s, ts(30)).await;
+    let schema = restore_schema();
+    restore::install_search_schema(
+        &store,
+        target.clone(),
+        scope.clone(),
+        Some(scope.clone()),
+        schema.clone(),
+    )
+    .await
+    .unwrap();
+
+    let import = |images: Vec<CommittedImage>| {
+        restore::install_images(
+            &store,
+            target.clone(),
+            scope.clone(),
+            Some(scope.clone()),
+            images
+                .into_iter()
+                .map(|image| owned(&restored.shared, image))
+                .collect(),
+        )
+    };
+    let conflicts = |image: &CommittedImage| {
+        let mut bytes = image.clone();
+        bytes.search.as_mut().unwrap().vectors[0].value = s.dense(2);
+        let mut blobs = image.clone();
+        blobs.search.as_mut().unwrap().blobs.0.insert(PLAIN, ts(9));
+        let mut sources = image.clone();
+        sources
+            .search
+            .as_mut()
+            .unwrap()
+            .source
+            .0
+            .insert(EMBEDDED, ts(9));
+        [
+            ("vector bytes", bytes),
+            ("blob version", blobs),
+            ("source version", sources),
+        ]
+    };
+
+    import(vec![prior.clone(), prior.clone()]).await.unwrap();
+    let installed = restored.dump().await;
+    assert_eq!(count_tag(&installed, VALUE), 1);
+    assert_eq!(count_tag(&installed, VECTOR), 2);
+    assert_eq!(count_tag(&installed, EMBED), 1);
+    import(vec![prior.clone(), prior.clone()]).await.unwrap();
+    assert_eq!(restored.dump().await, installed);
+
+    for (label, conflict) in conflicts(&prior) {
+        let error = import(vec![other.clone(), conflict]).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::OutcomeUnknown, "{label}");
+        assert_eq!(restored.dump().await, installed, "prior {label} conflict");
+    }
+
+    for (label, conflict) in conflicts(&fresh) {
+        assert_eq!(conflict.key, fresh.key);
+        assert_eq!(conflict.commit_ts, fresh.commit_ts);
+        assert_eq!(conflict.value, fresh.value);
+        assert_ne!(conflict.search, fresh.search);
+        assert!(conflict.complete());
+        assert!(conflict.search.as_ref().unwrap().fits(&schema));
+        for batch in [
+            vec![other.clone(), fresh.clone(), conflict.clone()],
+            vec![conflict, fresh.clone(), other.clone()],
+        ] {
+            let result = import(batch).await;
+            let unchanged = restored.dump().await == installed;
+            assert!(
+                result.is_err() && unchanged,
+                "same-batch {label} conflict must reject atomically: {result:?}, unchanged={unchanged}"
+            );
+            assert_eq!(result.unwrap_err().code, ErrorCode::OutcomeUnknown);
+        }
+    }
+
+    let mut reversed = fresh.clone();
+    reversed.search.as_mut().unwrap().vectors.reverse();
+    let mut mislabeled = fresh.clone();
+    mislabeled.search.as_mut().unwrap().vectors[1].column = PLAIN;
+    for malformed in [reversed, mislabeled] {
+        assert!(!malformed.complete());
+        let error = import(vec![other.clone(), malformed]).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError);
+        assert_eq!(restored.dump().await, installed);
+    }
+
+    let [(_, future_vector), ..] = conflicts(&future);
+    import(vec![future.clone(), future_vector]).await.unwrap();
+    assert_eq!(
+        restored.dump().await,
+        installed,
+        "above-cut vectors are ignored"
+    );
+    let future_json = CommittedImage {
+        value: Some(s.f.json(row(4, "different"))),
+        ..future.clone()
+    };
+    let error = import(vec![other.clone(), future, future_json])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::OutcomeUnknown);
+    assert_eq!(
+        restored.dump().await,
+        installed,
+        "above-cut JSON conflicts still reject"
+    );
+
+    assert!(other.search.is_none());
+    let explicit_empty = CommittedImage {
+        search: Some(Box::new(RowImage {
+            blobs: Default::default(),
+            vectors: Vec::new(),
+            source: Default::default(),
+            records: Vec::new(),
+        })),
+        ..other.clone()
+    };
+    let mut binary = fresh.clone();
+    let vector = &mut binary.search.as_mut().unwrap().vectors[0].value;
+    let bytes = vector.to_bytes().unwrap();
+    let owner =
+        s.f.shared()
+            .reserve_scratch(ByteClass::Data, bytes.len() + 128)
+            .unwrap();
+    *vector = VectorValue::from_binary(vector.kind, &bytes, Arc::new(owner)).unwrap();
+
+    let batch = vec![other, explicit_empty, fresh.clone(), binary];
+    import(batch.clone()).await.unwrap();
+    let replayed = restored.dump().await;
+    assert_eq!(
+        count_tag(&replayed, VALUE),
+        3,
+        "include the row exactly at the restore cut"
+    );
+    assert_eq!(count_tag(&replayed, VECTOR), 4);
+    assert_eq!(count_tag(&replayed, EMBED), 2);
+    import(batch.into_iter().rev().collect()).await.unwrap();
+    assert_eq!(
+        restored.dump().await,
+        replayed,
+        "reverse-order replay is idempotent"
+    );
+
+    let mut with_record = fresh.clone();
+    with_record
+        .search
+        .as_mut()
+        .unwrap()
+        .records
+        .push(crate::oltp::mvcc::store::row::RecordImage {
+            column: EMBEDDED,
+            record: EmbedRecord {
+                source_version: fresh.commit_ts,
+                id: ts(100),
+                attempts: 0,
+                limit: 3,
+                generation: 1,
+                failed: None,
+            },
+        });
+    assert!(with_record.complete());
+    import(vec![fresh, with_record]).await.unwrap();
+    assert_eq!(
+        restored.dump().await,
+        replayed,
+        "offline restore keeps its derived embedding record"
     );
 }
