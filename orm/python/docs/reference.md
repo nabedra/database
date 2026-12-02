@@ -498,8 +498,7 @@ column, such as `"2026-12-01"`, and group by it.
 ## Limits and scope
 
 Requests and responses are capped at 8 MiB of encoded JSON, including envelopes.
-Batches and collected results are capped at 10,000 rows, schemas at 128 columns,
-and OLAP tables at 100,000 rows and 64 MiB of decoded row payload. A result must fit the receipt envelope on
+Batches and collected results are capped at 10,000 rows and schemas at 128 columns. OLAP tables grow across shards, each with a 64 MiB decoded memory budget. A result must fit the receipt envelope on
 both routes. Byte and memory limits can be reached before row limits. The server remains authoritative for
 stored data and commit validation. `count()` accepts nonnegative counts above
 100,000 and still enforces the query's explicit limit. Older ORM releases reject

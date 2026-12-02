@@ -33,7 +33,7 @@ pub use partition::{EncodedPartition, encode_partition_range};
 pub(crate) use read::partition_batches;
 
 /// Storage and transport callers cap the closed object before collecting it.
-pub const MAX_ENCODED_SNAPSHOT_BYTES: usize = 80 * 1024 * 1024;
+pub const MAX_ENCODED_SNAPSHOT_BYTES: usize = MAX_ENCODED_PARTITION_BYTES;
 const MAX_FOOTER_BYTES: usize = 1024 * 1024;
 
 fn error(code: ErrorCode, message: &str) -> ProtocolError {

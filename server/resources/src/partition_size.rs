@@ -3,8 +3,8 @@ use std::{fmt, str::FromStr};
 
 /// Peak decoded allocation budget for one Parquet shard.
 pub const MAX_DECODED_PARTITION_BYTES: usize = 64 * 1024 * 1024;
-/// Closed object limit for storage and item transport.
-pub const MAX_ENCODED_PARTITION_BYTES: usize = 64 * 1024 * 1024;
+/// Object transport ceiling shared with the HTTP storage adapter.
+pub const MAX_ENCODED_PARTITION_BYTES: usize = 80 * 1024 * 1024;
 /// Existing storage and transport callers use this name for the object limit.
 pub const MAX_PARTITION_BYTES: usize = MAX_ENCODED_PARTITION_BYTES;
 
@@ -24,7 +24,7 @@ impl PartitionSize {
 impl Default for PartitionSize {
     fn default() -> Self {
         Self {
-            bytes: MAX_PARTITION_BYTES,
+            bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -36,7 +36,7 @@ impl fmt::Display for PartitionSizeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "partition size must be a positive integer with unit B, KB, MB, KiB or MiB, at most {MAX_PARTITION_BYTES} B (64 MiB)",
+            "partition size must be a positive integer with unit B, KB, MB, KiB or MiB, at most {MAX_PARTITION_BYTES} B (80 MiB)",
         )
     }
 }
@@ -88,7 +88,7 @@ impl<'de> serde::Deserialize<'de> for PartitionSize {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PARTITION_BYTES, PartitionSize};
+    use super::{MAX_DECODED_PARTITION_BYTES, MAX_PARTITION_BYTES, PartitionSize};
 
     #[test]
     fn units_use_si_and_iec_byte_arithmetic() {
@@ -111,8 +111,16 @@ mod tests {
             assert_eq!(size.bytes(), bytes, "{input}");
             assert_eq!(size.to_string().parse::<PartitionSize>().unwrap(), size);
         }
-        assert_eq!(MAX_PARTITION_BYTES, 67_108_864);
-        assert_eq!(PartitionSize::default().bytes(), MAX_PARTITION_BYTES);
+        assert_eq!(MAX_DECODED_PARTITION_BYTES, 67_108_864);
+        assert_eq!(MAX_PARTITION_BYTES, 83_886_080);
+        assert_eq!(
+            "65 MiB".parse::<PartitionSize>().unwrap().bytes(),
+            65 * 1024 * 1024
+        );
+        assert_eq!(
+            PartitionSize::default().bytes(),
+            MAX_DECODED_PARTITION_BYTES
+        );
         assert_eq!(PartitionSize::default().to_string(), "67108864 B");
     }
 
@@ -127,8 +135,8 @@ mod tests {
             "1.0 MB",
             "0.5 MiB",
             "1e3 B",
-            "65 MiB",
-            "67108865 B",
+            "81 MiB",
+            "83886081 B",
             "18446744073709551616 B",
             "18446744073709551615 MiB",
             "1 GB",
