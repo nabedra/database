@@ -13,7 +13,7 @@ use crate::{
     engine::stream::MAX_PINNED_QUERY_BYTES,
     node::{
         http,
-        queue_runtime::{JoinBase, JoinReset, members, scheduler},
+        queue_runtime::{BootstrapProgress, JoinBase, JoinReset, members, scheduler},
         queue_transport,
         runtime::Worker,
     },
@@ -738,39 +738,29 @@ impl Worker {
         root: &Control,
         node: &Node,
         run: Uuid,
+        progress: &mut BootstrapProgress,
     ) -> Result<(), ProtocolError> {
         let authority = Authority {
             run,
             term: root.scheduler.scheduler_term,
         };
         self.queue.streams.reset_replica(authority)?;
-        self.merge_stream_pages(root, node, authority).await
-    }
-
-    async fn merge_stream_pages(
-        &self,
-        root: &Control,
-        node: &Node,
-        authority: Authority,
-    ) -> Result<(), ProtocolError> {
         let mut after = None;
-        for _ in 0..MAX_IDENTITIES {
-            let StreamPage::Entry(entry, _charge) = self
-                .fetch_stream_page(root, node, authority.run, after.as_ref())
+        for count in 0..=MAX_IDENTITIES {
+            let StreamPage::Entry(entry, _charge) = progress
+                .wait(self.fetch_stream_page(root, node, run, after.as_ref()))
                 .await?
             else {
                 return Ok(());
             };
+            if count == MAX_IDENTITIES {
+                return Err(wire::invalid());
+            }
             after = Some(entry.key.clone());
             self.install_stream_replica(authority, *entry)?;
+            progress.advance(nabedra_rt::time::now());
         }
-        match self
-            .fetch_stream_page(root, node, authority.run, after.as_ref())
-            .await?
-        {
-            StreamPage::End => Ok(()),
-            _ => Err(wire::invalid()),
-        }
+        Err(wire::invalid())
     }
 
     async fn fetch_stream_page(

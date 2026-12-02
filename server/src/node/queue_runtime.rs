@@ -73,7 +73,7 @@ const SNAPSHOT_PAGE_BYTES: usize = 1 << 20;
 const BOOTSTRAP_IDLE: Duration = Duration::from_secs(10);
 const BOOTSTRAP_MAX: Duration = Duration::from_secs(40);
 
-struct BootstrapProgress {
+pub(super) struct BootstrapProgress {
     end: tokio::time::Instant,
     idle: tokio::time::Instant,
 }
@@ -90,11 +90,11 @@ impl BootstrapProgress {
         self.end.min(self.idle)
     }
 
-    fn advance(&mut self, now: tokio::time::Instant) {
+    pub(super) fn advance(&mut self, now: tokio::time::Instant) {
         self.idle = now + BOOTSTRAP_IDLE;
     }
 
-    async fn wait<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
+    pub(super) async fn wait<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
         nabedra_rt::time::timeout_at(self.deadline(), future)
             .await
             .map_err(|_| bootstrap_timeout())?
@@ -1561,10 +1561,13 @@ impl Worker {
                     break;
                 }
             }
-            let load = || self.load_stream_replicas(&root, node, fence.run_id);
-            let mut streams = progress.wait(load()).await;
+            let mut streams = self
+                .load_stream_replicas(&root, node, fence.run_id, progress)
+                .await;
             if streams.as_ref().is_err_and(bootstrap_retryable) {
-                streams = progress.wait(load()).await;
+                streams = self
+                    .load_stream_replicas(&root, node, fence.run_id, progress)
+                    .await;
             }
             match streams {
                 Ok(()) => {

@@ -1,0 +1,17 @@
+id = "OLAP-QUEUE-BOOTSTRAP-PROGRESS"
+title = "Worker replacement exhausts queue bootstrap time with retained write history"
+class = "membership-replacement-trust"
+module = "scheduler"
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["R03", "Q06"]
+found_by = "acceptance"
+found_date = "2026-12-02"
+lowest_regression = "node::queue_runtime::join_tests::st04_r03_bootstrap_makes_progress_through_large_retained_receipts"
+seed = "unknown"
+why_not_caught = "The existing R03 process fixtures exercised a refused snapshot and an accepted read with small queue histories. CI job 143480994966 in run 46887030558 reached replacement after loading one million rows in 100 writes, while their receipt retention window was still open."
+invariant_added = "Four advancing snapshot pages containing more than 4 MiB of requests complete across the old ten-second window, preserving three exact terminal receipts and one accepted write. Removing deadline renewal fails with the startup timeout. The copy keeps an absolute deadline and leaves the fenced readiness copy in force."
+fix_commits = ["4d59a3ef814988581cfa9206c7d220ecb72b91c8"]
+revert_patch_ok = true
+# Local evidence: the isolated queue regression passed 50/50. Disabling idle
+# deadline renewal failed with “worker queue copy timed out before readiness”.
+# The OLAP library tests type-checked. The full sharded process check was deferred.
