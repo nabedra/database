@@ -1,4 +1,4 @@
-"""Verify partition GETs and resource floors through ordinary OLAP serve on local S3."""
+"""Verify cache startup and DROP reclamation through ordinary OLAP serve on local S3."""
 
 import argparse
 from contextlib import ExitStack, closing
@@ -43,7 +43,7 @@ def operation(port, name, payload):
 
 def start_case(binary, env, stack, label, endpoint, memory):
     port = free_port()
-    arguments = [str(binary), "serve", "--port", str(port)]
+    arguments = [str(binary), "serve", "--host", "127.0.0.1", "--port", str(port)]
     if memory is not None:
         resources = env.run_dir / f"{label}.json"
         resources.write_text(json.dumps({
@@ -63,21 +63,24 @@ def start_case(binary, env, stack, label, endpoint, memory):
     return process, port, log
 
 
+def wait_for_serve(process, port, log):
+    def ready():
+        if process.poll() is not None:
+            raise RuntimeError(f"{log.stem} exited at startup: {log.read_text()}")
+        with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as connection:
+            try:
+                connection.request("GET", "/health/ready")
+                return connection.getresponse().status == 200
+            except OSError:
+                return False
+
+    until_ready(ready, f"{log.stem} did not become ready", seconds=30)
+
+
 def verify_case(binary, env, label, endpoint, gets, memory, expect_hit, *, historical=False):
     with ExitStack() as stack:
         process, port, log = start_case(binary, env, stack, label, endpoint, memory)
-
-        def ready():
-            if process.poll() is not None:
-                raise RuntimeError(f"{label} exited at startup: {log.read_text()}")
-            with closing(HTTPConnection("127.0.0.1", port, timeout=2)) as connection:
-                try:
-                    connection.request("GET", "/health/ready")
-                    return connection.getresponse().status == 200
-                except OSError:
-                    return False
-
-        until_ready(ready, f"{label} did not become ready", seconds=30)
+        wait_for_serve(process, port, log)
         rss = next(line.split()[1] for line in Path(f"/proc/{process.pid}/status").read_text().splitlines()
                    if line.startswith("VmRSS:"))
         try:
@@ -124,6 +127,104 @@ def verify_binary(binary, env, endpoint, gets, kind):
         print(f"{kind}: one byte below the startup floor rejected", flush=True)
 
 
+def current_keys(s3, bucket, prefix):
+    page = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
+    assert not page["IsTruncated"], prefix
+    return {entry["Key"] for entry in page.get("Contents", [])}
+
+
+def object_versions(s3, bucket, prefix):
+    page = s3.list_object_versions(Bucket=bucket, Prefix=prefix)
+    assert not page["IsTruncated"], prefix
+    return tuple({(entry["Key"], entry["VersionId"]) for entry in page.get(kind, [])}
+                 for kind in ("Versions", "DeleteMarkers"))
+
+
+def seed_history(s3, bucket, prefix):
+    # Keep the probe outside the catalog so live Parquet reads remain valid.
+    key = prefix + "retirement-probe"
+    target = {"Bucket": bucket, "Key": key}
+    versions, markers = set(), set()
+    for body in (b"first", b"second"):
+        version = s3.put_object(**target, Body=body)["VersionId"]
+        marker = s3.delete_object(**target)["VersionId"]
+        versions.add((key, version))
+        markers.add((key, marker))
+    assert len(versions | markers) == 4, (versions, markers)
+    assert all(v and v != "null" for _, v in versions | markers), (versions, markers)
+    listed = object_versions(s3, bucket, key)
+    assert listed == (versions, markers), (key, listed)
+
+
+def verify_drop(binary, env, s3, *, versioned):
+    label = "drop-versioned" if versioned else "drop-unversioned"
+    bucket = env.bucket
+    with ExitStack() as stack:
+        process, port, log = start_case(binary, env, stack, label, env.s3_endpoint, None)
+        wait_for_serve(process, port, log)
+
+        def create(name):
+            table = operation(port, "table.create", {
+                "name": name, "key": "id", "format": "parquet",
+                "schema": {"id": "int64", "text": "utf8"},
+            })
+            return table["id"]
+
+        def populate(table_id, text):
+            row = {"id": 1, "text": text}
+            operation(port, "table.insert_many", {"table_id": table_id, "rows": [row]})
+            return row
+
+        def get(table_id):
+            return operation(port, "table.get", {"table_id": table_id, "key": 1})
+
+        def data_prefix(table_id):
+            return f"{label}/tables/{table_id}/"
+
+        def partitions(table_id):
+            keys = {key for key in current_keys(s3, bucket, data_prefix(table_id))
+                    if key.endswith(".parquet")}
+            assert keys, (label, table_id, "missing Parquet data")
+            return keys
+
+        retired = create("items")
+        neighbor = create("items_neighbor")
+        retired_row = populate(retired, "retired")
+        neighbor_row = populate(neighbor, "neighbor")
+        assert get(retired) == retired_row and get(neighbor) == neighbor_row
+        partitions(retired)
+        neighbor_partitions = partitions(neighbor)
+        prefix = data_prefix(retired)
+        if versioned:
+            seed_history(s3, bucket, prefix)
+
+        operation(port, "table.drop", {"table_id": retired})
+        replacement = create("items")
+        assert replacement not in (retired, neighbor) and get(replacement) is None
+        replacement_row = populate(replacement, "replacement")
+        replacement_partitions = partitions(replacement)
+
+        remaining = ()
+
+        def reclaimed():
+            nonlocal remaining
+            remaining = (current_keys(s3, bucket, prefix), *object_versions(s3, bucket, prefix))
+            return not any(remaining)
+
+        try:
+            until_ready(reclaimed, f"{label} did not reclaim {prefix}", seconds=30)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}\nRemaining keys, versions, markers: {remaining}\n"
+                               f"Server log: {log.read_text()}") from error
+
+        tables = {table["name"]: table["id"] for table in operation(port, "table.list", {})}
+        assert tables == {"items": replacement, "items_neighbor": neighbor}, tables
+        assert get(neighbor) == neighbor_row and get(replacement) == replacement_row
+        assert partitions(neighbor) == neighbor_partitions
+        assert partitions(replacement) == replacement_partitions
+        print(f"{label}: retired prefix reclaimed, neighbor and replacement readable", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="automatic-cache binary")
@@ -136,12 +237,18 @@ def main():
     with TemporaryDirectory(prefix="olap-cache-startup-") as directory, ExitStack() as stack:
         work = Path(directory)
         env = environment(sorted(os.sched_getaffinity(0))[:2], work, work)
-        check_conditions(open_s3(env, stack), env.bucket)
+        s3 = open_s3(env, stack)
+        check_conditions(s3, env.bucket)
         endpoint, gets = stack.enter_context(observe_parquet_gets(env.s3_endpoint))
         if args.historical_binary:
             verify_binary(args.historical_binary.resolve(), env, endpoint, gets, "historical")
         if args.binary:
-            verify_binary(args.binary.resolve(), env, endpoint, gets, "automatic")
+            binary = args.binary.resolve()
+            verify_binary(binary, env, endpoint, gets, "automatic")
+            verify_drop(binary, env, s3, versioned=False)
+            s3.put_bucket_versioning(Bucket=env.bucket, VersioningConfiguration={"Status": "Enabled"})
+            assert s3.get_bucket_versioning(Bucket=env.bucket)["Status"] == "Enabled"
+            verify_drop(binary, env, s3, versioned=True)
 
 
 if __name__ == "__main__":

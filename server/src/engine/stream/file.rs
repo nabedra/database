@@ -74,18 +74,19 @@ impl OpenFile {
                     .checked_mul(5)
                     .and_then(|bytes| bytes.checked_add(metadata))
                     .ok_or_else(resource)?;
+                if encoded > file_budget {
+                    return Err(resource());
+                }
                 let charged = if indexed.is_some() {
-                    // An evolved logical schema can be much wider than the stored
-                    // shard. Projected batches share the codec's decoded budget.
+                    // The decoded ceiling is the largest grant we need. The
+                    // codec preflights the shard and sizes projected batches
+                    // against the actual grant, including on smaller workers.
                     encoded
-                        .checked_add(crate::partition_size::MAX_DECODED_PARTITION_BYTES as u64)
-                        .ok_or_else(resource)?
+                        .saturating_add(crate::partition_size::MAX_DECODED_PARTITION_BYTES as u64)
+                        .min(file_budget)
                 } else {
                     encoded
                 };
-                if charged > file_budget {
-                    return Err(resource());
-                }
                 (length, charged)
             }
             None => {
