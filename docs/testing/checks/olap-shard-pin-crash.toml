@@ -4,12 +4,18 @@ kinds = ["D", "R"]
 guarantees = ["OLAP-G05", "OLAP-STR-G01", "OLAP-STR-G04"]
 scenarios = ["R04", "ST04"]
 tiers = ["T1"]
-command = ["bash", "-ec", """
+command = ["bash", "-ec", '''
 export PYTHONPATH="$PWD/orm/python/src"
 cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap,test-hooks --bin nabedra-db
-python3 scripts/testing/realenv/olap_pin_crash.py --binary server/target/release/nabedra-db --mid-read
-"""]
+export NABEDRA_TEST_OLAP_PIN_BINARY="$PWD/server/target/release/nabedra-db"
+python3 -u scripts/testing/repeat_gate.py - <<'JSON'
+[{"kind":"python","file":"scripts/testing/realenv/olap_pin_crash.py",
+  "id":"R:PinTakeoverTests::test_mid_read_crash"},
+ {"kind":"python","file":"scripts/testing/realenv/olap_pin_crash.py",
+  "id":"R:PinTakeoverTests::test_drained_takeover"}]
+JSON
+''']
 cwd = "."
-timeout_s = 1800
+timeout_s = 3600
 needs = ["python-orm"]
 result_parser = "exit-code"

@@ -1,9 +1,10 @@
-"""Verify retired-table cleanup when a worker exits during a Parquet read."""
+"""Verify retired-table cleanup after a mid-read or drained coordinator crash."""
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import http.client
+import os
 from pathlib import Path
 import random
 import signal
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -19,6 +21,9 @@ from acceptance_olap_streaming import CAPABILITIES, OPEN, batch_path, request
 from acceptance_scheduler import wait_for
 import local_store
 from rel_e2e_olap import Database, LocalCluster, QUERY, STORE_TOKEN, TOKEN
+
+
+CRASH_LIFETIME_MS = 90_000
 
 
 class GatedStore(local_store.Handler):
@@ -42,7 +47,7 @@ class CrashCluster(LocalCluster):
         if not self.mid_read:
             return super().start_store()
         # Only the test-hooks build accepts the shortened lifetime.
-        self.env['NABEDRA_TEST_OLAP_STREAM_LIFETIME_MS'] = '90000'
+        self.env['NABEDRA_TEST_OLAP_STREAM_LIFETIME_MS'] = str(CRASH_LIFETIME_MS)
         local_store.initialize(self.database)
         self.gated_store = local_store.StoreServer(
             ('127.0.0.1', 0), self.database, STORE_TOKEN, namespace='customer/'
@@ -51,26 +56,30 @@ class CrashCluster(LocalCluster):
         self.gated_store.table_path = None
         self.gated_store.entered = threading.Event()
         self.gated_store.resume = threading.Event()
-        self.store_thread = threading.Thread(target=self.gated_store.serve_forever)
-        self.store_thread.start()
+        store_thread = threading.Thread(target=self.gated_store.serve_forever)
+        store_thread.start()
+        self.store_thread = store_thread
         host, port = self.gated_store.server_address
         return {'host': host, 'port': port}
 
     def close(self):
-        if hasattr(self, 'gated_store'):
-            self.gated_store.resume.set()
+        store = getattr(self, 'gated_store', None)
+        if store is not None:
+            store.resume.set()
         try:
             super().close()
         finally:
             if hasattr(self, 'store_thread'):
-                self.gated_store.shutdown()
+                store.shutdown()
                 self.store_thread.join()
-                self.gated_store.server_close()
+            if store is not None:
+                store.server_close()
 
     def objects(self, prefix):
         with closing(sqlite3.connect(self.database)) as db:
-            return db.execute('SELECT key FROM objects WHERE key >= ? AND key < ?',
-                              (prefix, prefix[:-1] + '0')).fetchall()
+            rows = db.execute('SELECT key FROM objects WHERE key >= ? AND key < ?',
+                              (prefix, prefix[:-1] + '0'))
+            return {key for key, in rows}
 
 
 def exercise(cluster):
@@ -82,7 +91,8 @@ def exercise(cluster):
             for key in range(4)]
     assert table_handle.insert_many(rows) == len(rows)
     prefix = f'customer/tables/{table}/'
-    assert len([key for key, in cluster.objects(prefix) if key.endswith('.parquet')]) == len(rows)
+    parquet_keys = {key for key in cluster.objects(prefix) if key.endswith('.parquet')}
+    assert len(parquet_keys) == len(rows)
 
     def fetch(method, path, body=None):
         return request(cluster.url, method, path, TOKEN, body)
@@ -96,7 +106,7 @@ def exercise(cluster):
     first = fetch('POST', batch_path(opened, 0))
     assert first.json()['rows'] == rows[:1]
     if cluster.mid_read:
-        assert 0 < opened['expires_at'] - int(time.time() * 1000) <= 90000
+        assert 0 < opened['expires_at'] - int(time.time() * 1000) <= CRASH_LIFETIME_MS
     table_handle.drop()
     neighbor = db.create_table('mid_read', {'id': int, 'text': str}, key='id')
     assert neighbor.id != table
@@ -104,11 +114,13 @@ def exercise(cluster):
     head = cluster.read_object(f'table-control/heads/{table}.json')
     pin, = head['pins']
     activity_key = f'table-control/stream-pin-activity/{table}/{pin}.json'
+    activity = cluster.read_object(activity_key)
+    assert activity and not activity['readers'], 'the first batch still has an active reader'
     former = cluster.read_object('cluster/control.json')['scheduler']
     index = cluster.worker_ids.index(former['coordinator_node'])
     process = cluster.workers[index]
     if cluster.mid_read:
-        lose_read(cluster, process, prefix, activity_key, fetch, opened)
+        stranded_readers = lose_read(cluster, process, prefix, activity_key, fetch, opened)
     else:
         process.kill()
         assert process.wait(8) == -signal.SIGKILL
@@ -134,13 +146,22 @@ def exercise(cluster):
             return False
         if response.status in (429, 503):
             return False
-        assert response.body == first.body, (response.status, response.body[:200])
+        assert (response.status, response.body) == (200, first.body), (response.status, response.body[:200])
         return True
     wait_for(replay, 'survivor did not replay the acknowledged batch', 25)
     fetch('DELETE', batch_path(opened)).empty()
     if cluster.mid_read:
-        assert cluster.objects(prefix), 'retired shards vanished before the stranded read expired'
-    wait_for(lambda: not cluster.objects(prefix), 'retired shards survived cleanup', 105)
+        activity = cluster.read_object(activity_key)
+        assert activity and activity['terminal'] and activity['readers'] == stranded_readers, activity
+        assert int(time.time() * 1000) < opened['expires_at'], 'stream expired before takeover and close'
+
+    def reclaimed():
+        remaining = cluster.objects(prefix)
+        if cluster.mid_read and int(time.time() * 1000) < opened['expires_at']:
+            assert parquet_keys <= remaining, 'retired shards vanished before the stranded read expired'
+        return not remaining
+
+    wait_for(reclaimed, 'retired shards survived cleanup', 105)
     assert neighbor.get(0) == rows[0]
     print('passed: same-run replay, physical deletion and replacement isolation', flush=True)
 
@@ -151,7 +172,8 @@ def lose_read(cluster, process, prefix, activity_key, fetch, opened):
         pending = pool.submit(fetch, 'POST', batch_path(opened, 1))
         try:
             assert cluster.gated_store.entered.wait(8), 'worker never reached the second shard'
-            assert cluster.read_object(activity_key)['readers'], 'read had no durable registration'
+            activity = cluster.read_object(activity_key)
+            assert activity and activity['readers'], 'read had no durable registration'
             process.kill()
             assert process.wait(8) == -signal.SIGKILL
         finally:
@@ -162,15 +184,12 @@ def lose_read(cluster, process, prefix, activity_key, fetch, opened):
             assert failed.status != 200, 'the killed worker published the blocked batch'
         except (OSError, http.client.HTTPException):
             pass
+        return activity['readers']
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', required=True, type=Path)
-    parser.add_argument('--mid-read', action='store_true')
-    args = parser.parse_args()
+def run_scenario(binary, *, mid_read):
     with tempfile.TemporaryDirectory(prefix='olap-pin-crash-') as root:
-        cluster = CrashCluster(args.binary.resolve(), Path(root) / 'cluster', args.mid_read)
+        cluster = CrashCluster(binary, Path(root) / 'cluster', mid_read)
         try:
             cluster.start()
             exercise(cluster)
@@ -180,3 +199,22 @@ if __name__ == '__main__':
             raise
         finally:
             cluster.close()
+
+
+class PinTakeoverTests(unittest.TestCase):
+    def setUp(self):
+        self.binary = Path(os.environ['NABEDRA_TEST_OLAP_PIN_BINARY'])
+
+    def test_mid_read_crash(self):
+        run_scenario(self.binary, mid_read=True)
+
+    def test_drained_takeover(self):
+        run_scenario(self.binary, mid_read=False)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', required=True, type=Path)
+    parser.add_argument('--mid-read', action='store_true')
+    args = parser.parse_args()
+    run_scenario(args.binary, mid_read=args.mid_read)
