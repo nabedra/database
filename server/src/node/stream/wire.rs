@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
 pub const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const BATCH_FRAME_PREFIX_BYTES: usize = 1 + std::mem::size_of::<u64>();
 pub const MAX_BATCH_ROWS: usize = crate::protocol::MAX_BATCH_ROWS;
 pub const MAX_PREFETCH: u8 = 2;
 pub(super) const MAX_SHARDS: u32 = 64;
@@ -115,6 +116,7 @@ pub(crate) struct Batch {
     pub bytes: Bytes,
     pub format: Format,
     pub release: Option<Uuid>,
+    pub expires_at: u64,
 }
 
 #[derive(Debug)]
@@ -141,7 +143,7 @@ impl Error {
         }
     }
 
-    pub(super) fn expired() -> Self {
+    pub(crate) fn expired() -> Self {
         Self::Stream(StreamError {
             code: StreamCode::StreamExpired,
             message: "stream lease expired or unavailable".into(),

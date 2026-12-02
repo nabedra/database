@@ -409,6 +409,8 @@ mod tests {
             ]),
             key: "id".into(),
             format: crate::protocol::TableFormat::Parquet,
+            nullable_columns: Default::default(),
+            column_ids: Default::default(),
         };
         let header = ArchiveHeader {
             format_version: 1,

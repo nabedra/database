@@ -3,7 +3,7 @@ use crate::{
     node::{
         job::{
             JobEnvelope, JobError, JobResult, MAX_INTERNAL_ROW_BYTES, ResultEnvelope, Task,
-            validate_get_rows,
+            row_payload_bound, validate_get_rows,
         },
         spool::{SpoolOperation, SpoolPayload, SpoolWriter},
     },
@@ -41,7 +41,10 @@ fn bounds(result: &ResultEnvelope, job: &JobEnvelope) -> Result<(usize, usize), 
                 source_payload_bytes,
                 ..
             },
-        ) => Ok((usize::from(*found), *source_payload_bytes as usize)),
+        ) => {
+            let count = usize::from(*found);
+            Ok((count, row_payload_bound(job, count, *source_payload_bytes)))
+        }
         (
             Task::Collect { .. },
             JobResult::Collect {
@@ -49,7 +52,10 @@ fn bounds(result: &ResultEnvelope, job: &JobEnvelope) -> Result<(usize, usize), 
                 source_payload_bytes,
                 ..
             },
-        ) => Ok((*matched_rows as usize, *source_payload_bytes as usize)),
+        ) => {
+            let count = *matched_rows as usize;
+            Ok((count, row_payload_bound(job, count, *source_payload_bytes)))
+        }
         _ => Err(invalid()),
     }
 }
@@ -227,7 +233,10 @@ impl<'de> Visitor<'de> for RowSeed<'_> {
             if row.contains_key(&key) {
                 return Err(de::Error::custom("duplicate field"));
             }
-            let value = map.next_value_seed(ScalarSeed(*ty))?;
+            let value = map.next_value_seed(ScalarSeed {
+                ty: *ty,
+                nullable: self.table.nullable_columns.contains(&key),
+            })?;
             row.insert(key, value);
         }
         protocol::validate_row(&row, self.table, RowMode::Complete)
@@ -235,25 +244,27 @@ impl<'de> Visitor<'de> for RowSeed<'_> {
         Ok(row)
     }
 }
-struct ScalarSeed(ColumnType);
+struct ScalarSeed {
+    ty: ColumnType,
+    nullable: bool,
+}
 impl<'de> DeserializeSeed<'de> for ScalarSeed {
     type Value = Scalar;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Scalar, D::Error> {
-        if self.0 == ColumnType::Utf8 {
-            return String::deserialize(d).map(Scalar::Utf8);
+        if self.ty == ColumnType::Utf8 {
+            return match Option::<String>::deserialize(d)? {
+                Some(value) => Ok(Scalar::Utf8(value)),
+                None if self.nullable => Ok(Scalar::Null),
+                None => Err(de::Error::custom("required scalar")),
+            };
         }
         // Guard has already excluded strings/containers and bounded every number.
         let value = Scalar::deserialize(d)?;
-        if matches!(
-            (&value, self.0),
-            (Scalar::Int64(_), ColumnType::Int64)
-                | (Scalar::Float64(_), ColumnType::Float64)
-                | (Scalar::Bool(_), ColumnType::Bool)
-        ) {
-            Ok(value)
-        } else {
-            Err(de::Error::custom("scalar type"))
+        if self.nullable && matches!(value, Scalar::Null) {
+            return Ok(value);
         }
+        protocol::validate_scalar(&value, self.ty).map_err(|_| de::Error::custom("scalar type"))?;
+        Ok(value)
     }
 }
 
@@ -389,18 +400,18 @@ fn guard<R: BufRead>(
                         pos += 1;
                         Ok(())
                     })?;
-                    let ty = table
+                    let (name, ty) = table
                         .schema
                         .iter()
                         .zip(candidates)
                         .find(|((name, _), yes)| *yes && name.len() == pos)
-                        .map(|((_, ty), _)| *ty)
+                        .map(|(column, _)| column)
                         .ok_or_else(invalid)?;
                     g.expect(b':')?;
                     g.ws()?;
                     match g.peek()?.ok_or_else(invalid)? {
                         b'"' => {
-                            check(ty == ColumnType::Utf8)?;
+                            check(*ty == ColumnType::Utf8)?;
                             let mut used = g.used;
                             let cap = g.budget;
                             g.string(|_| {
@@ -408,6 +419,12 @@ fn guard<R: BufRead>(
                                 check(used <= cap)
                             })?;
                             g.used = used;
+                        }
+                        b'n' => {
+                            check(table.nullable_columns.contains(name))?;
+                            for byte in b"null" {
+                                check(g.byte()? == *byte)?;
+                            }
                         }
                         b't' | b'f' => {
                             g.charge(1)?;
@@ -457,6 +474,31 @@ fn guard<R: BufRead>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn nullable_transport_accepts_null_and_rejects_a_null_primary_key() {
+        let table: TableDescriptor = serde_json::from_str(
+            r#"{
+            "id":"00000000-0000-0000-0000-000000000006","name":"items",
+            "schema":{"id":"int64","score":"int64","text":"utf8"},"key":"id",
+            "format":"parquet","nullable_columns":["score","text"]
+        }"#,
+        )
+        .unwrap();
+        let body = br#"[{"id":1,"score":null,"text":null},{"id":2}]"#;
+        assert!(guard(Cursor::new(body), &table, 2, 1024).is_ok());
+        let mut decoder = serde_json::Deserializer::from_slice(body);
+        let rows = RowsSeed {
+            table: &table,
+            count: 2,
+        }
+        .deserialize(&mut decoder)
+        .unwrap();
+        assert_eq!(rows[0]["text"], Scalar::Null);
+        assert_eq!(rows[0]["score"], Scalar::Null);
+        assert!(!rows[1].contains_key("text"));
+        assert!(guard(Cursor::new(br#"[{"id":null}]"#), &table, 1, 1024).is_err());
+    }
 
     #[test]
     fn resource_scan_stops_before_large_values_and_counts_decoded_escapes() {

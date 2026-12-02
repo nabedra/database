@@ -1,11 +1,12 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
 use nabedra_database_server::{
     node::{
-        job::{JobEnvelope, PartMeta, ResultEnvelope},
+        job::{JobEnvelope, MAX_PREPARATION_ROWS, PartMeta, ResultEnvelope},
         payload::{PreparedReceiver, PreparedResult, ValidatedPart},
         spool::{Spool, SpoolLimits},
     },
-    protocol::{Key, Row},
+    partition_size::MAX_ENCODED_PARTITION_BYTES,
+    protocol::{Key, MAX_BATCH_ROWS, Row},
     snapshot,
     storage::KeyRange,
 };
@@ -282,9 +283,10 @@ fn construction_metadata_admission_and_abandoned_attempts() {
     validator.finish().unwrap();
     assert_eq!(format!("{receiver:?}"), "PreparedReceiver");
     drop(receiver.finish().unwrap());
-    for count in [None, Some(0), Some(110001)] {
+    let over_prepare_limit = Some(MAX_PREPARATION_ROWS as u32 + 1);
+    for count in [None, Some(0), over_prepare_limit] {
         let (_, result) = controls(count);
-        if count == Some(110001) {
+        if count == over_prepare_limit {
             assert!(PreparedReceiver::new(op.clone(), &result, &j).is_err());
         } else {
             let mut p = PreparedReceiver::new(op.clone(), &result, &j).unwrap();
@@ -302,9 +304,9 @@ fn construction_metadata_admission_and_abandoned_attempts() {
         let mut p = PreparedReceiver::new(op.clone(), &r, &j).unwrap();
         let mut bad = meta.clone();
         match case {
-            0 => bad.byte_size = 67108865,
+            0 => bad.byte_size = MAX_ENCODED_PARTITION_BYTES as u64 + 1,
             1 => bad.content_digest = "A".repeat(64),
-            _ => bad.row_count = 100001,
+            _ => bad.row_count = (MAX_PREPARATION_ROWS - MAX_BATCH_ROWS) as u64 + 1,
         };
         let error = p.begin_part(bad).unwrap_err();
         assert_eq!(error.message, "invalid prepared payload");

@@ -66,6 +66,8 @@ impl CatalogEntry {
             schema: self.schema.clone(),
             key: self.key.clone(),
             format: self.format,
+            nullable_columns: BTreeSet::new(),
+            column_ids: BTreeMap::new(),
         }
     }
     pub fn snapshot_key(&self) -> Result<ObjectKey, StorageError> {
@@ -214,8 +216,164 @@ pub struct PartitionFile {
     pub row_count: u64,
     /// Actual length of the closed Parquet object, including its footer.
     pub byte_size: u64,
-    /// Decoded payload bytes, used for the table-wide aggregate limit.
+    /// Logical payload bytes in this shard at write time.
     pub payload_bytes: u64,
+}
+
+/// A SHA-256 digest with a canonical lowercase hexadecimal JSON representation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectHash([u8; 32]);
+
+impl ObjectHash {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn digest(bytes: &[u8]) -> Self {
+        Self(super::decision_index::page_hash(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ObjectHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for ObjectHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl Serialize for ObjectHash {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ObjectHash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let hex = String::deserialize(deserializer)?;
+        super::decision_index::parse_hex(&hex)
+            .map(Self)
+            .ok_or_else(|| serde::de::Error::custom("expected lowercase SHA-256"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RangeIndexLayout {
+    RangeIndexV1,
+}
+
+/// Immutable range-index root captured by a table head or reader pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RangeIndexHead {
+    layout: RangeIndexLayout,
+    pub root: ObjectHash,
+    /// Number of edges from the root to each leaf.
+    pub height: u8,
+    pub shard_count: u64,
+    pub row_count: u64,
+    pub payload_bytes: u64,
+    pub key_type: ColumnType,
+}
+
+/// Limit path memory and work even if a stored descriptor is malformed.
+pub(super) const MAX_RANGE_INDEX_HEIGHT: u8 = 32;
+
+impl RangeIndexHead {
+    pub(super) fn new(
+        root: ObjectHash,
+        height: u8,
+        totals: RangeIndexTotals,
+        key_type: ColumnType,
+    ) -> Self {
+        Self {
+            layout: RangeIndexLayout::RangeIndexV1,
+            root,
+            height,
+            shard_count: totals.shard_count,
+            row_count: totals.row_count,
+            payload_bytes: totals.payload_bytes,
+            key_type,
+        }
+    }
+
+    pub fn totals(&self) -> RangeIndexTotals {
+        RangeIndexTotals {
+            shard_count: self.shard_count,
+            row_count: self.row_count,
+            payload_bytes: self.payload_bytes,
+        }
+    }
+
+    /// Check head metadata against the authoritative schema. Opening the index
+    /// additionally verifies the referenced root and its summary.
+    pub fn validate(&self, schema_key_type: ColumnType) -> Result<(), StorageError> {
+        if self.key_type != schema_key_type
+            || !matches!(self.key_type, ColumnType::Int64 | ColumnType::Utf8)
+            || self.height > MAX_RANGE_INDEX_HEIGHT
+            || (self.height > 0 && self.shard_count < 2)
+            || self.row_count < self.shard_count
+            || (self.shard_count == 0 && (self.row_count != 0 || self.payload_bytes != 0))
+        {
+            return Err(StorageError::InvalidCatalog);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RangeIndexTotals {
+    pub shard_count: u64,
+    pub row_count: u64,
+    pub payload_bytes: u64,
+}
+
+impl RangeIndexTotals {
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            shard_count: self.shard_count.checked_add(other.shard_count)?,
+            row_count: self.row_count.checked_add(other.row_count)?,
+            payload_bytes: self.payload_bytes.checked_add(other.payload_bytes)?,
+        })
+    }
+}
+
+/// A shard's validated routing metadata and the digest of its Parquet object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedShard {
+    pub file: PartitionFile,
+    pub object_sha256: ObjectHash,
+}
+
+impl IndexedShard {
+    pub fn totals(&self) -> RangeIndexTotals {
+        RangeIndexTotals {
+            shard_count: 1,
+            row_count: self.file.row_count,
+            payload_bytes: self.file.payload_bytes,
+        }
+    }
+
+    pub fn verify_bytes(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        if bytes.len() as u64 != self.file.byte_size
+            || ObjectHash::digest(bytes) != self.object_sha256
+        {
+            return Err(StorageError::InvalidCatalog);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

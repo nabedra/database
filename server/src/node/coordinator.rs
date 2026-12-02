@@ -1,4 +1,4 @@
-//! Captured remote partitions and one v3 publication per logical mutation.
+//! Captured remote shards and one table-head publication per logical mutation.
 use super::{
     admission::{Binding, StartSubject},
     auth::{self, RequestIds, Route},
@@ -9,14 +9,19 @@ use super::{
 };
 use crate::{
     api::response::{self, EncodedResponse},
-    engine::{ExecuteResult, aggregate},
+    engine::{self, ExecuteResult, aggregate},
     protocol::{self, ErrorCode, Operation, Outcome, ProtocolError, Request, TableDescriptor},
     storage::{
-        CatalogEntry, ClusterCatalog, Decision, HistoryBudget, HistoryLookup, KeyRange,
-        LoadedClusterCatalog, PartitionFile, PreparedPublication, PublicationOutcome, TableData,
+        Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, LoadedTableNamespace,
+        LocatedShard, PreparedTablePublication, PublicationOutcome, RangeIndex, RangeIndexCursor,
+        RangeIndexHead, ReaderPin, RuntimeStore, Storage, StorageError, TableCreateReservation,
+        TableHeadState, TableRequestBinding, TableSnapshot,
     },
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{
+    StreamExt,
+    stream::{FuturesOrdered, FuturesUnordered},
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 mod resources;
@@ -45,7 +50,7 @@ struct Peers<'a> {
     queue_binding: job::QueueBinding,
     sequence: u64,
     cap: usize,
-    result_charge: std::sync::Mutex<Option<crate::scheduling::MemoryCharge>>,
+    mutation: bool,
 }
 impl Peers<'_> {
     async fn frontier(&self) -> Result<usize> {
@@ -59,19 +64,6 @@ impl Peers<'_> {
         }
         if root.scheduler.scheduler_term != self.fence.scheduler_term
             || root.scheduler.coordinator_node != self.worker.signer.sender().node_id()
-        {
-            return Err(unavailable());
-        }
-        let fence = self.fence;
-        let catalog = self
-            .data
-            .storage()
-            .load_cluster_catalog()
-            .await
-            .map_err(|_| unavailable())?;
-        if (!root.template.mode.is_fixed()
-            && catalog.catalog().owner_cluster != Some(root.cluster_id))
-            || catalog.catalog().fence != Some(fence)
         {
             return Err(unavailable());
         }
@@ -157,28 +149,19 @@ impl Peers<'_> {
         &self,
         target: &crate::cluster::member::Node,
         permit: Uuid,
+        drained: bool,
     ) -> settlement::Evidence {
-        if let Ok(catalog) = self.data.storage().load_cluster_catalog().await {
-            if catalog
-                .catalog()
-                .fence
-                .is_some_and(|fence| fence != self.fence)
-            {
-                return settlement::Evidence::Fenced;
-            }
-        }
         if let Ok(root) = self.worker.root().await {
             if root
                 .nodes
                 .iter()
                 .find(|node| node.node_id == target.node_id)
                 .is_some_and(|node| {
-                    node.incarnation != target.incarnation
-                        || matches!(
-                            node.state,
-                            crate::cluster::member::NodeState::Lost
-                                | crate::cluster::member::NodeState::Stopped
-                        )
+                    use crate::cluster::member::NodeState;
+                    (node.incarnation == target.incarnation && node.state == NodeState::Stopped)
+                        || ((drained || self.mutation)
+                            && (node.incarnation != target.incarnation
+                                || matches!(node.state, NodeState::Lost | NodeState::Stopped)))
                 })
             {
                 return settlement::Evidence::Fenced;
@@ -195,11 +178,12 @@ impl Peers<'_> {
         permit: Uuid,
         grant: G,
         child: C,
+        drained: bool,
     ) -> C {
         let child = settlement::retain_until_settled(
             grant,
             child,
-            || self.settlement_evidence(target, permit),
+            || self.settlement_evidence(target, permit, drained),
             nabedra_rt::time::sleep,
         )
         .await;
@@ -209,7 +193,7 @@ impl Peers<'_> {
     async fn finish(&self) {
         let opened = self.opened.lock().await.clone();
         for (permit, target) in opened {
-            self.settle_dependency(&target, permit, (), ()).await;
+            self.settle_dependency(&target, permit, (), (), false).await;
         }
     }
     async fn job(
@@ -225,7 +209,14 @@ impl Peers<'_> {
         // operation's primary permit would wait for this coordinator itself.
         *may_exist = true;
         self.opened.lock().await.insert(permit, member.clone());
-        if !self.control(&member, permit, Route::DependencyOpen).await? {
+        if !self
+            .control(&member, permit, Route::DependencyOpen)
+            .await
+            .inspect_err(|error| {
+                job.count_failure("coordinator_dependency_open", error.code);
+            })?
+        {
+            job.count_failure("coordinator_dependency_open", ErrorCode::StorageUnavailable);
             return Err(unavailable());
         }
         let root = self.worker.root().await?;
@@ -241,6 +232,7 @@ impl Peers<'_> {
             .clone();
         let endpoint = member.endpoint.clone().ok_or_else(unavailable)?;
         let signer = self.worker.signer.clone();
+        let count = matches!(&job.task, Task::Count { .. });
         let expected = job.clone();
         let ids = RequestIds {
             operation: Some(job.operation_id),
@@ -313,6 +305,14 @@ impl Peers<'_> {
         };
         *verified_settled = true;
         if let JobResult::Error { code, message } = result.result {
+            if count {
+                super::count_failure(
+                    result.operation_id,
+                    Some(result.ordinal),
+                    "worker_result",
+                    code,
+                );
+            }
             lease
                 .command(Command::ClearReceived)
                 .await
@@ -349,9 +349,17 @@ impl Peers<'_> {
         source: &super::payload_owner::ForkSource,
     ) -> Result<(job::ResultEnvelope, PayloadLease)> {
         let deadline = nabedra_rt::time::now() + Duration::from_secs(60);
-        self.current().await?;
+        self.current().await.inspect_err(|error| {
+            job.count_failure("coordinator_authority", error.code);
+        })?;
         let root = self.worker.root().await?;
-        let view = self.worker.remote_scheduler.view(&root)?;
+        let view = self
+            .worker
+            .remote_scheduler
+            .view(&root)
+            .inspect_err(|error| {
+                job.count_failure("coordinator_placement_view", error.code);
+            })?;
         let estimate = resources::task_bytes(&job)?;
         let memory = if job.task.aggregate_query().is_some() {
             // The bound assumes every row starts a distinct group. Admit up
@@ -366,22 +374,25 @@ impl Peers<'_> {
                 })
                 .max()
                 .ok_or_else(unavailable)?;
-            if matches!(job.file(), Some(FileInput::Legacy { .. })) {
-                max_budget
-            } else {
-                estimate.min(max_budget)
-            }
+            estimate.min(max_budget)
         } else {
             estimate
         };
         let grant = view
             .scheduler
             .reserve_remote_memory(self.sequence, self.cap, memory)
-            .await?;
+            .await
+            .inspect_err(|error| job.count_failure("coordinator_placement_reserve", error.code))?;
         let member = view
             .nodes
             .get(&grant.node_id())
-            .ok_or_else(unavailable)?
+            .ok_or_else(|| {
+                job.count_failure(
+                    "coordinator_placement_member",
+                    ErrorCode::StorageUnavailable,
+                );
+                unavailable()
+            })?
             .clone();
         let mut child = self
             .worker
@@ -392,6 +403,9 @@ impl Peers<'_> {
         let permit = nabedra_rt::ids::uuid_v4();
         let mut may_exist = false;
         let mut verified_settled = false;
+        let request_id = job.operation_id;
+        let ordinal = job.ordinal;
+        let count = matches!(&job.task, Task::Count { .. });
         let result = async {
             child.ready().await.map_err(|_| unavailable())?;
             self.job(
@@ -405,18 +419,28 @@ impl Peers<'_> {
             .await
         }
         .await;
+        if count && let Err(error) = &result {
+            super::count_failure(
+                request_id,
+                Some(ordinal),
+                "coordinator_dispatch",
+                error.code,
+            );
+        }
         let child = if may_exist {
             if verified_settled {
                 // A checked result through EOF proves the remote task settled.
                 // Dependency cleanup still remains owned through its close reply.
                 drop(grant);
-                self.settle_dependency(&member, permit, (), child).await
+                self.settle_dependency(&member, permit, (), child, true)
+                    .await
             } else {
                 // The queue actor remains the single owner while uncertain
                 // children settle; stop dependent dispatch without inventing a
                 // terminal result or changing this attempt's captured identity.
                 let _ = self.worker.mark_reconciling(self.key.clone()).await;
-                self.settle_dependency(&member, permit, grant, child).await
+                self.settle_dependency(&member, permit, grant, child, false)
+                    .await
             }
         } else {
             drop(grant);
@@ -432,19 +456,76 @@ impl Peers<'_> {
     }
 }
 
+type DataStorage = Storage<RuntimeStore>;
+const SCAN_WINDOW: usize = 16;
+const CAS_ATTEMPTS: u32 = 8;
+const FULL_RANGE: KeyRange = KeyRange {
+    lower: None,
+    upper: None,
+};
+
+fn not_found() -> ProtocolError {
+    http::operation_error(ErrorCode::NotFound, "table not found")
+}
+
+fn identity_conflict() -> ProtocolError {
+    http::operation_error(ErrorCode::Conflict, "request identity has a different body")
+}
+
+fn unknown() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::OutcomeUnknown,
+        "mutation outcome is unknown",
+        Outcome::Unknown,
+    )
+}
+
+fn storage_error(err: StorageError) -> ProtocolError {
+    match err {
+        StorageError::LimitExceeded => error(ErrorCode::LimitExceeded),
+        _ => unavailable(),
+    }
+}
+
+fn table_error(err: StorageError) -> ProtocolError {
+    if err == StorageError::NotFound {
+        not_found()
+    } else {
+        storage_error(err)
+    }
+}
+
+impl Peers<'_> {
+    async fn namespace(&self, storage: &DataStorage) -> Result<LoadedTableNamespace> {
+        let ns = storage
+            .load_table_namespace()
+            .await
+            .map_err(storage_error)?;
+        let cluster = &self.worker.ready.prepared.input.value;
+        if ns.is_frozen()
+            || ns.fence() != self.fence
+            || (!cluster.template.mode.is_fixed() && ns.owner_cluster() != Some(cluster.cluster_id))
+        {
+            return Err(unavailable());
+        }
+        Ok(ns)
+    }
+}
+
 pub(super) async fn execute(
     worker: &Worker,
     key: crate::request_queue::RequestKey,
     data: super::runtime::DataGrant,
     binding: Binding,
     authority: StartSubject,
+    record: &crate::request_queue::RequestRecord,
     request: Request,
     bytes: Box<[u8]>,
     lease: &mut PayloadLease,
 ) -> Result<EncodedResponse> {
-    let mutation = request.operation.is_mutation();
     let queue_binding = worker.queue.current_binding(key.clone())?;
-    let mut peers = Peers {
+    let mutation = request.operation.is_mutation();
+    let peers = Peers {
         worker,
         key: key.clone(),
         data,
@@ -466,888 +547,1130 @@ pub(super) async fn execute(
             .template
             .execution
             .max_workers_per_request as usize,
-        result_charge: std::sync::Mutex::new(None),
+        mutation,
     };
-    let result = execute_inner(&mut peers, request, bytes, lease).await;
+    let count = matches!(&request.operation, Operation::Count(_));
+    let result = execute_inner(&peers, record, request, &bytes, lease).await;
+    if count && let Err(error) = &result {
+        super::count_failure(record.request_id, None, "coordinator_execute", error.code);
+    }
     peers.finish().await;
-    // A failed attempt cannot establish rollback of earlier same-ID work.
-    result.map_err(|e| {
-        if mutation && e.code != ErrorCode::Conflict {
-            ProtocolError::new(
-                ErrorCode::OutcomeUnknown,
-                "mutation outcome is unknown",
-                Outcome::Unknown,
+    result.map_err(|err| {
+        if mutation
+            && matches!(
+                err.code,
+                ErrorCode::StorageUnavailable | ErrorCode::InternalError
             )
+        {
+            unknown()
         } else {
-            e
+            err
         }
     })
 }
+
 async fn execute_inner(
     peers: &Peers<'_>,
+    record: &crate::request_queue::RequestRecord,
     request: Request,
-    bytes: Box<[u8]>,
+    bytes: &[u8],
     lease: &mut PayloadLease,
 ) -> Result<EncodedResponse> {
-    let is_mutation = request.operation.is_mutation();
-    let deadline = nabedra_rt::time::now() + Duration::from_secs(60);
-    let budget = HistoryBudget::new(4096, 64 * 1024 * 1024, deadline).map_err(|_| unavailable())?;
-    for attempt in 1..=3u32 {
-        let storage = peers.data.storage();
-        let original = bytes.clone();
-        let id = request.request_id;
-        let pinned = if is_mutation {
-            None
-        } else {
-            peers.worker.queue.pinned(peers.key.clone())
-        };
-        let expected_fence = peers.fence;
-        let loaded = if let Some(pinned) = pinned {
-            pinned
-        } else {
-            storage
-                .load_cluster_catalog()
-                .await
-                .map_err(|_| unavailable())?
-        };
-        if !peers
-            .worker
-            .ready
-            .prepared
-            .input
-            .value
-            .template
-            .mode
-            .is_fixed()
-            && loaded.catalog().owner_cluster
-                != Some(peers.worker.ready.prepared.input.value.cluster_id)
-        {
-            return Err(unavailable());
+    peers.current().await?;
+    let storage = peers.data.storage();
+    if request.operation.is_mutation() {
+        let captured = super::queue_runtime::request_mutation_schema(record)?;
+        return mutate(peers, &storage, request, bytes, lease, captured.as_ref()).await;
+    }
+    let ns = peers.namespace(&storage).await?;
+    let id = request.request_id;
+    let value = match request.operation {
+        Operation::Describe(p) => {
+            let table_id = ns.resolve(&p.name).ok_or_else(not_found)?;
+            let head = live_head(&storage, table_id, peers.fence).await?;
+            ExecuteResult::Descriptor(head.snapshot().descriptor.clone())
         }
-        if is_mutation && loaded.catalog().fence != Some(expected_fence) {
-            return Err(unavailable());
-        }
-        let replay = if is_mutation {
-            Some(
-                storage
-                    .lookup_decision(&loaded, id, &original, budget)
+        Operation::List(_) => {
+            let mut descriptors = Vec::new();
+            let mut bytes = 0usize;
+            for (_, entry) in ns.bindings().filter(|(_, entry)| entry.visible) {
+                let head = storage
+                    .load_table_head(entry.table_id)
                     .await
-                    .map_err(|_| unavailable())?,
-            )
-        } else {
-            None
-        };
-        match replay {
-            Some(HistoryLookup::Found(d)) => return Ok(terminal(d)),
-            Some(HistoryLookup::IdentityConflict) => {
-                return Err(http::operation_error(
-                    ErrorCode::Conflict,
-                    "request identity has a different body",
-                ));
-            }
-            _ => {}
-        }
-        let commit = nabedra_rt::ids::uuid_v4();
-        let tables = loaded.catalog().tables.clone();
-        let calculated = calculate(peers, &loaded, request.operation.clone(), commit, lease).await;
-        let (tables, encoded) = match calculated {
-            Ok((tables, value)) => {
-                let charge = peers.result_charge.lock().unwrap().take();
-                let encoded = if let Some(charge) = charge {
-                    peers
-                        .worker
-                        .cpu
-                        .submit_precharged(peers.sequence, peers.cap, charge, move |_, _| {
-                            Ok(response::encode_success(id, &value, false))
-                        })
-                        .await?
-                        .receive()
-                        .await?
-                } else {
-                    cpu(&peers.worker.cpu, move |_| {
-                        Ok(response::encode_success(id, &value, false))
-                    })
-                    .await?
-                };
-                (tables, encoded)
-            }
-            Err(e)
-                if is_mutation
-                    && matches!(
-                        e.code,
-                        ErrorCode::ValidationError
-                            | ErrorCode::NotFound
-                            | ErrorCode::Conflict
-                            | ErrorCode::LimitExceeded
-                    ) =>
-            {
-                lease
-                    .command(Command::ClearStaged)
-                    .await
-                    .map_err(|_| unavailable())?;
-                (tables, response::encode_error(Some(id), e))
-            }
-            Err(e) => return Err(e),
-        };
-        if !is_mutation {
-            return Ok(encoded);
-        }
-        let original = bytes.clone();
-        let status = encoded.status;
-        let body = encoded.body.clone();
-        let owner = peers
-            .key
-            .storage
-            .as_ref()
-            .map(|_| peers.worker.ready.prepared.input.value.cluster_id);
-        let (candidate, status) = cpu(&peers.worker.cpu, move |_| {
-            let base = loaded.catalog();
-            let request_body = String::from_utf8(original.into_vec()).map_err(|_| invalid())?;
-            let decision = |response_status, response_body: Vec<u8>| {
-                Ok::<_, ProtocolError>(Decision {
-                    version: 1,
-                    id: commit,
-                    parent: base.decision_head,
-                    base_revision: base.revision,
-                    revision: base
-                        .revision
-                        .checked_add(1)
-                        .ok_or_else(|| error(ErrorCode::LimitExceeded))?,
-                    request_id: id,
-                    request_body: request_body.clone(),
-                    response_status,
-                    response_body: String::from_utf8(response_body).map_err(|_| invalid())?,
-                })
-            };
-            let prepare = |tables, decision| match owner {
-                Some(cluster) => PreparedPublication::prepare_owned(
-                    loaded.clone(),
-                    tables,
-                    decision,
-                    cluster,
-                    expected_fence,
-                ),
-                None => PreparedPublication::prepare_fenced(
-                    loaded.clone(),
-                    tables,
-                    decision,
-                    expected_fence,
-                ),
-            };
-            // Oversized response fallback must never publish changed tables.
-            let tables = if status == 200 {
-                tables
-            } else {
-                base.tables.clone()
-            };
-            match prepare(tables, decision(status, body)?) {
-                Ok(candidate) => Ok((candidate, status)),
-                // OLAP-3: a changed root above the catalog cap is a definite
-                // limit. Publish it as a 413 decision with unchanged tables, so
-                // the outcome is replayable instead of `outcome_unknown`.
-                Err(crate::storage::StorageError::LimitExceeded) if status == 200 => {
-                    let fallback =
-                        response::encode_error(Some(id), error(ErrorCode::LimitExceeded));
-                    prepare(
-                        base.tables.clone(),
-                        decision(fallback.status, fallback.body)?,
-                    )
-                    .map(|candidate| (candidate, fallback.status))
-                    .map_err(|_| error(ErrorCode::LimitExceeded))
+                    .map_err(table_error)?;
+                if head.fence() != peers.fence {
+                    return Err(unavailable());
                 }
-                Err(_) => Err(error(ErrorCode::LimitExceeded)),
+                if head.state() == TableHeadState::Live {
+                    let table = &head.snapshot().descriptor;
+                    bytes = bytes
+                        .checked_add(serde_json::to_vec(table).map_err(|_| invalid())?.len() + 1)
+                        .filter(|&n| n <= protocol::MAX_BODY_BYTES)
+                        .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
+                    descriptors.push(table.clone());
+                }
             }
-        })
-        .await?;
-        if status == 200 {
-            lease
-                .command(Command::UploadStaged(peers.data.storage()))
-                .await
-                .map_err(|_| unavailable())?;
-        } else {
-            lease
-                .command(Command::ClearStaged)
-                .await
-                .map_err(|_| unavailable())?;
+            ExecuteResult::Descriptors(descriptors)
+        }
+        Operation::Explain(p) => {
+            let pin = super::queue_runtime::request_reader_pin(record, &storage)
+                .await?
+                .ok_or_else(unavailable)?;
+            ExecuteResult::Explain(engine::explain_query(&pin.snapshot().descriptor, &p.query)?)
+        }
+        op @ (Operation::Get(_) | Operation::Collect(_) | Operation::Count(_)) => {
+            let pin = super::queue_runtime::request_reader_pin(record, &storage)
+                .await?
+                .ok_or_else(unavailable)?;
+            // The queue owns this replicated pin across attempts. query()
+            // drains all dispatched children before queue terminal settlement.
+            return query(peers, &storage, &pin, id, op, lease).await;
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(response::encode_success(id, &value, false))
+}
+
+async fn live_head(
+    storage: &DataStorage,
+    table: Uuid,
+    fence: crate::storage::CatalogFence,
+) -> Result<LoadedTableHead> {
+    let head = storage.load_table_head(table).await.map_err(table_error)?;
+    if head.state() != TableHeadState::Live {
+        return Err(not_found());
+    }
+    if head.fence() != fence {
+        return Err(unavailable());
+    }
+    Ok(head)
+}
+
+async fn request_binding(
+    storage: &DataStorage,
+    request: &Request,
+    bytes: &[u8],
+) -> Result<TableRequestBinding> {
+    let id = request.request_id;
+    match storage.load_table_request(id).await {
+        Ok(binding) if binding.matches_body(bytes) => Ok(binding),
+        Ok(_) => Err(identity_conflict()),
+        // Only first admission may bind a request. A recovered record with
+        // no durable binding cannot acquire a new fence or schema here.
+        Err(StorageError::NotFound) => Err(unknown()),
+        Err(err) => Err(storage_error(err)),
+    }
+}
+
+fn decision(
+    commit: Uuid,
+    base: Option<&LoadedTableHead>,
+    id: Uuid,
+    bytes: &[u8],
+    encoded: EncodedResponse,
+) -> Result<Decision> {
+    let base_revision = base.map_or(0, LoadedTableHead::revision);
+    Ok(Decision {
+        version: 1,
+        id: commit,
+        parent: base.and_then(LoadedTableHead::decision_head),
+        base_revision,
+        revision: base_revision
+            .checked_add(1)
+            .ok_or_else(|| error(ErrorCode::LimitExceeded))?,
+        request_id: id,
+        request_body: std::str::from_utf8(bytes)
+            .map_err(|_| invalid())?
+            .to_owned(),
+        response_status: encoded.status,
+        response_body: String::from_utf8(encoded.body).map_err(|_| invalid())?,
+    })
+}
+
+async fn replay(
+    storage: &DataStorage,
+    binding: &TableRequestBinding,
+    budget: HistoryBudget,
+) -> Result<Option<Decision>> {
+    storage
+        .replay_table_request(binding, budget)
+        .await
+        .map_err(|_| unknown())
+}
+
+async fn create(
+    peers: &Peers<'_>,
+    storage: &DataStorage,
+    request: &Request,
+    bytes: &[u8],
+    binding: &TableRequestBinding,
+    budget: HistoryBudget,
+    payload: &protocol::CreatePayload,
+) -> Result<EncodedResponse> {
+    let id = binding.table_id();
+    for attempt in 1..=CAS_ATTEMPTS {
+        if attempt > 1 {
+            if let Some(found) = replay(storage, binding, budget).await? {
+                return Ok(terminal(found));
+            }
+            peers.namespace(storage).await?;
         }
         peers.current().await?;
-        let storage = peers.data.storage();
-        let outcome = candidate
-            .publish(&storage, budget)
+        let descriptor = engine::create_descriptor(id, payload)?;
+        let encoded = response::encode_success(
+            request.request_id,
+            &ExecuteResult::Descriptor(descriptor.clone()),
+            false,
+        );
+        if encoded.status != 200 {
+            return Ok(encoded);
+        }
+        let index = storage
+            .build_range_index(id, descriptor.schema[&descriptor.key], &[])
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(storage_error)?;
+        let snapshot = TableSnapshot {
+            last_column_id: descriptor.schema.len() as u64,
+            descriptor,
+            index,
+        };
+        let candidate = decision(
+            nabedra_rt::ids::uuid_v4(),
+            None,
+            request.request_id,
+            bytes,
+            encoded,
+        )?;
+        peers.current().await?;
+        match storage
+            .reserve_table(peers.fence, binding, &payload.name, snapshot, candidate)
+            .await
+        {
+            Ok(TableCreateReservation::Reserved(_)) => {}
+            Ok(TableCreateReservation::Rejected(found)) => return Ok(terminal(found)),
+            Err(StorageError::Conflict | StorageError::Ambiguous) => {
+                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
+                continue;
+            }
+            Err(StorageError::LimitExceeded) => return Err(unknown()),
+            Err(err) => return Err(storage_error(err)),
+        }
+        match storage
+            .finish_table_create(peers.fence, id, &payload.name)
+            .await
+        {
+            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {}
+            Err(StorageError::LimitExceeded) => return Err(unknown()),
+            Err(err) => return Err(storage_error(err)),
+        }
+        if let Some(found) = replay(storage, binding, budget).await? {
+            return Ok(terminal(found));
+        }
+        nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
+    }
+    replay(storage, binding, budget)
+        .await?
+        .map(terminal)
+        .ok_or_else(unknown)
+}
+
+async fn mutate(
+    peers: &Peers<'_>,
+    storage: &DataStorage,
+    request: Request,
+    bytes: &[u8],
+    lease: &mut PayloadLease,
+    bound: Option<&TableDescriptor>,
+) -> Result<EncodedResponse> {
+    let deadline = nabedra_rt::time::now() + Duration::from_secs(60);
+    let budget = HistoryBudget::new(4096, 64 * 1024 * 1024, deadline).map_err(storage_error)?;
+    let binding = request_binding(storage, &request, bytes).await?;
+    if let Some(found) = replay(storage, &binding, budget).await? {
+        return Ok(terminal(found));
+    }
+    peers.namespace(storage).await?;
+    let admitted = binding.admitted_fence().ok_or_else(unknown)?;
+    if admitted != peers.fence {
+        if admitted.run_id == peers.fence.run_id
+            && admitted.scheduler_term > peers.fence.scheduler_term
+        {
+            return Err(unknown());
+        }
+        if !matches!(request.operation, Operation::Create(_)) {
+            let head = storage
+                .load_table_head(binding.table_id())
+                .await
+                .map_err(|_| unknown())?;
+            if head.state() != TableHeadState::Retired && head.fence() != peers.fence {
+                return Err(unknown());
+            }
+        }
+        // Replay again after observing the completed barrier. A last PUT from
+        // the original term can commit between the first read and recovery.
+        if let Some(found) = replay(storage, &binding, budget).await? {
+            return Ok(terminal(found));
+        }
+        return Ok(response::encode_error(
+            Some(request.request_id),
+            http::operation_error(
+                ErrorCode::NotFound,
+                "mutation was fenced before publication",
+            ),
+        ));
+    }
+    if bound.is_some_and(|schema| binding.admitted_schema() != Some(schema)) {
+        return Err(unknown());
+    }
+    if let Operation::Create(payload) = &request.operation {
+        return create(peers, storage, &request, bytes, &binding, budget, payload).await;
+    }
+    let id = binding.table_id();
+    let operation = &request.operation;
+    for attempt in 1..=CAS_ATTEMPTS {
+        let base = storage.load_table_head(id).await.map_err(table_error)?;
+        if attempt > 1 || base.state() != TableHeadState::Live || base.fence() != peers.fence {
+            if let Some(found) = replay(storage, &binding, budget).await? {
+                return Ok(terminal(found));
+            }
+        }
+        if base.state() != TableHeadState::Live {
+            return Err(not_found());
+        }
+        if base.fence() != peers.fence {
+            return Err(unknown());
+        }
+        peers.current().await?;
+        let commit = nabedra_rt::ids::uuid_v4();
+        let outcome = publish_attempt(
+            peers, storage, &request, bytes, lease, &binding, base, commit, budget,
+        )
+        .await?;
         match outcome {
-            PublicationOutcome::Terminal(d) => return Ok(terminal(d)),
-            PublicationOutcome::IdentityConflict => {
-                return Err(http::operation_error(
-                    ErrorCode::Conflict,
-                    "request identity has a different body",
-                ));
-            }
+            PublicationOutcome::IdentityConflict => return Err(identity_conflict()),
             PublicationOutcome::Unknown => {
-                return Err(ProtocolError::new(
-                    ErrorCode::OutcomeUnknown,
-                    "publication outcome is unknown",
-                    Outcome::Unknown,
-                ));
+                let deadline = nabedra_rt::time::now() + Duration::from_secs(5);
+                let budget =
+                    HistoryBudget::new(4096, 64 * 1024 * 1024, deadline).map_err(|_| unknown())?;
+                return replay(storage, &binding, budget)
+                    .await?
+                    .map(terminal)
+                    .ok_or_else(unknown);
             }
-            PublicationOutcome::NeedsRecompute => {}
+            PublicationOutcome::NeedsRecompute => {
+                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
+            }
+            PublicationOutcome::Terminal(result) => {
+                if result.response_status == 200 && matches!(operation, Operation::Drop(_)) {
+                    return replay(storage, &binding, budget)
+                        .await?
+                        .map(terminal)
+                        .ok_or_else(unknown);
+                }
+                return Ok(terminal(result));
+            }
         }
-        lease
-            .command(Command::ClearStaged)
+    }
+    Err(unknown())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_attempt(
+    peers: &Peers<'_>,
+    storage: &DataStorage,
+    request: &Request,
+    bytes: &[u8],
+    lease: &mut PayloadLease,
+    binding: &TableRequestBinding,
+    base: LoadedTableHead,
+    commit: Uuid,
+    budget: HistoryBudget,
+) -> Result<PublicationOutcome> {
+    let op = &request.operation;
+    let calculated: Result<(TableSnapshot, ExecuteResult)> = async {
+        let snapshot = base.snapshot();
+        binding
+            .check_columns(op, &snapshot.descriptor)
+            .map_err(|err| match err {
+                StorageError::Conflict => http::operation_error(
+                    ErrorCode::Conflict,
+                    "operation schema changed after admission",
+                ),
+                _ => storage_error(err),
+            })?;
+        match op {
+            Operation::Drop(_) => Ok((snapshot.clone(), ExecuteResult::Null)),
+            Operation::AddColumn(_) | Operation::DropColumn(_) => {
+                let next = engine::evolve_snapshot(snapshot, op)?;
+                let result = ExecuteResult::Descriptor(next.descriptor.clone());
+                Ok((next, result))
+            }
+            _ => {
+                let (index, result) =
+                    write_shards(peers, storage, snapshot, op.clone(), commit, lease).await?;
+                let mut next = snapshot.clone();
+                next.index = index;
+                Ok((next, ExecuteResult::Mutation(result)))
+            }
+        }
+    }
+    .await;
+    let base = if !matches!(
+        op,
+        Operation::Drop(_) | Operation::AddColumn(_) | Operation::DropColumn(_)
+    ) {
+        // A writer may have captured a shard immediately before DROP or a
+        // competing publication. Replan before classifying a failed child
+        // or publishing an index built from an obsolete snapshot.
+        let fresh = storage
+            .load_table_head(binding.table_id())
             .await
-            .map_err(|_| unavailable())?;
-        // OLAP-9: CAS losers that lost together must not retry together.
-        if attempt < 3 {
-            nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
+            .map_err(storage_error)?;
+        if fresh.state() != TableHeadState::Live
+            || fresh.fence() != peers.fence
+            || fresh.snapshot() != base.snapshot()
+        {
+            return Ok(PublicationOutcome::NeedsRecompute);
         }
+        fresh
+    } else {
+        base
+    };
+    let id = request.request_id;
+    let (mut snapshot, encoded) = match calculated {
+        Ok((snapshot, value)) => (snapshot, response::encode_success(id, &value, false)),
+        Err(err)
+            if matches!(
+                err.code,
+                ErrorCode::ValidationError
+                    | ErrorCode::NotFound
+                    | ErrorCode::Conflict
+                    | ErrorCode::LimitExceeded
+            ) =>
+        {
+            (
+                base.snapshot().clone(),
+                response::encode_error(Some(id), err),
+            )
+        }
+        Err(err) => return Err(err),
+    };
+    let drop = matches!(op, Operation::Drop(_)) && encoded.status == 200;
+    if encoded.status != 200 {
+        snapshot = base.snapshot().clone();
     }
-    Err(ProtocolError::new(
-        ErrorCode::OutcomeUnknown,
-        "mutation contention unresolved",
-        Outcome::Unknown,
-    ))
-}
-fn resolve(root: &ClusterCatalog, id: Uuid) -> Result<(TableDescriptor, CatalogEntry)> {
-    root.tables
-        .iter()
-        .find(|(_, e)| e.id == id)
-        .map(|(name, e)| (e.descriptor(name), e.clone()))
-        .ok_or_else(|| http::operation_error(ErrorCode::NotFound, "table not found"))
-}
-fn inputs(entry: &CatalogEntry) -> Vec<FileInput> {
-    match &entry.data {
-        TableData::Legacy { snapshot } => vec![FileInput::Legacy {
-            object: snapshot.clone(),
-            row_count: entry.row_count,
-        }],
-        TableData::Partitioned { files } => files.iter().cloned().map(FileInput::from).collect(),
+    let candidate = decision(commit, Some(&base), id, bytes, encoded)?;
+    let publication = if drop {
+        PreparedTablePublication::prepare_drop(base, peers.fence, binding.clone(), candidate)
+    } else {
+        PreparedTablePublication::prepare(base, peers.fence, binding.clone(), snapshot, candidate)
     }
+    .map_err(storage_error)?;
+    peers.current().await?;
+    publication
+        .publish(storage, budget)
+        .await
+        .map_err(storage_error)
 }
+
 fn envelope(
     peers: &Peers<'_>,
-    loaded: &LoadedClusterCatalog,
-    table: &TableDescriptor,
-    ordinal: usize,
+    snapshot: &TableSnapshot,
+    pin_id: Option<Uuid>,
+    ordinal: u64,
     task: Task,
-) -> Result<JobEnvelope> {
-    Ok(JobEnvelope {
+    object_sha256: Option<crate::storage::ObjectHash>,
+) -> JobEnvelope {
+    let lower = match &task {
+        Task::Prepare { range, .. }
+        | Task::Get {
+            file: FileInput::Partition { range, .. },
+            ..
+        }
+        | Task::Collect {
+            file: FileInput::Partition { range, .. },
+            ..
+        }
+        | Task::Count {
+            file: FileInput::Partition { range, .. },
+            ..
+        } => range.lower.as_ref(),
+        _ => None,
+    };
+    JobEnvelope {
         queue_binding: Some(peers.queue_binding),
         version: 1,
         cluster_id: peers.worker.ready.prepared.input.value.cluster_id,
         operation_id: peers.binding.operation_id(),
-        job_id: nabedra_rt::ids::uuid_v4(),
+        job_id: job::logical_job_id(
+            snapshot.descriptor.id,
+            snapshot.index.root,
+            lower,
+            object_sha256,
+        ),
         attempt_id: nabedra_rt::ids::uuid_v4(),
         request_digest: peers.digest.clone(),
         snapshot: job::Snapshot {
-            catalog_revision: loaded.catalog().revision,
-            catalog_commit_id: loaded.catalog().commit_id,
-            catalog_etag: loaded.etag().into(),
+            catalog_revision: peers.fence.scheduler_term,
+            catalog_commit_id: peers.fence.run_id,
+            catalog_etag: snapshot.index.root.to_string(),
+            table_capture: Some(job::TableCapture {
+                root: snapshot.index.root,
+                pin_id,
+                object_sha256,
+            }),
         },
-        ordinal: u32::try_from(ordinal).map_err(|_| invalid())?,
-        table: table.clone(),
+        ordinal,
+        table: snapshot.descriptor.clone(),
         task,
-    })
+    }
 }
-async fn calculate(
-    peers: &Peers<'_>,
-    loaded: &LoadedClusterCatalog,
-    operation: Operation,
-    commit: Uuid,
-    lease: &mut PayloadLease,
-) -> Result<(BTreeMap<String, CatalogEntry>, ExecuteResult)> {
-    let mut tables = loaded.catalog().tables.clone();
-    match operation {
-        Operation::Create(p) => {
-            protocol::validate_schema(&p.name, &p.schema, &p.key)?;
-            if tables.contains_key(&p.name) {
-                return Err(http::operation_error(
-                    ErrorCode::Conflict,
-                    "table name already exists",
-                ));
-            }
-            let table = TableDescriptor {
-                id: nabedra_rt::ids::uuid_v4(),
-                name: p.name,
-                schema: p.schema,
-                key: p.key,
-                format: p.format,
+
+enum Scan<'a> {
+    Point(Option<LocatedShard>),
+    Range(RangeIndexCursor<'a, RuntimeStore>),
+}
+impl Scan<'_> {
+    async fn next(&mut self) -> Result<Option<LocatedShard>> {
+        match self {
+            Self::Point(shard) => Ok(shard.take()),
+            Self::Range(cursor) => cursor.next().await.map_err(storage_error),
+        }
+    }
+}
+
+enum Partial {
+    Rows(Vec<protocol::Row>, crate::scheduling::MemoryCharge),
+    Groups(aggregate::Groups, crate::scheduling::MemoryCharge),
+    Count(u64),
+}
+
+async fn take_partial(received: job::ResultEnvelope, child: &mut PayloadLease) -> Result<Partial> {
+    match received.result {
+        JobResult::Get { .. } | JobResult::Collect { .. } => {
+            let Reply::ChargedRows(rows, charge) = child
+                .command(Command::TakeChargedRows)
+                .await
+                .map_err(owner_error)?
+            else {
+                return Err(invalid());
             };
-            tables.insert(
-                table.name.clone(),
-                CatalogEntry {
-                    id: table.id,
-                    schema: table.schema.clone(),
-                    key: table.key.clone(),
-                    format: table.format,
-                    data: TableData::Partitioned { files: Vec::new() },
-                    row_count: 0,
-                },
-            );
-            Ok((tables, ExecuteResult::Descriptor(table)))
+            Ok(Partial::Rows(rows, charge))
         }
-        Operation::Describe(p) => {
-            let e = tables
-                .get(&p.name)
-                .ok_or_else(|| http::operation_error(ErrorCode::NotFound, "table not found"))?;
-            let value = ExecuteResult::Descriptor(e.descriptor(&p.name));
-            Ok((tables, value))
+        JobResult::Count { matched_rows, .. } => {
+            child
+                .command(Command::ClearReceived)
+                .await
+                .map_err(owner_error)?;
+            Ok(Partial::Count(matched_rows))
         }
-        Operation::List(_) => {
-            let value =
-                ExecuteResult::Descriptors(tables.iter().map(|(n, e)| e.descriptor(n)).collect());
-            Ok((tables, value))
-        }
-        Operation::Drop(p) => {
-            let (table, _) = resolve(loaded.catalog(), p.table_id)?;
-            tables.remove(&table.name);
-            Ok((tables, ExecuteResult::Null))
-        }
-        Operation::Explain(p) => {
-            let (table, _) = resolve(loaded.catalog(), p.table_id)?;
-            let text = crate::engine::explain_query(&table, &p.query)?;
-            Ok((tables, ExecuteResult::Explain(text)))
-        }
-        op @ (Operation::Get(_) | Operation::Collect(_) | Operation::Count(_)) => {
-            let id = match &op {
-                Operation::Get(p) => p.table_id,
-                Operation::Collect(p) | Operation::Count(p) => p.table_id,
-                _ => unreachable!(),
+        JobResult::Aggregate { .. } => {
+            let Reply::Aggregate(part, charge) = child
+                .command(Command::TakeAggregate)
+                .await
+                .map_err(owner_error)?
+            else {
+                return Err(invalid());
             };
-            let (table, entry) = resolve(loaded.catalog(), id)?;
-            op.validate_for_table(&table)?;
-            let retained_table = match &op {
-                Operation::Collect(p) if !p.query.is_aggregate() => {
-                    crate::engine::retained_collect_table(&table, &p.query)
-                }
-                _ => std::borrow::Cow::Borrowed(&table),
-            };
-            let mut selected = inputs(&entry);
-            if let Operation::Get(p) = &op
-                && matches!(entry.data, TableData::Partitioned { .. })
-            {
-                selected = entry
-                    .route(&p.key)
-                    .map_err(|_| unavailable())?
-                    .into_iter()
-                    .cloned()
-                    .map(FileInput::from)
-                    .collect();
+            Ok(Partial::Groups(part, charge))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn owner_error(err: OwnerError) -> ProtocolError {
+    match err {
+        OwnerError::LimitExceeded => error(ErrorCode::LimitExceeded),
+        _ => unavailable(),
+    }
+}
+
+impl Peers<'_> {
+    async fn reduction_grant(&self) -> Result<crate::scheduling::Reservation> {
+        let root = self.worker.root().await?;
+        let remote = self.worker.remote_scheduler.view(&root)?;
+        let local = remote
+            .nodes
+            .iter()
+            .find(|(_, node)| Some(node.node_id) == self.worker.signer.sender().node_id())
+            .map(|(id, _)| *id)
+            .ok_or_else(unavailable)?;
+        // The local pool separately charges the accumulator and the CPU task.
+        remote
+            .scheduler
+            .reserve_on(self.sequence, self.cap, local, 0)
+            .await
+    }
+}
+
+#[derive(Default)]
+struct ScanResult {
+    rows: Vec<protocol::Row>,
+    groups: aggregate::Groups,
+    count: u64,
+    charge: Option<crate::scheduling::MemoryCharge>,
+}
+
+impl ScanResult {
+    async fn merge(
+        &mut self,
+        peers: &Peers<'_>,
+        table: &TableDescriptor,
+        op: &Operation,
+        part: Partial,
+    ) -> Result<()> {
+        if let Partial::Count(n) = part {
+            self.count = self
+                .count
+                .checked_add(n)
+                .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
+            return Ok(());
+        }
+        let budget = peers.worker.cpu.resources().task_memory_limit_bytes;
+        let mut charges: Vec<_> = self.charge.take().into_iter().collect();
+        let table = table.clone();
+        let op = op.clone();
+        let work = match part {
+            Partial::Rows(rows, charge) => {
+                charges.push(charge);
+                (Some((std::mem::take(&mut self.rows), rows)), None)
             }
-            let mut rows = Vec::new();
-            let mut total = 0u64;
-            let mut source_rows = 0u64;
-            let mut source_bytes = 0u64;
-            let mut jobs = Vec::new();
-            for (index, file) in selected.into_iter().enumerate() {
-                let task = match &op {
-                    Operation::Get(p) => Task::Get {
-                        file,
-                        key: p.key.clone(),
-                    },
-                    Operation::Collect(p) => Task::Collect {
-                        file,
-                        query: p.query.clone(),
-                    },
-                    Operation::Count(p) => Task::Count {
-                        file,
-                        query: p.query.clone(),
-                    },
-                    _ => unreachable!(),
-                };
-                jobs.push((index, envelope(peers, loaded, &table, index, task)?));
+            Partial::Groups(groups, charge) => {
+                charges.push(charge);
+                (None, Some((std::mem::take(&mut self.groups), groups)))
             }
-            let source = peers
-                .worker
-                .owners
-                .fork_source(lease)
-                .map_err(|_| unavailable())?;
-            let frontier = peers.frontier().await?;
-            let mut pending = jobs.into_iter();
-            let mut running = FuturesUnordered::new();
-            let mut failure: Option<ProtocolError> = None;
-            let mut ordered_rows = BTreeMap::new();
-            let mut ordered_groups = BTreeMap::new();
-            let mut charges = Vec::new();
-            let mut retained = 0u64;
-            loop {
-                while failure.is_none() && running.len() < frontier {
-                    let Some((index, job)) = pending.next() else {
-                        break;
-                    };
-                    let source = &source;
-                    running.push(async move { (index, peers.dispatch_job(job, source).await) });
-                }
-                let Some((index, received)) = running.next().await else {
-                    break;
-                };
-                let (result, mut child) = match received {
-                    Ok(value) => value,
-                    Err(error) => {
-                        if failure.is_none() {
-                            failure = Some(error);
-                        }
-                        continue;
-                    }
-                };
-                let processed = async {
-                    if failure.is_some() {
-                        return Ok(());
-                    }
-                    let (r, b) = match result.result {
-                        JobResult::Get {
-                            source_rows,
-                            source_payload_bytes,
-                            ..
-                        }
-                        | JobResult::Collect {
-                            source_rows,
-                            source_payload_bytes,
-                            ..
-                        } => {
-                            let Reply::Rows(part) = child
-                                .command(Command::TakeRows)
-                                .await
-                                .map_err(|_| unavailable())?
-                            else {
-                                return Err(invalid());
+            Partial::Count(_) => unreachable!(),
+        };
+        let merge_budget = charges.iter().try_fold(0u64, |sum, charge| {
+            sum.checked_add(charge.bytes())
+                .ok_or_else(|| error(ErrorCode::LimitExceeded))
+        })?;
+        if merge_budget > budget {
+            return Err(error(ErrorCode::LimitExceeded));
+        }
+        let ((rows, groups, retained), mut charge) = peers
+            .worker
+            .cpu
+            .submit_buffered(
+                peers.sequence,
+                peers.cap,
+                charges,
+                merge_budget,
+                move |_, _| {
+                    let (rows, groups, retained) = match work {
+                        (Some((mut rows, part)), None) => {
+                            let query = match &op {
+                                Operation::Collect(p) => Some(&p.query),
+                                Operation::Get(_) => None,
+                                _ => return Err(invalid()),
                             };
-                            // Charge the rows this coordinator retains for the
-                            // reduction, not every row the job scanned (OLAP-7).
-                            let charge_bytes = retained_charge(&retained_table, &part)?;
-                            retained = retained
-                                .checked_add(charge_bytes)
-                                .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                            if retained > peers.worker.cpu.resources().task_memory_limit_bytes {
-                                return Err(error(ErrorCode::LimitExceeded));
+                            if let Some(query) = query {
+                                engine::merge_collect_candidates(&table, query, &mut rows, part)?;
+                            } else {
+                                rows = part;
                             }
-                            charges.push(
-                                peers
-                                    .worker
-                                    .cpu
-                                    .scheduler()
-                                    .charge_memory(0, charge_bytes)?,
-                            );
-                            ordered_rows.insert(index, part);
-                            (source_rows, source_payload_bytes)
+                            let retained_table = query
+                                .map_or(std::borrow::Cow::Borrowed(&table), |query| {
+                                    engine::retained_collect_table(&table, query)
+                                });
+                            let retained = retained_charge(&retained_table, &rows)?;
+                            (rows, aggregate::Groups::default(), retained)
                         }
-                        JobResult::Count {
-                            source_rows,
-                            source_payload_bytes,
-                            matched_rows,
-                        } => {
-                            total = total
-                                .checked_add(matched_rows)
-                                .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                            child
-                                .command(Command::ClearReceived)
-                                .await
-                                .map_err(|_| unavailable())?;
-                            (source_rows, source_payload_bytes)
-                        }
-                        JobResult::Aggregate {
-                            source_rows,
-                            source_payload_bytes,
-                            ..
-                        } => {
-                            let Reply::Aggregate(part, charge) = child
-                                .command(Command::TakeAggregate)
-                                .await
-                                .map_err(|_| unavailable())?
-                            else {
-                                return Err(invalid());
+                        (None, Some((mut groups, part))) => {
+                            let query = match &op {
+                                Operation::Collect(p) | Operation::Count(p) => &p.query,
+                                _ => return Err(invalid()),
                             };
-                            retained = retained
-                                .checked_add(charge.bytes())
-                                .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                            if retained > peers.worker.cpu.resources().task_memory_limit_bytes {
-                                return Err(error(ErrorCode::LimitExceeded));
-                            }
-                            charges.push(charge);
-                            ordered_groups.insert(index, part);
-                            (source_rows, source_payload_bytes)
+                            aggregate::merge_into(&mut groups, part, query, merge_budget)?;
+                            let retained = groups.memory_bytes();
+                            (Vec::new(), groups, retained)
                         }
                         _ => return Err(invalid()),
                     };
-                    source_rows = source_rows
-                        .checked_add(r)
-                        .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                    source_bytes = source_bytes
-                        .checked_add(b)
-                        .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                    if source_rows > protocol::MAX_TABLE_ROWS as u64
-                        || source_bytes > protocol::MAX_DECODED_PAYLOAD_BYTES as u64
-                    {
-                        return Err(error(ErrorCode::LimitExceeded));
-                    }
-                    Ok(())
-                }
-                .await;
-                let disposed = child.dispose().await.map_err(|_| unavailable());
-                if let Err(error) = processed.and(disposed) {
-                    if failure.is_none() {
-                        failure = Some(error);
-                    }
-                }
-            }
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            for part in ordered_rows.into_values() {
-                rows.try_reserve(part.len())
-                    .map_err(|_| error(ErrorCode::LimitExceeded))?;
-                rows.extend(part);
-            }
-            let root = peers.worker.root().await?;
-            let remote = peers.worker.remote_scheduler.view(&root)?;
-            let local = remote
-                .nodes
-                .iter()
-                .find(|(_, node)| Some(node.node_id) == peers.worker.signer.sender().node_id())
-                .map(|(id, _)| *id)
-                .ok_or_else(unavailable)?;
-            let budget = peers.worker.cpu.resources().task_memory_limit_bytes;
-            let remote_reduction = remote
-                .scheduler
-                .reserve_on(peers.sequence, peers.cap, local, budget)
-                .await?;
-            drop(retained_table);
-            let work = move |_, _: &crate::worker_pool::WorkerRuntime| match op {
-                Operation::Get(_) => Ok(ExecuteResult::Row(rows.pop())),
-                Operation::Collect(p) if p.query.is_aggregate() => aggregate::reduce_collect(
+                    Ok((rows, groups, retained))
+                },
+            )
+            .await?
+            .receive()
+            .await?;
+        charge.shrink_to(retained)?;
+        self.rows = rows;
+        self.groups = groups;
+        self.charge = Some(charge);
+        Ok(())
+    }
+
+    async fn finish(
+        self,
+        peers: &Peers<'_>,
+        id: Uuid,
+        table: TableDescriptor,
+        op: Operation,
+    ) -> Result<EncodedResponse> {
+        let Self {
+            mut rows,
+            groups,
+            count,
+            charge,
+        } = self;
+        if let Operation::Count(p) = &op
+            && !p.query.is_aggregate()
+        {
+            return Ok(response::encode_success(
+                id,
+                &ExecuteResult::Count(count.min(p.query.limit.unwrap_or(u64::MAX))),
+                false,
+            ));
+        }
+        let _grant = peers.reduction_grant().await?;
+        let budget = peers.worker.cpu.resources().task_memory_limit_bytes;
+        let work = move |_, _: &crate::worker_pool::WorkerRuntime| {
+            let value = match op {
+                Operation::Get(_) => ExecuteResult::Row(rows.pop()),
+                Operation::Collect(p) if p.query.is_aggregate() => ExecuteResult::AggregateRows(
+                    aggregate::reduce_collect(&table, &p.query, [groups], budget)?,
+                ),
+                Operation::Count(p) => ExecuteResult::Count(aggregate::reduce_count(
                     &table,
                     &p.query,
-                    ordered_groups.into_values(),
+                    [groups],
                     budget,
-                )
-                .map(ExecuteResult::AggregateRows),
-                Operation::Count(p) if p.query.is_aggregate() => {
-                    aggregate::reduce_count(&table, &p.query, ordered_groups.into_values(), budget)
-                        .map(ExecuteResult::Count)
-                }
+                )?),
                 Operation::Collect(p) => {
-                    crate::engine::reduce_collect(&table, &p.query, &rows).map(ExecuteResult::Rows)
+                    ExecuteResult::Rows(engine::reduce_collect(&table, &p.query, &rows)?)
                 }
-                Operation::Count(p) => Ok(ExecuteResult::Count(
-                    total.min(p.query.limit.unwrap_or(u64::MAX)),
-                )),
-                _ => unreachable!(),
-            };
-            let value = if charges.is_empty() {
-                peers
-                    .worker
-                    .cpu
-                    .submit_request(peers.sequence, peers.cap, budget, work)
-                    .await?
-                    .receive()
-                    .await?
-            } else {
-                let (value, charge) = peers
-                    .worker
-                    .cpu
-                    .submit_buffered(peers.sequence, peers.cap, charges, budget, work)
-                    .await?
-                    .receive()
-                    .await?;
-                *peers.result_charge.lock().unwrap() = Some(charge);
-                value
-            };
-            drop(remote_reduction);
-            Ok((tables, value))
-        }
-        operation => {
-            let id = match &operation {
-                Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
-                Operation::InsertMany(p) => p.table_id,
-                Operation::Update(p) => p.table_id,
-                Operation::Delete(p) => p.table_id,
                 _ => return Err(invalid()),
             };
-            let (table, entry) = resolve(loaded.catalog(), id)?;
-            let worker_table = table.clone();
-            let worker_entry = entry.clone();
-            let (groups, batch_len) = cpu(&peers.worker.cpu, move |_| {
-                plan(&worker_table, &worker_entry, operation)
-            })
-            .await?;
-            let target: crate::partition_size::PartitionSize = peers
+            Ok(response::encode_success(id, &value, false))
+        };
+        if let Some(charge) = charge {
+            let (response, _charge) = peers
                 .worker
-                .ready
-                .prepared
-                .input
-                .value
-                .template
-                .partition_size
-                .parse()
-                .map_err(|_| invalid())?;
-            let mut replacements = BTreeMap::new();
-            let mut upload_ordinal = 0u32;
-            let mut result = crate::engine::MutationResult::Null;
-            let source = peers
+                .cpu
+                .submit_buffered(peers.sequence, peers.cap, vec![charge], budget, work)
+                .await?
+                .receive()
+                .await?;
+            Ok(response)
+        } else {
+            peers
                 .worker
-                .owners
-                .fork_source(lease)
-                .map_err(|_| unavailable())?;
-            let mut jobs = Vec::new();
-            for (index, task) in groups {
-                let task = match task {
-                    Task::Prepare {
-                        file,
-                        range,
-                        mutation,
-                        ..
-                    } => Task::Prepare {
-                        file,
-                        range,
-                        mutation,
-                        target_bytes: target.bytes() as u64,
-                    },
-                    _ => unreachable!(),
-                };
-                jobs.push((index, envelope(peers, loaded, &table, index, task)?));
-            }
-            let frontier = peers.frontier().await?;
-            let mut pending = jobs.into_iter();
-            let mut running = FuturesUnordered::new();
-            let mut failure = None;
-            let mut effects = BTreeMap::new();
-            loop {
-                while failure.is_none() && running.len() < frontier {
-                    let Some((index, job)) = pending.next() else {
-                        break;
-                    };
-                    let source = &source;
-                    running.push(async move { (index, peers.dispatch_job(job, source).await) });
-                }
-                let Some((index, received)) = running.next().await else {
-                    break;
-                };
-                let (received, mut child) = match received {
-                    Ok(value) => value,
-                    Err(error) => {
-                        if failure.is_none() {
-                            failure = Some(error);
-                        }
-                        continue;
-                    }
-                };
-                let processed = async {
-                    if failure.is_some() {
-                        return Ok(());
-                    }
-                    let JobResult::Prepared { effect, .. } = received.result else {
-                        return Err(invalid());
-                    };
-                    let Reply::Parts(parts) = child
-                        .command(Command::StagePrepared {
-                            table: id,
-                            commit,
-                            ordinal: upload_ordinal,
-                        })
-                        .await
-                        .map_err(|_| unavailable())?
-                    else {
-                        return Err(invalid());
-                    };
-                    if let Some(parts) = parts {
-                        upload_ordinal = upload_ordinal
-                            .checked_add(u32::try_from(parts.len()).map_err(|_| invalid())?)
-                            .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                        replacements.insert(index, parts);
-                    }
-                    child
-                        .transfer_staged_to(lease)
-                        .await
-                        .map_err(|_| unavailable())?;
-                    effects.insert(index, effect);
-                    Ok(())
-                }
-                .await;
-                let disposed = child.dispose().await.map_err(|_| unavailable());
-                if let Err(error) = processed.and(disposed) {
-                    if failure.is_none() {
-                        failure = Some(error);
-                    }
-                }
-            }
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            if let Some((_, effect)) = effects.pop_last() {
-                result = match effect {
-                    job::Effect::Null {} => crate::engine::MutationResult::Null,
-                    job::Effect::Found { value } => crate::engine::MutationResult::Found(value),
-                    job::Effect::Count { value } => {
-                        crate::engine::MutationResult::Count(value as usize)
-                    }
-                };
-            }
-            if let Some(n) = batch_len {
-                result = crate::engine::MutationResult::Count(n);
-            }
-            if !replacements.is_empty() {
-                let old = match entry.data {
-                    TableData::Partitioned { files } => files,
-                    TableData::Legacy { .. } => Vec::new(),
-                };
-                let mut files = Vec::<PartitionFile>::new();
-                for index in 0..old.len().max(1) {
-                    if let Some(parts) = replacements.remove(&index) {
-                        files.extend(parts);
-                    } else if let Some(file) = old.get(index) {
-                        files.push(file.clone());
-                    }
-                }
-                let mut lower = None;
-                let mut row_count = 0u64;
-                let mut payload = 0u64;
-                for file in &mut files {
-                    file.range.lower = lower;
-                    lower = file.range.upper.clone();
-                    row_count = row_count
-                        .checked_add(file.row_count)
-                        .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                    payload = payload
-                        .checked_add(file.payload_bytes)
-                        .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                }
-                if let Some(last) = files.last_mut() {
-                    last.range.upper = None;
-                }
-                if row_count > protocol::MAX_TABLE_ROWS as u64 {
-                    return Err(http::operation_error(
-                        ErrorCode::LimitExceeded,
-                        format!("table exceeds {} rows", protocol::MAX_TABLE_ROWS),
-                    ));
-                }
-                if payload > protocol::MAX_DECODED_PAYLOAD_BYTES as u64 {
-                    return Err(http::operation_error(
-                        ErrorCode::LimitExceeded,
-                        "table exceeds 64 MiB of decoded data",
-                    ));
-                }
-                let entry = tables.get_mut(&table.name).ok_or_else(invalid)?;
-                entry.row_count = row_count;
-                entry.data = TableData::Partitioned { files };
-            }
-            Ok((tables, ExecuteResult::Mutation(result)))
+                .cpu
+                .submit_request(peers.sequence, peers.cap, budget, work)
+                .await?
+                .receive()
+                .await
         }
     }
 }
-fn plan(
-    table: &TableDescriptor,
-    entry: &CatalogEntry,
+
+async fn query(
+    peers: &Peers<'_>,
+    storage: &DataStorage,
+    pin: &ReaderPin,
+    id: Uuid,
+    op: Operation,
+    lease: &mut PayloadLease,
+) -> Result<EncodedResponse> {
+    let snapshot = pin.snapshot();
+    let table = &snapshot.descriptor;
+    op.validate_for_table(table)?;
+    let index = storage
+        .open_range_index(table.id, &snapshot.index, snapshot.index.key_type)
+        .await
+        .map_err(|error| {
+            if matches!(&op, Operation::Count(_)) {
+                super::count_failure(id, None, "coordinator_index_open", error);
+            }
+            storage_error(error)
+        })?;
+    let mut scan = match &op {
+        Operation::Get(p) => Scan::Point(index.route(&p.key).await.map_err(storage_error)?),
+        _ => Scan::Range(index.cursor(&FULL_RANGE).map_err(storage_error)?),
+    };
+    let source = peers
+        .worker
+        .owners
+        .fork_source(lease)
+        .map_err(owner_error)?;
+    let window = peers.frontier().await?.clamp(1, SCAN_WINDOW);
+    let mut running = FuturesOrdered::new();
+    let mut ready = std::collections::VecDeque::new();
+    let mut result = ScanResult::default();
+    let mut failure = None;
+    let mut eof = false;
+    loop {
+        while failure.is_none() && !eof && running.len() + ready.len() < window {
+            let located = match scan.next().await {
+                Ok(Some(shard)) => shard,
+                Ok(None) => {
+                    eof = true;
+                    break;
+                }
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            };
+            let hash = located.shard.object_sha256;
+            let file = FileInput::from(located.shard.file);
+            let task = match &op {
+                Operation::Get(p) => Task::Get {
+                    file,
+                    key: p.key.clone(),
+                },
+                Operation::Collect(p) => Task::Collect {
+                    file,
+                    query: p.query.clone(),
+                },
+                Operation::Count(p) => Task::Count {
+                    file,
+                    query: p.query.clone(),
+                },
+                _ => unreachable!(),
+            };
+            let job = envelope(
+                peers,
+                snapshot,
+                Some(pin.pin_id()),
+                located.ordinal,
+                task,
+                Some(hash),
+            );
+            running.push_back(peers.dispatch_job(job, &source));
+        }
+        let Some(received) = (match ready.pop_front() {
+            Some(part) => Some(part),
+            None => running.next().await,
+        }) else {
+            break;
+        };
+        let (envelope, mut child) = match received {
+            Ok(value) => value,
+            Err(err) => {
+                failure.get_or_insert(err);
+                continue;
+            }
+        };
+        let part = if failure.is_none() {
+            take_partial(envelope, &mut child).await.map(Some)
+        } else {
+            Ok(None)
+        };
+        if let Err(err) = child.dispose().await {
+            failure.get_or_insert_with(|| owner_error(err));
+        }
+        let part = match part {
+            Ok(Some(part)) if failure.is_none() => part,
+            Ok(_) => continue,
+            Err(err) => {
+                failure.get_or_insert(err);
+                continue;
+            }
+        };
+        let _grant = if matches!(part, Partial::Count(_)) {
+            None
+        } else {
+            // If all request members are busy, continue polling accepted
+            // jobs while admission waits. Their ordered completions share
+            // the same bounded window with the in-flight futures.
+            let grant = peers.reduction_grant();
+            tokio::pin!(grant);
+            let grant = loop {
+                tokio::select! {
+                    grant = &mut grant => break grant,
+                    completed = running.next(), if !running.is_empty() => {
+                        if let Some(completed) = completed {
+                            ready.push_back(completed);
+                        }
+                    }
+                }
+            };
+            match grant {
+                Ok(grant) => Some(grant),
+                Err(err) => {
+                    failure = Some(err);
+                    continue;
+                }
+            }
+        };
+        if let Err(err) = result.merge(peers, table, &op, part).await {
+            failure = Some(err);
+        }
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    result.finish(peers, id, table.clone(), op).await
+}
+
+async fn write_shards(
+    peers: &Peers<'_>,
+    storage: &DataStorage,
+    snapshot: &TableSnapshot,
     operation: Operation,
-) -> Result<(BTreeMap<usize, Task>, Option<usize>)> {
-    operation.validate_for_table(table)?;
-    let batch_len = if let Operation::InsertMany(p) = &operation {
-        Some(p.rows.len())
-    } else {
-        None
-    };
-    if let Operation::InsertMany(p) = &operation {
-        let mut keys = BTreeSet::new();
-        for row in &p.rows {
-            let key = serde_json::to_string(&crate::engine::row_key(table, row))
-                .map_err(|_| invalid())?;
-            if !keys.insert(key) {
-                return Err(http::operation_error(
-                    ErrorCode::Conflict,
-                    "duplicate primary key",
-                ));
+    commit: Uuid,
+    lease: &mut PayloadLease,
+) -> Result<(RangeIndexHead, engine::MutationResult)> {
+    let table = &snapshot.descriptor;
+    engine::validate_row_mutation(table, &operation)?;
+    let index = storage
+        .open_range_index(table.id, &snapshot.index, snapshot.index.key_type)
+        .await
+        .map_err(storage_error)?;
+    let target: crate::partition_size::PartitionSize = peers
+        .worker
+        .ready
+        .prepared
+        .input
+        .value
+        .template
+        .partition_size
+        .parse()
+        .map_err(|_| invalid())?;
+    let (tasks, batch_len) = plan_write(&index, table, operation, target.bytes() as u64).await?;
+    if tasks.is_empty() {
+        return Ok((snapshot.index.clone(), engine::MutationResult::Count(0)));
+    }
+    let source = peers
+        .worker
+        .owners
+        .fork_source(lease)
+        .map_err(owner_error)?;
+    let mut pending = tasks.into_iter();
+    let mut running = FuturesUnordered::new();
+    let frontier = peers.frontier().await?.clamp(1, SCAN_WINDOW);
+    let mut replacements = BTreeMap::new();
+    let mut upload_ordinal = 0u32;
+    let mut result = engine::MutationResult::Null;
+    let mut failure = None;
+    loop {
+        while failure.is_none() && running.len() < frontier {
+            let Some((ordinal, (task, hash))) = pending.next() else {
+                break;
+            };
+            let job = envelope(peers, snapshot, None, ordinal, task, hash);
+            let source = &source;
+            running.push(async move { (ordinal, peers.dispatch_job(job, source).await) });
+        }
+        let Some((ordinal, received)) = running.next().await else {
+            break;
+        };
+        let (received, mut child) = match received {
+            Ok(value) => value,
+            Err(err) => {
+                failure.get_or_insert(err);
+                continue;
             }
+        };
+        let processed = async {
+            if failure.is_some() {
+                return Ok(());
+            }
+            let JobResult::Prepared { effect, .. } = received.result else {
+                return Err(invalid());
+            };
+            let Reply::Parts(parts) = child
+                .command(Command::StagePrepared {
+                    table: table.id,
+                    commit,
+                    ordinal: upload_ordinal,
+                })
+                .await
+                .map_err(owner_error)?
+            else {
+                return Err(invalid());
+            };
+            if let Some(parts) = parts {
+                upload_ordinal = upload_ordinal
+                    .checked_add(
+                        u32::try_from(parts.len()).map_err(|_| error(ErrorCode::LimitExceeded))?,
+                    )
+                    .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
+                child
+                    .command(Command::UploadStaged(peers.data.storage()))
+                    .await
+                    .map_err(owner_error)?;
+                replacements.insert(ordinal, parts);
+            }
+            result = match effect {
+                job::Effect::Null {} => engine::MutationResult::Null,
+                job::Effect::Found { value } => engine::MutationResult::Found(value),
+                job::Effect::Count { value } => engine::MutationResult::Count(
+                    usize::try_from(value).map_err(|_| error(ErrorCode::LimitExceeded))?,
+                ),
+            };
+            Ok(())
+        }
+        .await;
+        let disposed = child.dispose().await.map_err(owner_error);
+        if let Err(err) = processed.and(disposed) {
+            failure.get_or_insert(err);
         }
     }
-    let mut groups = BTreeMap::new();
-    if batch_len == Some(0) {
-        return Ok((groups, batch_len));
+    if let Some(err) = failure {
+        return Err(err);
     }
-    let make = |index: usize, op: Operation| -> Result<Task> {
-        let (file, range) = match &entry.data {
-            TableData::Legacy { snapshot } => (
-                Some(FileInput::Legacy {
-                    object: snapshot.clone(),
-                    row_count: entry.row_count,
-                }),
-                KeyRange {
-                    lower: None,
-                    upper: None,
-                },
-            ),
-            TableData::Partitioned { files } if files.is_empty() => (
-                None,
-                KeyRange {
-                    lower: None,
-                    upper: None,
-                },
-            ),
-            TableData::Partitioned { files } => (
-                Some(files[index].clone().into()),
-                files[index].range.clone(),
-            ),
-        };
-        let mutation = match op {
-            Operation::Insert(p) => RowMutation::Insert(p),
-            Operation::InsertMany(p) => RowMutation::InsertMany(p),
-            Operation::Update(p) => RowMutation::Update(p),
-            Operation::Upsert(p) => RowMutation::Upsert(p),
-            Operation::Delete(p) => RowMutation::Delete(p),
-            _ => return Err(invalid()),
-        };
-        Ok(Task::Prepare {
-            file,
-            range,
-            mutation,
-            target_bytes: 1,
-        })
-    };
-    let route = |key: &protocol::Key| -> Result<usize> {
-        match &entry.data {
-            TableData::Partitioned { files } if !files.is_empty() => {
-                let file = entry
-                    .route(key)
-                    .map_err(|_| unavailable())?
-                    .ok_or_else(unavailable)?;
-                files
-                    .iter()
-                    .position(|p| p.object == file.object)
-                    .ok_or_else(unavailable)
+    if let Some(n) = batch_len {
+        result = engine::MutationResult::Count(n);
+    }
+    let index = splice_changes(storage, snapshot, replacements).await?;
+    Ok((index, result))
+}
+
+type MutationTasks = BTreeMap<u64, (Task, Option<crate::storage::ObjectHash>)>;
+
+async fn plan_write(
+    index: &RangeIndex<'_, RuntimeStore>,
+    table: &TableDescriptor,
+    operation: Operation,
+    target_bytes: u64,
+) -> Result<(MutationTasks, Option<usize>)> {
+    fn task(
+        located: Option<LocatedShard>,
+        mutation: RowMutation,
+        target_bytes: u64,
+    ) -> (u64, (Task, Option<crate::storage::ObjectHash>)) {
+        let (ordinal, file, range, hash) = match located {
+            Some(located) => {
+                let range = located.shard.file.range.clone();
+                (
+                    located.ordinal,
+                    Some(located.shard.file.into()),
+                    range,
+                    Some(located.shard.object_sha256),
+                )
             }
-            _ => Ok(0),
-        }
-    };
-    match operation {
+            None => (0, None, FULL_RANGE, None),
+        };
+        (
+            ordinal,
+            (
+                Task::Prepare {
+                    file,
+                    range,
+                    mutation,
+                    target_bytes,
+                },
+                hash,
+            ),
+        )
+    }
+
+    let mut tasks = BTreeMap::new();
+    let batch_len = match operation {
         Operation::InsertMany(p) => {
-            let mut batches: BTreeMap<usize, Vec<protocol::Row>> = BTreeMap::new();
-            for row in p.rows {
-                let index = route(&crate::engine::row_key(table, &row))?;
-                batches.entry(index).or_default().push(row);
-            }
-            for (index, rows) in batches {
-                groups.insert(
-                    index,
-                    make(
-                        index,
-                        Operation::InsertMany(protocol::BatchPayload {
+            let n = p.rows.len();
+            let mut rows: Vec<_> = p
+                .rows
+                .into_iter()
+                .map(|row| (engine::row_key(table, &row), row))
+                .collect();
+            rows.sort_unstable_by(|(a, _), (b, _)| match (a, b) {
+                (protocol::Key::Int64(a), protocol::Key::Int64(b)) => a.cmp(b),
+                (protocol::Key::Utf8(a), protocol::Key::Utf8(b)) => a.cmp(b),
+                _ => unreachable!("validated primary key type"),
+            });
+            let mut located: Option<LocatedShard> = None;
+            let mut batch = Vec::new();
+            for (key, row) in rows {
+                let routed = located.as_ref().is_some_and(|shard| {
+                    shard.shard.file.range.contains(&key, index.head().key_type) == Ok(true)
+                });
+                if !routed && index.head().shard_count != 0 {
+                    if !batch.is_empty() {
+                        let mutation = RowMutation::InsertMany(protocol::BatchPayload {
                             table_id: table.id,
-                            rows,
-                        }),
-                    )?,
-                );
+                            rows: std::mem::take(&mut batch),
+                        });
+                        let (ordinal, job) = task(located.take(), mutation, target_bytes);
+                        tasks.insert(ordinal, job);
+                    }
+                    located = Some(
+                        index
+                            .route(&key)
+                            .await
+                            .map_err(storage_error)?
+                            .ok_or_else(unavailable)?,
+                    );
+                }
+                batch.push(row);
             }
+            if !batch.is_empty() {
+                let mutation = RowMutation::InsertMany(protocol::BatchPayload {
+                    table_id: table.id,
+                    rows: batch,
+                });
+                let (ordinal, job) = task(located, mutation, target_bytes);
+                tasks.insert(ordinal, job);
+            }
+            Some(n)
         }
         operation => {
-            let key = match &operation {
-                Operation::Insert(p) | Operation::Upsert(p) => {
-                    crate::engine::row_key(table, &p.row)
-                }
-                Operation::Update(p) => p.key.clone(),
-                Operation::Delete(p) => p.key.clone(),
+            let (key, mutation) = match operation {
+                Operation::Insert(p) => (engine::row_key(table, &p.row), RowMutation::Insert(p)),
+                Operation::Upsert(p) => (engine::row_key(table, &p.row), RowMutation::Upsert(p)),
+                Operation::Update(p) => (p.key.clone(), RowMutation::Update(p)),
+                Operation::Delete(p) => (p.key.clone(), RowMutation::Delete(p)),
                 _ => return Err(invalid()),
             };
-            let index = route(&key)?;
-            groups.insert(index, make(index, operation)?);
+            let located = index.route(&key).await.map_err(storage_error)?;
+            let (ordinal, job) = task(located, mutation, target_bytes);
+            tasks.insert(ordinal, job);
+            None
         }
+    };
+    Ok((tasks, batch_len))
+}
+
+async fn splice_changes(
+    storage: &DataStorage,
+    snapshot: &TableSnapshot,
+    replacements: BTreeMap<u64, Vec<IndexedShard>>,
+) -> Result<RangeIndexHead> {
+    let mut head = snapshot.index.clone();
+    let id = snapshot.descriptor.id;
+    let key_type = head.key_type;
+    // Right-to-left splices keep every earlier original ordinal stable.
+    for (ordinal, mut parts) in replacements.into_iter().rev() {
+        let index = storage
+            .open_range_index(id, &head, key_type)
+            .await
+            .map_err(storage_error)?;
+        let span = if head.shard_count == 0 {
+            0..0
+        } else if parts.is_empty() && head.shard_count > 1 {
+            // Only a single-key DELETE can empty an existing shard. Extend an
+            // adjacent immutable shard's ownership fence to retain full coverage.
+            let removed = index
+                .shard_at(ordinal)
+                .await
+                .map_err(storage_error)?
+                .ok_or_else(unavailable)?;
+            if ordinal > 0 {
+                let mut neighbor = index
+                    .shard_at(ordinal - 1)
+                    .await
+                    .map_err(storage_error)?
+                    .ok_or_else(unavailable)?
+                    .shard;
+                neighbor.file.range.upper = removed.shard.file.range.upper;
+                parts.push(neighbor);
+                ordinal - 1..ordinal + 1
+            } else {
+                let mut neighbor = index
+                    .shard_at(1)
+                    .await
+                    .map_err(storage_error)?
+                    .ok_or_else(unavailable)?
+                    .shard;
+                neighbor.file.range.lower = removed.shard.file.range.lower;
+                parts.push(neighbor);
+                0..2
+            }
+        } else {
+            ordinal..ordinal + 1
+        };
+        head = index.splice(span, &parts).await.map_err(storage_error)?;
     }
-    Ok((groups, batch_len))
+    Ok(head)
 }

@@ -1,4 +1,4 @@
-//! U01/U02 and Q04-Q06 exercise the public queue routes with real compute gates.
+//! U01/U02 and Q04-Q06 exercise the public queue routes with gated work.
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
 use axum::{
     Router,
@@ -12,16 +12,16 @@ use nabedra_database_server::{
     engine::Engine,
     executor::Executor,
     partition_size::PartitionSize,
-    storage::{Namespace, Storage},
+    storage::{Namespace, ObjectKey, Storage},
     worker_pool::WorkerPool,
 };
 use serde_json::{Value, json};
-use std::{num::NonZeroUsize, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use tower::ServiceExt;
 use uuid::Uuid;
 #[path = "support/storage.rs"]
 mod support;
-use support::Fake;
+use support::{Fake, ReadGate};
 async fn send(app: Router, path: &str, body: Option<Value>, token: &str) -> (StatusCode, Value) {
     let mut request = Request::builder()
         .method(if body.is_some() { "POST" } else { "GET" })
@@ -40,6 +40,46 @@ async fn send(app: Router, path: &str, body: Option<Value>, token: &str) -> (Sta
 }
 fn create(id: Uuid, name: &str) -> Value {
     json!({"request_id":id,"operation":"table.create","payload":{"name":name,"schema":{"id":"int64"},"key":"id","format":"parquet"}})
+}
+fn gate_read(storage: &Storage<Fake>, namespace: &str, key: ObjectKey) -> Arc<ReadGate> {
+    let gate = Arc::new(ReadGate::default());
+    storage
+        .backend()
+        .state
+        .lock()
+        .unwrap()
+        .read_gates
+        .insert(format!("{namespace}{}", key.as_str()), gate.clone());
+    gate
+}
+async fn wait_for_read(gate: &ReadGate) {
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .expect("gated storage read must start")
+        .unwrap()
+        .forget();
+}
+async fn submit_paused_create(
+    app: Router,
+    storage: &Storage<Fake>,
+    namespace: &str,
+    id: Uuid,
+    body: Value,
+) -> (Value, Arc<ReadGate>) {
+    // Admission checks for a binding before writing it. Pause that check
+    // briefly to install a separate gate for the actor's read of the binding.
+    let admission = gate_read(storage, namespace, ObjectKey::table_request(id));
+    let submit = tokio::spawn(send(app, "/v1/requests", Some(body), "test-token"));
+    wait_for_read(&admission).await;
+    let actor = gate_read(storage, namespace, ObjectKey::table_request(id));
+    admission.release.add_permits(1);
+    let (status, receipt) = tokio::time::timeout(Duration::from_secs(5), submit)
+        .await
+        .expect("submission must finish while the actor is paused")
+        .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+    wait_for_read(&actor).await;
+    (receipt, actor)
 }
 async fn terminal(app: Router, path: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -61,7 +101,8 @@ async fn terminal(app: Router, path: &str) -> Value {
 #[tokio::test]
 async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survives_disconnect() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let storage = Storage::new(Fake::default(), Namespace::new("actor-admission/").unwrap());
+        let namespace = "actor-admission/";
+        let storage = Storage::new(Fake::default(), Namespace::new(namespace).unwrap());
         let (pool, threads) = WorkerPool::start(
             NonZeroUsize::new(1).unwrap(),
             tokio::runtime::Handle::current(),
@@ -96,12 +137,10 @@ async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survive
         assert_eq!(rejected["error"]["code"], "overloaded");
         let run = engine
             .storage()
-            .load_cluster_catalog()
+            .load_table_namespace()
             .await
             .unwrap()
-            .catalog()
-            .fence
-            .unwrap()
+            .fence()
             .run_id;
         let path = format!("/v1/requests/{run}/{id}");
         assert_eq!(
@@ -111,26 +150,15 @@ async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survive
         );
         assert_eq!(pool.scheduler().usage()[0].2, base);
         drop(settlement);
-        let (entered, waiting) = tokio::sync::oneshot::channel();
-        let (release, gate) = std::sync::mpsc::channel();
-        let occupied = pool
-            .submit(0, move |_, _| {
-                entered.send(()).unwrap();
-                gate.recv_timeout(Duration::from_secs(10)).unwrap();
-                Ok(())
-            })
-            .await
-            .unwrap();
-        waiting.await.unwrap();
         let pending_base = pool.scheduler().usage()[0].2;
-        let (status, accepted) = send(
+        let (accepted, actor) = submit_paused_create(
             app.clone(),
-            "/v1/requests",
-            Some(body.clone()),
-            "test-token",
+            engine.storage(),
+            namespace,
+            id,
+            body.clone(),
         )
         .await;
-        assert_eq!(status, 202);
         assert_eq!(accepted["run_id"], run.to_string());
         drop(accepted);
         assert!(
@@ -152,22 +180,11 @@ async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survive
             pool.scheduler().usage()[0].2 > pending_base,
             "disconnect must retain actor ownership"
         );
-        release.send(()).unwrap();
-        occupied.receive().await.unwrap();
+        actor.release.add_permits(1);
         assert_eq!(terminal(app.clone(), &path).await["state"], "succeeded");
         tasks.drain().await;
         ingress.drain().await;
-        assert_eq!(
-            engine
-                .storage()
-                .load_cluster_catalog()
-                .await
-                .unwrap()
-                .catalog()
-                .tables
-                .len(),
-            1
-        );
+        assert_eq!(engine.list().await.unwrap().len(), 1);
         assert_eq!(pool.scheduler().usage(), vec![(0, 0, base)]);
         threads.shutdown().await.unwrap();
     })
@@ -176,23 +193,13 @@ async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survive
 }
 #[tokio::test]
 async fn q04_q05_u01_accepted_work_outlives_its_transport_and_deduplicates() {
-    let storage = Storage::new(Fake::default(), Namespace::new("queued-api/").unwrap());
+    let namespace = "queued-api/";
+    let storage = Storage::new(Fake::default(), Namespace::new(namespace).unwrap());
     let (pool, threads) = WorkerPool::start(
         NonZeroUsize::new(1).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    let (release, gate) = std::sync::mpsc::channel();
-    let (started, waiting) = tokio::sync::oneshot::channel();
-    let occupied = pool
-        .submit(0, move |_, _| {
-            started.send(()).unwrap();
-            gate.recv().unwrap();
-            Ok(())
-        })
-        .await
-        .unwrap();
-    waiting.await.unwrap();
     let engine = Engine::new(storage, pool, PartitionSize::default());
     let (app, tasks) = api::router_configured(
         engine.clone(),
@@ -204,14 +211,14 @@ async fn q04_q05_u01_accepted_work_outlives_its_transport_and_deduplicates() {
     .unwrap();
     let id = Uuid::new_v4();
     let body = create(id, "items");
-    let (status, receipt) = send(
+    let (receipt, actor) = submit_paused_create(
         app.clone(),
-        "/v1/requests",
-        Some(body.clone()),
-        "test-token",
+        engine.storage(),
+        namespace,
+        id,
+        body.clone(),
     )
     .await;
-    assert_eq!(status, 202);
     let path = format!(
         "/v1/requests/{}/{}",
         receipt["run_id"].as_str().unwrap(),
@@ -237,14 +244,20 @@ async fn q04_q05_u01_accepted_work_outlives_its_transport_and_deduplicates() {
     assert_eq!(conflict["error"]["code"], "conflict");
     let (status, _) = send(app.clone(), &path, None, "different-scope").await;
     assert_eq!(status, 401);
-    release.send(()).unwrap();
-    occupied.receive().await.unwrap();
+    actor.release.add_permits(1);
     let done = terminal(app, &path).await;
     assert_eq!(done["state"], "succeeded");
     assert_eq!(done["result"]["name"], "items");
-    let catalog = engine.storage().load_cluster_catalog().await.unwrap();
-    assert_eq!(catalog.catalog().tables.len(), 1);
-    assert!(catalog.catalog().decision_head.is_some());
+    let tables = engine.list().await.unwrap();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].name, "items");
+    let head = engine
+        .storage()
+        .load_table_head(tables[0].id)
+        .await
+        .unwrap();
+    let decision = engine.table_decision(id, None).await.unwrap().unwrap();
+    assert_eq!(head.decision_head(), Some(decision.id));
     tasks.stop_accepting();
     tasks.drain().await;
     threads.shutdown().await.unwrap();
@@ -318,16 +331,89 @@ async fn q06_r04_receipts_reconcile_commits_and_expired_reads_are_explicit() {
     assert_eq!(status, 200);
     assert_eq!(abandoned["state"], "abandoned");
     assert!(abandoned["result"].is_null());
+    assert_eq!(engine.list().await.unwrap().len(), 1);
+    tasks.stop_accepting();
+    tasks.drain().await;
+    threads.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn t06_replays_create_conflict_and_drop_after_standalone_cold_start() {
+    let storage = Storage::new(Fake::default(), Namespace::new("create-replay/").unwrap());
+    let (pool, threads) = WorkerPool::start(
+        NonZeroUsize::new(1).unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let engine = Engine::new(storage, pool, PartitionSize::default());
+    let start = |cold_start| {
+        api::router_configured(
+            engine.clone(),
+            Executor::new(4, 4).unwrap(),
+            "test-token".into(),
+            ExecutionConfig::default(),
+            cold_start,
+        )
+        .unwrap()
+    };
+    let (app, tasks) = start(false);
+    let first = create(Uuid::new_v4(), "replay_name");
+    let rejected = create(Uuid::new_v4(), "replay_name");
+    let operation = "/v1/operations";
+    let (status, created) = send(app.clone(), operation, Some(first.clone()), "test-token").await;
+    assert_eq!(status, 200);
+    let original_table = created["data"]["id"].clone();
+    let (status, conflict) =
+        send(app.clone(), operation, Some(rejected.clone()), "test-token").await;
+    assert_eq!(status, 409);
+    let drop = json!({"request_id":Uuid::new_v4(),"operation":"table.drop",
+                      "payload":{"table_id":original_table}});
+    let (status, dropped) = send(app, operation, Some(drop.clone()), "test-token").await;
+    assert_eq!(status, 200);
+    let fence = engine
+        .storage()
+        .load_table_namespace()
+        .await
+        .unwrap()
+        .fence();
+    tasks.stop_accepting();
+    tasks.drain().await;
+
+    let (app, tasks) = start(true);
+    let receipt_path = format!(
+        "/v1/requests/{}/{}",
+        fence.run_id,
+        rejected["request_id"].as_str().unwrap()
+    );
+    let (status, receipt) = send(app.clone(), &receipt_path, None, "test-token").await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["state"], "failed");
+    assert_eq!(receipt["error"], conflict["error"]);
     assert_eq!(
-        engine
-            .storage()
-            .load_cluster_catalog()
-            .await
-            .unwrap()
-            .catalog()
-            .tables
-            .len(),
-        1
+        send(app.clone(), operation, Some(rejected), "test-token").await,
+        (StatusCode::CONFLICT, conflict)
+    );
+
+    let (status, replacement) = send(
+        app.clone(),
+        operation,
+        Some(create(Uuid::new_v4(), "replay_name")),
+        "test-token",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_ne!(replacement["data"]["id"], original_table);
+    assert_eq!(
+        send(app.clone(), operation, Some(first), "test-token").await,
+        (StatusCode::OK, created)
+    );
+    assert_eq!(
+        send(app, operation, Some(drop), "test-token").await,
+        (StatusCode::OK, dropped)
+    );
+    assert_eq!(
+        engine.list().await.unwrap()[0].id.to_string(),
+        replacement["data"]["id"]
     );
     tasks.stop_accepting();
     tasks.drain().await;
@@ -336,13 +422,14 @@ async fn q06_r04_receipts_reconcile_commits_and_expired_reads_are_explicit() {
 
 #[tokio::test]
 async fn r05_cold_fence_prevents_a_paused_local_read_from_settling_as_success() {
-    let storage = Storage::new(Fake::default(), Namespace::new("fenced-read/").unwrap());
+    let namespace = "fenced-read/";
+    let storage = Storage::new(Fake::default(), Namespace::new(namespace).unwrap());
     let (pool, threads) = WorkerPool::start(
         NonZeroUsize::new(1).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    let engine = Engine::new(storage, pool.clone(), PartitionSize::default());
+    let engine = Engine::new(storage, pool, PartitionSize::default());
     let (app, tasks) = api::router_configured(
         engine.clone(),
         Executor::new(4, 4).unwrap(),
@@ -359,20 +446,28 @@ async fn r05_cold_fence_prevents_a_paused_local_read_from_settling_as_success() 
     )
     .await;
     assert_eq!(status, 200);
-    let table = created["data"]["id"].as_str().unwrap();
-    let (status,_)=send(app.clone(),"/v1/operations",Some(json!({"request_id":Uuid::new_v4(),"operation":"table.insert","payload":{"table_id":table,"row":{"id":1}}})),"test-token").await;
+    let table: Uuid = serde_json::from_value(created["data"]["id"].clone()).unwrap();
+    let (status, _) = send(
+        app.clone(),
+        "/v1/operations",
+        Some(json!({
+            "request_id": Uuid::new_v4(), "operation": "table.insert",
+            "payload": {"table_id": table, "row": {"id": 1}}
+        })),
+        "test-token",
+    )
+    .await;
     assert_eq!(status, 200);
-    let (release, gate) = std::sync::mpsc::channel();
-    let (started, waiting) = tokio::sync::oneshot::channel();
-    let occupied = pool
-        .submit(0, move |_, _| {
-            started.send(()).unwrap();
-            gate.recv().unwrap();
-            Ok(())
-        })
+    let head = engine
+        .storage()
+        .load_table_head(table)
         .await
         .unwrap();
-    waiting.await.unwrap();
+    let read = gate_read(
+        engine.storage(),
+        namespace,
+        ObjectKey::range_index_page(table, head.snapshot().index.root.as_bytes()),
+    );
     let id = Uuid::new_v4();
     let (status, receipt) = send(
         app.clone(),
@@ -383,17 +478,10 @@ async fn r05_cold_fence_prevents_a_paused_local_read_from_settling_as_success() 
     .await;
     assert_eq!(status, 202);
     let path = format!("/v1/requests/{}/{id}", receipt["run_id"].as_str().unwrap());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (_, r) = send(app.clone(), &path, None, "test-token").await;
-            if r["state"] == "running" {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_read(&read).await;
+    let (status, running) = send(app.clone(), &path, None, "test-token").await;
+    assert_eq!(status, 200);
+    assert_eq!(running["state"], "running");
     let (new, new_tasks) = api::router_configured(
         engine.clone(),
         Executor::new(4, 4).unwrap(),
@@ -406,15 +494,17 @@ async fn r05_cold_fence_prevents_a_paused_local_read_from_settling_as_success() 
     assert_eq!(status, 200);
     assert_eq!(abandoned["state"], "abandoned");
     assert!(abandoned["result"].is_null());
-    release.send(()).unwrap();
-    occupied.receive().await.unwrap();
+    let (status, _) = send(app.clone(), &path, None, "test-token").await;
+    assert_eq!(status, 503);
+    read.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), tasks.drain())
+        .await
+        .expect("fenced read must settle after release");
     let old = terminal(app, &path).await;
     assert_eq!(old["state"], "failed");
     assert_eq!(old["error"]["code"], "outcome_unknown");
     assert_eq!(old["error"]["outcome"], "unknown");
     assert!(old["result"].is_null());
-    tasks.stop_accepting();
-    tasks.drain().await;
     new_tasks.stop_accepting();
     new_tasks.drain().await;
     threads.shutdown().await.unwrap();

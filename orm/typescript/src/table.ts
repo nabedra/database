@@ -4,14 +4,16 @@ import type { Expr } from "./expr.js"
 import { Query } from "./query.js"
 import { encodeJson, type JsonObject, type Transport } from "./transport.js"
 import {
-  isRecord, rowToWire, schemaFromWire, validateFormat, validateIdentifier,
-  validateKey, validateRow, validateSchema,
-  type Column, type Filters, type KeyOf, type RowOf, type Schema, type Update,
+  decodeRow, isRecord, rowToWire, schemaFromWire, schemaToWire, uint64Max, validateFormat, validateIdentifier,
+  validateKey, validateNullableColumns, validateRow, validateSchema,
+  type Column, type DefaultNullable, type Filters, type KeyOf, type RowOf,
+  type ScalarType, type Schema, type Update, type WriteRow,
 } from "./validation.js"
 
 const maxRows = 10_000
 const maxBody = 8 * 1024 * 1024
 const descriptorKeys = ["id", "name", "schema", "key", "format"]
+const allowedDescriptorKeys = new Set([...descriptorKeys, "nullable_columns", "column_ids"])
 const tableIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const transports = new WeakMap<object, Transport>()
 
@@ -24,17 +26,21 @@ function boolResult(data: unknown): boolean {
   return data
 }
 
-/** A handle to one table ID and its original schema. */
-export class Table<S extends Schema = Schema, K extends Column<S> = Column<S>> {
+/** An immutable handle to one table ID and schema. */
+export class Table<
+  S extends Schema = Schema, K extends Column<S> = Column<S>, N extends string = DefaultNullable<S>,
+> {
   readonly id: string
   readonly name: string
   readonly key: K
   readonly format: "parquet"
   readonly #schema: S
+  readonly #nullableColumns: ReadonlySet<string>
+  readonly #columnIds: Readonly<Record<string, bigint>>
 
   constructor(transport: Transport, descriptor: unknown) {
-    if (!isRecord(descriptor) || Object.keys(descriptor).length !== descriptorKeys.length
-      || descriptorKeys.some((key) => !Object.hasOwn(descriptor, key))) {
+    if (!isRecord(descriptor) || descriptorKeys.some((key) => !Object.hasOwn(descriptor, key))
+      || Object.keys(descriptor).some(key => !allowedDescriptorKeys.has(key))) {
       throw new ProtocolError("Invalid table descriptor fields")
     }
     const id = descriptor.id
@@ -47,6 +53,19 @@ export class Table<S extends Schema = Schema, K extends Column<S> = Column<S>> {
     this.key = validateIdentifier(descriptor.key) as K
     this.format = validateFormat(descriptor.format)
     this.#schema = Object.freeze(validateSchema(schemaFromWire(descriptor.schema), this.key)) as S
+    this.#nullableColumns = validateNullableColumns(
+      Object.hasOwn(descriptor, "nullable_columns") ? descriptor.nullable_columns : [], this.#schema, this.key,
+    )
+    const ids = Object.hasOwn(descriptor, "column_ids") ? descriptor.column_ids : {}
+    if (!isRecord(ids)) throw new ProtocolError("Invalid table column IDs")
+    const entries = Object.entries(ids)
+    if ((entries.length !== 0 && entries.length !== Object.keys(this.#schema).length)
+      || entries.some(([column, value]) => !Object.hasOwn(this.#schema, column)
+        || typeof value !== "bigint" || value < 0n || value > uint64Max)
+      || new Set(Object.values(ids)).size !== entries.length) {
+      throw new ProtocolError("Invalid table column IDs")
+    }
+    this.#columnIds = Object.freeze({ ...ids }) as Readonly<Record<string, bigint>>
     transports.set(this, transport)
     Object.freeze(this)
   }
@@ -55,12 +74,20 @@ export class Table<S extends Schema = Schema, K extends Column<S> = Column<S>> {
     return { ...this.#schema }
   }
 
-  insert(row: RowOf<S>): Promise<void> {
-    const checked = rowToWire(validateRow(row, this.#schema, this.key))
+  get nullableColumns(): readonly N[] {
+    return Object.freeze([...this.#nullableColumns]) as readonly N[]
+  }
+
+  get columnIds(): Readonly<Partial<Record<string, bigint>>> {
+    return { ...this.#columnIds }
+  }
+
+  insert(row: WriteRow<S, N>): Promise<void> {
+    const checked = rowToWire(validateRow(row, this.#schema, this.key, false, this.#nullableColumns))
     return tableTransport(this).request("table.insert", { table_id: this.id, row: checked }, nullResult)
   }
 
-  insertMany(rows: Iterable<RowOf<S>>): Promise<number> {
+  insertMany(rows: Iterable<WriteRow<S, N>>): Promise<number> {
     const envelope = {
       request_id: "0".repeat(36),
       operation: "table.insert_many",
@@ -73,7 +100,7 @@ export class Table<S extends Schema = Schema, K extends Column<S> = Column<S>> {
     }
     for (const row of rows) {
       if (batch.length === maxRows) throw new LimitExceededError("Batch exceeds 10000 rows")
-      const checked = rowToWire(validateRow(row, this.#schema, this.key))
+      const checked = rowToWire(validateRow(row, this.#schema, this.key, false, this.#nullableColumns))
       let encoded: Uint8Array
       try {
         encoded = encodeJson(checked)
@@ -91,23 +118,23 @@ export class Table<S extends Schema = Schema, K extends Column<S> = Column<S>> {
     })
   }
 
-  get(key: KeyOf<S, K>): Promise<RowOf<S> | null> {
+  get(key: KeyOf<S, K>): Promise<RowOf<S, N> | null> {
     const checked = validateKey(key, this.#schema, this.key)
     return tableTransport(this).request("table.get", { table_id: this.id, key: checked }, (data) =>
-      data === null ? null : validateRow(data, this.#schema, this.key) as RowOf<S>,
+      data === null ? null : decodeRow(data, this.#schema, this.#nullableColumns) as RowOf<S, N>,
     )
   }
 
-  update(key: KeyOf<S, K>, values: Update<S, K>): Promise<boolean> {
+  update(key: KeyOf<S, K>, values: Update<S, K, N>): Promise<boolean> {
     const checkedKey = validateKey(key, this.#schema, this.key)
-    const checkedValues = rowToWire(validateRow(values, this.#schema, this.key, true))
+    const checkedValues = rowToWire(validateRow(values, this.#schema, this.key, true, this.#nullableColumns))
     return tableTransport(this).request(
       "table.update", { table_id: this.id, key: checkedKey, values: checkedValues }, boolResult,
     )
   }
 
-  upsert(row: RowOf<S>): Promise<void> {
-    const checked = rowToWire(validateRow(row, this.#schema, this.key))
+  upsert(row: WriteRow<S, N>): Promise<void> {
+    const checked = rowToWire(validateRow(row, this.#schema, this.key, false, this.#nullableColumns))
     return tableTransport(this).request("table.upsert", { table_id: this.id, row: checked }, nullResult)
   }
 
@@ -116,33 +143,71 @@ export class Table<S extends Schema = Schema, K extends Column<S> = Column<S>> {
     return tableTransport(this).request("table.delete", { table_id: this.id, key: checked }, boolResult)
   }
 
-  query(): Query<S> {
+  query(): Query<S, Column<S>, never, null, N> {
     return new Query(this)
   }
 
-  where(expr: Expr | Filters<S> | null = null, filters: Filters<S> = {}): Query<S> {
+  where(expr: Expr | Filters<S> | null = null, filters: Filters<S> = {}): Query<S, Column<S>, never, null, N> {
     return this.query().where(expr, filters)
   }
 
   /** Start an OLAP aggregate query; see Query.groupBy. */
-  groupBy<G extends Column<S>>(...columns: G[]): Query<S, Column<S>, G> {
+  groupBy<G extends Column<S>>(...columns: G[]): Query<S, Column<S>, G, null, N> {
     return this.query().groupBy(...columns)
   }
 
   /** Start an OLAP aggregate query; see Query.aggregate. */
-  aggregate<M extends AggregatesOf<S>>(aggregates: M): Query<S, Column<S>, never, M> {
+  aggregate<M extends AggregatesOf<S>>(aggregates: M): Query<S, Column<S>, never, M, N> {
     return this.query().aggregate(aggregates)
   }
 
   drop(): Promise<void> {
     return tableTransport(this).request("table.drop", { table_id: this.id }, nullResult)
   }
+
+  /** Add a nullable OLAP column and return the updated table handle. */
+  addColumn<C extends string, T extends ScalarType>(
+    column: C, columnType: T,
+  ): Promise<Table<Omit<S, C> & Record<C, T>, K & Column<Omit<S, C> & Record<C, T>>, N | C>> {
+    validateIdentifier(column)
+    const type = schemaToWire({ [column]: columnType })[column]
+    return tableTransport(this).request(
+      "table.add_column", { table_id: this.id, column, type },
+      data => this.#changedTable(data, column, columnType),
+    )
+  }
+
+  /** Drop a non-key OLAP column and return the updated table handle. */
+  dropColumn<C extends (string extends K ? Column<S> : Exclude<Column<S>, K>)>(
+    column: C,
+  ): Promise<Table<Omit<S, C>, K & Column<Omit<S, C>>, Exclude<N, C>>> {
+    validateIdentifier(column)
+    if (column === (this.key as string)) throw new ValidationError("Cannot drop the primary key")
+    return tableTransport(this).request(
+      "table.drop_column", { table_id: this.id, column }, data => this.#changedTable(data, column),
+    )
+  }
+
+  #changedTable<T extends Schema, P extends Column<T>, M extends string>(
+    data: unknown, column: string, columnType?: ScalarType,
+  ): Table<T, P, M> {
+    const table = tableFromDescriptor<T, P, M>(tableTransport(this), data)
+    if (table.id.toLowerCase() !== this.id.toLowerCase() || table.name !== this.name
+      || (table.key as string) !== this.key || table.format !== this.format
+      || Object.hasOwn(table.#schema, column) !== (columnType !== undefined)
+      || (columnType !== undefined && (table.#schema[column] !== columnType || !table.#nullableColumns.has(column)))) {
+      throw new ProtocolError("Updated descriptor does not match the column operation")
+    }
+    return table
+  }
 }
 
-export function tableFromDescriptor<S extends Schema = Schema, K extends Column<S> = Column<S>>(
+export function tableFromDescriptor<
+  S extends Schema = Schema, K extends Column<S> = Column<S>, N extends string = DefaultNullable<S>,
+>(
   transport: Transport, descriptor: unknown,
-): Table<S, K> {
-  return new Table<S, K>(transport, descriptor)
+): Table<S, K, N> {
+  return new Table<S, K, N>(transport, descriptor)
 }
 
 export function tableTransport(table: object): Transport {

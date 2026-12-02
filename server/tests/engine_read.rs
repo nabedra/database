@@ -5,18 +5,22 @@ use nabedra_database_server::{
     worker_pool::{WorkerPool, WorkerThreads},
 };
 use std::num::NonZeroUsize;
+#[path = "support/sharded.rs"]
+mod sharded;
 #[path = "support/storage.rs"]
 mod support;
 
 use protocol::*;
 use std::sync::{Arc, Mutex};
-use storage::{Download, Namespace, ObjectKey, ObjectStore, Storage, StorageError, WriteCondition};
+use storage::{
+    Download, IndexedShard, Namespace, ObjectHash, ObjectKey, ObjectStore, PartitionFile, Storage,
+    StorageError, VersionCursor, VersionPage, WriteCondition,
+};
 use support::{Fake, ReadGate};
 
 #[derive(Default)]
 struct Backend {
     fake: Fake,
-    gate: Mutex<Option<Arc<ReadGate>>>,
     keys: Mutex<Vec<String>>,
     partition_gates: Mutex<std::collections::BTreeMap<String, Arc<ReadGate>>>,
     threads: Mutex<Vec<(String, std::thread::ThreadId, String)>>,
@@ -36,15 +40,6 @@ impl ObjectStore for Backend {
             gate.entered.add_permits(1);
             gate.release.acquire().await.unwrap().forget();
         }
-        let gate = if key.ends_with(".parquet") {
-            self.gate.lock().unwrap().take()
-        } else {
-            None
-        };
-        if let Some(gate) = gate {
-            gate.entered.add_permits(1);
-            gate.release.acquire().await.unwrap().forget();
-        }
         self.fake.get(key).await
     }
     async fn put(
@@ -54,6 +49,25 @@ impl ObjectStore for Backend {
         condition: WriteCondition<'_>,
     ) -> Result<String, StorageError> {
         self.fake.put(key, bytes, condition).await
+    }
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<storage::KeyPage, StorageError> {
+        self.fake.list_keys(prefix, after, limit).await
+    }
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        cursor: Option<&VersionCursor>,
+        limit: usize,
+    ) -> Result<VersionPage, StorageError> {
+        self.fake.list_versions(prefix, cursor, limit).await
+    }
+    async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {
+        self.fake.delete_version(key, version_id).await
     }
 }
 fn row(id: i64, text: &str, number: f64, flag: bool) -> Row {
@@ -67,117 +81,77 @@ fn row(id: i64, text: &str, number: f64, flag: bool) -> Row {
 }
 async fn fixture() -> (Engine<Backend>, TableDescriptor, Vec<Row>, WorkerThreads) {
     let storage = Storage::new(Backend::default(), Namespace::new("read/").unwrap());
-    storage.initialize_catalog().await.unwrap();
     let (pool, workers) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    let engine = Engine::new(storage, pool, PartitionSize::default());
-    let table = TableDescriptor {
-        id: uuid::Uuid::new_v4(),
-        name: "mixed".into(),
-        schema: [
-            ("id".into(), ColumnType::Int64),
-            ("text".into(), ColumnType::Utf8),
-            ("number".into(), ColumnType::Float64),
-            ("flag".into(), ColumnType::Bool),
-        ]
-        .into(),
-        key: "id".into(),
-        format: TableFormat::Parquet,
-    };
+    let engine = Engine::new(storage, pool, "1 B".parse().unwrap());
+    sharded::initialize(&engine).await;
+    let table = engine
+        .create(CreatePayload {
+            name: "mixed".into(),
+            schema: [
+                ("id".into(), ColumnType::Int64),
+                ("text".into(), ColumnType::Utf8),
+                ("number".into(), ColumnType::Float64),
+                ("flag".into(), ColumnType::Bool),
+            ]
+            .into(),
+            key: "id".into(),
+            format: TableFormat::Parquet,
+            nullable_columns: Default::default(),
+        })
+        .await
+        .unwrap();
     let rows = vec![
         row(3, "three", 2.5, true),
         row(1, "one", 2.5, true),
         row(2, "two", -1.0, false),
     ];
-    publish(&engine, &table, &rows).await;
+    insert_many(&engine, &table, rows.clone()).await;
     (engine, table, rows, workers)
 }
-async fn publish(engine: &Engine<Backend>, table: &TableDescriptor, rows: &[Row]) {
-    let session = engine.coordinator().begin().await.unwrap();
-    let mut candidate = session.candidate();
-    candidate.tables.insert(
-        table.name.clone(),
-        storage::CatalogEntry {
-            id: table.id,
-            schema: table.schema.clone(),
-            key: table.key.clone(),
-            format: table.format,
-            row_count: rows.len() as u64,
-            data: storage::TableData::Legacy {
-                snapshot: ObjectKey::snapshot(table.id, session.commit_id())
-                    .as_str()
-                    .into(),
-            },
-        },
-    );
-    session
-        .publish(candidate, Some(snapshot::encode(table, rows).unwrap()))
+
+async fn insert_many(engine: &Engine<Backend>, table: &TableDescriptor, rows: Vec<Row>) {
+    engine
+        .mutate(Operation::InsertMany(BatchPayload {
+            table_id: table.id,
+            rows,
+        }))
         .await
         .unwrap();
 }
-async fn publish_partitioned(engine: &Engine<Backend>, table: &TableDescriptor, rows: &[Row]) {
-    publish_ranges(engine, table, rows, &[2]).await;
-}
-async fn publish_ranges(
-    engine: &Engine<Backend>,
-    table: &TableDescriptor,
-    rows: &[Row],
-    cuts: &[i64],
-) {
-    use nabedra_database_server::{
-        commit::PendingObject,
-        storage::{KeyRange, PartitionFile, TableData},
-    };
-    let session = engine.coordinator().begin().await.unwrap();
-    let mut candidate = session.candidate();
-    let mut files = Vec::new();
-    let mut uploads = Vec::new();
-    let lower = std::iter::once(None).chain(cuts.iter().copied().map(Some));
-    let upper = cuts.iter().copied().map(Some).chain(std::iter::once(None));
-    for (index, (lower, upper)) in lower.zip(upper).enumerate() {
-        let part = rows
-            .iter()
-            .filter(|row| {
-                let Scalar::Int64(id) = row["id"] else {
-                    unreachable!()
-                };
-                lower.is_none_or(|lower| id >= lower) && upper.is_none_or(|upper| id < upper)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let range = KeyRange {
-            lower: lower.map(Key::Int64),
-            upper: upper.map(Key::Int64),
-        };
-        let encoded =
-            snapshot::encode_partition_range(table, part, range, PartitionSize::default())
-                .unwrap()
-                .pop()
-                .unwrap();
-        let key = ObjectKey::partition(table.id, session.commit_id(), index as u32);
-        files.push(PartitionFile {
-            object: key.as_str().into(),
-            range: encoded.range,
-            row_count: encoded.row_count,
-            byte_size: encoded.bytes.len() as u64,
-            payload_bytes: encoded.payload_bytes,
-        });
-        uploads.push(PendingObject {
-            key,
-            bytes: encoded.bytes,
-        });
+
+async fn delete_rows(engine: &Engine<Backend>, table: &TableDescriptor, ids: &[i64]) {
+    for &id in ids {
+        assert_eq!(
+            engine
+                .mutate(Operation::Delete(key(table, id)))
+                .await
+                .unwrap(),
+            nabedra_database_server::engine::MutationResult::Found(true)
+        );
     }
-    let entry = candidate.tables.get_mut(&table.name).unwrap();
-    entry.row_count = rows.len() as u64;
-    entry.data = TableData::Partitioned { files };
-    session
-        .publish_partitions(candidate, uploads)
+}
+
+fn table_head_key(table: &TableDescriptor) -> String {
+    format!("read/{}", ObjectKey::table_head(table.id).as_str())
+}
+
+async fn install_index(engine: &Engine<Backend>, table: &TableDescriptor, shards: &[IndexedShard]) {
+    let store = engine.storage();
+    let index = store
+        .build_range_index(table.id, table.schema[&table.key], shards)
         .await
         .unwrap();
+    let mut state = store.backend().fake.state.lock().unwrap();
+    let (bytes, _) = state.objects.get_mut(&table_head_key(table)).unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    head["snapshot"]["index"] = serde_json::to_value(index).unwrap();
+    *bytes = serde_json::to_vec(&head).unwrap();
 }
+
 fn all(table: &TableDescriptor) -> QueryPayload {
     QueryPayload {
         table_id: table.id,
@@ -200,39 +174,35 @@ fn key(table: &TableDescriptor, id: i64) -> KeyPayload {
 fn take_keys(engine: &Engine<Backend>) -> Vec<String> {
     std::mem::take(&mut *engine.storage().backend().keys.lock().unwrap())
 }
+fn take_parquet_reads(engine: &Engine<Backend>) -> Vec<String> {
+    take_keys(engine)
+        .into_iter()
+        .filter(|key| key.ends_with(".parquet"))
+        .collect()
+}
+
 #[tokio::test]
 async fn mixed_get_composed_query_count_and_metadata_explain() {
     let (engine, table, rows, workers) = fixture().await;
-    let entry = engine
-        .storage()
-        .load_catalog()
-        .await
-        .unwrap()
-        .catalog
-        .tables["mixed"]
-        .clone();
+    let shards = sharded::shards(engine.storage(), &table).await;
+    assert_eq!(shards.len(), 3);
     take_keys(&engine);
-    assert_eq!(
-        engine.get(key(&table, 1)).await.unwrap(),
-        Some(rows[1].clone())
-    );
-    assert_eq!(
-        take_keys(&engine),
-        vec![
-            "read/catalog.json".to_owned(),
-            format!("read/{}", entry.legacy_snapshot().unwrap())
-        ]
-    );
-    assert_eq!(engine.get(key(&table, 99)).await.unwrap(), None);
-    publish_partitioned(&engine, &table, &rows).await;
-    take_keys(&engine);
-    assert_eq!(
-        engine.get(key(&table, 3)).await.unwrap(),
-        Some(rows[0].clone())
-    );
-    let reads = take_keys(&engine);
-    assert_eq!(reads.len(), 2);
-    assert!(reads[1].ends_with("/1.parquet"));
+    for (id, expected, shard) in [
+        (1, Some(rows[1].clone()), &shards[0]),
+        (99, None, &shards[2]),
+        (3, Some(rows[0].clone()), &shards[2]),
+    ] {
+        assert_eq!(engine.get(key(&table, id)).await.unwrap(), expected);
+        let reads = take_keys(&engine);
+        assert!(reads.contains(&table_head_key(&table)));
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|key| key.ends_with(".parquet"))
+                .collect::<Vec<_>>(),
+            [&format!("read/{}", shard.file.object)]
+        );
+    }
     // Object storage futures run on the network/coordinator runtime.
     assert!(
         !engine
@@ -261,131 +231,106 @@ async fn mixed_get_composed_query_count_and_metadata_explain() {
     assert_eq!(
         engine.explain(payload.clone()).await.unwrap(),
         format!(
-            "scan mixed ({})\nfilter {}\nsort number DESC; tie-breaker id ASC\nlimit 1\nprojection text\npartitions 2; worker execution",
+            "scan mixed ({})\nfilter {}\nsort number DESC; tie-breaker id ASC\nlimit 1\nprojection text\npartitions 3; worker execution",
             table.id,
             serde_json::to_string(payload.query.filter.as_ref().unwrap()).unwrap()
         )
     );
-    assert_eq!(take_keys(&engine), vec!["read/catalog.json"]);
+    assert!(
+        take_keys(&engine)
+            .iter()
+            .all(|key| !key.contains("/tables/"))
+    );
     assert_eq!(
         engine.collect(all(&table)).await.unwrap(),
         vec![rows[1].clone(), rows[2].clone(), rows[0].clone()]
     );
-    let session = engine.coordinator().begin().await.unwrap();
-    let mut candidate = session.candidate();
-    let entry = candidate.tables.get_mut(&table.name).unwrap();
-    entry.row_count = 0;
-    entry.data = storage::TableData::Partitioned { files: vec![] };
-    session.publish_partitions(candidate, vec![]).await.unwrap();
+    delete_rows(&engine, &table, &[1, 2, 3]).await;
+    assert!(sharded::shards(engine.storage(), &table).await.is_empty());
     take_keys(&engine);
     assert_eq!(engine.get(key(&table, 1)).await.unwrap(), None);
     assert!(engine.collect(all(&table)).await.unwrap().is_empty());
     assert_eq!(engine.count(all(&table)).await.unwrap(), 0);
-    assert_eq!(take_keys(&engine), vec!["read/catalog.json"; 3]);
+    assert!(take_parquet_reads(&engine).is_empty());
     workers.shutdown().await.unwrap();
 }
 #[tokio::test]
 async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
     let (engine, table, original, workers) = fixture().await;
-    let legacy_catalog = engine
-        .storage()
-        .backend()
-        .fake
-        .state
-        .lock()
-        .unwrap()
-        .objects["read/catalog.json"]
-        .clone();
-    publish_partitioned(&engine, &table, &original).await;
-    let good_catalog = engine
-        .storage()
-        .backend()
-        .fake
-        .state
-        .lock()
-        .unwrap()
-        .objects["read/catalog.json"]
-        .clone();
-    let good_objects = engine
-        .storage()
-        .backend()
-        .fake
-        .state
-        .lock()
-        .unwrap()
-        .objects
-        .clone();
+    let store = engine.storage();
+    let good_shards = sharded::shards(store, &table).await;
+    let good_objects = store.backend().fake.state.lock().unwrap().objects.clone();
     for corruption in 0..6 {
-        {
-            let mut state = engine.storage().backend().fake.state.lock().unwrap();
-            state.objects = good_objects.clone();
-            let mut catalog: serde_json::Value = serde_json::from_slice(&good_catalog.0).unwrap();
-            let files = catalog["tables"]["mixed"]["data"]["files"]
-                .as_array_mut()
-                .unwrap();
-            match corruption {
-                0 => files[0]["byte_size"] = (files[0]["byte_size"].as_u64().unwrap() + 1).into(),
-                1 => {
-                    files[0]["payload_bytes"] =
-                        (files[0]["payload_bytes"].as_u64().unwrap() + 1).into()
-                }
-                2 => {
-                    files[0]["range"]["upper"] = serde_json::json!(0);
-                    files[1]["range"]["lower"] = serde_json::json!(0);
-                }
-                3 => {
-                    files[0]["row_count"] = serde_json::json!(2);
-                    catalog["tables"]["mixed"]["row_count"] = serde_json::json!(4);
-                }
-                4 => {
-                    let object = files[0]["object"].as_str().unwrap();
-                    state.objects.remove(&format!("read/{object}"));
-                }
-                _ => {
-                    // A schema-valid but descending file must fail partition validation.
-                    let object = files[1]["object"].as_str().unwrap().to_owned();
-                    let bytes =
-                        snapshot::encode(&table, &[original[0].clone(), original[2].clone()])
-                            .unwrap();
-                    files[1]["byte_size"] = (bytes.len() as u64).into();
-                    state.objects.get_mut(&format!("read/{object}")).unwrap().0 = bytes;
-                }
+        let mut shards = good_shards.clone();
+        let data_key = format!("read/{}", shards[0].file.object);
+        store.backend().fake.state.lock().unwrap().objects = good_objects.clone();
+        match corruption {
+            0 => shards[0].file.byte_size += 1,
+            1 => shards[0].file.payload_bytes += 1,
+            2 => {
+                shards[0].file.range.upper = Some(Key::Int64(1));
+                shards[1].file.range.lower = Some(Key::Int64(1));
             }
-            state.objects.get_mut("read/catalog.json").unwrap().0 =
-                serde_json::to_vec(&catalog).unwrap();
+            3 => shards[0].file.row_count += 1,
+            4 => {
+                store
+                    .backend()
+                    .fake
+                    .state
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .remove(&data_key)
+                    .unwrap();
+            }
+            _ => {
+                // The digest and metadata agree with this file. Only the
+                // physical key-order validation can reject it.
+                let descending = [original[1].clone(), row(0, "zero", 0.0, false)];
+                let bytes = snapshot::encode(&table, &descending).unwrap();
+                shards[0].file.row_count = 2;
+                shards[0].file.byte_size = bytes.len() as u64;
+                shards[0].file.payload_bytes =
+                    snapshot::validate_rows(&table, &descending).unwrap() as u64;
+                shards[0].object_sha256 = ObjectHash::digest(&bytes);
+                store
+                    .backend()
+                    .fake
+                    .state
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .get_mut(&data_key)
+                    .unwrap()
+                    .0 = bytes;
+            }
         }
+        install_index(&engine, &table, &shards).await;
         let mut limited = all(&table);
-        limited.query.limit = Some(0);
+        limited.query.limit = Some(1);
         assert_eq!(
             engine.collect(limited.clone()).await.unwrap_err().code,
-            ErrorCode::StorageUnavailable
+            ErrorCode::StorageUnavailable,
+            "collect accepted corruption {corruption}"
         );
         assert_eq!(
             engine.count(limited).await.unwrap_err().code,
-            ErrorCode::StorageUnavailable
+            ErrorCode::StorageUnavailable,
+            "count accepted corruption {corruption}"
         );
-        if corruption < 4 {
-            assert_eq!(
-                engine
-                    .get(key(&table, if corruption == 2 { -1 } else { 1 }))
-                    .await
-                    .unwrap_err()
-                    .code,
-                ErrorCode::StorageUnavailable
-            );
-        }
+        assert_eq!(
+            engine
+                .get(key(&table, if corruption == 2 { 0 } else { 1 }))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::StorageUnavailable,
+            "get accepted corruption {corruption}"
+        );
     }
-    // Restore the legacy fixture for its existing validation cases.
-    engine
-        .storage()
-        .backend()
-        .fake
-        .state
-        .lock()
-        .unwrap()
-        .objects
-        .insert("read/catalog.json".into(), legacy_catalog);
-    publish(&engine, &table, &[row(8, "new", 8.0, false)]).await;
+    store.backend().fake.state.lock().unwrap().objects = good_objects;
+    delete_rows(&engine, &table, &[1, 2, 3]).await;
+    insert_many(&engine, &table, vec![row(8, "new", 8.0, false)]).await;
     assert_eq!(engine.count(all(&table)).await.unwrap(), 1);
     assert_eq!(engine.get(key(&table, 1)).await.unwrap(), None);
     let bad_key = KeyPayload {
@@ -411,12 +356,13 @@ async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
         engine.explain(bad).await.unwrap_err().code,
         ErrorCode::ValidationError
     );
-    assert_eq!(take_keys(&engine), vec!["read/catalog.json"; 4]);
-    let loaded = engine.storage().load_catalog().await.unwrap();
-    let snapshot_key = format!(
-        "read/{}",
-        loaded.catalog.tables["mixed"].legacy_snapshot().unwrap()
+    assert!(
+        take_keys(&engine)
+            .iter()
+            .all(|key| !key.contains("/tables/"))
     );
+    let shard = sharded::shards(engine.storage(), &table).await.remove(0);
+    let snapshot_key = format!("read/{}", shard.file.object);
     let object = engine
         .storage()
         .backend()
@@ -472,28 +418,48 @@ async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
 #[tokio::test]
 async fn captured_snapshot_completes_across_update_drop_and_name_reuse() {
     let (engine, table, rows, workers) = fixture().await;
-    let captured = engine
-        .storage()
-        .load_catalog()
-        .await
-        .unwrap()
-        .catalog
-        .tables["mixed"]
-        .legacy_snapshot()
-        .unwrap()
-        .to_owned();
+    let captured = sharded::shards(engine.storage(), &table).await;
     let gate = Arc::new(ReadGate::default());
-    *engine.storage().backend().gate.lock().unwrap() = Some(gate.clone());
+    let captured_key = format!("read/{}", captured[0].file.object);
+    engine
+        .storage()
+        .backend()
+        .partition_gates
+        .lock()
+        .unwrap()
+        .insert(captured_key.clone(), gate.clone());
     take_keys(&engine);
     let reader = engine.clone();
     let payload = all(&table);
     let task = tokio::spawn(async move { reader.collect(payload).await });
-    gate.entered.acquire().await.unwrap().forget();
-    assert_eq!(
-        take_keys(&engine),
-        vec!["read/catalog.json".to_owned(), format!("read/{captured}")]
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let head = engine.storage().load_table_head(table.id).await.unwrap();
+    assert_eq!(head.reader_pins().count(), 1);
+    assert!(take_parquet_reads(&engine).contains(&captured_key));
+    let mut changed = row(1, "replacement", 9.0, true);
+    changed.remove("id");
+    engine
+        .mutate(Operation::Update(UpdatePayload {
+            table_id: table.id,
+            key: Key::Int64(1),
+            values: changed,
+        }))
+        .await
+        .unwrap();
+    assert_ne!(
+        engine
+            .storage()
+            .load_table_head(table.id)
+            .await
+            .unwrap()
+            .snapshot()
+            .index,
+        head.snapshot().index
     );
-    publish(&engine, &table, &[row(9, "replacement", 9.0, true)]).await;
     engine.drop(table.id).await.unwrap();
     // A captured download does not prevent unrelated schema computation.
     let replacement = engine
@@ -502,6 +468,7 @@ async fn captured_snapshot_completes_across_update_drop_and_name_reuse() {
             schema: table.schema.clone(),
             key: table.key.clone(),
             format: table.format,
+            nullable_columns: table.nullable_columns.clone(),
         })
         .await
         .unwrap();
@@ -515,8 +482,24 @@ async fn captured_snapshot_completes_across_update_drop_and_name_reuse() {
         task.await.unwrap().unwrap(),
         vec![rows[1].clone(), rows[2].clone(), rows[0].clone()]
     );
-    assert!(take_keys(&engine).is_empty());
+    let old_prefix = format!("read/tables/{}/", table.id);
+    assert!(
+        take_parquet_reads(&engine)
+            .iter()
+            .all(|key| key.starts_with(&old_prefix))
+    );
+    assert_eq!(
+        engine
+            .storage()
+            .load_table_head(table.id)
+            .await
+            .unwrap()
+            .reader_pins()
+            .count(),
+        0
+    );
     assert_ne!(replacement.id, table.id);
+    assert!(engine.collect(all(&replacement)).await.unwrap().is_empty());
     assert_eq!(
         engine.get(key(&table, 1)).await.unwrap_err().code,
         ErrorCode::NotFound
@@ -533,7 +516,7 @@ async fn captured_snapshot_completes_across_update_drop_and_name_reuse() {
         engine.explain(all(&table)).await.unwrap_err().code,
         ErrorCode::NotFound
     );
-    assert_eq!(take_keys(&engine), vec!["read/catalog.json"; 4]);
+    assert!(take_parquet_reads(&engine).is_empty());
     workers.shutdown().await.unwrap();
 }
 
@@ -541,11 +524,8 @@ async fn captured_snapshot_completes_across_update_drop_and_name_reuse() {
 async fn partition_workers_capture_across_drop_and_drain_after_error() {
     for missing in [false, true] {
         let (engine, table, rows, workers) = fixture().await;
-        publish_partitioned(&engine, &table, &rows).await;
-        let catalog = engine.storage().load_catalog().await.unwrap().catalog;
-        let storage::TableData::Partitioned { files } = &catalog.tables["mixed"].data else {
-            panic!()
-        };
+        let shards = sharded::shards(engine.storage(), &table).await;
+        let files = [&shards[0].file, &shards[1].file];
         let gates: Vec<_> = files
             .iter()
             .map(|file| {
@@ -603,7 +583,7 @@ async fn partition_workers_capture_across_drop_and_drain_after_error() {
             .receive()
             .await
             .unwrap();
-        assert_eq!(take_keys(&engine).len(), 3);
+        assert_eq!(take_parquet_reads(&engine).len(), 2);
         engine.drop(table.id).await.unwrap();
         take_keys(&engine);
         gates[0].release.add_permits(1);
@@ -629,13 +609,30 @@ async fn partition_workers_capture_across_drop_and_drain_after_error() {
                 vec![rows[1].clone(), rows[2].clone(), rows[0].clone()]
             );
         }
-        assert!(take_keys(&engine).is_empty());
+        assert_eq!(
+            take_parquet_reads(&engine),
+            if missing {
+                vec![]
+            } else {
+                vec![format!("read/{}", shards[2].file.object)]
+            }
+        );
+        assert_eq!(
+            engine
+                .storage()
+                .load_table_head(table.id)
+                .await
+                .unwrap()
+                .reader_pins()
+                .count(),
+            0
+        );
         workers.shutdown().await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn grouped_aggregates_match_a_reference_over_four_partitions() {
+async fn grouped_aggregates_match_a_reference_across_partitions() {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     let (engine, table, _, workers) = fixture().await;
@@ -645,7 +642,9 @@ async fn grouped_aggregates_match_a_reference_over_four_partitions() {
             row(id, text, (id * id % 7) as f64 - 2.0, id % 2 == 0)
         })
         .collect();
-    publish_ranges(&engine, &table, &rows, &[4, 8, 12]).await;
+    delete_rows(&engine, &table, &[1, 2, 3]).await;
+    insert_many(&engine, &table, rows.clone()).await;
+    assert_eq!(sharded::shards(engine.storage(), &table).await.len(), 16);
     let mut payload = QueryPayload {
         table_id: table.id,
         query: serde_json::from_value(json!({
@@ -714,7 +713,7 @@ async fn grouped_aggregates_match_a_reference_over_four_partitions() {
     take_keys(&engine);
     let explain = engine.explain(payload).await.unwrap();
     assert!(explain.contains("aggregate group by text, flag: matched=count(), net=sum(number)"));
-    assert!(explain.contains("partitions 4; worker execution"));
+    assert!(explain.contains("partitions 16; worker execution"));
     assert!(
         take_keys(&engine)
             .iter()
@@ -724,7 +723,7 @@ async fn grouped_aggregates_match_a_reference_over_four_partitions() {
 }
 
 #[tokio::test]
-async fn dr10_top_n_at_the_table_row_limit() {
+async fn dr10_top_n_across_shards_above_the_old_table_row_limit() {
     let (engine, _, _, workers) = fixture().await;
     let columns = ["id", "c0", "c1", "c2", "c3", "c4", "c5"];
     let table = engine
@@ -736,10 +735,12 @@ async fn dr10_top_n_at_the_table_row_limit() {
                 .collect(),
             key: "id".into(),
             format: TableFormat::Parquet,
+            nullable_columns: Default::default(),
         })
         .await
         .unwrap();
-    let rows: Vec<Row> = (0..MAX_TABLE_ROWS as i64)
+    let row_count = MAX_TABLE_ROWS as i64 + 1;
+    let rows: Vec<Row> = (0..row_count)
         .map(|id| {
             columns
                 .into_iter()
@@ -748,8 +749,52 @@ async fn dr10_top_n_at_the_table_row_limit() {
                 .collect()
         })
         .collect();
-    publish_ranges(&engine, &table, &rows, &[MAX_TABLE_ROWS as i64 / 2]).await;
+    // Build the deterministic large read fixture through the real shard and
+    // index encoders, without replaying 100,001 rows through the mutation suite.
+    let store = engine.storage();
+    let generation = uuid::Uuid::new_v4();
+    let chunks = rows.chunks(5_000);
+    let chunk_count = chunks.len();
+    let mut shards = Vec::new();
+    for (ordinal, chunk) in chunks.enumerate() {
+        let range = storage::KeyRange {
+            lower: (ordinal > 0).then_some(Key::Int64((ordinal * 5_000) as i64)),
+            upper: (ordinal + 1 < chunk_count)
+                .then_some(Key::Int64(((ordinal + 1) * 5_000) as i64)),
+        };
+        let [part] = snapshot::encode_partition_range(
+            &table,
+            chunk.to_vec(),
+            range,
+            PartitionSize::default(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let key = ObjectKey::partition(table.id, generation, ordinal as u32);
+        let shard = IndexedShard {
+            object_sha256: ObjectHash::digest(&part.bytes),
+            file: PartitionFile {
+                object: key.as_str().into(),
+                range: part.range,
+                row_count: part.row_count,
+                byte_size: part.bytes.len() as u64,
+                payload_bytes: part.payload_bytes,
+            },
+        };
+        store
+            .put(&key, part.bytes, WriteCondition::Create)
+            .await
+            .unwrap();
+        shards.push(shard);
+    }
+    install_index(&engine, &table, &shards).await;
     drop(rows);
+    assert_eq!(engine.count(all(&table)).await.unwrap(), row_count as u64);
+    assert_eq!(
+        engine.collect(all(&table)).await.unwrap_err().code,
+        ErrorCode::LimitExceeded
+    );
 
     let mut payload = all(&table);
     payload.query.select = Some(vec!["id".into()]);
@@ -758,7 +803,7 @@ async fn dr10_top_n_at_the_table_row_limit() {
     let result = engine
         .collect(payload.clone())
         .await
-        .expect("the limited projection fits at the documented table row limit");
+        .expect("the limited projection fits above the old table row limit");
     assert_eq!(
         result,
         (0..100)
@@ -777,7 +822,7 @@ async fn dr10_top_n_at_the_table_row_limit() {
         desc: true,
     });
     payload.query.limit = Some(10);
-    let expected: Vec<Row> = (0..MAX_TABLE_ROWS as i64)
+    let expected: Vec<Row> = (0..row_count)
         .filter(|id| id % 17 == 16 && id % 2 == 0)
         .take(10)
         .map(|id| [("c1".into(), Scalar::Int64(id * 2))].into())

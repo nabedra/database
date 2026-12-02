@@ -12,7 +12,7 @@ from .errors import ProtocolError, ValidationError
 from .expr import Expr, col
 from .stream import BatchStream, StreamSnapshot, _batch_stream, _stream_snapshot
 from .validation import (
-    AggregateRow, Row, Scalar, validate_identifier, validate_schema, validate_value,
+    AggregateRow, Row, Scalar, _decode_row, validate_identifier, validate_schema, validate_value,
 )
 
 if TYPE_CHECKING:
@@ -25,6 +25,7 @@ _MAX_ROWS = 10_000
 _MAX_GROUP_BY = 16
 _MAX_AGGREGATES = 64
 _AGGREGATE_TYPES = {
+    "count": (int, float, str, bool),
     "sum": (int, float), "avg": (int, float), "min": (int, float, str), "max": (int, float, str),
 }
 _TYPE_NAMES = {int: "int", float: "float", str: "str", bool: "bool"}
@@ -138,7 +139,7 @@ class Query(Generic[_R]):
                 allowed = _AGGREGATE_TYPES[aggregate.fn]
                 if typ not in allowed:
                     kinds = ", ".join(_TYPE_NAMES[kind] for kind in allowed[:-1]) + " or " + _TYPE_NAMES[allowed[-1]]
-                    hint = "; bool columns can only be group_by columns" if typ is bool else ""
+                    hint = "; bool columns support count() and grouping" if typ is bool else ""
                     raise ValidationError(
                         f"agg.{aggregate.fn}() requires an {kinds} column, "
                         f"but {column!r} is {_TYPE_NAMES[typ]}{hint}")
@@ -203,19 +204,18 @@ class Query(Generic[_R]):
 
     def _result_columns(self) -> list[tuple[str, type, bool]]:
         """Return each result column with its type and whether it can be None."""
-        if self._aggregates is None:
-            columns = self._selection if self._selection is not None else tuple(self._schema)
-            return [(column, self._schema[column], False) for column in columns]
-        result = [(column, self._schema[column], False) for column in self._group_by or ()]
-        for name, aggregate in self._aggregates:
+        nullable_columns = self._table.nullable_columns
+        result = [(column, self._schema[column], column in nullable_columns) for column in self._group_by or ()]
+        for name, aggregate in self._aggregates or ():
             if aggregate.fn == "count":
                 typ = int
             elif aggregate.fn == "avg":
                 typ = float
             else:
                 typ = self._schema[aggregate.column]
-            # Only the single row of a query without group_by can lack avg, min and max.
-            nullable = self._group_by is None and aggregate.fn in ("avg", "min", "max")
+            nullable = aggregate.fn != "count" and (
+                self._group_by is None or aggregate.column in nullable_columns
+            )
             result.append((name, typ, nullable))
         return result
 
@@ -246,6 +246,7 @@ class Query(Generic[_R]):
         return _batch_stream(
             self._table._transport, self._table.id, self._to_wire(),
             {column: self._schema[column] for column in columns},
+            nullable_columns=self._table.nullable_columns,
             batch_rows=batch_rows, prefetch_batches=prefetch_batches, format=format,
             drop_last=drop_last, snapshot=snapshot, shard=shard, limit=self._limit,
         )
@@ -262,6 +263,9 @@ class Query(Generic[_R]):
         aggregates, in request order.
         """
         wire = self._to_wire()
+        schema = self._schema if self._selection is None else {
+            column: self._schema[column] for column in self._selection
+        }
         columns = self._result_columns()
         expected = {name for name, _, _ in columns}
         single_row = self._aggregates is not None and self._group_by is None
@@ -273,6 +277,8 @@ class Query(Generic[_R]):
                 raise ProtocolError('Row result exceeds query or response row limit')
             if single_row and len(data) != (0 if self._limit == 0 else 1):
                 raise ProtocolError('An aggregate without group_by must return exactly one row')
+            if self._aggregates is None:
+                return [_decode_row(row, schema, self._table.nullable_columns) for row in data]
             rows = []
             for row in data:
                 if type(row) is not dict or set(row) != expected:

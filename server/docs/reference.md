@@ -43,9 +43,7 @@ A configured provider can establish a new empty run only after fresh inventory
 proves that every retained member stopped, as described in
 [provider configuration](../../docs/testing/provisioning-adapters.md).
 
-A brand new namespace creates a fenced format 6 catalog. Format 6 is the only
-catalog format: a root of any other format is refused at startup and never
-migrated.
+A fresh OLAP deployment initializes a fenced format 7 namespace. Use a fresh prefix when moving from a format 6 catalog.
 
 For local `serve`, `--execution-config PATH` and `--resources-config PATH` read
 strict JSON configuration objects matching
@@ -408,112 +406,61 @@ Values of `limit` above `2^64 - 1` are treated as that maximum.
 
 ## Storage behavior and limits
 
-Within the prefix, `catalog.json` is the conditional publication root. It uses
-format 6, which stores the durable decision head, the root of the immutable
-decision index and the `run_id`/scheduler-term fence alongside table references.
-The decision index (`decision-index/<sha256>.bin` pages) proves whether a request
-ID was already decided in a bounded number of reads, however long the history. An ownership takeover
-or cold start updates that same root, so an old attempt's catalog ETag cannot
-publish after its fence has been superseded.
+Within the database prefix, `catalog.json` maps each visible table name to a UUID. Each table publishes its schema, shard index and durable mutation history through its own conditional control-head update. A writer stages changed shards and index pages before publication. Conflicting writers on the same table reload its head and retry. Independent tables have separate publication points.
 
-Two table layouts are supported inside format 6:
-Legacy entries at `tables/<table_id>/<commit_id>.parquet` and Partitioned entries
-at `tables/<table_id>/<commit_id>/<ordinal>.parquet`.
-A manifest records each file's typed primary-key range, row count, closed byte
-size and decoded payload size. Ranges are ordered, contiguous, lower-inclusive
-and upper-exclusive, with unbounded outer ends. Empty tables use `files: []`
-and create no Parquet object.
+Table data lives under `tables/<table_id>/`. Immutable Parquet shards have ordered, contiguous primary-key ranges with inclusive lower and exclusive upper bounds. The index routes a lookup to its shard. Scans traverse pages from the captured root. Readers pin their snapshot while accessing its files.
 
-A Legacy table becomes partitioned on an actual data change, while reads and
-no-op mutations retain its existing file. Mixed table layouts remain valid.
+Dropping a table retires its UUID and releases the name. Cleanup removes the retired generation's S3 objects after protected readers finish. Recreating the same name allocates a fresh UUID. Cleanup can resume after interruption and revisit a prefix if a delayed upload arrives. Control records outside the table folder retain the decisions needed for retry recovery.
 
-Each read captures one fresh catalog and retains its referenced files during
-writes or drops, without taking the mutation lock. Keyed gets and mutations
-route to the owning partition. Changed mutations rewrite only affected files;
-unchanged files retain their object references. Queries scan partitions on the
-shared workers. The coordinator combines their results with one global ordering,
-ascending-primary-key tie-break, limit and projection; count sums matches and
-applies the global limit. For aggregate queries, the workers send partial groups
-and the coordinator merges them in partition order before finalizing. Explain
-remains metadata-only.
-
-Concurrent mutations prepare private candidates from captured catalogs. Every
-affected partition and aggregate limit must pass before one conditional catalog
-PUT publishes the complete reference set and durable request decision under the
-current fence. A CAS loser recomputes against a fresh catalog within its bounded
-retry policy. Preparation or upload failure exposes no partial table. Uploaded
-objects that the root never references remain invisible orphans.
-
-The size target measures closed Parquet bytes, including metadata and footer.
-New files split by primary-key range toward the configured target. A singleton
-may exceed that soft target but never the 67,108,864-byte hard cap. If no valid
-file can fit, the whole mutation fails. Changing the configured size affects
-new or rewritten ranges and does not automatically repack unchanged files.
-Legacy files retain their existing 80 MiB encoded read allowance.
-
-Table handles retain immutable UUID identities. Dropping and recreating a name
-produces a new ID, so old handles return `not_found` instead of targeting the new
-table. Old snapshots and orphan uploads remain in S3. Dropping removes only the
-catalog entry and deletes no objects. Recovery follows the catalog, never a
-listing or the newest-looking file.
+If a worker dies during a stream read, its registration can outlive the worker.
+The sweeper can reclaim those files once the stream reaches its original
+30-minute deadline and a four-second clock-skew allowance has elapsed.
+A reader that closes normally releases its protection as soon as its reads settle.
 
 Accepted requests deduplicate by their exact identity and body. An identical
 same-run submission attaches to a retained execution or receipt. A different
 body conflicts. After a read record retires, that ID can execute on a fresh
 snapshot. Mutations also retain durable decisions, so recovery reconciles
-a catalog PUT whose response was lost instead of applying the mutation twice.
+a table-head PUT whose response was lost instead of applying the mutation twice.
 An unresolved publication reports `outcome_unknown` with outcome `unknown`;
 a timeout or an older read does not prove rollback. Recover the same receipt or
 reconcile the durable decision before choosing another logical write. A complete worker
-shutdown loses outstanding in-memory work. A catalog PUT already sent can
+shutdown loses outstanding in-memory work. A table-head PUT already sent can
 still publish before the new run fences it. The ORM sends each write once.
 
-Schemas contain 1 to 128 columns and exactly four nonnullable scalar types:
-`utf8` strings, signed `int64` integers, finite `float64` values and `bool`.
-Values must match exactly, without coercion or nulls. Primary keys are unique
-`utf8` or `int64` columns and cannot be changed by updates. Full rows must contain
-every declared column and no extra columns. Table and column names match
-`[A-Za-z_][A-Za-z0-9_]{0,63}` and are case-sensitive. Batches are atomic, including
-duplicate-key validation.
+Schemas contain 1 to 128 columns. The base types are `utf8`, signed `int64`, finite `float64` and `bool`. A primary key is required and has type `utf8` or `int64`. A row can omit a nullable column or set it to null. In a partial update, omitting a column preserves its value. Adding a nullable column makes it read as null in older shards. Dropping and re-adding a name assigns the new column a distinct identity. Table and column names are case-sensitive and match `[A-Za-z_][A-Za-z0-9_]{0,63}`.
 
-| Limit | Maximum |
+| Resource | Bound |
 | --- | --- |
-| Encoded JSON request or response, including envelope | 8 MiB each. A collected result must fit inside a receipt, including its metadata, on both synchronous and queued routes. |
-| Catalog root, including schemas and partition references | 1 MiB. About 1,900 ten-column tables, depending on the schemas and partition counts. |
-| Insert batch or collected row result | 10,000 rows |
-| Table | 100,000 rows |
+| Encoded JSON request or response | 8 MiB including the envelope |
+| Insert batch or collected result | 10,000 rows |
+| Namespace object | 1 MiB |
+| Range-index page | 64 KiB |
 | Columns per table | 128 |
-| Decoded logical row payload per table | 64 MiB |
-| Closed bytes per new partition file, including metadata | 64 MiB = 67,108,864 bytes |
+| Decoded working memory per Parquet shard | 64 MiB |
 
-Keyed reads, row queries and aggregates read whole touched partitions. A
-projection does not prune Parquet columns or row groups. The logical payload
-charges 8 bytes per row, plus 8 bytes and the UTF-8 column-name length per cell.
-It also charges the value length in UTF-8 bytes for strings, 8 bytes for numbers,
-and 1 byte for booleans. A 128-column table reaches the logical payload cap
-before the row cap.
+Table row count and total payload can grow across shards. Object transport, worker admission and response limits apply independently. Use a stream for a result that exceeds the collect limit.
 
-Partition tasks use a conservative estimate of 768 bytes per cell, 256 bytes
-per row, four times the decoded payload and four times the encoded file size.
-Writes split a multi-row partition above three-eighths of the task budget
-(384 MiB of estimated memory on standalone defaults) or the configured Parquet
-byte target. This leaves room to prepare the next batch from the same key
-range. Use smaller batches if a wide input reaches the JSON or task memory
-ceiling. A limited row collect keeps at most the requested number of candidates
+Workers reserve memory for the encoded object, decoded data, query state and
+any mutation output. The writer splits rows to fit the decoded shard budget
+and the configured Parquet byte target. Use smaller batches if a wide input
+reaches the JSON or task memory ceiling. A limited row collect keeps at most the requested number of candidates
 per partition. The standalone reducer drops candidates outside the global limit
 as partitions finish. With `select`, it retains the selected columns, the sort
 column and the primary key used to break ties. The reducer charges the retained
 candidates to its request memory budget. A selective filter can reduce
 matching rows. A small response can still hit a task or result memory ceiling.
 
-Partitioning does not multiply table, request, batch or result limits.
 Oversized results return HTTP 413 `limit_exceeded` without truncation.
 Direct OLAP connections can use the authenticated
 [row streams and shared snapshots](../../orm/python/docs/streaming.md).
 The gateway forwards operations and receipts. `collect()` has no cursor.
 Partition jobs can run on separate workers in a supervised deployment.
-The server has no S3 garbage collection, general transactions across calls,
-SQL, joins or indexes.
+Dropping a table retires its UUID. Once its readers release their snapshots,
+the server deletes the objects, historical versions and delete markers under
+that table's data prefix. Recreating the name allocates a fresh UUID. Durable
+request decisions are stored separately for replay. General transactions
+across calls, SQL, joins and user-defined indexes are outside this API.
 
 ## Focused checks and live acceptance
 
@@ -523,7 +470,7 @@ For focused local HTTP, health and admission checks, run from the repository roo
 cargo test --locked --manifest-path server/Cargo.toml --test api --test health --test executor
 ```
 
-Live acceptance requires a built binary, Python 3.11+, the installed local ORM,
+The historical standalone acceptance runners below require a built binary, Python 3.11+, the installed local ORM,
 AWS CLI, and OpenSSL for the HTTPS lifecycle scenario. Install the ORM as shown
 in its guide. The sole actual acceptance target is `meshdb-testing` in
 `us-east-1`. The guarded runners explicitly load the repository `.env`, require
@@ -571,6 +518,18 @@ Historical implementation details are recorded in the notes for
 [operations HTTP](../notes/R09.md), [health](../notes/R09b.md),
 [S3/catalogs](../notes/R02.md) and [publication](../notes/R04.md).
 
+## Sharded OLAP demo
+
+For the format 7 demo, run the following from the repository root on Linux or
+WSL with Python 3.11+ and the repository Rust toolchain. This builds the OLAP
+server and starts fresh local worker processes and object storage. The checks
+cover independent table commits, cold replay, a million-row scan on two workers,
+worker replacement, nullable schema changes and cleanup after DROP.
+
+```sh
+PYTHONPATH="$PWD/orm/python/src" python3 scripts/testing/run_check.py --strict olap-sharded-process
+```
+
 ## Cluster process acceptance
 
 A local process acceptance runner starts a real HTTP object store, a supervised
@@ -611,7 +570,7 @@ distributed idle proof.
 
 ## Existing storage and cluster compatibility
 
-OLAP 0.3.0 accepts fenced catalog format 6. Reuse an existing prefix only with
+The sharded OLAP engine accepts namespace format 7. Reuse an existing prefix only with
 a compatible catalog and the original deployment identity. Preserve the
 configuration, auth file, cluster name and worker template settings for a
 supervised deployment. Reopen native data with native `nabedra-db serve`.

@@ -56,6 +56,7 @@ impl std::fmt::Debug for Fault {
 pub(crate) enum Op {
     Get,
     Put,
+    DeleteVersion,
 }
 
 /// Fire `fault` on the `skip`+1-th operation of kind `op` whose key contains `key`.
@@ -78,6 +79,14 @@ impl Rule {
     pub fn get(key: &str, fault: Fault) -> Self {
         Self {
             op: Op::Get,
+            key: key.into(),
+            skip: 0,
+            fault,
+        }
+    }
+    pub fn delete_version(key: &str, fault: Fault) -> Self {
+        Self {
+            op: Op::DeleteVersion,
             key: key.into(),
             skip: 0,
             fault,
@@ -175,7 +184,7 @@ impl State {
         let fault =
             random.faults[(random.rng.next_u64() % random.faults.len() as u64) as usize].clone();
         // A random hold would block forever without a test to release it.
-        if matches!(fault, Fault::Hold(_)) || (op == Op::Get && !matches!(fault, Fault::Status(_)))
+        if matches!(fault, Fault::Hold(_)) || (op != Op::Put && !matches!(fault, Fault::Status(_)))
         {
             return None;
         }
@@ -355,6 +364,77 @@ impl ObjectStore for SimObjectStore {
                     .forget();
                 self.0.lock().unwrap().apply(key, bytes, &cond, deletes)
             }
+        }
+    }
+
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<super::KeyPage, StorageError> {
+        super::listing::validate_limit(limit)?;
+        let mut state = self.0.lock().unwrap();
+        state.tick();
+        let mut keys: Vec<_> = state
+            .objects
+            .keys()
+            .filter(|key| key.starts_with(prefix) && after.is_none_or(|after| key.as_str() > after))
+            .take(limit + 1)
+            .cloned()
+            .collect();
+        let more = keys.len() > limit;
+        keys.truncate(limit);
+        Ok(super::KeyPage { keys, more })
+    }
+
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        cursor: Option<&super::VersionCursor>,
+        limit: usize,
+    ) -> Result<super::VersionPage, StorageError> {
+        super::listing::validate_limit(limit)?;
+        let mut state = self.0.lock().unwrap();
+        state.tick();
+        let mut versions: Vec<_> = state
+            .objects
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with(prefix) && cursor.is_none_or(|cursor| *key > &cursor.key)
+            })
+            .take(limit + 1)
+            .map(|(key, (_, version_id))| super::ObjectVersion {
+                key: key.clone(),
+                version_id: version_id.clone(),
+            })
+            .collect();
+        let more = versions.len() > limit;
+        versions.truncate(limit);
+        let next = if more {
+            versions.last().map(|last| super::VersionCursor {
+                key: last.key.clone(),
+                version_id: Some(last.version_id.clone()),
+            })
+        } else {
+            None
+        };
+        Ok(super::VersionPage { versions, next })
+    }
+
+    async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .take_fault(Op::DeleteVersion, key)
+            .is_some()
+        {
+            return Err(StorageError::Unavailable);
+        }
+        match self.delete(key, Some(version_id)) {
+            Ok(()) | Err(StorageError::NotFound | StorageError::Conflict) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }

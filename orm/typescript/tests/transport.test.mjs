@@ -14,6 +14,7 @@ import {
   AuthenticationError, ConflictError, LimitExceededError, NotFoundError, ProtocolError,
   TransportError, UnknownOutcomeError, ValidationError,
 } from "../dist/errors.js"
+import { RequestReceipt } from "../dist/client.js"
 import { Transport, encodeJson, exchangeMayHaveSent, floatToken, parseJson } from "../dist/transport.js"
 
 async function loopback(t, server, protocol = "http") {
@@ -88,6 +89,10 @@ test("receipt identity and uncertain writes survive client and HTTP boundaries",
       records.set(requestId, raw)
       return reply(response, 202, { request_id: requestId, run_id: runId, state: "queued" })
     }
+    if (fault === "receipt-busy") {
+      fault = null
+      return outcomeError(503, "storage_unavailable", "busy")
+    }
     if (fault === "expire") return outcomeError(404, "not_found", "receipt expired")
     if (authorization !== "Bearer token") return outcomeError(401, "unauthorized", "scope mismatch")
     const state = fault === "bad-state" ? "running" : "succeeded"
@@ -117,6 +122,12 @@ test("receipt identity and uncertain writes survive client and HTTP boundaries",
   const terminal = await new Transport(endpoint, "token").receipt(accepted.runId, accepted.requestId)
   assert.equal(terminal.requestId, requestId)
   assert.deepEqual(terminal.result, ["ok"])
+  fault = "receipt-busy"
+  const beforeWait = seen.length
+  const receipt = new RequestReceipt(requestId, runId, "queued", null, null, transport)
+  assert.deepEqual((await receipt.wait({ timeout: 2, pollInterval: 0.001 })).result, ["ok"])
+  assert.deepEqual(seen.slice(beforeWait).map(entry => entry.route),
+    Array(2).fill(`/mount/v1/requests/${runId}/${requestId}`))
   assert.equal((await transport.submit("table.list", {}, requestId)).runId, runId)
   await assert.rejects(transport.submit("table.describe", { name: "different" }, requestId), ConflictError)
   await assert.rejects(new Transport(endpoint, "different").receipt(runId, requestId), AuthenticationError)

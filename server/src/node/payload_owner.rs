@@ -119,6 +119,7 @@ pub(crate) enum Command {
     CommitEof,
     CommitAggregateEof,
     TakeRows,
+    TakeChargedRows,
     TakeAggregate,
     ClearReceived,
     ClearStaged,
@@ -131,7 +132,7 @@ pub(crate) enum Command {
     ReadAggregate,
 }
 pub(crate) enum Reply {
-    Parts(Option<Vec<crate::storage::PartitionFile>>),
+    Parts(Option<Vec<crate::storage::IndexedShard>>),
     Ready,
     Sending(Vec<u8>, super::payload_stream::ReceiveKind),
     Bytes(Vec<u8>),
@@ -139,6 +140,7 @@ pub(crate) enum Reply {
     RequestAccepted(Box<JobEnvelope>),
     Accepted(Box<ResultEnvelope>),
     Rows(Vec<Row>),
+    ChargedRows(Vec<Row>, MemoryCharge),
     Aggregate(Groups, MemoryCharge),
 }
 enum Initial {
@@ -1522,6 +1524,7 @@ pub(super) async fn run_command(
 async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
     let work = match work {
         Work::Command(Command::CloseAggregate) => return close_aggregate(pool, slot).await,
+        Work::Command(Command::CloseRows) => return close_rows(pool, slot).await,
         Work::Command(Command::ExecuteCaptured(storage)) => {
             let job = {
                 let disk = slot.disk.lock().map_err(|_| OwnerError::Invalid)?;
@@ -1534,7 +1537,10 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
             };
             let (input, charge) = crate::engine::prepare_captured(&storage, pool, &job)
                 .await
-                .map_err(|error| prepare_refusal(error.code))?;
+                .map_err(|error| {
+                    job.count_failure("worker_prepare_input", error.code);
+                    prepare_refusal(error.code)
+                })?;
             let request = job.scheduler_request_id();
             let cell = slot.clone();
             let budget = charge.bytes();
@@ -1564,6 +1570,7 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
                         )
                         .map_err(|_| OwnerError::Invalid)?
                     }
+                    Processor::AcceptedPrepared(prepared) => prepared.memory_bytes(),
                     _ => 4096,
                 }
             };
@@ -1585,7 +1592,18 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
     let budget = match &work {
         Work::Initialize(Initial::Stream, _) | Work::Discard => 0,
         Work::Command(Command::AppendAggregate(bytes)) => bytes.len() as u64,
-        Work::Command(Command::ReadAggregate) => MAX_DATA_BYTES as u64,
+        Work::Command(Command::ReadNext | Command::ReadAggregate) => MAX_DATA_BYTES as u64,
+        Work::Command(Command::NextPart) => {
+            let disk = slot.disk.lock().map_err(|_| OwnerError::Invalid)?;
+            let Processor::Sending(sending) =
+                &disk.as_ref().ok_or(OwnerError::Invalid)?.processor
+            else {
+                return Err(OwnerError::Invalid);
+            };
+            let part = sending.parts.as_slice().first().ok_or(OwnerError::Invalid)?;
+            // JSON can escape each byte of a range key into six bytes.
+            2 * crate::engine::staged_part_memory(&part.metadata().range)
+        }
         Work::Command(Command::BeginCheckedResult { result, .. }) => {
             if let JobResult::Aggregate { memory_bytes, .. } = result.result {
                 if aggregate::decode_budget(memory_bytes).is_none_or(|bytes| bytes > limit) {
@@ -1600,7 +1618,18 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
             job,
             request: false,
         }) if job.task.aggregate_query().is_some() => 2 * crate::protocol::MAX_BODY_BYTES as u64,
-        Work::Command(Command::CommitAggregateEof | Command::TakeAggregate) => 0,
+        Work::Command(Command::StartSend {
+            job,
+            request: false,
+        }) if matches!(job.task, super::job::Task::Prepare { .. }) => {
+            crate::engine::prepared_control_memory(job).map_err(|_| OwnerError::LimitExceeded)?
+        }
+        Work::Command(
+            Command::CommitAggregateEof
+            | Command::TakeAggregate
+            | Command::TakeRows
+            | Command::TakeChargedRows,
+        ) => 0,
         _ => limit,
     };
     let submit = pool.submit_request(
@@ -1623,6 +1652,74 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
     .await
     .map_err(|_| OwnerError::FailedDrain)?;
     job.receive().await.map_err(|_| OwnerError::FailedDrain)?
+}
+
+async fn close_rows(pool: &WorkerPool, slot: &Arc<Slot>) -> Result<Reply> {
+    let (budget, table) = {
+        let disk = slot.disk.lock().map_err(|_| OwnerError::Invalid)?;
+        let Processor::Rows { job, result, .. } =
+            &disk.as_ref().ok_or(OwnerError::Invalid)?.processor
+        else {
+            return Err(OwnerError::Invalid);
+        };
+        let (count, source) = match result.result {
+            JobResult::Get {
+                found,
+                source_payload_bytes,
+                ..
+            } => (usize::from(found), source_payload_bytes),
+            JobResult::Collect {
+                matched_rows,
+                source_payload_bytes,
+                ..
+            } => (matched_rows as usize, source_payload_bytes),
+            _ => return Err(OwnerError::Invalid),
+        };
+        let bytes = super::job::row_payload_bound(job, count, source);
+        let table = job.retained_rows_table();
+        let budget = crate::snapshot::memory_shape(&table, count, bytes, 0)
+            .map_err(|_| OwnerError::LimitExceeded)?
+            .saturating_add(64 * 1024);
+        (budget, table.into_owned())
+    };
+    let limit = pool.resources().task_memory_limit_bytes;
+    if budget > limit {
+        return Err(OwnerError::LimitExceeded);
+    }
+    let charge = pool
+        .scheduler()
+        .charge_memory(0, budget)
+        .map_err(|_| OwnerError::LimitExceeded)?;
+    let cell = slot.clone();
+    let (reply, mut charge) = pool
+        .submit_buffered(
+            pool.request_id(),
+            1,
+            vec![charge],
+            budget,
+            move |_, runtime| Ok(execute(&cell, Work::Command(Command::CloseRows), runtime)),
+        )
+        .await
+        .map_err(|_| OwnerError::LimitExceeded)?
+        .receive()
+        .await
+        .map_err(|_| OwnerError::Invalid)?;
+    let reply = reply?;
+    let retained = {
+        let disk = slot.disk.lock().map_err(|_| OwnerError::Invalid)?;
+        let Processor::Pending(rows, _) = &disk.as_ref().ok_or(OwnerError::Invalid)?.processor
+        else {
+            return Err(OwnerError::Invalid);
+        };
+        let payload = rows.iter().map(crate::snapshot::row_payload).sum::<usize>();
+        crate::snapshot::memory_shape(&table, rows.len(), payload, 0)
+            .map_err(|_| OwnerError::LimitExceeded)?
+    };
+    charge
+        .shrink_to(retained)
+        .map_err(|_| OwnerError::Invalid)?;
+    *slot.retained_memory.lock().unwrap() = Some(charge);
+    Ok(reply)
 }
 
 async fn close_aggregate(pool: &WorkerPool, slot: &Arc<Slot>) -> Result<Reply> {
@@ -1694,9 +1791,12 @@ async fn upload_staged(
                 .checked_add(u32::try_from(i).map_err(|_| OwnerError::Invalid)?)
                 .ok_or(OwnerError::Invalid)?;
             let key = crate::storage::ObjectKey::partition(table, commit, n);
+            // The closed spool is read once. Retain the reservation across
+            // upload and its confirmation read, alongside other staged files.
+            let budget = 3 * part.metadata().byte_size;
             let charge = pool
                 .scheduler()
-                .reserve_memory(request, 0, pool.resources().task_memory_limit_bytes)
+                .reserve_memory(request, 0, budget)
                 .await
                 .map_err(|_| OwnerError::Refused)?;
             let ((meta, bytes), _charge) = pool
@@ -1704,7 +1804,7 @@ async fn upload_staged(
                     request,
                     1,
                     vec![charge],
-                    pool.resources().task_memory_limit_bytes,
+                    budget,
                     move |_, _| {
                         let (meta, mut reader) = part.into_reader().map_err(|_| {
                             crate::protocol::ProtocolError::new(
@@ -1914,18 +2014,9 @@ fn execute(slot: &Slot, work: Work, runtime: &WorkerRuntime) -> Result<Reply> {
                                                     .map_err(|_| OwnerError::Invalid)?,
                                             )
                                             .ok_or(OwnerError::Invalid)?;
-                                        let m = part.metadata();
-                                        Ok(crate::storage::PartitionFile {
-                                            object: crate::storage::ObjectKey::partition(
-                                                table, commit, n,
-                                            )
-                                            .as_str()
-                                            .into(),
-                                            range: m.range.clone(),
-                                            row_count: m.row_count,
-                                            byte_size: m.byte_size,
-                                            payload_bytes: m.payload_bytes,
-                                        })
+                                        part.metadata()
+                                            .indexed_shard(table, commit, n)
+                                            .map_err(|_| OwnerError::Invalid)
                                     })
                                     .collect::<Result<Vec<_>>>()
                             })
@@ -2241,13 +2332,23 @@ fn execute(slot: &Slot, work: Work, runtime: &WorkerRuntime) -> Result<Reply> {
                         d.uploads.clear();
                         Ok(Reply::Ready)
                     }
-                    Command::TakeRows => {
+                    Command::TakeRows | Command::TakeChargedRows => {
                         let Processor::Accepted(rows, _) =
                             std::mem::replace(&mut d.processor, Processor::Empty)
                         else {
                             return Err(OwnerError::Invalid);
                         };
-                        Ok(Reply::Rows(rows))
+                        if matches!(c, Command::TakeChargedRows) {
+                            let charge = slot
+                                .retained_memory
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .ok_or(OwnerError::Invalid)?;
+                            Ok(Reply::ChargedRows(rows, charge))
+                        } else {
+                            Ok(Reply::Rows(rows))
+                        }
                     }
                     Command::TakeAggregate => {
                         let Processor::AcceptedAggregate(groups) =
@@ -2533,6 +2634,7 @@ impl PayloadOwners {
                                 )
                                 .map_err(|_| OwnerError::Invalid)?
                             }
+                            Processor::AcceptedPrepared(prepared) => prepared.memory_bytes(),
                             _ => 4096,
                         }
                     };

@@ -276,7 +276,8 @@ class Cluster:
         self.env = {'PATH': os.defpath, 'NABEDRA_STORE_TOKEN': 'scheduler-store-token'}
         self.database = self.root / 'objects.sqlite'
         store = subprocess.Popen([sys.executable, str(Path(__file__).with_name('local_store.py')),
-                                  '--database', str(self.database), '--port', '0'], env=self.env,
+                                  '--database', str(self.database), '--port', '0',
+                                  '--namespace', 'scheduler/'], env=self.env,
                                  stdout=subprocess.PIPE, stderr=self.diagnostics)
         self.children.append(store)
         address = announcement(store)

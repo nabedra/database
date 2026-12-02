@@ -114,4 +114,4 @@ for epoch in range(num_epochs):
 
 The barrier keeps the shared snapshot open until every rank has closed its stream. Shards cover disjoint physical row ranges. Filters can leave ranks with different numbers of batches, even with `drop_last=True`. Run this loop with equal step counts across ranks or an explicit uneven-input policy supported by your model's collectives. Omit `Query.limit()` for a multi-shard scan. For reproducible shuffle, prepare a shuffled dataset version upstream.
 
-Streaming avoids the single-response row cap of `collect()`. OLAP still limits each table to 100,000 rows and 64 MiB of decoded payload, and its catalog to 1 MiB.
+Streaming avoids the single-response row cap of `collect()`. A stream traverses a pinned table snapshot across shards, each with a 64 MiB decoded memory budget.

@@ -598,20 +598,14 @@ pub(super) fn stream_reply(
     root: &Control,
     headers: &HeaderMap,
     nonce: Uuid,
-    marker: u8,
+    prefix: Bytes,
     bytes: Bytes,
 ) -> Result<Response<Body>> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    digest.update([marker]);
+    digest.update(&prefix);
     digest.update(&bytes);
-    let len = bytes.len().checked_add(1).ok_or_else(invalid)?;
-    let prefix = match marker {
-        0 => Bytes::from_static(&[0]),
-        1 => Bytes::from_static(&[1]),
-        2 => Bytes::from_static(&[2]),
-        _ => return Err(invalid()),
-    };
+    let len = bytes.len().checked_add(prefix.len()).ok_or_else(invalid)?;
     let body = http_body_util::StreamBody::new(futures_util::stream::iter([
         Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(prefix)),
         Ok(hyper::body::Frame::data(bytes)),

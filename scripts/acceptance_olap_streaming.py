@@ -270,7 +270,8 @@ class StreamCluster(Cluster):
         return super().start_worker(node, threads, api_urls=api_urls)
 
     def worker_resources(self, threads):
-        return {'max_threads': threads, 'memory_limit_bytes': 1 << 30,
+        # Queue, receipts, control reserve and one task require 1,152 MiB.
+        return {'max_threads': threads, 'memory_limit_bytes': 1152 << 20,
                 'task_memory_limit_bytes': 256 << 20, 'control_memory_reserve_bytes': 128 << 20}
 
     @contextmanager

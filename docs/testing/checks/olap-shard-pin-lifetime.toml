@@ -1,0 +1,12 @@
+id = "olap-shard-pin-lifetime"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G04", "OLAP-G05", "OLAP-G06", "OLAP-STR-G01", "OLAP-STR-G02", "OLAP-STR-G04"]
+scenarios = ["T05", "T06", "U01", "ST01", "ST04", "ST05"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/shard-pin-lifetime",
+           "ShardPinLifetime", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"

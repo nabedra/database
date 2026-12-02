@@ -3,6 +3,8 @@
 
 PUT requires Content-Length. Bodyless GET accepts an absent length or zero.
 Keys use two or more slash-separated, nonempty ASCII unreserved components.
+With --namespace, the bearer is scoped to that prefix and can use
+POST /v1/maintenance. SQLite retains one version per key.
 Run on trusted local networks only: bearer authentication does not provide TLS.
 
 With --test-faults only, the store honours the request header
@@ -29,11 +31,16 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 
 MAX_BODY = 80 * 1024 * 1024
 MAX_KEY = 4096
+MAX_MAINTENANCE_BODY = 64 * 1024
+MAX_LIST_PAGE = 1000
 WORKERS = 4
-QUEUE_SIZE = 8
+# Shard reads arrive in windows of 16 alongside control and receipt traffic.
+# Pending sockets have a deadline and only active workers read object bodies.
+QUEUE_SIZE = 64
 REQUEST_SECONDS = 15
 ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
 COMPONENT = re.compile(r'[A-Za-z0-9_.~-]+')
@@ -75,6 +82,86 @@ def tag(generation):
     return f'"g{generation}"'
 
 
+def valid_path(path):
+    return all(part not in ('.', '..') and COMPONENT.fullmatch(part)
+               for part in path.split('/'))
+
+
+def valid_version(value):
+    return (isinstance(value, str) and 0 < len(value.encode('utf-8')) <= 1024
+            and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value))
+
+
+def validate_scope(namespace, path, *, heads=False, prefix=False):
+    if not isinstance(path, str) or len(path) > MAX_KEY or not path.startswith(namespace):
+        raise ValueError('invalid maintenance path')
+    relative = path[len(namespace):]
+    if heads and relative == 'table-control/heads/':
+        return
+    category, table, suffix = relative.split('/', 2)
+    table_id = uuid.UUID(table)
+    if category != 'tables' or str(table_id) != table or table_id.int == 0:
+        raise ValueError('invalid table prefix')
+    if (prefix and suffix) or (suffix and not valid_path(suffix.removesuffix('/'))):
+        raise ValueError('invalid table path')
+
+
+def maintenance(connection, namespace, request):
+    if not isinstance(request, dict):
+        raise ValueError('invalid maintenance request')
+    operation = request.get('operation')
+    if not isinstance(operation, str):
+        raise ValueError('invalid maintenance operation')
+    if operation == 'delete_version' and request.keys() == {'operation', 'key', 'version_id'}:
+        key, version = request['key'], request['version_id']
+        validate_scope(namespace, key)
+        if not valid_version(version):
+            raise ValueError('invalid version')
+        # A stale ID is a no-op, even if a conditional PUT replaced this key.
+        connection.execute("DELETE FROM objects WHERE key=? AND ? = 'g' || generation",
+                           (key, version))
+        return None
+
+    cursor_field = {'list_keys': 'after', 'list_versions': 'cursor'}.get(operation)
+    if cursor_field is None or request.keys() != {'operation', 'prefix', cursor_field, 'limit'}:
+        raise ValueError('invalid maintenance operation')
+    prefix, limit = request['prefix'], request['limit']
+    if type(limit) is not int or not 1 <= limit <= MAX_LIST_PAGE:
+        raise ValueError('invalid page size')
+    validate_scope(namespace, prefix, heads=operation == 'list_keys', prefix=True)
+    after = request[cursor_field]
+    if operation == 'list_versions' and after is not None:
+        if not isinstance(after, dict) or after.keys() != {'key', 'version_id'}:
+            raise ValueError('invalid version cursor')
+        if after['version_id'] is not None and not valid_version(after['version_id']):
+            raise ValueError('invalid cursor version')
+        validate_scope(namespace, after['key'])
+        after = after['key']
+    if after is not None and (
+        not isinstance(after, str) or len(after) > MAX_KEY or not after.startswith(prefix)
+        or (operation == 'list_keys' and not valid_path(after))
+    ):
+        raise ValueError('invalid cursor key')
+    # Prefixes end in '/', so replacing it with '0' caps the indexed range.
+    # The version cursor is exclusive by key for this single-version store.
+    rows = connection.execute(
+        'SELECT key, generation FROM objects WHERE key >= ? AND key < ? AND key > ? '
+        'ORDER BY key LIMIT ?', (prefix, prefix[:-1] + '0', after or '', limit + 1),
+    ).fetchall()
+    more = len(rows) > limit
+    if operation == 'list_keys':
+        return {'keys': [key for key, _ in rows[:limit]], 'more': more}
+    versions = [{'key': key, 'version_id': f'g{generation}'} for key, generation in rows[:limit]]
+    return {'versions': versions, 'next': versions[-1] if more else None}
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate maintenance field')
+    return fields
+
+
 def close_socket(sock):
     try:
         sock.shutdown(socket.SHUT_RDWR)
@@ -87,10 +174,11 @@ class StoreServer(socketserver.TCPServer):
     allow_reuse_address = True
     request_queue_size = QUEUE_SIZE
 
-    def __init__(self, address, database, token, test_faults=False):
+    def __init__(self, address, database, token, test_faults=False, namespace=None):
         self.database = database
         self.test_faults = test_faults
         self.token = token.encode('ascii')
+        self.namespace = namespace
         self.stopping = threading.Event()
         self.pending = queue.Queue(maxsize=QUEUE_SIZE)
         self.workers = []
@@ -149,13 +237,15 @@ class Handler(BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         self.reply(code)
 
-    def reply(self, status, body=b'', etag=None):
+    def reply(self, status, body=b'', etag=None, content_type=None):
         self.close_connection = True
         self.send_response(status)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Connection', 'close')
         if etag is not None:
             self.send_header('ETag', etag)
+        if content_type is not None:
+            self.send_header('Content-Type', content_type)
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -164,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
         # Validation must precede any invitation to transmit the body.
         return True
 
-    def validate(self):
+    def validate(self, *, maintenance=False):
         parts = self.raw_requestline.rstrip(b'\r\n').split(b' ')
         if len(parts) != 3 or any(c < 33 or c > 126 for c in parts[1]):
             self.reply(400)
@@ -207,6 +297,14 @@ class Handler(BaseHTTPRequestHandler):
         if len(auth) != 1 or not hmac.compare_digest(auth[0].encode('utf-8'), expected):
             self.reply(401)
             return None
+        if maintenance:
+            if target != '/v1/maintenance' or self.server.namespace is None:
+                self.reply(404)
+            elif length > MAX_MAINTENANCE_BODY:
+                self.reply(413)
+            else:
+                return target, length
+            return None
         prefix = '/v1/objects/'
         if not target.startswith(prefix):
             self.reply(404)
@@ -215,10 +313,11 @@ class Handler(BaseHTTPRequestHandler):
         if len(key) > MAX_KEY:
             self.reply(414)
             return None
-        components = key.split('/')
-        if len(components) < 2 or any(part in ('.', '..') or COMPONENT.fullmatch(part) is None
-                                      for part in components):
+        if '/' not in key or not valid_path(key):
             self.reply(400)
+            return None
+        if self.server.namespace is not None and not key.startswith(self.server.namespace):
+            self.reply(403)
             return None
         return key, length
 
@@ -301,6 +400,37 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.reply(204, etag=tag(generation))
 
+    def do_POST(self):
+        validated = self.validate(maintenance=True)
+        if validated is None:
+            return
+        _, length = validated
+        if self.headers.get_all('Content-Type') != ['application/json']:
+            self.reply(400)
+            return
+        if self.headers.get_all('Expect'):
+            self.reply(417)
+            return
+        body = self.rfile.read(length)
+        if len(body) != length:
+            self.reply(400)
+            return
+        try:
+            request = json.loads(body, object_pairs_hook=unique_fields)
+            with closing(connect(self.server.database)) as connection:
+                response = maintenance(connection, self.server.namespace, request)
+        except (ValueError, RecursionError):
+            self.reply(400)
+            return
+        except sqlite3.Error:
+            self.reply(503)
+            return
+        if response is None:
+            self.reply(204)
+        else:
+            self.reply(200, json.dumps(response, separators=(',', ':')).encode(),
+                       content_type='application/json')
+
 
 def apply_put(database, key, body, create, match):
     """Apply one conditional PUT. Return the new generation, or None on a failed condition."""
@@ -342,9 +472,15 @@ def main():
     parser.add_argument('--database', required=True, help='SQLite file on local disk')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=9000)
+    parser.add_argument('--namespace', help='grant the token one object prefix and enable maintenance')
     parser.add_argument('--test-faults', action='store_true',
                         help='honour X-Nabedra-Test-Fault request headers (tests only)')
     args = parser.parse_args()
+    namespace = args.namespace
+    if namespace is not None:
+        namespace = namespace.removesuffix('/') + '/'
+        if len(namespace) > MAX_KEY or not valid_path(namespace[:-1]):
+            parser.error('invalid --namespace')
     token = os.environ.get('NABEDRA_STORE_TOKEN', '')
     if not token or any(ord(c) < 33 or ord(c) > 126 for c in token):
         print('NABEDRA_STORE_TOKEN must be a nonempty printable ASCII bearer token.', file=sys.stderr)
@@ -354,7 +490,7 @@ def main():
         return 2
     try:
         initialize(args.database)
-        with StoreServer((args.host, args.port), args.database, token, args.test_faults) as server:
+        with StoreServer((args.host, args.port), args.database, token, args.test_faults, namespace) as server:
             def stop(signum, frame):
                 server.stopping.set()
             signal.signal(signal.SIGTERM, stop)

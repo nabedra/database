@@ -21,7 +21,6 @@ QUERY_NAMES = {
     "filter_projection": "Filter + projection",
     "grouped_aggregates": "Grouped aggregates",
 }
-NABEDRA_MAX_ROWS = 100_000
 UNCOVERED = "not run"
 
 
@@ -172,17 +171,9 @@ def render_report(results, artifact_prefix=""):
         "Peak one-minute load is the largest sampled value during client setup, "
         "the window and drain. It can include benchmark CPU use and other host work.", "",
     ])
-    for section, predicate in (
-        ("Shared sizes", lambda size: size <= NABEDRA_MAX_ROWS),
-        ("Larger sizes", lambda size: size > NABEDRA_MAX_ROWS),
-    ):
-        matching_sizes = [size for size in sizes if predicate(size)]
-        if not matching_sizes:
-            continue
-        lines.extend(["", f"## {section}", ""])
-        if section == "Larger sizes":
-            lines.extend(["Nabedra supports at most 100,000 rows and 64 MiB per table.", ""])
-        for size in matching_sizes:
+    if sizes:
+        lines.extend(["", "## Results by dataset size", ""])
+        for size in sizes:
             matching_runs = [run for run in runs if run["rows"] == size]
             lines.extend([
                 f"### {size:,} rows", "",
@@ -238,7 +229,10 @@ def write_report(results, output_dir):
 def render_summary(results, artifact_prefix):
     """Create the first-pass evidence section for the benchmark methodology page."""
     runs = ordered_runs(results)
-    scale_runs = [run for run in runs if run["rows"] == NABEDRA_MAX_ROWS]
+    nabedra_sizes = [run["rows"] for run in runs
+                     if run["engine"] in ("nabedra", "nabedra-1gib") and run.get("status") == "ok"]
+    scale = max(nabedra_sizes or [run["rows"] for run in runs], default=0)
+    scale_runs = [run for run in runs if run["rows"] == scale]
     lines = [
         "## First-pass results", "",
         f"Nabedra revision `{results.get('nabedra_sha') or 'unrecorded'}`. "
@@ -283,10 +277,9 @@ def render_summary(results, artifact_prefix):
             return trial.get("status") or (UNCOVERED if run.get("status") == "ok" else status(run))
 
         lines.extend([
-            f"### {NABEDRA_MAX_ROWS:,}-row summary", "",
-            "The 100,000-row dataset is the largest size supported by Nabedra. "
+            f"### {scale:,}-row summary", "",
             "Cells show the warm median and p95 in milliseconds. The full tables include "
-            "first execution, smaller datasets and the 1 million and 10 million row scale tests.", "",
+            "first execution and results for each measured dataset size.", "",
             *table(
                 ("Path", *QUERY_NAMES.values()),
                 ((run_label(run), *(query_summary(run, name) for name in QUERY_NAMES))

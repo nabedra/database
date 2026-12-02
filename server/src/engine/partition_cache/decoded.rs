@@ -15,27 +15,16 @@ const COLUMN_OVERHEAD: usize = 512;
 
 pub(super) fn minimum_bytes(table: &TableDescriptor, file: &PartitionFile) -> Option<usize> {
     let rows = usize::try_from(file.row_count).ok()?;
-    let payload = usize::try_from(file.payload_bytes).ok()?;
-    // Subtract logical row/name accounting and replace the byte-per-bool wire
-    // accounting with packed bits. UTF-8 needs at least one offset per value.
-    let mut logical_row = 8usize;
-    let mut compact_row = 0usize;
-    let mut bool_columns = 0usize;
-    for (name, ty) in &table.schema {
-        logical_row = logical_row.checked_add(8)?.checked_add(name.len())?;
-        match ty {
-            ColumnType::Utf8 => compact_row = compact_row.checked_add(size_of::<i32>())?,
-            ColumnType::Bool => {
-                logical_row = logical_row.checked_add(1)?;
-                bool_columns += 1;
-            }
-            ColumnType::Int64 | ColumnType::Float64 => {}
-        }
-    }
-    payload
-        .checked_sub(rows.checked_mul(logical_row)?)?
-        .checked_add(rows.checked_mul(compact_row)?)?
-        .checked_add(rows.div_ceil(8).checked_mul(bool_columns)?)
+    // Physical payload comes from the write schema. A dropped column may
+    // account for most of it, so derive the minimum from the live arrays.
+    table.schema.values().try_fold(0usize, |bytes, ty| {
+        let data = match ty {
+            ColumnType::Utf8 => rows.checked_mul(size_of::<i32>())?,
+            ColumnType::Bool => rows.div_ceil(8),
+            ColumnType::Int64 | ColumnType::Float64 => rows.checked_mul(8)?,
+        };
+        bytes.checked_add(data)
+    })
 }
 
 /// Copy the caller's validated Parquet batches. Allocating fresh, unsliced
@@ -83,7 +72,7 @@ impl PartitionBuilder {
                         ColumnType::Float64 => DataType::Float64,
                         ColumnType::Bool => DataType::Boolean,
                     };
-                    Field::new(name, ty, false)
+                    Field::new(name, ty, table.nullable_columns.contains(name))
                 })
                 .collect::<Vec<_>>(),
         );
@@ -121,7 +110,9 @@ impl PartitionBuilder {
         let bound = batch.columns().iter().zip(self.schema.fields()).try_fold(
             0usize,
             |bytes, (array, field)| {
-                if array.null_count() != 0 || array.data_type() != field.data_type() {
+                if (array.null_count() != 0 && !field.is_nullable())
+                    || array.data_type() != field.data_type()
+                {
                     return None;
                 }
                 bytes.checked_add(copy_bound(array.as_ref())?)
@@ -164,9 +155,9 @@ impl PartitionBuilder {
             .try_fold(column_slots, |bytes, array| {
                 bytes
                     .checked_add(array.get_array_memory_size())?
-                    // Array Arc and value/offset buffer owners. No validity buffer
-                    // is allocated for this codec's non-nullable primitive types.
-                    .checked_add(3 * 64)
+                    // Array Arc plus ownership overhead for value, offset,
+                    // and optional validity buffers.
+                    .checked_add(4 * 64)
             })?;
         let bytes = bytes.checked_add(kept)?;
         if bytes > self.limit {
@@ -198,7 +189,8 @@ fn copy_bound(array: &dyn Array) -> Option<usize> {
         }
         _ => return None,
     };
-    data.checked_add(COLUMN_OVERHEAD)
+    data.checked_add(rows.div_ceil(8))?
+        .checked_add(COLUMN_OVERHEAD)
 }
 
 fn copy_column(array: &dyn Array) -> Option<ArrayRef> {
@@ -206,17 +198,17 @@ fn copy_column(array: &dyn Array) -> Option<ArrayRef> {
     Some(match array.data_type() {
         DataType::Int64 => {
             let source = any.downcast_ref::<Int64Array>()?;
-            Arc::new(Int64Array::from(source.values().to_vec()))
+            Arc::new(source.iter().collect::<Int64Array>())
         }
         DataType::Float64 => {
             let source = any.downcast_ref::<Float64Array>()?;
-            Arc::new(Float64Array::from(source.values().to_vec()))
+            Arc::new(source.iter().collect::<Float64Array>())
         }
         DataType::Boolean => {
             let source = any.downcast_ref::<BooleanArray>()?;
             let mut builder = BooleanBuilder::with_capacity(source.len());
-            for i in 0..source.len() {
-                builder.append_value(source.value(i));
+            for value in source {
+                builder.append_option(value);
             }
             Arc::new(builder.finish())
         }
@@ -225,8 +217,8 @@ fn copy_column(array: &dyn Array) -> Option<ArrayRef> {
             let offsets = source.value_offsets();
             let bytes = usize::try_from(offsets.last()?.checked_sub(offsets[0])?).ok()?;
             let mut builder = StringBuilder::with_capacity(source.len(), bytes);
-            for i in 0..source.len() {
-                builder.append_value(source.value(i));
+            for value in source {
+                builder.append_option(value);
             }
             Arc::new(builder.finish())
         }

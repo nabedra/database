@@ -6,10 +6,13 @@ import {
 } from "./validation.js"
 
 type Comparison = "eq" | "ne" | "gt" | "ge" | "lt" | "le"
+type NullPredicate = "is_null" | "is_not_null"
 type Logical = "and" | "or"
 type Node =
   | { op: "column"; column: string }
   | { op: Comparison; column: string; value: Scalar }
+  | { op: "is_null"; column: string }
+  | { op: "is_not_null"; column: string }
   | { op: Logical; args: readonly Node[] }
   | { op: "not"; arg: Node }
 
@@ -46,6 +49,12 @@ function combine(op: Logical, expressions: readonly Expr[]): Expr {
   return fromNode({ op, args })
 }
 
+function nullPredicate(expression: Expr, op: NullPredicate): Expr {
+  const node = nodes.get(expression)
+  if (node?.op !== "column") throw new TypeError("Null predicates require a col() reference")
+  return fromNode({ op, column: node.column })
+}
+
 /** An immutable scalar comparison or logical predicate. Create one with col(). */
 export class Expr {
   constructor() {
@@ -58,6 +67,9 @@ export class Expr {
   ge(value: Scalar): Expr { return compare(this, "ge", value) }
   lt(value: Scalar): Expr { return compare(this, "lt", value) }
   le(value: Scalar): Expr { return compare(this, "le", value) }
+
+  isNull(): Expr { return nullPredicate(this, "is_null") }
+  isNotNull(): Expr { return nullPredicate(this, "is_not_null") }
 
   and(other: Expr): Expr { return combine("and", [this, other]) }
   or(other: Expr): Expr { return combine("or", [this, other]) }
@@ -91,6 +103,7 @@ function predicateToWire(node: Node, schema: Schema, depth: number): JsonObject 
     default: {
       const { op, column } = node
       if (!Object.hasOwn(schema, column)) throw new ValidationError(`Unknown column '${column}'`)
+      if (op === "is_null" || op === "is_not_null") return { op, column }
       const kind = schema[column]
       const value = validateValue(node.value, kind, column)
       if (kind === Boolean && op !== "eq" && op !== "ne") {

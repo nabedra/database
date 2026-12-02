@@ -1,9 +1,12 @@
 //! Point lookups and queries over fully validated partition batches.
 use crate::{
-    engine::partition_cache::{PartitionBorrow, PartitionBuilder},
+    engine::{
+        aggregate::{self, Groups},
+        partition_cache::{PartitionBorrow, PartitionBuilder},
+    },
     protocol::{
-        ColumnType, ComparisonOp, Key, LogicalPredicate, Predicate, ProtocolError, Query, Row,
-        Scalar, TableDescriptor,
+        ColumnType, ComparisonOp, Key, LogicalPredicate, NullPredicate, Predicate, ProtocolError,
+        Query, Row, Scalar, TableDescriptor,
     },
     snapshot,
     storage::{KeyRange, PartitionFile},
@@ -12,7 +15,12 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
 };
 use bytes::Bytes;
-use std::{borrow::Borrow, cmp::Ordering, sync::Arc};
+use std::{
+    borrow::Borrow,
+    cmp::Ordering,
+    collections::{BTreeSet, BinaryHeap},
+    sync::Arc,
+};
 
 /// Visit every batch of a bounded download whose length has been checked.
 /// On validation failure, callers use the row decoder to preserve error
@@ -43,9 +51,7 @@ fn scan(
         }
         source_rows += rows;
         // Check all columns, even if the operation has found everything it needs.
-        if source_rows > expected_rows
-            || batch.columns().iter().any(|array| array.null_count() != 0)
-        {
+        if source_rows > expected_rows {
             return None;
         }
         let keys = batch.column(key.index);
@@ -63,7 +69,8 @@ fn scan(
     (source_rows == expected_rows).then_some((source_rows, payload))
 }
 
-pub(in crate::engine) fn try_count(
+#[cfg(test)]
+fn try_count(
     table: &TableDescriptor,
     file: &PartitionFile,
     bytes: Bytes,
@@ -79,6 +86,129 @@ pub(in crate::engine) fn try_count(
         };
     })?;
     Some((source_rows, payload, matched_rows as u64))
+}
+
+fn predicate_columns<'a>(predicate: &'a Predicate, names: &mut BTreeSet<&'a str>) {
+    match predicate {
+        Predicate::Comparison(p) => {
+            names.insert(&p.column);
+        }
+        Predicate::Null(p) => {
+            names.insert(p.column());
+        }
+        Predicate::Logical(LogicalPredicate::And { args } | LogicalPredicate::Or { args }) => {
+            for arg in args {
+                predicate_columns(arg, names);
+            }
+        }
+        Predicate::Logical(LogicalPredicate::Not { arg }) => predicate_columns(arg, names),
+    }
+}
+
+pub(in crate::engine) fn count_projected(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    bytes: Bytes,
+    query: &Query,
+) -> Result<(usize, usize, u64), ProtocolError> {
+    let mut names = BTreeSet::new();
+    if let Some(filter) = &query.filter {
+        predicate_columns(filter, &mut names);
+    }
+    let columns = table
+        .schema
+        .keys()
+        .enumerate()
+        .filter_map(|(index, name)| names.contains(name.as_str()).then_some(index));
+    let mut count = 0u64;
+    let (source, payload) =
+        snapshot::scan_partition_batches(table, bytes, file, columns, |batch| {
+            count += matching_indices(query, batch).count() as u64;
+            Ok(())
+        })?;
+    Ok((source, payload, count))
+}
+
+pub(in crate::engine) fn collect_projected(
+    table: &TableDescriptor,
+    file: &PartitionFile,
+    bytes: Bytes,
+    query: &Query,
+    output_limit: u64,
+) -> Result<(usize, usize, Vec<Row>), ProtocolError> {
+    let retained = super::retained_collect_table(table, query);
+    let mut names: BTreeSet<&str> = retained.schema.keys().map(String::as_str).collect();
+    if let Some(filter) = &query.filter {
+        predicate_columns(filter, &mut names);
+    }
+    let mut kept = Vec::new();
+    let mut columns = Vec::new();
+    for (index, entry) in table
+        .schema
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| names.contains(name.as_str()))
+    {
+        if retained.schema.contains_key(entry.0) {
+            kept.push((columns.len(), entry));
+        }
+        columns.push(index);
+    }
+    let limit = super::collect_candidate_limit(query);
+    let key_ascending = query
+        .order_by
+        .as_ref()
+        .is_none_or(|order| order.column == table.key && !order.desc);
+    let mut candidates: BinaryHeap<(super::OrderedRow<'_>, usize)> = BinaryHeap::new();
+    let mut payload_bytes = 0usize;
+    let (source, payload) =
+        snapshot::scan_partition_batches(table, bytes, file, columns, |batch| {
+            let take = if key_ascending || limit == 0 {
+                limit - candidates.len()
+            } else {
+                batch.num_rows()
+            };
+            for index in matching_indices(query, batch).take(take) {
+                let candidate = BatchRow { batch, index };
+                let payload = candidate.payload(kept.iter().copied());
+                crate::scheduling::with_task_limit(output_limit, || {
+                    snapshot::check_memory_shape(
+                        &retained,
+                        candidates.len() + 1,
+                        payload_bytes + payload,
+                        0,
+                    )
+                })?;
+                let row = super::OrderedRow {
+                    row: candidate.materialize(kept.iter().copied())?,
+                    table,
+                    query,
+                };
+                if candidates.len() < limit {
+                    candidates.push((row, payload));
+                    payload_bytes += payload;
+                } else if let Some(mut worst) = candidates.peek_mut()
+                    && row < worst.0
+                {
+                    payload_bytes = payload_bytes + payload - worst.1;
+                    *worst = (row, payload);
+                }
+            }
+            Ok(())
+        })?;
+    let candidates = candidates
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(row, _)| row.row)
+        .collect();
+    Ok((source, payload, candidates))
+}
+
+fn matching_indices<'a>(
+    query: &'a Query,
+    batch: &'a RecordBatch,
+) -> impl Iterator<Item = usize> + 'a {
+    (0..batch.num_rows()).filter(|&i| query.filter.as_ref().is_none_or(|p| matches(p, batch, i)))
 }
 
 pub(in crate::engine) fn try_get(
@@ -137,12 +267,14 @@ pub(in crate::engine) fn try_collect(
     bytes: Bytes,
     query: &Query,
     builder: &mut Option<PartitionBuilder>,
+    output_limit: u64,
 ) -> Option<(usize, usize, Vec<Row>)> {
     let mut collector = Collector::new(table, query);
     let (source_rows, payload) = scan(table, file, bytes, builder, |batch| {
         collector.visit(|| Arc::new(batch));
     })?;
-    Some((source_rows, payload, collector.finish(table).ok()?))
+    let rows = crate::scheduling::with_task_limit(output_limit, || collector.finish(table)).ok()?;
+    Some((source_rows, payload, rows))
 }
 
 pub(in crate::engine) fn cached_collect(
@@ -157,24 +289,68 @@ pub(in crate::engine) fn cached_collect(
     collector.finish(table)
 }
 
-pub(in crate::engine) fn try_load(
+pub(in crate::engine) fn fold_partition(
     table: &TableDescriptor,
     file: &PartitionFile,
     bytes: Bytes,
+    query: &Query,
+    memory_limit: u64,
     builder: &mut Option<PartitionBuilder>,
-) -> Option<(usize, Vec<Row>)> {
-    let mut rows = Some(Vec::new());
-    let (_, payload) = scan(table, file, bytes, builder, |batch| {
-        if let Some(loaded) = &mut rows
-            && append_rows(table, &batch, loaded).is_none()
-        {
-            rows = None;
+) -> Result<(usize, usize, Groups), ProtocolError> {
+    if builder.is_some() {
+        let mut groups = Groups::default();
+        let mut group_result = Ok(());
+        if let Some((source, payload)) = scan(table, file, bytes.clone(), builder, |batch| {
+            if group_result.is_ok() {
+                group_result = aggregate::fold_arrow_into(
+                    &mut groups,
+                    table,
+                    query,
+                    matching_indices(query, &batch).map(|row| (&batch, row)),
+                    memory_limit,
+                );
+            }
+        }) {
+            group_result?;
+            return Ok((source, payload, groups));
         }
-    })?;
-    Some((payload, rows?))
+        *builder = None;
+    }
+    let mut names: BTreeSet<&str> = query
+        .group_by
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .chain(
+            query
+                .aggregates
+                .iter()
+                .flatten()
+                .filter_map(|spec| spec.column.as_deref()),
+        )
+        .collect();
+    if let Some(filter) = &query.filter {
+        predicate_columns(filter, &mut names);
+    }
+    let columns = table
+        .schema
+        .keys()
+        .enumerate()
+        .filter_map(|(index, name)| names.contains(name.as_str()).then_some(index));
+    let mut groups = Groups::default();
+    let (source, payload) =
+        snapshot::scan_partition_batches(table, bytes, file, columns, |batch| {
+            aggregate::fold_arrow_into(
+                &mut groups,
+                table,
+                query,
+                matching_indices(query, batch).map(|row| (batch, row)),
+                memory_limit,
+            )
+        })?;
+    Ok((source, payload, groups))
 }
 
-/// The aggregate fold cannot outlive this borrow of the resident entry.
 pub(in crate::engine) fn cached_matches<'a>(
     cached: &'a PartitionBorrow,
     query: &'a Query,
@@ -184,18 +360,6 @@ pub(in crate::engine) fn cached_matches<'a>(
             .filter(move |&i| query.filter.as_ref().is_none_or(|p| matches(p, batch, i)))
             .map(move |i| (batch, i))
     })
-}
-
-fn append_rows(table: &TableDescriptor, batch: &RecordBatch, rows: &mut Vec<Row>) -> Option<()> {
-    rows.try_reserve(batch.num_rows()).ok()?;
-    for index in 0..batch.num_rows() {
-        rows.push(
-            BatchRow { batch, index }
-                .materialize(table.schema.iter().enumerate())
-                .ok()?,
-        );
-    }
-    Some(())
 }
 
 struct Collector<'a, B> {
@@ -278,6 +442,12 @@ impl<'a, B: Borrow<RecordBatch> + Clone> Collector<'a, B> {
             .enumerate()
             .filter(|(_, (name, _))| retained.schema.contains_key(*name))
             .collect();
+        let payload = self
+            .candidates
+            .iter()
+            .map(|row| row.payload(columns.iter().copied()))
+            .sum();
+        snapshot::check_memory_shape(&retained, self.candidates.len(), payload, 0)?;
         self.candidates
             .iter()
             .map(|row| row.materialize(columns.iter().copied()))
@@ -296,13 +466,34 @@ fn row_order<B: Borrow<RecordBatch>>(
     }
 }
 
-struct BatchRow<B> {
-    batch: B,
-    index: usize,
+pub(in crate::engine) struct BatchRow<B> {
+    pub batch: B,
+    pub index: usize,
 }
 
 impl<B: Borrow<RecordBatch>> BatchRow<B> {
-    fn materialize<'a>(
+    pub(in crate::engine) fn payload<'a>(
+        &self,
+        columns: impl Iterator<Item = (usize, (&'a String, &'a ColumnType))>,
+    ) -> usize {
+        8 + columns
+            .map(|(i, (name, ty))| {
+                let column = self.batch.borrow().column(i);
+                let value = if column.is_null(self.index) {
+                    0
+                } else {
+                    match ty {
+                        ColumnType::Utf8 => array::<StringArray>(column).value(self.index).len(),
+                        ColumnType::Bool => 1,
+                        ColumnType::Int64 | ColumnType::Float64 => 8,
+                    }
+                };
+                8 + name.len() + value
+            })
+            .sum::<usize>()
+    }
+
+    pub(in crate::engine) fn materialize<'a>(
         &self,
         columns: impl Iterator<Item = (usize, (&'a String, &'a ColumnType))>,
     ) -> Result<Row, ProtocolError> {
@@ -335,6 +526,12 @@ impl Column {
     fn compare<B: Borrow<RecordBatch>>(self, a: &BatchRow<B>, b: &BatchRow<B>) -> Ordering {
         let lhs = a.batch.borrow().column(self.index);
         let rhs = b.batch.borrow().column(self.index);
+        match (lhs.is_null(a.index), rhs.is_null(b.index)) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
         match self.ty {
             ColumnType::Utf8 => array::<StringArray>(lhs)
                 .value(a.index)
@@ -420,14 +617,21 @@ fn ordered<T: Ord>(
 }
 
 fn matches(predicate: &Predicate, batch: &RecordBatch, i: usize) -> bool {
+    evaluate(predicate, batch, i) == Some(true)
+}
+
+fn evaluate(predicate: &Predicate, batch: &RecordBatch, i: usize) -> Option<bool> {
+    let column = |name: &str| {
+        batch
+            .column_by_name(name)
+            .expect("validated predicate column")
+    };
     match predicate {
         Predicate::Comparison(p) => {
-            let index = batch
-                .schema_ref()
-                .fields()
-                .binary_search_by(|field| field.name().cmp(&p.column))
-                .expect("validated query and sorted snapshot schema");
-            let column = batch.column(index);
+            let column = column(&p.column);
+            if column.is_null(i) {
+                return None;
+            }
             let order = match &p.value {
                 Scalar::Utf8(value) => array::<StringArray>(column).value(i).cmp(value.as_str()),
                 Scalar::Int64(value) => array::<Int64Array>(column).value(i).cmp(value),
@@ -436,24 +640,45 @@ fn matches(predicate: &Predicate, batch: &RecordBatch, i: usize) -> bool {
                     .partial_cmp(value)
                     .expect("finite floats"),
                 Scalar::Bool(value) => array::<BooleanArray>(column).value(i).cmp(value),
+                Scalar::Null => return None,
             };
-            match p.op {
+            Some(match p.op {
                 ComparisonOp::Eq => order.is_eq(),
                 ComparisonOp::Ne => !order.is_eq(),
                 ComparisonOp::Lt => order.is_lt(),
-                ComparisonOp::Le => order.is_le(),
+                ComparisonOp::Le => !order.is_gt(),
                 ComparisonOp::Gt => order.is_gt(),
-                ComparisonOp::Ge => order.is_ge(),
-            }
+                ComparisonOp::Ge => !order.is_lt(),
+            })
         }
-        Predicate::Logical(LogicalPredicate::And { args }) => {
-            args.iter().all(|arg| matches(arg, batch, i))
+        Predicate::Null(p) => {
+            let is_null = column(p.column()).is_null(i);
+            Some(match p {
+                NullPredicate::IsNull { .. } => is_null,
+                NullPredicate::IsNotNull { .. } => !is_null,
+            })
         }
-        Predicate::Logical(LogicalPredicate::Or { args }) => {
-            args.iter().any(|arg| matches(arg, batch, i))
-        }
-        Predicate::Logical(LogicalPredicate::Not { arg }) => !matches(arg, batch, i),
+        Predicate::Logical(LogicalPredicate::And { args }) => evaluate_logic(args, batch, i, false),
+        Predicate::Logical(LogicalPredicate::Or { args }) => evaluate_logic(args, batch, i, true),
+        Predicate::Logical(LogicalPredicate::Not { arg }) => evaluate(arg, batch, i).map(|v| !v),
     }
+}
+
+fn evaluate_logic(
+    args: &[Predicate],
+    batch: &RecordBatch,
+    i: usize,
+    decisive: bool,
+) -> Option<bool> {
+    let mut result = Some(!decisive);
+    for arg in args {
+        match evaluate(arg, batch, i) {
+            Some(value) if value == decisive => return Some(decisive),
+            None => result = None,
+            _ => {}
+        }
+    }
+    result
 }
 
 #[cfg(test)]

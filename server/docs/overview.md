@@ -196,16 +196,12 @@ A singleton may exceed a smaller target but never the hard cap. An impossible
 file fails the whole mutation. Empty tables have `files: []`. A new size applies
 to new or rewritten ranges; unchanged files are not automatically repacked.
 
-OLAP opens fenced catalog format 6. It supports both Legacy and Partitioned
-table layouts. Changing the data in a Legacy table rewrites it as Partitioned.
-Older catalog roots are refused. Dropping tables and rewriting partitions
-leave objects in S3. See [storage behavior and limits](reference.md#storage-behavior-and-limits).
+OLAP stores each table's Parquet shards under its UUID and publishes changes through a table-local head. A dropped generation's files are eligible for cleanup once its readers finish. See [storage behavior and limits](reference.md#storage-behavior-and-limits).
 
 An encoded JSON request or response can be at most 8 MiB, including its
 envelope. A result has to fit in the receipt envelope on both routes.
 Oversized results return HTTP 413 `limit_exceeded`. A batch can insert at most
-10,000 rows. A collect can return at most 10,000 rows or groups. A table can
-hold at most 100,000 rows and 64 MiB of decoded payload. Each touched partition
+10,000 rows. A collect can return at most 10,000 rows or groups. A table grows across Parquet shards. Each shard has a 64 MiB decoded memory budget. Each touched partition
 must fit a task's memory budget. A smaller projection and limit can reduce
 collect memory, and a selective filter reduces the number of matching rows.
 Direct OLAP connections support [row and snapshot streams](../../orm/python/docs/streaming.md).

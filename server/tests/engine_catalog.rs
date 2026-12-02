@@ -1,15 +1,17 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
-use nabedra_database_server::{engine::Engine, protocol, snapshot, storage};
+use nabedra_database_server::{engine::Engine, protocol, storage};
 use nabedra_database_server::{
     partition_size::PartitionSize,
     worker_pool::{WorkerPool, WorkerThreads},
 };
 use std::num::NonZeroUsize;
+#[path = "support/sharded.rs"]
+mod sharded;
 #[path = "support/storage.rs"]
 mod support;
 
 use protocol::{ColumnType, CreatePayload, ErrorCode, Outcome, TableFormat};
-use storage::{Namespace, ObjectKey, Storage};
+use storage::{Namespace, ObjectKey, Storage, SweepOutcome, TableHeadState, WriteCondition};
 use support::Fake;
 
 fn payload(name: &str) -> CreatePayload {
@@ -24,25 +26,24 @@ fn payload(name: &str) -> CreatePayload {
         .into(),
         key: "id".into(),
         format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
     }
 }
 
 async fn engine() -> (Engine<Fake>, WorkerThreads) {
     let storage = Storage::new(Fake::default(), Namespace::new("test/").unwrap());
-    storage.initialize_catalog().await.unwrap();
     let (pool, workers) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    (
-        Engine::new(storage, pool, PartitionSize::default()),
-        workers,
-    )
+    let engine = Engine::new(storage, pool, PartitionSize::default());
+    sharded::initialize(&engine).await;
+    (engine, workers)
 }
 
 #[tokio::test]
-async fn creation_publishes_only_catalog_with_empty_partition_manifest() {
+async fn creation_publishes_a_namespace_binding_and_an_empty_table_head() {
     let (engine, workers) = engine().await;
     let clone = engine.clone(); // Fake deliberately does not implement Clone.
     assert!(std::sync::Arc::ptr_eq(
@@ -50,24 +51,40 @@ async fn creation_publishes_only_catalog_with_empty_partition_manifest() {
         clone.coordinator()
     ));
     let table = clone.create(payload("mixed")).await.unwrap();
-    let loaded = engine.storage().load_catalog().await.unwrap();
-    let entry = &loaded.catalog.tables["mixed"];
-    assert_eq!(entry.descriptor("mixed"), table);
-    assert_eq!(entry.row_count, 0);
-    assert_ne!(table.id, loaded.catalog.commit_id);
+    let store = engine.storage();
+    let namespace = store.load_table_namespace().await.unwrap();
+    let head = store.load_table_head(table.id).await.unwrap();
+    assert_eq!(namespace.resolve("mixed"), Some(table.id));
+    assert_eq!(head.state(), TableHeadState::Live);
+    assert_eq!(head.fence(), namespace.fence());
+    assert_eq!(head.snapshot().descriptor, table);
+    assert_eq!(head.revision(), 1);
+    assert_ne!(head.decision_head(), Some(table.id));
+    assert_eq!(head.snapshot().index.row_count, 0);
+    assert_eq!(head.snapshot().index.shard_count, 0);
     assert_eq!(
-        entry.data,
-        storage::TableData::Partitioned { files: vec![] }
+        table.column_ids.keys().collect::<Vec<_>>(),
+        table.schema.keys().collect::<Vec<_>>()
     );
-    assert_eq!(loaded.catalog.format_version, 2);
-    assert_eq!(loaded.catalog.revision, 1);
+    assert_eq!(head.snapshot().last_column_id, 4);
+    assert!(sharded::shards(store, &table).await.is_empty());
     {
-        let state = engine.storage().backend().state.lock().unwrap();
-        assert_eq!(
-            state.put_keys,
-            vec!["test/catalog.json", "test/catalog.json"]
-        );
-        assert_eq!(state.objects.len(), 1);
+        let state = store.backend().state.lock().unwrap();
+        let namespace_key = format!("test/{}", ObjectKey::table_namespace().as_str());
+        let head_key = format!("test/{}", ObjectKey::table_head(table.id).as_str());
+        let namespace_puts: Vec<_> = state
+            .put_keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| (key == &namespace_key).then_some(i))
+            .collect();
+        let head_put = state
+            .put_keys
+            .iter()
+            .position(|key| key == &head_key)
+            .unwrap();
+        assert_eq!(namespace_puts.len(), 3); // Initialize, reserve, publish.
+        assert!(namespace_puts[1] < head_put && head_put < namespace_puts[2]);
         assert!(
             state
                 .objects
@@ -88,15 +105,44 @@ async fn fresh_sorted_reads_and_rejected_creates_preserve_catalog() {
     assert_eq!(engine.describe("alpha".into()).await.unwrap(), a);
     assert_eq!(
         engine.storage().backend().state.lock().unwrap().gets,
-        gets + 2
+        gets + 5
     );
-    let before = engine.storage().load_catalog().await.unwrap();
-    let puts = engine.storage().backend().state.lock().unwrap().puts;
-    let duplicate = engine.create(payload("zebra")).await.unwrap_err();
+    let store = engine.storage();
+    let namespace = store.load_table_namespace().await.unwrap();
+    let a_head = store.load_table_head(a.id).await.unwrap();
+    let z_head = store.load_table_head(z.id).await.unwrap();
+    let request_id = uuid::Uuid::new_v4();
+    let duplicate = serde_json::to_vec(&protocol::Request {
+        request_id,
+        operation: protocol::Operation::Create(payload("zebra")),
+    })
+    .unwrap();
+    let response = engine
+        .execute_table_request(&duplicate, namespace.fence(), None)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 409);
+    let error = serde_json::from_slice::<protocol::ErrorResponse>(&response.body)
+        .unwrap()
+        .error;
     assert_eq!(
-        (duplicate.code, duplicate.outcome),
+        (error.code, error.outcome),
         (ErrorCode::Conflict, Outcome::NotApplied)
     );
+    let decision = engine
+        .table_decision(request_id, Some(&duplicate))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision.response_body.as_bytes(), response.body);
+    let after = store.load_table_namespace().await.unwrap();
+    assert_eq!(
+        namespace.bindings().collect::<Vec<_>>(),
+        after.bindings().collect::<Vec<_>>()
+    );
+    assert_eq!(store.load_table_head(a.id).await.unwrap(), a_head);
+    assert_eq!(store.load_table_head(z.id).await.unwrap(), z_head);
+    let after_duplicate = store.backend().state.lock().unwrap().objects.clone();
     for invalid in [
         payload("bad-name"),
         CreatePayload {
@@ -121,69 +167,185 @@ async fn fresh_sorted_reads_and_rejected_creates_preserve_catalog() {
         engine.describe("absent".into()).await.unwrap_err().code,
         ErrorCode::NotFound
     );
-    assert_eq!(engine.storage().load_catalog().await.unwrap(), before);
-    assert_eq!(engine.storage().backend().state.lock().unwrap().puts, puts);
+    assert_eq!(
+        store.backend().state.lock().unwrap().objects,
+        after_duplicate
+    );
     workers.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn drop_retains_snapshot_and_stale_identity_while_read_failures_never_reset() {
+async fn drop_replays_by_uuid_and_reclaims_only_the_unpinned_retired_prefix() {
+    use protocol::{
+        Key, KeyPayload, Operation, Request, RowPayload, Scalar, SuccessResponse, TablePayload,
+    };
+    use storage::StorageError;
+    use uuid::Uuid;
+
     let (engine, workers) = engine().await;
+    let store = engine.storage();
+    let fence = store.load_table_namespace().await.unwrap().fence();
     let old = engine.create(payload("same")).await.unwrap();
     let row: protocol::Row = [
-        ("id".into(), protocol::Scalar::Int64(1)),
-        ("text".into(), protocol::Scalar::Utf8("one".into())),
-        ("number".into(), protocol::Scalar::Float64(1.0)),
-        ("flag".into(), protocol::Scalar::Bool(true)),
+        ("id".into(), Scalar::Int64(1)),
+        ("text".into(), Scalar::Utf8("one".into())),
+        ("number".into(), Scalar::Float64(1.0)),
+        ("flag".into(), Scalar::Bool(true)),
     ]
     .into();
-    engine
-        .execute(protocol::Operation::Insert(protocol::RowPayload {
-            table_id: old.id,
+    let insert = |table_id| {
+        Operation::Insert(RowPayload {
+            table_id,
             row: row.clone(),
-        }))
+        })
+    };
+    let wire = |operation| {
+        serde_json::to_vec(&Request {
+            request_id: Uuid::new_v4(),
+            operation,
+        })
+        .unwrap()
+    };
+    let old_insert = wire(insert(old.id));
+    let committed = engine
+        .execute_table_request(&old_insert, fence, None)
         .await
         .unwrap();
-    let before = engine.storage().load_catalog().await.unwrap();
-    let storage::TableData::Partitioned { files } = &before.catalog.tables["same"].data else {
-        panic!("insert must publish partitions")
+    assert_eq!(committed.status, 200);
+
+    let get = |table_id| KeyPayload {
+        table_id,
+        key: Key::Int64(1),
     };
-    let key = ObjectKey::parse_partition(&files[0].object, old.id).unwrap();
-    let put_count = engine
-        .storage()
-        .backend()
-        .state
-        .lock()
+    let operation = Operation::Get(get(old.id));
+    let pin = engine
+        .pin_operation(&operation, fence, Uuid::new_v4())
+        .await
         .unwrap()
-        .put_keys
-        .len();
-    engine.drop(old.id).await.unwrap();
-    {
-        let state = engine.storage().backend().state.lock().unwrap();
-        assert_eq!(&state.put_keys[put_count..], &["test/catalog.json"]);
-    }
+        .unwrap();
+    let old_files = sharded::shards(store, &old).await;
+    let data_key = ObjectKey::parse_partition(&old_files[0].file.object, old.id).unwrap();
+    let drop_body = wire(Operation::Drop(TablePayload { table_id: old.id }));
+    let dropped = engine
+        .execute_table_request(&drop_body, fence, None)
+        .await
+        .unwrap();
+    assert_eq!(dropped.status, 200);
+    assert_eq!(
+        store.load_table_head(old.id).await.unwrap().state(),
+        TableHeadState::Retired
+    );
     assert!(engine.list().await.unwrap().is_empty());
+    assert_eq!(
+        engine.get(get(old.id)).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+
     let new = engine.create(payload("same")).await.unwrap();
     assert_ne!(old.id, new.id);
+    let mut ids = [old.id, new.id];
+    ids.sort_unstable();
+    let first = store.list_table_controls(None, 1).await.unwrap();
+    assert_eq!(first.table_ids, ids[..1]);
+    assert_eq!(first.next, Some(ids[0]));
+    let last = store.list_table_controls(first.next, 1).await.unwrap();
+    assert_eq!(last.table_ids, ids[1..]);
+    assert_eq!(last.next, None);
+
+    engine.execute(insert(new.id)).await.unwrap();
     assert_eq!(
         engine.drop(old.id).await.unwrap_err().code,
         ErrorCode::NotFound
     );
     assert_eq!(engine.describe("same".into()).await.unwrap(), new);
-    let retained = engine
-        .storage()
-        .read(&key, snapshot::MAX_ENCODED_SNAPSHOT_BYTES)
+    assert_eq!(
+        store.sweep_retired_table(old.id, 1).await.unwrap(),
+        SweepOutcome::Pinned
+    );
+    let response = engine
+        .execute_table_request(&wire(operation), fence, Some(&pin))
         .await
         .unwrap();
-    assert!(snapshot::decode(&old, retained.bytes.into(), Some(1)).unwrap() == vec![row]);
-    let puts = engine.storage().backend().state.lock().unwrap().puts;
-    engine
-        .storage()
+    assert_eq!(response.status, 200);
+    let result: SuccessResponse<Option<protocol::Row>> =
+        serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(result.data, Some(row.clone()));
+
+    engine.release_operation_pin(Some(&pin)).await.unwrap();
+    let old_prefix = format!("test/tables/{}/", old.id);
+    let old_count = store
         .backend()
         .state
         .lock()
         .unwrap()
-        .read_failure = true;
+        .objects
+        .keys()
+        .filter(|key| key.starts_with(&old_prefix))
+        .count();
+    assert!(
+        old_count > 1,
+        "shards and index pages require more than one sweep"
+    );
+    for _ in 0..old_count {
+        assert_eq!(
+            store.sweep_retired_table(old.id, 1).await.unwrap(),
+            SweepOutcome::Deleted(1)
+        );
+    }
+    assert_eq!(
+        store.sweep_retired_table(old.id, 1).await.unwrap(),
+        SweepOutcome::Empty
+    );
+    assert_eq!(
+        store.read(&data_key, 1).await.unwrap_err(),
+        StorageError::NotFound
+    );
+
+    // A delayed upload can arrive after an empty listing.
+    store
+        .put(&data_key, b"late upload".to_vec(), WriteCondition::Create)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.sweep_retired_table(old.id, 1).await.unwrap(),
+        SweepOutcome::Deleted(1)
+    );
+    assert_eq!(
+        store.sweep_retired_table(old.id, 1).await.unwrap(),
+        SweepOutcome::Empty
+    );
+    assert_eq!(
+        store.sweep_retired_table(new.id, 1).await.unwrap_err(),
+        StorageError::Conflict
+    );
+    let replayed = engine
+        .execute_table_request(&old_insert, fence, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (replayed.status, replayed.body),
+        (committed.status, committed.body)
+    );
+    let replayed = engine
+        .execute_table_request(&drop_body, fence, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (replayed.status, replayed.body),
+        (dropped.status, dropped.body)
+    );
+    assert_eq!(engine.get(get(new.id)).await.unwrap(), Some(row));
+    assert_eq!(engine.describe("same".into()).await.unwrap(), new);
+    workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn namespace_read_failures_never_reset_serving_state() {
+    let (engine, workers) = engine().await;
+    let new = engine.create(payload("same")).await.unwrap();
+    let store = engine.storage();
+    let puts = store.backend().state.lock().unwrap().puts;
+    store.backend().state.lock().unwrap().read_failure = true;
     assert_eq!(
         engine.list().await.unwrap_err().code,
         ErrorCode::StorageUnavailable
@@ -200,30 +362,45 @@ async fn drop_retains_snapshot_and_stale_identity_while_read_failures_never_rese
         engine.drop(new.id).await.unwrap_err().code,
         ErrorCode::StorageUnavailable
     );
+    let key = format!("test/{}", ObjectKey::table_namespace().as_str());
     {
-        let mut state = engine.storage().backend().state.lock().unwrap();
+        let mut state = store.backend().state.lock().unwrap();
         state.read_failure = false;
-        state.objects.remove("test/catalog.json");
+        state.objects.remove(&key).unwrap();
     }
     assert_eq!(
         engine.list().await.unwrap_err().code,
         ErrorCode::StorageUnavailable
     );
-    engine
-        .storage()
+    assert!(
+        !store
+            .backend()
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&key)
+    );
+    store
         .backend()
         .state
         .lock()
         .unwrap()
         .objects
-        .insert(
-            "test/catalog.json".into(),
-            (b"invalid".to_vec(), "etag".into()),
-        );
+        .insert(key, (b"invalid".to_vec(), "etag".into()));
     assert_eq!(
         engine.list().await.unwrap_err().code,
         ErrorCode::StorageUnavailable
     );
-    assert_eq!(engine.storage().backend().state.lock().unwrap().puts, puts);
+    assert_eq!(
+        store
+            .load_table_head(new.id)
+            .await
+            .unwrap()
+            .snapshot()
+            .descriptor,
+        new
+    );
+    assert_eq!(store.backend().state.lock().unwrap().puts, puts);
     workers.shutdown().await.unwrap();
 }

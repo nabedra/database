@@ -74,7 +74,7 @@ fn nullable_predicate(g: &mut Gen, depth: u8) -> Predicate {
     }
 }
 
-// The protocol has no NULL scalar. The fixture stores nullable score as a
+// This fixture represents a nullable score as a
 // presence bit and a float payload. Lower each expression into two disjoint
 // predicates for its true and false rows. The remaining rows are unknown.
 fn lower(p: &Predicate) -> (Predicate, Predicate) {
@@ -83,7 +83,15 @@ fn lower(p: &Predicate) -> (Predicate, Predicate) {
             combine(true, vec![present(), p.clone()]),
             combine(true, vec![present(), not(p.clone())]),
         ),
-        Predicate::Comparison(_) => (p.clone(), not(p.clone())),
+        Predicate::Null(n) if n.column() == "score" => {
+            let yes = if matches!(n, crate::protocol::NullPredicate::IsNull { .. }) {
+                not(present())
+            } else {
+                present()
+            };
+            (yes.clone(), not(yes))
+        }
+        Predicate::Comparison(_) | Predicate::Null(_) => (p.clone(), not(p.clone())),
         Predicate::Logical(LogicalPredicate::Not { arg }) => {
             let (yes, no) = lower(arg);
             (no, yes)
@@ -123,6 +131,15 @@ fn holds(op: ComparisonOp, value: &Scalar, literal: &Scalar) -> bool {
 // scalar evaluator handles only comparisons whose operands are present.
 fn evaluate(p: &Predicate, row: &Row) -> Truth {
     match p {
+        Predicate::Null(n) => {
+            let missing = matches!(row.get(n.column()), None | Some(Scalar::Null))
+                || (n.column() == "score" && row["active"] == Scalar::Bool(false));
+            if missing == matches!(n, crate::protocol::NullPredicate::IsNull { .. }) {
+                Truth::True
+            } else {
+                Truth::False
+            }
+        }
         Predicate::Comparison(c) => {
             if c.column == "score" && row["active"] == Scalar::Bool(false) {
                 Truth::Unknown

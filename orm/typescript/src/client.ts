@@ -4,6 +4,7 @@ import { tableFromDescriptor, type Table } from "./table.js"
 import {
   floatToken,
   isJsonObject,
+  retryableRead,
   Transport,
   validDuration,
   type JsonObject,
@@ -14,6 +15,7 @@ import {
   schemaToWire,
   validateFormat,
   validateIdentifier,
+  validateNullableColumns,
   validateSchema,
   type KeyColumn,
   type Schema,
@@ -118,14 +120,21 @@ export class RequestReceipt {
       requestId: this.requestId,
     })
     let receipt: RequestReceipt = this
+    let interval = pollInterval
     while (!receipt.terminal) {
       const remaining = deadline - performance.now() / 1000
       if (remaining <= 0) throw expired()
-      const waitMs = Math.min(2_147_483_647, Math.ceil(Math.min(pollInterval, remaining) * 1000))
+      const waitMs = Math.min(2_147_483_647, Math.ceil(Math.min(interval, remaining) * 1000))
       await delay(waitMs)
       const budget = deadline - performance.now() / 1000
       if (budget <= 0) throw expired()
-      receipt = await this.#observe(budget)
+      try {
+        receipt = await this.#observe(budget)
+        interval = pollInterval
+      } catch (error) {
+        if (!retryableRead(error)) throw error
+        interval = Math.max(pollInterval, Math.min(2, Math.max(0.1, interval * 2)))
+      }
     }
     return receipt
   }
@@ -171,24 +180,30 @@ export class Database {
     return new RequestReceipt(requestId, runId, state, result, error, this.#transport)
   }
 
-  async createTable<S extends Schema, K extends KeyColumn<S>>(
+  async createTable<S extends Schema, K extends KeyColumn<S>, N extends Exclude<keyof S & string, K> = never>(
     name: string,
     schema: S,
     key: K,
-    { format = "parquet" }: { format?: "parquet" } = {},
-  ): Promise<Table<S, K>> {
+    { format = "parquet", nullableColumns = [] }: { format?: "parquet"; nullableColumns?: readonly N[] } = {},
+  ): Promise<Table<S, K, N>> {
     name = validateIdentifier(name)
     validateIdentifier(key)
     const checked = validateSchema(schema, key)
     format = validateFormat(format)
+    const nullable = validateNullableColumns(nullableColumns, checked, key)
     const wireSchema = schemaToWire(checked)
-    const payload = { name, schema: wireSchema, key, format }
+    const payload = {
+      name, schema: wireSchema, key, format,
+      ...(nullable.size > 0 ? { nullable_columns: [...nullable].sort() } : {}),
+    }
     return this.#transport.request("table.create", payload, (data) => {
-      const table = tableFromDescriptor<S, K>(this.#transport, data)
+      const table = tableFromDescriptor<S, K, N>(this.#transport, data)
       const received = schemaToWire(table.schema)
+      const receivedNullable = table.nullableColumns
       if (table.name !== name || table.key !== key || table.format !== format
           || Object.keys(received).length !== Object.keys(wireSchema).length
-          || Object.entries(wireSchema).some(([column, type]) => received[column] !== type)) {
+          || Object.entries(wireSchema).some(([column, type]) => received[column] !== type)
+          || receivedNullable.length !== nullable.size || receivedNullable.some(column => !nullable.has(column))) {
         throw new ProtocolError("Created descriptor does not match submitted metadata")
       }
       return table

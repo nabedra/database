@@ -180,8 +180,8 @@ class AggregateTests(unittest.TestCase):
              lambda: query.aggregate(total=agg.sum("country"))),
             ("agg.avg() requires an int or float column, but 'paid' is bool",
              lambda: query.aggregate(mean=agg.avg("paid"))),
-            ("agg.min() requires an int, float or str column, but 'paid' is bool; bool columns can only be "
-             "group_by columns", lambda: query.aggregate(low=agg.min("paid"))),
+            ("agg.min() requires an int, float or str column, but 'paid' is bool; bool columns support "
+             "count() and grouping", lambda: query.aggregate(low=agg.min("paid"))),
             ("agg.max() requires an int, float or str", lambda: query.aggregate(high=agg.max("paid"))),
             ("Identifier must match", lambda: query.order_by("bad name")),
         ]
@@ -260,10 +260,13 @@ class AggregateTests(unittest.TestCase):
         empty = {"orders": 0, "units": 0, "revenue": 0.0, "mean": None, "first": None, "top": None}
         self.reply([empty])
         self.assertEqual(query.collect(), [empty])
+        null_sums = empty | {"units": None, "revenue": None}
+        self.reply([null_sums])
+        self.assertEqual(query.collect(), [null_sums])
         full = {"orders": 3, "units": -5, "revenue": 1.25, "mean": 0.5, "first": "a", "top": 9}
         self.reply([full])
         self.assertEqual(query.collect(), [full])
-        for bad in ([], [empty, empty], [empty | {"orders": None}], [empty | {"units": None}],
+        for bad in ([], [empty, empty], [empty | {"orders": None}],
                     [empty | {"revenue": 0}], [empty | {"units": 0.0}]):
             self.reply(bad)
             with self.subTest(data=bad), self.assertRaises(ProtocolError):

@@ -1,0 +1,11 @@
+id = "olap-shard-schema"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G01", "OLAP-G02", "OLAP-G06"]
+scenarios = ["T01", "T03", "U01", "U02"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/shard-schema", "ShardSchema", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"

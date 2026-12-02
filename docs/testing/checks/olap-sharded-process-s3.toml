@@ -1,0 +1,22 @@
+id = "olap-sharded-process-s3"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G07", "OLAP-STR-G01"]
+scenarios = ["ST01"]
+tiers = ["T2"]
+command = ["bash", "-ec", '''
+if [ -z "${NABEDRA_TEST_S3_BUCKET:-}" ]; then
+  echo "not-run: s3-unconfigured"
+  exit 0
+fi
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap,s3 --bin nabedra-db
+python3 -u scripts/testing/realenv/rel_e2e_olap.py sharded --s3 --directory "$trial/sharded"
+''']
+cwd = "."
+timeout_s = 3300
+needs = ["python-orm", "s3"]
+# The dedicated bucket role needs ListBucketVersions and prefix-scoped DeleteObjectVersion.
+result_parser = "exit-code"
+not_run_marker = "not-run: s3-unconfigured"

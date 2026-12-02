@@ -167,7 +167,7 @@ fn local_url_tls_capacity_feature_and_path_checks() {
         ("\"operation_slots\":4", "\"operation_slots\":0"),
         ("\"partition_slots\":4", "\"partition_slots\":257"),
         ("\"queue_size\":64", "\"queue_size\":4097"),
-        ("64 MiB", "65 MiB"),
+        ("64 MiB", "81 MiB"),
         (PATH, "bad\\u0000path"),
         (PATH, ""),
     ] {

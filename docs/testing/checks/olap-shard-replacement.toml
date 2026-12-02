@@ -1,0 +1,21 @@
+id = "olap-shard-replacement"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G05", "OLAP-G06"]
+scenarios = ["R04"]
+tiers = ["T1"]
+command = ["bash", "-ec", '''
+export PYTHONPATH="$PWD/orm/python/src"
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+cargo build --manifest-path server/Cargo.toml --locked --release --jobs 4 --no-default-features --features olap --bin nabedra-db
+for run in 1 2 3 4 5; do
+  python3 -u scripts/testing/realenv/rel_e2e_olap.py replacement --directory "$trial/$run" ||
+    { tail -n 100 "$trial/$run"/*.log >&2; exit 1; }
+done
+python3 scripts/testing/realenv/olap_pin_crash.py --binary server/target/release/nabedra-db
+''']
+cwd = "."
+timeout_s = 2100
+needs = ["python-orm"]
+result_parser = "exit-code"

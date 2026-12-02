@@ -83,7 +83,7 @@ Startup refuses a prefix with an incompatible catalog or cluster identity.
 Run only one first setup per prefix. If first setup was interrupted, or a
 stale setup record remains, leave the prefix intact and contact support.
 The server never advises deleting the prefix. To create a separate database,
-use an empty prefix. OLAP 0.3.0 opens catalog format 6.
+use an empty prefix. The sharded OLAP engine opens namespace format 7.
 
 ### Serverless compute
 

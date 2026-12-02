@@ -4,7 +4,7 @@ use crate::protocol::{
     Scalar, TableDescriptor,
 };
 use crate::query_semantics::{compare, matches_filter};
-use arrow_array::{BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use std::{
     cmp::Ordering,
@@ -46,6 +46,7 @@ enum WireScalar {
     Int64(i64),
     Float64(#[serde(with = "float_bits")] f64),
     Bool(bool),
+    Null,
 }
 
 mod float_bits {
@@ -95,10 +96,10 @@ struct Group {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Partial {
-    Count,
-    Int(i128),
+    Count(u64),
+    Int { sum: i128, valid: u64 },
     // Store the bits so even an intermediate infinity survives the worker hop.
-    Float(u64),
+    Float { bits: u64, valid: u64 },
     Min(Option<GroupValue>),
     Max(Option<GroupValue>),
 }
@@ -111,10 +112,15 @@ impl Partial {
         memory_limit: u64,
     ) -> Result<(), ProtocolError> {
         match (self, value) {
-            (Self::Count, None) => {}
-            (Self::Int(sum), Some(ScalarRef::Int64(value))) => *sum += i128::from(value),
-            (Self::Float(sum), Some(ScalarRef::Float64(value))) => {
-                *sum = (f64::from_bits(*sum) + value).to_bits();
+            (_, Some(ScalarRef::Null)) => {}
+            (Self::Count(count), _) => *count = add_count(*count, 1)?,
+            (Self::Int { sum, valid }, Some(ScalarRef::Int64(value))) => {
+                *sum += i128::from(value);
+                *valid = add_count(*valid, 1)?;
+            }
+            (Self::Float { bits, valid }, Some(ScalarRef::Float64(value))) => {
+                *bits = (f64::from_bits(*bits) + value).to_bits();
+                *valid = add_count(*valid, 1)?;
             }
             (Self::Min(current), Some(value)) => {
                 update_extreme(current, value, Ordering::Less, bytes, memory_limit)?
@@ -129,10 +135,28 @@ impl Partial {
 
     fn merge(&mut self, other: Self) -> Result<(), ProtocolError> {
         match (self, other) {
-            (Self::Count, Self::Count) => {}
-            (Self::Int(sum), Self::Int(value)) => *sum += value,
-            (Self::Float(sum), Self::Float(value)) => {
-                *sum = (f64::from_bits(*sum) + f64::from_bits(value)).to_bits();
+            (Self::Count(count), Self::Count(other)) => *count = add_count(*count, other)?,
+            (
+                Self::Int { sum, valid },
+                Self::Int {
+                    sum: other,
+                    valid: count,
+                },
+            ) => {
+                *valid = add_count(*valid, count)?;
+                *sum += other;
+            }
+            (
+                Self::Float { bits, valid },
+                Self::Float {
+                    bits: other,
+                    valid: count,
+                },
+            ) => {
+                *valid = add_count(*valid, count)?;
+                if count != 0 {
+                    *bits = (f64::from_bits(*bits) + f64::from_bits(other)).to_bits();
+                }
             }
             (Self::Min(current), Self::Min(Some(value))) => {
                 if current
@@ -156,20 +180,25 @@ impl Partial {
         Ok(())
     }
 
-    fn finish(self, function: AggregateFn, rows: u64) -> Result<Option<Scalar>, ProtocolError> {
+    fn finish(self, function: AggregateFn) -> Result<Option<Scalar>, ProtocolError> {
         let value = match (self, function) {
-            (Self::Count, AggregateFn::Count) => Some(Scalar::Int64(rows as i64)),
-            (Self::Int(sum), AggregateFn::Sum) => Some(Scalar::Int64(
+            (Self::Count(count), AggregateFn::Count) => Some(Scalar::Int64(
+                i64::try_from(count).map_err(|_| limit("count exceeds int64"))?,
+            )),
+            (
+                Self::Int { valid: 0, .. } | Self::Float { valid: 0, .. },
+                AggregateFn::Sum | AggregateFn::Avg,
+            ) => None,
+            (Self::Int { sum, .. }, AggregateFn::Sum) => Some(Scalar::Int64(
                 i64::try_from(sum).map_err(|_| limit("sum exceeds int64"))?,
             )),
-            (Self::Float(bits), AggregateFn::Sum) => Some(finite(f64::from_bits(bits))?),
-            (Self::Int(sum), AggregateFn::Avg) if rows != 0 => {
-                Some(Scalar::Float64(integer_average(sum, rows)))
+            (Self::Float { bits, .. }, AggregateFn::Sum) => Some(finite(f64::from_bits(bits))?),
+            (Self::Int { sum, valid }, AggregateFn::Avg) => {
+                Some(Scalar::Float64(integer_average(sum, valid)))
             }
-            (Self::Float(bits), AggregateFn::Avg) if rows != 0 => {
-                Some(finite(f64::from_bits(bits) / rows as f64)?)
+            (Self::Float { bits, valid }, AggregateFn::Avg) => {
+                Some(finite(f64::from_bits(bits) / valid as f64)?)
             }
-            (Self::Int(_) | Self::Float(_), AggregateFn::Avg) => None,
             (Self::Min(value), AggregateFn::Min) | (Self::Max(value), AggregateFn::Max) => {
                 value.map(|value| value.0)
             }
@@ -192,6 +221,7 @@ enum ScalarRef<'a> {
     Int64(i64),
     Float64(f64),
     Bool(bool),
+    Null,
 }
 
 impl<'a> ScalarRef<'a> {
@@ -201,6 +231,7 @@ impl<'a> ScalarRef<'a> {
             Scalar::Int64(value) => Self::Int64(*value),
             Scalar::Float64(value) => Self::Float64(*value),
             Scalar::Bool(value) => Self::Bool(*value),
+            Scalar::Null => Self::Null,
         }
     }
 
@@ -208,6 +239,9 @@ impl<'a> ScalarRef<'a> {
         let array = batch
             .column_by_name(column)
             .expect("validated aggregate column");
+        if array.is_null(row) {
+            return Self::Null;
+        }
         let array = array.as_any();
         if let Some(array) = array.downcast_ref::<StringArray>() {
             Self::Utf8(array.value(row))
@@ -231,6 +265,7 @@ impl<'a> ScalarRef<'a> {
             Self::Int64(value) => Scalar::Int64(value),
             Self::Float64(value) => Scalar::Float64(value),
             Self::Bool(value) => Scalar::Bool(value),
+            Self::Null => Scalar::Null,
         }
     }
 
@@ -274,7 +309,7 @@ fn integer_average(sum: i128, rows: u64) -> f64 {
         return 0.0;
     }
     // Round the exact rational once. Casting the sum to f64 before division
-    // can lose precision. The i64 input and table row limit bound all shifts.
+    // can lose precision. The i64 input and u64 count bound all shifts.
     let numerator = sum.unsigned_abs();
     let denominator = u128::from(rows);
     let mut exponent = denominator.leading_zeros() as i32 - numerator.leading_zeros() as i32;
@@ -424,31 +459,48 @@ impl Groups {
             }
             rows += group.rows;
             for (value, column) in key.0.iter_mut().zip(columns) {
-                crate::protocol::validate_scalar(&value.0, table.schema[column])
-                    .map_err(|_| invalid_partial())?;
+                if !(matches!(value.0, Scalar::Null) && table.nullable_columns.contains(column)) {
+                    crate::protocol::validate_scalar(&value.0, table.schema[column])
+                        .map_err(|_| invalid_partial())?;
+                }
                 normalize_key(&mut value.0);
             }
             for (partial, spec) in group.partials.iter().zip(specs) {
                 let ty = spec.column.as_ref().map(|column| table.schema[column]);
+                let nullable = spec
+                    .column
+                    .as_ref()
+                    .is_some_and(|c| table.nullable_columns.contains(c));
+                let valid_count = |count| count <= group.rows && (nullable || count == group.rows);
                 let valid = match (partial, spec.function, ty) {
-                    (Partial::Count, AggregateFn::Count, None) => true,
+                    (Partial::Count(count), AggregateFn::Count, _) => valid_count(*count),
                     (
-                        Partial::Int(sum),
+                        Partial::Int { sum, valid },
                         AggregateFn::Sum | AggregateFn::Avg,
                         Some(ColumnType::Int64),
                     ) => {
-                        let n = i128::from(group.rows);
-                        (n * i128::from(i64::MIN)..=n * i128::from(i64::MAX)).contains(sum)
+                        let n = i128::from(*valid);
+                        valid_count(*valid)
+                            && (n * i128::from(i64::MIN)..=n * i128::from(i64::MAX)).contains(sum)
                     }
                     (
-                        Partial::Float(bits),
+                        Partial::Float { bits, valid },
                         AggregateFn::Sum | AggregateFn::Avg,
                         Some(ColumnType::Float64),
-                    ) => !f64::from_bits(*bits).is_nan(),
+                    ) => {
+                        valid_count(*valid)
+                            && if *valid == 0 {
+                                *bits == 0
+                            } else {
+                                !f64::from_bits(*bits).is_nan()
+                            }
+                    }
                     (Partial::Min(Some(value)), AggregateFn::Min, Some(ty))
                     | (Partial::Max(Some(value)), AggregateFn::Max, Some(ty)) => {
                         crate::protocol::validate_scalar(&value.0, ty).is_ok()
                     }
+                    (Partial::Min(None), AggregateFn::Min, Some(_))
+                    | (Partial::Max(None), AggregateFn::Max, Some(_)) => nullable,
                     _ => false,
                 };
                 if !valid {
@@ -486,11 +538,14 @@ fn new_group(table: &TableDescriptor, query: &Query) -> Group {
         .expect("aggregate query")
         .iter()
         .map(|spec| match spec.function {
-            AggregateFn::Count => Partial::Count,
+            AggregateFn::Count => Partial::Count(0),
             AggregateFn::Sum | AggregateFn::Avg => {
                 match table.schema[spec.column.as_ref().expect("aggregate column")] {
-                    ColumnType::Int64 => Partial::Int(0),
-                    ColumnType::Float64 => Partial::Float(0.0_f64.to_bits()),
+                    ColumnType::Int64 => Partial::Int { sum: 0, valid: 0 },
+                    ColumnType::Float64 => Partial::Float {
+                        bits: 0.0_f64.to_bits(),
+                        valid: 0,
+                    },
                     _ => unreachable!("validated numeric aggregate"),
                 }
             }
@@ -511,7 +566,7 @@ pub(crate) fn fold(
     let mut groups = Groups::default();
     for row in rows.into_iter().filter(|row| matches_filter(query, row)) {
         fold_row(&mut groups, table, query, memory_limit, |column| {
-            ScalarRef::from_scalar(&row[column])
+            ScalarRef::from_scalar(row.get(column).unwrap_or(&Scalar::Null))
         })?;
     }
     Ok(groups)
@@ -526,12 +581,23 @@ pub(super) fn fold_arrow<'a>(
     memory_limit: u64,
 ) -> Result<Groups, ProtocolError> {
     let mut groups = Groups::default();
+    fold_arrow_into(&mut groups, table, query, rows, memory_limit)?;
+    Ok(groups)
+}
+
+pub(super) fn fold_arrow_into<'a>(
+    groups: &mut Groups,
+    table: &TableDescriptor,
+    query: &Query,
+    rows: impl IntoIterator<Item = (&'a RecordBatch, usize)>,
+    memory_limit: u64,
+) -> Result<(), ProtocolError> {
     for (batch, row) in rows {
-        fold_row(&mut groups, table, query, memory_limit, |column| {
+        fold_row(groups, table, query, memory_limit, |column| {
             ScalarRef::from_arrow(batch, column, row)
         })?;
     }
-    Ok(groups)
+    Ok(())
 }
 
 fn fold_row<'a>(
@@ -565,7 +631,7 @@ fn fold_row<'a>(
             entry.insert(new_group(table, query))
         }
     };
-    group.rows += 1;
+    group.rows = add_count(group.rows, 1)?;
     let specs = query.aggregates.as_ref().expect("aggregate query");
     for (partial, spec) in group.partials.iter_mut().zip(specs) {
         partial.step(
@@ -581,6 +647,44 @@ fn partials_heap_bytes(group: &Group) -> u64 {
     group.partials.iter().map(Partial::heap_bytes).sum()
 }
 
+/// Merge a completed shard into the bounded reducer. Callers preserve shard
+/// order for deterministic floating-point partials.
+pub(crate) fn merge_into(
+    merged: &mut Groups,
+    part: Groups,
+    query: &Query,
+    memory_limit: u64,
+) -> Result<(), ProtocolError> {
+    let fixed = group_fixed_bytes(query);
+    merged.bytes = merged
+        .bytes
+        .checked_add(part.bytes)
+        .ok_or_else(|| limit("aggregate groups exceed task memory limit"))?;
+    check_memory(merged.bytes, memory_limit)?;
+    for (key, incoming) in part.entries {
+        let incoming_bytes = group_bytes(&key, &incoming, fixed);
+        match merged.entries.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(incoming);
+            }
+            Entry::Occupied(mut entry) => {
+                let current = entry.get_mut();
+                let prior = partials_heap_bytes(current);
+                current.rows = add_count(current.rows, incoming.rows)?;
+                for (partial, other) in current.partials.iter_mut().zip(incoming.partials) {
+                    partial.merge(other)?;
+                }
+                merged.bytes = merged.bytes - incoming_bytes - prior + partials_heap_bytes(current);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_count(a: u64, b: u64) -> Result<u64, ProtocolError> {
+    a.checked_add(b).ok_or_else(|| limit("count exceeds limit"))
+}
+
 fn merge(
     table: &TableDescriptor,
     query: &Query,
@@ -588,29 +692,10 @@ fn merge(
     memory_limit: u64,
 ) -> Result<Groups, ProtocolError> {
     let mut merged = Groups::default();
-    let fixed = group_fixed_bytes(query);
     for part in parts {
-        merged.bytes += part.bytes;
-        check_memory(merged.bytes, memory_limit)?;
-        for (key, incoming) in part.entries {
-            let incoming_bytes = group_bytes(&key, &incoming, fixed);
-            match merged.entries.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert(incoming);
-                }
-                Entry::Occupied(mut entry) => {
-                    let current = entry.get_mut();
-                    let prior = partials_heap_bytes(current);
-                    current.rows += incoming.rows;
-                    for (partial, other) in current.partials.iter_mut().zip(incoming.partials) {
-                        partial.merge(other)?;
-                    }
-                    merged.bytes =
-                        merged.bytes - incoming_bytes - prior + partials_heap_bytes(current);
-                }
-            }
-        }
+        merge_into(&mut merged, part, query, memory_limit)?;
     }
+    let fixed = group_fixed_bytes(query);
     if merged.entries.is_empty() && query.group_by.is_none() {
         let key = GroupKey(Box::new([]));
         let group = new_group(table, query);
@@ -630,7 +715,7 @@ fn finalize(
         .partials
         .into_iter()
         .zip(specs)
-        .map(move |(partial, spec)| partial.finish(spec.function, group.rows)))
+        .map(move |(partial, spec)| partial.finish(spec.function)))
 }
 
 pub(crate) fn reduce_collect(
@@ -695,12 +780,14 @@ pub(crate) fn reduce_collect(
             .expect("validated sort column");
         let keys = query.group_by.as_ref().map_or(0, Vec::len);
         rows.sort_unstable_by(|a, b| {
-            let ordering = match (&a.values[column], &b.values[column]) {
-                (Some(a), Some(b)) if order.desc => compare(b, a),
-                (Some(a), Some(b)) => compare(a, b),
-                (None, Some(_)) => Ordering::Less,
-                (Some(_), None) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
+            let ordering = compare(
+                a.values[column].as_ref().unwrap_or(&Scalar::Null),
+                b.values[column].as_ref().unwrap_or(&Scalar::Null),
+            );
+            let ordering = if order.desc {
+                ordering.reverse()
+            } else {
+                ordering
             };
             ordering.then_with(|| {
                 a.values[..keys]

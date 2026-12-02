@@ -1,0 +1,12 @@
+id = "olap-shared-stack"
+module = "olap"
+kinds = ["U"]
+guarantees = ["OLAP-G07", "OLAP-G08"]
+scenarios = ["F01", "Q06", "U01"]
+tiers = ["T1"]
+# Exercise the standard libtest thread stack on the full default-feature build.
+command = ["cargo", "test", "--locked", "--lib", "node::runtime::shared_tests::", "--", "--test-threads=1", "--nocapture"]
+cwd = "server"
+timeout_s = 1800
+needs = []
+result_parser = "cargo-test"

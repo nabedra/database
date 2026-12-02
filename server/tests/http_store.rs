@@ -149,7 +149,7 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     )
     .await;
     assert_eq!(status, 200);
-    let table_id = created["data"]["id"].clone();
+    let table_id: uuid::Uuid = serde_json::from_value(created["data"]["id"].clone()).unwrap();
     let rows: Vec<_> = (0..12)
         .rev()
         .map(|id| json!({"id":id,"rank":id % 3,"label":format!("row{id}")}))
@@ -162,17 +162,9 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     .await;
     assert_eq!(insert_status, 200);
     assert_eq!(inserted["data"], 12);
-    let catalog = engine
-        .storage()
-        .load_cluster_catalog()
-        .await
-        .unwrap()
-        .catalog()
-        .clone();
-    let TableData::Partitioned { files } = &catalog.tables["items"].data else {
-        panic!("write must publish a partition manifest")
-    };
-    assert_eq!(files.len(), 12);
+    let head = engine.storage().load_table_head(table_id).await.unwrap();
+    assert_eq!(head.snapshot().index.row_count, 12);
+    assert_eq!(head.snapshot().index.shard_count, 12);
     queue_tasks.stop_accepting();
     queue_tasks.drain().await;
     workers.shutdown().await.unwrap();
@@ -209,13 +201,7 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
         json!([{"label":"row2"},{"label":"row5"},{"label":"row8"}])
     );
 
-    let before = engine
-        .storage()
-        .load_cluster_catalog()
-        .await
-        .unwrap()
-        .catalog()
-        .clone();
+    let before = engine.storage().load_table_head(table_id).await.unwrap();
     let (status, result) = request(
         &app,
         "table.insert_many",
@@ -225,24 +211,16 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     assert_eq!(status, 409);
     assert_eq!(result["error"]["code"], "conflict");
     assert_eq!(result["error"]["outcome"], "not_applied");
-    let after = engine.storage().load_cluster_catalog().await.unwrap();
-    assert_eq!(after.catalog().tables, before.tables);
-    assert_eq!(after.catalog().revision, before.revision + 1);
+    let after = engine.storage().load_table_head(table_id).await.unwrap();
+    assert_eq!(after.snapshot(), before.snapshot());
+    assert_eq!(after.revision(), before.revision() + 1);
+    let request_id = serde_json::from_value(result["request_id"].clone()).unwrap();
     let decision = engine
-        .storage()
-        .lookup_decision_by_id(
-            &after,
-            uuid::Uuid::parse_str(result["request_id"].as_str().unwrap()).unwrap(),
-            nabedra_database_server::storage::HistoryBudget::new(
-                8,
-                64 * 1024,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-            )
-            .unwrap(),
-        )
+        .table_decision(request_id, None)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(after.decision_head(), Some(decision.id));
     assert_eq!(decision.response_status, 409);
     assert_eq!(
         serde_json::from_str::<Value>(&decision.response_body).unwrap(),

@@ -666,6 +666,9 @@ fn required_columns(
             protocol::Predicate::Comparison(p) => {
                 fields.insert(p.column.clone());
             }
+            protocol::Predicate::Null(p) => {
+                fields.insert(p.column().to_owned());
+            }
             protocol::Predicate::Logical(
                 protocol::LogicalPredicate::And { args } | protocol::LogicalPredicate::Or { args },
             ) => {

@@ -130,7 +130,7 @@ fn aggregate_structure_rejects_invalid_output_shapes() {
         variants.push(modified);
     }
     let mut modified = query.clone();
-    modified.aggregates.as_mut().unwrap()[0].column = Some("quantity".into());
+    modified.aggregates.as_mut().unwrap()[0].column = Some("bad-name".into());
     variants.push(modified);
     let mut modified = query.clone();
     modified.aggregates.as_mut().unwrap()[1].column = None;

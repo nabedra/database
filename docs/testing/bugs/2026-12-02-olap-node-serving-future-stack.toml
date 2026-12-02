@@ -1,0 +1,14 @@
+id = "olap-node-serving-future-stack"
+title = "Per-table OLAP serving futures exhaust the default thread stack in shared node tests"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-G07", "OLAP-G08"]
+scenarios = ["F01", "Q06", "U01"]
+found_by = "review"
+found_date = "2026-12-02"
+lowest_regression = "server/src/node/runtime/shared_tests.rs sl01_first_use_absent_catalog_two_workers_metadata_create_and_list and f02_partition_only_outage_settles_read_and_frees_pending_slot"
+seed = "unknown"
+why_not_caught = "Type checking nested serving futures does not exercise their construction and polling on the default thread stack."
+invariant_added = "On the default stack, two workers can create and list tables in previously absent tenant namespaces, and a partition-only download failure settles the accepted read and frees its pending slot."
+fix_commits = ["2b6c5f8bb48e23a80329a4b8cd02201b0d9f85ef"]
+revert_patch_ok = false

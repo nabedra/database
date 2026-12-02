@@ -5,7 +5,7 @@ mod file;
 mod tests;
 
 #[cfg(test)]
-use crate::storage::Catalog;
+use crate::storage::{Catalog, CatalogEntry};
 use crate::{
     engine::partition::storage_failure,
     protocol::{
@@ -14,7 +14,8 @@ use crate::{
     },
     scheduling::MemoryCharge,
     storage::{
-        CatalogEntry, ClusterCatalog, ObjectAccessError, ObjectKey, ObjectStore, Storage, TableData,
+        IndexedShard, KeyRange, ObjectAccessError, ObjectKey, ObjectStore, ReaderPin, Storage,
+        TableData,
     },
     worker_pool::WorkerPool,
 };
@@ -22,8 +23,10 @@ use bytes::Bytes;
 use nabedra_rt::time::timeout_at;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io::{self, Write},
     ops::Range,
     sync::Arc,
@@ -51,6 +54,8 @@ pub(crate) struct PinnedScan {
     data: TableData,
     /// One prefix per file, followed by the full raw row count.
     file_starts: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    durable: Option<ReaderPin>,
     #[cfg(test)]
     #[serde(skip)]
     force_full_scan: bool,
@@ -97,20 +102,7 @@ impl PinnedScan {
         )
     }
 
-    pub(crate) fn capture_cluster(
-        catalog: &ClusterCatalog,
-        table_id: Uuid,
-        query: Query,
-    ) -> Result<Self, ProtocolError> {
-        Self::from_entries(
-            catalog.revision,
-            catalog.commit_id,
-            &catalog.tables,
-            table_id,
-            query,
-        )
-    }
-
+    #[cfg(test)]
     fn from_entries(
         catalog_revision: u64,
         catalog_commit: Uuid,
@@ -157,9 +149,131 @@ impl PinnedScan {
             query,
             data: entry.data.clone(),
             file_starts,
+            durable: None,
             #[cfg(test)]
             force_full_scan: false,
         })
+    }
+
+    pub(crate) fn from_reader_pin(pin: ReaderPin, query: Query) -> Result<Self, ProtocolError> {
+        let table = pin.snapshot().descriptor.clone();
+        let query = normalize_query(&table, query)?;
+        serde_json::to_writer(QueryBytesLeft(MAX_PINNED_QUERY_BYTES), &query).map_err(|_| {
+            error(
+                ErrorCode::LimitExceeded,
+                "pinned stream query exceeds the byte limit",
+            )
+        })?;
+        Ok(Self {
+            catalog_revision: 0,
+            catalog_commit: pin.pin_id(),
+            table,
+            query,
+            data: TableData::Partitioned { files: Vec::new() },
+            file_starts: Vec::new(),
+            durable: Some(pin),
+            #[cfg(test)]
+            force_full_scan: false,
+        })
+    }
+
+    pub(crate) fn durable_pin(&self) -> Option<&ReaderPin> {
+        self.durable.as_ref()
+    }
+
+    pub(crate) async fn prove<B: ObjectStore>(
+        &self,
+        storage: &Storage<B>,
+    ) -> Result<(), ProtocolError> {
+        #[cfg(not(test))]
+        if self.durable.is_none() {
+            return Err(corrupt());
+        }
+        if let Some(pin) = &self.durable {
+            let current = storage
+                .load_reader_pin(self.table.id, pin.pin_id())
+                .await
+                .map_err(storage_failure)?;
+            if current != *pin || current.snapshot().descriptor != self.table {
+                return Err(corrupt());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn cursor_at<B: ObjectStore>(
+        &self,
+        storage: &Storage<B>,
+        shard: u32,
+        shards: u32,
+    ) -> Result<Cursor, ProtocolError> {
+        let Some(pin) = &self.durable else {
+            return self.cursor(shard, shards);
+        };
+        self.prove(storage).await?;
+        let (start, end) = self.boundaries(pin.snapshot().index.row_count, shard, shards)?;
+        let mut file = 0;
+        let mut raw_offset = start;
+        if start != 0 && start != end {
+            let index = storage
+                .open_range_index(
+                    self.table.id,
+                    &pin.snapshot().index,
+                    self.table.schema[&self.table.key],
+                )
+                .await
+                .map_err(storage_failure)?;
+            let range = KeyRange {
+                lower: None,
+                upper: None,
+            };
+            let mut cursor = index.cursor(&range).map_err(storage_failure)?;
+            loop {
+                let found = cursor
+                    .next()
+                    .await
+                    .map_err(storage_failure)?
+                    .ok_or_else(corrupt)?;
+                if raw_offset < found.shard.file.row_count {
+                    file = usize::try_from(found.ordinal).map_err(|_| corrupt())?;
+                    break;
+                }
+                raw_offset = raw_offset
+                    .checked_sub(found.shard.file.row_count)
+                    .ok_or_else(corrupt)?;
+            }
+        }
+        Ok(Cursor {
+            file,
+            raw_offset,
+            raw_remaining: end - start,
+            matches_remaining: self.query.limit,
+        })
+    }
+
+    async fn indexed_shard<B: ObjectStore>(
+        &self,
+        storage: &Storage<B>,
+        file: usize,
+    ) -> Result<Option<IndexedShard>, ProtocolError> {
+        let Some(pin) = &self.durable else {
+            return Ok(None);
+        };
+        let index = storage
+            .open_range_index(
+                self.table.id,
+                &pin.snapshot().index,
+                self.table.schema[&self.table.key],
+            )
+            .await
+            .map_err(storage_failure)?;
+        let ordinal = u64::try_from(file).map_err(|_| corrupt())?;
+        let shard = index
+            .shard_at(ordinal)
+            .await
+            .map_err(storage_failure)?
+            .ok_or_else(corrupt)?;
+        Ok(Some(shard.shard))
     }
 
     pub(crate) fn check_query(&self, table_id: Uuid, query: &Query) -> Result<(), ProtocolError> {
@@ -172,7 +286,7 @@ impl PinnedScan {
         Ok(())
     }
 
-    pub(crate) fn cursor(&self, shard: u32, shards: u32) -> Result<Cursor, ProtocolError> {
+    fn boundaries(&self, total: u64, shard: u32, shards: u32) -> Result<(u64, u64), ProtocolError> {
         if shard >= shards {
             return Err(error(ErrorCode::ValidationError, "invalid stream shard"));
         }
@@ -182,13 +296,16 @@ impl PinnedScan {
                 "scan limits require a single stream shard",
             ));
         }
-        let total = *self.file_starts.last().ok_or_else(corrupt)?;
         let boundary = |rank| {
             u64::try_from(u128::from(total) * u128::from(rank) / u128::from(shards))
                 .map_err(|_| corrupt())
         };
-        let start = boundary(shard)?;
-        let end = boundary(shard + 1)?;
+        Ok((boundary(shard)?, boundary(shard + 1)?))
+    }
+
+    pub(crate) fn cursor(&self, shard: u32, shards: u32) -> Result<Cursor, ProtocolError> {
+        let total = *self.file_starts.last().ok_or_else(corrupt)?;
+        let (start, end) = self.boundaries(total, shard, shards)?;
         let file = self
             .file_starts
             .partition_point(|offset| *offset <= start)
@@ -232,6 +349,7 @@ impl PinnedScan {
         first: Cursor,
         next: Cursor,
     ) -> Result<(), ProtocolError> {
+        self.prove(storage).await?;
         if first == next {
             return Ok(());
         }
@@ -250,13 +368,17 @@ impl PinnedScan {
         pool: &WorkerPool,
         files: Range<usize>,
     ) -> Result<(), ProtocolError> {
-        if files.is_empty() || files.end >= self.file_starts.len() {
+        if files.is_empty() || (self.durable.is_none() && files.end >= self.file_starts.len()) {
             return Err(corrupt());
         }
         let _charge = pool.scheduler().charge_memory(0, GET_AUTH_BYTES)?;
         let deadline = nabedra_rt::time::now() + GET_AUTH_TIMEOUT;
         for file in files {
-            let key = self.file_key(file)?;
+            let key = match self.indexed_shard(storage, file).await? {
+                Some(shard) => ObjectKey::parse_partition(&shard.file.object, self.table.id)
+                    .map_err(storage_failure)?,
+                None => self.file_key(file)?,
+            };
             timeout_at(deadline, storage.authorize_object(&key))
                 .await
                 .map_err(|_| {
@@ -325,6 +447,9 @@ fn filter_columns<'a>(predicate: &'a Predicate, names: &mut BTreeSet<&'a str>) {
     match predicate {
         Predicate::Comparison(comparison) => {
             names.insert(&comparison.column);
+        }
+        Predicate::Null(null) => {
+            names.insert(null.column());
         }
         Predicate::Logical(LogicalPredicate::And { args } | LogicalPredicate::Or { args }) => {
             for predicate in args {
@@ -454,6 +579,7 @@ impl ScanReader {
         options: BatchOptions,
     ) -> Result<ScanBatch, ProtocolError> {
         options.validate()?;
+        scan.prove(storage).await?;
         if cursor.exhausted() {
             self.file = None;
             return Ok(ScanBatch { cursor, data: None });

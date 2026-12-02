@@ -65,7 +65,7 @@ fn empty_global_and_grouped_queries() {
     let result = reduce_collect(&table, &query, [part], BUDGET).unwrap();
     assert_eq!(
         serde_json::to_string(&result).unwrap(),
-        r#"[{"n":0,"i_total":0,"f_total":0.0,"avg":null,"first":null,"last":null}]"#
+        r#"[{"n":0,"i_total":null,"f_total":null,"avg":null,"first":null,"last":null}]"#
     );
     assert_eq!(reduce_count(&table, &query, [], BUDGET).unwrap(), 1);
     query.limit = Some(0);
@@ -252,5 +252,51 @@ fn aggregate_body_group_and_memory_limits() {
             .unwrap_err()
             .message,
         "serialized result exceeds 8 MiB"
+    );
+}
+
+#[test]
+fn nullable_group_keys_and_partials_survive_worker_transport() {
+    let mut table = table();
+    table
+        .nullable_columns
+        .extend(["b".into(), "f".into(), "s".into()]);
+    let query = query(
+        &table,
+        json!(["b"]),
+        json!([
+            {"name":"all_rows", "fn":"count", "column":null},
+            {"name":"present", "fn":"count", "column":"s"},
+            {"name":"total", "fn":"sum", "column":"f"},
+            {"name":"mean", "fn":"avg", "column":"f"},
+            {"name":"least", "fn":"min", "column":"s"},
+            {"name":"greatest", "fn":"max", "column":"s"},
+        ]),
+        json!({"column":"total", "desc":false}),
+    );
+    let mut missing = row(1, 0.0, "missing", true);
+    missing.remove("b");
+    missing.remove("s");
+    missing.insert("f".into(), Scalar::Null);
+    let mut explicit = missing.clone();
+    explicit.insert("i".into(), Scalar::Int64(2));
+    explicit.insert("b".into(), Scalar::Null);
+    explicit.insert("s".into(), Scalar::Null);
+    let present = row(3, 5.0, "yes", true);
+    let mut same_group_null = row(4, 0.0, "none", true);
+    same_group_null.insert("f".into(), Scalar::Null);
+    same_group_null.remove("s");
+    let mut merged = Groups::default();
+    for rows in [vec![missing, present], vec![explicit, same_group_null]] {
+        let partition = across_worker(&table, &query, rows);
+        merge_into(&mut merged, partition, &query, BUDGET).unwrap();
+    }
+    let result = reduce_collect(&table, &query, [merged], BUDGET).unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!([
+            {"b":true, "all_rows":2, "present":1, "total":5.0, "mean":5.0, "least":"yes", "greatest":"yes"},
+            {"b":null, "all_rows":2, "present":0, "total":null, "mean":null, "least":null, "greatest":null},
+        ])
     );
 }

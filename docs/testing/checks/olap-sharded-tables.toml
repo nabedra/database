@@ -1,0 +1,12 @@
+id = "olap-sharded-tables"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G01", "OLAP-G02", "OLAP-G03", "OLAP-G04", "OLAP-G05", "OLAP-STR-G01"]
+scenarios = ["T01", "T02", "T03", "T04", "T05", "T06", "ST01", "ST04"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/sharded-tables",
+           "OlapShardedTables", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 3600
+needs = ["tlc"]
+result_parser = "tlc"

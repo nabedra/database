@@ -77,7 +77,7 @@ def bucket_policy(bucket):
             {
                 'Sid': 'RunObjects',
                 'Effect': 'Allow',
-                'Action': ['s3:GetObject', 's3:PutObject', 's3:DeleteObject',
+                'Action': ['s3:GetObject', 's3:PutObject', 's3:DeleteObject', 's3:DeleteObjectVersion',
                            's3:AbortMultipartUpload', 's3:ListMultipartUploadParts'],
                 'Resource': f'arn:aws:s3:::{bucket}/{PREFIX}*',
             },
@@ -87,6 +87,13 @@ def bucket_policy(bucket):
                 'Effect': 'Allow',
                 'Action': ['s3:ListBucket', 's3:ListBucketMultipartUploads'],
                 'Resource': f'arn:aws:s3:::{bucket}',
+            },
+            {
+                'Sid': 'ListRunVersions',
+                'Effect': 'Allow',
+                'Action': 's3:ListBucketVersions',
+                'Resource': f'arn:aws:s3:::{bucket}',
+                'Condition': {'StringLike': {'s3:prefix': f'{PREFIX}*'}},
             },
         ],
     }

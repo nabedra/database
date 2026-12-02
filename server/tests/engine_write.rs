@@ -2,17 +2,15 @@
 use nabedra_database_server::worker_pool::{WorkerPool, WorkerThreads};
 use nabedra_database_server::{engine::Engine, protocol, storage};
 use std::num::NonZeroUsize;
+#[path = "support/sharded.rs"]
+mod sharded;
 #[path = "support/storage.rs"]
 mod support;
 
 use nabedra_database_server::engine::MutationResult::{Count, Found, Null};
 use protocol::*;
-use std::{
-    future::Future,
-    sync::{Arc, Mutex},
-    task::Poll,
-};
-use storage::{Download, Namespace, ObjectStore, Storage, StorageError, WriteCondition};
+use std::sync::{Arc, Mutex};
+use storage::{Download, Namespace, ObjectKey, ObjectStore, Storage, StorageError, WriteCondition};
 use support::{Fake, ReadGate};
 
 fn row(id: i64, text: &str, number: f64) -> Row {
@@ -24,17 +22,14 @@ fn row(id: i64, text: &str, number: f64) -> Row {
     .into()
 }
 async fn fixture() -> (Engine<Fake>, TableDescriptor, WorkerThreads) {
-    fixture_with_legacy(false).await
-}
-async fn fixture_with_legacy(legacy: bool) -> (Engine<Fake>, TableDescriptor, WorkerThreads) {
     let storage = Storage::new(Fake::default(), Namespace::new("write/").unwrap());
-    storage.initialize_catalog().await.unwrap();
     let (pool, workers) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
     let engine = Engine::new(storage, pool, "1 B".parse().unwrap());
+    sharded::initialize(&engine).await;
     let payload = CreatePayload {
         name: "items".into(),
         schema: [
@@ -45,44 +40,9 @@ async fn fixture_with_legacy(legacy: bool) -> (Engine<Fake>, TableDescriptor, Wo
         .into(),
         key: "id".into(),
         format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
     };
-    let table = if legacy {
-        let table = TableDescriptor {
-            id: uuid::Uuid::new_v4(),
-            name: payload.name,
-            schema: payload.schema,
-            key: payload.key,
-            format: payload.format,
-        };
-        let rows = vec![row(5, "five", 5.0), row(-1, "minus", 1.0)];
-        let session = engine.coordinator().begin().await.unwrap();
-        let mut candidate = session.candidate();
-        candidate.tables.insert(
-            table.name.clone(),
-            storage::CatalogEntry {
-                id: table.id,
-                schema: table.schema.clone(),
-                key: table.key.clone(),
-                format: table.format,
-                row_count: rows.len() as u64,
-                data: storage::TableData::Legacy {
-                    snapshot: storage::ObjectKey::snapshot(table.id, session.commit_id())
-                        .as_str()
-                        .into(),
-                },
-            },
-        );
-        session
-            .publish(
-                candidate,
-                Some(nabedra_database_server::snapshot::encode(&table, &rows).unwrap()),
-            )
-            .await
-            .unwrap();
-        table
-    } else {
-        engine.create(payload).await.unwrap()
-    };
+    let table = engine.create(payload).await.unwrap();
     (engine, table, workers)
 }
 fn insert(table: &TableDescriptor, row: Row) -> Operation {
@@ -116,19 +76,39 @@ fn key(table: &TableDescriptor, id: i64) -> KeyPayload {
         key: Key::Int64(id),
     }
 }
-fn puts(engine: &Engine<Fake>) -> usize {
-    engine.storage().backend().state.lock().unwrap().puts
-}
-fn objects(engine: &Engine<Fake>) -> std::collections::BTreeMap<String, (Vec<u8>, String)> {
-    engine
-        .storage()
+fn data_objects(engine: &Engine<Fake>) -> std::collections::BTreeMap<String, (Vec<u8>, String)> {
+    let store = engine.storage();
+    store
         .backend()
         .state
         .lock()
         .unwrap()
         .objects
-        .clone()
+        .iter()
+        .filter(|(key, _)| key.starts_with("write/tables/"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
+
+fn take_parquet_reads(engine: &Engine<Fake>) -> Vec<String> {
+    let mut state = engine.storage().backend().state.lock().unwrap();
+    std::mem::take(&mut state.get_keys)
+        .into_iter()
+        .filter(|key| key.ends_with(".parquet"))
+        .collect()
+}
+
+fn head_key(table: &TableDescriptor) -> String {
+    format!("write/{}", ObjectKey::table_head(table.id).as_str())
+}
+
+async fn table_head<B: ObjectStore>(
+    engine: &Engine<B>,
+    table: &TableDescriptor,
+) -> storage::LoadedTableHead {
+    engine.storage().load_table_head(table.id).await.unwrap()
+}
+
 async fn persisted(engine: &Engine<Fake>, table: &TableDescriptor) -> Vec<Row> {
     // The real reader reloads and decodes the published snapshot.
     engine
@@ -147,18 +127,18 @@ async fn persisted(engine: &Engine<Fake>, table: &TableDescriptor) -> Vec<Row> {
         .unwrap()
 }
 async fn manifest(engine: &Engine<Fake>, table: &TableDescriptor) -> Vec<storage::PartitionFile> {
-    let catalog = engine.storage().load_catalog().await.unwrap().catalog;
-    let storage::TableData::Partitioned { files } = &catalog.tables[&table.name].data else {
-        panic!("changed mutations must publish partitions")
-    };
-    files.clone()
+    sharded::shards(engine.storage(), table)
+        .await
+        .into_iter()
+        .map(|shard| shard.file)
+        .collect()
 }
 fn error(error: ProtocolError, code: ErrorCode, outcome: Outcome) {
     assert_eq!((error.code, error.outcome), (code, outcome));
 }
 
 #[tokio::test]
-async fn documented_capacity_load_query_and_update() {
+async fn sharded_capacity_exceeds_the_old_table_limits() {
     use nabedra_database_server::config::{Config, ServeOptions};
 
     let config = Config::from_lookup(ServeOptions::default(), |name| match name {
@@ -167,11 +147,11 @@ async fn documented_capacity_load_query_and_update() {
     })
     .unwrap();
     let storage = Storage::new(Fake::default(), Namespace::new("capacity/").unwrap());
-    storage.initialize_catalog().await.unwrap();
     let (pool, workers) =
         WorkerPool::start_with_resources(config.resources(), tokio::runtime::Handle::current())
             .unwrap();
     let engine = Engine::new(storage, pool, config.options().partition_size);
+    sharded::initialize(&engine).await;
     let flags: Vec<_> = (0..9).map(|i| format!("c{i}")).collect();
     let table = engine
         .create(CreatePayload {
@@ -185,14 +165,18 @@ async fn documented_capacity_load_query_and_update() {
             .collect(),
             key: "id".into(),
             format: TableFormat::Parquet,
+            nullable_columns: Default::default(),
         })
         .await
         .unwrap();
 
-    // At 671 logical bytes per row, 100,000 rows are 8,864 bytes below 64 MiB.
+    // Keep requests small enough for normal worker admission while crossing
+    // both former table-wide limits with readable shards.
     let note = "x".repeat(534);
-    for start in (0..MAX_TABLE_ROWS).step_by(MAX_BATCH_ROWS) {
-        let rows = (start..start + MAX_BATCH_ROWS)
+    let row_count = MAX_TABLE_ROWS + 1_000;
+    let batch_size = 1_000;
+    for start in (0..row_count).step_by(batch_size) {
+        let rows = (start..start + batch_size)
             .map(|id| {
                 let mut row = Row::from([
                     ("id".into(), Scalar::Int64(id as i64)),
@@ -204,15 +188,20 @@ async fn documented_capacity_load_query_and_update() {
             .collect();
         assert_eq!(
             engine.mutate(batch(&table, rows)).await.unwrap(),
-            Count(MAX_BATCH_ROWS)
+            Count(batch_size)
         );
     }
     let files = manifest(&engine, &table).await;
     assert!(files.len() > 1);
+    let payload_bytes: u64 = files.iter().map(|file| file.payload_bytes).sum();
+    assert!(payload_bytes > MAX_DECODED_PAYLOAD_BYTES as u64);
     assert_eq!(
-        files.iter().map(|file| file.payload_bytes).sum::<u64>(),
-        (MAX_DECODED_PAYLOAD_BYTES - 8_864) as u64
+        files.iter().map(|file| file.row_count).sum::<u64>(),
+        row_count as u64
     );
+    let head = table_head(&engine, &table).await;
+    assert_eq!(head.snapshot().index.row_count, row_count as u64);
+    assert_eq!(head.snapshot().index.payload_bytes, payload_bytes);
     let mut query = QueryPayload {
         table_id: table.id,
         query: Query {
@@ -224,12 +213,9 @@ async fn documented_capacity_load_query_and_update() {
             limit: None,
         },
     };
-    assert_eq!(
-        engine.count(query.clone()).await.unwrap(),
-        MAX_TABLE_ROWS as u64
-    );
+    assert_eq!(engine.count(query.clone()).await.unwrap(), row_count as u64);
 
-    let last = MAX_TABLE_ROWS as i64 - 1;
+    let last = row_count as i64 - 1;
     query.query.limit = Some(2);
     query.query.order_by = Some(OrderBy {
         column: "id".into(),
@@ -339,10 +325,9 @@ async fn workflow_persists_rows_and_exact_results() {
         before_delete[3].payload_bytes
     );
     assert_eq!(after_delete[2].range.lower, before_delete[2].range.lower);
-    let loaded = engine.storage().load_catalog().await.unwrap();
-    let entry = &loaded.catalog.tables[&table.name];
-    assert_eq!(entry.row_count, 3);
-    assert!(matches!(entry.data, storage::TableData::Partitioned { .. }));
+    let head = table_head(&engine, &table).await;
+    assert_eq!(head.snapshot().index.row_count, 3);
+    assert_eq!(head.snapshot().index.shard_count, 3);
     for id in [1, 2, 4] {
         assert_eq!(
             engine
@@ -354,7 +339,7 @@ async fn workflow_persists_rows_and_exact_results() {
     }
     assert!(manifest(&engine, &table).await.is_empty());
     assert!(persisted(&engine, &table).await.is_empty());
-    let count = puts(&engine);
+    let before = table_head(&engine, &table).await;
     assert_eq!(
         engine
             .mutate(Operation::Delete(key(&table, -9)))
@@ -366,7 +351,9 @@ async fn workflow_persists_rows_and_exact_results() {
         engine.mutate(update(&table, -9, Row::new())).await.unwrap(),
         Found(false)
     );
-    assert_eq!(puts(&engine), count);
+    let after = table_head(&engine, &table).await;
+    assert_eq!(after.snapshot(), before.snapshot());
+    assert_eq!(after.revision(), before.revision() + 2);
     assert_eq!(
         engine
             .mutate(insert(&table, row(-9, "negative", 0.0)))
@@ -385,11 +372,12 @@ async fn workflow_persists_rows_and_exact_results() {
             schema: table.schema.clone(),
             key: table.key.clone(),
             format: table.format,
+            nullable_columns: table.nullable_columns.clone(),
         })
         .await
         .unwrap();
     assert_ne!(replacement.id, table.id);
-    let before = objects(&engine);
+    let before = table_head(&engine, &replacement).await;
     error(
         engine
             .mutate(insert(&table, row(8, "stale", 8.0)))
@@ -398,12 +386,13 @@ async fn workflow_persists_rows_and_exact_results() {
         ErrorCode::NotFound,
         Outcome::NotApplied,
     );
-    assert_eq!(objects(&engine), before);
+    assert_eq!(table_head(&engine, &replacement).await, before);
+    assert!(persisted(&engine, &replacement).await.is_empty());
     workers.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn batches_are_atomic_and_no_ops_skip_all_puts() {
+async fn rejected_batches_and_no_ops_keep_the_snapshot_while_recording_receipts() {
     let (engine, table, workers) = fixture().await;
     engine
         .mutate(insert(&table, row(1, "one", 1.0)))
@@ -413,8 +402,8 @@ async fn batches_are_atomic_and_no_ops_skip_all_puts() {
         .mutate(insert(&table, row(10, "ten", 10.0)))
         .await
         .unwrap();
-    let before = objects(&engine);
-    let put_count = puts(&engine);
+    let before = table_head(&engine, &table).await;
+    take_parquet_reads(&engine);
     error(
         engine
             .mutate(batch(
@@ -429,7 +418,7 @@ async fn batches_are_atomic_and_no_ops_skip_all_puts() {
         ErrorCode::Conflict,
         Outcome::NotApplied,
     );
-    let gets = engine.storage().backend().state.lock().unwrap().gets;
+    take_parquet_reads(&engine);
     error(
         engine
             .mutate(batch(&table, vec![row(-3, "a", 0.0), row(-3, "b", 0.0)]))
@@ -438,13 +427,10 @@ async fn batches_are_atomic_and_no_ops_skip_all_puts() {
         ErrorCode::Conflict,
         Outcome::NotApplied,
     );
-    assert_eq!(
-        engine.storage().backend().state.lock().unwrap().gets,
-        gets + 1
-    );
+    assert!(take_parquet_reads(&engine).is_empty());
     let mut invalid = row(3, "bad", 3.0);
     invalid.insert("text".into(), Scalar::Bool(false));
-    let gets = engine.storage().backend().state.lock().unwrap().gets;
+    take_parquet_reads(&engine);
     error(
         engine
             .mutate(batch(&table, vec![row(2, "two", 2.0), invalid]))
@@ -453,10 +439,9 @@ async fn batches_are_atomic_and_no_ops_skip_all_puts() {
         ErrorCode::ValidationError,
         Outcome::NotApplied,
     );
-    assert_eq!(
-        engine.storage().backend().state.lock().unwrap().gets,
-        gets + 1,
-        "invalid input must fail before snapshot GET"
+    assert!(
+        take_parquet_reads(&engine).is_empty(),
+        "invalid input must fail before shard GET"
     );
     assert_eq!(
         engine.mutate(batch(&table, vec![])).await.unwrap(),
@@ -503,56 +488,106 @@ async fn batches_are_atomic_and_no_ops_skip_all_puts() {
         ErrorCode::UnsupportedOperation,
         Outcome::NotApplied,
     );
+    let after = table_head(&engine, &table).await;
+    assert_eq!(after.snapshot(), before.snapshot());
+    assert_ne!(after.decision_head(), before.decision_head());
     assert_eq!(
-        objects(&engine),
-        before,
-        "catalog bytes, ETag and snapshot references must stay unchanged"
+        persisted(&engine, &table).await,
+        vec![row(1, "one", 1.0), row(10, "ten", 10.0)]
     );
-    assert_eq!(puts(&engine), put_count);
     workers.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn concurrent_clones_serialize_before_loading_catalog() {
+async fn concurrent_clones_rebase_on_the_winning_head_without_a_namespace_cas() {
     let (engine, table, workers) = fixture().await;
+    engine
+        .mutate(insert(&table, row(0, "base", 0.0)))
+        .await
+        .unwrap();
+    let file = manifest(&engine, &table).await.remove(0);
+    let other = engine
+        .create(CreatePayload {
+            name: "other".into(),
+            schema: table.schema.clone(),
+            key: table.key.clone(),
+            format: table.format,
+            nullable_columns: table.nullable_columns.clone(),
+        })
+        .await
+        .unwrap();
+    let store = engine.storage();
+    let namespace = store.load_table_namespace().await.unwrap();
     let gate = Arc::new(ReadGate::default());
-    engine.storage().backend().state.lock().unwrap().read_gate = Some(gate.clone());
+    store
+        .backend()
+        .state
+        .lock()
+        .unwrap()
+        .read_gates
+        .insert(format!("write/{}", file.object), gate.clone());
     let first = engine.clone();
     let op = insert(&table, row(1, "first", 1.0));
     let task = tokio::spawn(async move { first.mutate(op).await });
-    gate.entered.acquire().await.unwrap().forget();
-    let second = engine.clone();
-    let mut pending = std::pin::pin!(second.mutate(insert(&table, row(2, "second", 2.0))));
-    let gets = engine.storage().backend().state.lock().unwrap().gets;
-    std::future::poll_fn(|cx| {
-        assert!(pending.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert_eq!(
+            engine
+                .mutate(insert(&other, row(1, "other", 1.0)))
+                .await
+                .unwrap(),
+            Null
+        );
+        assert_eq!(
+            engine
+                .mutate(insert(&table, row(2, "second", 2.0)))
+                .await
+                .unwrap(),
+            Null
+        );
     })
-    .await;
-    assert_eq!(engine.storage().backend().state.lock().unwrap().gets, gets);
+    .await
+    .unwrap();
+    let winning_head = table_head(&engine, &table).await;
+    let other_head = table_head(&engine, &other).await;
     gate.release.add_permits(1);
     assert_eq!(task.await.unwrap().unwrap(), Null);
-    assert_eq!(pending.await.unwrap(), Null);
+    let rebased = table_head(&engine, &table).await;
+    assert_eq!(rebased.revision(), winning_head.revision() + 1);
+    assert_eq!(table_head(&engine, &other).await, other_head);
+    assert_eq!(store.load_table_namespace().await.unwrap(), namespace);
     assert_eq!(
         persisted(&engine, &table).await,
-        vec![row(1, "first", 1.0), row(2, "second", 2.0)]
+        vec![
+            row(0, "base", 0.0),
+            row(1, "first", 1.0),
+            row(2, "second", 2.0)
+        ]
     );
+    assert_eq!(persisted(&engine, &other).await, vec![row(1, "other", 1.0)]);
     workers.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn candidate_limit_precedes_put_and_publication_uncertainty_propagates() {
+async fn oversized_row_keeps_the_snapshot_and_uncertain_head_publication_propagates() {
     let (engine, table, workers) = fixture().await;
-    let before = objects(&engine);
-    let put_count = puts(&engine);
-    let huge = row(1, &"x".repeat(MAX_DECODED_PAYLOAD_BYTES), 1.0);
+    let before = table_head(&engine, &table).await;
+    let data = data_objects(&engine);
+    // Fits the request body but exceeds the single-row decoded shard budget.
+    let huge = row(1, &"x".repeat(MAX_BODY_BYTES - 4_096), 1.0);
     error(
         engine.mutate(insert(&table, huge)).await.unwrap_err(),
         ErrorCode::LimitExceeded,
         Outcome::NotApplied,
     );
-    assert_eq!(puts(&engine), put_count);
-    assert_eq!(objects(&engine), before);
+    let rejected = table_head(&engine, &table).await;
+    assert_eq!(rejected.snapshot(), before.snapshot());
+    assert_eq!(rejected.revision(), before.revision() + 1);
+    assert_eq!(data_objects(&engine), data);
     engine
         .storage()
         .backend()
@@ -560,10 +595,7 @@ async fn candidate_limit_precedes_put_and_publication_uncertainty_propagates() {
         .lock()
         .unwrap()
         .put_faults
-        .insert(
-            "write/catalog.json".into(),
-            (StorageError::Ambiguous, false),
-        );
+        .insert(head_key(&table), (StorageError::Ambiguous, false));
     error(
         engine
             .mutate(insert(&table, row(2, "unknown", 2.0)))
@@ -572,21 +604,18 @@ async fn candidate_limit_precedes_put_and_publication_uncertainty_propagates() {
         ErrorCode::OutcomeUnknown,
         Outcome::Unknown,
     );
-    assert_eq!(puts(&engine), put_count + 2);
-    assert_eq!(
-        engine.storage().backend().state.lock().unwrap().objects["write/catalog.json"],
-        before["write/catalog.json"]
-    );
+    assert_eq!(table_head(&engine, &table).await, rejected);
     assert!(persisted(&engine, &table).await.is_empty());
     workers.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn legacy_noop_stays_legacy_then_changed_rows_migrate() {
-    let (engine, table, workers) = fixture_with_legacy(true).await;
+async fn schema_generations_preserve_shards_and_reject_a_queued_column_rebind() {
+    let (engine, table, workers) = fixture().await;
+    let store = engine.storage();
     let rows = [row(5, "five", 5.0), row(-1, "minus", 1.0)];
-    let before = objects(&engine);
-    let count = puts(&engine);
+    engine.mutate(batch(&table, rows.to_vec())).await.unwrap();
+    let before = table_head(&engine, &table).await;
     assert_eq!(
         engine
             .mutate(upsert(&table, rows[0].clone()))
@@ -594,35 +623,84 @@ async fn legacy_noop_stays_legacy_then_changed_rows_migrate() {
             .unwrap(),
         Null
     );
-    assert_eq!(objects(&engine), before);
-    assert_eq!(puts(&engine), count);
-    assert!(
-        engine
-            .storage()
-            .load_catalog()
-            .await
-            .unwrap()
-            .catalog
-            .tables[&table.name]
-            .legacy_snapshot()
-            .is_ok()
+    assert_eq!(
+        table_head(&engine, &table).await.snapshot(),
+        before.snapshot()
     );
+
+    let fence = store.load_table_namespace().await.unwrap().fence();
+    let stale_update = Request {
+        request_id: uuid::Uuid::new_v4(),
+        operation: update(
+            &table,
+            -1,
+            [("text".into(), Scalar::Utf8("stale".into()))].into(),
+        ),
+    };
+    let update_body = serde_json::to_vec(&stale_update).unwrap();
+    store
+        .bind_table_request(
+            stale_update.request_id,
+            table.id,
+            &update_body,
+            fence,
+            Some(&before),
+        )
+        .await
+        .unwrap();
+    let add = Operation::AddColumn(AddColumnPayload {
+        table_id: table.id,
+        column: "text".into(),
+        column_type: ColumnType::Utf8,
+    });
+    engine
+        .execute(Operation::DropColumn(DropColumnPayload {
+            table_id: table.id,
+            column: "text".into(),
+        }))
+        .await
+        .unwrap();
+    engine.execute(add).await.unwrap();
+    let current = engine.describe(table.name.clone()).await.unwrap();
+    assert_eq!(current.id, table.id);
+    assert!(current.column_ids["text"] > before.snapshot().last_column_id);
+    assert_eq!(current.column_ids["id"], table.column_ids["id"]);
+    assert_eq!(current.column_ids["number"], table.column_ids["number"]);
+    assert!(current.nullable_columns.contains("text"));
+    assert_eq!(
+        table_head(&engine, &table).await.snapshot().index,
+        before.snapshot().index
+    );
+    let result = engine
+        .execute_table_mutation(&update_body, fence, Some(&table))
+        .await
+        .unwrap();
+    assert_eq!(result.status, 409);
+    let response: ErrorResponse = serde_json::from_slice(&result.body).unwrap();
+    error(response.error, ErrorCode::Conflict, Outcome::NotApplied);
+    let mut expected = rows.to_vec();
+    expected.reverse();
+    for row in &mut expected {
+        row.insert("text".into(), Scalar::Null);
+    }
+    assert_eq!(persisted(&engine, &table).await, expected);
+    let files = manifest(&engine, &table).await;
     assert_eq!(
         engine
             .mutate(update(
-                &table,
+                &current,
                 -1,
-                [("text".into(), Scalar::Utf8("changed".into()))].into()
+                [("text".into(), Scalar::Utf8("fresh".into()))].into()
             ))
             .await
             .unwrap(),
         Found(true)
     );
-    assert_eq!(manifest(&engine, &table).await.len(), 2);
-    assert_eq!(
-        persisted(&engine, &table).await,
-        vec![row(-1, "changed", 1.0), row(5, "five", 5.0)]
-    );
+    let after = manifest(&engine, &table).await;
+    assert_ne!(after[0].object, files[0].object);
+    assert_eq!(after[1], files[1]);
+    expected[0].insert("text".into(), Scalar::Utf8("fresh".into()));
+    assert_eq!(persisted(&engine, &table).await, expected);
     workers.shutdown().await.unwrap();
 }
 
@@ -653,19 +731,27 @@ impl ObjectStore for GatedBackend {
     ) -> Result<String, StorageError> {
         self.fake.put(key, bytes, condition).await
     }
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<storage::KeyPage, StorageError> {
+        self.fake.list_keys(prefix, after, limit).await
+    }
 }
 
 #[tokio::test]
 async fn mutation_workers_overlap_and_drain_without_publication_on_error() {
     for missing in [false, true] {
         let storage = Storage::new(GatedBackend::default(), Namespace::new("gated/").unwrap());
-        storage.initialize_catalog().await.unwrap();
         let (pool, workers) = WorkerPool::start(
             NonZeroUsize::new(2).unwrap(),
             tokio::runtime::Handle::current(),
         )
         .unwrap();
         let engine = Engine::new(storage, pool, "1 B".parse().unwrap());
+        sharded::initialize(&engine).await;
         let table = engine
             .create(CreatePayload {
                 name: "items".into(),
@@ -677,6 +763,7 @@ async fn mutation_workers_overlap_and_drain_without_publication_on_error() {
                 .into(),
                 key: "id".into(),
                 format: TableFormat::Parquet,
+                nullable_columns: Default::default(),
             })
             .await
             .unwrap();
@@ -687,10 +774,8 @@ async fn mutation_workers_overlap_and_drain_without_publication_on_error() {
             ))
             .await
             .unwrap();
-        let captured = engine.storage().load_catalog().await.unwrap().catalog;
-        let storage::TableData::Partitioned { files } = &captured.tables[&table.name].data else {
-            panic!()
-        };
+        let shards = sharded::shards(engine.storage(), &table).await;
+        let files = [&shards[0].file, &shards[1].file];
         let gates: Vec<_> = files
             .iter()
             .map(|file| {
@@ -716,16 +801,7 @@ async fn mutation_workers_overlap_and_drain_without_publication_on_error() {
                 .objects
                 .remove(&format!("gated/{}", files[0].object));
         }
-        let before = engine
-            .storage()
-            .backend()
-            .fake
-            .state
-            .lock()
-            .unwrap()
-            .objects
-            .clone();
-        let puts = engine.storage().backend().fake.state.lock().unwrap().puts;
+        let before = table_head(&engine, &table).await;
         let writer = engine.clone();
         // Both new keys route to different original file ordinals.
         let op = batch(
@@ -768,33 +844,16 @@ async fn mutation_workers_overlap_and_drain_without_publication_on_error() {
             .await
             .unwrap();
         assert!(!task.is_finished(), "must drain the second admitted worker");
-        assert_eq!(
-            engine.storage().backend().fake.state.lock().unwrap().puts,
-            puts
-        );
+        assert_eq!(table_head(&engine, &table).await, before);
         gates[1].release.add_permits(1);
         let result = task.await.unwrap();
         if missing {
             error(
                 result.unwrap_err(),
-                ErrorCode::StorageUnavailable,
-                Outcome::NotApplied,
+                ErrorCode::OutcomeUnknown,
+                Outcome::Unknown,
             );
-            assert_eq!(
-                engine
-                    .storage()
-                    .backend()
-                    .fake
-                    .state
-                    .lock()
-                    .unwrap()
-                    .objects,
-                before
-            );
-            assert_eq!(
-                engine.storage().backend().fake.state.lock().unwrap().puts,
-                puts
-            );
+            assert_eq!(table_head(&engine, &table).await, before);
         } else {
             assert_eq!(result.unwrap(), Count(2));
             assert_eq!(
@@ -837,6 +896,7 @@ async fn utf8_keys_route_by_typed_order_and_reuse_adjacent_files() {
             .into(),
             key: "id".into(),
             format: TableFormat::Parquet,
+            nullable_columns: Default::default(),
         })
         .await
         .unwrap();
@@ -864,15 +924,15 @@ async fn utf8_keys_route_by_typed_order_and_reuse_adjacent_files() {
     );
     let old = manifest(&engine, &table).await;
     assert_eq!(old.len(), 4);
-    let gets = engine.storage().backend().state.lock().unwrap().gets;
+    take_parquet_reads(&engine);
     assert_eq!(
         engine.mutate(upsert(&table, row("2", true))).await.unwrap(),
         Null
     );
     assert_eq!(
-        engine.storage().backend().state.lock().unwrap().gets,
-        gets + 2,
-        "keyed mutation fetches catalog and owner only"
+        take_parquet_reads(&engine),
+        [format!("write/{}", old[2].object)],
+        "keyed mutation must fetch only the owning shard"
     );
     let changed = manifest(&engine, &table).await;
     assert_eq!(old[0], changed[0]);
@@ -908,58 +968,190 @@ async fn utf8_keys_route_by_typed_order_and_reuse_adjacent_files() {
 }
 
 #[tokio::test]
-async fn retained_metadata_counts_toward_global_candidate_limits() {
-    for payload_limit in [false, true] {
-        let (engine, table, workers) = fixture().await;
+async fn retained_neighbor_metadata_can_exceed_the_old_table_limits() {
+    let (engine, table, workers) = fixture().await;
+    let store = engine.storage();
+    engine
+        .mutate(batch(
+            &table,
+            vec![row(-1, "left", 0.0), row(1, "right", 0.0)],
+        ))
+        .await
+        .unwrap();
+    let mut shards = sharded::shards(store, &table).await;
+    let neighbor = shards.pop().unwrap();
+    // Model a large retained suffix with realistic per-shard accounting. Only
+    // the left shard needs physical data for this keyed mutation.
+    let neighbors = 16;
+    let rows = MAX_TABLE_ROWS as u64 / neighbors + 1;
+    let payload = MAX_DECODED_PAYLOAD_BYTES as u64 / neighbors + 1;
+    let generation = uuid::Uuid::new_v4();
+    for n in 0..neighbors {
+        let start = 1 + (n * rows) as i64;
+        let mut shard = neighbor.clone();
+        shard.file.range = storage::KeyRange {
+            lower: Some(Key::Int64(start)),
+            upper: (n + 1 < neighbors).then_some(Key::Int64(start + rows as i64)),
+        };
+        shard.file.object = ObjectKey::partition(table.id, generation, n as u32)
+            .as_str()
+            .into();
+        shard.file.row_count = rows;
+        shard.file.byte_size = payload;
+        shard.file.payload_bytes = payload;
+        shards.push(shard);
+    }
+    let index = store
+        .build_range_index(table.id, ColumnType::Int64, &shards)
+        .await
+        .unwrap();
+    {
+        let mut state = store.backend().state.lock().unwrap();
+        let (bytes, _) = state.objects.get_mut(&head_key(&table)).unwrap();
+        let mut head: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        head["snapshot"]["index"] = serde_json::to_value(&index).unwrap();
+        *bytes = serde_json::to_vec(&head).unwrap();
+    }
+    take_parquet_reads(&engine);
+    assert_eq!(
         engine
-            .mutate(batch(
+            .mutate(insert(&table, row(-2, "new", 0.0)))
+            .await
+            .unwrap(),
+        Null
+    );
+    assert_eq!(
+        take_parquet_reads(&engine),
+        [format!("write/{}", shards[0].file.object)]
+    );
+    let after = table_head(&engine, &table).await;
+    assert_eq!(after.snapshot().index.row_count, index.row_count + 1);
+    assert!(after.snapshot().index.payload_bytes > index.payload_bytes);
+    let after_shards = sharded::shards(store, &table).await;
+    assert_eq!(
+        &after_shards[after_shards.len() - neighbors as usize..],
+        &shards[1..]
+    );
+    assert_eq!(
+        engine.get(key(&table, -2)).await.unwrap(),
+        Some(row(-2, "new", 0.0))
+    );
+    workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
+    let store = Storage::new(Fake::default(), Namespace::new("wide-alter/").unwrap());
+    let (pool, workers) = WorkerPool::start(
+        NonZeroUsize::new(2).unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let engine = Engine::new(store, pool, Default::default());
+    sharded::initialize(&engine).await;
+    let table = engine
+        .create(CreatePayload {
+            name: "items".into(),
+            schema: [("id".into(), ColumnType::Int64)].into(),
+            key: "id".into(),
+            format: TableFormat::Parquet,
+            nullable_columns: Default::default(),
+        })
+        .await
+        .unwrap();
+    let item = |id| Row::from([("id".into(), Scalar::Int64(id))]);
+    for start in [0, 10_000, 20_000, 30_000] {
+        let rows = (start..start + 10_000).map(item).collect();
+        assert_eq!(
+            engine.mutate(batch(&table, rows)).await.unwrap(),
+            Count(10_000)
+        );
+    }
+    let old = manifest(&engine, &table).await;
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].row_count, 40_000);
+
+    engine
+        .execute(Operation::AddColumn(AddColumnPayload {
+            table_id: table.id,
+            column: "extra".into(),
+            column_type: ColumnType::Int64,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(manifest(&engine, &table).await, old);
+    let mut last = item(39_999);
+    last.insert("extra".into(), Scalar::Null);
+    assert_eq!(engine.get(key(&table, 39_999)).await.unwrap(), Some(last));
+
+    let mut query = QueryPayload {
+        table_id: table.id,
+        query: Query {
+            select: Some(vec!["extra".into()]),
+            filter: Some(
+                serde_json::from_value(serde_json::json!({
+                    "op": "is_null", "column": "extra"
+                }))
+                .unwrap(),
+            ),
+            group_by: None,
+            aggregates: None,
+            order_by: None,
+            limit: None,
+        },
+    };
+    assert_eq!(engine.count(query.clone()).await.unwrap(), 40_000);
+    query.query.limit = Some(2);
+    assert_eq!(
+        engine.collect(query.clone()).await.unwrap(),
+        vec![Row::from([("extra".into(), Scalar::Null)]); 2]
+    );
+
+    // The conflict is discovered after earlier segments could have staged.
+    let before = table_head(&engine, &table).await;
+    let conflict = engine
+        .mutate(batch(&table, vec![item(-1), item(39_999)]))
+        .await
+        .unwrap_err();
+    error(conflict, ErrorCode::Conflict, Outcome::NotApplied);
+    assert_eq!(
+        table_head(&engine, &table).await.snapshot(),
+        before.snapshot()
+    );
+    assert_eq!(engine.get(key(&table, -1)).await.unwrap(), None);
+
+    assert_eq!(
+        engine
+            .mutate(update(
                 &table,
-                vec![row(-1, "left", 0.0), row(1, "right", 0.0)],
+                39_999,
+                Row::from([("extra".into(), Scalar::Int64(7))])
             ))
             .await
-            .unwrap();
-        // Model a large retained neighbor using catalog accounting, without
-        // allocating cap-sized fixtures. Only the small left file is fetched.
-        let mut catalog = engine.storage().load_catalog().await.unwrap().catalog;
-        let entry = catalog.tables.get_mut(&table.name).unwrap();
-        let storage::TableData::Partitioned { files } = &mut entry.data else {
-            panic!()
+            .unwrap(),
+        Found(true)
+    );
+    let after = manifest(&engine, &table).await;
+    assert!(after.len() > 1);
+    assert_eq!(after.first().unwrap().range.lower, old[0].range.lower);
+    assert_eq!(after.last().unwrap().range.upper, old[0].range.upper);
+    for pair in after.windows(2) {
+        assert_eq!(pair[0].range.upper, pair[1].range.lower);
+        let Some(Key::Int64(separator)) = pair[1].range.lower else {
+            panic!("missing separator")
         };
-        if payload_limit {
-            files[1].payload_bytes = MAX_DECODED_PAYLOAD_BYTES as u64 - files[0].payload_bytes;
-        } else {
-            files[1].row_count = MAX_TABLE_ROWS as u64 - files[0].row_count;
-            entry.row_count = MAX_TABLE_ROWS as u64;
+        for id in [separator - 1, separator] {
+            assert_eq!(
+                engine.get(key(&table, id)).await.unwrap().unwrap()["id"],
+                Scalar::Int64(id)
+            );
         }
-        let bytes = catalog.encode().unwrap();
-        engine
-            .storage()
-            .backend()
-            .state
-            .lock()
-            .unwrap()
-            .objects
-            .get_mut("write/catalog.json")
-            .unwrap()
-            .0 = bytes;
-        let before = objects(&engine);
-        let count = puts(&engine);
-        let op = if payload_limit {
-            update(
-                &table,
-                -1,
-                [("text".into(), Scalar::Utf8("longer left".into()))].into(),
-            )
-        } else {
-            insert(&table, row(-2, "new", 0.0))
-        };
-        error(
-            engine.mutate(op).await.unwrap_err(),
-            ErrorCode::LimitExceeded,
-            Outcome::NotApplied,
-        );
-        assert_eq!(puts(&engine), count);
-        assert_eq!(objects(&engine), before);
-        workers.shutdown().await.unwrap();
     }
+    assert_eq!(
+        engine.get(key(&table, 39_999)).await.unwrap().unwrap()["extra"],
+        Scalar::Int64(7)
+    );
+    query.query.limit = None;
+    assert_eq!(engine.count(query).await.unwrap(), 39_999);
+    workers.shutdown().await.unwrap();
 }

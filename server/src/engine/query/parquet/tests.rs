@@ -14,6 +14,8 @@ fn fixture(key: &str) -> (TableDescriptor, PartitionFile, Vec<Row>, Vec<u8>) {
         name: "items".into(),
         key: key.into(),
         format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: Default::default(),
         schema: [
             ("id".into(), ColumnType::Int64),
             ("name".into(), ColumnType::Utf8),
@@ -151,7 +153,7 @@ fn partition_get_and_collect_match_row_evaluation() {
             for limit in [None, Some(0), Some(20), Some(1100)] {
                 query.limit = limit;
                 assert_eq!(
-                    try_collect(&table, &file, bytes.clone(), &query, &mut None),
+                    try_collect(&table, &file, bytes.clone(), &query, &mut None, u64::MAX),
                     Some((
                         rows.len(),
                         payload,
@@ -162,7 +164,7 @@ fn partition_get_and_collect_match_row_evaluation() {
         }
         query.select = None;
         assert_eq!(
-            try_collect(&table, &file, bytes, &query, &mut None)
+            try_collect(&table, &file, bytes, &query, &mut None, u64::MAX)
                 .unwrap()
                 .2,
             query::local_collect(&table, &query, rows)
@@ -190,7 +192,8 @@ fn partition_collect_keeps_overflow_candidate() {
     file.range.upper = None;
     let mut query = count_query(json!(null));
     query.limit = None;
-    let (_, _, candidates) = try_collect(&table, &file, bytes, &query, &mut None).unwrap();
+    let (_, _, candidates) =
+        try_collect(&table, &file, bytes, &query, &mut None, u64::MAX).unwrap();
     assert_eq!(candidates.len(), MAX_RESULT_ROWS + 1);
     assert_eq!(
         query::reduce_collect(&table, &query, &candidates)
@@ -254,12 +257,12 @@ fn check_rejection(table: &TableDescriptor, file: &PartitionFile, bytes: Bytes, 
     let key = file.range.lower.as_ref().unwrap();
     assert!(try_count(table, file, bytes.clone(), query).is_none());
     assert!(try_get(table, file, bytes.clone(), key, &mut None).is_none());
-    assert!(try_collect(table, file, bytes.clone(), query, &mut None).is_none());
+    assert!(try_collect(table, file, bytes.clone(), query, &mut None, u64::MAX).is_none());
     let no_rows = Query {
         limit: Some(0),
         ..query.clone()
     };
-    assert!(try_collect(table, file, bytes.clone(), &no_rows, &mut None).is_none());
+    assert!(try_collect(table, file, bytes.clone(), &no_rows, &mut None, u64::MAX).is_none());
     let file = partition::ReadFile::Partition(file.clone());
     let expected = partition::decode_downloaded(table, &file, bytes.to_vec())
         .err()
@@ -317,14 +320,7 @@ fn partition_reads_reject_bad_keys_and_unfiltered_columns() {
     let bad_utf8 = replace(&bytes, "item 2049 é".as_bytes(), b"item 2049 \xff ");
     check_rejection(&table, &file, bad_utf8, &query);
 
-    let task_limit = snapshot::memory_shape(
-        &table,
-        file.row_count as usize,
-        file.payload_bytes as usize,
-        bytes.len(),
-    )
-    .unwrap();
-    crate::scheduling::with_task_limit(task_limit - 1, || {
+    crate::scheduling::with_task_limit(4096, || {
         check_rejection(&table, &file, Bytes::from(bytes), &query);
     });
 }
@@ -360,12 +356,168 @@ fn partition_reads_reject_null_in_unselected_column() {
     check_rejection(&table, &file, bytes, &query);
 }
 
+#[test]
+fn old_wide_shard_supports_get_count_collect_and_aggregate() {
+    use crate::{
+        engine::aggregate,
+        protocol::{Aggregate, AggregateFn},
+    };
+    let mut table = TableDescriptor {
+        id: uuid::Uuid::from_u128(1),
+        name: "items".into(),
+        key: "id".into(),
+        format: TableFormat::Parquet,
+        schema: [("id".into(), ColumnType::Int64)].into(),
+        nullable_columns: Default::default(),
+        column_ids: [("id".into(), 1)].into(),
+    };
+    let rows = (0..40_000)
+        .map(|id| Row::from([("id".into(), Scalar::Int64(id))]))
+        .collect();
+    let mut partitions = snapshot::encode_partition_range(
+        &table,
+        rows,
+        KeyRange {
+            lower: None,
+            upper: None,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(partitions.len(), 1);
+    let part = partitions.pop().unwrap();
+    let file = PartitionFile {
+        object: String::new(),
+        range: part.range,
+        row_count: part.row_count,
+        byte_size: part.bytes.len() as u64,
+        payload_bytes: part.payload_bytes,
+    };
+    table.schema.insert("value".into(), ColumnType::Int64);
+    table.nullable_columns.insert("value".into());
+    table.column_ids.insert("value".into(), 2);
+    let key = Key::Int64(39_999);
+    let stored = Bytes::from(part.bytes.clone());
+    assert!(try_get(&table, &file, stored, &key, &mut None).is_none());
+    let file = partition::ReadFile::Partition(file);
+
+    let (_, payload, row) = partition::get_input(
+        &table,
+        &file,
+        ReadInput::Downloaded(part.bytes.clone(), &mut None),
+        &key,
+    )
+    .unwrap();
+    assert_eq!(payload, part.payload_bytes as usize);
+    assert_eq!(row.unwrap()["value"], Scalar::Null);
+
+    let mut query = count_query(json!({"op":"is_null", "column":"value"}));
+    query.limit = Some(2);
+    query.select = Some(vec!["value".into()]);
+    let (_, _, count) =
+        partition::count_downloaded(&table, &file, part.bytes.clone(), &query).unwrap();
+    assert_eq!(count, 40_000);
+    let (_, _, candidates) = partition::collect_input(
+        &table,
+        &file,
+        ReadInput::Downloaded(part.bytes.clone(), &mut None),
+        &query,
+    )
+    .unwrap();
+    let result = super::super::reduce_collect(&table, &query, &candidates).unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!([{"value":null},{"value":null}])
+    );
+
+    query.select = None;
+    query.limit = None;
+    query.aggregates = Some(vec![
+        Aggregate {
+            name: "all_rows".into(),
+            function: AggregateFn::Count,
+            column: None,
+        },
+        Aggregate {
+            name: "present".into(),
+            function: AggregateFn::Count,
+            column: Some("value".into()),
+        },
+        Aggregate {
+            name: "total".into(),
+            function: AggregateFn::Sum,
+            column: Some("value".into()),
+        },
+    ]);
+    let (_, _, groups) = partition::fold_downloaded(
+        &table,
+        &file,
+        part.bytes.clone(),
+        &query,
+        128 << 20,
+        &mut None,
+    )
+    .unwrap();
+    let result = aggregate::reduce_collect(&table, &query, [groups], 128 << 20).unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!([{"all_rows":40000,"present":0,"total":null}])
+    );
+    let crate::engine::partition::ReadFile::Partition(file) = file else {
+        unreachable!()
+    };
+    let operation = crate::protocol::Operation::Update(crate::protocol::UpdatePayload {
+        table_id: table.id,
+        key: key.clone(),
+        values: Row::from([("value".into(), Scalar::Int64(17))]),
+    });
+    let mut rewritten = Vec::new();
+    let (result, changed) = crate::scheduling::with_task_limit(128 << 20, || {
+        crate::engine::mutation::rewrite(
+            &table,
+            &file,
+            Bytes::from(part.bytes),
+            &operation,
+            Default::default(),
+            |result, changed| Ok((result.clone(), changed)),
+            |_, part| {
+                rewritten.push(part);
+                Ok(())
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(result, crate::engine::MutationResult::Found(true));
+    assert!(changed);
+    assert!(rewritten.len() > 1);
+    assert_eq!(
+        rewritten.iter().map(|shard| shard.row_count).sum::<u64>(),
+        40_000
+    );
+    assert!(
+        rewritten
+            .windows(2)
+            .all(|pair| pair[0].range.upper == pair[1].range.lower)
+    );
+    let last = rewritten.pop().unwrap();
+    let file = PartitionFile {
+        object: String::new(),
+        range: last.range,
+        row_count: last.row_count,
+        byte_size: last.bytes.len() as u64,
+        payload_bytes: last.payload_bytes,
+    };
+    let (_, _, row) =
+        snapshot::read_partition_key(&table, Bytes::from(last.bytes), &file, &key).unwrap();
+    assert_eq!(row.unwrap()["value"], Scalar::Int64(17));
+}
+
 async fn identified(
-    engine: &crate::engine::Engine<crate::test_storage::Fake>,
+    engine: &crate::engine::Engine<crate::engine::partition_cache::tests::CountingStore>,
     fence: crate::storage::CatalogFence,
     operation: &str,
     payload: serde_json::Value,
-    snapshot: Option<crate::storage::LoadedClusterCatalog>,
+    snapshot: Option<crate::storage::ReaderPin>,
 ) -> serde_json::Value {
     let request = json!({
         "request_id": nabedra_rt::ids::uuid_v4(),
@@ -373,7 +525,11 @@ async fn identified(
         "payload": payload
     });
     let response = engine
-        .execute_identified(serde_json::to_vec(&request).unwrap(), fence, snapshot)
+        .execute_table_request(
+            &serde_json::to_vec(&request).unwrap(),
+            fence,
+            snapshot.as_ref(),
+        )
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
@@ -385,9 +541,8 @@ async fn identified(
 async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass() {
     use crate::{
         config::{ExecutionConfig, WorkerResources},
-        engine::Engine,
+        engine::{Engine, partition_cache::tests::CountingStore},
         storage::{CatalogFence, Namespace, Storage},
-        test_storage::Fake,
         worker_pool::WorkerPool,
     };
 
@@ -397,7 +552,10 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     )
     .unwrap();
     let mut engine = Engine::new(
-        Storage::new(Fake::default(), Namespace::new("reader-cache").unwrap()),
+        Storage::new(
+            CountingStore::default(),
+            Namespace::new("reader-cache").unwrap(),
+        ),
         pool,
         Default::default(),
     );
@@ -406,8 +564,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         scheduler_term: 1,
     };
     engine
-        .storage()
-        .initialize_fenced_cluster_catalog(fence, false)
+        .initialize_standalone_namespace(fence, false)
         .await
         .unwrap();
     assert!(
@@ -422,7 +579,8 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         "table.create",
         json!({
             "name": "items", "key": "id", "format": "parquet",
-            "schema": {"id": "int64", "name": "utf8", "rank": "int64"}
+            "schema": {"id": "int64", "name": "utf8", "rank": "int64"},
+            "nullable_columns":["rank"]
         }),
         None,
     )
@@ -436,13 +594,20 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
             "table_id": id, "rows": [
                 {"id": 1, "name": "one", "rank": 4},
                 {"id": 2, "name": "two", "rank": 2},
-                {"id": 3, "name": "three", "rank": 4}
+                {"id": 3, "name": "three", "rank": 4},
+                {"id": 4, "name": "four"}
             ]
         }),
         None,
     )
     .await;
-    let original = engine.storage().load_cluster_catalog().await.unwrap();
+    let table_id = serde_json::from_value(id.clone()).unwrap();
+    let pin = || {
+        engine
+            .storage()
+            .pin_table_reader(table_id, fence, nabedra_rt::ids::uuid_v4())
+    };
+    let original = pin().await.unwrap();
     let mut collect = count_query(json!({"op":"ge","column":"rank","value":2}));
     collect.select = Some(vec!["name".into()]);
     collect.order_by = Some(OrderBy {
@@ -460,7 +625,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         column: None,
     }]);
 
-    let gets = || engine.storage().backend().state.lock().unwrap().gets;
+    let gets = || engine.storage().backend().shard_gets();
     let read = |operation: &'static str, query: &Query| {
         identified(
             &engine,
@@ -481,6 +646,23 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     assert_eq!(gets(), before + 3);
     assert_eq!(read("query.collect", &collect).await, expected);
     assert_eq!(read("query.count", &aggregate).await, json!(1));
+    let mut nullable = count_query(json!({
+        "op":"or",
+        "args":[
+            {"op":"is_null", "column":"rank"},
+            {"op":"not", "arg":{"op":"eq", "column":"rank", "value":4}},
+        ],
+    }));
+    nullable.select = Some(vec!["rank".into()]);
+    nullable.order_by = Some(OrderBy {
+        column: "rank".into(),
+        desc: false,
+    });
+    nullable.limit = None;
+    assert_eq!(
+        read("query.collect", &nullable).await,
+        json!([{"rank":2},{"rank":null}]),
+    );
     assert_eq!(gets(), before + 3);
     assert_eq!(read("query.count", &count).await, json!(2));
     assert_eq!(gets(), before + 4);
@@ -495,7 +677,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         None,
     )
     .await;
-    let replacement = engine.storage().load_cluster_catalog().await.unwrap();
+    let replacement = pin().await.unwrap();
     let before = gets();
     let payload = json!({"table_id": id, "query": aggregate});
     let cold = identified(
@@ -509,12 +691,24 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     assert_eq!(cold[0]["matched"], json!(3));
     assert_eq!(gets(), before + 1);
     assert_eq!(
-        identified(&engine, fence, "query.collect", payload, Some(replacement)).await,
+        identified(
+            &engine,
+            fence,
+            "query.collect",
+            payload,
+            Some(replacement.clone())
+        )
+        .await,
         cold,
     );
     assert_eq!(gets(), before + 1);
     assert_eq!(read("query.collect", &collect).await, expected);
     assert_eq!(gets(), before + 1);
+    engine.release_operation_pin(Some(&original)).await.unwrap();
+    engine
+        .release_operation_pin(Some(&replacement))
+        .await
+        .unwrap();
     drop(engine);
     workers.shutdown().await.unwrap();
 }

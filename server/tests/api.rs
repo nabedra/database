@@ -442,24 +442,15 @@ async fn cancelled_handler_retains_mutation_and_drain_until_completion() {
         );
         gate.release.add_permits(1);
         drain.await;
-        let loaded = engine.storage().load_cluster_catalog().await.unwrap();
-        assert_eq!(loaded.catalog().revision, 1);
-        assert!(loaded.catalog().tables.contains_key("items"));
+        let table = engine.describe("items".into()).await.unwrap();
+        let head = engine.storage().load_table_head(table.id).await.unwrap();
+        assert_eq!(head.revision(), 1);
         let decision = engine
-            .storage()
-            .lookup_decision_by_id(
-                &loaded,
-                uuid::Uuid::parse_str(ID).unwrap(),
-                nabedra_database_server::storage::HistoryBudget::new(
-                    8,
-                    64 * 1024,
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-                )
-                .unwrap(),
-            )
+            .table_decision(uuid::Uuid::parse_str(ID).unwrap(), None)
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(head.decision_head(), Some(decision.id));
         assert_eq!(decision.response_status, 200);
         workers.shutdown().await.unwrap();
     })

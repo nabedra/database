@@ -1,7 +1,11 @@
 //! OLAP S3 adapter. Provider setup and SDK types stay behind the `s3` feature.
 use super::{
-    Download, Namespace, ObjectAccessError, ObjectKey, ObjectStore, Storage, StorageError,
-    WriteCondition,
+    Download, KeyPage, Namespace, ObjectAccessError, ObjectKey, ObjectStore, ObjectVersion,
+    Storage, StorageError, VersionCursor, VersionPage, WriteCondition,
+    listing::{
+        check_cursor, check_delete_version, check_list_prefix, validate_limit,
+        validate_version_page,
+    },
 };
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::{Client, config::retry::RetryConfig, primitives::ByteStream};
@@ -147,12 +151,12 @@ impl S3Store {
         // the identity and region and has no endpoint field.
         let region = aws_sdk_s3::config::Region::new(context.region().to_owned());
         let addressing = Addressing::process(|| async {
-            let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            let loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
                 .http_client(crate::aws_http::https_client())
                 .region(region.clone())
-                .no_credentials()
-                .load()
-                .await;
+                .no_credentials();
+            // Keep the one-time SDK loader out of the request grant future.
+            let config = Box::pin(loader.load()).await;
             Addressing::load(&config)
         })
         .await?;
@@ -323,6 +327,155 @@ impl ObjectStore for S3Store {
             .e_tag
             .filter(|s| !s.is_empty())
             .ok_or(StorageError::Ambiguous)
+    }
+
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<KeyPage, StorageError> {
+        check_list_prefix(&self.namespace, prefix, false)?;
+        validate_limit(limit)?;
+        if after.is_some_and(|key| !key.starts_with(prefix)) {
+            return Err(StorageError::InvalidPath);
+        }
+        let response = self
+            .reads
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .set_start_after(after.map(str::to_owned))
+            .max_keys(limit as i32)
+            .send()
+            .await
+            .map_err(|_| StorageError::Unavailable)?;
+        Ok(KeyPage {
+            keys: response
+                .contents()
+                .iter()
+                .map(|object| {
+                    object
+                        .key()
+                        .map(str::to_owned)
+                        .ok_or(StorageError::InvalidCatalog)
+                })
+                .collect::<Result<_, _>>()?,
+            more: response
+                .is_truncated()
+                .ok_or(StorageError::InvalidCatalog)?,
+        })
+    }
+
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        cursor: Option<&VersionCursor>,
+        limit: usize,
+    ) -> Result<VersionPage, StorageError> {
+        check_list_prefix(&self.namespace, prefix, true)?;
+        validate_limit(limit)?;
+        check_cursor(prefix, cursor)?;
+        let response = self
+            .reads
+            .list_object_versions()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(limit as i32)
+            .set_key_marker(cursor.map(|cursor| cursor.key.clone()))
+            .set_version_id_marker(cursor.and_then(|cursor| cursor.version_id.clone()))
+            .send()
+            .await
+            .map_err(|_| StorageError::Unavailable)?;
+        let version = |key: Option<&str>, id: Option<&str>| {
+            Ok(ObjectVersion {
+                key: key.ok_or(StorageError::InvalidCatalog)?.to_owned(),
+                version_id: id.ok_or(StorageError::InvalidCatalog)?.to_owned(),
+            })
+        };
+        let versions = response
+            .versions()
+            .iter()
+            .map(|entry| version(entry.key(), entry.version_id()))
+            .chain(
+                response
+                    .delete_markers()
+                    .iter()
+                    .map(|entry| version(entry.key(), entry.version_id())),
+            )
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let next = if response
+            .is_truncated()
+            .ok_or(StorageError::InvalidCatalog)?
+        {
+            Some(VersionCursor {
+                key: response
+                    .next_key_marker()
+                    .ok_or(StorageError::InvalidCatalog)?
+                    .to_owned(),
+                version_id: response.next_version_id_marker().map(str::to_owned),
+            })
+        } else {
+            None
+        };
+        let page = VersionPage { versions, next };
+        validate_version_page(prefix, cursor, limit, &page)?;
+        Ok(page)
+    }
+
+    async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {
+        check_delete_version(&self.namespace, key, version_id)?;
+        match self
+            .writes
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .version_id(version_id)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.code() == Some("NoSuchVersion") => Ok(()),
+            Err(_) => Err(StorageError::Unavailable),
+        }
+    }
+
+    async fn delete_versions(&self, versions: &[ObjectVersion]) -> Result<(), StorageError> {
+        use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+
+        validate_limit(versions.len())?;
+        let mut objects = Vec::with_capacity(versions.len());
+        for version in versions {
+            check_delete_version(&self.namespace, &version.key, &version.version_id)?;
+            let object = ObjectIdentifier::builder()
+                .key(&version.key)
+                .version_id(&version.version_id)
+                .build()
+                .map_err(|_| StorageError::InvalidPath)?;
+            objects.push(object);
+        }
+        let delete = Delete::builder()
+            .set_objects(Some(objects))
+            .quiet(true)
+            .build()
+            .map_err(|_| StorageError::Configuration)?;
+        let response = self
+            .writes
+            .delete_objects()
+            .bucket(&self.bucket)
+            .delete(delete)
+            .send()
+            .await
+            .map_err(|_| StorageError::Unavailable)?;
+        // S3 can report item failures in a successful HTTP response.
+        if response
+            .errors()
+            .iter()
+            .any(|error| error.code() != Some("NoSuchVersion"))
+        {
+            return Err(StorageError::Unavailable);
+        }
+        Ok(())
     }
 }
 

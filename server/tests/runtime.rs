@@ -76,7 +76,7 @@ async fn shutdown_closes_listener_and_waits_for_detached_engine_work() {
                     // The response receiver is dropped below; admitted work must still finish.
                     detached_engine
                         .storage()
-                        .load_cluster_catalog()
+                        .load_table_namespace()
                         .await
                         .unwrap();
                     detached_engine
@@ -210,7 +210,7 @@ async fn u01_startup_initializes_the_same_local_run_before_readiness() {
                     scheduler_term: 1,
                 };
                 storage
-                    .initialize_fenced_cluster_catalog(fence, false)
+                    .initialize_table_namespace(fence, None)
                     .await
                     .unwrap();
                 Some(fence)
@@ -253,11 +253,12 @@ async fn u01_startup_initializes_the_same_local_run_before_readiness() {
             let mut response = String::new();
             client.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with("HTTP/1.1 200"));
-            let catalog = engine.storage().load_cluster_catalog().await.unwrap();
-            assert_eq!(catalog.catalog().format_version, 6);
-            assert!(catalog.catalog().fence.is_some());
+            let namespace = engine.storage().load_table_namespace().await.unwrap();
+            assert!(!namespace.is_frozen());
+            assert!(namespace.owner_cluster().is_none());
+            assert_eq!(namespace.fence().scheduler_term, 1);
             if let Some(previous) = previous {
-                assert_ne!(catalog.catalog().fence.unwrap().run_id, previous.run_id);
+                assert_ne!(namespace.fence().run_id, previous.run_id);
             }
             stop.send(()).unwrap();
             serving.await.unwrap().unwrap();
@@ -271,22 +272,30 @@ async fn u01_startup_initializes_the_same_local_run_before_readiness() {
 #[tokio::test]
 async fn r04_startup_rejects_missing_migration_and_cold_confirmation_before_ingress() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for legacy in [true, false] {
+        for format in [2, 6, 7] {
             let storage =
                 Storage::new(Fake::default(), Namespace::new("eager-rejection/").unwrap());
-            if legacy {
-                storage.initialize_catalog().await.unwrap();
-            } else {
-                storage
-                    .initialize_fenced_cluster_catalog(
-                        nabedra_database_server::storage::CatalogFence {
-                            run_id: uuid::Uuid::new_v4(),
-                            scheduler_term: 1,
-                        },
-                        false,
-                    )
-                    .await
-                    .unwrap();
+            let fence = nabedra_database_server::storage::CatalogFence {
+                run_id: uuid::Uuid::new_v4(),
+                scheduler_term: 1,
+            };
+            match format {
+                2 => {
+                    storage.initialize_catalog().await.unwrap();
+                }
+                6 => {
+                    storage
+                        .initialize_fenced_cluster_catalog(fence, false)
+                        .await
+                        .unwrap();
+                }
+                7 => {
+                    storage
+                        .initialize_table_namespace(fence, None)
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
             }
             let before = storage
                 .read(
@@ -316,11 +325,11 @@ async fn r04_startup_rejects_missing_migration_and_cold_confirmation_before_ingr
             )
             .await
             .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains(if legacy { "format 6" } else { "cold-start" })
-            );
+            assert!(error.to_string().contains(if format == 7 {
+                "cold-start"
+            } else {
+                "format-7"
+            }));
             assert!(TcpStream::connect(address).await.is_err());
             assert_eq!(
                 engine

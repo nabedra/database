@@ -1,275 +1,421 @@
-//! Partition-local private preparation followed by one atomic publication.
-use super::{Engine, mutation, partition, read};
-use crate::{
-    commit::PendingObject,
-    protocol::{
-        BatchPayload, ErrorCode, Key, MAX_DECODED_PAYLOAD_BYTES, MAX_TABLE_ROWS, Operation,
-        Outcome, ProtocolError,
-    },
-    snapshot::{self, EncodedPartition},
-    storage::{KeyRange, ObjectKey, ObjectStore, PartitionFile, TableData},
+//! Route mutations through the captured range index and stage only changed shards.
+use super::{
+    Engine, ExecuteResult, evolve_snapshot, failure, mutation, partition, validate_row_mutation,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{
+    protocol::{BatchPayload, ErrorCode, Operation, ProtocolError, TableDescriptor},
+    scheduling::{MemoryCharge, check_task_memory, with_task_limit},
+    snapshot::{self, EncodedPartition},
+    storage::{
+        IndexedShard, KeyRange, LocatedShard, ObjectHash, ObjectKey, ObjectStore, PartitionFile,
+        RangeIndex, RangeIndexHead, Storage, StorageError, TableSnapshot, WriteCondition,
+    },
+};
+use bytes::Bytes;
+use futures_util::{StreamExt, stream, stream::FuturesOrdered};
+use std::{
+    collections::BTreeMap,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+use uuid::Uuid;
 
-#[derive(Clone)]
-struct Work {
-    index: usize,
-    file: Option<partition::ReadFile>,
-    range: KeyRange,
-    operation: Operation,
-}
-struct Prepared {
-    index: usize,
-    result: mutation::MutationResult,
-    encoded: Option<Vec<EncodedPartition>>,
+const FULL_RANGE: KeyRange = KeyRange {
+    lower: None,
+    upper: None,
+};
+
+struct PreparedShard {
+    applied: mutation::MutationResult,
+    changed: bool,
+    replacements: Vec<IndexedShard>,
+    _charge: MemoryCharge,
 }
 
 impl<B: ObjectStore + 'static> Engine<B> {
-    /// The global mutation session stays held through preparation, draining and
-    /// publication. No data is uploaded until every private candidate succeeds.
     pub async fn mutate(
         &self,
         operation: Operation,
     ) -> Result<mutation::MutationResult, ProtocolError> {
-        let table_id = match &operation {
-            Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
-            Operation::InsertMany(p) => p.table_id,
-            Operation::Update(p) => p.table_id,
-            Operation::Delete(p) => p.table_id,
-            _ => {
-                return Err(failure(
-                    ErrorCode::UnsupportedOperation,
-                    "expected a row mutation",
-                ));
-            }
+        if !matches!(
+            operation,
+            Operation::Insert(_)
+                | Operation::InsertMany(_)
+                | Operation::Update(_)
+                | Operation::Upsert(_)
+                | Operation::Delete(_)
+        ) {
+            return Err(failure(
+                ErrorCode::UnsupportedOperation,
+                "expected a row mutation",
+            ));
+        }
+        let ExecuteResult::Mutation(result) = self.execute(operation).await? else {
+            unreachable!("row mutation returns a mutation result");
         };
-        let session = self.coordinator().begin().await?;
-        let (table, entry) = read::resolve_table(session.catalog(), table_id)?;
-        let validation_table = table.clone();
-        let operation = self
-            .worker_pool()
-            .submit(0, move |_, _| {
-                operation.validate_for_table(&validation_table)?;
-                if let Operation::InsertMany(p) = &operation {
-                    let mut keys = BTreeSet::new();
-                    for row in &p.rows {
-                        let key = match partition::row_key(&validation_table, row) {
-                            Key::Int64(n) => n.to_string(),
-                            Key::Utf8(s) => s,
-                        };
-                        if !keys.insert(key) {
-                            return Err(failure(ErrorCode::Conflict, "duplicate primary key"));
+        Ok(result)
+    }
+
+    pub(super) async fn prepare_mutation(
+        &self,
+        base: &TableSnapshot,
+        operation: &Operation,
+        decision_id: Uuid,
+    ) -> Result<(ExecuteResult, TableSnapshot), ProtocolError> {
+        match operation {
+            Operation::Drop(_) => {
+                operation.validate_for_table(&base.descriptor)?;
+                Ok((ExecuteResult::Null, base.clone()))
+            }
+            Operation::AddColumn(_) | Operation::DropColumn(_) => {
+                let next = evolve_snapshot(base, operation)?;
+                Ok((ExecuteResult::Descriptor(next.descriptor.clone()), next))
+            }
+            _ => {
+                let (result, index) = self
+                    .stage_row_mutation(base, operation, decision_id)
+                    .await?;
+                let next = TableSnapshot {
+                    index,
+                    ..base.clone()
+                };
+                Ok((ExecuteResult::Mutation(result), next))
+            }
+        }
+    }
+
+    async fn stage_row_mutation(
+        &self,
+        base: &TableSnapshot,
+        operation: &Operation,
+        decision_id: Uuid,
+    ) -> Result<(mutation::MutationResult, RangeIndexHead), ProtocolError> {
+        let table = &base.descriptor;
+        let table_id = table.id;
+        let key_type = table.schema[&table.key];
+        let store = self.storage();
+        validate_row_mutation(table, operation)?;
+        let index = store
+            .open_range_index(table_id, &base.index, key_type)
+            .await
+            .map_err(partition::storage_failure)?;
+        let mut jobs = BTreeMap::new();
+        let mut result = mutation::MutationResult::Null;
+        match operation {
+            Operation::InsertMany(batch) => {
+                result = mutation::MutationResult::Count(batch.rows.len());
+                let mut rows: Vec<_> = batch.rows.iter().collect();
+                rows.sort_unstable_by(|a, b| {
+                    crate::query_semantics::compare(&a[&table.key], &b[&table.key])
+                });
+                let mut routed: Option<LocatedShard> = None;
+                for row in rows {
+                    let key = partition::row_key(table, row);
+                    if base.index.shard_count != 0 {
+                        let same_shard = routed
+                            .as_ref()
+                            .map(|located| located.shard.file.range.contains(&key, key_type))
+                            .transpose()
+                            .map_err(partition::storage_failure)?
+                            .unwrap_or(false);
+                        if !same_shard {
+                            routed = index
+                                .route(&key)
+                                .await
+                                .map_err(partition::storage_failure)?;
+                        }
+                    }
+                    let ordinal = routed.as_ref().map_or(0, |located| located.ordinal);
+                    let job = jobs.entry(ordinal).or_insert_with(|| {
+                        Operation::InsertMany(BatchPayload {
+                            table_id,
+                            rows: Vec::new(),
+                        })
+                    });
+                    let Operation::InsertMany(batch) = job else {
+                        unreachable!()
+                    };
+                    batch.rows.push(row.clone());
+                }
+            }
+            operation => {
+                let key = match operation {
+                    Operation::Insert(p) | Operation::Upsert(p) => {
+                        partition::row_key(table, &p.row)
+                    }
+                    Operation::Update(p) => p.key.clone(),
+                    Operation::Delete(p) => p.key.clone(),
+                    _ => {
+                        return Err(failure(
+                            ErrorCode::UnsupportedOperation,
+                            "expected a row mutation",
+                        ));
+                    }
+                };
+                let ordinal = index
+                    .route(&key)
+                    .await
+                    .map_err(partition::storage_failure)?
+                    .map_or(0, |located| located.ordinal);
+                jobs.insert(ordinal, operation.clone());
+            }
+        }
+        let mut next = base.index.clone();
+        let object_ordinal = Arc::new(AtomicU32::new(0));
+        let pool = self.worker_pool();
+        let parallelism = pool.worker_count().get();
+        let mut running = FuturesOrdered::new();
+        let staged = async {
+            // Reserve memory in splice order. A later result holding its output
+            // charge cannot block an earlier shard from obtaining its grant.
+            let captured = &index;
+            let mut admissions = pin!(stream::iter(jobs.into_iter().rev()).then(
+                |(ordinal, job)| async move {
+                    let source = captured.shard_at(ordinal).await
+                        .map_err(partition::storage_failure)?
+                        .map(|located| located.shard);
+                    let request = pool.request_id();
+                    let task_budget = pool.resources().task_memory_limit_bytes;
+                    let budget = match &source {
+                        Some(source) => {
+                            let budget = mutation::rewrite_memory(
+                                table,
+                                &source.file,
+                                mutation::rewrite_inputs(&job),
+                                self.partition_size(),
+                            )?
+                            .min(task_budget);
+                            with_task_limit(budget, || check_task_memory(4 * source.file.byte_size))?;
+                            budget
+                        }
+                        None if captured.head().shard_count == 0 && ordinal == 0 => task_budget,
+                        None => return Err(partition::storage_failure(StorageError::InvalidCatalog)),
+                    };
+                    let charge = pool.scheduler().reserve_memory(request, 0, budget).await?;
+                    Ok::<_, ProtocolError>((ordinal, source, job, request, charge))
+                }
+            ));
+            let mut exhausted = false;
+            while !exhausted || !running.is_empty() {
+                tokio::select! {
+                    biased;
+                    output = running.next(), if !running.is_empty() => {
+                        let (ordinal, prepared): (u64, PreparedShard) =
+                            output.expect("admitted shard")?;
+                        if !matches!(operation, Operation::InsertMany(_)) {
+                            result = prepared.applied;
+                        }
+                        if prepared.changed {
+                            let index = store
+                                .open_range_index(table_id, &next, key_type)
+                                .await
+                                .map_err(partition::storage_failure)?;
+                            next = splice_shard(&index, ordinal, prepared.replacements).await?;
+                        }
+                    }
+                    input = admissions.next(), if !exhausted && running.len() < parallelism => {
+                        if let Some(input) = input {
+                            let (ordinal, source, job, request, charge) = input?;
+                            let object_ordinal = object_ordinal.clone();
+                            running.push_back(async move {
+                                self.prepare_shard(
+                                    table, source, job, request, charge, decision_id, object_ordinal,
+                                )
+                                .await
+                                .map(|prepared| (ordinal, prepared))
+                            });
+                        } else {
+                            exhausted = true;
                         }
                     }
                 }
-                Ok(operation)
+            }
+            Ok((result, next))
+        }
+        .await;
+        // A failed admission, rewrite or splice closes the admission stream.
+        // Downloads and worker jobs already admitted still own their grants.
+        while running.next().await.is_some() {}
+        staged
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each shard owns its input and admission"
+    )]
+    async fn prepare_shard(
+        &self,
+        table: &TableDescriptor,
+        source: Option<IndexedShard>,
+        job: Operation,
+        request: u64,
+        charge: MemoryCharge,
+        decision_id: Uuid,
+        object_ordinal: Arc<AtomicU32>,
+    ) -> Result<PreparedShard, ProtocolError> {
+        let table_id = table.id;
+        let input = if let Some(source) = source {
+            // A captured index leaf has already validated the encoded size.
+            let key = ObjectKey::parse_partition(&source.file.object, table_id)
+                .map_err(partition::storage_failure)?;
+            let bytes = self
+                .storage()
+                .read(&key, source.file.byte_size as usize)
+                .await
+                .map_err(partition::storage_failure)?
+                .bytes;
+            Some((source, bytes))
+        } else {
+            None
+        };
+        let storage = self.coordinator().clone();
+        let worker_table = table.clone();
+        let target = self.partition_size();
+        let budget = charge.bytes();
+        let ((applied, changed, replacements, metadata_bytes), mut charge) = self
+            .worker_pool()
+            .submit_buffered(request, 1, vec![charge], budget, move |_, runtime| {
+                let mut shards = Vec::new();
+                let mut metadata_bytes = 0;
+                let indexed = input.is_some();
+                let mut emit = |part: EncodedPartition| {
+                    metadata_bytes += mutation::staged_part_memory(&part.range);
+                    if !indexed {
+                        check_task_memory(metadata_bytes)?;
+                    }
+                    let ordinal = object_ordinal
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                        .map_err(|_| ordinal_limit())?;
+                    let key = ObjectKey::partition(table_id, decision_id, ordinal);
+                    let shard = runtime.block_on(stage_partition(storage.storage(), key, part))?;
+                    shards.push(shard);
+                    Ok(())
+                };
+                let (result, changed) = if let Some((source, bytes)) = input {
+                    source
+                        .verify_bytes(&bytes)
+                        .map_err(partition::storage_failure)?;
+                    mutation::rewrite(
+                        &worker_table,
+                        &source.file,
+                        Bytes::from(bytes),
+                        &job,
+                        target,
+                        |result, changed| Ok((result, changed)),
+                        |_, part| emit(part),
+                    )?
+                } else {
+                    apply_and_encode(
+                        &worker_table,
+                        &job,
+                        Vec::new(),
+                        FULL_RANGE,
+                        target,
+                        &mut emit,
+                    )?
+                };
+                Ok((result, changed, shards, metadata_bytes))
             })
             .await?
             .receive()
             .await?;
-        let batch_len = match &operation {
-            Operation::InsertMany(p) => Some(p.rows.len()),
-            _ => None,
-        };
-        if batch_len == Some(0) {
-            return Ok(mutation::MutationResult::Count(0));
-        }
-        let full_range = KeyRange {
-            lower: None,
-            upper: None,
-        };
-        let mut groups: BTreeMap<usize, Work> = BTreeMap::new();
-        match &entry.data {
-            TableData::Legacy { .. } => {
-                groups.insert(
-                    0,
-                    Work {
-                        index: 0,
-                        file: Some(partition::files(&entry).remove(0).1),
-                        range: full_range,
-                        operation,
-                    },
-                );
-            }
-            TableData::Partitioned { files } if files.is_empty() => {
-                groups.insert(
-                    0,
-                    Work {
-                        index: 0,
-                        file: None,
-                        range: full_range,
-                        operation,
-                    },
-                );
-            }
-            TableData::Partitioned { files } => {
-                let owner = |key: &Key| -> Result<usize, ProtocolError> {
-                    let file = entry
-                        .route(key)
-                        .map_err(partition::storage_failure)?
-                        .ok_or_else(|| {
-                            failure(ErrorCode::StorageUnavailable, "missing partition range")
-                        })?;
-                    Ok(files
-                        .iter()
-                        .position(|f| f.object == file.object)
-                        .expect("routed file"))
-                };
-                let make_work = |index, operation| Work {
-                    index,
-                    file: Some(partition::ReadFile::Partition(files[index].clone())),
-                    range: files[index].range.clone(),
-                    operation,
-                };
-                if let Operation::InsertMany(p) = operation {
-                    for row in p.rows {
-                        let index = owner(&partition::row_key(&table, &row))?;
-                        let job = groups.entry(index).or_insert_with(|| {
-                            make_work(
-                                index,
-                                Operation::InsertMany(BatchPayload {
-                                    table_id,
-                                    rows: Vec::new(),
-                                }),
-                            )
-                        });
-                        let Operation::InsertMany(batch) = &mut job.operation else {
-                            unreachable!()
-                        };
-                        batch.rows.push(row);
-                    }
-                } else {
-                    let key = match &operation {
-                        Operation::Insert(p) | Operation::Upsert(p) => {
-                            partition::row_key(&table, &p.row)
-                        }
-                        Operation::Update(p) => p.key.clone(),
-                        Operation::Delete(p) => p.key.clone(),
-                        _ => unreachable!(),
-                    };
-                    let index = owner(&key)?;
-                    groups.insert(index, make_work(index, operation));
-                }
-            }
-        }
-        let worker_table = table.clone();
-        let target = self.partition_size();
-        let prepared = partition::map_prepared(
-            self.worker_pool(),
-            self.storage(),
-            table.clone(),
-            groups.into_iter().collect(),
-            |job: &Work| job.file.clone(),
-            partition::PartitionTask::Rewrite,
-            move |job, loaded| {
-                let rows = loaded.rows;
-                let applied = mutation::apply(&worker_table, &job.operation, rows)?;
-                let encoded = if applied.changed {
-                    Some(snapshot::encode_partition_range(
-                        &worker_table,
-                        applied.rows,
-                        job.range,
-                        target,
-                    )?)
-                } else {
-                    None
-                };
-                let retained = encoded.as_ref().map_or(0, |parts| {
-                    parts.iter().map(|p| p.bytes.len() as u64 + 1024).sum()
-                });
-                Ok((
-                    Prepared {
-                        index: job.index,
-                        result: applied.result,
-                        encoded,
-                    },
-                    retained,
-                ))
-            },
-        )
-        .await?;
-        let changed = prepared.iter().any(|p| p.value.encoded.is_some());
-        let result = if let Some(len) = batch_len {
-            mutation::MutationResult::Count(len)
-        } else {
-            // A keyed operation has exactly one owning job.
-            match &prepared[0].value.result {
-                mutation::MutationResult::Null => mutation::MutationResult::Null,
-                mutation::MutationResult::Found(found) => mutation::MutationResult::Found(*found),
-                mutation::MutationResult::Count(_) => unreachable!(),
-            }
-        };
-        if !changed {
-            return Ok(result);
-        }
-        let mut retained = Vec::new();
-        let mut replacements: BTreeMap<_, _> = prepared
-            .into_iter()
-            .filter_map(|p| {
-                retained.push(p.charge);
-                p.value.encoded.map(|encoded| (p.value.index, encoded))
-            })
-            .collect();
-        let old_files = match entry.data {
-            TableData::Partitioned { files } => files,
-            TableData::Legacy { .. } => Vec::new(),
-        };
-        let mut files: Vec<PartitionFile> = Vec::new();
-        let mut uploads = Vec::new();
-        for index in 0..old_files.len().max(1) {
-            if let Some(encoded) = replacements.remove(&index) {
-                for part in encoded {
-                    let ordinal = u32::try_from(uploads.len())
-                        .map_err(|_| failure(ErrorCode::LimitExceeded, "too many partitions"))?;
-                    let key = ObjectKey::partition(table_id, session.commit_id(), ordinal);
-                    files.push(PartitionFile {
-                        object: key.as_str().into(),
-                        range: part.range,
-                        row_count: part.row_count,
-                        byte_size: part.bytes.len() as u64,
-                        payload_bytes: part.payload_bytes,
-                    });
-                    uploads.push(PendingObject {
-                        key,
-                        bytes: part.bytes,
-                    });
-                }
-            } else if let Some(file) = old_files.get(index) {
-                files.push(file.clone());
-            }
-        }
-        // Empty files disappear. Extend a neighbor's routing range without
-        // altering its physical object or metadata.
-        let mut previous_upper = None;
-        for file in &mut files {
-            file.range.lower = previous_upper;
-            previous_upper = file.range.upper.clone();
-        }
-        if let Some(last) = files.last_mut() {
-            last.range.upper = None;
-        }
-        let (mut rows, mut payload) = (0u64, 0u64);
-        for file in &files {
-            rows = rows.checked_add(file.row_count).ok_or_else(limit)?;
-            payload = payload.checked_add(file.payload_bytes).ok_or_else(limit)?;
-        }
-        if rows > MAX_TABLE_ROWS as u64 || payload > MAX_DECODED_PAYLOAD_BYTES as u64 {
-            return Err(limit());
-        }
-        let mut candidate = session.candidate();
-        let entry = candidate
-            .tables
-            .get_mut(&table.name)
-            .expect("resolved table");
-        entry.row_count = rows;
-        entry.data = TableData::Partitioned { files };
-        session.publish_partitions(candidate, uploads).await?;
-        Ok(result)
+        charge.shrink_to(metadata_bytes)?;
+        Ok(PreparedShard {
+            applied,
+            changed,
+            replacements,
+            _charge: charge,
+        })
     }
 }
-fn failure(code: ErrorCode, message: &str) -> ProtocolError {
-    ProtocolError::new(code, message, Outcome::NotApplied)
+
+async fn splice_shard<B: ObjectStore>(
+    index: &RangeIndex<'_, B>,
+    ordinal: u64,
+    mut replacements: Vec<IndexedShard>,
+) -> Result<RangeIndexHead, ProtocolError> {
+    let source = index
+        .shard_at(ordinal)
+        .await
+        .map_err(partition::storage_failure)?;
+    let mut span = ordinal..ordinal;
+    if let Some(source) = source {
+        span.end = ordinal.checked_add(1).ok_or_else(ordinal_limit)?;
+        if let Some(last) = replacements.last_mut() {
+            // A deletion on the right may have extended this shard's upper
+            // fence since preparation. Its data and all split points still hold.
+            last.file.range.upper = source.shard.file.range.upper;
+        } else if index.head().shard_count > 1 {
+            // Extend a live neighbor to cover the emptied range. Use the staged
+            // root so adjacent empty ranges coalesce in descending order.
+            if let Some(mut right) = index
+                .shard_at(span.end)
+                .await
+                .map_err(partition::storage_failure)?
+            {
+                span.end = span.end.checked_add(1).ok_or_else(ordinal_limit)?;
+                right.shard.file.range.lower = source.shard.file.range.lower;
+                replacements.push(right.shard);
+            } else {
+                let mut left = index
+                    .shard_at(ordinal - 1)
+                    .await
+                    .map_err(partition::storage_failure)?
+                    .ok_or_else(ordinal_limit)?;
+                span.start -= 1;
+                left.shard.file.range.upper = None;
+                replacements.push(left.shard);
+            }
+        }
+    } else if index.head().shard_count != 0 || ordinal != 0 {
+        return Err(partition::storage_failure(StorageError::InvalidCatalog));
+    }
+    index
+        .splice(span, &replacements)
+        .await
+        .map_err(partition::storage_failure)
 }
-fn limit() -> ProtocolError {
-    failure(ErrorCode::LimitExceeded, "table exceeds decoded limits")
+
+fn apply_and_encode(
+    table: &crate::protocol::TableDescriptor,
+    operation: &Operation,
+    rows: Vec<crate::protocol::Row>,
+    range: KeyRange,
+    target: crate::partition_size::PartitionSize,
+    emit: impl FnMut(EncodedPartition) -> Result<(), ProtocolError>,
+) -> Result<(mutation::MutationResult, bool), ProtocolError> {
+    let applied = mutation::apply(table, operation, rows)?;
+    if applied.changed {
+        snapshot::encode_partition_range_each(table, applied.rows, range, target, emit)?;
+    }
+    Ok((applied.result, applied.changed))
+}
+
+async fn stage_partition<B: ObjectStore>(
+    storage: &Storage<B>,
+    key: ObjectKey,
+    part: EncodedPartition,
+) -> Result<IndexedShard, ProtocolError> {
+    let shard = IndexedShard {
+        file: PartitionFile {
+            object: key.as_str().into(),
+            range: part.range,
+            row_count: part.row_count,
+            byte_size: part.bytes.len() as u64,
+            payload_bytes: part.payload_bytes,
+        },
+        object_sha256: ObjectHash::digest(&part.bytes),
+    };
+    storage
+        .put(&key, part.bytes, WriteCondition::Create)
+        .await
+        .map_err(partition::storage_failure)?;
+    Ok(shard)
+}
+
+fn ordinal_limit() -> ProtocolError {
+    failure(ErrorCode::LimitExceeded, "shard ordinal exceeds limit")
 }

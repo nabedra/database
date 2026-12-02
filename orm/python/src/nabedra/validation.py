@@ -7,17 +7,16 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from types import MappingProxyType
 from typing import Literal, TypeAlias
 
-from .errors import LimitExceededError, ValidationError
+from .errors import LimitExceededError, ProtocolError, ValidationError
 
 Scalar: TypeAlias = str | int | float | bool
 Key: TypeAlias = str | int
-Row: TypeAlias = dict[str, Scalar]
-# A row of an aggregate query. avg, min and max are None only in the one row of
-# a query without group_by whose filter matched no rows.
+Row: TypeAlias = dict[str, Scalar | None]
+# Group keys and aggregates other than count can be null.
 AggregateRow: TypeAlias = dict[str, Scalar | None]
 Schema: TypeAlias = dict[str, type]
 
@@ -79,6 +78,22 @@ def schema_from_wire(schema: Mapping[str, str]) -> Schema:
     return validate_schema(result)
 
 
+def _validate_nullable_columns(
+    columns: Iterable[str], schema: Mapping[str, type], key: str,
+) -> frozenset[str]:
+    if not isinstance(columns, Iterable) or isinstance(columns, (str, bytes, Mapping)):
+        raise ValidationError("Nullable columns must be an iterable of column names")
+    checked = set()
+    for column in columns:
+        validate_identifier(column)
+        if column == key:
+            raise ValidationError("Primary key cannot be nullable")
+        if column not in schema:
+            raise ValidationError(f"Unknown column {column!r}")
+        checked.add(column)
+    return frozenset(checked)
+
+
 def validate_value(value: object, expected_type: type, *, column: str = "value") -> Scalar:
     """Validate one scalar for rows, keys and later predicate builders."""
     if not any(expected_type is supported for supported in _TYPE_TO_WIRE):
@@ -99,7 +114,15 @@ def validate_key(value: object, schema: Mapping[str, type], key: str) -> Key:
 
 
 def validate_row(
-    row: Mapping[str, Scalar], schema: Mapping[str, type], *, key: str, partial: bool = False
+    row: Mapping[str, Scalar | None], schema: Mapping[str, type], *, key: str, partial: bool = False
+) -> Row:
+    """Copy and validate a row for a schema with required columns."""
+    return _validate_row(row, schema, key=key, partial=partial, nullable_columns=frozenset())
+
+
+def _validate_row(
+    row: object, schema: Mapping[str, type], *, key: str, nullable_columns: frozenset[str],
+    partial: bool = False,
 ) -> Row:
     """Copy a full insert/upsert row or partial update, rejecting key fields in updates."""
     validate_identifier(key)
@@ -112,8 +135,22 @@ def validate_row(
     if partial:
         if key in result:
             raise ValidationError("Updates cannot include the primary key")
-    elif checked.keys() != result.keys():
-        raise ValidationError("Full rows must include every schema column")
+    elif checked.keys() - result.keys() - nullable_columns:
+        raise ValidationError("Full rows must include every required schema column")
     for column, value in result.items():
-        validate_value(value, checked[column], column=column)
+        if value is not None or column not in nullable_columns:
+            validate_value(value, checked[column], column=column)
     return result
+
+
+def _decode_row(data: object, schema: Mapping[str, type], nullable_columns: Collection[str]) -> Row:
+    if (type(data) is not dict or data.keys() - schema.keys()
+            or any(column not in data and column not in nullable_columns for column in schema)):
+        raise ProtocolError("Row must contain the projected columns")
+    return {
+        column: (
+            None if column in nullable_columns and data.get(column) is None
+            else validate_value(data[column], kind, column=column)
+        )
+        for column, kind in schema.items()
+    }

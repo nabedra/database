@@ -221,6 +221,8 @@ fn descriptor(table: Uuid) -> TableDescriptor {
         ]),
         key: "id".into(),
         format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: BTreeMap::new(),
     }
 }
 
@@ -658,6 +660,29 @@ fn code(response: &DirectResponse) -> Option<(ErrorCode, Outcome)> {
         DirectResponse::Failed(error) => Some((error.code, error.outcome)),
         _ => None,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_admission_rejects_null_updates() {
+    let cluster = Cluster::new(Options::default()).await;
+    let leader = cluster.leader().await;
+    let response = cluster
+        .op(
+            leader,
+            "table.update",
+            serde_json::json!({"key": 1, "values": {"value": null}}),
+        )
+        .await;
+    cluster.shutdown().await;
+    let DirectResponse::Failed(error) = response else {
+        panic!("expected admission failure, got {response:?}");
+    };
+    assert_eq!(error.code, ErrorCode::ValidationError);
+    assert_eq!(error.outcome, Outcome::NotApplied);
+    assert_eq!(
+        error.message.as_str(),
+        "null row values are only supported by the OLAP engine"
+    );
 }
 
 /// O03/D01/D06 (wiring): every eligible point operation on the leader,

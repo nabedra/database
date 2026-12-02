@@ -288,18 +288,13 @@ async fn attach_inner<B: ObjectStore>(
         eprintln!("nabedra-db: {message}");
         StartupError::IncompatibleCluster
     };
-    let catalog = settled(deadline, || storage.load_cluster_catalog()).await?;
-    if catalog
-        .as_ref()
-        .is_some_and(|c| c.catalog().owner_cluster.is_some())
-    {
-        return Err(refused(
-            "the storage prefix holds a catalog owned by another cluster",
-        ));
-    }
+    let namespace = settled(deadline, || storage.load_table_namespace()).await?;
     let control = settled(deadline, || storage.load_control(deadline)).await?;
-    match (control, catalog) {
-        (Some(control), Some(_)) => {
+    match (control, namespace) {
+        (Some(control), Some(namespace)) => {
+            if namespace.owner_cluster() != Some(control.root().cluster_id) {
+                return Err(refused("the storage prefix is not owned by this cluster"));
+            }
             let attached = check_attach(control, local, expected_name, expected_provisioning)
                 .inspect_err(|_| {
                     eprintln!(
@@ -393,7 +388,7 @@ async fn create<B: ObjectStore>(
     };
     // A server that created a catalog after our first read must not be
     // blocked by our record: recheck, and take the record back if so.
-    match settled(deadline, || storage.load_cluster_catalog()).await {
+    match settled(deadline, || storage.load_table_namespace()).await {
         Ok(None) => {}
         Ok(Some(_)) => {
             withdraw(storage, &ours).await;
@@ -405,17 +400,16 @@ async fn create<B: ObjectStore>(
         }
     }
     let created = match storage
-        .initialize_fenced_cluster_catalog(fence, false)
+        .initialize_table_namespace(fence, Some(initial.cluster_id))
         .await
     {
         Ok(loaded) => Some(loaded),
         Err(StorageError::Conflict) => None,
         Err(error) => return Err(control_result(Err(error)).unwrap_err()),
     };
-    if created
-        .as_ref()
-        .is_none_or(|c| c.catalog().fence != Some(fence))
-    {
+    if created.as_ref().is_none_or(|c| {
+        c.fence() != fence || c.owner_cluster() != Some(initial.cluster_id) || c.is_frozen()
+    }) {
         // Another server created a catalog first: take back our record, refuse.
         withdraw(storage, &ours).await;
         return Err(refused(INCOMPLETE_SETUP));

@@ -8,7 +8,7 @@ type ColumnsOfType<S extends Schema, T> =
   string extends Column<S> ? string : { [P in Column<S>]-?: S[P] extends T ? P : never }[Column<S>]
 /** Aggregates whose columns exist in S and have a type the function accepts. */
 export type AggregatesOf<S extends Schema> = Record<string,
-  | Aggregate<"count", null>
+  | Aggregate<"count", Column<S> | null>
   | Aggregate<"sum" | "avg", ColumnsOfType<S, BigIntConstructor | NumberConstructor>>
   | Aggregate<"min" | "max", ColumnsOfType<S, BigIntConstructor | NumberConstructor | StringConstructor>>>
 
@@ -16,7 +16,7 @@ const built = new WeakSet<object>()
 
 /**
  * One immutable aggregate: a function and the column it reads. Build it with agg.count(), agg.sum(),
- * agg.avg(), agg.min() or agg.max(), and name it with a key of Query.aggregate(). column is null for count.
+ * agg.avg(), agg.min() or agg.max(), and name it with a key of Query.aggregate(). column is null for COUNT(*).
  */
 export class Aggregate<F extends AggregateFunction = AggregateFunction, C extends string | null = string | null> {
   declare readonly fn: F
@@ -43,9 +43,11 @@ export function isAggregate(value: unknown): value is Aggregate {
   return typeof value === "object" && value !== null && built.has(value)
 }
 
-/** Count the rows in each group. The result is a bigint. */
-export function count(): Aggregate<"count", null> {
-  return build("count", null)
+/** Count all rows or the non-null values in a column. The result is a bigint. */
+export function count(column?: undefined): Aggregate<"count", null>
+export function count<C extends string | null>(column: C): Aggregate<"count", C>
+export function count(column: string | null = null): Aggregate<"count"> {
+  return build("count", column === null ? null : validateIdentifier(column))
 }
 
 /**

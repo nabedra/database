@@ -129,7 +129,13 @@ impl ArrowBatch {
             scan.output_columns()
                 .iter()
                 .zip(&columns)
-                .map(|(name, column)| Field::new(name, column.data_type(), false))
+                .map(|(name, column)| {
+                    Field::new(
+                        name,
+                        column.data_type(),
+                        scan.table.nullable_columns.contains(name),
+                    )
+                })
                 .collect::<Vec<_>>(),
         ));
         Self {
@@ -146,12 +152,21 @@ impl ArrowBatch {
             .output_columns()
             .iter()
             .try_fold(self.payload, |sum, name| {
+                let validity = usize::from(
+                    scan.table.nullable_columns.contains(name) && row_index.is_multiple_of(8),
+                );
                 let bytes = match &row[name] {
+                    Scalar::Null => match scan.table.schema[name] {
+                        ColumnType::Utf8 => 4,
+                        ColumnType::Int64 | ColumnType::Float64 => 8,
+                        ColumnType::Bool => usize::from(row_index.is_multiple_of(8)),
+                    },
                     Scalar::Utf8(value) => value.len() + 4,
                     Scalar::Int64(_) | Scalar::Float64(_) => 8,
                     Scalar::Bool(_) => usize::from(row_index.is_multiple_of(8)),
                 };
-                sum.checked_add(bytes).filter(|sum| *sum <= limit)
+                sum.checked_add(bytes + validity)
+                    .filter(|sum| *sum <= limit)
             });
         let Some(payload) = payload else {
             return false;
@@ -207,9 +222,13 @@ impl ArrowColumn {
 
     fn push(&mut self, value: &Scalar) {
         match (self, value) {
+            (Self::Utf8(builder), Scalar::Null) => builder.append_null(),
             (Self::Utf8(builder), Scalar::Utf8(value)) => builder.append_value(value),
+            (Self::Int64(builder), Scalar::Null) => builder.append_null(),
             (Self::Int64(builder), Scalar::Int64(value)) => builder.append_value(*value),
+            (Self::Float64(builder), Scalar::Null) => builder.append_null(),
             (Self::Float64(builder), Scalar::Float64(value)) => builder.append_value(*value),
+            (Self::Bool(builder), Scalar::Null) => builder.append_null(),
             (Self::Bool(builder), Scalar::Bool(value)) => builder.append_value(*value),
             _ => unreachable!("validated projection"),
         }

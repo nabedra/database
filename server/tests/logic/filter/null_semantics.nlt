@@ -6,9 +6,10 @@ statement ok
 statement ok
 {"op":"table.insert_many","table":"n","rows":[{"id":1,"x":-5,"s":"apple","f":-0.0,"b":true},{"id":2,"x":0,"s":"Banana","f":0.0,"b":false},{"id":3,"x":5,"s":"cherry","f":2.5,"b":true},{"id":4,"x":5,"s":"apple pie","f":-3.75,"b":false},{"id":5,"x":9223372036854775807,"s":"","f":1e-7,"b":true},{"id":6,"x":-9223372036854775808,"s":"Ünïcode","f":1e300,"b":false}]}
 
-# The wire format has no NULL: null values are rejected everywhere a scalar is expected.
-statement error validation_error
+# Ordinary comparisons with NULL produce unknown and match no rows.
+query nosort
 {"op":"query.collect","table":"n","filter":{"op":"eq","column":"s","value":null}}
+----
 
 statement error validation_error
 {"op":"query.collect","table":"n","filter":{"is_null":true}}

@@ -33,8 +33,6 @@ from .workload import A_QUERIES, B_QUERIES, FILE_ROWS, PROJECTION_ROWS, ROW_GROU
 
 
 MADRID = ZoneInfo("Europe/Madrid")
-NABEDRA_MAX_ROWS = 100_000
-NABEDRA_MAX_TABLE_BYTES = 64 << 20
 NABEDRA_MAX_COLLECT_ROWS = 10_000
 LOAD_POLL_SECONDS = 3
 RESIDENCY_QUERIES = ("filter_projection", "point_lookup")
@@ -151,7 +149,7 @@ def nabedra_build(args):
     source = args.nabedra_source
     revision = args.nabedra_sha or "HEAD"
     sha = command_text(["git", "-C", source, "rev-parse", "--verify", f"{revision}^{{commit}}"])
-    if not set(args.engines).intersection(NABEDRA_ENGINES) or min(args.sizes) > NABEDRA_MAX_ROWS:
+    if not set(args.engines).intersection(NABEDRA_ENGINES):
         return sha, None, {}
     source_paths = ["orm/python"] if args.nabedra_sha else ["server", "orm/python", "rust-toolchain.toml"]
     changes = command_text(["git", "-C", source, "status", "--porcelain", "--untracked-files=no", "--",
@@ -387,7 +385,7 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
     mix = (*A_QUERIES, *B_QUERIES) if args.mix == "a+b" else A_QUERIES
     if args.partition_cache_case:
         queries = mix = RESIDENCY_QUERIES
-    selected = [name for name in args.engines if name != "nabedra-1gib" or rows == NABEDRA_MAX_ROWS]
+    selected = list(args.engines)
     conditional_supplement = "nabedra" in selected and "nabedra-1gib" in selected
     if conditional_supplement:
         selected.remove("nabedra-1gib")
@@ -420,10 +418,6 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
         record = {"engine": name, "rows": rows, "status": "not run",
                   "order": len(results["runs"]) + 1, "ingest": None, "queries": {}, "concurrency": []}
         results["runs"].append(record)
-        if name == "nabedra" and rows > NABEDRA_MAX_ROWS:
-            record["status"] = "not supported at this size"
-            checkpoint(results, output)
-            continue
         try:
             if name in S3_ENGINES and s3 is None:
                 raise RuntimeError(results["setup_errors"]["object_store"])
@@ -597,8 +591,7 @@ def run(args, root):
             "parquet_get_observation": "all GET attempts counted by the loopback S3 proxy"
             if args.partition_cache_case else None,
             "rustfs_endpoint": env.s3_endpoint if set(args.engines).intersection(S3_ENGINES) else None,
-            "latency_only": args.latency_only, "nabedra_max_rows": NABEDRA_MAX_ROWS,
-            "nabedra_max_table_bytes": NABEDRA_MAX_TABLE_BYTES, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
+            "latency_only": args.latency_only, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
             "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_override_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
             "nabedra_1gib_policy": "only after stock ingest fails when both profiles are selected",
             "object_store_topology": "local RustFS; standalone Nabedra serve with direct path-style S3",

@@ -1,22 +1,71 @@
-//! Parquet preflight shared with ordinary reads, followed by a projected reader
-//! at a physical row offset. The stream can move the reader across worker jobs.
-use super::{scalar, stored, validated_reader};
+//! Projected reads against a validated shard and a captured logical schema.
+use super::{
+    read::{Shard, ShardBatches},
+    scalar, stored,
+};
 use crate::{
     protocol::{Key, ProtocolError, Row, Scalar, TableDescriptor},
     storage::PartitionFile,
 };
 use arrow_array::RecordBatch;
 use bytes::Bytes;
-use parquet::arrow::{
-    ProjectionMask,
-    arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder},
-};
-use std::cmp::Ordering;
 
-const DECODE_ROWS: usize = 64;
+/// Validate the stored shard and materialize at most one row in the live schema.
+/// Return its physical row count and write-time payload even for a missing key.
+pub(crate) fn read_partition_key(
+    table: &TableDescriptor,
+    bytes: Bytes,
+    partition: &PartitionFile,
+    key: &Key,
+) -> Result<(usize, usize, Option<Row>), ProtocolError> {
+    let shard = Shard::open_partition(table, bytes, partition.row_count)?;
+    shard.verify_file(partition)?;
+    let offset = validate_keys(table, partition, &shard, Some(key))?;
+    let row = if let Some(offset) = offset {
+        let mut reader = shard.batches(table, 0..table.schema.len(), offset..offset + 1, false)?;
+        let batch = reader.next().ok_or_else(stored)??;
+        if batch.num_rows() != 1 {
+            return Err(stored());
+        }
+        Some(materialize_row(table, &batch, 0)?)
+    } else {
+        None
+    };
+    Ok((shard.count, shard.payload, row))
+}
+
+/// Visit one validated projected batch at a time in primary-key order.
+/// Columns are logical schema ordinals. Batches follow schema order and can
+/// contain zero columns. The consumer accounts for anything it retains and
+/// treats its results as provisional until this function succeeds.
+pub(crate) fn scan_partition_batches(
+    table: &TableDescriptor,
+    bytes: Bytes,
+    partition: &PartitionFile,
+    columns: impl IntoIterator<Item = usize>,
+    mut visit: impl FnMut(&RecordBatch) -> Result<(), ProtocolError>,
+) -> Result<(usize, usize), ProtocolError> {
+    let shard = Shard::open_partition(table, bytes, partition.row_count)?;
+    shard.verify_file(partition)?;
+    validate_keys(table, partition, &shard, None)?;
+    let reader = shard.batches(table, columns, 0..shard.count, false)?;
+    let mut seen = 0;
+    for batch in reader {
+        let batch = batch?;
+        if batch.num_rows() > shard.count - seen {
+            return Err(stored());
+        }
+        seen += batch.num_rows();
+        visit(&batch)?;
+    }
+    if seen != shard.count {
+        return Err(stored());
+    }
+    Ok((shard.count, shard.payload))
+}
 
 pub(crate) struct ProjectedReader {
-    reader: ParquetRecordBatchReader,
+    reader: ShardBatches,
     batch: Option<RecordBatch>,
     offset: usize,
 }
@@ -30,41 +79,16 @@ impl ProjectedReader {
         raw_offset: u64,
         raw_rows: u64,
     ) -> Result<Self, ProtocolError> {
-        let (builder, _, payload) =
-            validated_reader(table, bytes.clone(), Some(partition.row_count), false)?;
-        if payload as u64 != partition.payload_bytes {
-            return Err(stored());
-        }
-        validate_keys(table, partition, bytes)?;
-
-        // Determine the first intersecting row group before applying the
-        // relative offset. No Arrow value arrays are built for skipped groups.
-        let raw_end = raw_offset.checked_add(raw_rows).ok_or_else(stored)?;
-        let mut first_start = None;
-        let mut group_end = 0_u64;
-        let mut row_groups = Vec::new();
-        for (index, group) in builder.metadata().row_groups().iter().enumerate() {
-            let start = group_end;
-            group_end = start
-                .checked_add(u64::try_from(group.num_rows()).map_err(|_| stored())?)
-                .ok_or_else(stored)?;
-            if group_end > raw_offset && start < raw_end && group_end > start {
-                first_start.get_or_insert(start);
-                row_groups.push(index);
-            }
-        }
-        let skip =
-            usize::try_from(raw_offset - first_start.ok_or_else(stored)?).map_err(|_| stored())?;
-        let read = usize::try_from(raw_rows).map_err(|_| stored())?;
-        let mask = ProjectionMask::leaves(builder.parquet_schema(), columns);
-        let reader = builder
-            .with_row_groups(row_groups)
-            .with_offset(skip)
-            .with_limit(read)
-            .with_projection(mask)
-            .with_batch_size(DECODE_ROWS)
-            .build()
-            .map_err(|_| stored())?;
+        let shard = Shard::open_partition(table, bytes, partition.row_count)?;
+        shard.verify_file(partition)?;
+        let start = usize::try_from(raw_offset).map_err(|_| stored())?;
+        let rows = usize::try_from(raw_rows).map_err(|_| stored())?;
+        let end = start
+            .checked_add(rows)
+            .filter(|end| *end <= shard.count)
+            .ok_or_else(stored)?;
+        validate_keys(table, partition, &shard, None)?;
+        let reader = shard.batches(table, columns, start..end, false)?;
         Ok(Self {
             reader,
             batch: None,
@@ -78,61 +102,63 @@ impl ProjectedReader {
             .as_ref()
             .is_none_or(|batch| self.offset == batch.num_rows())
         {
-            self.batch = Some(
-                self.reader
-                    .next()
-                    .ok_or_else(stored)?
-                    .map_err(|_| stored())?,
-            );
+            self.batch = None;
+            self.batch = Some(self.reader.next().ok_or_else(stored)??);
             self.offset = 0;
         }
         let batch = self.batch.as_ref().ok_or_else(stored)?;
-        let mut row = Row::new();
-        for (field, array) in batch.schema_ref().fields().iter().zip(batch.columns()) {
-            let ty = *table.schema.get(field.name()).ok_or_else(stored)?;
-            if array.is_null(self.offset) {
-                return Err(stored());
-            }
-            row.insert(field.name().clone(), scalar(array, ty, self.offset)?);
-        }
+        let row = materialize_row(table, batch, self.offset)?;
         self.offset += 1;
         Ok(row)
     }
 }
 
-/// Match ordinary partition integrity checks, including every key in a file
-/// whose shard intersects only a subset of its physical rows.
+fn materialize_row(
+    table: &TableDescriptor,
+    batch: &RecordBatch,
+    offset: usize,
+) -> Result<Row, ProtocolError> {
+    batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, array)| {
+            let ty = *table.schema.get(field.name()).ok_or_else(stored)?;
+            Ok((field.name().clone(), scalar(array, ty, offset)?))
+        })
+        .collect()
+}
+
+/// Check every key against the partition range, even for an offset or a
+/// projection that omits the key. Remember the matching offset if requested.
 fn validate_keys(
     table: &TableDescriptor,
     partition: &PartitionFile,
-    bytes: Bytes,
-) -> Result<(), ProtocolError> {
+    shard: &Shard,
+    sought: Option<&Key>,
+) -> Result<Option<usize>, ProtocolError> {
     let key_index = table
         .schema
         .keys()
-        .position(|column| column == &table.key)
+        .position(|name| name == &table.key)
         .ok_or_else(stored)?;
     let key_type = table.schema[&table.key];
-    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
-        bytes,
-        super::ArrowReaderOptions::new().with_skip_arrow_metadata(true),
-    )
-    .map_err(|_| stored())?;
-    let mask = ProjectionMask::leaves(builder.parquet_schema(), [key_index]);
-    let reader = builder
-        .with_projection(mask)
-        .with_batch_size(DECODE_ROWS)
-        .build()
-        .map_err(|_| stored())?;
+    partition.range.validate(key_type).map_err(|_| stored())?;
+    if let Some(key) = sought {
+        key.validate(key_type)?;
+    }
+    let reader = shard.batches(table, [key_index], 0..shard.count, false)?;
     let mut previous: Option<Key> = None;
     let mut count = 0;
+    let mut found = None;
     for batch in reader {
-        let batch = batch.map_err(|_| stored())?;
+        let batch = batch?;
+        if batch.num_rows() > shard.count - count {
+            return Err(stored());
+        }
         let array = batch.column(0);
         for index in 0..batch.num_rows() {
-            if array.is_null(index) {
-                return Err(stored());
-            }
             let key = match scalar(array, key_type, index)? {
                 Scalar::Int64(value) => Key::Int64(value),
                 Scalar::Utf8(value) => Key::Utf8(value),
@@ -147,19 +173,22 @@ fn validate_keys(
             }
             let ordered = match (&previous, &key) {
                 (None, _) => true,
-                (Some(Key::Int64(a)), Key::Int64(b)) => a.cmp(b) == Ordering::Less,
-                (Some(Key::Utf8(a)), Key::Utf8(b)) => a.cmp(b) == Ordering::Less,
+                (Some(Key::Int64(a)), Key::Int64(b)) => a < b,
+                (Some(Key::Utf8(a)), Key::Utf8(b)) => a < b,
                 _ => false,
             };
             if !ordered {
                 return Err(stored());
             }
+            if sought == Some(&key) {
+                found = Some(count);
+            }
             previous = Some(key);
             count += 1;
         }
     }
-    if count != partition.row_count {
+    if count != shard.count {
         return Err(stored());
     }
-    Ok(())
+    Ok(found)
 }

@@ -2,7 +2,7 @@
 use nabedra_database_server::{
     engine::Engine,
     protocol::{ErrorCode, Operation, Outcome, ProtocolError, parse_request},
-    storage::{Namespace, Storage, StorageError},
+    storage::{Namespace, ObjectKey, Storage, StorageError},
 };
 use nabedra_database_server::{
     partition_size::PartitionSize,
@@ -10,6 +10,8 @@ use nabedra_database_server::{
 };
 use serde_json::{Value, json};
 use std::num::NonZeroUsize;
+#[path = "support/sharded.rs"]
+mod sharded;
 #[path = "support/storage.rs"]
 mod support;
 use support::Fake;
@@ -32,6 +34,8 @@ fn operation(name: &str, payload: Value) -> Operation {
             name,
             "table.create"
                 | "table.drop"
+                | "table.add_column"
+                | "table.drop_column"
                 | "table.insert"
                 | "table.insert_many"
                 | "table.update"
@@ -43,16 +47,14 @@ fn operation(name: &str, payload: Value) -> Operation {
 }
 async fn fixture() -> (Engine<Fake>, WorkerThreads) {
     let storage = Storage::new(Fake::default(), Namespace::new("dispatch/").unwrap());
-    storage.initialize_catalog().await.unwrap();
     let (pool, workers) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    (
-        Engine::new(storage, pool, PartitionSize::default()),
-        workers,
-    )
+    let engine = Engine::new(storage, pool, PartitionSize::default());
+    sharded::initialize(&engine).await;
+    (engine, workers)
 }
 fn create(name: &str) -> Value {
     json!({"name":name,"schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"})
@@ -62,7 +64,7 @@ async fn data(engine: &Engine<Fake>, name: &str, payload: Value) -> Value {
 }
 
 #[tokio::test]
-async fn parsed_workflow_dispatches_all_thirteen_wire_shapes() {
+async fn parsed_workflow_dispatches_all_fifteen_wire_shapes() {
     let (engine, workers) = fixture().await;
     let table = data(&engine, "table.create", create("items")).await;
     assert_eq!(table["name"], "items");
@@ -75,8 +77,7 @@ async fn parsed_workflow_dispatches_all_thirteen_wire_shapes() {
         data(&engine, "table.get", json!({"table_id":id,"key":1})).await,
         Value::Null
     );
-    let empty_query =
-        json!({"table_id":id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}});
+    let empty_query = json!({"table_id":id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}});
     assert_eq!(
         data(&engine, "query.collect", empty_query.clone()).await,
         json!([])
@@ -100,6 +101,21 @@ async fn parsed_workflow_dispatches_all_thirteen_wire_shapes() {
         data(&engine, "table.list", json!({})).await,
         json!([alpha, table])
     );
+    let evolved = data(
+        &engine,
+        "table.add_column",
+        json!({"table_id":id,"column":"extra","type":"bool"}),
+    )
+    .await;
+    assert_eq!(evolved["nullable_columns"], json!(["extra"]));
+    assert_eq!(evolved["column_ids"]["id"], table["column_ids"]["id"]);
+    let evolved = data(
+        &engine,
+        "table.drop_column",
+        json!({"table_id":id,"column":"extra"}),
+    )
+    .await;
+    assert_eq!(evolved, table);
     let row = json!({"id":1,"text":"one"});
     assert_eq!(
         data(&engine, "table.insert", json!({"table_id":id,"row":row})).await,
@@ -148,8 +164,7 @@ async fn parsed_workflow_dispatches_all_thirteen_wire_shapes() {
         data(&engine, "table.delete", json!({"table_id":id,"key":3})).await,
         json!(false)
     );
-    let query =
-        json!({"table_id":id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}});
+    let query = json!({"table_id":id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}});
     assert_eq!(
         data(&engine, "query.collect", query.clone()).await,
         json!([{"id":1,"text":"updated"},{"id":2,"text":"two"}])
@@ -207,7 +222,10 @@ async fn dispatch_preserves_errors_and_uncertain_publication() {
         .unwrap()
         .put_faults
         .insert(
-            "dispatch/catalog.json".into(),
+            format!(
+                "dispatch/{}",
+                ObjectKey::table_head(serde_json::from_value(id.clone()).unwrap()).as_str()
+            ),
             (StorageError::Ambiguous, false),
         );
     let insert = operation(
@@ -220,7 +238,7 @@ async fn dispatch_preserves_errors_and_uncertain_publication() {
         error,
         ProtocolError::new(
             ErrorCode::OutcomeUnknown,
-            "catalog publication outcome is unknown",
+            "request outcome requires reconciliation",
             Outcome::Unknown
         )
     );

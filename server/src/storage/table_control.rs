@@ -1,0 +1,755 @@
+//! One conditional publication head per table UUID. Namespace changes use a
+//! separate root, and retirement keeps all replay records outside the data prefix.
+use super::{
+    CatalogFence, Decision, FenceTransition, HistoryBudget, HistoryLookup, Object, ObjectKey,
+    ObjectStore, PublicationOutcome, RangeIndexHead, Storage, StorageError, WriteCondition,
+    decision::{bounded, object},
+    decision_index::{PageHash, Reads, hex, page_hash, parse_hex},
+};
+use crate::protocol::{
+    MAX_BODY_BYTES, MAX_CATALOG_BYTES, Operation, TableDescriptor, parse_request,
+};
+use nabedra_rt::time::{Instant, timeout_at};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+mod namespace;
+mod pins;
+pub use namespace::{
+    LoadedTableNamespace, NamespaceBinding, NamespaceBindingPage, TABLE_NAMESPACE_FORMAT,
+    TableCreateReservation,
+};
+pub use pins::{ReaderPin, SweepOutcome};
+
+const CONTROL_FORMAT: u32 = 1;
+const SMALL_CONTROL_BYTES: usize = 4096;
+const MAX_REQUEST_BINDING_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableSnapshot {
+    pub descriptor: TableDescriptor,
+    pub index: RangeIndexHead,
+    /// High-water mark, including IDs of dropped columns.
+    pub last_column_id: u64,
+}
+
+impl TableSnapshot {
+    pub fn validate(&self) -> Result<(), StorageError> {
+        let table = &self.descriptor;
+        table.validate().map_err(|_| StorageError::InvalidCatalog)?;
+        if table.id.is_nil()
+            || table.column_ids.len() != table.schema.len()
+            || table
+                .column_ids
+                .values()
+                .any(|id| *id == 0 || *id > self.last_column_id)
+        {
+            return Err(StorageError::InvalidCatalog);
+        }
+        self.index.validate(table.schema[&table.key])
+    }
+
+    fn validate_change(&self, next: &Self, operation: &Operation) -> Result<(), StorageError> {
+        next.validate()?;
+        let mut descriptor = self.descriptor.clone();
+        let mut last_column_id = self.last_column_id;
+        match operation {
+            Operation::AddColumn(payload) => {
+                last_column_id = last_column_id
+                    .checked_add(1)
+                    .ok_or(StorageError::LimitExceeded)?;
+                if descriptor
+                    .schema
+                    .insert(payload.column.clone(), payload.column_type)
+                    .is_some()
+                {
+                    return Err(StorageError::InvalidCatalog);
+                }
+                descriptor
+                    .column_ids
+                    .insert(payload.column.clone(), last_column_id);
+                descriptor.nullable_columns.insert(payload.column.clone());
+            }
+            Operation::DropColumn(payload) => {
+                if payload.column == descriptor.key
+                    || descriptor.schema.remove(&payload.column).is_none()
+                {
+                    return Err(StorageError::InvalidCatalog);
+                }
+                descriptor.column_ids.remove(&payload.column);
+                descriptor.nullable_columns.remove(&payload.column);
+            }
+            _ => {}
+        }
+        if next.descriptor != descriptor
+            || next.last_column_id != last_column_id
+            || (matches!(
+                operation,
+                Operation::AddColumn(_) | Operation::DropColumn(_)
+            ) && self.index != next.index)
+        {
+            return Err(StorageError::InvalidCatalog);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableHeadState {
+    Live,
+    /// Terminal head, including the DROP decision. This is the permanent sweep record.
+    Retired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableHead {
+    format_version: u32,
+    epoch: u64,
+    fence: CatalogFence,
+    revision: u64,
+    state: TableHeadState,
+    snapshot: TableSnapshot,
+    decision_head: Uuid,
+    decision_index: String,
+    pins: BTreeSet<Uuid>,
+}
+
+impl TableHead {
+    fn validate(&self, table: Uuid) -> Result<(), StorageError> {
+        if self.format_version != CONTROL_FORMAT {
+            return Err(StorageError::UnsupportedCatalog);
+        }
+        self.fence.validate()?;
+        self.snapshot.validate()?;
+        self.index_root()?;
+        if self.snapshot.descriptor.id != table
+            || self.epoch == 0
+            || self.revision == 0
+            || self.decision_head.is_nil()
+            || self.pins.contains(&Uuid::nil())
+            || self.pins.len() > pins::MAX_READER_PINS
+        {
+            return Err(StorageError::InvalidCatalog);
+        }
+        Ok(())
+    }
+
+    fn index_root(&self) -> Result<PageHash, StorageError> {
+        parse_hex(&self.decision_index).ok_or(StorageError::InvalidCatalog)
+    }
+
+    fn advance(&mut self) -> Result<(), StorageError> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(StorageError::LimitExceeded)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedTableHead {
+    head: TableHead,
+    etag: String,
+}
+
+impl LoadedTableHead {
+    pub fn snapshot(&self) -> &TableSnapshot {
+        &self.head.snapshot
+    }
+    pub fn table_id(&self) -> Uuid {
+        self.snapshot().descriptor.id
+    }
+    pub fn revision(&self) -> u64 {
+        self.head.revision
+    }
+    pub fn fence(&self) -> CatalogFence {
+        self.head.fence
+    }
+    pub fn state(&self) -> TableHeadState {
+        self.head.state
+    }
+    pub fn decision_head(&self) -> Option<Uuid> {
+        Some(self.head.decision_head)
+    }
+    /// The durable IDs a recovery owner may inspect and release once its readers drain.
+    pub fn reader_pins(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.head.pins.iter().copied()
+    }
+}
+
+/// A request ID permanently selects the exact body, generation, and admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableRequestBinding {
+    format_version: u32,
+    request_id: Uuid,
+    table_id: Uuid,
+    body_sha256: String,
+    // Older bindings can resolve committed results but cannot authorize new work.
+    admission: Option<RequestAdmission>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestAdmission {
+    fence: CatalogFence,
+    target: RequestTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RequestTarget {
+    Create(String),
+    Mutation(TableDescriptor),
+}
+
+impl TableRequestBinding {
+    pub fn request_id(&self) -> Uuid {
+        self.request_id
+    }
+    pub fn table_id(&self) -> Uuid {
+        self.table_id
+    }
+    pub fn matches_body(&self, bytes: &[u8]) -> bool {
+        self.body_sha256 == hex(&page_hash(bytes))
+    }
+
+    pub fn admitted_fence(&self) -> Option<CatalogFence> {
+        self.admission.as_ref().map(|admission| admission.fence)
+    }
+
+    pub fn admitted_schema(&self) -> Option<&TableDescriptor> {
+        match &self.admission.as_ref()?.target {
+            RequestTarget::Mutation(schema) => Some(schema),
+            RequestTarget::Create(_) => None,
+        }
+    }
+
+    fn create_name(&self) -> Option<&str> {
+        match &self.admission.as_ref()?.target {
+            RequestTarget::Create(name) => Some(name),
+            RequestTarget::Mutation(_) => None,
+        }
+    }
+
+    /// Compare the IDs of all columns selected by the original operation.
+    /// Missing names are also bound, so a later ADD cannot make them usable.
+    pub fn check_columns(
+        &self,
+        operation: &Operation,
+        current: &TableDescriptor,
+    ) -> Result<(), StorageError> {
+        let conflict = StorageError::Conflict;
+        let original = self.admitted_schema().ok_or(conflict)?;
+        if table_target(operation)? != Some(current.id)
+            || original.id != current.id
+            || original.key != current.key
+        {
+            return Err(conflict);
+        }
+        let same = |name: &str| {
+            original.column_ids.get(name) == current.column_ids.get(name)
+                && original.schema.get(name) == current.schema.get(name)
+        };
+        let complete = || original.schema.keys().all(|name| same(name));
+        let stable = same(&original.key)
+            && match operation {
+                Operation::AddColumn(p) => same(&p.column),
+                Operation::DropColumn(p) => same(&p.column),
+                Operation::Update(p) => p.values.keys().all(|name| same(name)),
+                Operation::Insert(p) | Operation::Upsert(p) => {
+                    complete() && p.row.keys().all(|name| same(name))
+                }
+                Operation::InsertMany(p) => {
+                    complete()
+                        && p.rows
+                            .iter()
+                            .flat_map(|row| row.keys())
+                            .all(|name| same(name))
+                }
+                _ => true,
+            };
+        if stable { Ok(()) } else { Err(conflict) }
+    }
+
+    fn validate(&self, request_id: Uuid) -> Result<(), StorageError> {
+        if self.format_version != CONTROL_FORMAT {
+            return Err(StorageError::UnsupportedCatalog);
+        }
+        if self.request_id != request_id
+            || self.request_id.is_nil()
+            || self.table_id.is_nil()
+            || parse_hex(&self.body_sha256).is_none()
+        {
+            return Err(StorageError::InvalidCatalog);
+        }
+        if let Some(admission) = &self.admission {
+            admission.fence.validate()?;
+            match &admission.target {
+                RequestTarget::Create(name) => crate::protocol::validate_identifier(name)
+                    .map_err(|_| StorageError::InvalidCatalog)?,
+                RequestTarget::Mutation(schema) => {
+                    schema
+                        .validate()
+                        .map_err(|_| StorageError::InvalidCatalog)?;
+                    if schema.id != self.table_id || schema.column_ids.len() != schema.schema.len()
+                    {
+                        return Err(StorageError::InvalidCatalog);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn table_target(operation: &Operation) -> Result<Option<Uuid>, StorageError> {
+    Ok(Some(match operation {
+        Operation::Create(_) => return Ok(None),
+        Operation::Drop(p) => p.table_id,
+        Operation::AddColumn(p) => p.table_id,
+        Operation::DropColumn(p) => p.table_id,
+        Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
+        Operation::InsertMany(p) => p.table_id,
+        Operation::Update(p) => p.table_id,
+        Operation::Delete(p) => p.table_id,
+        _ => return Err(StorageError::InvalidCatalog),
+    }))
+}
+
+impl<B: ObjectStore> Storage<B> {
+    pub async fn load_table_head(&self, table: Uuid) -> Result<LoadedTableHead, StorageError> {
+        if table.is_nil() {
+            return Err(StorageError::InvalidPath);
+        }
+        let stored = self
+            .read(&ObjectKey::table_head(table), MAX_CATALOG_BYTES)
+            .await?;
+        let head: TableHead = object(&stored.bytes, MAX_CATALOG_BYTES)?;
+        head.validate(table)?;
+        Ok(LoadedTableHead {
+            head,
+            etag: nonempty(stored.etag, StorageError::Unavailable)?,
+        })
+    }
+
+    pub async fn load_table_request(
+        &self,
+        request_id: Uuid,
+    ) -> Result<TableRequestBinding, StorageError> {
+        let stored = self
+            .read(
+                &ObjectKey::table_request(request_id),
+                MAX_REQUEST_BINDING_BYTES,
+            )
+            .await?;
+        let binding: TableRequestBinding = object(&stored.bytes, MAX_REQUEST_BINDING_BYTES)?;
+        binding.validate(request_id)?;
+        Ok(binding)
+    }
+
+    /// Bind one exact validated mutation body before admitting durable work.
+    /// Concurrent CREATE submissions with the same body adopt the winning UUID.
+    pub async fn bind_table_request(
+        &self,
+        request_id: Uuid,
+        table_id: Uuid,
+        request_body: &[u8],
+        fence: CatalogFence,
+        head: Option<&LoadedTableHead>,
+    ) -> Result<TableRequestBinding, StorageError> {
+        if request_body.len() > MAX_BODY_BYTES {
+            return Err(StorageError::LimitExceeded);
+        }
+        let request = parse_request(request_body).map_err(|_| StorageError::InvalidCatalog)?;
+        let target = table_target(&request.operation)?;
+        if request.request_id != request_id || target.is_some_and(|id| id != table_id) {
+            return Err(StorageError::Conflict);
+        }
+        let target_proof = match (&request.operation, head) {
+            (Operation::Create(payload), None) => RequestTarget::Create(payload.name.clone()),
+            (_, Some(head))
+                if target == Some(head.table_id())
+                    && head.fence() == fence
+                    && head.state() == TableHeadState::Live =>
+            {
+                RequestTarget::Mutation(head.snapshot().descriptor.clone())
+            }
+            _ => return Err(StorageError::Conflict),
+        };
+        let binding = TableRequestBinding {
+            format_version: CONTROL_FORMAT,
+            request_id,
+            table_id,
+            body_sha256: hex(&page_hash(request_body)),
+            admission: Some(RequestAdmission {
+                fence,
+                target: target_proof,
+            }),
+        };
+        binding.validate(request_id)?;
+        match self
+            .put(
+                &ObjectKey::table_request(request_id),
+                bounded(&binding, MAX_REQUEST_BINDING_BYTES)?,
+                WriteCondition::Create,
+            )
+            .await
+        {
+            Ok(etag) if !etag.is_empty() => Ok(binding),
+            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
+                let found = self
+                    .load_table_request(request_id)
+                    .await
+                    .map_err(uncertain_absence)?;
+                if found.body_sha256 != binding.body_sha256
+                    || target.is_some_and(|id| id != found.table_id)
+                {
+                    return Err(StorageError::Conflict);
+                }
+                Ok(found)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn lookup_table_decision(
+        &self,
+        head: &LoadedTableHead,
+        binding: &TableRequestBinding,
+        budget: HistoryBudget,
+    ) -> Result<HistoryLookup, StorageError> {
+        let mut reads = Reads {
+            records: 0,
+            bytes: 0,
+        };
+        let found = self
+            .lookup_table_history(head, binding, budget, &mut reads)
+            .await?;
+        if let HistoryLookup::Found(decision) = &found
+            && decision.base_revision == 0
+        {
+            self.prove_create_publication(head, binding, decision, budget, &mut reads, false)
+                .await?;
+        }
+        Ok(found)
+    }
+
+    async fn lookup_table_history(
+        &self,
+        head: &LoadedTableHead,
+        binding: &TableRequestBinding,
+        budget: HistoryBudget,
+        reads: &mut Reads,
+    ) -> Result<HistoryLookup, StorageError> {
+        budget.check_deadline()?;
+        if binding.table_id != head.table_id() {
+            return Ok(HistoryLookup::IdentityConflict);
+        }
+        let Some(id) = self
+            .index_find_scoped(
+                Some(head.table_id()),
+                &head.head.index_root()?,
+                binding.request_id,
+                budget.deadline(),
+                reads,
+                budget.caps(),
+            )
+            .await?
+        else {
+            budget.check_deadline()?;
+            return Ok(HistoryLookup::Absent);
+        };
+        let key = ObjectKey::table_decision(head.table_id(), id);
+        let object = self
+            .read_table_history_object(&key, super::MAX_DECISION_BYTES, budget, reads)
+            .await?;
+        let decision = Decision::decode(&object.bytes)?;
+        if decision.id != id
+            || decision.request_id != binding.request_id
+            || decision.revision > head.revision()
+            || !binding.matches_body(decision.request_body.as_bytes())
+        {
+            return Err(StorageError::InvalidCatalog);
+        }
+        budget.check_deadline()?;
+        Ok(HistoryLookup::Found(decision))
+    }
+
+    async fn read_table_history_object(
+        &self,
+        key: &ObjectKey,
+        limit: usize,
+        budget: HistoryBudget,
+        reads: &mut Reads,
+    ) -> Result<Object, StorageError> {
+        let (max_records, max_bytes) = budget.caps();
+        let remaining = max_bytes
+            .checked_sub(reads.bytes)
+            .ok_or(StorageError::LimitExceeded)?;
+        if reads.records >= max_records || remaining == 0 {
+            return Err(StorageError::LimitExceeded);
+        }
+        let object = deadline_read(budget.deadline(), self.read(key, remaining.min(limit)))
+            .await
+            .map_err(referenced)?;
+        reads.records += 1;
+        reads.bytes += object.bytes.len();
+        Ok(object)
+    }
+
+    async fn write_table_head(
+        &self,
+        head: &TableHead,
+        condition: WriteCondition<'_>,
+    ) -> Result<String, StorageError> {
+        let table = head.snapshot.descriptor.id;
+        head.validate(table)?;
+        let etag = self
+            .put(
+                &ObjectKey::table_head(table),
+                bounded(head, MAX_CATALOG_BYTES)?,
+                condition,
+            )
+            .await?;
+        nonempty(etag, StorageError::Ambiguous)
+    }
+
+    async fn write_immutable(
+        &self,
+        key: &ObjectKey,
+        bytes: Vec<u8>,
+        limit: usize,
+    ) -> Result<(), StorageError> {
+        match self.put(key, bytes.clone(), WriteCondition::Create).await {
+            Ok(etag) if !etag.is_empty() => Ok(()),
+            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
+                let found = self.read(key, limit).await.map_err(uncertain_absence)?;
+                if found.bytes == bytes {
+                    Ok(())
+                } else {
+                    Err(StorageError::Conflict)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn referenced(error: StorageError) -> StorageError {
+    if error == StorageError::NotFound {
+        StorageError::InvalidCatalog
+    } else {
+        error
+    }
+}
+
+fn uncertain_absence(error: StorageError) -> StorageError {
+    if error == StorageError::NotFound {
+        StorageError::Ambiguous
+    } else {
+        error
+    }
+}
+
+fn nonempty(etag: String, error: StorageError) -> Result<String, StorageError> {
+    if etag.is_empty() {
+        Err(error)
+    } else {
+        Ok(etag)
+    }
+}
+
+async fn deadline_read<T>(
+    deadline: Instant,
+    work: impl Future<Output = Result<T, StorageError>>,
+) -> Result<T, StorageError> {
+    timeout_at(deadline, work)
+        .await
+        .map_err(|_| StorageError::Unavailable)?
+}
+
+#[must_use]
+pub struct PreparedTablePublication {
+    base: LoadedTableHead,
+    binding: TableRequestBinding,
+    head: TableHead,
+    decision: Decision,
+    decision_bytes: Vec<u8>,
+}
+
+impl PreparedTablePublication {
+    pub fn prepare(
+        base: LoadedTableHead,
+        expected: CatalogFence,
+        binding: TableRequestBinding,
+        snapshot: TableSnapshot,
+        decision: Decision,
+    ) -> Result<Self, StorageError> {
+        Self::prepare_inner(base, expected, binding, snapshot, decision, false)
+    }
+
+    pub fn prepare_drop(
+        base: LoadedTableHead,
+        expected: CatalogFence,
+        binding: TableRequestBinding,
+        decision: Decision,
+    ) -> Result<Self, StorageError> {
+        let snapshot = base.snapshot().clone();
+        Self::prepare_inner(base, expected, binding, snapshot, decision, true)
+    }
+
+    fn prepare_inner(
+        base: LoadedTableHead,
+        expected: CatalogFence,
+        binding: TableRequestBinding,
+        snapshot: TableSnapshot,
+        decision: Decision,
+        drop: bool,
+    ) -> Result<Self, StorageError> {
+        if base.fence() != expected
+            || binding.admitted_fence() != Some(expected)
+            || base.state() != TableHeadState::Live
+        {
+            return Err(StorageError::Conflict);
+        }
+        let invalid = StorageError::InvalidCatalog;
+        let request = parse_request(decision.request_body.as_bytes()).map_err(|_| invalid)?;
+        let target = table_target(&request.operation)?;
+        let drop_success =
+            matches!(&request.operation, Operation::Drop(_)) && decision.response_status == 200;
+        if drop != drop_success
+            || target != Some(base.table_id())
+            || binding.table_id != base.table_id()
+            || binding.request_id != decision.request_id
+            || !binding.matches_body(decision.request_body.as_bytes())
+            || decision.id.is_nil()
+            || decision.parent != base.decision_head()
+            || decision.base_revision != base.revision()
+        {
+            return Err(invalid);
+        }
+        let mut head = base.head.clone();
+        head.advance()?;
+        if decision.revision != head.revision {
+            return Err(invalid);
+        }
+        if decision.response_status == 200 {
+            binding.check_columns(&request.operation, &base.snapshot().descriptor)?;
+            base.snapshot()
+                .validate_change(&snapshot, &request.operation)?;
+        } else if &snapshot != base.snapshot() {
+            return Err(invalid);
+        }
+        head.snapshot = snapshot;
+        head.decision_head = decision.id;
+        if drop {
+            head.state = TableHeadState::Retired;
+        }
+        head.validate(base.table_id())?;
+        bounded(&head, MAX_CATALOG_BYTES)?;
+        let decision_bytes = decision.encode()?;
+        Ok(Self {
+            base,
+            binding,
+            head,
+            decision,
+            decision_bytes,
+        })
+    }
+
+    pub fn commit_id(&self) -> Uuid {
+        self.decision.id
+    }
+
+    /// The caller stages and checks the immutable data objects before calling this.
+    /// An uncertain final CAS is resolved only by the durable reachable history.
+    pub async fn publish<B: ObjectStore>(
+        self,
+        storage: &Storage<B>,
+        budget: HistoryBudget,
+    ) -> Result<PublicationOutcome, StorageError> {
+        let deadline = budget.deadline();
+        let binding = deadline_read(
+            deadline,
+            storage.load_table_request(self.binding.request_id),
+        )
+        .await?;
+        if binding != self.binding {
+            return Ok(PublicationOutcome::IdentityConflict);
+        }
+        let table = binding.table_id;
+        match storage
+            .lookup_table_decision(&self.base, &binding, budget)
+            .await?
+        {
+            HistoryLookup::Found(d) => return Ok(PublicationOutcome::Terminal(d)),
+            HistoryLookup::IdentityConflict => return Ok(PublicationOutcome::IdentityConflict),
+            HistoryLookup::Absent => {}
+        }
+        if self.head.snapshot.index != self.base.snapshot().index {
+            let index = &self.head.snapshot.index;
+            deadline_read(
+                deadline,
+                storage.open_range_index(table, index, index.key_type),
+            )
+            .await
+            .map_err(referenced)?;
+        }
+        let (root, pages) = storage
+            .index_insert_scoped(
+                Some(table),
+                Some(self.base.head.index_root()?),
+                binding.request_id,
+                self.decision.id,
+                deadline,
+            )
+            .await?;
+        let mut head = self.head;
+        head.decision_index = hex(&root);
+        storage
+            .put_index_pages_scoped(Some(table), pages, deadline)
+            .await?;
+        deadline_read(
+            deadline,
+            storage.write_immutable(
+                &ObjectKey::table_decision(table, self.decision.id),
+                self.decision_bytes,
+                super::MAX_DECISION_BYTES,
+            ),
+        )
+        .await?;
+        budget.check_deadline()?;
+        let result = timeout_at(
+            deadline,
+            storage.write_table_head(&head, WriteCondition::Match(&self.base.etag)),
+        )
+        .await;
+        let conflict = match result {
+            Ok(Ok(_)) => return Ok(PublicationOutcome::Terminal(self.decision)),
+            Ok(Err(StorageError::Conflict)) => true,
+            _ => false,
+        };
+        let recovered = async {
+            let fresh = deadline_read(deadline, storage.load_table_head(table)).await?;
+            storage
+                .lookup_table_decision(&fresh, &binding, budget)
+                .await
+        }
+        .await;
+        Ok(match recovered {
+            Ok(HistoryLookup::Found(d)) => PublicationOutcome::Terminal(d),
+            Ok(HistoryLookup::IdentityConflict) => PublicationOutcome::IdentityConflict,
+            Ok(HistoryLookup::Absent) if conflict => PublicationOutcome::NeedsRecompute,
+            _ => PublicationOutcome::Unknown,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

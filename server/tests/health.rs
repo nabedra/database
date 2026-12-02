@@ -63,7 +63,15 @@ async fn live_needs_no_authentication_or_storage_access() {
 #[tokio::test]
 async fn readiness_reads_fresh_validated_catalogs_without_writes() {
     let (app, engine, workers) = fixture();
-    let valid = Catalog::empty().encode().unwrap();
+    let fence = nabedra_database_server::storage::CatalogFence {
+        run_id: uuid::Uuid::new_v4(),
+        scheduler_term: 1,
+    };
+    let seed = Storage::new(Fake::default(), Namespace::new("health-seed/").unwrap());
+    seed.initialize_table_namespace(fence, None).await.unwrap();
+    let valid = seed.backend().state.lock().unwrap().objects["health-seed/catalog.json"]
+        .0
+        .clone();
     engine
         .storage()
         .backend()
@@ -76,20 +84,13 @@ async fn readiness_reads_fresh_validated_catalogs_without_writes() {
             (valid.clone(), "opaque".into()),
         );
     assert_eq!(status(app.clone(), "/health/ready").await, 200);
-    // Readiness validates all supported formats without authorizing migration.
-    let mut legacy: serde_json::Value = serde_json::from_slice(&valid).unwrap();
-    legacy["format_version"] = 1.into();
-    let cluster = nabedra_database_server::storage::ClusterCatalog::empty(
-        nabedra_database_server::storage::CatalogFence {
-            run_id: uuid::Uuid::new_v4(),
-            scheduler_term: 1,
-        },
-        None,
-    )
-    .unwrap();
+    // A valid older storage format is refused before serving.
     for bytes in [
-        serde_json::to_vec(&legacy).unwrap(),
-        cluster.encode().unwrap(),
+        Catalog::empty().encode().unwrap(),
+        nabedra_database_server::storage::ClusterCatalog::empty(fence, None)
+            .unwrap()
+            .encode()
+            .unwrap(),
     ] {
         engine
             .storage()
@@ -99,8 +100,19 @@ async fn readiness_reads_fresh_validated_catalogs_without_writes() {
             .unwrap()
             .objects
             .insert("health/catalog.json".into(), (bytes, "opaque".into()));
-        assert_eq!(status(app.clone(), "/health/ready").await, 200);
+        assert_eq!(status(app.clone(), "/health/ready").await, 503);
     }
+    engine
+        .storage()
+        .backend()
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(
+            "health/catalog.json".into(),
+            (valid.clone(), "opaque".into()),
+        );
     engine
         .storage()
         .backend()
@@ -150,7 +162,6 @@ async fn readiness_reads_fresh_validated_catalogs_without_writes() {
     assert_eq!(status(app, "/health/ready").await, 200);
     {
         let state = engine.storage().backend().state.lock().unwrap();
-        // One catalog variant fewer than before: format 3 and 4 roots are gone.
         assert_eq!(state.gets, 8);
         assert_eq!(state.puts, 0);
         assert!(state.put_keys.is_empty());

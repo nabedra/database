@@ -1,0 +1,12 @@
+id = "olap-shard-fence"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G02", "OLAP-G03", "OLAP-G04", "OLAP-G05", "SCHED-G04"]
+scenarios = ["T03", "T04", "T05", "T06", "R02", "R04", "R05"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/shard-fence",
+           "ShardFence", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"

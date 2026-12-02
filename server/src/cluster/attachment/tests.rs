@@ -550,8 +550,8 @@ async fn startup_creates_the_bootstrap_record_catalog_and_control_only_in_an_emp
     assert!(new);
     assert_eq!(attached.root().name, "Fleet_1");
     assert_eq!(
-        s.load_cluster_catalog().await.unwrap().catalog().fence,
-        Some(proposed)
+        s.load_table_namespace().await.unwrap().fence(),
+        proposed
     );
     assert_eq!(
         s.backend().state.lock().unwrap().put_keys,
@@ -800,7 +800,7 @@ async fn a_lost_catalog_race_is_refused_without_writes() {
         Provisioning::External,
     )
     .await;
-    assert_eq!(result.unwrap_err(), StartupError::IncompatibleCluster);
+    assert_eq!(result.unwrap_err(), StartupError::StorageUnavailable);
     assert_eq!(
         s.load_control(deadline()).await.unwrap_err(),
         crate::storage::StorageError::NotFound

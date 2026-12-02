@@ -319,17 +319,18 @@ impl Worker {
                 let root = self.root().await?;
                 let catalog = data
                     .storage()
-                    .load_cluster_catalog()
+                    .load_table_namespace()
                     .await
                     .map_err(|_| unavailable())?;
-                if !root.template.mode.is_fixed()
-                    && catalog.catalog().owner_cluster != Some(root.cluster_id)
+                if catalog.is_frozen()
+                    || (!root.template.mode.is_fixed()
+                        && catalog.owner_cluster() != Some(root.cluster_id))
                 {
                     return Err(unavailable());
                 }
                 if root.scheduler.coordinator_node != self.signer.sender().node_id()
                     || root.scheduler.scheduler_term != expected.scheduler_term
-                    || catalog.catalog().fence != Some(expected)
+                    || catalog.fence() != expected
                 {
                     return Err(unavailable());
                 }
@@ -344,16 +345,19 @@ impl Worker {
                 let id = operation.request_id;
                 let mut stream = work.owners.stream;
                 stream.ready().await.map_err(|_| unavailable())?;
-                let result = super::coordinator::execute(
+                // Keep the coordinator's state out of dispatch and the
+                // queue attempt that awaits it.
+                let result = Box::pin(super::coordinator::execute(
                     &self,
                     key,
                     data,
                     binding,
                     authority,
+                    &record,
                     *operation,
                     payload.bytes,
                     &mut stream,
-                )
+                ))
                 .await;
                 let encoded = match result {
                     Ok(v) => v,
@@ -386,25 +390,51 @@ impl Worker {
                 let job = accepted.envelope;
                 let mut lease = accepted.lease;
                 let root = self.root().await?;
-                let record = self.queue.record_for_job(&job)?;
-                let data = self.queue_data_for_record(&record).await?;
+                let record = self.queue.record_for_job(&job).inspect_err(|error| {
+                    job.count_failure("worker_queue_record", error.code);
+                })?;
+                let data = self
+                    .queue_data_for_record(&record)
+                    .await
+                    .inspect_err(|error| {
+                        job.count_failure("worker_data_grant", error.code);
+                    })?;
                 let catalog = data
                     .storage()
-                    .load_cluster_catalog()
+                    .load_table_namespace()
                     .await
                     .map_err(|_| unavailable())?;
-                if !root.template.mode.is_fixed()
-                    && catalog.catalog().owner_cluster != Some(root.cluster_id)
+                if catalog.is_frozen()
+                    || (!root.template.mode.is_fixed()
+                        && catalog.owner_cluster() != Some(root.cluster_id))
                 {
                     return Err(unavailable());
                 }
-                let fence = catalog.catalog().fence.ok_or_else(unavailable)?;
+                let fence = catalog.fence();
                 if root.scheduler.scheduler_term != fence.scheduler_term
                     || root.scheduler.coordinator_node != response_auth.sender().node_id()
                 {
                     return Err(unavailable());
                 }
-                self.queue.validate_job(&job, fence)?;
+                self.queue.validate_job(&job, fence).inspect_err(|error| {
+                    job.count_failure("worker_queue_fence", error.code);
+                })?;
+                if !matches!(job.task, super::job::Task::Prepare { .. }) {
+                    let capture = job
+                        .snapshot
+                        .table_capture
+                        .as_ref()
+                        .ok_or_else(unavailable)?;
+                    if !matches!(
+                        super::queue_runtime::request_capture(&record)?,
+                        Some(super::queue_runtime::RequestCapture::Reader { table, pin })
+                            if table == job.table.id && Some(pin) == capture.pin_id
+                    ) {
+                        job.count_failure("worker_queue_pin", ErrorCode::StorageUnavailable);
+                        return Err(unavailable());
+                    }
+                }
+                job.validate_table_capture(&data.storage(), fence).await?;
                 let pin = self.pin;
                 cpu(&self.control_cpu, move |_| {
                     authority
@@ -424,6 +454,7 @@ impl Worker {
                 let Reply::Accepted(result) = lease
                     .command(Command::ExecuteCaptured(data.storage()))
                     .await
+                    .inspect_err(|error| job.count_failure("worker_execute", error))
                     .map_err(job_command_error)?
                 else {
                     return Err(invalid());
@@ -528,7 +559,9 @@ impl Worker {
 /// A job refused for memory was not executed: answer `overloaded` (429,
 /// not applied), so the coordinator retries it instead of reporting the
 /// whole operation's outcome as unknown.
-pub(in crate::node) fn job_command_error(error: super::payload_owner::OwnerError) -> crate::protocol::ProtocolError {
+pub(in crate::node) fn job_command_error(
+    error: super::payload_owner::OwnerError,
+) -> crate::protocol::ProtocolError {
     match error {
         super::payload_owner::OwnerError::Overloaded => http::failure(ErrorCode::Overloaded),
         _ => unavailable(),

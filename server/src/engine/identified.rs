@@ -1,81 +1,30 @@
-//! Local execution captures a private catalog and forwards only immutable object
-//! uploads. The live root changes once, with its durable decision and owner fence.
+//! Standalone admission, table-local publication, and durable receipt replay.
 use super::*;
 use crate::{
     api::response::{self, EncodedResponse},
-    protocol::Request,
+    protocol::{CreatePayload, ErrorResponse, Request, SuccessResponse, TablePayload},
     storage::{
-        Catalog, CatalogFence, Decision, Download, HistoryBudget, HistoryLookup,
-        LoadedClusterCatalog, ObjectKey, PreparedPublication, PublicationOutcome, WriteCondition,
+        CatalogFence, Decision, FenceTransition, HistoryBudget, LoadedClusterCatalog,
+        LoadedTableHead, PreparedTablePublication, PublicationOutcome, ReaderPin,
+        TableCreateReservation, TableRequestBinding, TableSnapshot,
     },
 };
-use std::sync::Mutex;
 use tokio::time::Duration;
 
-struct PrivateCatalog {
-    catalog: Catalog,
-    etag: u64,
+pub(crate) fn operation_table_id(operation: &Operation) -> Option<Uuid> {
+    Some(match operation {
+        Operation::Drop(p) => p.table_id,
+        Operation::AddColumn(p) => p.table_id,
+        Operation::DropColumn(p) => p.table_id,
+        Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
+        Operation::InsertMany(p) => p.table_id,
+        Operation::Get(p) | Operation::Delete(p) => p.table_id,
+        Operation::Update(p) => p.table_id,
+        Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table_id,
+        Operation::Create(_) | Operation::Describe(_) | Operation::List(_) => return None,
+    })
 }
-struct CapturedStore<B: ObjectStore> {
-    source: Arc<Coordinator<B>>,
-    private: Arc<Mutex<PrivateCatalog>>,
-}
-impl<B: ObjectStore> ObjectStore for CapturedStore<B> {
-    async fn get(&self, key: &str) -> Result<Download, StorageError> {
-        let relative = key
-            .strip_prefix("captured/")
-            .ok_or(StorageError::InvalidPath)?;
-        if relative == "catalog.json" {
-            let private = self.private.lock().map_err(|_| StorageError::Unavailable)?;
-            return Ok(Download::from_bytes(
-                private.catalog.encode()?,
-                private.etag.to_string(),
-            ));
-        }
-        let object = self
-            .source
-            .storage()
-            .read(
-                &ObjectKey::parse_relative(relative)?,
-                crate::snapshot::MAX_ENCODED_SNAPSHOT_BYTES,
-            )
-            .await?;
-        Ok(Download::from_bytes(object.bytes, object.etag))
-    }
-    async fn put(
-        &self,
-        key: &str,
-        bytes: Vec<u8>,
-        condition: WriteCondition<'_>,
-    ) -> Result<String, StorageError> {
-        let relative = key
-            .strip_prefix("captured/")
-            .ok_or(StorageError::InvalidPath)?;
-        if relative == "catalog.json" {
-            let candidate = Catalog::decode(&bytes)?;
-            let mut private = self.private.lock().map_err(|_| StorageError::Unavailable)?;
-            if !matches!(condition, WriteCondition::Match(etag) if etag == private.etag.to_string())
-            {
-                return Err(StorageError::Conflict);
-            }
-            private.etag = private
-                .etag
-                .checked_add(1)
-                .ok_or(StorageError::LimitExceeded)?;
-            private.catalog = candidate;
-            return Ok(private.etag.to_string());
-        }
-        let key = ObjectKey::parse_relative(relative)?;
-        // No control, decision, or mutable root can escape this private adapter.
-        if !relative.starts_with("tables/") || !matches!(condition, WriteCondition::Create) {
-            return Err(StorageError::InvalidPath);
-        }
-        self.source
-            .storage()
-            .put(&key, bytes, WriteCondition::Create)
-            .await
-    }
-}
+
 fn unavailable() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::OutcomeUnknown,
@@ -83,184 +32,805 @@ fn unavailable() -> ProtocolError {
         Outcome::Unknown,
     )
 }
+
+fn identity_conflict() -> ProtocolError {
+    failure(ErrorCode::Conflict, "request identity has a different body")
+}
+
 fn terminal(decision: Decision) -> EncodedResponse {
     EncodedResponse {
         status: decision.response_status,
         body: decision.response_body.into_bytes(),
     }
 }
+
+fn history_budget() -> Result<HistoryBudget, ProtocolError> {
+    HistoryBudget::new(
+        4096,
+        64 * 1024 * 1024,
+        nabedra_rt::time::now() + Duration::from_secs(60),
+    )
+    .map_err(|_| unavailable())
+}
+
+fn decision(
+    request: &Request,
+    bytes: &[u8],
+    base: Option<&LoadedTableHead>,
+    id: Uuid,
+    encoded: EncodedResponse,
+) -> Result<Decision, ProtocolError> {
+    let base_revision = base.map_or(0, LoadedTableHead::revision);
+    Ok(Decision {
+        version: 1,
+        id,
+        parent: base.and_then(LoadedTableHead::decision_head),
+        base_revision,
+        revision: base_revision
+            .checked_add(1)
+            .ok_or_else(|| failure(ErrorCode::LimitExceeded, "table revision exhausted"))?,
+        request_id: request.request_id,
+        request_body: String::from_utf8(bytes.to_vec()).map_err(|_| unavailable())?,
+        response_status: encoded.status,
+        response_body: String::from_utf8(encoded.body).map_err(|_| unavailable())?,
+    })
+}
+
+enum MutationAdmission<'a> {
+    Direct,
+    Queued(Option<&'a TableDescriptor>),
+}
+
 impl<B: ObjectStore + 'static> Engine<B> {
-    /// Used by the receipt runtime for both synchronous and detached submissions.
-    /// A read's pin is captured and replicated before calling this method. Caller
-    /// retains ownership across disconnects and settles all queued/worker work.
+    /// Initialize a fresh standalone prefix or complete an authorized cold-start
+    /// fence and its recovery sweep before admitting any queued work.
+    pub async fn initialize_standalone_namespace(
+        &self,
+        proposed: CatalogFence,
+        cold_start: bool,
+    ) -> Result<CatalogFence, ProtocolError> {
+        let storage = self.storage();
+        if let Some(message) = crate::cluster::attachment::supervised_prefix(storage)
+            .await
+            .map_err(storage_failure)?
+        {
+            return Err(failure(ErrorCode::Conflict, message));
+        }
+        let loaded = storage
+            .initialize_table_namespace(proposed, None)
+            .await
+            .map_err(|error| match error {
+                StorageError::UnsupportedCatalog => failure(
+                    ErrorCode::StorageUnavailable,
+                    "standalone OLAP requires the format-7 namespace",
+                ),
+                StorageError::Conflict => failure(
+                    ErrorCode::Conflict,
+                    "standalone OLAP cannot open a supervised namespace",
+                ),
+                _ => unavailable(),
+            })?;
+        if loaded.fence() != proposed {
+            if !cold_start {
+                return Err(ProtocolError::new(
+                    ErrorCode::StorageUnavailable,
+                    "no live queue remains; restart serve with --cold-start to fence old work",
+                    Outcome::Unknown,
+                ));
+            }
+            storage
+                .freeze_table_namespace(loaded.fence(), proposed, FenceTransition::ColdStart)
+                .await
+                .map_err(|_| unavailable())?;
+        }
+        storage
+            .recover_table_namespace(proposed)
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(proposed)
+    }
+
+    pub(super) async fn current_standalone_fence(&self) -> Result<CatalogFence, ProtocolError> {
+        let ns = self
+            .storage()
+            .load_table_namespace()
+            .await
+            .map_err(storage_failure)?;
+        if ns.is_frozen() || ns.owner_cluster().is_some() {
+            return Err(unavailable());
+        }
+        Ok(ns.fence())
+    }
+
+    /// Retain the same reader pin across retries. The queue releases it once
+    /// all work has drained, including when a client disconnects.
+    pub async fn pin_operation(
+        &self,
+        operation: &Operation,
+        fence: CatalogFence,
+        pin_id: Uuid,
+    ) -> Result<Option<ReaderPin>, ProtocolError> {
+        if self.current_standalone_fence().await? != fence {
+            return Err(unavailable());
+        }
+        let Some(id) = operation_table_id(operation).filter(|_| !operation.is_mutation()) else {
+            return Ok(None);
+        };
+        let storage = self.storage();
+        match storage.pin_table_reader(id, fence, pin_id).await {
+            Ok(pin) => Ok(Some(pin)),
+            Err(StorageError::NotFound) => Err(not_found()),
+            Err(StorageError::Conflict) => Err(unavailable()),
+            Err(error) => Err(storage_failure(error)),
+        }
+    }
+
+    pub async fn release_operation_pin(
+        &self,
+        pin: Option<&ReaderPin>,
+    ) -> Result<(), ProtocolError> {
+        if let Some(pin) = pin {
+            self.storage()
+                .release_reader_pin(pin.snapshot().descriptor.id, pin.pin_id())
+                .await
+                .map_err(storage_failure)?;
+        }
+        Ok(())
+    }
+
+    /// Recover a terminal receipt by its immutable binding. A replay does not
+    /// consult the current name to resolve the committed generation.
+    pub async fn table_decision(
+        &self,
+        request_id: Uuid,
+        body: Option<&[u8]>,
+    ) -> Result<Option<Decision>, ProtocolError> {
+        let binding = match self.storage().load_table_request(request_id).await {
+            Ok(binding) => binding,
+            Err(StorageError::NotFound) => return Ok(None),
+            Err(_) => return Err(unavailable()),
+        };
+        if body.is_some_and(|body| !binding.matches_body(body)) {
+            return Err(identity_conflict());
+        }
+        self.replay_table_decision(&binding, history_budget()?)
+            .await
+    }
+
+    async fn replay_table_decision(
+        &self,
+        binding: &TableRequestBinding,
+        budget: HistoryBudget,
+    ) -> Result<Option<Decision>, ProtocolError> {
+        Box::pin(self.storage().replay_table_request(binding, budget))
+            .await
+            .map_err(|_| unavailable())
+    }
+
+    /// Queue entry point for exact request bytes and a captured reader pin.
+    pub async fn execute_table_request(
+        &self,
+        body: &[u8],
+        fence: CatalogFence,
+        pin: Option<&ReaderPin>,
+    ) -> Result<EncodedResponse, ProtocolError> {
+        let request = protocol::parse_request(body)?;
+        if request.operation.is_mutation() {
+            return Box::pin(self.execute_mutation(
+                &request,
+                body,
+                fence,
+                MutationAdmission::Direct,
+            ))
+            .await;
+        }
+        if self.current_standalone_fence().await? != fence {
+            return Err(unavailable());
+        }
+        if let Some(pin) = pin {
+            if Some(pin.snapshot().descriptor.id) != operation_table_id(&request.operation)
+                || pin.fence() != fence
+                || self
+                    .storage()
+                    .load_reader_pin(pin.snapshot().descriptor.id, pin.pin_id())
+                    .await
+                    .map_err(storage_failure)?
+                    != *pin
+            {
+                return Err(unavailable());
+            }
+        }
+        // Direct identified reads acquire their own pin. A queue-supplied pin
+        // belongs to the accepted request and persists across its attempts.
+        let owned_pin = if pin.is_none() && operation_table_id(&request.operation).is_some() {
+            self.pin_operation(&request.operation, fence, nabedra_rt::ids::uuid_v4())
+                .await?
+        } else {
+            None
+        };
+        let result = self
+            .execute_read(request.operation, pin.or(owned_pin.as_ref()))
+            .await;
+        self.release_operation_pin(owned_pin.as_ref()).await?;
+        Ok(match result {
+            Ok(value) => response::encode_success(request.request_id, &value, false),
+            Err(error) => response::encode_error(Some(request.request_id), error),
+        })
+    }
+
+    /// Compatibility entry point while callers switch to durable reader pins.
     pub async fn execute_identified(
         &self,
         body: Vec<u8>,
         fence: CatalogFence,
-        pinned: Option<LoadedClusterCatalog>,
+        legacy_pin: Option<LoadedClusterCatalog>,
     ) -> Result<EncodedResponse, ProtocolError> {
-        let Request {
-            request_id,
-            operation,
-        } = protocol::parse_request(&body)?;
-        let mutation = operation.is_mutation();
-        if !mutation && pinned.is_none() {
+        if legacy_pin.is_some() {
             return Err(failure(
-                ErrorCode::ValidationError,
-                "read snapshot is required",
+                ErrorCode::UnsupportedOperation,
+                "legacy read snapshot format",
             ));
         }
-        let budget = HistoryBudget::new(
-            4096,
-            64 * 1024 * 1024,
-            nabedra_rt::time::now() + Duration::from_secs(60),
-        )
-        .map_err(|_| unavailable())?;
-        for attempt in 1..=3u32 {
-            let loaded = if mutation {
-                self.storage()
-                    .load_cluster_catalog()
-                    .await
-                    .map_err(|_| unavailable())?
-            } else {
-                pinned.clone().ok_or_else(unavailable)?
-            };
-            if mutation {
-                match self
-                    .storage()
-                    .lookup_decision(&loaded, request_id, &body, budget)
-                    .await
-                    .map_err(|_| unavailable())?
-                {
-                    HistoryLookup::Found(decision) => return Ok(terminal(decision)),
-                    HistoryLookup::IdentityConflict => {
-                        return Err(failure(
-                            ErrorCode::Conflict,
-                            "request identity has a different body",
-                        ));
-                    }
-                    HistoryLookup::Absent => {}
-                }
-                if loaded.catalog().fence != Some(fence) {
+        self.execute_table_request(&body, fence, None).await
+    }
+
+    /// Queue callers may supply a descriptor captured before admission. This
+    /// keeps the column binding stable over both CAS retries and queue retries.
+    pub async fn execute_table_mutation(
+        &self,
+        body: &[u8],
+        fence: CatalogFence,
+        captured: Option<&TableDescriptor>,
+    ) -> Result<EncodedResponse, ProtocolError> {
+        let request = protocol::parse_request(body)?;
+        if !request.operation.is_mutation() {
+            return Err(failure(ErrorCode::ValidationError, "expected a mutation"));
+        }
+        Box::pin(self.execute_mutation(&request, body, fence, MutationAdmission::Queued(captured)))
+            .await
+    }
+
+    async fn execute_mutation(
+        &self,
+        request: &Request,
+        body: &[u8],
+        fence: CatalogFence,
+        admission: MutationAdmission<'_>,
+    ) -> Result<EncodedResponse, ProtocolError> {
+        let budget = history_budget()?;
+        let storage = self.storage();
+        let id = request.request_id;
+        let binding = match storage.load_table_request(id).await {
+            Ok(binding) => binding,
+            Err(StorageError::NotFound) => {
+                if self.current_standalone_fence().await? != fence {
                     return Err(unavailable());
                 }
-            }
-            let base = loaded.catalog();
-            let private = Arc::new(Mutex::new(PrivateCatalog {
-                catalog: Catalog {
-                    format_version: 2,
-                    revision: base.revision,
-                    commit_id: base.commit_id,
-                    tables: base.tables.clone(),
-                },
-                etag: 1,
-            }));
-            let captured = CapturedStore {
-                source: self.coordinator.clone(),
-                private: private.clone(),
-            };
-            let engine = Engine::new(
-                Storage::new(
-                    captured,
-                    crate::storage::Namespace::new("captured").map_err(|_| unavailable())?,
-                ),
-                self.worker_pool.clone(),
-                self.partition_size,
-            );
-            let engine = Engine {
-                partition_cache: match &self.partition_cache {
-                    #[cfg(any(test, feature = "s3"))]
-                    Some(CacheScope::Standalone(cache)) if !mutation => {
-                        Some(CacheScope::CapturedRead(cache.clone()))
+                // An accepted queue record can execute only the binding
+                // created by its true admission, even after a retry or restart.
+                if matches!(admission, MutationAdmission::Queued(_)) {
+                    return Err(unavailable());
+                }
+                let (table_id, head) = match operation_table_id(&request.operation) {
+                    Some(table_id) => {
+                        let head = storage.load_table_head(table_id).await.map_err(|error| {
+                            if error == StorageError::NotFound {
+                                not_found()
+                            } else {
+                                unavailable()
+                            }
+                        })?;
+                        if head.state() != TableHeadState::Live {
+                            return Err(not_found());
+                        }
+                        if head.fence() != fence {
+                            return Err(unavailable());
+                        }
+                        (table_id, Some(head))
                     }
-                    _ => None,
-                },
-                ..engine
-            };
-            let calculated = engine.execute(operation.clone()).await;
-            let encoded = match calculated {
-                Ok(value) => response::encode_success(request_id, &value, false),
-                Err(error) => response::encode_error(Some(request_id), error),
-            };
-            if !mutation {
-                return Ok(encoded);
+                    None => (nabedra_rt::ids::uuid_v4(), None),
+                };
+                storage
+                    .bind_table_request(id, table_id, body, fence, head.as_ref())
+                    .await
+                    .map_err(|err| {
+                        if err == StorageError::Conflict {
+                            identity_conflict()
+                        } else {
+                            unavailable()
+                        }
+                    })?
             }
-            if encoded.status != 200 && !matches!(encoded.status, 400 | 404 | 409 | 413) {
+            Err(_) => return Err(unavailable()),
+        };
+        if !binding.matches_body(body) {
+            return Err(identity_conflict());
+        }
+
+        let table_id = binding.table_id();
+        for attempt in 1..=3 {
+            if attempt != 1 {
+                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt - 1)).await;
+            }
+            if let Some(decision) = self.replay_table_decision(&binding, budget).await? {
+                return Ok(terminal(decision));
+            }
+            if let MutationAdmission::Queued(Some(captured)) = admission
+                && binding.admitted_schema() != Some(captured)
+            {
                 return Err(unavailable());
             }
-            // Response size/semantics are known before the live publication. A
-            // fallback error publishes no table changes, even after orphan uploads.
-            let candidate = private.lock().map_err(|_| unavailable())?.catalog.clone();
-            let changed = encoded.status == 200 && candidate.tables != base.tables;
-            let tables = if changed {
-                candidate.tables
-            } else {
-                base.tables.clone()
+            if binding.admitted_fence() != Some(fence)
+                || self
+                    .current_standalone_fence()
+                    .await
+                    .map_err(|_| unavailable())?
+                    != fence
+            {
+                return Err(unavailable());
+            }
+            if let Operation::Create(payload) = &request.operation {
+                if let Some(decision) = self
+                    .create_generation(request, body, &binding, payload, fence, budget)
+                    .await?
+                {
+                    return Ok(terminal(decision));
+                }
+                continue;
+            }
+
+            let base = storage
+                .load_table_head(table_id)
+                .await
+                .map_err(|_| unavailable())?;
+            if base.state() != TableHeadState::Live {
+                // A different request retired the generation. Recheck history
+                // on the sealed generation before reporting a missing table.
+                if let Some(decision) = self.replay_table_decision(&binding, budget).await? {
+                    return Ok(terminal(decision));
+                }
+                return Err(not_found());
+            }
+            if base.fence() != fence {
+                return Err(unavailable());
+            }
+            let snapshot = base.snapshot();
+            let decision_id = nabedra_rt::ids::uuid_v4();
+            let planned = match binding.check_columns(&request.operation, &snapshot.descriptor) {
+                Ok(()) => {
+                    Box::pin(self.prepare_mutation(snapshot, &request.operation, decision_id)).await
+                }
+                Err(StorageError::Conflict) => Err(failure(
+                    ErrorCode::Conflict,
+                    "operation schema changed after admission",
+                )),
+                Err(_) => return Err(unavailable()),
             };
-            let decision = Decision {
-                version: 1,
-                id: if changed {
-                    candidate.commit_id
-                } else {
-                    nabedra_rt::ids::uuid_v4()
-                },
-                parent: base.decision_head,
-                base_revision: base.revision,
-                revision: base.revision.checked_add(1).ok_or_else(|| {
-                    failure(ErrorCode::LimitExceeded, "catalog revision exhausted")
-                })?,
-                request_id,
-                request_body: String::from_utf8(body.clone()).map_err(|_| unavailable())?,
-                response_status: encoded.status,
-                response_body: String::from_utf8(encoded.body).map_err(|_| unavailable())?,
-            };
-            let unchanged = base.tables.clone();
-            let candidate = match PreparedPublication::prepare_fenced(
-                loaded.clone(),
-                tables,
-                decision.clone(),
-                fence,
-            ) {
-                Ok(candidate) => candidate,
-                // OLAP-3: a changed root above the catalog cap is a definite
-                // limit, published as a 413 decision with unchanged tables.
-                Err(StorageError::LimitExceeded) if decision.response_status == 200 => {
-                    let fallback = response::encode_error(
-                        Some(request_id),
-                        failure(ErrorCode::LimitExceeded, "catalog size limit exceeded"),
-                    );
-                    let decision = Decision {
-                        id: nabedra_rt::ids::uuid_v4(),
-                        response_status: fallback.status,
-                        response_body: String::from_utf8(fallback.body)
-                            .map_err(|_| unavailable())?,
-                        ..decision
-                    };
-                    PreparedPublication::prepare_fenced(loaded, unchanged, decision, fence)
-                        .map_err(|_| unavailable())?
+            let (encoded, next) = match planned {
+                Ok((result, next)) => (response::encode_success(id, &result, false), next),
+                Err(error) if matches!(error.status_code(), 400 | 404 | 409 | 413) => {
+                    (response::encode_error(Some(id), error), snapshot.clone())
                 }
                 Err(_) => return Err(unavailable()),
             };
-            match candidate
-                .publish(self.storage(), budget)
+            let success = encoded.status == 200;
+            let next = if success { next } else { snapshot.clone() };
+            let decision = decision(request, body, Some(&base), decision_id, encoded)?;
+            let prepared = if success && matches!(request.operation, Operation::Drop(_)) {
+                PreparedTablePublication::prepare_drop(base, fence, binding.clone(), decision)
+            } else {
+                PreparedTablePublication::prepare(base, fence, binding.clone(), next, decision)
+            }
+            .map_err(|_| unavailable())?;
+            match Box::pin(prepared.publish(storage, budget))
                 .await
                 .map_err(|_| unavailable())?
             {
-                PublicationOutcome::Terminal(decision) => return Ok(terminal(decision)),
-                PublicationOutcome::IdentityConflict => {
-                    return Err(failure(
-                        ErrorCode::Conflict,
-                        "request identity has a different body",
-                    ));
+                PublicationOutcome::Terminal(decision) => {
+                    if decision.response_status == 200
+                        && matches!(request.operation, Operation::Drop(_))
+                    {
+                        return self
+                            .replay_table_decision(&binding, budget)
+                            .await?
+                            .map(terminal)
+                            .ok_or_else(unavailable);
+                    }
+                    return Ok(terminal(decision));
                 }
-                PublicationOutcome::Unknown => return Err(unavailable()),
+                PublicationOutcome::IdentityConflict => return Err(identity_conflict()),
                 PublicationOutcome::NeedsRecompute => {}
-            }
-            // OLAP-9: CAS losers that lost together must not retry together.
-            if mutation && attempt < 3 {
-                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
+                PublicationOutcome::Unknown => break,
             }
         }
-        Err(unavailable())
+        self.replay_table_decision(&binding, budget)
+            .await?
+            .map(terminal)
+            .ok_or_else(unavailable)
+    }
+
+    async fn create_generation(
+        &self,
+        request: &Request,
+        body: &[u8],
+        binding: &TableRequestBinding,
+        payload: &CreatePayload,
+        fence: CatalogFence,
+        budget: HistoryBudget,
+    ) -> Result<Option<Decision>, ProtocolError> {
+        let table_id = binding.table_id();
+        let storage = self.storage();
+        let descriptor = create_descriptor(table_id, payload)?;
+        let index = storage
+            .build_range_index(table_id, descriptor.schema[&descriptor.key], &[])
+            .await
+            .map_err(storage_failure)?;
+        let snapshot = TableSnapshot {
+            last_column_id: descriptor.column_ids.len() as u64,
+            index,
+            descriptor,
+        };
+        let encoded = response::encode_success(request.request_id, &snapshot.descriptor, false);
+        if encoded.status != 200 {
+            return Err(response_error(&encoded)?);
+        }
+        let decision = decision(request, body, None, nabedra_rt::ids::uuid_v4(), encoded)?;
+        match Box::pin(storage.reserve_table(fence, binding, &payload.name, snapshot, decision))
+            .await
+        {
+            Ok(TableCreateReservation::Reserved(_)) => {}
+            Ok(TableCreateReservation::Rejected(decision)) => return Ok(Some(decision)),
+            Err(StorageError::Conflict | StorageError::Ambiguous) => {
+                return self.replay_table_decision(binding, budget).await;
+            }
+            Err(_) => return Err(unavailable()),
+        }
+        match storage
+            .finish_table_create(fence, table_id, &payload.name)
+            .await
+        {
+            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
+                self.replay_table_decision(binding, budget).await
+            }
+            Err(_) => Err(unavailable()),
+        }
+    }
+
+    pub(super) async fn execute_new_mutation(
+        &self,
+        operation: Operation,
+        fence: CatalogFence,
+    ) -> Result<ExecuteResult, ProtocolError> {
+        let request = Request {
+            request_id: nabedra_rt::ids::uuid_v4(),
+            operation,
+        };
+        let bytes = serde_json::to_vec(&request).map_err(|_| unavailable())?;
+        let encoded = self.execute_table_request(&bytes, fence, None).await?;
+        if encoded.status != 200 {
+            return Err(response_error(&encoded)?);
+        }
+        fn data<T: serde::de::DeserializeOwned>(
+            encoded: EncodedResponse,
+        ) -> Result<T, ProtocolError> {
+            serde_json::from_slice::<SuccessResponse<T>>(&encoded.body)
+                .map(|response| response.data)
+                .map_err(|_| unavailable())
+        }
+        Ok(match request.operation {
+            Operation::Create(_) | Operation::AddColumn(_) | Operation::DropColumn(_) => {
+                ExecuteResult::Descriptor(data(encoded)?)
+            }
+            Operation::InsertMany(_) => {
+                ExecuteResult::Mutation(MutationResult::Count(data(encoded)?))
+            }
+            Operation::Update(_) | Operation::Delete(_) => {
+                ExecuteResult::Mutation(MutationResult::Found(data(encoded)?))
+            }
+            Operation::Insert(_) | Operation::Upsert(_) => {
+                ExecuteResult::Mutation(MutationResult::Null)
+            }
+            Operation::Drop(_) => ExecuteResult::Null,
+            _ => unreachable!("mutation entry point"),
+        })
+    }
+
+    pub async fn create(&self, payload: CreatePayload) -> Result<TableDescriptor, ProtocolError> {
+        let ExecuteResult::Descriptor(value) = self.execute(Operation::Create(payload)).await?
+        else {
+            unreachable!("create returns a descriptor");
+        };
+        Ok(value)
+    }
+
+    pub async fn drop(&self, table_id: Uuid) -> Result<(), ProtocolError> {
+        self.execute(Operation::Drop(TablePayload { table_id }))
+            .await?;
+        Ok(())
+    }
+}
+
+fn response_error(encoded: &EncodedResponse) -> Result<ProtocolError, ProtocolError> {
+    serde_json::from_slice::<ErrorResponse>(&encoded.body)
+        .map(|response| response.error)
+        .map_err(|_| unavailable())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        storage::{Namespace, ObjectKey},
+        test_storage::Fake,
+    };
+    use serde_json::{Value, json};
+
+    fn request(operation: &str, payload: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "request_id": nabedra_rt::ids::uuid_v4(),
+            "operation": operation,
+            "payload": payload,
+        }))
+        .unwrap()
+    }
+
+    async fn execute(
+        engine: &Engine<Fake>,
+        fence: CatalogFence,
+        body: &[u8],
+        pin: Option<&ReaderPin>,
+    ) -> Value {
+        let response = engine
+            .execute_table_request(body, fence, pin)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        body["data"].clone()
+    }
+
+    #[tokio::test]
+    async fn standalone_replays_dropped_generation_and_keeps_old_pins() {
+        let (pool, workers) = WorkerPool::start_with_resources(
+            crate::config::WorkerResources::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let engine = Engine::new(
+            Storage::new(Fake::default(), Namespace::new("sharded").unwrap()),
+            pool,
+            "1 B".parse().unwrap(),
+        );
+        let storage = engine.storage();
+        let fence = CatalogFence {
+            run_id: nabedra_rt::ids::uuid_v4(),
+            scheduler_term: 1,
+        };
+        assert_eq!(
+            engine
+                .initialize_standalone_namespace(fence, false)
+                .await
+                .unwrap(),
+            fence
+        );
+        let create = || {
+            request(
+                "table.create",
+                json!({
+                    "name":"t", "schema":{"id":"int64", "value":"utf8"}, "key":"id",
+                    "format":"parquet", "nullable_columns":["value"],
+                }),
+            )
+        };
+        let original_create = create();
+        let descriptor = execute(&engine, fence, &original_create, None).await;
+        let table_id: Uuid = serde_json::from_value(descriptor["id"].clone()).unwrap();
+        let insert = request(
+            "table.insert_many",
+            json!({
+                "table_id":table_id, "rows":[{"id":1},{"id":2,"value":"old"},{"id":3}],
+            }),
+        );
+        let head_key = format!("sharded/{}", ObjectKey::table_head(table_id).as_str());
+        storage
+            .backend()
+            .state
+            .lock()
+            .unwrap()
+            .put_faults
+            .insert(head_key, (StorageError::Ambiguous, true));
+        assert_eq!(execute(&engine, fence, &insert, None).await, 3);
+        assert!(
+            storage
+                .load_table_head(table_id)
+                .await
+                .unwrap()
+                .snapshot()
+                .index
+                .shard_count
+                > 1
+        );
+        assert_eq!(execute(&engine, fence, &insert, None).await, 3);
+        let namespace_writes = || {
+            storage
+                .backend()
+                .state
+                .lock()
+                .unwrap()
+                .put_keys
+                .iter()
+                .filter(|key| key.as_str() == "sharded/catalog.json")
+                .count()
+        };
+        let name_writes = namespace_writes();
+
+        let get = request("table.get", json!({"table_id":table_id, "key":2}));
+        let get_op = protocol::parse_request(&get).unwrap().operation;
+        let old_pin = engine
+            .pin_operation(&get_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            execute(&engine, fence, &get, Some(&old_pin)).await,
+            json!({"id":2, "value":"old"})
+        );
+        let stale_update = request(
+            "table.update",
+            json!({"table_id":table_id, "key":2, "values":{"value":"stale"}}),
+        );
+        let stale_id = protocol::parse_request(&stale_update).unwrap().request_id;
+        let admitted_head = storage.load_table_head(table_id).await.unwrap();
+        storage
+            .bind_table_request(
+                stale_id,
+                table_id,
+                &stale_update,
+                fence,
+                Some(&admitted_head),
+            )
+            .await
+            .unwrap();
+        let drop_column = request(
+            "table.drop_column",
+            json!({"table_id":table_id, "column":"value"}),
+        );
+        let old_id = descriptor["column_ids"]["value"].as_u64().unwrap();
+        execute(&engine, fence, &drop_column, None).await;
+        let add_column = request(
+            "table.add_column",
+            json!({"table_id":table_id, "column":"value", "type":"utf8"}),
+        );
+        let evolved = execute(&engine, fence, &add_column, None).await;
+        assert!(evolved["column_ids"]["value"].as_u64().unwrap() > old_id);
+        let new_pin = engine
+            .pin_operation(&get_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            execute(&engine, fence, &get, Some(&new_pin)).await,
+            json!({"id":2, "value":null})
+        );
+        engine.release_operation_pin(Some(&new_pin)).await.unwrap();
+
+        let error = engine
+            .execute_table_mutation(&stale_update, fence, Some(&old_pin.snapshot().descriptor))
+            .await
+            .unwrap();
+        assert_eq!(error.status, 409);
+        assert_eq!(
+            engine
+                .execute_table_request(&stale_update, fence, None)
+                .await
+                .unwrap()
+                .body,
+            error.body
+        );
+
+        let delete = request("table.delete", json!({"table_id":table_id, "key":3}));
+        assert_eq!(execute(&engine, fence, &delete, None).await, true);
+        let collect = request(
+            "query.collect",
+            json!({
+                "table_id":table_id, "query":{
+                    "select":["id", "value"], "filter":{"op":"is_null", "column":"value"},
+                    "order_by":null, "limit":null, "group_by":null, "aggregates":null,
+                },
+            }),
+        );
+        let collect_op = protocol::parse_request(&collect).unwrap().operation;
+        let pin = engine
+            .pin_operation(&collect_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            execute(&engine, fence, &collect, Some(&pin)).await,
+            json!([{"id":1,"value":null},{"id":2,"value":null}])
+        );
+        engine.release_operation_pin(Some(&pin)).await.unwrap();
+        assert_eq!(namespace_writes(), name_writes);
+
+        let conflicting_create = create();
+        let rejection = engine
+            .execute_table_request(&conflicting_create, fence, None)
+            .await
+            .unwrap();
+        assert_eq!(rejection.status, 409);
+
+        let drop = request("table.drop", json!({"table_id":table_id}));
+        assert_eq!(execute(&engine, fence, &drop, None).await, Value::Null);
+        let replacement = execute(&engine, fence, &create(), None).await;
+        assert_ne!(replacement["id"], descriptor["id"]);
+        assert_eq!(
+            execute(&engine, fence, &get, Some(&old_pin)).await,
+            json!({"id":2,"value":"old"})
+        );
+        engine.release_operation_pin(Some(&old_pin)).await.unwrap();
+
+        let replacement_id: Uuid = serde_json::from_value(replacement["id"].clone()).unwrap();
+        let abandoned = request(
+            "table.insert",
+            json!({
+                "table_id":replacement_id, "row":{"id":7},
+            }),
+        );
+        let abandoned_id = protocol::parse_request(&abandoned).unwrap().request_id;
+        let admitted_head = storage.load_table_head(replacement_id).await.unwrap();
+        storage
+            .bind_table_request(
+                abandoned_id,
+                replacement_id,
+                &abandoned,
+                fence,
+                Some(&admitted_head),
+            )
+            .await
+            .unwrap();
+        let restart = CatalogFence {
+            run_id: nabedra_rt::ids::uuid_v4(),
+            scheduler_term: 1,
+        };
+        assert_eq!(
+            engine
+                .initialize_standalone_namespace(restart, true)
+                .await
+                .unwrap(),
+            restart
+        );
+        assert_eq!(
+            execute(&engine, restart, &original_create, None).await,
+            descriptor
+        );
+        assert_eq!(execute(&engine, restart, &insert, None).await, 3);
+        assert_eq!(execute(&engine, restart, &drop, None).await, Value::Null);
+        assert_eq!(
+            engine
+                .execute_table_request(&conflicting_create, restart, None)
+                .await
+                .unwrap()
+                .body,
+            rejection.body,
+        );
+        let replay = engine
+            .execute_table_request(&abandoned, restart, None)
+            .await;
+        assert!(matches!(replay, Err(error) if error.outcome == Outcome::Unknown));
+        assert_eq!(
+            storage
+                .load_table_head(replacement_id)
+                .await
+                .unwrap()
+                .snapshot()
+                .index
+                .row_count,
+            0
+        );
+        assert_eq!(
+            engine.list().await.unwrap()[0].id.to_string(),
+            replacement["id"].as_str().unwrap()
+        );
+        workers.shutdown().await.unwrap();
     }
 }

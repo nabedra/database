@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check OLAP table capacity through the Python ORM against a fresh server.
 
-Start nabedra-db serve with default resources and a disposable S3 prefix.
+Use a server with default resources and a disposable store prefix.
 Set NABEDRA_TOKEN to its data token. The check creates uniquely named tables.
 Use --events-parquet with the 100k fixture from PR #189 to also check that loader.
 """
@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "orm/python/src"))
 from nabedra import Database, LimitExceededError, agg, col
 
 
-PAYLOAD_CAP = 64 << 20
+FORMER_PAYLOAD_CAP = 64 << 20
 BATCH_ROWS = 10_000
 
 
@@ -35,7 +35,7 @@ def load(table, batches):
 
 def check_capacity(db, width, count, batch_size, full_result_rows):
     # Short names and nonempty strings stress the number of allocated cells
-    # allowed by the logical size limit, including on the 128-column schema.
+    # across the old logical size limit, including on the 128-column schema.
     names = list(string.ascii_letters + "_")
     names.extend("a" + letter for letter in string.ascii_letters)
     names.extend("b" + letter for letter in string.ascii_letters)
@@ -43,9 +43,9 @@ def check_capacity(db, width, count, batch_size, full_result_rows):
     schema = {"id": int, **dict.fromkeys(cell_names, str)}
     first_column = cell_names[0]
     logical_overhead = 8 + (8 + len("id") + 8) + sum(8 + len(name) + 1 for name in cell_names)
-    pad = (PAYLOAD_CAP - 1) // count - logical_overhead
+    pad = (FORMER_PAYLOAD_CAP + (1 << 20)) // count - logical_overhead
     row_payload = logical_overhead + pad
-    assert pad >= 0 and 0 < PAYLOAD_CAP - count * row_payload <= count
+    assert pad >= 0 and count * row_payload > FORMER_PAYLOAD_CAP
 
     defaults = dict.fromkeys(cell_names, "x")
     defaults[first_column] = "x" * (1 + pad)
@@ -74,25 +74,22 @@ def check_capacity(db, width, count, batch_size, full_result_rows):
     assert table.group_by(first_column).aggregate(rows=agg.count()).collect() == [
         {first_column: defaults[first_column], "rows": count}
     ]
-    changed = "y" * len(defaults[first_column])
+    changed = "y" * (len(defaults[first_column]) + 4096)
     assert table.update(count - 1, {first_column: changed})
     assert table.get(count - 1) == {"id": count - 1, **defaults, first_column: changed}
     assert table.query().count() == count
     assert table.where(**{first_column: changed}).count() == 1
-    if count == 100_000:
-        try:
-            table.insert_many([{"id": count, **defaults}])
-        except LimitExceededError:
-            assert table.get(count) is None
-        else:
-            raise AssertionError("100,001st row was accepted")
+    extra = {"id": count, **defaults}
+    assert table.insert_many([extra]) == 1
+    assert table.get(count) == extra and table.query().count() == count + 1
     try:
-        table.update(count - 1, {first_column: changed + "x" * (PAYLOAD_CAP - count * row_payload + 1)})
+        table.query().select("id").limit(10_001).collect()
     except LimitExceededError:
-        assert table.get(count - 1)[first_column] == changed
+        pass
     else:
-        raise AssertionError("update crossed the decoded payload limit")
-    print(f"{name}: collect, count, aggregates, update and limit rejections passed", flush=True)
+        raise AssertionError("collect returned more than 10,000 rows")
+    print(f"{name}: collect, count, aggregates, growth and collect bound passed", flush=True)
+    table.drop()
 
 
 def check_events(db, fixture):
@@ -112,7 +109,11 @@ def check_events(db, fixture):
     assert table.aggregate(rows=agg.count()).collect() == [{"rows": 100_000}]
     assert table.update(99_999, {"country": "ZZ"})
     assert table.get(99_999)["country"] == "ZZ"
-    print(f"{table.name}: collect, count, aggregate and update passed", flush=True)
+    extra = table.get(99_999) | {"id": 100_000}
+    assert table.insert_many([extra]) == 1 and table.get(100_000) == extra
+    assert table.query().count() == 100_001
+    print(f"{table.name}: parquet load, collect, count, aggregate and growth passed", flush=True)
+    table.drop()
 
 
 def main():
@@ -127,7 +128,7 @@ def main():
         if args.events_parquet and args.case in ("all", "events"):
             check_events(db, args.events_parquet)
         if args.case in ("all", "joint"):
-            check_capacity(db, width=62, count=100_000, batch_size=BATCH_ROWS,
+            check_capacity(db, width=62, count=100_001, batch_size=BATCH_ROWS,
                            full_result_rows=10_000)
         if args.case in ("all", "wide"):
             check_capacity(db, width=128, count=48_000, batch_size=5_000,

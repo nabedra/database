@@ -78,13 +78,16 @@ const maxIdleSockets = 4
 const idleSocketMs = 25_000
 const maxTimerMs = 2_147_483_647
 const mutations = new Set([
-  "table.create", "table.drop", "table.insert", "table.insert_many", "table.update",
+  "table.create", "table.drop", "table.add_column", "table.drop_column", "table.insert", "table.insert_many", "table.update",
   "table.upsert", "table.delete",
 ])
 const reads = new Set([
   "table.describe", "table.list", "table.get", "query.collect", "query.count", "query.explain",
 ])
-const strictIntegers = new Set(["table.get", "query.collect", "query.count", "table.insert_many"])
+const strictIntegers = new Set([
+  "table.create", "table.describe", "table.list", "table.add_column", "table.drop_column",
+  "table.get", "query.collect", "query.count", "table.insert_many",
+])
 
 export const errorMappings: ReadonlyMap<string, { status: number; type: typeof NabedraError }> = new Map([
   ["validation_error", { status: 400, type: ValidationError }],
@@ -102,7 +105,7 @@ const retryBaseSeconds = 0.1
 const retryCapSeconds = 2
 
 /** Transient read failures that a fresh attempt can fix. Reads change nothing. */
-function retryableRead(error: unknown): boolean {
+export function retryableRead(error: unknown): boolean {
   return error instanceof TransportError || error instanceof OverloadedError || error instanceof StorageError
 }
 

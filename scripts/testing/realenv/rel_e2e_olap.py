@@ -3,12 +3,19 @@
 
 Run from the repository root with the checkout ORM installed in a venv.
 The default local cluster runs the documented conditional HTTP store fixture.
+The sharded case runs a million rows through two or more real worker processes.
+The replacement case isolates distributed COUNT across a worker process replacement.
+With --s3 it uses NABEDRA_TEST_S3_BUCKET and standard AWS credentials instead.
+S3 needs the AWS CLI and permission to list and delete object versions.
 Use --url and NABEDRA_TOKEN to run individual cases against a standalone server.
 """
 import argparse
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+import hashlib
+import http.client
+import io
 import json
 from http.client import HTTPConnection
 import math
@@ -16,8 +23,10 @@ import os
 from pathlib import Path
 import random
 import re
+import select
 import signal
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -31,17 +40,18 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from acceptance_nodes import announcement, receive, send, write
+from acceptance_nodes import FrontDoor, announcement, receive, send, write
 from acceptance_scheduler import wait_for
 from nabedra import (
     AuthenticationError, ConflictError, Database, LimitExceededError, NabedraError,
     NotFoundError, TransportError, UnknownOutcomeError,
-    ValidationError, col,
+    ValidationError, agg, col,
 )
 
 
 SCHEMA = {"id": int, "segment": str, "event_ms": int, "amount": float, "active": bool}
 TOKEN = "d" * 43
+STORE_TOKEN = "fixture-store-token"
 QUERY = {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None}
 
 
@@ -69,13 +79,96 @@ def port():
         return listener.getsockname()[1]
 
 
+class ShardProbeDoor(FrontDoor):
+    # A worker's scan window, heartbeat and receipt polls share this TCP listener.
+    request_queue_size = 128
+
+
+class ShardReplyProbe(socketserver.BaseRequestHandler):
+    """Forward real worker traffic and observe the first framed job reply."""
+
+    def handle(self):
+        target = self.server.target
+        if target is None:
+            return
+        probe = self.server.probe
+        request_line = bytearray() if probe is not None else None
+        reply = None
+        try:
+            with socket.create_connection(target, timeout=5) as upstream:
+                peers = {self.request: upstream, upstream: self.request}
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    ready, _, _ = select.select(list(peers), [], [], 0.2)
+                    for peer in ready:
+                        chunk = peer.recv(65536)
+                        if not chunk:
+                            return
+                        if peer is self.request and request_line is not None:
+                            request_line.extend(chunk)
+                            if b"\r\n" in request_line or len(request_line) > 1024:
+                                if request_line.startswith(b"POST /internal/v1/jobs "):
+                                    reply = bytearray()
+                                request_line = None
+                        if peer is upstream and reply is not None:
+                            reply.extend(chunk[:96 * 1024 - len(reply)])
+                            try:
+                                observed = self.observe(reply, probe)
+                            except (http.client.HTTPException, ValueError, KeyError):
+                                observed = True
+                            if observed or len(reply) == 96 * 1024:
+                                reply = None
+                        peers[peer].sendall(chunk)
+        except OSError:
+            return
+
+    def observe(self, reply, probe):
+        if b"\r\n\r\n" not in reply:
+            return False
+        # HTTPResponse handles chunked transfer decoding, including a frame
+        # split over multiple chunks. The relay continues sending raw bytes.
+        with closing(http.client.HTTPResponse(ReplyPrefix(reply))) as response:
+            response.begin()
+            auth = response.getheader("X-Nabedra-Auth")
+            if response.status != 200 or not auth or not response.getheader("X-Nabedra-Signature"):
+                return True
+            sender = json.loads(bytes.fromhex(auth))["sender"]
+            try:
+                frame = response.read(5)
+                size = int.from_bytes(frame[1:], "big")
+                if len(frame) < 5:
+                    return False
+                if frame[0] != 1 or not 0 < size <= 64 * 1024:
+                    return True
+                body = response.read(size)
+                if len(body) != size:
+                    return False
+                result = json.loads(body)
+            except http.client.IncompleteRead:
+                return False
+        if result["operation_id"] == probe[0] and result["result"]["kind"] == "count":
+            payload = result["result"]["payload"]
+            with self.server.lock:
+                probe[1].append((result["ordinal"], sender["node_id"], sender["incarnation"],
+                                 payload["source_rows"], payload["matched_rows"]))
+        return True
+
+
+class ReplyPrefix(io.BytesIO):
+    def makefile(self, mode):
+        return self
+
+
 class LocalCluster:
     """The supervised API and registered workers from acceptance_nodes.py."""
 
-    def __init__(self, binary, root, count, partition_size):
+    def __init__(self, binary, root, count, partition_size, *, sharded=False, s3=False):
         self.binary, self.root, self.count = str(binary.resolve()), root.resolve(), count
         self.children, self.workers, self.channels = [], {}, []
+        self.worker_doors = []
         self.worker_starts = Counter()
+        self.sharded, self.s3 = sharded, s3
+        self.store = None
         self.url = f"http://127.0.0.1:{port()}"
         self.worker_urls = [f"http://127.0.0.1:{port()}" for _ in range(count)]
         self.identity = str(uuid.uuid4())
@@ -86,17 +179,33 @@ class LocalCluster:
     def start(self):
         self.root.mkdir(parents=True, exist_ok=False)
         self.log = (self.root / "server.log").open("wb")
-        self.env = {"PATH": os.defpath, "NABEDRA_STORE_TOKEN": "fixture-store-token",
-                    "RUST_LOG": "warn"}
-        self.store = self.spawn(sys.executable, str(ROOT / "scripts/local_store.py"),
-                                "--database", str(self.root / "objects.sqlite"), "--port", "0")
-        address = announcement(self.store)
-        self.storage = {"driver": "http", "options": {
-            "base_url": f"http://{address['host']}:{address['port']}",
-            "namespace": "customer/", "token_file": "token", "ca_file": None}}
-        token = self.root / "token"
-        token.write_text("fixture-store-token\n")
-        token.chmod(0o600)
+        self.env = {"PATH": os.defpath, "RUST_LOG": "warn"}
+        if self.s3:
+            run = os.environ.get("NABEDRA_REQUEST_ID") or self.identity
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", run) or run in (".", ".."):
+                raise ValueError("invalid NABEDRA_REQUEST_ID")
+            self.env = {**os.environ, "RUST_LOG": "warn", "AWS_PAGER": ""}
+            self.storage = {"driver": "s3", "options": {
+                "bucket": os.environ["NABEDRA_TEST_S3_BUCKET"],
+                "region": os.environ.get("NABEDRA_TEST_S3_REGION", "us-east-1"),
+                "namespace": f"runs/{run}/{self.identity}/"}}
+        else:
+            self.env["NABEDRA_STORE_TOKEN"] = STORE_TOKEN
+            address = self.start_store()
+            self.storage = {"driver": "http", "options": {
+                "base_url": f"http://{address['host']}:{address['port']}",
+                "namespace": "customer/", "token_file": "token", "ca_file": None}}
+            token = self.root / "token"
+            token.write_text(STORE_TOKEN + "\n")
+            token.chmod(0o600)
+        self.namespace = self.storage["options"]["namespace"]
+        if self.sharded:
+            for index in range(self.count):
+                door = ShardProbeDoor()
+                door.RequestHandlerClass = ShardReplyProbe
+                door.probe = None
+                self.worker_doors.append(door)
+                self.worker_urls[index] = door.url
         write(self.root / "auth", {"data_token": TOKEN, "admin_token": "a" * 43,
                                    "enrollment_token": "e" * 43})
         write(self.root / "api.json", {"version": 1, "cluster_id": self.identity,
@@ -107,6 +216,12 @@ class LocalCluster:
         for index in range(self.count):
             self.start_worker(index)
         self.wait_ready()
+
+    def start_store(self):
+        self.store = self.spawn(sys.executable, str(ROOT / "scripts/local_store.py"),
+                                "--database", str(self.root / "objects.sqlite"), "--port", "0",
+                                "--namespace", "customer/")
+        return announcement(self.store)
 
     def spawn(self, *args, env=None, pass_fds=(), diagnostics=None):
         process = subprocess.Popen(args, env=env or self.env, pass_fds=pass_fds,
@@ -136,7 +251,8 @@ class LocalCluster:
         url = self.worker_urls[index]
         previous = self.node(index)
         path = self.root / f"worker-{index}.json"
-        write(path, {**self.template, "listen": url.removeprefix("http://"),
+        listen = "127.0.0.1:0" if self.sharded else url.removeprefix("http://")
+        write(path, {**self.template, "listen": listen,
                      "version": 1, "cluster_id": self.identity, "node_id": self.worker_ids[index],
                      "request_id": None, "api_urls": [self.url], "advertise_url": url,
                      "storage": self.storage, "enrollment_token": "e" * 43, "tls": None})
@@ -145,7 +261,12 @@ class LocalCluster:
         with diagnostic_path.open("wb") as diagnostics:
             child = self.spawn(self.binary, "worker", "--bootstrap", str(path), diagnostics=diagnostics)
         self.workers[index] = child
-        assert announcement(child)["bound_url"] == url
+        bound = announcement(child)["bound_url"]
+        if self.sharded:
+            host, worker_port = bound.removeprefix("http://").split(":")
+            self.worker_doors[index].target = (host, int(worker_port))
+        else:
+            assert bound == url
 
         def ready():
             if child.poll() is not None:
@@ -157,17 +278,55 @@ class LocalCluster:
         wait_for(ready, f"worker {index} did not reach ready with its new incarnation", 50)
 
     def node(self, index):
+        control = self.read_object("cluster/control.json")
+        return next((node for node in (control or {}).get("nodes", [])
+                     if node["node_id"] == self.worker_ids[index]), None)
+
+    def aws(self, *args):
+        return subprocess.check_output(
+            ["aws", *args, "--region", self.storage["options"]["region"]],
+            env=self.env, timeout=30,
+        )
+
+    def read_object(self, relative):
+        key = self.namespace + relative
+        if self.s3:
+            bucket = self.storage["options"]["bucket"]
+            return json.loads(self.aws("s3", "cp", f"s3://{bucket}/{key}", "-", "--only-show-errors"))
         database = (self.root / "objects.sqlite").as_uri() + "?mode=ro"
         try:
             with closing(sqlite3.connect(database, uri=True, timeout=0.2)) as db:
-                row = db.execute("SELECT body FROM objects WHERE key = ?",
-                                 ("customer/cluster/control.json",)).fetchone()
+                row = db.execute("SELECT body FROM objects WHERE key = ?", (key,)).fetchone()
         except sqlite3.OperationalError:
             return None
-        if row is None:
-            return None
-        return next((node for node in json.loads(row[0])["nodes"]
-                     if node["node_id"] == self.worker_ids[index]), None)
+        return json.loads(row[0]) if row is not None else None
+
+    def has_data_versions(self, table_id):
+        prefix = f"{self.namespace}tables/{table_id}/"
+        if self.s3:
+            page = json.loads(self.aws(
+                "s3api", "list-object-versions", "--bucket", self.storage["options"]["bucket"],
+                "--prefix", prefix, "--no-paginate", "--max-keys", "1", "--output", "json",
+            ))
+            return bool(page.get("Versions") or page.get("DeleteMarkers"))
+        request = Request(self.storage["options"]["base_url"] + "/v1/maintenance",
+                          data=json.dumps({"operation": "list_versions", "prefix": prefix,
+                                           "cursor": None, "limit": 1}).encode(),
+                          headers={"Authorization": "Bearer " + STORE_TOKEN,
+                                   "Content-Type": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            return bool(json.load(response)["versions"])
+
+    @contextmanager
+    def observe_shards(self, operation_id):
+        hits = [[] for _ in self.worker_doors]
+        for door, records in zip(self.worker_doors, hits):
+            door.probe = operation_id, records
+        try:
+            yield hits
+        finally:
+            for door in self.worker_doors:
+                door.probe = None
 
     def stop_worker(self, index):
         child = self.workers[index]
@@ -182,19 +341,19 @@ class LocalCluster:
         report("worker-stopped", worker=index, exit_code=exit_code)
         assert exit_code == 0
 
-    def restart(self):
-        self.stop_worker(0)
+    def restart(self, index=0):
+        self.stop_worker(index)
         if self.count == 1:
             self.api.terminate()
             assert self.api.wait(30) == 0
             self.start_api(cold=True)
         else:
             wait_for(
-                lambda: (node := self.node(0)) and node["state"] in ("lost", "stopped"),
+                lambda: (node := self.node(index)) and node["state"] in ("lost", "stopped"),
                 "the stopped worker did not reach a fenced state",
                 50,
             )
-        self.start_worker(0)
+        self.start_worker(index)
         self.wait_ready()
 
     def wait_ready(self):
@@ -221,6 +380,8 @@ class LocalCluster:
             child.stdout.close()
         for channel in self.channels:
             channel.close()
+        for door in self.worker_doors:
+            door.close()
         if hasattr(self, "log"):
             self.log.close()
 
@@ -230,11 +391,13 @@ def deployment(args):
     if args.url:
         yield args.url, os.environ["NABEDRA_TOKEN"], None
         return
-    cluster = LocalCluster(args.binary, args.directory, args.workers, args.partition_size)
+    cluster = LocalCluster(args.binary, args.directory, args.workers, args.partition_size,
+                           sharded=args.case in ("sharded", "replacement"), s3=args.s3)
     try:
         cluster.start()
         report("local-ready", url=cluster.url, workers=args.workers,
-               partition_size=args.partition_size, directory=str(args.directory))
+               partition_size=args.partition_size, directory=str(args.directory),
+               storage=cluster.storage["driver"], namespace=cluster.namespace)
         yield cluster.url, TOKEN, cluster
     finally:
         cluster.close()
@@ -352,53 +515,216 @@ def edge(db, url, token):
 
 def row_limits(db):
     table = fresh(db, "events_row_limit", {"id": int})
-    for offset in range(0, 90_000, 10_000):
+    for offset in range(0, 100_000, 10_000):
         assert table.insert_many({"id": key} for key in range(offset, offset + 10_000)) == 10_000
-    assert table.insert_many({"id": key} for key in range(90_000, 99_999)) == 9_999
-    assert table.query().count() == 99_999
+    table.insert({"id": 100_000})
+    assert table.query().count() == 100_001
+    assert table.get(100_000) == {"id": 100_000}
     assert len(table.query().limit(9_999).collect()) == 9_999
     assert len(table.query().limit(10_000).collect()) == 10_000
     expected(LimitExceededError, table.query().limit(10_001).collect, "collect-10001")
     expected(LimitExceededError, table.query().collect, "collect-without-limit")
-    expected(LimitExceededError, lambda: table.insert_many({"id": n} for n in range(100_000, 110_001)),
+    expected(LimitExceededError, lambda: table.insert_many({"id": n} for n in range(100_001, 110_002)),
              "batch-10001")
-    table.insert({"id": 99_999})
-    assert table.query().count() == 100_000
-    expected(LimitExceededError, lambda: table.insert({"id": 100_000}), "table-row-100001")
-    assert table.query().count() == 100_000 and table.get(100_000) is None
+    assert table.get(100_001) is None and table.query().count() == 100_001
     assert table.delete(99_999)
-    table.insert({"id": 100_000})
-    assert table.query().count() == 100_000 and table.get(100_000) == {"id": 100_000}
+    table.insert({"id": 100_001})
     with table.query().stream(batch_rows=10_000) as batches:
-        keys = [row["id"] for batch in batches for row in batch]
-    assert keys == list(range(99_999)) + [100_000]
+        stream_rows = 0
+        for batch in batches:
+            for row in batch:
+                assert row["id"] == stream_rows + (stream_rows >= 99_999)
+                stream_rows += 1
+    assert stream_rows == table.query().count() == 100_001
     table.drop()
-    report("row-limits-summary", verdict="pass", table_rows=100_000, stream_rows=len(keys))
+    report("row-limits-summary", verdict="pass", table_rows=100_001, stream_rows=stream_rows)
 
 
 def byte_limits(db):
     table = fresh(db, "events_byte_limit", {"id": int, "payload": str})
-    # snapshot::row_payload: 8 base + (8+2+8) for id + (8+7+N) for payload.
-    ceiling = 64 << 20
-    fixed_bytes = 41
     payload = "x" * (1 << 20)
-    for offset in range(0, 63, 7):
-        assert table.insert_many({"id": key, "payload": payload} for key in range(offset, offset + 7)) == 7
-    remainder = ceiling - 63 * (len(payload) + fixed_bytes) - fixed_bytes
-    table.insert({"id": 63, "payload": "z" * (remainder - 1)})
-    assert len(table.get(63)["payload"]) == remainder - 1
-    assert table.update(63, {"payload": "z" * remainder})
-    assert len(table.get(63)["payload"]) == remainder
-    expected(LimitExceededError, lambda: table.update(63, {"payload": "z" * (remainder + 1)}),
-             "table-bytes-64MiB-plus-one")
-    assert len(table.get(63)["payload"]) == remainder and table.query().count() == 64
+    for offset in range(0, 64, 7):
+        size = min(7, 64 - offset)
+        assert table.insert_many({"id": key, "payload": payload} for key in range(offset, offset + size)) == size
+    table.insert({"id": 64, "payload": "z"})
+    grown = "z" * len(payload)
+    assert table.update(64, {"payload": grown})
+    assert table.get(64) == {"id": 64, "payload": grown} and table.query().count() == 65
     expected(LimitExceededError, table.query().limit(8).collect, "collect-over-8MiB")
     assert len(table.query().limit(7).collect()) == 7
-    assert table.query().select("id").collect() == [{"id": key} for key in range(64)]
-    expected(LimitExceededError, lambda: table.insert({"id": 64, "payload": "x" * (8 << 20)}),
+    assert table.query().select("id").collect() == [{"id": key} for key in range(65)]
+    expected(LimitExceededError, lambda: table.insert({"id": 65, "payload": "x" * (8 << 20)}),
              "insert-over-8MiB")
+    assert table.get(65) is None
+    decoded_bytes = stream_rows = 0
+    with table.query().stream(batch_rows=1) as batches:
+        for batch in batches:
+            assert batch == [{"id": stream_rows, "payload": grown if stream_rows == 64 else payload}]
+            decoded_bytes += len(batch[0]["payload"].encode())
+            stream_rows += 1
+    assert stream_rows == 65 and decoded_bytes == 65 << 20
     table.drop()
-    report("byte-limits-summary", verdict="pass", decoded_bytes=ceiling)
+    report("byte-limits-summary", verdict="pass", decoded_bytes=decoded_bytes)
+
+
+DEMO_ROWS = 1_000_000
+DEMO_GROUPS = 8
+DEMO_SUFFIX = "x" * 89
+
+
+def demo_payload(key):
+    return f"{key:07d}{DEMO_SUFFIX}"
+
+
+def verify_shard_count(db, table, cluster, expected_rows, stage):
+    operation_id = str(uuid.uuid4())
+    with cluster.observe_shards(operation_id) as hits:
+        count = db.submit("query.count", {"table_id": table.id, "query": QUERY},
+                          request_id=operation_id).wait(timeout=45)
+    assert count.state == "succeeded" and count.result == expected_rows, count
+    shards = {}
+    workers = []
+    for index, records in enumerate(hits):
+        member = cluster.node(index)
+        assert member and records, f"{stage}: worker {index} did not complete a shard count"
+        for ordinal, node, incarnation, source_rows, matched_rows in records:
+            assert (node, incarnation) == (member["node_id"], member["incarnation"])
+            assert source_rows == matched_rows and shards.setdefault(ordinal, source_rows) == source_rows
+        workers.append({"node_id": member["node_id"], "incarnation": member["incarnation"],
+                        "shards": len({record[0] for record in records})})
+    assert len(shards) > 1 and sum(shards.values()) == expected_rows, (stage, shards)
+    return shards, workers
+
+
+def verify_demo_scan(db, table, cluster, checksum, stage):
+    shards, workers = verify_shard_count(db, table, cluster, DEMO_ROWS, stage)
+    grouped = table.group_by("bucket").aggregate(rows=agg.count(), total=agg.sum("id")).collect()
+    per_group = DEMO_ROWS // DEMO_GROUPS
+    expected_groups = [
+        {"bucket": i, "rows": per_group,
+         "total": per_group * (2 * i + (per_group - 1) * DEMO_GROUPS) // 2}
+        for i in range(DEMO_GROUPS)
+    ]
+    assert sorted(grouped, key=lambda row: row["bucket"]) == expected_groups
+
+    actual = hashlib.sha256()
+    stream_rows = decoded_bytes = 0
+    with table.query().select("id", "bucket", "payload").stream(batch_rows=4096) as batches:
+        for batch in batches:
+            assert 0 < len(batch) == min(4096, DEMO_ROWS - stream_rows)
+            for row in batch:
+                assert row["id"] == stream_rows and row["bucket"] == stream_rows % DEMO_GROUPS
+                data = row["payload"].encode()
+                actual.update(data)
+                decoded_bytes += len(data)
+                stream_rows += 1
+    digest = actual.hexdigest()
+    assert stream_rows == DEMO_ROWS
+    assert decoded_bytes == DEMO_ROWS * len(demo_payload(0)) and decoded_bytes > (64 << 20)
+    assert digest == checksum, (stage, digest, checksum)
+    report("sharded-scan", stage=stage, rows=stream_rows, decoded_bytes=decoded_bytes,
+           sha256=digest, shards=len(shards), workers=workers, groups=grouped)
+    return workers
+
+
+def replacement_count(db, cluster):
+    table = fresh(db, "replacement_count", {"id": int, "payload": str})
+    rows = [{"id": key, "payload": hashlib.shake_256(str(key).encode()).hexdigest(128)}
+            for key in range(2048)]
+    assert table.insert_many(rows) == len(rows)
+    before, workers = verify_shard_count(db, table, cluster, len(rows), "before-replacement")
+    for role in ("worker", "scheduler"):
+        coordinator = cluster.read_object("cluster/control.json")["scheduler"]["coordinator_node"]
+        index = next(i for i, member in enumerate(workers)
+                     if (member["node_id"] == coordinator) == (role == "scheduler"))
+        cluster.restart(index)
+        after, replacements = verify_shard_count(db, table, cluster, len(rows), "after-" + role)
+        assert before == after, (before, after)
+        for i, (old, new) in enumerate(zip(workers, replacements, strict=True)):
+            assert old["node_id"] == new["node_id"]
+            assert (old["incarnation"] != new["incarnation"]) == (i == index)
+        workers = replacements
+        report("replacement-count", role=role, rows=len(rows), shards=len(after), verdict="pass")
+    table.drop()
+
+
+def sharded_demo(db, cluster):
+    schema = {"id": int, "bucket": int, "payload": str}
+    table = fresh(db, "sharded_demo", schema)
+    expected_digest = hashlib.sha256()
+    started = time.monotonic()
+    for start in range(0, DEMO_ROWS, 10_000):
+        rows = []
+        for key in range(start, start + 10_000):
+            payload = demo_payload(key)
+            expected_digest.update(payload.encode())
+            rows.append({"id": key, "bucket": key % DEMO_GROUPS, "payload": payload})
+        assert table.insert_many(rows) == len(rows), start
+        if (start + len(rows)) % 100_000 == 0:
+            report("sharded-load", rows=start + len(rows), seconds=round(time.monotonic() - started, 2))
+    checksum = expected_digest.hexdigest()
+    before = verify_demo_scan(db, table, cluster, checksum, "before-replacement")
+    cluster.restart()
+    after = verify_demo_scan(db, table, cluster, checksum, "after-replacement")
+    assert after[0]["node_id"] == before[0]["node_id"]
+    assert after[0]["incarnation"] != before[0]["incarnation"]
+    assert [worker["incarnation"] for worker in after[1:]] == [
+        worker["incarnation"] for worker in before[1:]
+    ]
+
+    expected(LimitExceededError, table.query().limit(10_001).collect, "sharded-collect-10001")
+    expected(LimitExceededError, lambda: table.insert_many(
+        {"id": i, "bucket": 0, "payload": ""} for i in range(DEMO_ROWS, DEMO_ROWS + 10_001)
+    ), "sharded-batch-10001")
+    expected(LimitExceededError, lambda: table.insert(
+        {"id": DEMO_ROWS, "bucket": 0, "payload": "x" * (8 << 20)}
+    ), "sharded-insert-over-8MiB")
+    assert table.get(DEMO_ROWS) is None
+
+    table = table.add_column("note", str)
+    assert table.nullable_columns == {"note"}
+    assert table.where(col("note").is_null()).count() == DEMO_ROWS
+    assert table.get(0)["note"] is None and table.get(DEMO_ROWS - 1)["note"] is None
+    assert table.update(0, {"note": "old identity"})
+    assert table.where(col("note").is_not_null()).select("id", "note").collect() == [
+        {"id": 0, "note": "old identity"}
+    ]
+    assert table.update(DEMO_ROWS - 1, {"note": "temporary"})
+    assert table.update(DEMO_ROWS - 1, {"note": None})
+    assert table.get(DEMO_ROWS - 1)["note"] is None
+    table = table.drop_column("note")
+    assert "note" not in table.get(0)
+    table = table.add_column("note", int)
+    assert table.schema["note"] is int and table.get(0)["note"] is None
+    assert table.where(col("note").is_null()).count() == DEMO_ROWS
+    assert table.update(DEMO_ROWS - 1, {"note": 17})
+    assert table.where(col("note").is_not_null()).select("id", "note").collect() == [
+        {"id": DEMO_ROWS - 1, "note": 17}
+    ]
+    report("sharded-schema", table_id=table.id, verdict="pass")
+
+    survivor = {"id": 0, "bucket": 0, "payload": "replacement"}
+    head_key = f"table-control/heads/{table.id}.json"
+    with table.query().select("id", "payload").stream(batch_rows=1, prefetch_batches=0) as pinned:
+        assert next(pinned) == [{"id": 0, "payload": demo_payload(0)}]
+        assert cluster.has_data_versions(table.id), "missing live data before drop"
+        pins = set(cluster.read_object(head_key)["pins"])
+        assert pins, "stream open did not pin the live head"
+        table.drop()
+        replacement = db.create_table(table.name, schema, key="id")
+        assert replacement.id != table.id
+        replacement.insert(survivor)
+        head = cluster.read_object(head_key)
+        assert head["state"] == "retired" and pins.intersection(head["pins"])
+        assert cluster.has_data_versions(table.id) and cluster.has_data_versions(replacement.id)
+        assert next(pinned) == [{"id": 1, "payload": demo_payload(1)}]
+    wait_for(lambda: not cluster.has_data_versions(table.id), "retired versions were not swept", 180)
+    assert cluster.read_object(head_key)["state"] == "retired"
+    expected(NotFoundError, lambda: table.get(0), "sharded-retired-handle")
+    assert replacement.query().collect() == [survivor]
+    assert cluster.has_data_versions(replacement.id)
+    report("sharded-gc", retired=table.id, replacement=replacement.id, verdict="pass")
+    replacement.drop()
 
 
 def wire(db, url, token):
@@ -539,6 +865,65 @@ def receipts(db):
     assert count.state == "succeeded" and count.result == 1, count
     table.drop()
     report("receipt-summary", verdict="pass", request_id=request_id, replay=second.state)
+
+
+def cold_replay(db, cluster):
+    payload = {"name": f"replay_{uuid.uuid4().hex[:10]}", "schema": {"id": "int64"},
+               "key": "id", "format": "parquet"}
+    created = db.submit("table.create", payload).wait()
+    assert created.state == "succeeded", created
+    original = created.result["id"]
+    original_table = db.table(payload["name"])
+    assert original_table.id == original
+    neighbor = fresh(db, "independent", {"id": int})
+    namespace = cluster.read_object("catalog.json")
+    assert namespace is not None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(target.insert_many, [{"id": key} for key in range(32)])
+                  for target in (original_table, neighbor)]
+        assert [write.result() for write in writes] == [32, 32]
+    neighbor_key = f"table-control/heads/{neighbor.id}.json"
+    saved_head = cluster.read_object(neighbor_key)
+    assert saved_head is not None
+    assert original_table.query().count() == 32
+    evolved = original_table.add_column("label", str)
+    assert evolved.nullable_columns == {"label"} and evolved.id == original
+    assert evolved.drop_column("label").schema == original_table.schema
+    assert cluster.read_object(neighbor_key) == saved_head
+    assert cluster.read_object("catalog.json") == namespace
+    assert neighbor.query().count() == 32
+    neighbor.drop()
+    report("independent-table-commits", rows_per_table=32, verdict="pass")
+    rejected = db.submit("table.create", payload).wait()
+    assert rejected.state == "failed" and rejected.error["code"] == "conflict", rejected
+    drop_payload = {"table_id": original}
+    dropped = db.submit("table.drop", drop_payload).wait()
+    assert dropped.state == "succeeded", dropped
+
+    for index in range(cluster.count):
+        cluster.stop_worker(index)
+    cluster.api.terminate()
+    assert cluster.api.wait(30) == 0
+    cluster.start_api(cold=True)
+    for index in range(cluster.count):
+        cluster.start_worker(index)
+    cluster.wait_ready()
+
+    assert rejected.poll() == rejected
+    retry = db.submit("table.create", payload, request_id=rejected.request_id).wait()
+    assert retry.run_id != rejected.run_id
+    assert retry.state == "failed" and retry.error == rejected.error, retry
+    replacement = db.submit("table.create", payload).wait()
+    assert replacement.state == "succeeded" and replacement.result["id"] != original
+    for previous, operation, body in [(created, "table.create", payload),
+                                      (dropped, "table.drop", drop_payload)]:
+        assert previous.poll() == previous
+        retry = db.submit(operation, body, request_id=previous.request_id).wait()
+        assert retry.state == previous.state and retry.result == previous.result, retry
+    table = db.table(payload["name"])
+    assert table.id == replacement.result["id"]
+    table.drop()
+    report("cold-replay", verdict="pass", workers=cluster.count, retired=original)
 
 
 def health(cluster):
@@ -853,15 +1238,17 @@ def dashboard(db, url, token, cluster, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=("docs-static", "docs", "edge", "rows", "bytes", "stream",
-                                         "receipts", "wire", "receipt-wire", "health",
+    parser.add_argument("case", choices=("docs-static", "docs", "edge", "rows", "bytes", "stream", "sharded",
+                                         "replacement", "receipts", "replay", "wire", "receipt-wire", "health",
                                          "dashboard", "all-smoke"))
     parser.add_argument("--binary", type=Path, default=ROOT / "server/target/release/nabedra-db")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--doc-revision", help="verify docs-static against a Git revision")
     parser.add_argument("--url")
-    parser.add_argument("--workers", type=int, default=1)
-    parser.add_argument("--partition-size", default="1 MiB")
+    parser.add_argument("--s3", action="store_true", help="run sharded against the dedicated S3 test bucket")
+    parser.add_argument("--workers", type=int,
+                        help="worker count, default 2 for sharded, replacement and replay, 1 otherwise")
+    parser.add_argument("--partition-size", help="default 32 KiB for replacement, 1 MiB otherwise")
     parser.add_argument("--rows", type=int, default=10_000)
     parser.add_argument("--event-rows", type=int, help="override the initial events table row count")
     parser.add_argument("--readers", type=int, default=24)
@@ -878,6 +1265,21 @@ def main():
         parser.error("--directory is required for a local cluster")
     if args.url and args.restart:
         parser.error("restart requires a managed local cluster")
+    if args.partition_size is None:
+        args.partition_size = "32 KiB" if args.case == "replacement" else "1 MiB"
+    if args.workers is None:
+        args.workers = 2 if args.case in ("sharded", "replacement", "replay") else 1
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    if args.case in ("sharded", "replacement") and (args.url or not 2 <= args.workers <= 4):
+        parser.error(f"{args.case} requires a managed process cluster with two to four workers")
+    if args.case == "replay" and args.url:
+        parser.error("replay requires a managed process cluster")
+    if args.s3 and args.case != "sharded":
+        parser.error("--s3 requires the sharded case")
+    if args.s3 and not os.environ.get("NABEDRA_TEST_S3_BUCKET"):
+        print("not-run: s3-unconfigured")
+        return
     failures = 0
     with deployment(args) as (url, token, cluster):
         client = Database(url, token, mode="olap", timeout=30)
@@ -889,6 +1291,9 @@ def main():
                  "health": lambda: health(cluster),
                  "dashboard": lambda: dashboard(client, url, token, cluster, args)}
         selected = [args.case] if args.case != "all-smoke" else list(cases)[:-1]
+        cases["sharded"] = lambda: sharded_demo(client, cluster)
+        cases["replacement"] = lambda: replacement_count(client, cluster)
+        cases["replay"] = lambda: cold_replay(client, cluster)
         if args.case == "all-smoke" and cluster is None:
             selected.remove("health")
         for case in selected:

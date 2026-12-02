@@ -28,7 +28,8 @@ impl IndexValue {
             Scalar::Float64(v) if v.is_finite() => {
                 Self::FloatBits(if *v == 0.0 { 0 } else { v.to_bits() })
             }
-            _ => return Err(invalid("nonfinite index scalar")),
+            Scalar::Float64(_) => return Err(invalid("nonfinite index scalar")),
+            Scalar::Null => return Err(invalid("null index scalar")),
         })
     }
     pub fn valid(&self) -> bool {

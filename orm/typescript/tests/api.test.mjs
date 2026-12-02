@@ -44,13 +44,13 @@ test("package has the Python ORM and Events exports with camelCase public member
   assert.deepEqual(classMembers(orm.Database.prototype),
     ["close", "createTable", "mode", "receipt", "submit", "table", "tables"])
   assert.deepEqual(classMembers(orm.Table.prototype),
-    ["aggregate", "delete", "drop", "get", "groupBy", "insert", "insertMany", "query", "schema", "update", "upsert",
-      "where"])
+    ["addColumn", "aggregate", "columnIds", "delete", "drop", "dropColumn", "get", "groupBy", "insert", "insertMany",
+      "nullableColumns", "query", "schema", "update", "upsert", "where"])
   assert.deepEqual(classMembers(orm.Query.prototype),
     ["aggregate", "collect", "count", "explain", "groupBy", "limit", "orderBy", "select", "stream", "streamSnapshot",
       "where"])
   assert.deepEqual(classMembers(orm.Expr.prototype),
-    ["and", "eq", "ge", "gt", "le", "lt", "ne", "not", "or"])
+    ["and", "eq", "ge", "gt", "isNotNull", "isNull", "le", "lt", "ne", "not", "or"])
   assert.deepEqual(classMembers(orm.Cluster.prototype), ["autoscale", "scale", "status"])
   assert.deepEqual(classMembers(orm.RequestReceipt.prototype), ["poll", "terminal", "wait"])
   assert.deepEqual(classMembers(orm.Gateway.prototype), ["aclose", "close", "handle", "handleAsync", "middleware"])

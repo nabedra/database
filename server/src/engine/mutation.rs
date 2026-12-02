@@ -1,16 +1,96 @@
-//! Pure synchronous row rules. The snapshot loader must supply complete rows
-//! with the exact schema, finite floats, unique keys, and valid table limits.
-//! This function consumes that private candidate, with no external side effects.
-//!
-//! Before publishing changed rows, the engine must call the R03 codec helper to
-//! validate the 64 MiB decoded payload limit and encode Parquet, then use the R04
-//! publication path. `changed` alone never establishes durable atomicity.
-use crate::protocol::{
-    ErrorCode, Key, MAX_TABLE_ROWS, Operation, Outcome, ProtocolError, Row, Scalar, TableDescriptor,
+//! Backend-neutral validation, schema evolution, and shard-local row mutation.
+use crate::{
+    protocol::{
+        CreatePayload, ErrorCode, Key, Operation, Outcome, ProtocolError, Row, Scalar,
+        TableDescriptor,
+    },
+    storage::TableSnapshot,
 };
 use std::collections::BTreeSet;
+use uuid::Uuid;
 
-#[derive(Debug, PartialEq, serde::Serialize)]
+mod rewrite;
+pub(crate) use rewrite::staged_part_memory;
+pub(super) use rewrite::{rewrite, rewrite_inputs, rewrite_memory};
+
+pub(crate) fn create_descriptor(
+    id: Uuid,
+    payload: &CreatePayload,
+) -> Result<TableDescriptor, ProtocolError> {
+    let descriptor = TableDescriptor {
+        id,
+        name: payload.name.clone(),
+        schema: payload.schema.clone(),
+        key: payload.key.clone(),
+        format: payload.format,
+        nullable_columns: payload.nullable_columns.clone(),
+        column_ids: payload
+            .schema
+            .keys()
+            .enumerate()
+            .map(|(index, column)| (column.clone(), index as u64 + 1))
+            .collect(),
+    };
+    descriptor.validate()?;
+    Ok(descriptor)
+}
+
+pub(crate) fn evolve_snapshot(
+    snapshot: &TableSnapshot,
+    operation: &Operation,
+) -> Result<TableSnapshot, ProtocolError> {
+    operation.validate_for_table(&snapshot.descriptor)?;
+    let mut next = snapshot.clone();
+    match operation {
+        Operation::AddColumn(payload) => {
+            next.last_column_id = next
+                .last_column_id
+                .checked_add(1)
+                .ok_or_else(|| error(ErrorCode::LimitExceeded, "column identity exhausted"))?;
+            next.descriptor
+                .schema
+                .insert(payload.column.clone(), payload.column_type);
+            next.descriptor
+                .column_ids
+                .insert(payload.column.clone(), next.last_column_id);
+            next.descriptor
+                .nullable_columns
+                .insert(payload.column.clone());
+        }
+        Operation::DropColumn(payload) => {
+            next.descriptor.schema.remove(&payload.column);
+            next.descriptor.column_ids.remove(&payload.column);
+            next.descriptor.nullable_columns.remove(&payload.column);
+        }
+        _ => {
+            return Err(error(
+                ErrorCode::UnsupportedOperation,
+                "expected a schema mutation",
+            ));
+        }
+    }
+    Ok(next)
+}
+
+pub(crate) fn validate_row_mutation(
+    table: &TableDescriptor,
+    operation: &Operation,
+) -> Result<(), ProtocolError> {
+    operation.validate_for_table(table)?;
+    if let Operation::InsertMany(payload) = operation {
+        let mut keys = BTreeSet::new();
+        if payload
+            .rows
+            .iter()
+            .any(|row| !keys.insert(row_key(table, row)))
+        {
+            return Err(error(ErrorCode::Conflict, "duplicate primary key"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 /// Serializes directly as wire data: insert/upsert null, batch count, or
 /// update/delete found status. Found status is independent of `changed`.
@@ -70,7 +150,6 @@ pub fn apply(
             if rows.iter().any(|row| row[&table.key] == p.row[&table.key]) {
                 return Err(error(ErrorCode::Conflict, "primary key already exists"));
             }
-            check_growth(rows.len(), 1)?;
             rows.push(p.row.clone());
             (MutationResult::Null, true)
         }
@@ -83,7 +162,6 @@ pub fn apply(
                     return Err(error(ErrorCode::Conflict, "duplicate primary key"));
                 }
             }
-            check_growth(rows.len(), p.rows.len())?;
             rows.extend(p.rows.iter().cloned());
             (MutationResult::Count(p.rows.len()), !p.rows.is_empty())
         }
@@ -93,12 +171,14 @@ pub fn apply(
                 .find(|row| row[&table.key] == p.row[&table.key])
             {
                 Some(row) => {
-                    let changed = !same_row(row, &p.row);
+                    let changed = table
+                        .schema
+                        .keys()
+                        .any(|name| !same_scalar(cell(row, name), cell(&p.row, name)));
                     *row = p.row.clone();
                     changed
                 }
                 None => {
-                    check_growth(rows.len(), 1)?;
                     rows.push(p.row.clone());
                     true
                 }
@@ -111,7 +191,7 @@ pub fn apply(
                 let changed = p
                     .values
                     .iter()
-                    .any(|(column, value)| !same_scalar(&row[column], value));
+                    .any(|(column, value)| !same_scalar(cell(row, column), value));
                 row.extend(p.values.clone());
                 (MutationResult::Found(true), changed)
             }
@@ -131,7 +211,6 @@ pub fn apply(
             ));
         }
     };
-    check_growth(rows.len(), 0)?;
     Ok(Mutation {
         rows,
         result,
@@ -160,10 +239,8 @@ fn row_key<'a>(table: &TableDescriptor, row: &'a Row) -> RowKey<'a> {
     }
 }
 
-fn same_row(a: &Row, b: &Row) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .all(|(column, value)| b.get(column).is_some_and(|v| same_scalar(value, v)))
+fn cell<'a>(row: &'a Row, column: &str) -> &'a Scalar {
+    row.get(column).unwrap_or(&Scalar::Null)
 }
 fn same_scalar(a: &Scalar, b: &Scalar) -> bool {
     match (a, b) {
@@ -172,16 +249,6 @@ fn same_scalar(a: &Scalar, b: &Scalar) -> bool {
     }
 }
 
-fn check_growth(current: usize, additional: usize) -> Result<(), ProtocolError> {
-    if current
-        .checked_add(additional)
-        .is_none_or(|len| len > MAX_TABLE_ROWS)
-    {
-        Err(error(ErrorCode::LimitExceeded, "table exceeds 100000 rows"))
-    } else {
-        Ok(())
-    }
-}
 fn error(code: ErrorCode, message: &str) -> ProtocolError {
     ProtocolError::new(code, message, Outcome::NotApplied)
 }
@@ -197,6 +264,8 @@ mod resource_tests {
             name: "memory".into(),
             key: "id".into(),
             format: TableFormat::Parquet,
+            nullable_columns: Default::default(),
+            column_ids: Default::default(),
             schema: [
                 ("id".into(), ColumnType::Int64),
                 ("text".into(), ColumnType::Utf8),

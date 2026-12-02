@@ -62,7 +62,11 @@ class SetupTests(unittest.TestCase):
     def test_policy_is_limited_to_the_bucket_prefix(self):
         policy = setup.bucket_policy('b-1')
         resources = [s['Resource'] for s in policy['Statement']]
-        self.assertEqual(resources, ['arn:aws:s3:::b-1/runs/*', 'arn:aws:s3:::b-1'])
+        self.assertEqual(resources, ['arn:aws:s3:::b-1/runs/*', 'arn:aws:s3:::b-1', 'arn:aws:s3:::b-1'])
+        self.assertIn('s3:DeleteObjectVersion', policy['Statement'][0]['Action'])
+        versions = policy['Statement'][2]
+        self.assertEqual(versions['Action'], 's3:ListBucketVersions')
+        self.assertEqual(versions['Condition'], {'StringLike': {'s3:prefix': 'runs/*'}})
         self.assertEqual(policy['Statement'][1]['Action'], ['s3:ListBucket', 's3:ListBucketMultipartUploads'])
         for statement in policy['Statement']:
             self.assertNotIn('s3:*', statement['Action'])

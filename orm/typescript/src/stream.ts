@@ -285,14 +285,14 @@ export class StreamSnapshot implements AsyncDisposable {
   }
 }
 
-function rowsDecoder<R>(schema: Schema, batchRows: number): BatchDecoder<R[]> {
+function rowsDecoder<R>(schema: Schema, nullableColumns: ReadonlySet<string>, batchRows: number): BatchDecoder<R[]> {
   return raw => {
     const result = streamJson(raw, 'bigint')
     const rows = result.rows
     if (!hasFields(result, 'rows') || !Array.isArray(rows)) throw new ProtocolError('Expected a rows batch')
     if (rows.length === 0 || rows.length > batchRows) throw new ProtocolError('Invalid stream batch row count')
     try {
-      return [rows.map(row => decodeRow(row, schema) as R), rows.length]
+      return [rows.map(row => decodeRow(row, schema, nullableColumns) as R), rows.length]
     } catch (error) {
       if (!(error instanceof ValidationError)) throw error
       throw new ProtocolError('Invalid stream row scalar')
@@ -300,7 +300,7 @@ function rowsDecoder<R>(schema: Schema, batchRows: number): BatchDecoder<R[]> {
   }
 }
 
-function arrowDecoder(schema: Schema, batchRows: number): BatchDecoder<RecordBatch> {
+function arrowDecoder(schema: Schema, nullableColumns: ReadonlySet<string>, batchRows: number): BatchDecoder<RecordBatch> {
   try {
     require.resolve('apache-arrow')
   } catch {
@@ -324,14 +324,15 @@ function arrowDecoder(schema: Schema, batchRows: number): BatchDecoder<RecordBat
       ])
       if (fields.length !== columns.length ||
           fields.some((field, index) =>
-            field.name !== columns[index][0] || field.nullable || field.type.toString() !== types.get(columns[index][1]))) {
+            field.name !== columns[index][0] || field.nullable !== nullableColumns.has(field.name)
+              || field.type.toString() !== types.get(columns[index][1]))) {
         throw new ProtocolError('Arrow batch does not match the projected schema')
       }
       if (table.batches.length !== 1) throw new ProtocolError('Arrow stream must contain exactly one record batch')
       const [batch] = table.batches
       if (batch.numRows <= 0 || batch.numRows > batchRows) throw new ProtocolError('Invalid Arrow batch row count')
-      for (const [index, [, kind]] of columns.entries()) {
-        validateArrowColumn(batch, index, kind)
+      for (const [index, [name, kind]] of columns.entries()) {
+        validateArrowColumn(batch, index, kind, nullableColumns.has(name))
       }
       return [batch, batch.numRows]
     } catch (error) {
@@ -364,10 +365,11 @@ function validateArrowMessages(raw: Buffer, arrow: typeof import('apache-arrow')
   }
 }
 
-function validateArrowColumn(batch: RecordBatch, index: number, kind: Schema[string]): void {
+function validateArrowColumn(batch: RecordBatch, index: number, kind: ScalarType, nullable: boolean): void {
   const data = batch.data.children[index]
   const length = batch.numRows
-  if (!data || data.length !== length || data.nullCount !== 0) {
+  if (!data || data.length !== length || data.nullCount > length
+    || (data.nullCount !== 0 && (!nullable || data.nullBitmap.length < Math.ceil(length / 8)))) {
     throw new ProtocolError('Arrow batch contains invalid or null stream values')
   }
   const values = data.values
@@ -382,7 +384,7 @@ function validateArrowColumn(batch: RecordBatch, index: number, kind: Schema[str
       if (offsets[i + 1] < offsets[i] || offsets[i + 1] > values.length) {
         throw new ProtocolError('Malformed Arrow UTF-8 offsets')
       }
-      utf8.decode(values.subarray(offsets[i], offsets[i + 1]))
+      if (data.getValid(i)) utf8.decode(values.subarray(offsets[i], offsets[i + 1]))
     }
   } else if (kind === Boolean) {
     if (!(values instanceof Uint8Array) || values.length < Math.ceil(length / 8)) {
@@ -392,8 +394,10 @@ function validateArrowColumn(batch: RecordBatch, index: number, kind: Schema[str
     if (!(values instanceof Float64Array) || values.length < length) {
       throw new ProtocolError('Malformed Arrow float64 buffers')
     }
-    if (!values.subarray(0, length).every(Number.isFinite)) {
-      throw new ProtocolError('Arrow batch contains nonfinite stream values')
+    for (let i = 0; i < length; i += 1) {
+      if (data.getValid(i) && !Number.isFinite(values[i])) {
+        throw new ProtocolError('Arrow batch contains nonfinite stream values')
+      }
     }
   } else if (!(values instanceof BigInt64Array) || values.length < length) {
     throw new ProtocolError('Malformed Arrow int64 buffers')
@@ -401,7 +405,7 @@ function validateArrowColumn(batch: RecordBatch, index: number, kind: Schema[str
 }
 
 export function batchStream<R>(
-  transport: Transport, tableId: string, query: JsonObject, schema: Schema,
+  transport: Transport, tableId: string, query: JsonObject, schema: Schema, nullableColumns: ReadonlySet<string>,
   { batchRows = 64, prefetchBatches = 1, format = 'rows', dropLast = false,
     snapshot = null, shard = 0, limit }: StreamOptions & { limit: number | bigint | null },
 ): BatchStream<R[] | RecordBatch> {
@@ -423,7 +427,9 @@ export function batchStream<R>(
   return new BatchStream<R[] | RecordBatch>(lease, {
     batchRows, dropLast, limit,
     contentType: format === 'arrow' ? arrowContent : jsonContent,
-    decode: format === 'arrow' ? arrowDecoder(schema, batchRows) : rowsDecoder<R>(schema, batchRows),
+    decode: format === 'arrow'
+      ? arrowDecoder(schema, nullableColumns, batchRows)
+      : rowsDecoder<R>(schema, nullableColumns, batchRows),
   })
 }
 
