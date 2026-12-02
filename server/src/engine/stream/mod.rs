@@ -523,7 +523,24 @@ impl Position {
 pub(crate) struct Cursor {
     position: Position,
     end: Position,
+    #[serde(deserialize_with = "decode_checkpoint_limit")]
     matches_remaining: Option<QueryLimit>,
+}
+
+// Replicated cursors sit inside a tagged entry. Its Serde content buffer
+// handles JSON numbers, unlike RawValue, while public query limits use raw parsing.
+fn decode_checkpoint_limit<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<QueryLimit>, D::Error> {
+    Option::<serde_json::Number>::deserialize(decoder)?
+        .map(|number| {
+            if let Some(word) = number.as_u64() {
+                Ok(QueryLimit::from(word))
+            } else {
+                QueryLimit::from_decimal(&number.to_string()).map_err(serde::de::Error::custom)
+            }
+        })
+        .transpose()
 }
 
 impl Cursor {

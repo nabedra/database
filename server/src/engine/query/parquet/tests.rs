@@ -799,6 +799,7 @@ impl CacheReadFixture {
             vec![(0, partition::ReadFile::Partition(self.file.clone()))],
             |file| Some(file.clone()),
             partition::PartitionTask::Read(Some(&self.cache)),
+            false,
             move |_, table, file, read| {
                 let (_, _, row) = partition::get_input(
                     table,

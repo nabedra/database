@@ -119,13 +119,31 @@ pub(crate) async fn download_file_reserving<B: ObjectStore>(
     let budget = pool.resources().task_memory_limit_bytes;
     let reserve = reserve.min(budget);
     let (object, cap) = download_shape(table, &file, reserve)?;
-    let charge = pool.scheduler().reserve_memory(request, 0, reserve).await?;
+    let charge =
+        reserve_partition_memory(pool, request, reserve, file.endpoint_bytes() != 0).await?;
     let bytes = download_bytes(storage, &file, &object, cap).await?;
     Ok(DownloadedFile {
         file,
         bytes,
         charge,
     })
+}
+
+/// Avoid waiting on a dependent file grant while a request owns endpoint
+/// buffers that another request may need in order to finish its own grant.
+pub(super) async fn reserve_partition_memory(
+    pool: &WorkerPool,
+    request: u64,
+    bytes: u64,
+    retains_endpoints: bool,
+) -> Result<MemoryCharge, ProtocolError> {
+    if retains_endpoints {
+        pool.scheduler()
+            .reserve_dependent_memory(request, 0, bytes)
+            .await
+    } else {
+        pool.scheduler().reserve_memory(request, 0, bytes).await
+    }
 }
 
 fn download_shape(
@@ -439,6 +457,7 @@ pub(super) async fn for_each_downloaded<B, I, T, S, F, C>(
     inputs: Vec<(usize, I)>,
     select: S,
     task: PartitionTask<'_>,
+    retains_endpoints: bool,
     work: F,
     mut consume: C,
 ) -> Result<(), ProtocolError>
@@ -478,10 +497,8 @@ where
                     .as_ref()
                     .map(|file| download_shape(&table, file, task_limit))
                     .transpose()?;
-                let charge = pool
-                    .scheduler()
-                    .reserve_memory(request, 0, budget.min(task_limit))
-                    .await?;
+                let charge =
+                    reserve_partition_memory(pool, request, budget, retains_endpoints).await?;
                 let cache = selected.as_ref().and_then(|selected| {
                     let file = selected.partition()?;
                     prepare_cache(

@@ -1,0 +1,19 @@
+id = "OLAP-STREAM-CHECKPOINT-NUMBER"
+title = "Replicated OLAP stream cursors reject numeric limits inside tagged entries"
+class = "other"
+module = "olap"
+guarantees = ["OLAP-STR-G04"]
+scenarios = ["ST04"]
+found_by = "campaign"
+found_date = "2026-12-02"
+lowest_regression = "server/src/node/stream/state.rs::replicated_stream_entry_round_trips_a_wide_checkpoint_limit"
+seed = 10030864465722282693
+why_not_caught = "Direct cursor tests did not decode through the internally tagged stream entry used during coordinator recovery."
+invariant_added = "Replicated entry decoding preserves the checkpoint's exact numeric limit, including limits above u64::MAX."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "PR #214"
+expires = "2026-12-09"
+# The f2d6b494 CI simulation failed at this seed. An isolated tagged-Serde
+# probe reproduced the failure at 4 and 2^64 and passed with the new decoder.

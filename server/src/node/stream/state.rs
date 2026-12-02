@@ -1039,6 +1039,59 @@ mod tests {
     }
 
     #[test]
+    fn replicated_stream_entry_round_trips_a_wide_checkpoint_limit() {
+        let run = Uuid::from_u128(1);
+        let cursor: Cursor = serde_json::from_str(
+            r#"{
+                "position":{"file":{"legacy":0},"offset":1},
+                "end":{"file":"end","offset":0},
+                "matches_remaining":18446744073709551616
+            }"#,
+        )
+        .unwrap();
+        let entry = Entry {
+            key: Key {
+                scope: Scope::from_context(None).unwrap(),
+                id: Uuid::from_u128(2),
+            },
+            run,
+            version: Version { term: 1, index: 2 },
+            identity: [7; 32],
+            accepted_request: Some(Arc::from("{}")),
+            idle_at: 500,
+            closed_at: None,
+            context: None,
+            scan: None,
+            kind: Kind::Stream(Stream {
+                opened: Opened {
+                    stream_id: Uuid::from_u128(3),
+                    run_id: run,
+                    prefetch_batches: 0,
+                    expires_at: 1000,
+                },
+                batch_rows: 4,
+                format: Format::Rows,
+                drop_last: false,
+                first: cursor.clone(),
+                checkpoint: Some(Checkpoint {
+                    sequence: 0,
+                    first: cursor.clone(),
+                    next: cursor,
+                    outcome: Frame::Bytes([8; 32]),
+                }),
+            }),
+        };
+        let encoded = serde_json::to_vec(&entry).unwrap();
+        let restored: Entry = serde_json::from_slice(&encoded).unwrap();
+        assert!(restored == entry);
+        let wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            wire["kind"]["checkpoint"]["next"]["matches_remaining"].to_string(),
+            "18446744073709551616",
+        );
+    }
+
+    #[test]
     fn st04_recovery_restores_a_complete_record_missing_from_the_new_owner() {
         let run = nabedra_rt::ids::uuid_v4();
         let table = nabedra_rt::ids::uuid_v4();

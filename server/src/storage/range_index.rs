@@ -42,7 +42,6 @@ pub(crate) struct RangeIndexScratch {
 struct EndpointBudget {
     scheduler: ResourceScheduler,
     max_bytes: u64,
-    headroom: u64,
 }
 
 impl EndpointBudget {
@@ -54,9 +53,9 @@ impl EndpointBudget {
             return Err(StorageError::LimitExceeded);
         }
         self.scheduler
-            .charge_memory_with_headroom(0, bytes, self.headroom)
+            .charge_memory(0, bytes)
             .map(Some)
-            .map_err(|_| StorageError::LimitExceeded)
+            .map_err(|_| StorageError::Unavailable)
     }
 }
 
@@ -104,7 +103,6 @@ impl RangeIndexScratch {
                     endpoints: EndpointBudget {
                         scheduler: scheduler.clone(),
                         max_bytes: task_budget,
-                        headroom,
                     },
                 });
             }
@@ -306,6 +304,37 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
             return Ok(None);
         };
         Ok(Some(leaf.resolve(&self.io, self.endpoint_budget()).await?))
+    }
+
+    /// Route pending work without retaining decoded external endpoints.
+    pub(crate) async fn route_bounds(
+        &self,
+        key: &Key,
+    ) -> Result<Option<(RangeIndexPosition, Option<RangeIndexPosition>)>, StorageError> {
+        key.validate(self.io.key_type).map_err(|_| INVALID)?;
+        let Some((leaf, _)) = self.lookup(Seek::Key(key.into(), false)).await? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            RangeIndexPosition {
+                endpoint: leaf.lower,
+            },
+            leaf.upper.map(|endpoint| RangeIndexPosition {
+                endpoint: Some(endpoint),
+            }),
+        )))
+    }
+
+    /// Check the exclusive upper fence while processing sorted request keys.
+    pub(crate) async fn below_upper_bound(
+        &self,
+        key: &Key,
+        upper: Option<&RangeIndexPosition>,
+    ) -> Result<bool, StorageError> {
+        match upper.and_then(|position| position.endpoint.as_ref()) {
+            Some(upper) => Ok(self.io.compare(key.into(), upper.into()).await?.is_lt()),
+            None => Ok(true),
+        }
     }
 
     pub async fn first_shard(&self) -> Result<Option<LocatedShard>, StorageError> {

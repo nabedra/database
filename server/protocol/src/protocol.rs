@@ -740,7 +740,7 @@ fn required_nullable_limit<'de, D: Deserializer<'de>>(
     if text == "null" {
         return Ok(None);
     }
-    QueryLimit::from_raw(text)
+    QueryLimit::from_decimal(text)
         .map(Some)
         .map_err(serde::de::Error::custom)
 }

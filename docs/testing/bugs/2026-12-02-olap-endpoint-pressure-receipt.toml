@@ -1,0 +1,17 @@
+id = "OLAP-ENDPOINT-PRESSURE-RECEIPT"
+title = "Temporary endpoint memory pressure records a permanent mutation refusal"
+class = "other"
+module = "olap"
+guarantees = ["SCHED-G01", "OLAP-G05"]
+scenarios = ["M01", "T06"]
+found_by = "review"
+found_date = "2026-12-02"
+lowest_regression = "server/tests/engine_write.rs::endpoint_contention_leaves_identity_available_for_the_same_mutation"
+seed = "unknown"
+why_not_caught = "The endpoint budget test checked an intrinsic size violation without retrying an identified mutation after temporary pressure."
+invariant_added = "A temporary worker memory refusal creates no durable decision. Releasing the held charge lets the same request ID and body commit once and replay the successful response."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "PR #214"
+expires = "2026-12-09"

@@ -162,6 +162,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             return Ok(None);
         };
         let mut result = None;
+        let retains_endpoints = located.endpoint_bytes() != 0;
         partition::for_each_downloaded(
             self.worker_pool(),
             self.storage(),
@@ -169,6 +170,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             vec![(0, ReadFile::Indexed(Arc::new(located)))],
             |file| Some(file.clone()),
             PartitionTask::Read(self.partition_cache()),
+            retains_endpoints,
             move |_, table, file, read| {
                 let (_, _, row) =
                     partition::get_input(table, file.expect("point shard"), read, &payload.key)?;
@@ -374,7 +376,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         if !snapshot.index.is_empty() && headroom >= RangeIndexScratch::MINIMUM_BYTES {
             let scratch = RangeIndexScratch::reserve_with_headroom(
                 pool.scheduler(),
-                task_limit.min(headroom),
+                task_limit,
                 true,
                 task_limit,
             );
@@ -428,6 +430,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             if page.is_empty() {
                 return Ok(());
             }
+            let retains_endpoints = page.iter().any(|located| located.endpoint_bytes() != 0);
             let inputs = page
                 .into_iter()
                 .map(|located| ReadFile::Indexed(Arc::new(located)))
@@ -440,6 +443,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 inputs,
                 |file| Some(file.clone()),
                 task,
+                retains_endpoints,
                 work.clone(),
                 &mut consume,
             )

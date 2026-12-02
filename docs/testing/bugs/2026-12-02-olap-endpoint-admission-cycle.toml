@@ -1,0 +1,19 @@
+id = "OLAP-ENDPOINT-ADMISSION-CYCLE"
+title = "OLAP partition jobs can wait for memory held by other decoded fences"
+class = "resource-release-order"
+module = "olap"
+guarantees = ["SCHED-G01", "OLAP-G07"]
+scenarios = ["M01", "M02", "F03"]
+found_by = "review"
+found_date = "2026-12-02"
+lowest_regression = "server/tests/engine_write.rs::concurrent_writes_release_endpoint_dependencies_before_retrying"
+seed = "unknown"
+why_not_caught = "Previous shard tests did not overlap external-fence ownership with an otherwise feasible worker grant."
+invariant_added = "Pending writes retain compact fences. If a running read or write holds decoded fences and cannot acquire its next memory grant, it releases those buffers and reports retryable contention without waiting."
+fix_commits = []
+revert_patch_ok = false
+status = "open"
+owner = "PR #214"
+expires = "2026-12-09"
+# The local scheduler regression passed. The two-table barrier and single-worker
+# multi-shard regressions await linked execution.

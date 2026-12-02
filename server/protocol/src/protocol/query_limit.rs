@@ -17,7 +17,8 @@ enum Repr {
 }
 
 impl QueryLimit {
-    pub(super) fn from_raw(text: &str) -> Result<Self, &'static str> {
+    /// Parse the canonical decimal digits of a nonnegative integer.
+    pub fn from_decimal(text: &str) -> Result<Self, &'static str> {
         if text.is_empty()
             || (text.len() > 1 && text.starts_with('0'))
             || !text.bytes().all(|byte| byte.is_ascii_digit())
@@ -109,7 +110,7 @@ impl Serialize for QueryLimit {
 impl<'de> Deserialize<'de> for QueryLimit {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        Self::from_raw(raw.get().trim()).map_err(serde::de::Error::custom)
+        Self::from_decimal(raw.get().trim()).map_err(serde::de::Error::custom)
     }
 }
 
@@ -153,7 +154,7 @@ mod tests {
             ("10000000000000000000000", "9999999999999999999999"),
             ("1", "0"),
         ] {
-            let mut limit = QueryLimit::from_raw(start).unwrap();
+            let mut limit = QueryLimit::from_decimal(start).unwrap();
             assert!(limit.take_one());
             assert_eq!(limit.to_string(), remaining);
             assert_eq!(limit.as_u64(), remaining.parse().ok());
