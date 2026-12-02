@@ -24,7 +24,7 @@ CONTROL = "cluster/control.json"
 CATALOG = "catalog.json"
 HEADS = "table-control/heads/"
 PROBE_AFTER = (1 << 64) - 1
-COLD_HOLD_SECONDS = 6
+COLD_HEAD_HOLD_SECONDS = 6.5
 
 
 def node(control, identity):
@@ -44,13 +44,13 @@ class HeldStoreRead(local_store.Handler):
     def do_GET(self):
         server = self.server
         with server.read_lock:
-            held = self.path == server.held_path
-            if held:
-                server.held_path = None
-                server.read_entered.set()
-        if held and not server.read_release.wait(12):
-            self.reply(503)
-            return
+            held = server.held_reads.pop(self.path, None)
+        if held is not None:
+            entered, release = held
+            entered.set()
+            if not release.wait(12):
+                self.reply(503)
+                return
         super().do_GET()
 
 
@@ -68,10 +68,8 @@ class ElectionCluster(LocalCluster):
             ("127.0.0.1", 0), self.database, STORE_TOKEN, namespace="customer/"
         )
         self.store_server.RequestHandlerClass = HeldStoreRead
-        self.store_server.held_path = None
+        self.store_server.held_reads = {}
         self.store_server.read_lock = threading.Lock()
-        self.store_server.read_entered = threading.Event()
-        self.store_server.read_release = threading.Event()
         self.store_thread = threading.Thread(target=self.store_server.serve_forever)
         self.store_thread.start()
         host, port = self.store_server.server_address
@@ -89,8 +87,6 @@ class ElectionCluster(LocalCluster):
 
     def close(self):
         store = getattr(self, "store_server", None)
-        if store:
-            store.read_release.set()
         try:
             super().close()
         finally:
@@ -98,6 +94,24 @@ class ElectionCluster(LocalCluster):
                 store.shutdown()
                 self.store_thread.join(10)
                 store.server_close()
+
+    @contextmanager
+    def hold_adoption_reads(self, membership):
+        # Each immutable-path lookup is independent. Hold three separate
+        # reads to exceed the old post-grace enrollment margin before Ready
+        # while staying well within the per-request store watchdog.
+        holds = [(threading.Event(), threading.Event()) for _ in membership]
+        with self.store_server.read_lock:
+            for (_, table), events in zip(membership, holds, strict=True):
+                key = f"/v1/objects/{self.namespace}{HEADS}{table}.json"
+                self.store_server.held_reads[key] = events
+        try:
+            yield holds
+        finally:
+            for _, release in holds:
+                release.set()
+            with self.store_server.read_lock:
+                self.store_server.held_reads.clear()
 
     def begin_publication_log(self):
         # Record only applied root/head writes in the same SQLite transaction
@@ -207,7 +221,8 @@ class HeldQueueProof:
             self.entered.set()
         return self.resume.wait(1.5)
 
-    def verified_incarnations(self, cluster, run, term, eligible):
+    def verified_incarnations(self, cluster, run, term, eligible, *, queue_term=None):
+        queue_term = term if queue_term is None else queue_term
         assert self.entered.wait(35), "the API never obtained a signed queue run proof"
         with self.lock:
             observed = self.responses.copy()
@@ -220,7 +235,7 @@ class HeldQueueProof:
             assert len(signature) == 64 and claims["digest"] == hashlib.sha256(body).hexdigest()
             result = json.loads(body)
             assert result["kind"] == "snapshot" and result["done"]
-            assert result["snapshot"]["run_id"] == run and result["snapshot"]["scheduler_term"] == term
+            assert result["snapshot"]["run_id"] == run and result["snapshot"]["scheduler_term"] == queue_term
             assert not result["snapshot"]["records"]
             verified.add((identity, incarnation))
         return verified
@@ -251,7 +266,7 @@ def check_sdk_lists(cluster, db, membership, retired, stage):
         verify_membership(list(members(db.table_memberships(page_size=1))), membership, stage, "python")
 
 
-def assert_adopted_once(cluster, old, ready, table_ids):
+def assert_adopted_once(cluster, old, ready, old_heads):
     expected = {"run_id": ready["fence"]["run_id"], "scheduler_term": old["fence"]["scheduler_term"] + 1}
     assert expected["run_id"] != old["fence"]["run_id"]
     assert ready["fence"] == expected and ready["epoch"] == old["epoch"] + 1 and not ready["frozen"]
@@ -269,12 +284,71 @@ def assert_adopted_once(cluster, old, ready, table_ids):
         (True, expected, old["epoch"] + 1),
         (False, expected, old["epoch"] + 1),
     ], observed
-    for table_id in table_ids:
-        head = cluster.read_object(f"{HEADS}{table_id}.json")
-        assert head["fence"] == expected and head["epoch"] == old["epoch"] + 1
-        assert {obj["fence"]["scheduler_term"] for _, obj in cluster.publications(f"{HEADS}{table_id}.json")} == {
-            expected["scheduler_term"],
-        }, table_id
+    for key, before in old_heads.items():
+        previous = (before["fence"], before["epoch"])
+        assert previous == (old["fence"], old["epoch"]), key
+        observed = []
+        for _, head in cluster.publications(key):
+            current = (head["fence"], head["epoch"])
+            if current != previous:
+                observed.append(current)
+                previous = current
+        assert observed == [(expected, old["epoch"] + 1)], (key, observed)
+        head = cluster.read_object(key)
+        assert (head["fence"], head["epoch"]) == previous, key
+
+
+def captured_heads(cluster, membership):
+    return {f"{HEADS}{identity}.json": cluster.read_object(f"{HEADS}{identity}.json")
+            for _, identity in membership}
+
+
+def require_cold_vacancy(cluster, before):
+    ready = cluster.namespace_root()
+    control = cluster.control()["scheduler"]
+    assert control["coordinator_node"] is None, control
+    assert control["scheduler_term"] == ready["fence"]["scheduler_term"] == before["fence"]["scheduler_term"] + 1
+    assert ready["fence"]["run_id"] != before["fence"]["run_id"] and not ready["frozen"]
+    return ready
+
+
+def install_first_holder(cluster, former, ready):
+    fence = ready["fence"]
+    term, run = fence["scheduler_term"], fence["run_id"]
+    identity = former["node_id"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with cluster.hold_first_holder_proof() as proof:
+            worker = pool.submit(cluster.start_worker, cluster.worker_ids.index(identity))
+            attempt = wait_for(
+                lambda: next((member for member in cluster.control()["nodes"]
+                              if member["node_id"] == identity
+                              and member["incarnation"] != former["incarnation"]
+                              and member["registration"] != "unregistered"), None),
+                "new incarnation did not register",
+                35,
+            )
+            fresh = attempt["incarnation"]
+            assert proof.verified_incarnations(cluster, run, term, {identity: fresh}) == {(identity, fresh)}
+            assert cluster.control()["scheduler"]["coordinator_node"] is None
+            assert cluster.namespace_root()["fence"] == fence
+            proof.resume.set()
+            worker.result(40)
+
+    assert cluster.control()["scheduler"]["coordinator_node"] == identity
+    publications = [(generation, control) for generation, control in cluster.publications(CONTROL)
+                    if control["scheduler"]["scheduler_term"] >= term]
+    assert {control["scheduler"]["scheduler_term"] for _, control in publications} == {term}
+    first_assignment, assigned = next((generation, control) for generation, control in publications
+                                      if control["scheduler"]["coordinator_node"] is not None)
+    first_verification = next(
+        generation for generation, control in publications
+        if (member := node(control, identity))["incarnation"] == fresh
+        and qualification(member) == ("ready", "verified")
+    )
+    assert first_verification == first_assignment
+    assert assigned["scheduler"]["coordinator_node"] == identity
+    assert node(assigned, identity)["incarnation"] == fresh
+    assert cluster.namespace_root()["fence"] == fence
 
 
 def cold_slow(cluster, db):
@@ -294,63 +368,24 @@ def cold_slow(cluster, db):
         former = node(cluster.control(), incumbent)
         assert qualification(former) == ("ready", "verified")
         gate.release.set()
+        old_heads = captured_heads(cluster, membership)
         cluster.begin_publication_log()
-        server = cluster.store_server
-        server.held_path = f"/v1/objects/{cluster.namespace}{HEADS}{table.id}.json"
         with ThreadPoolExecutor(max_workers=1) as pool:
-            startup = pool.submit(cluster.start_api, cold=True, startup_timeout=75)
-            try:
-                assert server.read_entered.wait(25), "cold adoption never read a known table head"
-                frozen = cluster.namespace_root()
-                assert frozen["frozen"] and frozen["fence"]["scheduler_term"] == term + 1, frozen["fence"]
-                assert frozen["fence"]["run_id"] != run
-                done, _ = wait([startup], timeout=COLD_HOLD_SECONDS)
-                assert not done, "supervisor became ready before the held adoption read completed"
-            finally:
-                server.read_release.set()
+            with cluster.hold_adoption_reads(membership) as reads:
+                startup = pool.submit(cluster.start_api, cold=True, startup_timeout=75)
+                for entered, release in reads:
+                    assert entered.wait(25), "cold adoption did not read an expected live head"
+                    frozen = cluster.namespace_root()
+                    assert frozen["frozen"] and frozen["fence"]["scheduler_term"] == term + 1, frozen["fence"]
+                    assert frozen["fence"]["run_id"] != run
+                    done, _ = wait([startup], timeout=COLD_HEAD_HOLD_SECONDS)
+                    assert not done, "supervisor became ready with adoption work still held"
+                    release.set()
             startup.result(75)
 
-        ready = cluster.namespace_root()
-        current = cluster.control()
-        assert current["scheduler"]["coordinator_node"] is None, current["scheduler"]
-        assert current["scheduler"]["scheduler_term"] == ready["fence"]["scheduler_term"] == term + 1
-        assert not ready["frozen"]
-        cold_run = ready["fence"]["run_id"]
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            with cluster.hold_first_holder_proof() as proof:
-                worker = pool.submit(cluster.start_worker, 0)
-                attempt = wait_for(
-                    lambda: next((member for member in cluster.control()["nodes"]
-                                  if member["node_id"] == incumbent
-                                  and member["incarnation"] != former["incarnation"]
-                                  and member["registration"] != "unregistered"), None),
-                    "new incarnation did not register",
-                    35,
-                )
-                ((holder, fresh),) = proof.verified_incarnations(
-                    cluster, cold_run, term + 1, {incumbent: attempt["incarnation"]}
-                )
-                assert cluster.control()["scheduler"]["coordinator_node"] is None
-                assert cluster.namespace_root()["fence"] == ready["fence"]
-                proof.resume.set()
-                worker.result(40)
-
-        installed = cluster.control()
-        assert installed["scheduler"]["coordinator_node"] == holder
-        cold_publications = [(generation, control) for generation, control in cluster.publications(CONTROL)
-                             if control["scheduler"]["scheduler_term"] > term]
-        assert {control["scheduler"]["scheduler_term"] for _, control in cold_publications} == {term + 1}
-        first_assignment = next(generation for generation, control in cold_publications
-                                if control["scheduler"]["coordinator_node"] is not None)
-        first_verification, assigned = next(
-            (generation, control) for generation, control in cold_publications
-            if (member := node(control, holder))["incarnation"] == fresh
-            and qualification(member) == ("ready", "verified")
-        )
-        assert first_verification == first_assignment
-        assert assigned["scheduler"]["coordinator_node"] == holder
-        assert cluster.namespace_root()["fence"] == ready["fence"]
-        assert_adopted_once(cluster, before, ready, [identity for _, identity in membership])
+        ready = require_cold_vacancy(cluster, before)
+        install_first_holder(cluster, former, ready)
+        assert_adopted_once(cluster, before, ready, old_heads)
 
         abandoned = pending.wait(timeout=25)
         assert (abandoned.state, abandoned.run_id, abandoned.result) == ("abandoned", run, None)
@@ -358,8 +393,58 @@ def cold_slow(cluster, db):
         assert table.query().order_by("id").collect() == rows
         check_sdk_lists(cluster, db, membership, retired, "slow-cold-election")
         report("cold-election", old_term=term, ready_term=term + 1, first_holder_term=term + 1,
-               adopted_heads=len(membership), held_read_seconds=COLD_HOLD_SECONDS,
+               adopted_heads=len(membership), held_read_seconds=len(membership) * COLD_HEAD_HOLD_SECONDS,
                abandoned=pending.request_id, retained=committed.request_id, verdict="pass")
+
+
+def cold_reachable_stale_holder(cluster, db):
+    table, retired, membership, rows, committed = seed(db)
+    before = cluster.namespace_root()
+    run, term = before["fence"]["run_id"], before["fence"]["scheduler_term"]
+    incumbent = cluster.worker_ids[0]
+    assert cluster.control()["scheduler"]["coordinator_node"] == incumbent
+    former = node(cluster.control(), incumbent)
+    assert qualification(former) == ("ready", "verified")
+    old_process = cluster.workers[0]
+    old_heads = captured_heads(cluster, membership)
+    with cluster.pending_collect(db, table, run) as (pending, gate):
+        cluster.api.terminate()
+        assert cluster.api.wait(30) == 0
+        cluster.begin_publication_log()
+        with cluster.hold_first_holder_proof() as proof:
+            cluster.start_api(cold=True, startup_timeout=75)
+            ready = require_cold_vacancy(cluster, before)
+            # Authenticated reply envelope binds the new control term; its
+            # payload identifies the still-live worker's old queue and term.
+            assert proof.verified_incarnations(
+                cluster, run, term + 1, {incumbent: former["incarnation"]}, queue_term=term,
+            ) == {(incumbent, former["incarnation"])}
+            assert old_process.poll() is None
+            still_ready = cluster.control()
+            assert still_ready["scheduler"]["coordinator_node"] is None
+            assert qualification(node(still_ready, incumbent)) == ("ready", "verified")
+            proof.resume.set()
+            lost = wait_for(lambda: node(cluster.control(), incumbent)["state"] == "lost",
+                            "reachable stale-run worker was not retired after its signed reply", 8)
+            assert lost and old_process.poll() is None
+
+        # Inspect the durable control history before replacing this exact ID.
+        published = [control for _, control in cluster.publications(CONTROL)
+                     if control["scheduler"]["scheduler_term"] > term]
+        assert published and all(control["scheduler"]["coordinator_node"] is None for control in published)
+        assert node(cluster.control(), incumbent)["incarnation"] == former["incarnation"]
+        assert cluster.namespace_root()["fence"] == ready["fence"]
+        kill(old_process)
+        gate.release.set()
+        install_first_holder(cluster, former, ready)
+        assert_adopted_once(cluster, before, ready, old_heads)
+        abandoned = pending.wait(timeout=25)
+        assert (abandoned.state, abandoned.run_id, abandoned.result) == ("abandoned", run, None)
+        assert committed.poll() == committed
+        assert table.query().order_by("id").collect() == rows
+        check_sdk_lists(cluster, db, membership, retired, "reachable-stale-run")
+        report("cold-stale-holder", old_run=run, held_term=term, proof_term=term + 1,
+               retired_incarnation=former["incarnation"], verdict="pass")
 
 
 def warm_takeover(cluster, db):
@@ -466,6 +551,9 @@ class ElectionTests(unittest.TestCase):
 
     def test_slow_cold_election_reuses_the_adopted_term_for_first_verified_holder(self):
         self.exercise(cold_slow, 1)
+
+    def test_reachable_old_run_is_retired_without_becoming_coordinator(self):
+        self.exercise(cold_reachable_stale_holder, 1)
 
     def test_same_run_vacancy_and_warm_takeover_keep_accepted_and_committed_receipts(self):
         self.exercise(warm_takeover, 2)

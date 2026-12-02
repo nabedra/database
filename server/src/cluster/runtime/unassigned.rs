@@ -5,8 +5,11 @@ use super::{
 };
 use crate::{cluster::membership::unassigned_candidate, node::queue_runtime::probe_queue_run};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::{
+    future::Future,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 impl Api {
     async fn unassigned_fence(&self, root: &Control) -> Result<CatalogFence> {
@@ -66,29 +69,117 @@ impl Api {
         Ok(())
     }
 
-    pub(super) async fn probe_unassigned_holders(&self, base: &LoadedControl) {
-        let root = base.root();
-        if root.scheduler.coordinator_node.is_some() {
-            return;
-        }
+    pub(super) async fn probe_unassigned_holders(&self, base: LoadedControl) {
         // Keep this work on the repair task, separate from ordinary heartbeat
         // loss observation. An unreachable member cannot stall the latter.
-        let mut members = root.nodes.iter().filter(|member| {
-            member.state == NodeState::Ready && member.registration == Registration::Verified
-        });
-        let mut probes = FuturesUnordered::new();
-        for member in members.by_ref().take(4) {
-            probes.push(self.probe_unassigned(base, member.clone()));
-        }
-        while let Some(result) = probes.next().await {
-            if result.is_ok() {
-                // Publication changes the root. Use a fresh view for the
-                // next repair, whichever proof was accepted here.
-                break;
-            }
-            if let Some(member) = members.next() {
-                probes.push(self.probe_unassigned(base, member.clone()));
-            }
+        let _ = probe_member_groups(
+            base,
+            ProbeMembers::VacantHolders,
+            || false,
+            || self.load(),
+            |base, member| async move { self.probe_unassigned(&base, member).await },
+        )
+        .await;
+    }
+
+    pub(super) async fn probe_starting_workers(
+        &self,
+        base: LoadedControl,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) {
+        let _ = probe_member_groups(
+            base,
+            ProbeMembers::StartingRegistrations,
+            || *stop.borrow(),
+            || self.load(),
+            |base, member| async move { self.probe(&base, member).await },
+        )
+        .await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeMembers {
+    VacantHolders,
+    StartingRegistrations,
+}
+
+impl ProbeMembers {
+    fn matches(self, member: &Node) -> bool {
+        matches!(
+            (self, member.state, member.registration),
+            (
+                Self::VacantHolders,
+                NodeState::Ready,
+                Registration::Verified
+            ) | (
+                Self::StartingRegistrations,
+                NodeState::Starting,
+                Registration::Registered
+            )
+        )
+    }
+
+    fn width(self) -> usize {
+        match self {
+            Self::VacantHolders => 4,
+            // A warm registration may briefly seal the live scheduler's
+            // queue while copying it. Keep those probes serialized.
+            Self::StartingRegistrations => 1,
         }
     }
 }
+
+async fn probe_member_groups<Load, Probe>(
+    mut base: LoadedControl,
+    cohort: ProbeMembers,
+    stopped: impl Fn() -> bool,
+    load: impl Fn() -> Load,
+    probe: impl Fn(Arc<LoadedControl>, Node) -> Probe,
+) -> Result<()>
+where
+    Load: Future<Output = Result<LoadedControl>>,
+    Probe: Future<Output = Result<()>>,
+{
+    let term = base.root().scheduler.scheduler_term;
+    let mut after = None;
+    while !stopped() {
+        let root = base.root();
+        if cohort == ProbeMembers::VacantHolders
+            && (root.scheduler.coordinator_node.is_some() || root.scheduler.scheduler_term != term)
+        {
+            return Ok(());
+        }
+        let base_for_group = Arc::new(base);
+        let root = base_for_group.root();
+        let start = root
+            .nodes
+            .partition_point(|member| after.is_some_and(|id| member.node_id <= id));
+        let members = root.nodes[start..]
+            .iter()
+            .filter(|member| cohort.matches(member));
+        let mut probes = FuturesUnordered::new();
+        for member in members.take(cohort.width()) {
+            after = Some(member.node_id);
+            probes.push(probe(base_for_group.clone(), member.clone()));
+        }
+        if probes.is_empty() {
+            return Ok(());
+        }
+        while let Some(result) = probes.next().await {
+            if result.is_ok() && cohort == ProbeMembers::VacantHolders {
+                return Ok(());
+            }
+        }
+        if stopped() {
+            break;
+        }
+        // Earlier timeouts can span a lease renewal. Give the next group a
+        // fresh ETag and current member bindings without rewinding the scan.
+        base = load().await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

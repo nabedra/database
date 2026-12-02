@@ -2,7 +2,7 @@
   "schema": "nabedra.olap-growth-repeat/1",
   "base": "1489baea10e618b6f4c543e07088ca0d00f643b5",
   "selection": "fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6",
-  "count": 127,
+  "count": 129,
   "follow_up": {
     "server/src/storage/table_control/tests.rs": [
       "ddl_fast_paths_save_object_requests_with_identical_durable_receipts",
@@ -22,13 +22,17 @@
     ],
     "scripts/testing/realenv/test_olap_election.py": [
       "ElectionTests::test_slow_cold_election_reuses_the_adopted_term_for_first_verified_holder",
-      "ElectionTests::test_same_run_vacancy_and_warm_takeover_keep_accepted_and_committed_receipts"
+      "ElectionTests::test_same_run_vacancy_and_warm_takeover_keep_accepted_and_committed_receipts",
+      "ElectionTests::test_reachable_old_run_is_retired_without_becoming_coordinator"
     ],
     "server/src/cluster/membership/tests.rs": [
       "unassigned_election_keeps_term_and_retires_only_the_proved_old_run"
     ],
     "server/src/cluster/store/membership/tests.rs": [
       "gated_registration_and_readiness_lose_to_takeover_drain_or_replacement"
+    ],
+    "server/src/cluster/runtime/unassigned/tests.rs": [
+      "probe_scan_refreshes_lease_before_reaching_a_healthy_trailing_worker"
     ]
   },
   "files": {

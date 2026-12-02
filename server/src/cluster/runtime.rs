@@ -1646,7 +1646,7 @@ async fn api_process(
                     _ = repair_stop.changed() => break,
                     _ = async {
                         if let Ok(loaded) = owner.ensure_catalog_fence(current).await {
-                            owner.probe_unassigned_holders(&loaded).await;
+                            owner.probe_unassigned_holders(loaded).await;
                         }
                     } => {}
                 }
@@ -1654,23 +1654,26 @@ async fn api_process(
         }
     });
     let owner = api.clone();
-    let mut probe_stop = stop.subscribe();
-    let probes = task::spawn(async move {
-        loop {
+    let mut registration_stop = stop.subscribe();
+    let registrations = task::spawn(async move {
+        while !*registration_stop.borrow() {
             if let Ok(loaded) = owner.load().await {
-                let root = loaded.root();
-                for node in root.nodes.iter().filter(|n| {
-                    n.state == NodeState::Starting && n.registration == Registration::Registered
-                }) {
-                    if *probe_stop.borrow() {
-                        break;
-                    }
-                    let _ = owner.probe(&loaded, node.clone()).await;
-                }
+                owner
+                    .probe_starting_workers(loaded, &registration_stop)
+                    .await;
             }
+            // Let an active warm queue copy publish or abort its seal before
+            // stopping, while preventing another probe or retry on shutdown.
+            tokio::select! { _ = registration_stop.changed() => break, _ = time::sleep(Duration::from_millis(250)) => {} }
+        }
+    });
+    let owner = api.clone();
+    let mut observation_stop = stop.subscribe();
+    let observations = task::spawn(async move {
+        loop {
             let _ = owner.observe_losses().await;
             let _ = owner.provider_tick().await;
-            tokio::select! { _ = probe_stop.changed() => break, _ = time::sleep(Duration::from_millis(250)) => {} }
+            tokio::select! { _ = observation_stop.changed() => break, _ = time::sleep(Duration::from_millis(250)) => {} }
         }
     });
     // The first readiness sample exists before the listener accepts a probe.
@@ -1715,7 +1718,8 @@ async fn api_process(
     api.controls.stop_accepting();
     api.submissions.stop_accepting();
     stop.send_replace(true);
-    let (renewed, repaired, probed, sampled) = tokio::join!(renewal, fence_repair, probes, sampler);
+    let (renewed, repaired, registered, observed, sampled) =
+        tokio::join!(renewal, fence_repair, registrations, observations, sampler);
     for lane in maintenance {
         let _ = lane.await;
     }
@@ -1725,7 +1729,8 @@ async fn api_process(
     api.stream_frontend.drain().await;
     renewed.map_err(|_| unavailable())?;
     repaired.map_err(|_| unavailable())?;
-    probed.map_err(|_| unavailable())?;
+    registered.map_err(|_| unavailable())?;
+    observed.map_err(|_| unavailable())?;
     sampled.map_err(|_| unavailable())?;
     if let Some(authorizer) = authorizer {
         authorizer.await.map_err(|_| unavailable())??;
