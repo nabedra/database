@@ -546,3 +546,59 @@ fn accepted_unreadable() -> ProtocolError {
         "OLTP pool quarantine record unreadable",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{Dir, pool_identity, shared};
+    use super::*;
+    use crate::oltp::pool::SharedResourceConfig;
+
+    #[test]
+    fn vs16_quarantine_reader_accepts_the_exact_size_limit_and_rejects_larger_metadata() {
+        let dir = Dir::new();
+        let pool = OltpPool::open_development(
+            &dir.0,
+            pool_identity(),
+            shared(SharedResourceConfig::default()),
+        )
+        .unwrap();
+        let store = pool.kv_store();
+        let mut inventory = b"[]".to_vec();
+        inventory.resize(MAX_ACCEPTED_BYTES + 1, b' ');
+        for size in [2, MAX_ACCEPTED_BYTES, MAX_ACCEPTED_BYTES + 1] {
+            let mut batch = WriteBatch::new();
+            batch.put(VALUE_DAMAGE_KEY, &inventory[..size]);
+            let commit = store.submit(batch, Durability::Sync, Box::new(())).unwrap();
+            wait_commit(commit).unwrap();
+            match read_value_damage(store) {
+                Ok(groups) => {
+                    assert!(size <= MAX_ACCEPTED_BYTES);
+                    assert!(groups.is_empty());
+                }
+                Err(error) => {
+                    assert_eq!(size, MAX_ACCEPTED_BYTES + 1);
+                    assert_eq!(error.message, accepted_unreadable().message);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vs16_quarantine_writer_keeps_the_existing_inventory_when_a_new_set_is_too_large() {
+        let dir = Dir::new();
+        let pool = OltpPool::open_development(
+            &dir.0,
+            pool_identity(),
+            shared(SharedResourceConfig::default()),
+        )
+        .unwrap();
+        let store = pool.kv_store();
+        let id = Uuid::from_u128(10);
+        write_value_damage(store, &BTreeSet::from([id])).unwrap();
+        let too_many = (0..=MAX_ACCEPTED_BYTES / 39)
+            .map(|id| Uuid::from_u128(id as u128 + 1))
+            .collect();
+        assert!(write_value_damage(store, &too_many).is_err());
+        assert_eq!(read_value_damage(store).unwrap(), [id]);
+    }
+}

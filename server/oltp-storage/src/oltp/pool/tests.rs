@@ -612,6 +612,7 @@ async fn o11_o16_group_snapshot_activates_atomically_preserves_other_groups_and_
     a.transaction(meta(1), budget(), |tx| {
         tx.put(b"key", b"first")?;
         tx.put(b"new", b"added")?;
+        tx.put(b"x-catalog-state", b"opaque bytes")?;
         Ok(Transition::Commit(tx.copy_output(b"first-result")?))
     })
     .await
@@ -642,6 +643,7 @@ async fn o11_o16_group_snapshot_activates_atomically_preserves_other_groups_and_
     let current = b.current_snapshot(budget()).await.unwrap().unwrap();
     assert_eq!(current.header.applied.unwrap().index, 2);
     assert_eq!(get(&b, b"new").await, b"added");
+    assert_eq!(get(&b, b"x-catalog-state").await, b"opaque bytes");
     let old_key = [old_prefix.as_slice(), b"key"].concat();
     assert_eq!(old.get(&old_key).unwrap().unwrap().as_ref(), b"old");
     assert_eq!(get(&other, b"key").await, b"old");
@@ -2058,4 +2060,91 @@ async fn o22_c07_dependent_pool_writers_wait_without_compute() {
     drop(result);
     resources.drain().await;
     assert_eq!(resources.scheduler().usage(), baseline);
+}
+
+#[tokio::test]
+async fn vs16_change_visits_and_purges_include_both_endpoints() {
+    let dir = Dir::new();
+    let resources = shared(SharedResourceConfig::default());
+    let pool = OltpPool::open_development(&dir.0, pool_identity(), resources).unwrap();
+    let group = pool.group(group_identity(&pool)).await.unwrap();
+    group
+        .transaction(meta(1), budget(), |tx| {
+            for (index, bytes) in [(4, b"a"), (5, b"b"), (6, b"c")] {
+                #[cfg(feature = "test-hooks")]
+                tx.put_change_for_test(index, bytes)?;
+                #[cfg(not(feature = "test-hooks"))]
+                tx.put_change(index, bytes)?;
+            }
+            Ok(Transition::Commit(tx.copy_output(b"ok")?))
+        })
+        .await
+        .unwrap();
+    group
+        .read(budget(), |view| {
+            let mut visited = Vec::new();
+            view.visit_changes(5, 5, 1, 1, |index, bytes| {
+                visited.push((index, bytes.to_vec()));
+                Ok(())
+            })?;
+            assert_eq!(visited, [(5, b"b".to_vec())]);
+            view.visit_changes(6, 5, 0, 0, |_, _| {
+                panic!("reversed interval has no records")
+            })?;
+            view.copy_output(b"ok")
+        })
+        .await
+        .unwrap();
+
+    let compact = TransactionBudget {
+        batch_bytes: 256,
+        ..budget()
+    };
+    group
+        .log_transaction(compact, |tx| {
+            tx.purge_changes(5, 5)?;
+            Ok(Transition::Commit(tx.copy_output(b"ok")?))
+        })
+        .await
+        .unwrap();
+    group
+        .read(budget(), |view| {
+            let mut visited = Vec::new();
+            view.visit_changes(4, 6, 2, 2, |index, bytes| {
+                visited.push((index, bytes.to_vec()));
+                Ok(())
+            })?;
+            assert_eq!(visited, [(4, b"a".to_vec()), (6, b"c".to_vec())]);
+            view.copy_output(b"ok")
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn vs16_pinned_fixed_reads_have_no_output_allocation() {
+    let dir = Dir::new();
+    let resources = shared(SharedResourceConfig::default());
+    let pool = OltpPool::open_development(&dir.0, pool_identity(), resources).unwrap();
+    let group = pool.group(group_identity(&pool)).await.unwrap();
+    group
+        .transaction(meta(1), budget(), |tx| {
+            tx.put(b"key", b"value")?;
+            Ok(Transition::Commit(tx.copy_output(b"ok")?))
+        })
+        .await
+        .unwrap();
+    let pinned = group.pin_view().unwrap();
+    let len = pinned
+        .read(budget(), |view| {
+            let value = view.pinned(b"key")?.unwrap();
+            assert!(
+                view.copy_output(b"output requires a separate owner")
+                    .is_err()
+            );
+            Ok(value.len())
+        })
+        .await
+        .unwrap();
+    assert_eq!(len, b"value".len());
 }

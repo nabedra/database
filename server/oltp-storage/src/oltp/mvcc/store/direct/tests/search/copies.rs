@@ -15,6 +15,7 @@ use crate::oltp::{
 
 mod offline;
 mod ownership;
+mod usage;
 
 fn row(key: i64, body: &str) -> serde_json::Value {
     serde_json::json!({"id": key, "body": body})
