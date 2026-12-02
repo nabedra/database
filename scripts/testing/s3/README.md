@@ -1,6 +1,6 @@
 # S3 test bucket
 
-The real-S3 checks (`olap-store-contract-s3` and later S3 checks) run against one
+The real-S3 checks (`olap-store-contract-s3` and `olap-sharded-process-s3`) run against one
 dedicated test bucket. Until it exists the evidence records show
 `not-run: s3-unconfigured` with zero executed assertions.
 
@@ -51,7 +51,7 @@ OIDC consumers before changing the repository-wide template.
 | --- | --- |
 | Bucket | Public access blocked. One lifecycle rule expires every object after 1 day and aborts incomplete multipart uploads after 1 day. |
 | OIDC provider | `token.actions.githubusercontent.com`, audience `sts.amazonaws.com`. Skipped when the account already has it. |
-| IAM role | Trusted only for the subjects below. Its inline policy allows get, put, delete and multipart cleanup on `runs/*` in this bucket, plus listing the dedicated test bucket. S3 requires bucket-level list access for reads of missing keys to return 404. Sessions last at most 1 hour. |
+| IAM role | Trusted only for the subjects below. Its inline policy allows get, put, delete and multipart cleanup on `runs/*` in this bucket. DROP can list versions and delete exact versions and delete markers under that prefix. S3 requires bucket-level list access for reads of missing keys to return 404. Sessions last at most 1 hour. |
 | Repository OIDC subject template | Immutable repository subjects with claim keys `repo`, `context`, `event_name`. |
 
 The template retains the immutable owner and repository IDs and adds the event
