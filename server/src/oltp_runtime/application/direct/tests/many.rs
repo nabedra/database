@@ -545,16 +545,105 @@ async fn vs15_vs17_bad_calls_are_refused_before_anything_is_sent() {
     cluster.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn vs17_a_call_at_the_limits_is_sent_in_bounded_chunks() {
+    #[derive(Default)]
+    struct RecordingLeader(Mutex<Vec<Vec<Value>>>);
+
+    impl DirectTransport for RecordingLeader {
+        fn send<'a>(
+            &'a self,
+            _group: &'a GroupIdentity,
+            _voter: Voter,
+            request: &'a DirectRequest,
+            forward: bool,
+        ) -> SendFuture<'a> {
+            Box::pin(async move {
+                assert!(!forward);
+                assert!(request.body.len() <= MAX_DIRECT_BATCH_BODY);
+                let mut envelope: Value = serde_json::from_slice(request.body.as_ref()).unwrap();
+                assert_eq!(envelope["operation"], "table.upsert_many");
+                assert_eq!(envelope["request_id"], json!(request.request_id));
+                assert_eq!(envelope["payload"]["table_id"], json!(request.table_id));
+                let rows = envelope["payload"]["rows"].as_array_mut().unwrap();
+                assert!(!rows.is_empty());
+                let applied = DirectResponse::Done(DirectData::from_json("null").unwrap());
+                let replies = serde_json::to_string(&vec![applied; rows.len()]).unwrap();
+                self.0.lock().unwrap().push(std::mem::take(rows));
+                Ok(DirectResponse::Done(
+                    DirectData::from_json(&replies).unwrap(),
+                ))
+            })
+        }
+    }
+
+    let table = nabedra_rt::ids::uuid_v4();
+    let database = Text::try_from("t6").unwrap();
+    let source = Source::new(
+        vec![TableFill {
+            table_id: table,
+            key_column: "id".into(),
+            key_type: ColumnType::Int64,
+            schema_epoch: 1,
+            shards: vec![ShardRoute {
+                group: GroupIdentity {
+                    cluster_id: nabedra_rt::ids::uuid_v4(),
+                    database: database.clone(),
+                    group_id: nabedra_rt::ids::uuid_v4(),
+                    kind: GroupKind::Data {
+                        table_id: table,
+                        shard_id: nabedra_rt::ids::uuid_v4(),
+                    },
+                    group_format_version: 1,
+                },
+                span: span(None, None),
+                schema_epoch: 1,
+                routing_epoch: 1,
+            }],
+        }],
+        vec![Voter {
+            node_id: 1,
+            worker_id: nabedra_rt::ids::uuid_v4(),
+        }],
+    );
+    // The limit concerns the gateway's requests. The neighboring test
+    // exercises the storage path across a real chunk boundary.
+    let leader = Arc::new(RecordingLeader::default());
+    let gateway = DirectGateway::new(resources(), database, direct_on(), source, leader.clone());
+    let body = serde_json::to_vec(&json!({
+        "request_id": nabedra_rt::ids::uuid_v4(),
+        "operation": "table.upsert_many",
+        "payload": {"table_id": table, "rows": rows(0..10_000, 0)},
+    }))
+    .unwrap();
+    let outcomes = many(&gateway, &body, None).await.unwrap();
+    assert!(
+        applied(&outcomes),
+        "{:?}",
+        outcomes.iter().find(|o| **o != RowOutcome::Applied)
+    );
+    let mut chunks = std::mem::take(&mut *leader.0.lock().unwrap());
+    // Concurrent chunks need not reach the leader in key order.
+    chunks.sort_unstable_by_key(|rows| rows[0]["id"].as_i64().unwrap());
+    assert_eq!(
+        chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+        std::iter::repeat_n(1_024, 9)
+            .chain([784])
+            .collect::<Vec<_>>()
+    );
+    let sent: Vec<Value> = chunks.into_iter().flatten().collect();
+    assert_eq!(Value::Array(sent), rows(0..10_000, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vs17_rows_apply_on_both_sides_of_a_chunk_boundary() {
     let mut cluster = Cluster::batching().await;
     let group = cluster.add_group(span(None, None), 1, &[1]).await;
     let source = Source::new(vec![cluster.fill(&[group])], cluster.voters());
-    let transport = cluster.transport();
     let gateway = cluster
-        .gateway(direct_on(), source, transport)
+        .gateway(direct_on(), source, cluster.transport())
         .with_deadline(Duration::from_secs(30));
-    let body = cluster.upsert_many(nabedra_rt::ids::uuid_v4(), rows(0..10_000, 0));
+    let body = cluster.upsert_many(nabedra_rt::ids::uuid_v4(), rows(0..1_025, 0));
     let outcomes = many(&gateway, &body, None).await.unwrap();
     assert!(
         applied(&outcomes),
@@ -562,9 +651,12 @@ async fn vs17_a_call_at_the_limits_is_sent_in_bounded_chunks() {
         outcomes.iter().find(|o| **o != RowOutcome::Applied)
     );
     let stats = cluster.nodes[0].executor.stats();
-    assert_eq!(stats.requests, 10, "1,024 rows each");
-    for id in [0, 1_023, 1_024, 9_999] {
-        assert!(cluster.latest(group, 0, id).await.1.is_some());
+    assert_eq!(stats.requests, 2, "one full chunk and one more row");
+    for id in [0, 1_023, 1_024] {
+        assert_eq!(
+            cluster.latest(group, 0, id).await.1,
+            Some(json!({"id": id, "value": id})),
+        );
     }
     cluster.shutdown().await;
 }
