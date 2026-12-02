@@ -335,19 +335,19 @@ class LocalCluster:
         report("worker-stopped", worker=index, exit_code=exit_code)
         assert exit_code == 0
 
-    def restart(self):
-        self.stop_worker(0)
+    def restart(self, index=0):
+        self.stop_worker(index)
         if self.count == 1:
             self.api.terminate()
             assert self.api.wait(30) == 0
             self.start_api(cold=True)
         else:
             wait_for(
-                lambda: (node := self.node(0)) and node["state"] in ("lost", "stopped"),
+                lambda: (node := self.node(index)) and node["state"] in ("lost", "stopped"),
                 "the stopped worker did not reach a fenced state",
                 50,
             )
-        self.start_worker(0)
+        self.start_worker(index)
         self.wait_ready()
 
     def wait_ready(self):
@@ -627,15 +627,19 @@ def replacement_count(db, cluster):
             for key in range(2048)]
     assert table.insert_many(rows) == len(rows)
     before, workers = verify_shard_count(db, table, cluster, len(rows), "before-replacement")
-    cluster.restart()
-    after, replacements = verify_shard_count(db, table, cluster, len(rows), "after-replacement")
-    assert before == after, (before, after)
-    assert workers[0]["node_id"] == replacements[0]["node_id"]
-    assert workers[0]["incarnation"] != replacements[0]["incarnation"]
-    assert [worker["incarnation"] for worker in workers[1:]] == [
-        worker["incarnation"] for worker in replacements[1:]
-    ]
-    report("replacement-count", rows=len(rows), shards=len(after), verdict="pass")
+    for role in ("worker", "scheduler"):
+        coordinator = cluster.read_object("cluster/control.json")["scheduler"]["coordinator_node"]
+        index = next(i for i, member in enumerate(workers)
+                     if (member["node_id"] == coordinator) == (role == "scheduler"))
+        cluster.restart(index)
+        after, replacements = verify_shard_count(db, table, cluster, len(rows), "after-" + role)
+        assert before == after, (before, after)
+        for i, (old, new) in enumerate(zip(workers, replacements, strict=True)):
+            assert old["node_id"] == new["node_id"]
+            assert (old["incarnation"] != new["incarnation"]) == (i == index)
+        workers = replacements
+        report("replacement-count", role=role, rows=len(rows), shards=len(after), verdict="pass")
+    table.drop()
 
 
 def sharded_demo(db, cluster):
