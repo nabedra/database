@@ -42,6 +42,11 @@ WORKER_RESOURCES = {
     "task_memory_limit_bytes": 256 << 20, "control_memory_reserve_bytes": 256 << 20,
 }
 COUNTERS_PATH = "/benchmark/counters"
+MAINTENANCE_METHODS = {
+    local_store.MAINTENANCE_PATH: "maintenance",
+    local_store.DELETE_BATCH_PATH: "maintenance_batch",
+    local_store.DELETE_BATCH_CAPABILITY_PATH: "maintenance_capability",
+}
 SAMPLE_SECONDS = .025
 NAMESPACES = {"small": 8, "large": 384}
 SEED_ROWS = 512
@@ -50,12 +55,12 @@ OPS = {"count": 100, "get": 100, "insert": 100, "ddl": 100}
 
 
 class CountingHandler(local_store.Handler):
+    version_deletes = None
+
     def object_method(self):
-        if self.path == "/v1/maintenance":
-            return "maintenance"
         if self.path.startswith("/v1/objects/"):
             return self.command.lower()
-        return None
+        return MAINTENANCE_METHODS.get(self.path)
 
     def parse_request(self):
         parsed = super().parse_request()
@@ -71,11 +76,19 @@ class CountingHandler(local_store.Handler):
             return super().reply(200, body)
         super().do_GET()
 
-    def reply(self, status, body=b"", etag=None, content_type=None):
+    def observe_version_deletes(self, requested, removed):
+        self.version_deletes = requested, removed
+
+    def reply(self, status, body=b"", etag=None, content_type=None, capability=None):
         if hasattr(self, "path") and (method := self.object_method()):
             with self.server.counter_lock:
                 self.server.counters[f"response:{method}:{status}"] += 1
-        super().reply(status, body, etag, content_type)
+                if status == 204 and self.version_deletes is not None:
+                    requested, removed = self.version_deletes
+                    self.version_deletes = None
+                    self.server.counters[f"versions_requested:{method}"] += requested
+                    self.server.counters[f"versions_removed:{method}"] += removed
+        super().reply(status, body, etag, content_type, capability)
 
 
 def serve_store(path):
@@ -388,6 +401,7 @@ def run(args):
                 "workers": 2, "partition_size": PARTITION_SIZE, "worker_resources": WORKER_RESOURCES,
                 "operation_counts": OPS, "rss_sample_seconds": SAMPLE_SECONDS,
                 "store": "conditional HTTP, SQLite rollback journal and synchronous=FULL",
+                "version_delete_counters": hasattr(local_store.Handler, "observe_version_deletes"),
                 "namespaces": {}, "correct": False}
     with args.binary.open("rb") as binary:
         evidence["binary_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -427,6 +441,18 @@ def trial_metrics(records, operation):
             for key in ("p50_ms", "p95_ms", "p99_ms")}
 
 
+def maintenance_stats(traffic):
+    return [
+        traffic.get("response:maintenance:204", 0),
+        traffic.get("response:maintenance_batch:204", 0),
+        traffic.get("versions_requested:maintenance_batch", 0),
+        sum(traffic.get(f"versions_removed:{method}", 0)
+            for method in ("maintenance", "maintenance_batch")),
+        sum(traffic.get(f"versions_requested:{method}", 0) - traffic.get(f"versions_removed:{method}", 0)
+            for method in ("maintenance", "maintenance_batch")),
+    ]
+
+
 def summary(output):
     trials = [json.loads(path.read_text(encoding="utf-8")) for path in (output / "trials").glob("*/trial.json")]
     trials.sort(key=lambda trial: trial["started_monotonic_ns"])
@@ -446,6 +472,8 @@ def summary(output):
     print("| Namespace | Side | Workload | Samples | p50 / p95 / p99 ms | Goodput ops/s | "
           "Object GET / PUT / maintenance | CPU s | Peak RSS MiB | Recovery API peak MiB |")
     print("| --- | --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |")
+    maintenance_rows = []
+    have_delete_counters = all(trial.get("version_delete_counters") for trial in measured)
     for name in NAMESPACES:
         for side in ("base", "head"):
             namespaces = [trial["namespaces"][name] for trial in measured if trial["side"] == side]
@@ -456,8 +484,14 @@ def summary(output):
                 samples = sum(len(item["latencies_ms"][op]) for item in records)
                 quantiles = " / ".join(f"{value:.2f}" for value in trial_metrics(records, op).values())
                 goodput = median(item["goodput_ops_per_s"] for item in records)
-                requests = " / ".join(f"{median(item['object_traffic'].get(f'attempt:{verb}', 0) for item in records):g}"
-                                      for verb in ("get", "put", "maintenance"))
+                traffic = [item["object_traffic"] for item in records]
+                get_requests = median(item.get("attempt:get", 0) for item in traffic)
+                put_requests = median(item.get("attempt:put", 0) for item in traffic)
+                maintenance_requests = median(
+                    sum(item.get(f"attempt:{method}", 0) for method in MAINTENANCE_METHODS.values())
+                    for item in traffic
+                )
+                requests = f"{get_requests:g} / {put_requests:g} / {maintenance_requests:g}"
                 cpu = median(sum(item["resources"]["cpu_seconds"].values()) for item in records)
                 rss = median(item["resources"]["sampled_total_peak_rss_kib"] for item in records) / 1024
                 api = (f"{median(item['coordinator_peak_rss_kib'] for item in records) / 1024:.2f}"
@@ -465,7 +499,18 @@ def summary(output):
                 label = f"{op} (DDL pair)" if stage == "ddl" else op
                 print(f"| {tables} | {side} | {label} | {samples} | {quantiles} | "
                       f"{goodput:.2f} | {requests} | {cpu:.2f} | {rss:.2f} | {api} |")
+                if have_delete_counters and op != "drop":
+                    deletes = " | ".join(f"{median(values):g}" for values in zip(*map(maintenance_stats, traffic)))
+                    maintenance_rows.append(f"| {tables} | {side} | {stage} | {deletes} |")
     print("\nCREATE and DROP have individual latencies and share goodput and resource totals for the alternating DDL phase.")
+    if maintenance_rows:
+        print("\nMaintenance attempts include both delete routes, legacy listings, and capability probes. "
+              "The table below counts successful delete responses and the requested versions they covered. "
+              "Stale or absent versions are counted as no-ops.\n")
+        print("| Namespace | Side | Phase | Single delete OK | Batch delete OK | "
+              "Versions requested in batches | Versions removed | No-op versions |")
+        print("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
+        print("\n".join(maintenance_rows))
     print("\n| Namespace | Side | Initial cold start s | Seed and validation s | Coordinator takeover s |")
     print("| --- | --- | ---: | ---: | ---: |")
     for name in NAMESPACES:

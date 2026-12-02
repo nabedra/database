@@ -22,12 +22,13 @@ TYPESCRIPT = ROOT / "orm/typescript"
 LIVE_NODE = "orm/typescript/tests/live.test.mjs"
 LOCAL_STORE = "scripts/test_local_store.py"
 HTTP_STORE = "server/tests/http_store.rs"
+HTTP_COMPONENT = "server/src/storage/http.rs"
 WIDE = {
     "alter_keeps_an_old_wide_shard_readable_and_rewritable",
     "dr10_top_n_across_shards_above_the_old_table_row_limit",
     "sharded_capacity_exceeds_the_old_table_limits",
 }
-LANES = ("crates", "library", "integration", "wide", "sdk", "live-sdk")
+LANES = ("crates", "library", "integration", "wide", "sdk", "live-sdk", "http-store")
 
 
 def load_tests():
@@ -52,7 +53,9 @@ def lane_for(test):
     file = test["file"]
     if file == LIVE_NODE:
         return "live-sdk"
-    if file == LOCAL_STORE or file.startswith(("orm/python/tests/", "orm/typescript/tests/")):
+    if file in {HTTP_COMPONENT, HTTP_STORE, LOCAL_STORE}:
+        return "http-store"
+    if file.startswith(("orm/python/tests/", "orm/typescript/tests/")):
         return "sdk"
     if file.startswith(("server/protocol/", "server/resources/")):
         return "crates"
@@ -153,7 +156,7 @@ def strict_node_run(name, command, cwd, **options):
     return result
 
 
-def repeat_sdk(tests):
+def repeat_scripts(tests):
     failed = 0
     for test in tests:
         count = 5 if real_case(test) else 50
@@ -210,9 +213,9 @@ def main():
         return 0
     if args.lane in {"sdk", "live-sdk"}:
         prepare_sdk(args.lane == "live-sdk")
-        failed = repeat_sdk(selected)
-    else:
-        failed = repeat_rust(selected)
+    rust = [test for test in selected if language(test) == "rust"]
+    scripts = [test for test in selected if language(test) != "rust"]
+    failed = repeat_rust(rust) + repeat_scripts(scripts)
     print(f"{len(selected) - failed}/{len(selected)} tests passed the repetition gate.", flush=True)
     return int(bool(failed))
 

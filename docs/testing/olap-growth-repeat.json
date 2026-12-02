@@ -2,12 +2,23 @@
   "schema": "nabedra.olap-growth-repeat/1",
   "base": "1489baea10e618b6f4c543e07088ca0d00f643b5",
   "selection": "fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6",
-  "count": 118,
+  "count": 123,
   "follow_up": {
     "server/src/storage/table_control/tests.rs": [
       "ddl_fast_paths_save_object_requests_with_identical_durable_receipts",
       "fresh_create_uses_the_persisted_intent_and_replays_an_uncertain_promotion",
       "namespace_stage_witnesses_save_attempted_puts_without_reusing_a_sealed_generation"
+    ],
+    "scripts/test_local_store.py": [
+      "MaintenanceTests::test_exact_version_batch_is_scoped_atomic_and_replayable"
+    ],
+    "server/src/storage/http.rs": [
+      "batch_probes_once_then_sends_one_authenticated_delete_post",
+      "batch_legacy_probe_precedes_any_mutation_with_a_maximal_input",
+      "maintenance_uses_scoped_pagination_and_exact_version_deletes"
+    ],
+    "server/tests/http_store.rs": [
+      "local_store_batch_deletes_only_exact_versions"
     ]
   },
   "files": {

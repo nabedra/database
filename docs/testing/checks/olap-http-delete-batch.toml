@@ -1,0 +1,12 @@
+id = "olap-http-delete-batch"
+module = "olap"
+kinds = ["U", "R"]
+guarantees = []
+scenarios = []
+tiers = ["T1"]
+# Exercise the Rust HTTP adapter and the local TCP and SQLite store fixture.
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "http-store"]
+cwd = "."
+timeout_s = 1800
+needs = []
+result_parser = "exit-code"

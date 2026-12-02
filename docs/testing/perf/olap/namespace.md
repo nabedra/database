@@ -48,6 +48,12 @@ three server processes. Summed RSS can count shared pages multiple times.
 Process CPU seconds and store request counts include background activity
 during the measured phase. Store counters retain attempts and response
 statuses by method, including missing-object reads and failed conditions.
+Maintenance attempts include `/v1/maintenance`,
+`/v1/maintenance/delete_versions`, and the batch capability probe. The
+cleanup table reports successful single-delete and batch requests separately
+from the number of version entries in successful batches. Committed removals
+count the versions removed from the object store. A request for a stale or
+absent version succeeds as a no-op and increments only the requested count.
 
 The A/B summary shows the median paired head/base cost ratio and its 95%
 bootstrap interval. The workload table reports median within-trial p50, p95

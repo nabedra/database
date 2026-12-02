@@ -30,6 +30,13 @@ impl Service {
         Self::launch(directory, false)
     }
     fn launch(directory: std::path::PathBuf, tls: bool) -> Self {
+        Self::launch_with_namespace(directory, tls, None)
+    }
+    fn launch_with_namespace(
+        directory: std::path::PathBuf,
+        tls: bool,
+        namespace: Option<&str>,
+    ) -> Self {
         use std::io::BufRead;
         std::fs::create_dir_all(&directory).unwrap();
         let mut command = std::process::Command::new("python3.11");
@@ -42,6 +49,9 @@ impl Service {
             command
                 .args(["../scripts/local_store.py", "--port", "0", "--database"])
                 .arg(directory.join("store.sqlite"));
+        }
+        if let Some(namespace) = namespace {
+            command.args(["--namespace", namespace]);
         }
         let mut child = command
             .env("NABEDRA_STORE_TOKEN", "disposable-test-token")
@@ -86,6 +96,73 @@ impl Drop for Service {
     fn drop(&mut self) {
         self.stop();
         let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[tokio::test]
+async fn local_store_batch_deletes_only_exact_versions() {
+    let directory =
+        std::env::temp_dir().join(format!("nabedra-http-batch-{}", uuid::Uuid::new_v4()));
+    let service = Service::launch_with_namespace(directory, false, Some("test/nested"));
+    let storage = service.storage();
+    let backend = storage.backend();
+    let table = uuid::Uuid::from_u128(1);
+    let commit = uuid::Uuid::from_u128(2);
+    let keys: Vec<_> = (0..16)
+        .map(|ordinal| ObjectKey::partition(table, commit, ordinal))
+        .collect();
+    for key in &keys {
+        storage
+            .put(key, vec![1], WriteCondition::Create)
+            .await
+            .unwrap();
+    }
+
+    let prefix = format!("test/nested/tables/{table}/");
+    let page = backend.list_versions(&prefix, None, 16).await.unwrap();
+    assert_eq!(page.versions.len(), 16);
+    assert!(page.next.is_none());
+    let last = keys.last().unwrap();
+    let stale = page
+        .versions
+        .iter()
+        .find(|version| version.key == format!("test/nested/{}", last.as_str()))
+        .unwrap();
+    backend
+        .delete_version(&stale.key, &stale.version_id)
+        .await
+        .unwrap();
+    storage
+        .put(last, vec![2], WriteCondition::Create)
+        .await
+        .unwrap();
+
+    let mut invalid = page.versions.clone();
+    invalid.push(ObjectVersion {
+        key: format!("foreign/{}", last.as_str()),
+        version_id: stale.version_id.clone(),
+    });
+    assert_eq!(
+        backend.delete_versions(&invalid).await,
+        Err(StorageError::InvalidPath)
+    );
+    assert_eq!(
+        backend
+            .list_versions(&prefix, None, 16)
+            .await
+            .unwrap()
+            .versions
+            .len(),
+        16
+    );
+
+    for _ in 0..2 {
+        backend.delete_versions(&page.versions).await.unwrap();
+        let survivors = backend.list_versions(&prefix, None, 16).await.unwrap();
+        assert_eq!(survivors.versions.len(), 1);
+        assert_eq!(survivors.versions[0].key, stale.key);
+        assert_ne!(survivors.versions[0].version_id, stale.version_id);
+        assert_eq!(storage.read(last, 1).await.unwrap().bytes, vec![2]);
     }
 }
 
