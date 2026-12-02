@@ -501,6 +501,47 @@ fn images_group(images: &[CommittedImage]) -> GroupIdentity {
     }
 }
 
+#[tokio::test]
+async fn vs16_history_image_frames_own_keys_and_vector_metadata() {
+    let mut s = S::new().await;
+    let write = s.write(1, None, Some(row(1, "a")), vec![s.set(PLAIN, s.dense(1))]);
+    assert_eq!(s.direct(10, write).await, applied(10));
+    let image = images(&s, 10)
+        .await
+        .into_iter()
+        .find(|image| image.key == s.f.key(1))
+        .unwrap();
+    assert!(image.search.is_some());
+    let owner_bytes = |frame| {
+        OwnedCommand::new_owned(frame, s.f.shared(), ByteClass::Data)
+            .unwrap()
+            .decode_owner()
+            .unwrap()
+            .bytes()
+    };
+    for wrap in [
+        HistoryFrame::Image as fn(CommittedImage) -> HistoryFrame,
+        HistoryFrame::SplitImage,
+    ] {
+        let plain_image = CommittedImage {
+            search: None,
+            ..image.clone()
+        };
+        let plain = owner_bytes(wrap(plain_image));
+        let with_search = owner_bytes(wrap(image.clone()));
+        let mut wide = image.clone();
+        let key = "a".repeat(256);
+        let key_bytes = key.capacity();
+        wide.key = MvccKey::Row {
+            table_id: s.f.table,
+            primary_key: Key::Utf8(key),
+        };
+        let with_wide_key = owner_bytes(wrap(wide));
+        assert!(with_search >= plain + std::mem::size_of::<row::VectorImage>());
+        assert!(with_wide_key >= with_search + key_bytes);
+    }
+}
+
 /// The archive frames keep vectors charged and byte for byte.
 #[tokio::test]
 async fn vs16_an_archive_frame_round_trips_an_image_with_its_vectors() {

@@ -49,6 +49,33 @@ fn serving_of(epoch: u64) -> Vec<ColumnId> {
         .collect()
 }
 
+#[tokio::test]
+async fn vs14_search_fence_owns_its_schema_allocations() {
+    let s = S::plain(Some(&FaultFs::new())).await;
+    let owner_bytes = |command| {
+        OwnedCommand::new_owned(command, s.f.shared(), ByteClass::Progress)
+            .unwrap()
+            .decode_owner()
+            .unwrap()
+            .bytes()
+    };
+    let empty = owner_bytes(s.fence_command(1, Vec::new()));
+    let columns = columns();
+    let retained = std::mem::size_of_val(columns.as_slice());
+    let populated = owner_bytes(fence(
+        &s,
+        0,
+        1,
+        columns,
+        vec![PLAIN],
+        vec![text(6, "body", true)],
+    ));
+    assert!(
+        populated >= empty + retained,
+        "fence owner must cover its schema"
+    );
+}
+
 /// DB-9 data: a fence installs the published vector columns and the
 /// full-text columns with their published flag, and the probe reads them
 /// back in log order without writing anything.

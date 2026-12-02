@@ -7,9 +7,10 @@ use crate::oltp::mvcc::{
     index::{IndexDefinition, IndexPage, IndexPhase, IndexRecord, IndexRoot},
     planner::{NativePlanner, ParticipantResolver, PlannedOperation, ResolveFuture},
     store::{
-        ParticipantFuture, ParticipantHandle,
+        LatestRead, ParticipantFuture, ParticipantHandle,
         consensus::{Applied, Consensus, ReadBarrier},
         row,
+        scan::{ScanDomain, ScanPage, ScanRecord, ScanRequest},
     },
 };
 use crate::protocol::{
@@ -78,6 +79,146 @@ async fn vs17_search_row_reads_validate_config_at_the_metadata_limit() {
         .await;
         let row = s.f.machine().read_search_row(ts(10), s.f.key(1), 0).await;
         assert_eq!(row.is_ok(), len == METADATA_BYTES);
+    }
+}
+
+#[test]
+fn vs18_scan_page_requires_charged_row_and_vector_values() {
+    let shared = shared();
+    let owner = Arc::new(shared.reserve_scratch(ByteClass::Data, 8 << 10).unwrap());
+    for (row_charged, vector_charged) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let value: CanonicalJson = serde_json::from_str(r#"{"id":1}"#).unwrap();
+        let vector: VectorValue =
+            serde_json::from_str(r#"{"kind":"dense","data":"AAAAAAAAAAA="}"#).unwrap();
+        if row_charged {
+            value.attach_charge(owner.clone()).unwrap();
+        }
+        if vector_charged {
+            vector.attach_charge(owner.clone()).unwrap();
+        }
+        // Use the capacity of a full scan page so the envelope has room to
+        // attach a raw field if the already-charged check is bypassed.
+        let mut records = Vec::with_capacity(128);
+        records.push(ScanRecord {
+            key: MvccKey::Row {
+                table_id: Uuid::from_u128(1),
+                primary_key: Key::Int64(1),
+            },
+            version: Some(ts(10)),
+            value: Some(value),
+            vectors: vec![row::VectorImage {
+                column: PLAIN,
+                value: vector,
+            }],
+        });
+        let page = ScanPage::Records {
+            records: Page::new(records).unwrap(),
+            exhausted: true,
+        };
+        let result = OwnedCommand::new_owned(page, &shared, ByteClass::Data);
+        assert_eq!(
+            result.is_ok(),
+            row_charged && vector_charged,
+            "row charged: {row_charged}, vector charged: {vector_charged}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vs18_scan_page_counts_retained_vectors_against_its_byte_limit() {
+    let mut s = S::new().await;
+    let entries = 1024u32;
+    let bytes: Vec<_> = (0..entries)
+        .flat_map(u32::to_le_bytes)
+        .chain((0..entries).flat_map(|_| 1.0f32.to_le_bytes()))
+        .collect();
+    let write = s.write(
+        1,
+        None,
+        Some(json!({"id": 1})),
+        vec![s.set(SPARSE, s.value(VectorKind::Sparse, &bytes))],
+    );
+    assert_eq!(s.direct(10, write).await, applied(10));
+    let request = |max_bytes| ScanRequest {
+        domain: ScanDomain::Rows {
+            table_id: s.f.table,
+        },
+        read_ts: ts(10),
+        after: None,
+        after_owner: None,
+        lower: None,
+        upper: None,
+        max_items: 1,
+        max_bytes,
+    };
+    let machine = s.f.machine();
+    // The row fits in 6 KiB without its vector, which alone uses 8 KiB.
+    let error = machine.scan_page(request(6 << 10)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
+
+    let page = machine.scan_page(request(32 << 10)).await.unwrap();
+    let ScanPage::Records { records, .. } = page.payload().unwrap() else {
+        panic!("expected a scan page");
+    };
+    assert_eq!(records.len(), 1);
+    let vectors = &records.iter().next().unwrap().vectors;
+    assert_eq!(vectors.len(), 1);
+    assert_eq!(vectors[0].column, SPARSE);
+    assert_eq!(vectors[0].value.to_bytes().unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn vs18_direct_snapshot_only_returns_requested_vectors_on_a_dedup_miss() {
+    let mut s = S::new().await;
+    let write = s.write(
+        1,
+        None,
+        Some(json!({"id": 1})),
+        vec![s.set(PLAIN, s.dense(1))],
+    );
+    let commit = s.commit(10, vec![write]);
+    assert_eq!(s.f.direct(&commit).await, applied(10));
+    let handle = ParticipantHandle::new(s.f.machine().clone(), Arc::new(ReadOnly));
+    let barrier = s.f.replica.index - 1;
+    let miss = Uuid::from_u128(1);
+
+    for (request_id, include_vectors) in [
+        (miss, true),
+        (miss, false),
+        (commit.request_id, true),
+        (commit.request_id, false),
+    ] {
+        let snapshot = handle
+            .direct_snapshot(
+                barrier,
+                s.f.table,
+                Key::Int64(1),
+                request_id,
+                include_vectors,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let hit = request_id == commit.request_id;
+        assert_eq!(snapshot.dedup.unwrap().is_some(), hit);
+        let LatestRead::Value { version, value } = snapshot.latest.unwrap() else {
+            panic!("expected latest row");
+        };
+        assert_eq!(version, Some(ts(10)));
+        assert_eq!(value.is_none(), hit);
+
+        if include_vectors && !hit {
+            assert_eq!(snapshot.vectors.len(), 1);
+            assert_eq!(snapshot.vectors[0].column, PLAIN);
+            assert_eq!(snapshot.vectors[0].value.to_bytes().unwrap(), [1; 8]);
+        } else {
+            assert!(
+                snapshot.vectors.is_empty(),
+                "unexpected vectors, requested: {include_vectors}, dedup hit: {hit}"
+            );
+        }
     }
 }
 
