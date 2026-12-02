@@ -765,14 +765,23 @@ async fn close<D: Driver>(
             sync(driver, authority, previous).await?;
         }
     } else {
-        release_stream_pin(driver, authority, &previous, Some(&previous.entry.key)).await?;
         let mut closed = previous.entry.clone();
         closed.version = Version::advance(Some(closed.version), authority.term)?;
         closed.closed_at = Some(now.min(closed.active_until()));
         closed.compact(now);
-        driver
+        let sealed =
+            release_stream_pin(driver, authority, &previous, Some(&previous.entry.key)).await?;
+        if let Err(error) = driver
             .commit(authority, closed, Some(previous.entry.version), None)
-            .await?;
+            .await
+        {
+            // The durable seal can already have made this stream unreadable.
+            return Err(if sealed {
+                close_outcome_unknown().into()
+            } else {
+                error
+            });
+        }
     }
     Ok(Reply::Closed)
 }
@@ -885,8 +894,16 @@ async fn release_stream_pin<D: Driver>(
         .storage()
         .seal_stream_pin(pin.snapshot().descriptor.id, pin.pin_id(), authority.term)
         .await
-        .map_err(|_| wire::unavailable())?;
+        .map_err(|_| close_outcome_unknown())?;
     Ok(true)
+}
+
+fn close_outcome_unknown() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::StorageUnavailable,
+        "stream close outcome is unknown; retry closing the same handle",
+        crate::protocol::Outcome::Unknown,
+    )
 }
 
 struct StreamPinRead<B: ObjectStore + 'static> {

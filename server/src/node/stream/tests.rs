@@ -21,6 +21,7 @@ struct Store {
     next_partition: std::sync::Mutex<Option<Arc<ReadGate>>>,
     partition_denied: AtomicBool,
     partition_unavailable: AtomicBool,
+    lose_close_ack: AtomicBool,
 }
 impl ObjectStore for Store {
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
@@ -449,8 +450,60 @@ impl Driver for GrantDriver {
         previous: Option<Version>,
         dependency: Option<Dependency>,
     ) -> Result<Arc<Stored>, Error> {
-        self.0.commit(authority, entry, previous, dependency).await
+        let closing = entry.closed_at.is_some();
+        let stored = self
+            .0
+            .commit(authority, entry, previous, dependency)
+            .await?;
+        if closing
+            && self
+                .0
+                .engine
+                .storage()
+                .backend()
+                .lose_close_ack
+                .swap(false, Ordering::AcqRel)
+        {
+            return Err(wire::unavailable().into());
+        }
+        Ok(stored)
     }
+}
+
+#[tokio::test]
+async fn st04_retry_close_after_lost_replica_ack() {
+    let (engine, threads, run, table) = seeded().await;
+    let local = Local::new();
+    local.registry.set_run(run, false).unwrap();
+    let driver = GrantDriver(LocalDriver {
+        registry: local.registry.clone(),
+        changes: local.changes.clone(),
+        engine: engine.clone(),
+        run,
+    });
+    let context = managed("stream-worker-test", "synthetic-secret");
+    let ask = |request| call(driver.clone(), request, Some(context.clone()));
+    let Reply::Opened(opened) = ask(Request::Open(open(run, table, 0))).await.unwrap() else {
+        panic!("stream did not open")
+    };
+    let close = || Request::Close {
+        run_id: run,
+        stream_id: opened.stream_id,
+    };
+    engine
+        .storage()
+        .backend()
+        .lose_close_ack
+        .store(true, Ordering::Release);
+    assert!(
+        matches!(ask(close()).await, Err(Error::Protocol(error)) if error.outcome == crate::protocol::Outcome::Unknown)
+    );
+    assert_eq!(
+        ask(request(&opened, 0)).await.unwrap_err(),
+        Error::expired()
+    );
+    assert!(matches!(ask(close()).await.unwrap(), Reply::Closed));
+    threads.shutdown().await.unwrap();
 }
 
 #[tokio::test]
