@@ -28,15 +28,12 @@ MUTANTS = (
     (
         "publish-unstaged-namespace-page",
         TABLE_CONTROL + "/namespace_index.rs",
-        """            MAX_PAGE_BYTES,
-        )
-        .await?;
-        Ok(NamePageRef {""",
-        """            MAX_PAGE_BYTES,
-        )
-        .await
-        .ok();
-        Ok(NamePageRef {""",
+        """        if !present {
+            self.write_immutable(&key, bytes, MAX_PAGE_BYTES).await?;
+        }""",
+        """        if !present {
+            let _ = self.write_immutable(&key, bytes, MAX_PAGE_BYTES).await;
+        }""",
         "unstaged namespace page was published",
     ),
     (
