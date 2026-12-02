@@ -13,7 +13,7 @@ exec python3.11 scripts/testing/olap_namespace_ab.py trial --binary "$1" --work 
     "olap-namespace-benchmark", "{bin}", "{work}", "{side}",
 ]
 warmup = 1
-rounds = 6
+rounds = 24
 threshold_pct = 5
 timeout_s = 480
 

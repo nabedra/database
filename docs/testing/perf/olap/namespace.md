@@ -26,11 +26,13 @@ size of 64. Each worker advertises two threads, 3 GiB of memory with a
 children share the first four available logical CPUs and the runner's
 inherited memory limit. They use the same local disk and socket path.
 
-The runner alternates side order across one discarded warmup pair and six
-measured pairs. Each measured phase has eight untimed warmup operations,
-counting one CREATE and DROP as a pair. Initial boot, seeding and oracle
-checks have their own timing boundaries. Steady request latency covers one
-HTTP request through response decoding. Goodput is the number of verified
+The runner alternates side order across one discarded warmup pair and 24
+measured pairs. The earlier comparison used six measured pairs. The longer
+run improves the precision of the paired intervals. Each measured phase
+has eight untimed warmup operations, counting one CREATE and DROP as a pair.
+Initial boot, seeding and oracle checks have their own timing boundaries.
+Steady request latency covers one HTTP request through response decoding.
+Goodput is the number of verified
 completions divided by elapsed phase time. The driver aborts on a client
 error, timeout or wrong reply and archives the partial trial and logs. A
 successful trial has zero such errors.
@@ -49,10 +51,10 @@ statuses by method, including missing-object reads and failed conditions.
 
 The A/B summary shows the median paired head/base cost ratio and its 95%
 bootstrap interval. The workload table reports median within-trial p50, p95
-and p99, the sample counts, goodput and resource totals. Recovery has only
-one observation per trial per size. Its descriptive p95 and p99 both equal
-the observed maximum. The closed-loop results describe the common request
-path at one client and do not estimate offered-load capacity or S3 latency.
+and p99, the sample counts, goodput and resource totals. Recovery has one
+observation per trial per size. Its p95 and p99 summarize the observed tail
+across trials. The closed-loop results describe the common request path
+for one client using the loopback object store.
 
 ## Run on Actions
 
@@ -79,3 +81,5 @@ python3.11 scripts/testing/ab.py docs/testing/perf/olap/namespace.toml \
   /path/to/base/nabedra-db /path/to/head/nabedra-db --output /path/to/evidence
 python3.11 scripts/testing/olap_namespace_ab.py summary /path/to/evidence
 ```
+
+For a shorter local run, pass `--rounds 6` to `ab.py`.

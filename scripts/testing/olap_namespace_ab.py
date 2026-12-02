@@ -441,7 +441,7 @@ def summary(output):
     assert len(measured) == result["spec"]["rounds"] * 2 and passed == len(trials)
     assert all(trial["host"] == measured[0]["host"] for trial in measured)
     print(f"Median of measured trials unless noted. Each side ran {result['spec']['rounds']} trials.")
-    print("Recovery latency percentiles use one observation per trial. Its p95 and p99 are the observed maximum.")
+    print("Recovery latency uses one observation per trial. Its tail percentiles use nearest ranks across trials.")
     print("RSS is the sampled total for driver, coordinator, workers and store. Recovery also has coordinator VmHWM.\n")
     print("| Namespace | Side | Workload | Samples | p50 / p95 / p99 ms | Goodput ops/s | "
           "Object GET / PUT / maintenance | CPU s | Peak RSS MiB | Recovery API peak MiB |")
