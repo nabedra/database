@@ -25,6 +25,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
@@ -69,6 +70,110 @@ pub(in crate::node) enum JoinReset {
 /// Largest encoded record bytes in one queue snapshot page, except that a
 /// page always carries at least one record.
 const SNAPSHOT_PAGE_BYTES: usize = 1 << 20;
+const BOOTSTRAP_IDLE: Duration = Duration::from_secs(10);
+const BOOTSTRAP_MAX: Duration = Duration::from_secs(40);
+
+struct BootstrapProgress {
+    end: tokio::time::Instant,
+    idle: tokio::time::Instant,
+}
+
+impl BootstrapProgress {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            end: now + BOOTSTRAP_MAX,
+            idle: now + BOOTSTRAP_IDLE,
+        }
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        self.end.min(self.idle)
+    }
+
+    fn advance(&mut self, now: tokio::time::Instant) {
+        self.idle = now + BOOTSTRAP_IDLE;
+    }
+
+    async fn wait<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
+        nabedra_rt::time::timeout_at(self.deadline(), future)
+            .await
+            .map_err(|_| bootstrap_timeout())?
+    }
+}
+
+fn bootstrap_timeout() -> crate::protocol::ProtocolError {
+    crate::protocol::ProtocolError::new(
+        crate::protocol::ErrorCode::StorageUnavailable,
+        "worker queue copy timed out before readiness",
+        crate::protocol::Outcome::NotApplied,
+    )
+}
+
+fn bootstrap_retryable(error: &crate::protocol::ProtocolError) -> bool {
+    use crate::protocol::ErrorCode;
+    matches!(
+        error.code,
+        ErrorCode::StorageUnavailable | ErrorCode::Overloaded
+    )
+}
+
+/// A provisional copy owns only one queue, charged against the same limits as
+/// the live queue. Publish it only after the final queue and stream pages.
+#[derive(Default)]
+struct BootstrapSnapshot {
+    queue: Option<RequestQueue>,
+    after: Option<u64>,
+}
+
+impl BootstrapSnapshot {
+    fn install_page(
+        &mut self,
+        progress: &mut BootstrapProgress,
+        snapshot: QueueSnapshot,
+        done: bool,
+        run: Uuid,
+        limits: QueueLimits,
+    ) -> Result<()> {
+        if snapshot.run_id != run
+            || self.queue.as_ref().is_some_and(|queue| {
+                queue.scheduler_term() != snapshot.scheduler_term
+                    || queue.membership_revision() != snapshot.membership_revision
+                    || queue.members() != &snapshot.members
+            })
+        {
+            return Err(unavailable());
+        }
+        if snapshot.records.is_empty() && !done {
+            return Err(invalid());
+        }
+        if self.queue.is_none() {
+            self.queue = Some(
+                RequestQueue::new_olap(
+                    snapshot.run_id,
+                    snapshot.scheduler_term,
+                    snapshot.membership_revision,
+                    limits,
+                    snapshot.members,
+                )
+                .map_err(|error| error.protocol())?,
+            );
+        }
+        let queue = self.queue.as_mut().expect("copy initialized");
+        let previous = self.after;
+        for record in snapshot.records {
+            if self.after.is_some_and(|after| record.sequence <= after) {
+                return Err(invalid());
+            }
+            let sequence = record.sequence;
+            queue.install(record).map_err(|error| error.protocol())?;
+            self.after = Some(sequence);
+        }
+        if self.after != previous {
+            progress.advance(nabedra_rt::time::now());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -106,6 +211,30 @@ pub(crate) enum Command {
     },
 }
 impl Command {
+    fn decode(bytes: &[u8], expected: &str) -> Result<Self> {
+        if expected != "install" {
+            return serde_json::from_slice(bytes).map_err(|_| invalid());
+        }
+        // A tagged enum buffers every byte of a Vec<u8> as a separate Serde
+        // value. Decode installs straight into the record within its staging budget.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Tag {
+            Install,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireInstall {
+            #[serde(rename = "command")]
+            _command: Tag,
+            record: RequestRecord,
+        }
+        let wire: WireInstall = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        Ok(Self::Install {
+            record: wire.record,
+        })
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Submit { .. } => "submit",
@@ -254,6 +383,46 @@ pub(crate) enum Reply {
 }
 impl Reply {
     pub(crate) fn decode(bytes: &[u8], lookup: bool) -> Result<Self> {
+        // These are the large bootstrap replies. Keep the existing wire
+        // fields and decode byte arrays directly, without Serde's enum buffer.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum RecordTag {
+            Record,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireRecord {
+            #[serde(rename = "kind")]
+            _kind: RecordTag,
+            record: RequestRecord,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum SnapshotTag {
+            Snapshot,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireSnapshot {
+            #[serde(rename = "kind")]
+            _kind: SnapshotTag,
+            snapshot: QueueSnapshot,
+            done: bool,
+        }
+        if bytes.starts_with(br#"{"kind":"record","#) {
+            let wire: WireRecord = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+            return Ok(Self::Record {
+                record: wire.record,
+            });
+        }
+        if bytes.starts_with(br#"{"kind":"snapshot","#) {
+            let wire: WireSnapshot = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+            return Ok(Self::Snapshot {
+                snapshot: wire.snapshot,
+                done: wire.done,
+            });
+        }
         if !lookup {
             return serde_json::from_slice(bytes).map_err(|_| invalid());
         }
@@ -1320,97 +1489,96 @@ impl Worker {
             .map_err(|_| unavailable())
     }
     pub(super) async fn initialize_queue(&self) -> Result<()> {
-        if self.try_initialize_queue().await? {
-            return Ok(());
-        }
-        // A ready peer can be busy or rebase its queue during the provisional
-        // copy. Let those attempts settle before reloading the control root.
-        nabedra_rt::time::timeout(Duration::from_secs(10), async {
-            loop {
-                nabedra_rt::time::sleep(Duration::from_millis(250)).await;
-                if self.try_initialize_queue().await? {
-                    return Ok(());
-                }
+        let mut progress = BootstrapProgress::new(nabedra_rt::time::now());
+        while nabedra_rt::time::now() < progress.deadline() {
+            if self.try_initialize_queue(&mut progress).await? {
+                return Ok(());
             }
-        })
-        .await
-        .map_err(|_| {
-            crate::protocol::ProtocolError::new(
-                crate::protocol::ErrorCode::StorageUnavailable,
-                "worker queue copy timed out before readiness",
-                crate::protocol::Outcome::NotApplied,
+            // A ready peer can rebase during the provisional copy. Reload
+            // authority before starting a new copy, within the same watchdog.
+            nabedra_rt::time::sleep_until(
+                (nabedra_rt::time::now() + Duration::from_millis(250)).min(progress.deadline()),
             )
-        })?
+            .await;
+        }
+        Err(bootstrap_timeout())
     }
 
-    async fn try_initialize_queue(&self) -> Result<bool> {
-        let root = self.root().await?;
+    async fn try_initialize_queue(&self, progress: &mut BootstrapProgress) -> Result<bool> {
+        let root = progress.wait(self.root()).await?;
         let local = self.signer.sender().node_id().ok_or_else(invalid)?;
-        let loaded = self
-            .storage
-            .load_table_namespace()
-            .await
-            .map_err(|_| unavailable())?;
+        let loaded = progress
+            .wait(async {
+                self.storage
+                    .load_table_namespace()
+                    .await
+                    .map_err(|_| unavailable())
+            })
+            .await?;
         let fence = loaded.fence();
-        if loaded.is_frozen() || loaded.owner_cluster() != Some(root.cluster_id) {
+        if loaded.owner_cluster() != Some(root.cluster_id) {
             return Err(unavailable());
         }
-        if fence.scheduler_term != root.scheduler.scheduler_term {
-            return Err(unavailable());
+        if loaded.is_frozen() || fence.scheduler_term != root.scheduler.scheduler_term {
+            return Ok(false);
         }
         let ready = members(&root);
         let mut restored = None;
-        for node in root
+        'peer: for node in root
             .nodes
             .iter()
             .filter(|n| ready.contains(&n.node_id) && n.node_id != local)
         {
-            let mut after = None;
-            let mut copied: Option<QueueSnapshot> = None;
+            let mut copy = BootstrapSnapshot::default();
             loop {
-                match self
-                    .queue_exchange(&root, node, &Command::Snapshot { after })
-                    .await
-                {
-                    Ok(Reply::Snapshot { snapshot, done }) => {
-                        if let Some(existing) = copied.as_mut() {
-                            if existing.run_id != snapshot.run_id
-                                || existing.scheduler_term != snapshot.scheduler_term
-                                || existing.membership_revision != snapshot.membership_revision
-                            {
-                                copied = None;
-                                break;
-                            }
-                            existing.records.extend(snapshot.records);
-                        } else {
-                            copied = Some(snapshot);
-                        }
-                        if done {
-                            break;
-                        }
-                        after = copied
-                            .as_ref()
-                            .and_then(|s| s.records.last().map(|r| r.sequence));
+                let after = copy.after;
+                let command = Command::Snapshot { after };
+                let fetch = || async {
+                    match self.queue_exchange(&root, node, &command).await? {
+                        Reply::Snapshot { snapshot, done } => Ok((snapshot, done)),
+                        Reply::Error { error } => Err(error),
+                        _ => Err(invalid()),
                     }
-                    _ => {
-                        copied = None;
-                        break;
+                };
+                let mut page = progress.wait(fetch()).await;
+                if after.is_some() && page.as_ref().is_err_and(bootstrap_retryable) {
+                    page = progress.wait(fetch()).await;
+                }
+                let (snapshot, done) = match page {
+                    Ok(page) => page,
+                    Err(error) => {
+                        tracing::debug!(peer = %node.node_id, after, code = ?error.code, "queue bootstrap page unavailable");
+                        continue 'peer;
                     }
+                };
+                let installed =
+                    copy.install_page(progress, snapshot, done, fence.run_id, limits(self));
+                if installed.as_ref().is_err_and(bootstrap_retryable) {
+                    continue 'peer;
+                }
+                installed?;
+                if done {
+                    break;
                 }
             }
-            if copied.is_some() {
-                match self.load_stream_replicas(&root, node, fence.run_id).await {
-                    Ok(()) => {
-                        restored = copied;
-                        break;
-                    }
-                    Err(_) => {}
+            let load = || self.load_stream_replicas(&root, node, fence.run_id);
+            let mut streams = progress.wait(load()).await;
+            if streams.as_ref().is_err_and(bootstrap_retryable) {
+                streams = progress.wait(load()).await;
+            }
+            match streams {
+                Ok(()) => {
+                    restored = copy.queue;
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(peer = %node.node_id, code = ?error.code, "queue bootstrap stream copy unavailable");
                 }
             }
         }
         // A committed new run has no worker copies until its first enrollment.
         // Existing ready peers must supply a complete copy before this node initializes.
-        if restored.is_none() && !self.initialization_authorized(fence).await? {
+        if restored.is_none() && !progress.wait(self.initialization_authorized(fence)).await? {
             return Ok(false);
         }
         self.queue
@@ -1418,20 +1586,8 @@ impl Worker {
             .set_run(fence.run_id, restored.is_none())?;
         let mut initial = ready.clone();
         initial.insert(local);
-        let mut q = if let Some(snapshot) = restored {
-            if snapshot.run_id != fence.run_id {
-                return Err(unavailable());
-            }
-            let mut q = RequestQueue::new_olap(
-                snapshot.run_id,
-                snapshot.scheduler_term,
-                snapshot.membership_revision,
-                limits(self),
-                snapshot.members.clone(),
-            )
-            .map_err(|e| e.protocol())?;
-            q.install_snapshot(snapshot).map_err(|e| e.protocol())?;
-            q
+        let mut q = if let Some(queue) = restored {
+            queue
         } else {
             RequestQueue::new_olap(
                 fence.run_id,
@@ -1442,6 +1598,9 @@ impl Worker {
             )
             .map_err(|e| e.protocol())?
         };
+        if nabedra_rt::time::now() >= progress.deadline() {
+            return Err(bootstrap_timeout());
+        }
         q.expire(now_ms());
         *self.queue.queue.lock().unwrap() = Some(q);
         Ok(true)
@@ -3058,8 +3217,9 @@ pub(super) async fn handler(
         if http::digest(&bytes) != digest {
             return Err(invalid());
         }
+        let parse_command = expected_command.clone();
         let command = http::cpu(&worker.control_cpu, move |_| {
-            serde_json::from_slice::<Command>(&bytes).map_err(|_| invalid())
+            Command::decode(&bytes, &parse_command)
         })
         .await;
         drop(incoming_charge);
@@ -3364,6 +3524,81 @@ mod join_tests {
                 .all(|w| q.record(w[0].clone()).unwrap().sequence
                     < q.record(w[1].clone()).unwrap().sequence)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn st04_r03_bootstrap_makes_progress_through_large_retained_receipts() {
+        let (mut owner, _) = queues();
+        let mut writes = Vec::new();
+        for request in 1..=4 {
+            let rows = (0..1024)
+                .map(|key| serde_json::json!({"id": key, "payload": "x".repeat(1024)}))
+                .collect::<Vec<_>>();
+            let body = serde_json::to_vec(&serde_json::json!({
+                "request_id": id(request), "operation": "table.insert_many",
+                "payload": {"table_id": id(90), "rows": rows},
+            }))
+            .unwrap();
+            assert!(body.len() > SNAPSHOT_PAGE_BYTES);
+            let record = owner.propose(body, 0).unwrap();
+            owner.acknowledge(record.identity(), id(10)).unwrap();
+            let record = owner.acknowledge(record.identity(), id(11)).unwrap();
+            if request < 4 {
+                let result = serde_json::to_vec(
+                    &serde_json::json!({"request_id": id(request), "data": 1024}),
+                )
+                .unwrap();
+                owner.finish(record.identity(), 200, result, 0).unwrap();
+            }
+            writes.push(record.identity());
+        }
+
+        let started = nabedra_rt::time::now();
+        let mut budget = BootstrapProgress::new(started);
+        let mut copy = BootstrapSnapshot::default();
+        for (index, key) in writes.into_iter().enumerate() {
+            let after = copy.after;
+            let (page, done) = budget
+                .wait(async {
+                    nabedra_rt::time::sleep(Duration::from_secs(4)).await;
+                    let (snapshot, done) = bounded_snapshot_page(&owner, after);
+                    let wire = serde_json::to_vec(&Reply::Snapshot { snapshot, done }).unwrap();
+                    match Reply::decode(&wire, false)? {
+                        Reply::Snapshot { snapshot, done } => Ok((snapshot, done)),
+                        _ => Err(invalid()),
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.records.len(), 1);
+            assert_eq!(done, index == 3);
+            let expected = owner.record(key.clone()).unwrap();
+            let install = Command::Install {
+                record: page.records[0].clone(),
+            };
+            let wire = serde_json::to_vec(&install).unwrap();
+            match Command::decode(&wire, "install").unwrap() {
+                Command::Install { record } => assert_eq!(&record, expected),
+                _ => panic!("expected install"),
+            }
+            copy.install_page(&mut budget, page, done, owner.run_id(), limits())
+                .unwrap();
+
+            let replica = copy.queue.as_ref().unwrap();
+            assert_eq!(replica.record(key.clone()), Some(expected));
+            let now = limits().result_retention_ms - 1;
+            assert_eq!(
+                replica.lookup(owner.run_id(), key.clone(), now),
+                owner.lookup(owner.run_id(), key, now)
+            );
+        }
+        let finished = nabedra_rt::time::now();
+        assert!(finished > started + BOOTSTRAP_IDLE);
+        assert_eq!(budget.deadline(), finished + BOOTSTRAP_IDLE);
+        assert_eq!(copy.queue.unwrap().pending(), 1);
+
+        budget.advance(started + BOOTSTRAP_MAX);
+        assert_eq!(budget.deadline(), started + BOOTSTRAP_MAX);
     }
 
     fn tenant(bucket: &str) -> crate::storage::context::RequestContext {
