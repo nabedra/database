@@ -209,7 +209,14 @@ impl Peers<'_> {
         // operation's primary permit would wait for this coordinator itself.
         *may_exist = true;
         self.opened.lock().await.insert(permit, member.clone());
-        if !self.control(&member, permit, Route::DependencyOpen).await? {
+        if !self
+            .control(&member, permit, Route::DependencyOpen)
+            .await
+            .inspect_err(|error| {
+                job.count_failure("coordinator_dependency_open", error.code);
+            })?
+        {
+            job.count_failure("coordinator_dependency_open", ErrorCode::StorageUnavailable);
             return Err(unavailable());
         }
         let root = self.worker.root().await?;
@@ -225,6 +232,7 @@ impl Peers<'_> {
             .clone();
         let endpoint = member.endpoint.clone().ok_or_else(unavailable)?;
         let signer = self.worker.signer.clone();
+        let count = matches!(&job.task, Task::Count { .. });
         let expected = job.clone();
         let ids = RequestIds {
             operation: Some(job.operation_id),
@@ -297,6 +305,14 @@ impl Peers<'_> {
         };
         *verified_settled = true;
         if let JobResult::Error { code, message } = result.result {
+            if count {
+                super::count_failure(
+                    result.operation_id,
+                    Some(result.ordinal),
+                    "worker_result",
+                    code,
+                );
+            }
             lease
                 .command(Command::ClearReceived)
                 .await
@@ -333,9 +349,17 @@ impl Peers<'_> {
         source: &super::payload_owner::ForkSource,
     ) -> Result<(job::ResultEnvelope, PayloadLease)> {
         let deadline = nabedra_rt::time::now() + Duration::from_secs(60);
-        self.current().await?;
+        self.current().await.inspect_err(|error| {
+            job.count_failure("coordinator_authority", error.code);
+        })?;
         let root = self.worker.root().await?;
-        let view = self.worker.remote_scheduler.view(&root)?;
+        let view = self
+            .worker
+            .remote_scheduler
+            .view(&root)
+            .inspect_err(|error| {
+                job.count_failure("coordinator_placement_view", error.code);
+            })?;
         let estimate = resources::task_bytes(&job)?;
         let memory = if job.task.aggregate_query().is_some() {
             // The bound assumes every row starts a distinct group. Admit up
@@ -357,11 +381,18 @@ impl Peers<'_> {
         let grant = view
             .scheduler
             .reserve_remote_memory(self.sequence, self.cap, memory)
-            .await?;
+            .await
+            .inspect_err(|error| job.count_failure("coordinator_placement_reserve", error.code))?;
         let member = view
             .nodes
             .get(&grant.node_id())
-            .ok_or_else(unavailable)?
+            .ok_or_else(|| {
+                job.count_failure(
+                    "coordinator_placement_member",
+                    ErrorCode::StorageUnavailable,
+                );
+                unavailable()
+            })?
             .clone();
         let mut child = self
             .worker
@@ -372,6 +403,9 @@ impl Peers<'_> {
         let permit = nabedra_rt::ids::uuid_v4();
         let mut may_exist = false;
         let mut verified_settled = false;
+        let request_id = job.operation_id;
+        let ordinal = job.ordinal;
+        let count = matches!(&job.task, Task::Count { .. });
         let result = async {
             child.ready().await.map_err(|_| unavailable())?;
             self.job(
@@ -385,6 +419,14 @@ impl Peers<'_> {
             .await
         }
         .await;
+        if count && let Err(error) = &result {
+            super::count_failure(
+                request_id,
+                Some(ordinal),
+                "coordinator_dispatch",
+                error.code,
+            );
+        }
         let child = if may_exist {
             if verified_settled {
                 // A checked result through EOF proves the remote task settled.
@@ -507,7 +549,11 @@ pub(super) async fn execute(
             .max_workers_per_request as usize,
         mutation,
     };
+    let count = matches!(&request.operation, Operation::Count(_));
     let result = execute_inner(&peers, record, request, &bytes, lease).await;
+    if count && let Err(error) = &result {
+        super::count_failure(record.request_id, None, "coordinator_execute", error.code);
+    }
     peers.finish().await;
     result.map_err(|err| {
         if mutation
@@ -854,7 +900,9 @@ async fn publish_attempt(
         match op {
             Operation::Drop(_) => Ok((snapshot.clone(), ExecuteResult::Null)),
             Operation::AddColumn(_) | Operation::DropColumn(_) => {
-                Ok((engine::evolve_snapshot(snapshot, op)?, ExecuteResult::Null))
+                let next = engine::evolve_snapshot(snapshot, op)?;
+                let result = ExecuteResult::Descriptor(next.descriptor.clone());
+                Ok((next, result))
             }
             _ => {
                 let (index, result) =
@@ -1229,7 +1277,12 @@ async fn query(
     let index = storage
         .open_range_index(table.id, &snapshot.index, snapshot.index.key_type)
         .await
-        .map_err(storage_error)?;
+        .map_err(|error| {
+            if matches!(&op, Operation::Count(_)) {
+                super::count_failure(id, None, "coordinator_index_open", error);
+            }
+            storage_error(error)
+        })?;
     let mut scan = match &op {
         Operation::Get(p) => Scan::Point(index.route(&p.key).await.map_err(storage_error)?),
         _ => Scan::Range(index.cursor(&FULL_RANGE).map_err(storage_error)?),

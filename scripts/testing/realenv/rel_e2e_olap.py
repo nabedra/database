@@ -4,6 +4,7 @@
 Run from the repository root with the checkout ORM installed in a venv.
 The default local cluster runs the documented conditional HTTP store fixture.
 The sharded case runs a million rows through two or more real worker processes.
+The replacement case isolates distributed COUNT across a worker process replacement.
 With --s3 it uses NABEDRA_TEST_S3_BUCKET and standard AWS credentials instead.
 S3 needs the AWS CLI and permission to list and delete object versions.
 Use --url and NABEDRA_TOKEN to run individual cases against a standalone server.
@@ -385,7 +386,7 @@ def deployment(args):
         yield args.url, os.environ["NABEDRA_TOKEN"], None
         return
     cluster = LocalCluster(args.binary, args.directory, args.workers, args.partition_size,
-                           sharded=args.case == "sharded", s3=args.s3)
+                           sharded=args.case in ("sharded", "replacement"), s3=args.s3)
     try:
         cluster.start()
         report("local-ready", url=cluster.url, workers=args.workers,
@@ -569,12 +570,12 @@ def demo_payload(key):
     return f"{key:07d}{DEMO_SUFFIX}"
 
 
-def verify_demo_scan(db, table, cluster, checksum, stage):
+def verify_shard_count(db, table, cluster, expected_rows, stage):
     operation_id = str(uuid.uuid4())
     with cluster.observe_shards(operation_id) as hits:
         count = db.submit("query.count", {"table_id": table.id, "query": QUERY},
                           request_id=operation_id).wait(timeout=45)
-    assert count.state == "succeeded" and count.result == DEMO_ROWS, count
+    assert count.state == "succeeded" and count.result == expected_rows, count
     shards = {}
     workers = []
     for index, records in enumerate(hits):
@@ -585,8 +586,12 @@ def verify_demo_scan(db, table, cluster, checksum, stage):
             assert source_rows == matched_rows and shards.setdefault(ordinal, source_rows) == source_rows
         workers.append({"node_id": member["node_id"], "incarnation": member["incarnation"],
                         "shards": len({record[0] for record in records})})
-    assert len(shards) > 1 and sum(shards.values()) == DEMO_ROWS, (stage, shards)
+    assert len(shards) > 1 and sum(shards.values()) == expected_rows, (stage, shards)
+    return shards, workers
 
+
+def verify_demo_scan(db, table, cluster, checksum, stage):
+    shards, workers = verify_shard_count(db, table, cluster, DEMO_ROWS, stage)
     grouped = table.group_by("bucket").aggregate(rows=agg.count(), total=agg.sum("id")).collect()
     per_group = DEMO_ROWS // DEMO_GROUPS
     expected_groups = [
@@ -614,6 +619,23 @@ def verify_demo_scan(db, table, cluster, checksum, stage):
     report("sharded-scan", stage=stage, rows=stream_rows, decoded_bytes=decoded_bytes,
            sha256=digest, shards=len(shards), workers=workers, groups=grouped)
     return workers
+
+
+def replacement_count(db, cluster):
+    table = fresh(db, "replacement_count", {"id": int, "payload": str})
+    rows = [{"id": key, "payload": hashlib.shake_256(str(key).encode()).hexdigest(128)}
+            for key in range(2048)]
+    assert table.insert_many(rows) == len(rows)
+    before, workers = verify_shard_count(db, table, cluster, len(rows), "before-replacement")
+    cluster.restart()
+    after, replacements = verify_shard_count(db, table, cluster, len(rows), "after-replacement")
+    assert before == after, (before, after)
+    assert workers[0]["node_id"] == replacements[0]["node_id"]
+    assert workers[0]["incarnation"] != replacements[0]["incarnation"]
+    assert [worker["incarnation"] for worker in workers[1:]] == [
+        worker["incarnation"] for worker in replacements[1:]
+    ]
+    report("replacement-count", rows=len(rows), shards=len(after), verdict="pass")
 
 
 def sharded_demo(db, cluster):
@@ -841,7 +863,11 @@ def cold_replay(db, cluster):
     created = db.submit("table.create", payload).wait()
     assert created.state == "succeeded", created
     original = created.result["id"]
-    assert db.table(payload["name"]).id == original
+    original_table = db.table(payload["name"])
+    assert original_table.id == original
+    evolved = original_table.add_column("label", str)
+    assert evolved.nullable_columns == {"label"} and evolved.id == original
+    assert evolved.drop_column("label").schema == original_table.schema
     rejected = db.submit("table.create", payload).wait()
     assert rejected.state == "failed" and rejected.error["code"] == "conflict", rejected
     drop_payload = {"table_id": original}
@@ -1187,7 +1213,7 @@ def dashboard(db, url, token, cluster, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=("docs-static", "docs", "edge", "rows", "bytes", "stream", "sharded",
-                                         "receipts", "replay", "wire", "receipt-wire", "health",
+                                         "replacement", "receipts", "replay", "wire", "receipt-wire", "health",
                                          "dashboard", "all-smoke"))
     parser.add_argument("--binary", type=Path, default=ROOT / "server/target/release/nabedra-db")
     parser.add_argument("--directory", type=Path)
@@ -1195,8 +1221,8 @@ def main():
     parser.add_argument("--url")
     parser.add_argument("--s3", action="store_true", help="run sharded against the dedicated S3 test bucket")
     parser.add_argument("--workers", type=int,
-                        help="worker count, default 2 for sharded and replay and 1 otherwise")
-    parser.add_argument("--partition-size", default="1 MiB")
+                        help="worker count, default 2 for sharded, replacement and replay, 1 otherwise")
+    parser.add_argument("--partition-size", help="default 32 KiB for replacement, 1 MiB otherwise")
     parser.add_argument("--rows", type=int, default=10_000)
     parser.add_argument("--event-rows", type=int, help="override the initial events table row count")
     parser.add_argument("--readers", type=int, default=24)
@@ -1213,12 +1239,14 @@ def main():
         parser.error("--directory is required for a local cluster")
     if args.url and args.restart:
         parser.error("restart requires a managed local cluster")
+    if args.partition_size is None:
+        args.partition_size = "32 KiB" if args.case == "replacement" else "1 MiB"
     if args.workers is None:
-        args.workers = 2 if args.case in ("sharded", "replay") else 1
+        args.workers = 2 if args.case in ("sharded", "replacement", "replay") else 1
     if args.workers < 1:
         parser.error("--workers must be positive")
-    if args.case == "sharded" and (args.url or not 2 <= args.workers <= 4):
-        parser.error("sharded requires a managed process cluster with two to four workers")
+    if args.case in ("sharded", "replacement") and (args.url or not 2 <= args.workers <= 4):
+        parser.error(f"{args.case} requires a managed process cluster with two to four workers")
     if args.case == "replay" and args.url:
         parser.error("replay requires a managed process cluster")
     if args.s3 and args.case != "sharded":
@@ -1238,6 +1266,7 @@ def main():
                  "dashboard": lambda: dashboard(client, url, token, cluster, args)}
         selected = [args.case] if args.case != "all-smoke" else list(cases)[:-1]
         cases["sharded"] = lambda: sharded_demo(client, cluster)
+        cases["replacement"] = lambda: replacement_count(client, cluster)
         cases["replay"] = lambda: cold_replay(client, cluster)
         if args.case == "all-smoke" and cluster is None:
             selected.remove("health")

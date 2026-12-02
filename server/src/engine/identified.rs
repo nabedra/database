@@ -240,7 +240,19 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 return Err(unavailable());
             }
         }
-        Ok(match self.execute_read(request.operation, pin).await {
+        // Direct identified reads acquire their own pin. A queue-supplied pin
+        // belongs to the accepted request and persists across its attempts.
+        let owned_pin = if pin.is_none() && operation_table_id(&request.operation).is_some() {
+            self.pin_operation(&request.operation, fence, nabedra_rt::ids::uuid_v4())
+                .await?
+        } else {
+            None
+        };
+        let result = self
+            .execute_read(request.operation, pin.or(owned_pin.as_ref()))
+            .await;
+        self.release_operation_pin(owned_pin.as_ref()).await?;
+        Ok(match result {
             Ok(value) => response::encode_success(request.request_id, &value, false),
             Err(error) => response::encode_error(Some(request.request_id), error),
         })

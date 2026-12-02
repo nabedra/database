@@ -711,14 +711,25 @@ pub(super) async fn request_reader_pin(
     if reader_table(&operation) != Some(table) {
         return Err(invalid());
     }
-    let active = storage
-        .load_reader_pin(table, pin)
-        .await
-        .map_err(|_| unavailable())?;
+    let count = matches!(operation, crate::protocol::Operation::Count(_));
+    let active = storage.load_reader_pin(table, pin).await.map_err(|error| {
+        if count {
+            super::count_failure(record.request_id, None, "coordinator_pin_load", error);
+        }
+        unavailable()
+    })?;
     if active.fence().run_id != record.run_id
         || active.fence().scheduler_term > record.scheduler_term
         || active.snapshot().index != index
     {
+        if count {
+            super::count_failure(
+                record.request_id,
+                None,
+                "coordinator_pin_binding",
+                crate::protocol::ErrorCode::StorageUnavailable,
+            );
+        }
         return Err(unavailable());
     }
     Ok(Some(active))
@@ -2716,12 +2727,25 @@ impl Worker {
                         };
                         // Once admitted, any failed mutation attempt may have
                         // reached publication before its error was delivered.
-                        let mutation = crate::protocol::parse_request(&record.body)
+                        let parsed = crate::protocol::parse_request(&record.body);
+                        let mutation = parsed
+                            .as_ref()
                             .map_or(true, |request| request.operation.is_mutation());
+                        let count = parsed.is_ok_and(|request| {
+                            matches!(request.operation, crate::protocol::Operation::Count(_))
+                        });
                         // Keep dispatch state out of the pump's retry task.
                         if let Err(mut error) =
                             Box::pin(owner.run_queued(root.clone(), record)).await
                         {
+                            if count {
+                                super::count_failure(
+                                    id.request_id,
+                                    None,
+                                    "queue_attempt",
+                                    error.code,
+                                );
+                            }
                             error = reconcile_attempt_error(mutation, error);
                             let attempts = {
                                 let mut retry = owner.queue.retries.lock().unwrap();

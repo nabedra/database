@@ -390,8 +390,15 @@ impl Worker {
                 let job = accepted.envelope;
                 let mut lease = accepted.lease;
                 let root = self.root().await?;
-                let record = self.queue.record_for_job(&job)?;
-                let data = self.queue_data_for_record(&record).await?;
+                let record = self.queue.record_for_job(&job).inspect_err(|error| {
+                    job.count_failure("worker_queue_record", error.code);
+                })?;
+                let data = self
+                    .queue_data_for_record(&record)
+                    .await
+                    .inspect_err(|error| {
+                        job.count_failure("worker_data_grant", error.code);
+                    })?;
                 let catalog = data
                     .storage()
                     .load_table_namespace()
@@ -409,7 +416,9 @@ impl Worker {
                 {
                     return Err(unavailable());
                 }
-                self.queue.validate_job(&job, fence)?;
+                self.queue.validate_job(&job, fence).inspect_err(|error| {
+                    job.count_failure("worker_queue_fence", error.code);
+                })?;
                 if !matches!(job.task, super::job::Task::Prepare { .. }) {
                     let capture = job
                         .snapshot
@@ -421,6 +430,7 @@ impl Worker {
                         Some(super::queue_runtime::RequestCapture::Reader { table, pin })
                             if table == job.table.id && Some(pin) == capture.pin_id
                     ) {
+                        job.count_failure("worker_queue_pin", ErrorCode::StorageUnavailable);
                         return Err(unavailable());
                     }
                 }
@@ -444,6 +454,7 @@ impl Worker {
                 let Reply::Accepted(result) = lease
                     .command(Command::ExecuteCaptured(data.storage()))
                     .await
+                    .inspect_err(|error| job.count_failure("worker_execute", error))
                     .map_err(job_command_error)?
                 else {
                     return Err(invalid());

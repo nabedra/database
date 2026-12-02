@@ -613,6 +613,17 @@ async fn st03_replica_byte_ceiling_and_expiry_release() {
 
     drop(holder);
     registry.reap(expiry);
+    // Expiration alone cannot free the replica's snapshot. Complete the
+    // scheduler's durable release before compacting this replica.
+    let pending = registry.expired_pin(None, expiry).unwrap();
+    let pin = pending.entry.scan.as_ref().unwrap().durable_pin().unwrap();
+    engine
+        .storage()
+        .release_reader_pin(table, pin.pin_id())
+        .await
+        .unwrap();
+    registry.forget_expired_pin(pin.pin_id(), expiry);
+    drop(pending);
     let expired = registry.get(&entry.key).unwrap();
     assert!(expired.entry.scan.is_none() && !expired.entry.active(expiry));
     let tombstone = pool.scheduler().usage()[0].2 - baseline;

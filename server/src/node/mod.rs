@@ -25,3 +25,12 @@ pub mod runtime;
 pub(crate) mod queue_runtime;
 pub(crate) mod queue_transport;
 pub(crate) mod stream;
+
+fn count_failure(
+    request_id: uuid::Uuid,
+    ordinal: Option<u64>,
+    phase: &'static str,
+    error: impl std::fmt::Debug,
+) {
+    tracing::warn!(target: "nabedra::olap_count", %request_id, ?ordinal, phase, ?error);
+}

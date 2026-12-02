@@ -1537,7 +1537,10 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
             };
             let (input, charge) = crate::engine::prepare_captured(&storage, pool, &job)
                 .await
-                .map_err(|error| prepare_refusal(error.code))?;
+                .map_err(|error| {
+                    job.count_failure("worker_prepare_input", error.code);
+                    prepare_refusal(error.code)
+                })?;
             let request = job.scheduler_request_id();
             let cell = slot.clone();
             let budget = charge.bytes();

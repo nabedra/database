@@ -402,6 +402,12 @@ impl From<PartitionFile> for FileInput {
     }
 }
 impl JobEnvelope {
+    pub(super) fn count_failure(&self, phase: &'static str, error: impl std::fmt::Debug) {
+        if matches!(&self.task, Task::Count { .. }) {
+            super::count_failure(self.operation_id, Some(self.ordinal), phase, error);
+        }
+    }
+
     pub(crate) fn verify_file_bytes(&self, bytes: &[u8]) -> Result<(), JobError> {
         if let Some(expected) = self
             .snapshot
@@ -433,10 +439,14 @@ impl JobEnvelope {
             let pin = storage
                 .load_reader_pin(self.table.id, pin_id)
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(|error| {
+                    self.count_failure("worker_pin_load", error);
+                    unavailable()
+                })?;
             if pin.fence().run_id != fence.run_id
                 || pin.fence().scheduler_term > fence.scheduler_term
             {
+                self.count_failure("worker_pin_fence", ErrorCode::StorageUnavailable);
                 return Err(unavailable());
             }
             pin.snapshot().clone()
@@ -454,22 +464,36 @@ impl JobEnvelope {
             head.snapshot().clone()
         };
         if snapshot.descriptor != self.table || snapshot.index.root != capture.root {
+            self.count_failure("worker_pin_snapshot", ErrorCode::StorageUnavailable);
             return Err(unavailable());
         }
         let index = storage
             .open_range_index(self.table.id, &snapshot.index, snapshot.index.key_type)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| {
+                self.count_failure("worker_index_open", error);
+                unavailable()
+            })?;
         match self.file() {
             Some(file) => {
                 let located = index
                     .shard_at(self.ordinal)
                     .await
-                    .map_err(|_| unavailable())?
-                    .ok_or_else(unavailable)?;
+                    .map_err(|error| {
+                        self.count_failure("worker_index_lookup", error);
+                        unavailable()
+                    })?
+                    .ok_or_else(|| {
+                        self.count_failure(
+                            "worker_index_lookup",
+                            crate::storage::StorageError::NotFound,
+                        );
+                        unavailable()
+                    })?;
                 if Some(located.shard.object_sha256) != capture.object_sha256
                     || &FileInput::from(located.shard.file) != file
                 {
+                    self.count_failure("worker_index_shard", ErrorCode::StorageUnavailable);
                     return Err(unavailable());
                 }
             }
