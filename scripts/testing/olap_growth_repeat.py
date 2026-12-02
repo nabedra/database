@@ -35,13 +35,16 @@ def load_tests():
     if catalog["schema"] != "nabedra.olap-growth-repeat/1":
         raise ValueError(f"{CATALOG}: unrecognized catalog schema")
     tests = []
-    for file, names in catalog["files"].items():
+    # Keep the original revision's selection intact and record later cases separately.
+    groups = [*catalog["files"].items(), *catalog["follow_up"].items()]
+    for file, names in groups:
         kind = lang_of(file)
         if kind is None or not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             raise ValueError(f"{CATALOG}: invalid test group for {file}")
         tests.extend({"file": file, "id": f"{file}::{name}", "lang": kind} for name in names)
-    if len(tests) != 115 or len({test["id"] for test in tests}) != 115:
-        raise ValueError(f"{CATALOG}: expected 115 distinct OLAP growth tests")
+    count = catalog["count"]
+    if len(tests) != count or len({test["id"] for test in tests}) != count:
+        raise ValueError(f"{CATALOG}: expected {count} distinct OLAP growth tests")
     return tests
 
 

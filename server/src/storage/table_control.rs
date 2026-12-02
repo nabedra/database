@@ -22,6 +22,7 @@ pub use namespace::{
     LoadedTableNamespace, NamespaceBinding, NamespaceBindingPage, TABLE_NAMESPACE_FORMAT,
     TableCreateReservation,
 };
+pub(super) use namespace_index::NameStageWitnesses;
 pub use namespace_snapshot::{NamespaceMembershipPage, NamespaceSweepCursor};
 pub use pins::{ReaderPin, SweepOutcome};
 

@@ -1,6 +1,6 @@
 //! Name reservation and takeover. A frozen namespace is one stable enumeration;
 //! the final CAS publishes recovered names and reopens admission together.
-use super::namespace_index::NamePageRef;
+use super::namespace_index::{NamePageRef, NameStage, PreparedNameEdit};
 use super::namespace_snapshot::generation_deadline;
 use super::*;
 use crate::protocol::{ErrorCode, ErrorResponse, Outcome, ProtocolError};
@@ -75,6 +75,13 @@ impl TableNamespace {
         self.generation_deadline = generation_deadline(now);
     }
 
+    pub(super) fn stage(&self) -> NameStage {
+        NameStage {
+            deployment: self.deployment,
+            generation: self.generation,
+        }
+    }
+
     fn seal_overdue_generation(&mut self, now: u64) {
         if !self.frozen && now >= self.generation_deadline {
             self.rotate_generation(now);
@@ -111,6 +118,19 @@ impl LoadedTableNamespace {
         }
         Ok(())
     }
+}
+
+enum CreateReservation {
+    New(Box<ReservedCreate>),
+    Existing(NamespaceBinding),
+    Rejected(Decision),
+}
+
+struct ReservedCreate {
+    namespace: LoadedTableNamespace,
+    edit: PreparedNameEdit,
+    reservation: NamespaceBinding,
+    intent: CreateIntent,
 }
 
 fn rejection_key(request: Uuid) -> String {
@@ -319,7 +339,7 @@ impl<B: ObjectStore> Storage<B> {
             if matches!(request.operation, Operation::Drop(_)) {
                 deadline_read(
                     deadline,
-                    self.finish_table_drop(head.fence(), head.table_id()),
+                    self.finish_table_drop_from_head(head.fence(), &head),
                 )
                 .await?;
             }
@@ -558,7 +578,7 @@ impl<B: ObjectStore> Storage<B> {
                     .retry_recovery_step(&base, || async {
                         self.edit_namespace_index(
                             root.names.as_ref(),
-                            root.generation,
+                            root.stage(),
                             &name,
                             replacement,
                         )
@@ -630,6 +650,69 @@ impl<B: ObjectStore> Storage<B> {
         snapshot: TableSnapshot,
         decision: Decision,
     ) -> Result<TableCreateReservation, StorageError> {
+        Ok(
+            match self
+                .reserve_table_intent(expected, binding, name, snapshot, decision)
+                .await?
+            {
+                CreateReservation::New(create) => {
+                    TableCreateReservation::Reserved(create.reservation)
+                }
+                CreateReservation::Existing(existing) => TableCreateReservation::Reserved(existing),
+                CreateReservation::Rejected(rejection) => {
+                    TableCreateReservation::Rejected(rejection)
+                }
+            },
+        )
+    }
+
+    /// Return the exact durable CREATE decision after publishing its live
+    /// name. Existing or adopted reservations use the ordinary replay proof.
+    pub(crate) async fn publish_table_create(
+        &self,
+        expected: CatalogFence,
+        binding: &TableRequestBinding,
+        name: &str,
+        snapshot: TableSnapshot,
+        decision: Decision,
+    ) -> Result<Option<Decision>, StorageError> {
+        match self
+            .reserve_table_intent(expected, binding, name, snapshot, decision)
+            .await?
+        {
+            CreateReservation::New(create) => {
+                let ReservedCreate {
+                    namespace,
+                    mut edit,
+                    reservation,
+                    intent,
+                } = *create;
+                let CreateIntent {
+                    snapshot, decision, ..
+                } = intent;
+                self.initialize_table_head_from_intent(&namespace, snapshot, &decision)
+                    .await?;
+                self.promote_table_binding(namespace, &mut edit, reservation)
+                    .await?;
+                Ok(Some(decision))
+            }
+            CreateReservation::Existing(_) => {
+                self.finish_table_create(expected, binding.table_id, name)
+                    .await?;
+                Ok(None)
+            }
+            CreateReservation::Rejected(rejection) => Ok(Some(rejection)),
+        }
+    }
+
+    async fn reserve_table_intent(
+        &self,
+        expected: CatalogFence,
+        binding: &TableRequestBinding,
+        name: &str,
+        snapshot: TableSnapshot,
+        decision: Decision,
+    ) -> Result<CreateReservation, StorageError> {
         let intent = CreateIntent::new(snapshot, decision)?;
         intent.validate(binding, name)?;
         let persisted = self.load_table_request(binding.request_id).await?;
@@ -651,7 +734,7 @@ impl<B: ObjectStore> Storage<B> {
             .lookup_create_rejection(&base, binding, budget, &mut reads)
             .await?
         {
-            return Ok(TableCreateReservation::Rejected(rejected));
+            return Ok(CreateReservation::Rejected(rejected));
         }
         base.check(expected, false)?;
         if binding.admitted_fence() != Some(expected) || binding.create_name() != Some(name) {
@@ -662,12 +745,13 @@ impl<B: ObjectStore> Storage<B> {
             request_id: binding.request_id,
             visible: false,
         };
-        let existing = self.namespace_binding(&base, name).await?;
+        let mut edit = self.prepare_table_name_edit(&base, name).await?;
+        let existing = edit.binding();
         if let Some(existing) = existing
             && existing.table_id == table
             && existing.request_id == binding.request_id
         {
-            return Ok(TableCreateReservation::Reserved(existing));
+            return Ok(CreateReservation::Existing(existing));
         }
         match self.load_table_head(table).await {
             Ok(_) => return Err(StorageError::Conflict),
@@ -684,40 +768,46 @@ impl<B: ObjectStore> Storage<B> {
         let intent = self.stage_create_intent(binding, name, intent).await?;
         let mut root = base.root;
         root.advance();
-        let result = if existing.is_some() {
+        let rejection = if existing.is_some() {
             // Reservation and rejection compete on the same CAS. Keep the
             // exact rejection intent reachable across name reuse and restart.
             root.create_rejections = self
                 .edit_namespace_index(
                     root.create_rejections.as_ref(),
-                    root.generation,
+                    root.stage(),
                     &rejection_key(binding.request_id),
                     Some(reserved),
                 )
                 .await
                 .map_err(referenced)?;
-            TableCreateReservation::Rejected(intent.reject()?)
+            true
         } else {
             root.names = self
-                .edit_namespace_index(root.names.as_ref(), root.generation, name, Some(reserved))
+                .stage_namespace_edit(&mut edit, root.stage(), Some(reserved))
                 .await?;
-            TableCreateReservation::Reserved(reserved)
+            false
         };
         match self.replace_table_namespace(root, &base.etag).await {
-            Ok(_) => Ok(result),
+            Ok(_) if rejection => Ok(CreateReservation::Rejected(intent.reject()?)),
+            Ok(namespace) => Ok(CreateReservation::New(Box::new(ReservedCreate {
+                namespace,
+                edit,
+                reservation: reserved,
+                intent,
+            }))),
             Err(error @ (StorageError::Conflict | StorageError::Ambiguous)) => {
                 let fresh = self.load_table_namespace().await?;
                 if let Some(rejected) = self
                     .lookup_create_rejection(&fresh, binding, budget, &mut reads)
                     .await?
                 {
-                    return Ok(TableCreateReservation::Rejected(rejected));
+                    return Ok(CreateReservation::Rejected(rejected));
                 }
                 match self.namespace_binding(&fresh, name).await? {
                     Some(found)
                         if found.table_id == table && found.request_id == binding.request_id =>
                     {
-                        Ok(TableCreateReservation::Reserved(found))
+                        Ok(CreateReservation::Existing(found))
                     }
                     _ => Err(error),
                 }
@@ -802,33 +892,57 @@ impl<B: ObjectStore> Storage<B> {
     ) -> Result<LoadedTableHead, StorageError> {
         let base = self.load_table_namespace().await?;
         base.check(expected, false)?;
-        let reservation = self
-            .namespace_binding(&base, name)
-            .await?
+        let mut edit = self.prepare_table_name_edit(&base, name).await?;
+        let reservation = edit
+            .binding()
             .filter(|binding| binding.table_id == table)
             .ok_or(StorageError::Conflict)?;
         let head = self.adopt_table_head(&base, name, reservation).await?;
         if head.state() != TableHeadState::Live {
             return Err(StorageError::Conflict);
         }
-        if reservation.visible {
-            return Ok(head);
+        if !reservation.visible {
+            self.promote_table_binding(base, &mut edit, reservation)
+                .await?;
         }
+        Ok(head)
+    }
+
+    async fn prepare_table_name_edit(
+        &self,
+        base: &LoadedTableNamespace,
+        name: &str,
+    ) -> Result<PreparedNameEdit, StorageError> {
+        let edit = self
+            .prepare_namespace_edit(base.root.names.as_ref(), name)
+            .await;
+        self.check_namespace_read(base, edit).await
+    }
+
+    async fn promote_table_binding(
+        &self,
+        base: LoadedTableNamespace,
+        edit: &mut PreparedNameEdit,
+        reservation: NamespaceBinding,
+    ) -> Result<(), StorageError> {
         let mut root = base.root;
         root.advance();
+        // Just one name differs between the two CASes. A freshly reserved
+        // CREATE can promote using its original edit path. A deeper original
+        // ancestor reclaimed in the meantime requires reopening the winner.
         root.names = self
-            .edit_namespace_index(
-                root.names.as_ref(),
-                root.generation,
-                name,
+            .stage_namespace_edit(
+                edit,
+                root.stage(),
                 Some(NamespaceBinding {
                     visible: true,
                     ..reservation
                 }),
             )
-            .await?;
+            .await
+            .map_err(uncertain_absence)?;
         self.replace_table_namespace(root, &base.etag).await?;
-        Ok(head)
+        Ok(())
     }
 
     pub async fn finish_table_drop(
@@ -836,16 +950,32 @@ impl<B: ObjectStore> Storage<B> {
         expected: CatalogFence,
         table: Uuid,
     ) -> Result<(), StorageError> {
-        let base = self.load_table_namespace().await?;
         let head = self.load_table_head(table).await?;
+        self.finish_table_drop_from_head(expected, &head).await
+    }
+
+    async fn finish_table_drop_from_head(
+        &self,
+        expected: CatalogFence,
+        head: &LoadedTableHead,
+    ) -> Result<(), StorageError> {
         if head.state() != TableHeadState::Retired {
             return Err(StorageError::Conflict);
         }
+        let base = self.load_table_namespace().await?;
         let name = &head.snapshot().descriptor.name;
-        if self
-            .namespace_binding(&base, name)
-            .await?
-            .is_none_or(|binding| binding.table_id != table)
+        if !base
+            .root
+            .names
+            .as_ref()
+            .is_some_and(|page| page.covers(name))
+        {
+            return Ok(());
+        }
+        let mut edit = self.prepare_table_name_edit(&base, name).await?;
+        if edit
+            .binding()
+            .is_none_or(|binding| binding.table_id != head.table_id())
         {
             return Ok(());
         }
@@ -853,7 +983,7 @@ impl<B: ObjectStore> Storage<B> {
         let mut root = base.root;
         root.advance();
         root.names = self
-            .edit_namespace_index(root.names.as_ref(), root.generation, name, None)
+            .stage_namespace_edit(&mut edit, root.stage(), None)
             .await?;
         self.replace_table_namespace(root, &base.etag).await?;
         Ok(())
@@ -928,7 +1058,17 @@ impl<B: ObjectStore> Storage<B> {
             return Err(StorageError::InvalidCatalog);
         }
         intent.validate(&binding, name)?;
-        let decision = intent.decision;
+        self.initialize_table_head_from_intent(ns, intent.snapshot, &intent.decision)
+            .await
+    }
+
+    async fn initialize_table_head_from_intent(
+        &self,
+        ns: &LoadedTableNamespace,
+        snapshot: TableSnapshot,
+        decision: &Decision,
+    ) -> Result<LoadedTableHead, StorageError> {
+        let table = snapshot.descriptor.id;
         let deadline = nabedra_rt::time::now() + std::time::Duration::from_secs(30);
         let (root, pages) = self
             .index_insert_scoped(
@@ -946,7 +1086,7 @@ impl<B: ObjectStore> Storage<B> {
             revision: decision.revision,
             publication_nonce: nabedra_rt::ids::uuid_v4(),
             state: TableHeadState::Live,
-            snapshot: intent.snapshot,
+            snapshot,
             decision_head: decision.id,
             decision_index: hex(&root),
             pins: BTreeSet::new(),

@@ -862,7 +862,7 @@ mod tests {
         let leaf = source
             .edit_namespace_index(
                 None,
-                namespace.root.generation,
+                namespace.root.stage(),
                 "old",
                 Some(NamespaceBinding {
                     table_id: Uuid::from_u128(2),

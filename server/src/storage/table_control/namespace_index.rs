@@ -9,6 +9,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+use std::{collections::VecDeque, sync::Mutex};
 use uuid::Uuid;
 
 const PAGE_MAGIC: &[u8; 4] = b"NBNP";
@@ -18,6 +19,42 @@ const HEADER_BYTES: usize = 8;
 const MAX_PAGE_BYTES: usize = 16 * 1024;
 #[cfg(test)]
 const MAX_PAGE_BYTES: usize = 1024;
+
+/// Generation and deployment from the same namespace CAS input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct NameStage {
+    pub(super) deployment: Uuid,
+    pub(super) generation: Uuid,
+}
+
+const STAGE_WITNESSES: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StageWitness {
+    stage: NameStage,
+    hash: ObjectHash,
+}
+
+/// A little over one KiB per storage handle with DDL. Each handle is scoped
+/// to one object prefix. No downloaded page bytes or mutable heads live here.
+#[derive(Default)]
+pub(in crate::storage) struct NameStageWitnesses(Mutex<VecDeque<StageWitness>>);
+
+impl NameStageWitnesses {
+    fn contains(&self, witness: StageWitness) -> bool {
+        self.0.lock().unwrap().contains(&witness)
+    }
+
+    fn remember(&self, witness: StageWitness) {
+        let mut entries = self.0.lock().unwrap();
+        if let Some(position) = entries.iter().position(|entry| *entry == witness) {
+            entries.remove(position);
+        } else if entries.len() == STAGE_WITNESSES {
+            entries.pop_back();
+        }
+        entries.push_front(witness);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +66,10 @@ pub(super) struct NamePageRef {
 }
 
 impl NamePageRef {
+    pub(super) fn covers(&self, name: &str) -> bool {
+        self.first.as_str() <= name && name <= self.last.as_str()
+    }
+
     pub(super) fn validate(&self) -> Result<(), StorageError> {
         if self.generation.is_nil()
             || self.first > self.last
@@ -44,6 +85,22 @@ impl NamePageRef {
 enum NamePage {
     Leaf(Vec<(String, NamespaceBinding)>),
     Branch(Vec<NamePageRef>),
+}
+
+/// A decoded leaf and its immediate parent are enough for the common
+/// edit. Deeper ancestors need only their immutable pointers.
+pub(super) struct PreparedNameEdit {
+    name: String,
+    entries: Vec<(String, NamespaceBinding)>,
+    slot: Result<usize, usize>,
+    parent: Option<(NamePageRef, usize, Vec<NamePageRef>)>,
+    ancestors: Vec<(NamePageRef, usize)>,
+}
+
+impl PreparedNameEdit {
+    pub(super) fn binding(&self) -> Option<NamespaceBinding> {
+        self.slot.ok().map(|index| self.entries[index].1)
+    }
 }
 
 impl NamePage {
@@ -228,7 +285,7 @@ impl<B: ObjectStore> Storage<B> {
     ) -> Result<Option<NamespaceBinding>, StorageError> {
         let mut next = root.cloned();
         while let Some(pointer) = next {
-            if name < pointer.first.as_str() || name > pointer.last.as_str() {
+            if !pointer.covers(name) {
                 break;
             }
             let budget = history
@@ -305,23 +362,18 @@ impl<B: ObjectStore> Storage<B> {
         }
     }
 
-    pub(super) async fn edit_namespace_index(
+    pub(super) async fn prepare_namespace_edit(
         &self,
         root: Option<&NamePageRef>,
-        generation: Uuid,
         name: &str,
-        value: Option<NamespaceBinding>,
-    ) -> Result<Option<NamePageRef>, StorageError> {
+    ) -> Result<PreparedNameEdit, StorageError> {
         validate_identifier(name).map_err(|_| StorageError::InvalidPath)?;
         let mut ancestors = Vec::new();
+        let mut parent = None;
         let mut next = root.cloned();
-        let mut edited = loop {
+        let entries = loop {
             let Some(pointer) = next else {
-                let entries: Vec<_> = value
-                    .map(|binding| (name.to_owned(), binding))
-                    .into_iter()
-                    .collect();
-                break self.stage_name_entries(generation, &entries).await?;
+                break Vec::new();
             };
             match self.read_name_page(&pointer, None).await? {
                 NamePage::Branch(children) => {
@@ -329,48 +381,91 @@ impl<B: ObjectStore> Storage<B> {
                         .partition_point(|child| child.last.as_str() < name)
                         .min(children.len() - 1);
                     next = Some(children[index].clone());
-                    ancestors.push((pointer, index));
-                }
-                NamePage::Leaf(mut entries) => {
-                    match (
-                        entries.binary_search_by(|(key, _)| key.as_str().cmp(name)),
-                        value,
-                    ) {
-                        (Ok(index), Some(binding)) => entries[index].1 = binding,
-                        (Ok(index), None) => {
-                            entries.remove(index);
-                        }
-                        (Err(index), Some(binding)) => {
-                            entries.insert(index, (name.to_owned(), binding))
-                        }
-                        (Err(_), None) => return Err(StorageError::InvalidCatalog),
+                    if let Some((pointer, index, _)) = parent.replace((pointer, index, children)) {
+                        ancestors.push((pointer, index));
                     }
-                    break self.stage_name_entries(generation, &entries).await?;
                 }
+                NamePage::Leaf(entries) => break entries,
             }
         };
-        // Re-read bounded ancestors to avoid retaining one decoded page per
-        // branch during staging. Every pointer is immutable.
-        for (pointer, index) in ancestors.into_iter().rev() {
-            let NamePage::Branch(mut children) = self.read_name_page(&pointer, None).await? else {
+        let slot = entries.binary_search_by(|(key, _)| key.as_str().cmp(name));
+        Ok(PreparedNameEdit {
+            name: name.to_owned(),
+            entries,
+            slot,
+            parent,
+            ancestors,
+        })
+    }
+
+    pub(super) async fn edit_namespace_index(
+        &self,
+        root: Option<&NamePageRef>,
+        stage: NameStage,
+        name: &str,
+        value: Option<NamespaceBinding>,
+    ) -> Result<Option<NamePageRef>, StorageError> {
+        let mut edit = self.prepare_namespace_edit(root, name).await?;
+        self.stage_namespace_edit(&mut edit, stage, value).await
+    }
+
+    pub(super) async fn stage_namespace_edit(
+        &self,
+        edit: &mut PreparedNameEdit,
+        stage: NameStage,
+        value: Option<NamespaceBinding>,
+    ) -> Result<Option<NamePageRef>, StorageError> {
+        match (edit.slot, value) {
+            (Ok(index), Some(binding)) => edit.entries[index].1 = binding,
+            (Ok(index), None) => {
+                edit.entries.remove(index);
+                edit.slot = Err(index);
+            }
+            (Err(index), Some(binding)) => {
+                edit.entries.insert(index, (edit.name.clone(), binding));
+                edit.slot = Ok(index);
+            }
+            (Err(_), None) => return Err(StorageError::InvalidCatalog),
+        }
+        let mut edited = self.stage_name_entries(stage, &edit.entries).await?;
+        if let Some((_, index, children)) = &edit.parent {
+            edited = self
+                .stage_branch_edit(stage, children.clone(), *index, edited)
+                .await?;
+        }
+        // Re-read deeper ancestors to keep decoded scratch bounded.
+        for (pointer, index) in edit.ancestors.iter().rev() {
+            let NamePage::Branch(children) = self.read_name_page(pointer, None).await? else {
                 return Err(StorageError::InvalidCatalog);
             };
-            children.splice(index..=index, edited);
-            edited = if children.len() <= 1 {
-                children
-            } else {
-                self.stage_name_entries(generation, &children).await?
-            };
+            edited = self
+                .stage_branch_edit(stage, children, *index, edited)
+                .await?;
         }
         if edited.len() > 1 {
-            edited = self.stage_name_entries(generation, &edited).await?;
+            edited = self.stage_name_entries(stage, &edited).await?;
         }
         Ok(edited.pop())
     }
 
+    async fn stage_branch_edit(
+        &self,
+        stage: NameStage,
+        mut children: Vec<NamePageRef>,
+        index: usize,
+        edited: Vec<NamePageRef>,
+    ) -> Result<Vec<NamePageRef>, StorageError> {
+        children.splice(index..=index, edited);
+        if children.len() <= 1 {
+            Ok(children)
+        } else {
+            self.stage_name_entries(stage, &children).await
+        }
+    }
+
     async fn stage_name_entries<E: PageEntry + Sync>(
         &self,
-        generation: Uuid,
+        stage: NameStage,
         entries: &[E],
     ) -> Result<Vec<NamePageRef>, StorageError> {
         if entries.is_empty() {
@@ -378,7 +473,7 @@ impl<B: ObjectStore> Storage<B> {
         }
         let size: usize = entries.iter().map(PageEntry::size).sum();
         if HEADER_BYTES + size <= MAX_PAGE_BYTES {
-            return Ok(vec![self.stage_name_page(generation, entries, size).await?]);
+            return Ok(vec![self.stage_name_page(stage, entries, size).await?]);
         }
         let mut left_size = 0;
         let mut split = 0;
@@ -391,15 +486,14 @@ impl<B: ObjectStore> Storage<B> {
         }
         let (left, right) = entries.split_at(split);
         Ok(vec![
-            self.stage_name_page(generation, left, left_size).await?,
-            self.stage_name_page(generation, right, size - left_size)
-                .await?,
+            self.stage_name_page(stage, left, left_size).await?,
+            self.stage_name_page(stage, right, size - left_size).await?,
         ])
     }
 
     async fn stage_name_page<E: PageEntry + Sync>(
         &self,
-        generation: Uuid,
+        stage: NameStage,
         entries: &[E],
         size: usize,
     ) -> Result<NamePageRef, StorageError> {
@@ -420,14 +514,28 @@ impl<B: ObjectStore> Storage<B> {
         let first = entries[0].first().to_owned();
         let last = entries[entries.len() - 1].last().to_owned();
         let hash = ObjectHash::digest(&bytes);
-        self.write_immutable(
-            &ObjectKey::namespace_name_page(generation, &first, &hash),
-            bytes,
-            MAX_PAGE_BYTES,
-        )
-        .await?;
+        let key = ObjectKey::namespace_name_page(stage.generation, &first, &hash);
+        let witness = StageWitness { stage, hash };
+        // A witness only avoids an expected rejected PUT. Recheck exact
+        // bytes, including when a previously seen key is now missing.
+        let present = if self.name_stage_witnesses.contains(witness) {
+            match self.read(&key, MAX_PAGE_BYTES).await {
+                Ok(found) if found.bytes == bytes => true,
+                Ok(_) => return Err(StorageError::Conflict),
+                Err(StorageError::NotFound) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        if !present {
+            self.write_immutable(&key, bytes, MAX_PAGE_BYTES).await?;
+        }
+        // The namespace CAS still uses the input ETag. Once any collector
+        // can delete this generation, that old ETag can no longer publish.
+        self.name_stage_witnesses.remember(witness);
         Ok(NamePageRef {
-            generation,
+            generation: stage.generation,
             first,
             last,
             hash,

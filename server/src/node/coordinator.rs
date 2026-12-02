@@ -14,7 +14,7 @@ use crate::{
     storage::{
         Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, LoadedTableNamespace,
         LocatedShard, PreparedTablePublication, PublicationOutcome, RangeIndex, RangeIndexCursor,
-        RangeIndexHead, RangeIndexPosition, ReaderPin, RuntimeStore, Storage, StorageError, TableCreateReservation,
+        RangeIndexHead, RangeIndexPosition, ReaderPin, RuntimeStore, Storage, StorageError,
         TableHeadState, TableRequestBinding, TableSnapshot,
     },
 };
@@ -726,23 +726,11 @@ async fn create(
         )?;
         peers.current().await?;
         match storage
-            .reserve_table(peers.fence, binding, &payload.name, snapshot, candidate)
+            .publish_table_create(peers.fence, binding, &payload.name, snapshot, candidate)
             .await
         {
-            Ok(TableCreateReservation::Reserved(_)) => {}
-            Ok(TableCreateReservation::Rejected(found)) => return Ok(terminal(found)),
-            Err(StorageError::Conflict | StorageError::Ambiguous) => {
-                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
-                continue;
-            }
-            Err(StorageError::LimitExceeded) => return Err(unknown()),
-            Err(err) => return Err(storage_error(err)),
-        }
-        match storage
-            .finish_table_create(peers.fence, id, &payload.name)
-            .await
-        {
-            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {}
+            Ok(Some(found)) => return Ok(terminal(found)),
+            Ok(None) | Err(StorageError::Conflict | StorageError::Ambiguous) => {}
             Err(StorageError::LimitExceeded) => return Err(unknown()),
             Err(err) => return Err(storage_error(err)),
         }
@@ -843,7 +831,10 @@ async fn mutate(
                 nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
             }
             PublicationOutcome::Terminal(result) => {
-                if result.response_status == 200 && matches!(operation, Operation::Drop(_)) {
+                if result.response_status == 200
+                    && matches!(operation, Operation::Drop(_))
+                    && storage.finish_table_drop(peers.fence, id).await.is_err()
+                {
                     return replay(storage, &binding, budget)
                         .await?
                         .map(terminal)
@@ -1476,7 +1467,11 @@ async fn write_shards(
             let source = &source;
             running.push(async move {
                 let _endpoint_memory = planned.endpoint_memory;
-                (sequence, planned.position, peers.dispatch_job(job, source).await)
+                (
+                    sequence,
+                    planned.position,
+                    peers.dispatch_job(job, source).await,
+                )
             });
         }
         let Some((sequence, position, received)) = running.next().await else {

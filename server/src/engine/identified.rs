@@ -6,7 +6,7 @@ use crate::{
     storage::{
         CatalogFence, Decision, FenceTransition, HistoryBudget, LoadedClusterCatalog,
         LoadedTableHead, PreparedTablePublication, PublicationOutcome, ReaderPin,
-        TableCreateReservation, TableRequestBinding, TableSnapshot,
+        TableRequestBinding, TableSnapshot,
     },
 };
 use tokio::time::Duration;
@@ -431,6 +431,10 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 PublicationOutcome::Terminal(decision) => {
                     if decision.response_status == 200
                         && matches!(request.operation, Operation::Drop(_))
+                        && storage
+                            .finish_table_drop(fence, binding.table_id())
+                            .await
+                            .is_err()
                     {
                         return self
                             .replay_table_decision(&binding, budget)
@@ -477,21 +481,17 @@ impl<B: ObjectStore + 'static> Engine<B> {
             return Err(response_error(&encoded)?);
         }
         let decision = decision(request, body, None, nabedra_rt::ids::uuid_v4(), encoded)?;
-        match Box::pin(storage.reserve_table(fence, binding, &payload.name, snapshot, decision))
-            .await
+        match Box::pin(storage.publish_table_create(
+            fence,
+            binding,
+            &payload.name,
+            snapshot,
+            decision,
+        ))
+        .await
         {
-            Ok(TableCreateReservation::Reserved(_)) => {}
-            Ok(TableCreateReservation::Rejected(decision)) => return Ok(Some(decision)),
-            Err(StorageError::Conflict | StorageError::Ambiguous) => {
-                return self.replay_table_decision(binding, budget).await;
-            }
-            Err(_) => return Err(unavailable()),
-        }
-        match storage
-            .finish_table_create(fence, table_id, &payload.name)
-            .await
-        {
-            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
+            Ok(Some(decision)) => Ok(Some(decision)),
+            Ok(None) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
                 self.replay_table_decision(binding, budget).await
             }
             Err(_) => Err(unavailable()),

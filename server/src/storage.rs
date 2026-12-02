@@ -437,6 +437,7 @@ pub struct Storage<B> {
     backend: B,
     namespace: Namespace,
     index_cache: decision_index::PageCache,
+    name_stage_witnesses: table_control::NameStageWitnesses,
 }
 
 struct CheckedReads<'a, B, F> {
@@ -476,6 +477,7 @@ impl<B: ObjectStore> Storage<B> {
             backend,
             namespace,
             index_cache: Default::default(),
+            name_stage_witnesses: Default::default(),
         }
     }
     #[cfg(any(test, feature = "s3"))]

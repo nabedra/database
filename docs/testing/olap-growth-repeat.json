@@ -2,6 +2,14 @@
   "schema": "nabedra.olap-growth-repeat/1",
   "base": "1489baea10e618b6f4c543e07088ca0d00f643b5",
   "selection": "fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6",
+  "count": 118,
+  "follow_up": {
+    "server/src/storage/table_control/tests.rs": [
+      "ddl_fast_paths_save_object_requests_with_identical_durable_receipts",
+      "fresh_create_uses_the_persisted_intent_and_replays_an_uncertain_promotion",
+      "namespace_stage_witnesses_save_attempted_puts_without_reusing_a_sealed_generation"
+    ]
+  },
   "files": {
     "orm/python/tests/test_aggregate.py": [
       "AggregateTests::test_grouped_rows_decode_with_exact_types",
