@@ -479,8 +479,7 @@ async fn olap_3_overfull_namespace_create_is_a_replayable_413() {
     let target = MAX_CATALOG_BYTES - 128;
     let base_size = serde_json::to_vec(&root).unwrap().len();
     let filler = |n: usize| {
-        json!({"table_id":id(0x10_0000 + n as u128),
-        "request_id":id(0x20_0000 + n as u128),"visible":true})
+        json!([id(0x10_0000 + n as u128), id(0x20_0000 + n as u128), true])
     };
     // Compute the exact bytes for each entry, then pad names to the target.
     root["names"]["f00000"] = filler(0);

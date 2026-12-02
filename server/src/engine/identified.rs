@@ -159,10 +159,8 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let storage = self.storage();
         match storage.pin_table_reader(id, fence, pin_id).await {
             Ok(pin) => Ok(Some(pin)),
-            Err(StorageError::Conflict) => match storage.load_table_head(id).await {
-                Ok(head) if head.state() == TableHeadState::Retired => Err(not_found()),
-                _ => Err(unavailable()),
-            },
+            Err(StorageError::NotFound) => Err(not_found()),
+            Err(StorageError::Conflict) => Err(unavailable()),
             Err(error) => Err(storage_failure(error)),
         }
     }

@@ -73,7 +73,10 @@ impl<B: ObjectStore> Storage<B> {
             if base.head.pins.contains(&pin_id) {
                 return self.read_pin_record(table, pin_id).await;
             }
-            if base.fence() != expected || base.state() != TableHeadState::Live {
+            if base.state() == TableHeadState::Retired {
+                return Err(StorageError::NotFound);
+            }
+            if base.fence() != expected {
                 return Err(StorageError::Conflict);
             }
             if base.head.pins.len() >= MAX_READER_PINS {

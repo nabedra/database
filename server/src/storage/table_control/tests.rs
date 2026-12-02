@@ -1152,7 +1152,7 @@ async fn retirement_waits_for_durable_pin_and_resweeps_delayed_uploads() {
     );
     assert_eq!(
         restarted.pin_table_reader(retired, fence(1), id(301)).await,
-        Err(StorageError::Conflict)
+        Err(StorageError::NotFound)
     );
     assert_eq!(
         restarted.sweep_retired_table(retired, 1).await.unwrap(),
@@ -1277,7 +1277,7 @@ async fn delayed_pin_put_cannot_join_after_sealing() {
         SweepOutcome::Deleted(1)
     );
     gate.add_permits(1);
-    assert_eq!(acquire.await.unwrap(), Err(StorageError::Conflict));
+    assert_eq!(acquire.await.unwrap(), Err(StorageError::NotFound));
     assert_eq!(
         store.load_reader_pin(table, pin).await,
         Err(StorageError::NotFound)
