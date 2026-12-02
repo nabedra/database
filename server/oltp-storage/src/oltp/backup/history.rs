@@ -1214,3 +1214,6 @@ fn invalid() -> ProtocolError {
         "committed history archive is incomplete, corrupt or inconsistent with its verified cut",
     )
 }
+
+#[cfg(test)]
+mod tests;
