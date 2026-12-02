@@ -70,7 +70,7 @@ fn scan(
 }
 
 #[cfg(test)]
-pub(in crate::engine) fn try_count(
+fn try_count(
     table: &TableDescriptor,
     file: &PartitionFile,
     bytes: Bytes,
@@ -261,12 +261,14 @@ pub(in crate::engine) fn try_collect(
     bytes: Bytes,
     query: &Query,
     builder: &mut Option<PartitionBuilder>,
+    output_limit: u64,
 ) -> Option<(usize, usize, Vec<Row>)> {
     let mut collector = Collector::new(table, query);
     let (source_rows, payload) = scan(table, file, bytes, builder, |batch| {
         collector.visit(|| Arc::new(batch));
     })?;
-    Some((source_rows, payload, collector.finish(table).ok()?))
+    let rows = crate::scheduling::with_task_limit(output_limit, || collector.finish(table)).ok()?;
+    Some((source_rows, payload, rows))
 }
 
 pub(in crate::engine) fn cached_collect(
@@ -434,6 +436,12 @@ impl<'a, B: Borrow<RecordBatch> + Clone> Collector<'a, B> {
             .enumerate()
             .filter(|(_, (name, _))| retained.schema.contains_key(*name))
             .collect();
+        let payload = self
+            .candidates
+            .iter()
+            .map(|row| row.payload(columns.iter().copied()))
+            .sum();
+        snapshot::check_memory_shape(&retained, self.candidates.len(), payload, 0)?;
         self.candidates
             .iter()
             .map(|row| row.materialize(columns.iter().copied()))

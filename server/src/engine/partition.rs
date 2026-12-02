@@ -259,13 +259,15 @@ pub(super) fn collect_input(
                 let (reader, output) = split_read_memory(reader, output, task);
                 with_task_limit(reader, || {
                     if builder.is_some()
-                        && let Some(result) =
-                            query::parquet::try_collect(table, file, bytes.clone(), query, builder)
+                        && let Some(result) = query::parquet::try_collect(
+                            table,
+                            file,
+                            bytes.clone(),
+                            query,
+                            builder,
+                            output,
+                        )
                     {
-                        let retained = query::retained_collect_table(table, query);
-                        with_task_limit(output, || {
-                            snapshot::check_rows_memory(&retained, &result.2, 0)
-                        })?;
                         return Ok(result);
                     }
                     *builder = None;

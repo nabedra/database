@@ -473,9 +473,6 @@ impl<B: ObjectStore + 'static> Engine<B> {
             Err(StorageError::Conflict | StorageError::Ambiguous) => {
                 return self.replay_table_decision(binding, budget).await;
             }
-            Err(StorageError::LimitExceeded) => {
-                return Err(storage_failure(StorageError::LimitExceeded));
-            }
             Err(_) => return Err(unavailable()),
         }
         match storage

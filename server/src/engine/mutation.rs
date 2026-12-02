@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 mod rewrite;
 pub(crate) use rewrite::staged_part_memory;
-pub(super) use rewrite::{rewrite, rewrite_memory};
+pub(super) use rewrite::{rewrite, rewrite_inputs, rewrite_memory};
 
 pub(crate) fn create_descriptor(
     id: Uuid,
@@ -90,7 +90,7 @@ pub(crate) fn validate_row_mutation(
     Ok(())
 }
 
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 /// Serializes directly as wire data: insert/upsert null, batch count, or
 /// update/delete found status. Found status is independent of `changed`.

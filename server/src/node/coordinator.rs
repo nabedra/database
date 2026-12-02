@@ -706,6 +706,7 @@ async fn create(
                 nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt)).await;
                 continue;
             }
+            Err(StorageError::LimitExceeded) => return Err(unknown()),
             Err(err) => return Err(storage_error(err)),
         }
         match storage
@@ -713,6 +714,7 @@ async fn create(
             .await
         {
             Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {}
+            Err(StorageError::LimitExceeded) => return Err(unknown()),
             Err(err) => return Err(storage_error(err)),
         }
         if let Some(found) = replay(storage, binding, budget).await? {

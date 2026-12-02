@@ -6,7 +6,8 @@ pub(crate) mod aggregate;
 mod identified;
 mod job;
 pub(crate) use job::{
-    CapturedInput, job_memory_bytes, prepare_captured, run_captured, run_prepared,
+    CapturedInput, job_memory_bytes, prepare_captured, prepared_control_memory, run_captured,
+    run_prepared,
 };
 mod mutation;
 mod partition;

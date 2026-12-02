@@ -109,9 +109,41 @@ fn read_file(file: &FileInput) -> ReadFile {
         }),
     }
 }
-/// Memory one captured job needs: its decoded input partition plus the rows a
-/// mutation adds. The coordinator charges this estimate to the worker in its
-/// remote ledger before it sends the job, and the worker reserves the same.
+fn mutation_inputs(mutation: &RowMutation) -> (&[crate::protocol::Row], Option<&Key>) {
+    match mutation {
+        RowMutation::Insert(p) | RowMutation::Upsert(p) => (std::slice::from_ref(&p.row), None),
+        RowMutation::InsertMany(p) => (&p.rows, None),
+        RowMutation::Update(p) => (std::slice::from_ref(&p.values), Some(&p.key)),
+        RowMutation::Delete(p) => (&[], Some(&p.key)),
+    }
+}
+
+/// Scratch for validating and framing a closed preparation. Its Parquet
+/// objects stay in the spool while the control record is sent.
+pub(crate) fn prepared_control_memory(job: &JobEnvelope) -> Result<u64, ProtocolError> {
+    let Task::Prepare {
+        mutation, range, ..
+    } = &job.task
+    else {
+        unreachable!("prepared control");
+    };
+    let (rows, key) = mutation_inputs(mutation);
+    let shape = snapshot::memory_shape(
+        &job.table,
+        rows.len(),
+        rows.iter().map(snapshot::row_payload).sum(),
+        0,
+    )?;
+    let range = mutation::staged_part_memory(range);
+    let key_bytes = match key {
+        Some(Key::Utf8(key)) => 8 * key.len() as u64,
+        _ => 0,
+    };
+    Ok(IO_BUFFER_BYTES + 2 * shape + range + key_bytes)
+}
+
+/// The remote ledger and partition worker use the same estimate, including
+/// the decoder and any concurrent output or rewrite work.
 pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> {
     let limit = || {
         ProtocolError::new(
@@ -131,7 +163,7 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
             } => mutation::rewrite_memory(
                 &job.table,
                 file,
-                &mutation.operation(),
+                mutation_inputs(mutation),
                 partition_size(*target_bytes)?,
             ),
             _ if job.task.aggregate_query().is_some() => aggregate::fold_memory(
@@ -148,31 +180,15 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
             _ => Ok(reader.max(4096)),
         };
     }
-    let file = match &job.task {
-        Task::Get { file, .. } | Task::Collect { file, .. } | Task::Count { file, .. } => {
-            Some(file)
-        }
-        Task::Prepare { file, .. } => file.as_ref(),
+    // A legacy manifest has no encoded or decoded byte counts. The worker
+    // reserves its whole task budget and checks the actual file.
+    let mut count = match captured {
+        Some(ReadFile::Legacy { row_count, .. }) => row_count,
+        _ => 0,
     };
-    let (mut count, mut payload, encoded) = match file {
-        Some(FileInput::Partition {
-            row_count,
-            payload_bytes,
-            byte_size,
-            ..
-        }) => (*row_count, *payload_bytes, *byte_size),
-        // A legacy manifest contains no encoded or decoded byte counts. Use
-        // only its known lower bound; the worker reserves its whole task budget.
-        Some(FileInput::Legacy { row_count, .. }) => (*row_count, 0, 0),
-        None => (0, 0, 0),
-    };
+    let mut payload = 0u64;
     if let Task::Prepare { mutation, .. } = &job.task {
-        let rows = match mutation {
-            RowMutation::Insert(p) | RowMutation::Upsert(p) => std::slice::from_ref(&p.row),
-            RowMutation::InsertMany(p) => p.rows.as_slice(),
-            RowMutation::Update(p) => std::slice::from_ref(&p.values),
-            _ => &[],
-        };
+        let (rows, _) = mutation_inputs(mutation);
         count = count.checked_add(rows.len() as u64).ok_or_else(limit)?;
         for row in rows {
             payload = payload
@@ -184,18 +200,17 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
         &job.table,
         usize::try_from(count).map_err(|_| limit())?,
         usize::try_from(payload).map_err(|_| limit())?,
-        usize::try_from(encoded).map_err(|_| limit())?,
+        0,
     )?;
     let Some(query) = job.task.aggregate_query() else {
         return Ok(input.max(4096));
     };
-    let decoded = snapshot::memory_shape(&job.table, count as usize, payload as usize, 0)?;
     let fold = aggregate::fold_memory(
         &job.table,
         query,
         count,
         payload,
-        decoded.max(IO_BUFFER_BYTES),
+        input.saturating_add(IO_BUFFER_BYTES),
     )
     .ok_or_else(limit)?;
     Ok(input.max(fold))

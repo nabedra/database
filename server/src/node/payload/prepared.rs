@@ -182,8 +182,12 @@ fn verify_closed_file(
         byte_size: meta.byte_size,
         payload_bytes: meta.payload_bytes,
     };
-    snapshot::scan_partition_batches(table, Bytes::from(bytes), &file, [], |_| Ok(()))
-        .map_err(|_| invalid())?;
+    snapshot::scan_partition_batches(table, Bytes::from(bytes), &file, [], |_| Ok(())).map_err(
+        |error| match error.code {
+            ErrorCode::LimitExceeded => JobError::from(error),
+            _ => invalid(),
+        },
+    )?;
     Ok(())
 }
 

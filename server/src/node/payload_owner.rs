@@ -1589,7 +1589,18 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
     let budget = match &work {
         Work::Initialize(Initial::Stream, _) | Work::Discard => 0,
         Work::Command(Command::AppendAggregate(bytes)) => bytes.len() as u64,
-        Work::Command(Command::ReadAggregate) => MAX_DATA_BYTES as u64,
+        Work::Command(Command::ReadNext | Command::ReadAggregate) => MAX_DATA_BYTES as u64,
+        Work::Command(Command::NextPart) => {
+            let disk = slot.disk.lock().map_err(|_| OwnerError::Invalid)?;
+            let Processor::Sending(sending) =
+                &disk.as_ref().ok_or(OwnerError::Invalid)?.processor
+            else {
+                return Err(OwnerError::Invalid);
+            };
+            let part = sending.parts.as_slice().first().ok_or(OwnerError::Invalid)?;
+            // JSON can escape each byte of a range key into six bytes.
+            2 * crate::engine::staged_part_memory(&part.metadata().range)
+        }
         Work::Command(Command::BeginCheckedResult { result, .. }) => {
             if let JobResult::Aggregate { memory_bytes, .. } = result.result {
                 if aggregate::decode_budget(memory_bytes).is_none_or(|bytes| bytes > limit) {
@@ -1604,6 +1615,12 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
             job,
             request: false,
         }) if job.task.aggregate_query().is_some() => 2 * crate::protocol::MAX_BODY_BYTES as u64,
+        Work::Command(Command::StartSend {
+            job,
+            request: false,
+        }) if matches!(job.task, super::job::Task::Prepare { .. }) => {
+            crate::engine::prepared_control_memory(job).map_err(|_| OwnerError::LimitExceeded)?
+        }
         Work::Command(
             Command::CommitAggregateEof
             | Command::TakeAggregate
@@ -1771,9 +1788,12 @@ async fn upload_staged(
                 .checked_add(u32::try_from(i).map_err(|_| OwnerError::Invalid)?)
                 .ok_or(OwnerError::Invalid)?;
             let key = crate::storage::ObjectKey::partition(table, commit, n);
+            // The closed spool is read once. Retain the reservation across
+            // upload and its confirmation read, alongside other staged files.
+            let budget = 3 * part.metadata().byte_size;
             let charge = pool
                 .scheduler()
-                .reserve_memory(request, 0, pool.resources().task_memory_limit_bytes)
+                .reserve_memory(request, 0, budget)
                 .await
                 .map_err(|_| OwnerError::Refused)?;
             let ((meta, bytes), _charge) = pool
@@ -1781,7 +1801,7 @@ async fn upload_staged(
                     request,
                     1,
                     vec![charge],
-                    pool.resources().task_memory_limit_bytes,
+                    budget,
                     move |_, _| {
                         let (meta, mut reader) = part.into_reader().map_err(|_| {
                             crate::protocol::ProtocolError::new(

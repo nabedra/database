@@ -153,7 +153,7 @@ fn partition_get_and_collect_match_row_evaluation() {
             for limit in [None, Some(0), Some(20), Some(1100)] {
                 query.limit = limit;
                 assert_eq!(
-                    try_collect(&table, &file, bytes.clone(), &query, &mut None),
+                    try_collect(&table, &file, bytes.clone(), &query, &mut None, u64::MAX),
                     Some((
                         rows.len(),
                         payload,
@@ -164,7 +164,7 @@ fn partition_get_and_collect_match_row_evaluation() {
         }
         query.select = None;
         assert_eq!(
-            try_collect(&table, &file, bytes, &query, &mut None)
+            try_collect(&table, &file, bytes, &query, &mut None, u64::MAX)
                 .unwrap()
                 .2,
             query::local_collect(&table, &query, rows)
@@ -192,7 +192,8 @@ fn partition_collect_keeps_overflow_candidate() {
     file.range.upper = None;
     let mut query = count_query(json!(null));
     query.limit = None;
-    let (_, _, candidates) = try_collect(&table, &file, bytes, &query, &mut None).unwrap();
+    let (_, _, candidates) =
+        try_collect(&table, &file, bytes, &query, &mut None, u64::MAX).unwrap();
     assert_eq!(candidates.len(), MAX_RESULT_ROWS + 1);
     assert_eq!(
         query::reduce_collect(&table, &query, &candidates)
@@ -256,12 +257,12 @@ fn check_rejection(table: &TableDescriptor, file: &PartitionFile, bytes: Bytes, 
     let key = file.range.lower.as_ref().unwrap();
     assert!(try_count(table, file, bytes.clone(), query).is_none());
     assert!(try_get(table, file, bytes.clone(), key, &mut None).is_none());
-    assert!(try_collect(table, file, bytes.clone(), query, &mut None).is_none());
+    assert!(try_collect(table, file, bytes.clone(), query, &mut None, u64::MAX).is_none());
     let no_rows = Query {
         limit: Some(0),
         ..query.clone()
     };
-    assert!(try_collect(table, file, bytes.clone(), &no_rows, &mut None).is_none());
+    assert!(try_collect(table, file, bytes.clone(), &no_rows, &mut None, u64::MAX).is_none());
     let file = partition::ReadFile::Partition(file.clone());
     let expected = partition::decode_downloaded(table, &file, bytes.to_vec())
         .err()

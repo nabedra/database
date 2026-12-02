@@ -3,21 +3,37 @@ use super::{
     Engine, ExecuteResult, evolve_snapshot, failure, mutation, partition, validate_row_mutation,
 };
 use crate::{
-    protocol::{BatchPayload, ErrorCode, Operation, ProtocolError},
+    protocol::{BatchPayload, ErrorCode, Operation, ProtocolError, TableDescriptor},
+    scheduling::{MemoryCharge, check_task_memory, with_task_limit},
     snapshot::{self, EncodedPartition},
     storage::{
         IndexedShard, KeyRange, LocatedShard, ObjectHash, ObjectKey, ObjectStore, PartitionFile,
-        RangeIndexHead, Storage, TableSnapshot, WriteCondition,
+        RangeIndex, RangeIndexHead, Storage, StorageError, TableSnapshot, WriteCondition,
     },
 };
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use futures_util::{StreamExt, stream, stream::FuturesOrdered};
+use std::{
+    collections::BTreeMap,
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 use uuid::Uuid;
 
 const FULL_RANGE: KeyRange = KeyRange {
     lower: None,
     upper: None,
 };
+
+struct PreparedShard {
+    applied: mutation::MutationResult,
+    changed: bool,
+    replacements: Vec<IndexedShard>,
+    _charge: MemoryCharge,
+}
 
 impl<B: ObjectStore + 'static> Engine<B> {
     pub async fn mutate(
@@ -148,144 +164,219 @@ impl<B: ObjectStore + 'static> Engine<B> {
             }
         }
         let mut next = base.index.clone();
-        let mut object_ordinal = 0u32;
-        // Descending ordinals retain the identity of every job to the left
-        // through splits and deletions. Open the latest staged root to use a
-        // possibly extended neighbor fence when that job rewrites its shard.
-        for (ordinal, job) in jobs.into_iter().rev() {
-            let index = store
-                .open_range_index(table_id, &next, key_type)
-                .await
-                .map_err(partition::storage_failure)?;
-            let source = index
-                .shard_at(ordinal)
-                .await
-                .map_err(partition::storage_failure)?;
-            let end = if source.is_some() {
-                ordinal.checked_add(1).ok_or_else(ordinal_limit)?
-            } else if next.shard_count == 0 && ordinal == 0 {
-                0
-            } else {
-                return Err(failure(
-                    ErrorCode::StorageUnavailable,
-                    "referenced shard is unavailable",
-                ));
-            };
-            let mut span = ordinal..end;
-            let file = source.map(|located| located.shard);
-            let range = file
-                .as_ref()
-                .map_or_else(|| FULL_RANGE, |file| file.file.range.clone());
-            let lower = range.lower.clone();
-            let pool = self.worker_pool();
-            let request_id = pool.request_id();
-            let task_budget = pool.resources().task_memory_limit_bytes;
-            let input = match file {
-                Some(file) => {
-                    let reserve =
-                        mutation::rewrite_memory(table, &file.file, &job, self.partition_size())?;
-                    let downloaded = partition::download_file_reserving(
-                        store,
-                        pool,
-                        request_id,
-                        table,
-                        partition::ReadFile::Indexed(file),
-                        reserve,
-                    )
-                    .await?;
-                    let (file, bytes, charge) = downloaded.into_parts();
-                    (Some((file, bytes)), charge)
-                }
-                None => (
-                    None,
-                    pool.scheduler()
-                        .reserve_memory(request_id, 0, task_budget)
-                        .await?,
-                ),
-            };
-            let (file, charge) = input;
-            let storage = self.coordinator().clone();
-            let worker_table = table.clone();
-            let target = self.partition_size();
-            let budget = charge.bytes();
-            let (
-                (applied, changed, mut replacements, next_object_ordinal, metadata_bytes),
-                mut charge,
-            ) = pool
-                .submit_buffered(request_id, 1, vec![charge], budget, move |_, runtime| {
-                    let mut shards = Vec::new();
-                    let mut metadata_bytes = 0;
-                    let indexed = file.is_some();
-                    let mut emit = |part| {
-                        metadata_bytes += mutation::staged_part_memory(&part.range);
-                        if !indexed {
-                            crate::scheduling::check_task_memory(metadata_bytes)?;
+        let object_ordinal = Arc::new(AtomicU32::new(0));
+        let pool = self.worker_pool();
+        let parallelism = pool.worker_count().get();
+        let mut running = FuturesOrdered::new();
+        let staged = async {
+            // Reserve memory in splice order. A later result holding its output
+            // charge cannot block an earlier shard from obtaining its grant.
+            let captured = &index;
+            let mut admissions = pin!(stream::iter(jobs.into_iter().rev()).then(
+                |(ordinal, job)| async move {
+                    let source = captured.shard_at(ordinal).await
+                        .map_err(partition::storage_failure)?
+                        .map(|located| located.shard);
+                    let request = pool.request_id();
+                    let task_budget = pool.resources().task_memory_limit_bytes;
+                    let budget = match &source {
+                        Some(source) => {
+                            let budget = mutation::rewrite_memory(
+                                table,
+                                &source.file,
+                                mutation::rewrite_inputs(&job),
+                                self.partition_size(),
+                            )?
+                            .min(task_budget);
+                            with_task_limit(budget, || check_task_memory(4 * source.file.byte_size))?;
+                            budget
                         }
-                        let key = ObjectKey::partition(table_id, decision_id, object_ordinal);
-                        object_ordinal = object_ordinal.checked_add(1).ok_or_else(ordinal_limit)?;
-                        let shard =
-                            runtime.block_on(stage_partition(storage.storage(), key, part))?;
-                        shards.push(shard);
-                        Ok(())
+                        None if captured.head().shard_count == 0 && ordinal == 0 => task_budget,
+                        None => return Err(partition::storage_failure(StorageError::InvalidCatalog)),
                     };
-                    let (result, changed) = if let Some((file, bytes)) = file {
-                        let descriptor = file.partition().expect("indexed mutation shard");
-                        file.verify_digest(&bytes)?;
-                        mutation::rewrite(
-                            &worker_table,
-                            descriptor,
-                            Bytes::from(bytes),
-                            &job,
-                            target,
-                            |result, changed| Ok((result, changed)),
-                            |_, part| emit(part),
-                        )?
-                    } else {
-                        apply_and_encode(&worker_table, &job, Vec::new(), range, target, &mut emit)?
-                    };
-                    Ok((result, changed, shards, object_ordinal, metadata_bytes))
-                })
-                .await?
-                .receive()
-                .await?;
-            charge.shrink_to(metadata_bytes)?;
-            object_ordinal = next_object_ordinal;
-            if !matches!(operation, Operation::InsertMany(_)) {
-                result = applied;
+                    let charge = pool.scheduler().reserve_memory(request, 0, budget).await?;
+                    Ok::<_, ProtocolError>((ordinal, source, job, request, charge))
+                }
+            ));
+            let mut exhausted = false;
+            while !exhausted || !running.is_empty() {
+                tokio::select! {
+                    biased;
+                    output = running.next(), if !running.is_empty() => {
+                        let (ordinal, prepared): (u64, PreparedShard) =
+                            output.expect("admitted shard")?;
+                        if !matches!(operation, Operation::InsertMany(_)) {
+                            result = prepared.applied;
+                        }
+                        if prepared.changed {
+                            let index = store
+                                .open_range_index(table_id, &next, key_type)
+                                .await
+                                .map_err(partition::storage_failure)?;
+                            next = splice_shard(&index, ordinal, prepared.replacements).await?;
+                        }
+                    }
+                    input = admissions.next(), if !exhausted && running.len() < parallelism => {
+                        if let Some(input) = input {
+                            let (ordinal, source, job, request, charge) = input?;
+                            let object_ordinal = object_ordinal.clone();
+                            running.push_back(async move {
+                                self.prepare_shard(
+                                    table, source, job, request, charge, decision_id, object_ordinal,
+                                )
+                                .await
+                                .map(|prepared| (ordinal, prepared))
+                            });
+                        } else {
+                            exhausted = true;
+                        }
+                    }
+                }
             }
-            if !changed {
-                continue;
-            }
+            Ok((result, next))
+        }
+        .await;
+        // A failed admission, rewrite or splice closes the admission stream.
+        // Downloads and worker jobs already admitted still own their grants.
+        while running.next().await.is_some() {}
+        staged
+    }
 
-            // Deleting an empty shard extends one neighbor's routing fence.
-            // No rewrite is needed for the neighbor's immutable Parquet object.
-            if replacements.is_empty() && next.shard_count > 1 {
-                if let Some(mut right) = index
-                    .shard_at(end)
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each shard owns its input and admission"
+    )]
+    async fn prepare_shard(
+        &self,
+        table: &TableDescriptor,
+        source: Option<IndexedShard>,
+        job: Operation,
+        request: u64,
+        charge: MemoryCharge,
+        decision_id: Uuid,
+        object_ordinal: Arc<AtomicU32>,
+    ) -> Result<PreparedShard, ProtocolError> {
+        let table_id = table.id;
+        let input = if let Some(source) = source {
+            // A captured index leaf has already validated the encoded size.
+            let key = ObjectKey::parse_partition(&source.file.object, table_id)
+                .map_err(partition::storage_failure)?;
+            let bytes = self
+                .storage()
+                .read(&key, source.file.byte_size as usize)
+                .await
+                .map_err(partition::storage_failure)?
+                .bytes;
+            Some((source, bytes))
+        } else {
+            None
+        };
+        let storage = self.coordinator().clone();
+        let worker_table = table.clone();
+        let target = self.partition_size();
+        let budget = charge.bytes();
+        let ((applied, changed, replacements, metadata_bytes), mut charge) = self
+            .worker_pool()
+            .submit_buffered(request, 1, vec![charge], budget, move |_, runtime| {
+                let mut shards = Vec::new();
+                let mut metadata_bytes = 0;
+                let indexed = input.is_some();
+                let mut emit = |part: EncodedPartition| {
+                    metadata_bytes += mutation::staged_part_memory(&part.range);
+                    if !indexed {
+                        check_task_memory(metadata_bytes)?;
+                    }
+                    let ordinal = object_ordinal
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                        .map_err(|_| ordinal_limit())?;
+                    let key = ObjectKey::partition(table_id, decision_id, ordinal);
+                    let shard = runtime.block_on(stage_partition(storage.storage(), key, part))?;
+                    shards.push(shard);
+                    Ok(())
+                };
+                let (result, changed) = if let Some((source, bytes)) = input {
+                    source
+                        .verify_bytes(&bytes)
+                        .map_err(partition::storage_failure)?;
+                    mutation::rewrite(
+                        &worker_table,
+                        &source.file,
+                        Bytes::from(bytes),
+                        &job,
+                        target,
+                        |result, changed| Ok((result, changed)),
+                        |_, part| emit(part),
+                    )?
+                } else {
+                    apply_and_encode(
+                        &worker_table,
+                        &job,
+                        Vec::new(),
+                        FULL_RANGE,
+                        target,
+                        &mut emit,
+                    )?
+                };
+                Ok((result, changed, shards, metadata_bytes))
+            })
+            .await?
+            .receive()
+            .await?;
+        charge.shrink_to(metadata_bytes)?;
+        Ok(PreparedShard {
+            applied,
+            changed,
+            replacements,
+            _charge: charge,
+        })
+    }
+}
+
+async fn splice_shard<B: ObjectStore>(
+    index: &RangeIndex<'_, B>,
+    ordinal: u64,
+    mut replacements: Vec<IndexedShard>,
+) -> Result<RangeIndexHead, ProtocolError> {
+    let source = index
+        .shard_at(ordinal)
+        .await
+        .map_err(partition::storage_failure)?;
+    let mut span = ordinal..ordinal;
+    if let Some(source) = source {
+        span.end = ordinal.checked_add(1).ok_or_else(ordinal_limit)?;
+        if let Some(last) = replacements.last_mut() {
+            // A deletion on the right may have extended this shard's upper
+            // fence since preparation. Its data and all split points still hold.
+            last.file.range.upper = source.shard.file.range.upper;
+        } else if index.head().shard_count > 1 {
+            // Extend a live neighbor to cover the emptied range. Use the staged
+            // root so adjacent empty ranges coalesce in descending order.
+            if let Some(mut right) = index
+                .shard_at(span.end)
+                .await
+                .map_err(partition::storage_failure)?
+            {
+                span.end = span.end.checked_add(1).ok_or_else(ordinal_limit)?;
+                right.shard.file.range.lower = source.shard.file.range.lower;
+                replacements.push(right.shard);
+            } else {
+                let mut left = index
+                    .shard_at(ordinal - 1)
                     .await
                     .map_err(partition::storage_failure)?
-                {
-                    span.end = end.checked_add(1).ok_or_else(ordinal_limit)?;
-                    right.shard.file.range.lower = lower;
-                    replacements.push(right.shard);
-                } else {
-                    let mut left = index
-                        .shard_at(ordinal - 1)
-                        .await
-                        .map_err(partition::storage_failure)?
-                        .ok_or_else(ordinal_limit)?;
-                    span.start -= 1;
-                    left.shard.file.range.upper = None;
-                    replacements.push(left.shard);
-                }
+                    .ok_or_else(ordinal_limit)?;
+                span.start -= 1;
+                left.shard.file.range.upper = None;
+                replacements.push(left.shard);
             }
-            next = index
-                .splice(span, &replacements)
-                .await
-                .map_err(partition::storage_failure)?;
         }
-        Ok((result, next))
+    } else if index.head().shard_count != 0 || ordinal != 0 {
+        return Err(partition::storage_failure(StorageError::InvalidCatalog));
     }
+    index
+        .splice(span, &replacements)
+        .await
+        .map_err(partition::storage_failure)
 }
 
 fn apply_and_encode(

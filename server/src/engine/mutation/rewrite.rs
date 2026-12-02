@@ -15,6 +15,7 @@ use bytes::Bytes;
 
 const IO_BYTES: u64 = 64 * 1024;
 const PART_BYTES: u64 = 1024;
+const SEGMENT_BYTES: u64 = 16 << 20;
 
 fn limit() -> ProtocolError {
     error(
@@ -34,14 +35,17 @@ fn key_bytes(key: Option<&Key>) -> u64 {
     }
 }
 
-fn input_memory(operation: &Operation) -> (u64, u64, u64) {
-    let (rows, key) = match operation {
+pub(in crate::engine) fn rewrite_inputs(operation: &Operation) -> (&[Row], Option<&Key>) {
+    match operation {
         Operation::Insert(p) | Operation::Upsert(p) => (std::slice::from_ref(&p.row), None),
         Operation::InsertMany(p) => (p.rows.as_slice(), None),
         Operation::Update(p) => (std::slice::from_ref(&p.values), Some(&p.key)),
         Operation::Delete(p) => (&[][..], Some(&p.key)),
         _ => unreachable!("row mutation"),
-    };
+    }
+}
+
+fn input_memory((rows, key): (&[Row], Option<&Key>)) -> (u64, u64, u64) {
     let payload = rows
         .iter()
         .map(|row| snapshot::row_payload(row) as u64)
@@ -63,22 +67,24 @@ impl Memory {
     fn estimate(
         table: &TableDescriptor,
         file: &PartitionFile,
-        operation: &Operation,
+        inputs: (&[Row], Option<&Key>),
         target: PartitionSize,
     ) -> Result<Self, ProtocolError> {
-        let (edits, edit_payload, inputs) = input_memory(operation);
+        let (edits, edit_payload, inputs) = input_memory(inputs);
         let rows = file.row_count.checked_add(edits).ok_or_else(limit)?;
         let payload = file
             .payload_bytes
             .checked_add(edit_payload)
             .ok_or_else(limit)?;
         let working = snapshot::memory_shape(table, rows as usize, payload as usize, 0)?;
-        let encoded = (file.byte_size + edit_payload).min(target.bytes() as u64);
+        // A single large row may exceed the soft encoded target.
+        let encoded_target = target.bytes().max(MAX_DECODED_PARTITION_BYTES / 8) as u64;
+        let encoded = (file.byte_size + edit_payload).min(encoded_target);
         Ok(Self {
             reader: partition::read_memory(table, file)?,
-            // Budget both the owned segment and writer scratch. The codec
-            // checks actual encoded growth and can split the segment further.
-            writer: (32 << 20) + 2 * working.min(MAX_DECODED_PARTITION_BYTES as u64) + 4 * encoded,
+            // Budget the bounded segment and scratch, including an oversized
+            // single row. The retained path can reuse the decoder's grant.
+            writer: (32 << 20) + 2 * working.min(2 * SEGMENT_BYTES) + 4 * encoded,
             metadata: PART_BYTES * rows
                 + if matches!(table.schema[&table.key], ColumnType::Utf8) {
                     8 * payload
@@ -98,10 +104,10 @@ impl Memory {
 pub(in crate::engine) fn rewrite_memory(
     table: &TableDescriptor,
     file: &PartitionFile,
-    operation: &Operation,
+    inputs: (&[Row], Option<&Key>),
     target: PartitionSize,
 ) -> Result<u64, ProtocolError> {
-    Ok(Memory::estimate(table, file, operation, target)?.total())
+    Ok(Memory::estimate(table, file, inputs, target)?.total())
 }
 
 pub(in crate::engine) fn rewrite<P>(
@@ -113,7 +119,7 @@ pub(in crate::engine) fn rewrite<P>(
     begin: impl FnOnce(MutationResult, bool) -> Result<P, ProtocolError>,
     mut emit: impl FnMut(&mut P, EncodedPartition) -> Result<(), ProtocolError>,
 ) -> Result<P, ProtocolError> {
-    let memory = Memory::estimate(table, file, operation, target)?;
+    let memory = Memory::estimate(table, file, rewrite_inputs(operation), target)?;
     let task = task_memory_limit().unwrap_or_else(|| memory.total());
     let available = task.checked_sub(memory.inputs).ok_or_else(limit)?;
     let metadata = memory.metadata.min(available / 4);
@@ -398,7 +404,7 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> Buffer<'a, F> 
     ) -> Result<(), ProtocolError> {
         let combined =
             snapshot::memory_shape(self.table, self.rows.len() + 1, self.payload + payload, 0)?;
-        if !self.rows.is_empty() && combined > (budget / 8).min(16 << 20) {
+        if !self.rows.is_empty() && combined > (budget / 8).min(SEGMENT_BYTES) {
             let upper = Some(match key {
                 RowKey::Int64(key) => Key::Int64(key),
                 RowKey::Utf8(key) => Key::Utf8(key.to_owned()),

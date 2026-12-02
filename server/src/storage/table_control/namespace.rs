@@ -2,10 +2,12 @@
 //! the final CAS publishes recovered names and reopens admission together.
 use super::*;
 use crate::protocol::{ErrorCode, ErrorResponse, Outcome, ProtocolError};
+use serde::ser::SerializeMap;
 
 pub const TABLE_NAMESPACE_FORMAT: u32 = 7;
 const MAX_CREATE_BYTES: usize = 2 * super::super::MAX_DECISION_BYTES + MAX_CATALOG_BYTES;
 const CAS_ATTEMPTS: usize = 8;
+const REJECTION_POINTER_BYTES: usize = r#","create_rejections":""#.len() + 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,10 +32,27 @@ struct TableNamespace {
     epoch: u64,
     fence: CatalogFence,
     frozen: bool,
+    #[serde(serialize_with = "serialize_namespace_bindings")]
     names: BTreeMap<String, NamespaceBinding>,
-    /// Radix index from rejected request IDs to their immutable CREATE intents.
+    /// Radix index from rejected request IDs to immutable rejection records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     create_rejections: Option<String>,
+}
+
+fn serialize_namespace_bindings<S: serde::Serializer>(
+    names: &BTreeMap<String, NamespaceBinding>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    // The existing binding decoder accepts both struct fields and positional
+    // tuples. Compact writes also make room in a previously full namespace.
+    let mut map = serializer.serialize_map(Some(names.len()))?;
+    for (name, binding) in names {
+        map.serialize_entry(
+            name,
+            &(binding.table_id, binding.request_id, binding.visible),
+        )?;
+    }
+    map.end()
 }
 
 impl TableNamespace {
@@ -75,6 +94,23 @@ impl TableNamespace {
             .as_deref()
             .map(|hash| parse_hex(hash).ok_or(StorageError::InvalidCatalog))
             .transpose()
+    }
+
+    fn fits_name_reservation(&self) -> bool {
+        // Name admission must leave space for the first rejection pointer
+        // and for decimal growth of the counters during later root writes.
+        // At admission the root is unfrozen and the new binding is hidden.
+        // Both booleans already use the longer spelling (false).
+        let counter_growth = [self.revision, self.epoch, self.fence.scheduler_term]
+            .into_iter()
+            .map(|value| (u64::MAX.ilog10() - value.ilog10()) as usize)
+            .sum::<usize>();
+        let pointer_growth = if self.create_rejections.is_none() {
+            REJECTION_POINTER_BYTES
+        } else {
+            0
+        };
+        bounded(self, MAX_CATALOG_BYTES - counter_growth - pointer_growth).is_ok()
     }
 }
 
@@ -156,16 +192,11 @@ struct CreateIntent {
 
 impl CreateIntent {
     fn new(snapshot: TableSnapshot, decision: Decision) -> Result<Self, StorageError> {
-        let error = ProtocolError::new(
+        let body = create_rejection_body(
+            decision.request_id,
             ErrorCode::Conflict,
             "table name already exists",
-            Outcome::NotApplied,
-        );
-        let body = serde_json::to_string(&ErrorResponse {
-            request_id: Some(decision.request_id),
-            error,
-        })
-        .map_err(|_| StorageError::InvalidCatalog)?;
+        )?;
         Ok(Self {
             format_version: CONTROL_FORMAT,
             snapshot,
@@ -217,6 +248,18 @@ impl CreateIntent {
         decision.validate()?;
         Ok(decision)
     }
+}
+
+fn create_rejection_body(
+    request_id: Uuid,
+    code: ErrorCode,
+    message: &str,
+) -> Result<String, StorageError> {
+    serde_json::to_string(&ErrorResponse {
+        request_id: Some(request_id),
+        error: ProtocolError::new(code, message, Outcome::NotApplied),
+    })
+    .map_err(|_| StorageError::InvalidCatalog)
 }
 
 impl<B: ObjectStore> Storage<B> {
@@ -553,17 +596,34 @@ impl<B: ObjectStore> Storage<B> {
             Err(StorageError::NotFound) => {}
             Err(error) => return Err(error),
         }
-        self.open_range_index(
-            table,
-            &intent.snapshot.index,
-            intent.snapshot.index.key_type,
-        )
-        .await
-        .map_err(referenced)?;
-        let intent = self.stage_create_intent(binding, name, intent).await?;
         let mut root = base.root;
         root.advance()?;
-        let result = if existing.is_some() {
+        if existing.is_none() {
+            root.names.insert(name.to_owned(), reserved);
+        }
+        let rejection = if existing.is_none() && !root.fits_name_reservation() {
+            root.names.remove(name);
+            let decision = self
+                .stage_create_capacity_rejection(table, intent.decision)
+                .await?;
+            Some((decision.id, decision))
+        } else {
+            self.open_range_index(
+                table,
+                &intent.snapshot.index,
+                intent.snapshot.index.key_type,
+            )
+            .await
+            .map_err(referenced)?;
+            let intent = self.stage_create_intent(binding, name, intent).await?;
+            // Legacy index entries use the table UUID to refer to its intent.
+            if existing.is_some() {
+                Some((table, intent.reject()?))
+            } else {
+                None
+            }
+        };
+        let result = if let Some((receipt, decision)) = rejection {
             // Reservation and rejection compete on the same namespace CAS.
             // Only a rejection reachable through that CAS can settle a receipt.
             let (index, pages) = self
@@ -571,16 +631,15 @@ impl<B: ObjectStore> Storage<B> {
                     None,
                     root.rejection_root()?,
                     binding.request_id,
-                    table,
+                    receipt,
                     budget.deadline(),
                 )
                 .await?;
             root.create_rejections = Some(hex(&index));
             self.put_index_pages_scoped(None, pages, budget.deadline())
                 .await?;
-            TableCreateReservation::Rejected(intent.reject()?)
+            TableCreateReservation::Rejected(decision)
         } else {
-            root.names.insert(name.to_owned(), reserved);
             TableCreateReservation::Reserved(reserved)
         };
         match self.replace_table_namespace(root, &base.etag).await {
@@ -604,6 +663,35 @@ impl<B: ObjectStore> Storage<B> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn stage_create_capacity_rejection(
+        &self,
+        table: Uuid,
+        mut decision: Decision,
+    ) -> Result<Decision, StorageError> {
+        // A losing rejection can leave this object behind. Give it an ID
+        // distinct from the original CREATE decision and the legacy index value.
+        let id = loop {
+            let id = nabedra_rt::ids::uuid_v4();
+            if id != table && id != decision.id {
+                break id;
+            }
+        };
+        decision.id = id;
+        decision.response_status = ErrorCode::LimitExceeded.status_code();
+        decision.response_body = create_rejection_body(
+            decision.request_id,
+            ErrorCode::LimitExceeded,
+            "table namespace exceeds size limit",
+        )?;
+        self.write_immutable(
+            &ObjectKey::table_decision(table, id),
+            decision.encode()?,
+            super::super::MAX_DECISION_BYTES,
+        )
+        .await?;
+        Ok(decision)
     }
 
     async fn stage_create_intent(
@@ -647,7 +735,7 @@ impl<B: ObjectStore> Storage<B> {
         let (Some(name), Some(root)) = (binding.create_name(), ns.root.rejection_root()?) else {
             return Ok(None);
         };
-        let Some(table) = self
+        let Some(receipt) = self
             .index_find_scoped(
                 None,
                 &root,
@@ -660,17 +748,37 @@ impl<B: ObjectStore> Storage<B> {
         else {
             return Ok(None);
         };
-        if table != binding.table_id {
-            return Err(StorageError::InvalidCatalog);
-        }
-        let key = ObjectKey::table_create(table);
-        let stored = self
-            .read_table_history_object(&key, MAX_CREATE_BYTES, budget, reads)
-            .await?;
-        let intent: CreateIntent = object(&stored.bytes, MAX_CREATE_BYTES)?;
-        intent.validate(binding, name)?;
+        let table = binding.table_id;
+        let decision = if receipt == table {
+            let key = ObjectKey::table_create(table);
+            let stored = self
+                .read_table_history_object(&key, MAX_CREATE_BYTES, budget, reads)
+                .await?;
+            let intent: CreateIntent = object(&stored.bytes, MAX_CREATE_BYTES)?;
+            intent.validate(binding, name)?;
+            intent.reject()?
+        } else {
+            let key = ObjectKey::table_decision(table, receipt);
+            let stored = self
+                .read_table_history_object(&key, super::super::MAX_DECISION_BYTES, budget, reads)
+                .await?;
+            let decision = Decision::decode(&stored.bytes)?;
+            let request = parse_request(decision.request_body.as_bytes())
+                .map_err(|_| StorageError::InvalidCatalog)?;
+            if decision.id != receipt
+                || decision.request_id != binding.request_id
+                || decision.base_revision != 0
+                || decision.parent.is_some()
+                || decision.response_status != ErrorCode::LimitExceeded.status_code()
+                || !binding.matches_body(decision.request_body.as_bytes())
+                || !matches!(request.operation, Operation::Create(create) if create.name == name)
+            {
+                return Err(StorageError::InvalidCatalog);
+            }
+            decision
+        };
         budget.check_deadline()?;
-        Ok(Some(intent.reject()?))
+        Ok(Some(decision))
     }
 
     pub async fn finish_table_create(

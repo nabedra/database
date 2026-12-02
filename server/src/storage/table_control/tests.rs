@@ -164,10 +164,18 @@ async fn mutation(
 }
 
 async fn drop_table(store: &Storage<SimObjectStore>, head: LoadedTableHead) -> TableRequestBinding {
+    drop_table_with_request(store, head, 200).await
+}
+
+async fn drop_table_with_request(
+    store: &Storage<SimObjectStore>,
+    head: LoadedTableHead,
+    request: u128,
+) -> TableRequestBinding {
     let table = head.table_id();
     let decision = decision(
-        650,
-        200,
+        request + 450,
+        request,
         Some(&head),
         "table.drop",
         json!({"table_id": table}),
@@ -739,6 +747,284 @@ async fn create_conflict_is_durable_across_lost_reply_drop_recreate_and_takeover
             .unwrap()
             .table_id(),
         successor
+    );
+}
+
+enum NamespaceFixture {
+    Compact,
+    Legacy,
+}
+
+// Fill a namespace to its writable name limit without creating thousands of
+// table heads. Tests only operate on the real table and the CREATE under test.
+async fn fill_namespace(backend: &SimObjectStore, layout: NamespaceFixture) {
+    let catalog = key(ObjectKey::table_namespace());
+    let (bytes, etag) = backend.object(&catalog).unwrap();
+    let mut root: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let encode_binding = |table, request, visible| match layout {
+        NamespaceFixture::Compact => json!([table, request, visible]),
+        NamespaceFixture::Legacy => {
+            json!({"table_id": table, "request_id": request, "visible": visible})
+        }
+    };
+    let names = root["names"].as_object_mut().unwrap();
+    for binding in names.values_mut() {
+        *binding = if binding.is_object() {
+            encode_binding(
+                binding["table_id"].clone(),
+                binding["request_id"].clone(),
+                binding["visible"].clone(),
+            )
+        } else {
+            encode_binding(binding[0].clone(), binding[1].clone(), binding[2].clone())
+        };
+    }
+    let mut max_metadata = root.clone();
+    if matches!(layout, NamespaceFixture::Compact) {
+        max_metadata["revision"] = json!(u64::MAX);
+        max_metadata["epoch"] = json!(u64::MAX);
+        max_metadata["fence"]["scheduler_term"] = json!(u64::MAX);
+        max_metadata["create_rejections"] = json!("0".repeat(64));
+    }
+    let base_bytes = serde_json::to_vec(&max_metadata).unwrap().len();
+    let mut remaining = MAX_CATALOG_BYTES - base_bytes;
+    let names = root["names"].as_object_mut().unwrap();
+    // The comma, quoted name and colon add four bytes beyond the name itself.
+    let entry_overhead = encode_binding(json!(id(1)), json!(id(1)), json!(false))
+        .to_string()
+        .len()
+        + 4;
+    let min_entry = entry_overhead + 9;
+    let max_entry = entry_overhead + 64;
+    for i in 0.. {
+        let size = if remaining > max_entry {
+            max_entry.min(remaining - min_entry)
+        } else {
+            remaining
+        };
+        let name = format!("f{i:08}{}", "x".repeat(size - min_entry));
+        names.insert(
+            name,
+            encode_binding(json!(id(10_000 + i)), json!(id(20_000 + i)), json!(false)),
+        );
+        remaining -= size;
+        if remaining == 0 {
+            break;
+        }
+    }
+    max_metadata["names"] = root["names"].clone();
+    assert_eq!(
+        serde_json::to_vec(&max_metadata).unwrap().len(),
+        MAX_CATALOG_BYTES
+    );
+    backend
+        .put(
+            &catalog,
+            serde_json::to_vec(&root).unwrap(),
+            WriteCondition::Match(&etag),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn create_capacity_rejection_replays_exactly_after_lost_reply_and_recreate() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "table_to_drop", 100).await;
+    let head = store
+        .finish_table_create(fence(1), table, "table_to_drop")
+        .await
+        .unwrap();
+    fill_namespace(&backend, NamespaceFixture::Compact).await;
+
+    let (binding, snapshot, mut candidate) =
+        create_candidate(&store, fence(1), id(11), "new_name", 101).await;
+    backend.inject(Rule::put(&key(ObjectKey::catalog()), Fault::LostResponse));
+    let TableCreateReservation::Rejected(expected) = store
+        .reserve_table(
+            fence(1),
+            &binding,
+            "new_name",
+            snapshot.clone(),
+            candidate.clone(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("namespace capacity must settle as a rejection");
+    };
+    assert_eq!(expected.response_status, 413);
+    assert_eq!(expected.request_body, candidate.request_body);
+    let response: crate::protocol::ErrorResponse =
+        serde_json::from_str(&expected.response_body).unwrap();
+    assert_eq!(response.request_id, Some(binding.request_id()));
+    assert_eq!(
+        response.error.code,
+        crate::protocol::ErrorCode::LimitExceeded
+    );
+    assert_eq!(response.error.outcome, crate::protocol::Outcome::NotApplied);
+    assert_eq!(response.error.message, "table namespace exceeds size limit");
+    assert_eq!(
+        store.load_table_head(binding.table_id()).await,
+        Err(StorageError::NotFound)
+    );
+
+    drop_table(&store, head).await;
+    store.finish_table_drop(fence(1), table).await.unwrap();
+    let restarted = storage(backend);
+    let binding = restarted
+        .load_table_request(binding.request_id())
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        Some(expected.clone())
+    );
+    candidate.id = id(802);
+    assert_eq!(
+        restarted
+            .reserve_table(fence(1), &binding, "new_name", snapshot, candidate)
+            .await
+            .unwrap(),
+        TableCreateReservation::Rejected(expected.clone())
+    );
+    let successor = id(12);
+    reserve(&restarted, fence(1), successor, "new_name", 102).await;
+    let successor_head = restarted
+        .finish_table_create(fence(1), successor, "new_name")
+        .await
+        .unwrap();
+    drop_table_with_request(&restarted, successor_head, 201).await;
+    restarted
+        .finish_table_drop(fence(1), successor)
+        .await
+        .unwrap();
+    let replacement = id(13);
+    reserve(&restarted, fence(1), replacement, "new_name", 103).await;
+    restarted
+        .finish_table_create(fence(1), replacement, "new_name")
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        Some(expected)
+    );
+    assert_eq!(
+        restarted
+            .load_table_namespace()
+            .await
+            .unwrap()
+            .resolve("new_name"),
+        Some(replacement)
+    );
+}
+
+#[tokio::test]
+async fn delayed_create_capacity_rejection_cannot_override_success() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "table_to_drop", 100).await;
+    let head = store
+        .finish_table_create(fence(1), table, "table_to_drop")
+        .await
+        .unwrap();
+    fill_namespace(&backend, NamespaceFixture::Compact).await;
+    let (binding, snapshot, candidate) =
+        create_candidate(&store, fence(1), id(11), "new_name", 101).await;
+    backend.inject(Rule::put(
+        &key(ObjectKey::catalog()),
+        Fault::DelayApply { steps: 1000 },
+    ));
+    assert_eq!(
+        store
+            .reserve_table(
+                fence(1),
+                &binding,
+                "new_name",
+                snapshot.clone(),
+                candidate.clone()
+            )
+            .await,
+        Err(StorageError::Ambiguous)
+    );
+    assert_eq!(backend.delayed_len(), 1);
+    assert_eq!(
+        store
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        None
+    );
+
+    drop_table(&store, head).await;
+    store.finish_table_drop(fence(1), table).await.unwrap();
+    assert!(matches!(
+        store
+            .reserve_table(fence(1), &binding, "new_name", snapshot, candidate.clone())
+            .await
+            .unwrap(),
+        TableCreateReservation::Reserved(_)
+    ));
+    backend.apply_delayed();
+    store
+        .finish_table_create(fence(1), binding.table_id(), "new_name")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        Some(candidate)
+    );
+}
+
+#[tokio::test]
+async fn first_create_rejection_fits_a_full_legacy_namespace() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    reserve(&store, fence(1), id(10), "a", 100).await;
+    store
+        .finish_table_create(fence(1), id(10), "a")
+        .await
+        .unwrap();
+    fill_namespace(&backend, NamespaceFixture::Legacy).await;
+    let (binding, snapshot, decision) = create_candidate(&store, fence(1), id(11), "a", 101).await;
+    let TableCreateReservation::Rejected(expected) = store
+        .reserve_table(fence(1), &binding, "a", snapshot, decision)
+        .await
+        .unwrap()
+    else {
+        panic!("occupied name must settle as a conflict");
+    };
+    assert_eq!(expected.response_status, 409);
+    assert_eq!(
+        storage(backend)
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        Some(expected)
     );
 }
 
