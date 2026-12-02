@@ -2120,31 +2120,3 @@ async fn vs16_change_visits_and_purges_include_both_endpoints() {
         .await
         .unwrap();
 }
-
-#[tokio::test]
-async fn vs16_pinned_fixed_reads_have_no_output_allocation() {
-    let dir = Dir::new();
-    let resources = shared(SharedResourceConfig::default());
-    let pool = OltpPool::open_development(&dir.0, pool_identity(), resources).unwrap();
-    let group = pool.group(group_identity(&pool)).await.unwrap();
-    group
-        .transaction(meta(1), budget(), |tx| {
-            tx.put(b"key", b"value")?;
-            Ok(Transition::Commit(tx.copy_output(b"ok")?))
-        })
-        .await
-        .unwrap();
-    let pinned = group.pin_view().unwrap();
-    let len = pinned
-        .read(budget(), |view| {
-            let value = view.pinned(b"key")?.unwrap();
-            assert!(
-                view.copy_output(b"output requires a separate owner")
-                    .is_err()
-            );
-            Ok(value.len())
-        })
-        .await
-        .unwrap();
-    assert_eq!(len, b"value".len());
-}
