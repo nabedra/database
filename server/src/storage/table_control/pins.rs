@@ -5,6 +5,7 @@ use crate::storage::listing::{data_prefix, validate_limit, validate_version_page
 
 pub(super) const MAX_READER_PINS: usize = 1024;
 const CAS_ATTEMPTS: usize = 8;
+const MAX_STREAM_READERS: usize = 96;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +47,152 @@ pub enum SweepOutcome {
     Empty,
 }
 
+/// Scoped to one database, table generation and stream pin. The revision
+/// prevents an empty -> borrowed -> empty cycle from reviving a stale CAS.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StreamPinActivity {
+    revision: u64,
+    term: u64,
+    terminal: bool,
+    readers: BTreeSet<Uuid>,
+}
+
 impl<B: ObjectStore> Storage<B> {
+    async fn read_stream_pin_activity(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<(StreamPinActivity, Option<String>), StorageError> {
+        match self.read(key, SMALL_CONTROL_BYTES).await {
+            Ok(stored) => Ok((
+                object(&stored.bytes, SMALL_CONTROL_BYTES)?,
+                Some(stored.etag),
+            )),
+            Err(StorageError::NotFound) => Ok((StreamPinActivity::default(), None)),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn update_stream_pin(
+        &self,
+        key: &ObjectKey,
+        mut edit: impl FnMut(&mut StreamPinActivity) -> Result<bool, StorageError> + Send,
+    ) -> Result<StreamPinActivity, StorageError> {
+        for _ in 0..CAS_ATTEMPTS {
+            let (mut state, etag) = self.read_stream_pin_activity(key).await?;
+            if !edit(&mut state)? {
+                return Ok(state);
+            }
+            state.revision = state
+                .revision
+                .checked_add(1)
+                .ok_or(StorageError::LimitExceeded)?;
+            let condition = etag
+                .as_deref()
+                .map_or(WriteCondition::Create, WriteCondition::Match);
+            match self
+                .put(key, bounded(&state, SMALL_CONTROL_BYTES)?, condition)
+                .await
+            {
+                Ok(etag) if !etag.is_empty() => return Ok(state),
+                Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StorageError::Ambiguous)
+    }
+
+    /// Register before proving or using the pinned data. The terminal CAS
+    /// closes admission in every term while preserving already admitted reads.
+    pub(crate) async fn begin_stream_pin_read(
+        &self,
+        table: Uuid,
+        pin: Uuid,
+        term: u64,
+        reader: Uuid,
+    ) -> Result<(), StorageError> {
+        self.update_stream_pin(&ObjectKey::stream_pin_activity(table, pin), |state| {
+            if state.terminal {
+                return Err(StorageError::NotFound);
+            }
+            if state.term > term {
+                return Err(StorageError::Conflict);
+            }
+            if state.readers.contains(&reader) {
+                return Ok(false);
+            }
+            if state.readers.len() >= MAX_STREAM_READERS {
+                return Err(StorageError::LimitExceeded);
+            }
+            state.term = term;
+            state.readers.insert(reader);
+            Ok(true)
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn finish_stream_pin_read(
+        &self,
+        table: Uuid,
+        pin: Uuid,
+        reader: Uuid,
+    ) -> Result<(), StorageError> {
+        let state = self
+            .update_stream_pin(&ObjectKey::stream_pin_activity(table, pin), |state| {
+                let present = state.readers.remove(&reader);
+                // Advance even if absent while open. A cancelled acquisition's
+                // conditional PUT may still be in flight.
+                Ok(present || !state.terminal)
+            })
+            .await?;
+        if state.terminal
+            && state.readers.is_empty()
+            && let Err(error) = self.release_reader_pin(table, pin).await
+        {
+            eprintln!("nabedra-db: OLAP stream pin release will need recovery ({error})");
+        }
+        Ok(())
+    }
+
+    /// Persist the last user's release request before discarding its scan.
+    /// Maintenance can finish this after a crash, once every read has settled.
+    pub(crate) async fn seal_stream_pin(
+        &self,
+        table: Uuid,
+        pin: Uuid,
+        term: u64,
+    ) -> Result<(), StorageError> {
+        let state = self
+            .update_stream_pin(&ObjectKey::stream_pin_activity(table, pin), |state| {
+                if state.terminal {
+                    return Ok(false);
+                }
+                if state.term > term {
+                    return Err(StorageError::Conflict);
+                }
+                state.term = term;
+                state.terminal = true;
+                Ok(true)
+            })
+            .await?;
+        if state.readers.is_empty() {
+            self.release_reader_pin(table, pin).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn stream_pin_is_sealed(
+        &self,
+        table: Uuid,
+        pin: Uuid,
+    ) -> Result<bool, StorageError> {
+        let (state, _) = self
+            .read_stream_pin_activity(&ObjectKey::stream_pin_activity(table, pin))
+            .await?;
+        Ok(state.terminal)
+    }
+
     /// Acquire before accessing either index pages or shards. A retry may recover
     /// an active pin, even after retirement. A losing first attempt can reuse
     /// its ID only while the staged snapshot remains the current snapshot.
@@ -188,7 +334,16 @@ impl<B: ObjectStore> Storage<B> {
                 Ok(true)
             }
             Ok(_) => Err(StorageError::InvalidCatalog),
-            Err(StorageError::NotFound) => Ok(false),
+            Err(StorageError::NotFound) => {
+                let (state, _) = self
+                    .read_stream_pin_activity(&ObjectKey::stream_pin_activity(table, pin_id))
+                    .await?;
+                if !state.terminal || !state.readers.is_empty() {
+                    return Ok(false);
+                }
+                self.release_reader_pin(table, pin_id).await?;
+                Ok(true)
+            }
             Err(error) => Err(error),
         }
     }

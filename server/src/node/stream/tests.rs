@@ -3,7 +3,10 @@ use super::*;
 use crate::{
     config::WorkerResources,
     partition_size::PartitionSize,
-    storage::{CatalogFence, Download, Namespace, ObjectAccessError, StorageError, WriteCondition},
+    storage::{
+        CatalogFence, Download, FenceTransition, Namespace, ObjectAccessError, StorageError,
+        SweepOutcome, VersionCursor, VersionPage, WriteCondition,
+    },
     test_storage::{Fake, ReadGate},
     worker_pool::WorkerThreads,
 };
@@ -53,6 +56,19 @@ impl ObjectStore for Store {
         condition: WriteCondition<'_>,
     ) -> Result<String, StorageError> {
         self.inner.put(key, body, condition).await
+    }
+
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        cursor: Option<&VersionCursor>,
+        limit: usize,
+    ) -> Result<VersionPage, StorageError> {
+        self.inner.list_versions(prefix, cursor, limit).await
+    }
+
+    async fn delete_version(&self, key: &str, version: &str) -> Result<(), StorageError> {
+        self.inner.delete_version(key, version).await
     }
 }
 
@@ -633,7 +649,7 @@ async fn st03_replica_byte_ceiling_and_expiry_release() {
         .release_reader_pin(table, pin.pin_id())
         .await
         .unwrap();
-    registry.forget_expired_pin(pin.pin_id(), expiry);
+    registry.forget_expired_pin(&pending.entry.key.scope, pin, expiry);
     drop(pending);
     let expired = registry.get(&entry.key).unwrap();
     assert!(expired.entry.scan.is_none() && !expired.entry.active(expiry));
@@ -647,7 +663,164 @@ async fn st03_replica_byte_ceiling_and_expiry_release() {
             .unwrap()
             .is_some()
     );
+    registry.forget_expired_pin(
+        &entry.key.scope,
+        entry.scan.as_ref().unwrap().durable_pin().unwrap(),
+        u64::MAX,
+    );
     registry.reap(u64::MAX);
     assert_eq!(pool.scheduler().usage(), vec![(0, 0, baseline)]);
+    threads.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn st04_old_term_pin_release_waits_for_reads_and_resumes_after_failure() {
+    old_term_pin_release(false).await;
+}
+
+#[tokio::test]
+async fn st04_old_term_expiry_waits_for_reads_and_resumes_after_failure() {
+    old_term_pin_release(true).await;
+}
+
+async fn old_term_pin_release(expire: bool) {
+    let (engine, threads, run, table) = seeded().await;
+    let old = Local::new();
+    let new = Local::new();
+    let body = open(run, table, 0);
+    let key = Key {
+        scope: Scope::from_context(None).unwrap(),
+        id: body.request_id,
+    };
+    let opened = opened(&old, &engine, run, body).await;
+    assert!(matches!(
+        old.call(&engine, run, request(&opened, 0)).await.unwrap(),
+        Reply::Batch(_)
+    ));
+    let checkpoint = old.registry.get(&key).unwrap();
+    checkpoint.activity.reader.lock().unwrap().take();
+    let pin = checkpoint
+        .entry
+        .scan
+        .as_ref()
+        .unwrap()
+        .durable_pin()
+        .unwrap();
+    new.registry.set_run(run, false).unwrap();
+    let mut recovered = checkpoint.entry.clone();
+    if expire {
+        recovered.idle_at = now_ms();
+    }
+    new.registry
+        .install(
+            recovered,
+            None,
+            record_bytes(&checkpoint.entry).unwrap(),
+            engine.worker_pool().scheduler(),
+            now_ms(),
+        )
+        .unwrap()
+        .unwrap();
+
+    let storage = engine.storage();
+    operation(&engine, "table.drop", json!({"table_id": table})).await;
+    let gate = Arc::new(ReadGate::default());
+    *storage.backend().next_partition.lock().unwrap() = Some(gate.clone());
+    let demand = old.call(&engine, run, request(&opened, 1));
+    tokio::pin!(demand);
+    assert!(futures_util::poll!(&mut demand).is_pending());
+    gate.entered
+        .try_acquire()
+        .expect("old coordinator did not reach the partition read")
+        .forget();
+
+    let next = CatalogFence {
+        run_id: run,
+        scheduler_term: 2,
+    };
+    storage
+        .freeze_table_namespace(pin.fence(), next, FenceTransition::Takeover)
+        .await
+        .unwrap();
+    storage.recover_table_namespace(next).await.unwrap();
+    if expire {
+        let driver = LocalDriver {
+            registry: new.registry.clone(),
+            changes: new.changes.clone(),
+            engine: engine.clone(),
+            run,
+        };
+        let expired = new.registry.expired_pin(None, now_ms()).unwrap();
+        reclaim_expired(&driver, expired).await.unwrap();
+    } else {
+        assert!(matches!(
+            new.call(
+                &engine,
+                run,
+                Request::Close {
+                    run_id: run,
+                    stream_id: opened.stream_id
+                }
+            )
+            .await
+            .unwrap(),
+            Reply::Closed
+        ));
+    }
+    assert_eq!(
+        storage.sweep_retired_table(table, 128).await.unwrap(),
+        SweepOutcome::Pinned
+    );
+    assert_eq!(
+        storage
+            .begin_stream_pin_read(table, pin.pin_id(), 1, nabedra_rt::ids::uuid_v4())
+            .await,
+        Err(StorageError::NotFound)
+    );
+    assert!(
+        !storage
+            .resume_reader_pin_release(table, pin.pin_id())
+            .await
+            .unwrap()
+    );
+
+    // Fail the first physical release after the reader drains. A fresh
+    // maintenance pass must find the terminal fence and finish the release.
+    let marker = format!(
+        "stream-worker-test/table-control/pin-releases/{table}/{}.json",
+        pin.pin_id()
+    );
+    storage
+        .backend()
+        .inner
+        .state
+        .lock()
+        .unwrap()
+        .put_faults
+        .insert(marker, (StorageError::Unavailable, false));
+    gate.release.add_permits(1);
+    assert!(
+        nabedra_rt::time::timeout(Duration::from_secs(5), &mut demand)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        storage.sweep_retired_table(table, 128).await.unwrap(),
+        SweepOutcome::Pinned
+    );
+    assert!(
+        storage
+            .resume_reader_pin_release(table, pin.pin_id())
+            .await
+            .unwrap()
+    );
+    assert!(
+        matches!(storage.sweep_retired_table(table, 128).await.unwrap(), SweepOutcome::Deleted(n) if n > 0)
+    );
+    assert_eq!(
+        storage.sweep_retired_table(table, 128).await.unwrap(),
+        SweepOutcome::Empty
+    );
     threads.shutdown().await.unwrap();
 }

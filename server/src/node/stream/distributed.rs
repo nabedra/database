@@ -465,11 +465,23 @@ pub(in crate::node) fn start_pin_reaper(
             }
             if let Some(record) = worker.queue.streams.expired_pin(after.as_ref(), now_ms()) {
                 after = Some(record.entry.key.clone());
-                let driver = WorkerDriver(worker.clone(), record.entry.version.term);
-                let _ = nabedra_rt::time::timeout(
-                    Duration::from_secs(5),
-                    super::reclaim_expired(&driver, record),
-                )
+                let _ = nabedra_rt::time::timeout(Duration::from_secs(5), async {
+                    let root = worker.root().await?;
+                    let driver = WorkerDriver(worker.clone(), root.scheduler.scheduler_term);
+                    if scheduler(&root)?.node_id
+                        == worker
+                            .signer
+                            .sender()
+                            .node_id()
+                            .ok_or_else(wire::unavailable)?
+                    {
+                        super::reclaim_expired(&driver, record).await
+                    } else {
+                        // Keep expired copies for takeover until a
+                        // durable terminal fence can drive reclamation.
+                        super::observe_expired_release(&driver, &record).await
+                    }
+                })
                 .await;
             } else {
                 after = None;

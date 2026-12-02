@@ -700,6 +700,31 @@ def recovery_deadline(cluster, table, rows, extra, evidence):
     evidence.append('ST04/R01/Q03: takeover kept its acknowledged page cursor across a deadline and an ordinary read settled while the next peer page was held')
 
 
+def retired_pin_takeover(cluster, evidence):
+    for worker in (10, 20):
+        cluster.start_worker(worker, 1)
+    table, rows = seed(cluster)
+    opened = cluster.open(cluster.open_body(table))
+    assert cluster.batch(opened, 0).json()['rows'] == rows[:3]
+    former = cluster.control()['scheduler']
+
+    def objects():
+        with sqlite3.connect(cluster.database) as db:
+            return db.execute('SELECT key FROM objects WHERE key LIKE ?',
+                              (f'scheduler/tables/{table}/%',)).fetchall()
+
+    assert cluster.terminal(cluster.submit('table.drop', {'table_id': table}))['state'] == 'succeeded'
+    assert objects(), 'DROP reclaimed data while the stream was pinned'
+    process, _, _ = cluster.workers[former['coordinator_node']]
+    process.kill()
+    assert process.wait(8) == -signal.SIGKILL
+    cluster.takeover(former['coordinator_node'], former['scheduler_term'], opened['run_id'])
+    assert cluster.ready_run()['run_id'] == opened['run_id']
+    cluster.fetch('DELETE', batch_path(opened)).empty()
+    wait_for(lambda: not objects(), 'the recovered stream left its retired generation pinned', 20)
+    evidence.append('ST04/R01: the recovered stream released its retired table after same-run takeover')
+
+
 def cold_start(cluster, table, rows, extra, evidence):
     body = cluster.open_body(table)
     proxy = PublicFaultProxy(extra)
@@ -747,7 +772,8 @@ def main():
     parser.add_argument('--legacy-binary', type=Path)
     parser.add_argument('--evidence', type=Path)
     parser.add_argument('--scenario', choices=('all', 'leases', 'replies', 'overlap', 'failover', 'stale',
-                                               'stale-rpc', 'recovery-deadline', 'legacy-join', 'cold'), default='all')
+                                               'stale-rpc', 'recovery-deadline', 'retired-pin-takeover',
+                                               'legacy-join', 'cold'), default='all')
     args = parser.parse_args()
     if args.scenario == 'legacy-join' and args.legacy_binary is None:
         parser.error('--legacy-binary is required for legacy-join')
@@ -760,6 +786,8 @@ def main():
             try:
                 if args.scenario == 'legacy-join':
                     join_with_legacy_peer(cluster, args.legacy_binary.resolve(), evidence)
+                elif args.scenario == 'retired-pin-takeover':
+                    retired_pin_takeover(cluster, evidence)
                 else:
                     for worker in (10, 20, 30):
                         cluster.start_worker(worker, 1)

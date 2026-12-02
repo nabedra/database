@@ -12,6 +12,7 @@ for run in 1 2 3 4 5; do
   python3 -u scripts/testing/realenv/rel_e2e_olap.py replacement --directory "$trial/$run" ||
     { tail -n 100 "$trial/$run"/*.log >&2; exit 1; }
 done
+python3 scripts/acceptance_olap_streaming.py --binary server/target/release/nabedra-db --scenario retired-pin-takeover
 ''']
 cwd = "."
 timeout_s = 2100

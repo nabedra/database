@@ -7,7 +7,10 @@ use crate::{
     engine::stream::{Cursor, PinnedScan, ScanReader},
     protocol::{ErrorCode, ProtocolError},
     scheduling::{MemoryCharge, ResourceScheduler},
-    storage::context::{RequestContext, StorageKey},
+    storage::{
+        ReaderPin,
+        context::{RequestContext, StorageKey},
+    },
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -77,6 +80,28 @@ impl Scope {
 pub(super) struct Key {
     pub scope: Scope,
     pub id: Uuid,
+}
+
+type PinKey = (Option<StorageKey>, Uuid, Uuid);
+
+fn pin_key(scope: &Scope, pin: &ReaderPin) -> PinKey {
+    (
+        scope.storage.clone(),
+        pin.snapshot().descriptor.id,
+        pin.pin_id(),
+    )
+}
+
+fn matches_pin(entry: &Entry, scope: &Scope, pin: &ReaderPin) -> bool {
+    entry.key.scope.storage == scope.storage
+        && entry
+            .scan
+            .as_ref()
+            .and_then(|scan| scan.durable_pin())
+            .is_some_and(|active| {
+                active.pin_id() == pin.pin_id()
+                    && active.snapshot().descriptor.id == pin.snapshot().descriptor.id
+            })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -294,7 +319,7 @@ impl Recovery {
 
 pub(in crate::node) struct Registry {
     state: Mutex<State>,
-    pin_gates: Mutex<BTreeMap<Uuid, std::sync::Weak<tokio::sync::RwLock<()>>>>,
+    pin_gates: Mutex<BTreeMap<PinKey, std::sync::Weak<tokio::sync::RwLock<()>>>>,
     pub(super) recovery: tokio::sync::Mutex<Option<Recovery>>,
     pub speculation: Arc<Semaphore>,
     pub outputs: Arc<Semaphore>,
@@ -555,7 +580,8 @@ impl Registry {
         }
     }
 
-    pub(super) fn pin_gate(&self, pin: Uuid) -> Arc<tokio::sync::RwLock<()>> {
+    pub(super) fn pin_gate(&self, scope: &Scope, pin: &ReaderPin) -> Arc<tokio::sync::RwLock<()>> {
+        let pin = pin_key(scope, pin);
         let mut gates = self.pin_gates.lock().unwrap();
         gates.retain(|_, gate| gate.strong_count() > 0);
         if let Some(gate) = gates.get(&pin).and_then(|gate| gate.upgrade()) {
@@ -584,31 +610,26 @@ impl Registry {
             .cloned()
     }
 
-    pub(super) fn forget_expired_pin(&self, pin: Uuid, now: u64) {
+    pub(super) fn forget_expired_pin(&self, scope: &Scope, pin: &ReaderPin, now: u64) {
         let mut state = self.state.lock().unwrap();
         for record in state.entries.values_mut() {
-            if !record.entry.active(now)
-                && record
-                    .entry
-                    .scan
-                    .as_ref()
-                    .and_then(|scan| scan.durable_pin())
-                    .is_some_and(|active| active.pin_id() == pin)
-            {
+            if !record.entry.active(now) && matches_pin(&record.entry, scope, pin) {
                 *record = compact_record(record, now);
             }
         }
     }
 
-    pub(super) fn uses_pin(&self, pin: Uuid, now: u64) -> bool {
+    pub(super) fn uses_pin(
+        &self,
+        scope: &Scope,
+        pin: &ReaderPin,
+        closing: Option<&Key>,
+        now: u64,
+    ) -> bool {
         self.state.lock().unwrap().entries.values().any(|record| {
             record.entry.active(now)
-                && record
-                    .entry
-                    .scan
-                    .as_ref()
-                    .and_then(|scan| scan.durable_pin())
-                    .is_some_and(|active| active.pin_id() == pin)
+                && closing != Some(&record.entry.key)
+                && matches_pin(&record.entry, scope, pin)
         })
     }
 
@@ -715,7 +736,14 @@ impl State {
             return Err(wire::unavailable());
         }
         self.reap(now);
-        entry.compact(now);
+        let durable = entry
+            .scan
+            .as_ref()
+            .and_then(|scan| scan.durable_pin())
+            .is_some();
+        if !durable {
+            entry.compact(now);
+        }
         let previous = self.entries.get(&entry.key);
         if expect.is_some_and(|expect| expect != previous.map(|record| record.entry.version)) {
             return Err(wire::conflict());
@@ -750,7 +778,7 @@ impl State {
                 }
             }
         }
-        if !entry.retained(now) {
+        if !entry.retained(now) && !durable && previous.is_none() {
             return Ok(None);
         }
         if previous.is_none() {
@@ -808,14 +836,21 @@ impl State {
     fn reap(&mut self, now: u64) {
         self.deliveries.retain(|_, hold| hold.idle_at > now);
         self.entries.retain(|_, record| {
-            if !record.entry.retained(now) {
+            let durable = record
+                .entry
+                .scan
+                .as_ref()
+                .and_then(|scan| scan.durable_pin())
+                .is_some();
+            if !record.entry.retained(now) && !durable {
                 record.activity.clear();
                 return false;
             }
             if !record.entry.active(now) {
                 record.activity.clear();
                 // Keep the charged descriptor until the I/O owner has
-                // drained the pin or the bounded receipt lifetime ends.
+                // durably sealed the pin. A surviving holder can retry cleanup
+                // even if scheduler recovery outlasts the receipt lifetime.
                 if record
                     .entry
                     .scan

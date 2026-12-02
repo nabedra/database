@@ -58,8 +58,8 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
     for table in controls.table_ids {
         let result = async {
             let head = storage.load_table_head(table).await?;
-            // Only a durable marker proves that a pin's owner drained it.
-            // A lease timeout or scheduler takeover alone is insufficient.
+            // A terminal stream fence can resume here after close crashes.
+            // Pin removal still requires settlement of every admitted read.
             if head.state() == TableHeadState::Retired {
                 storage.finish_table_drop(fence, table).await?;
             }

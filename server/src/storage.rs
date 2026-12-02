@@ -106,6 +106,11 @@ impl ObjectKey {
     pub(super) fn table_pin_release(table: Uuid, pin: Uuid) -> Self {
         Self(format!("table-control/pin-releases/{table}/{pin}.json"))
     }
+    pub(super) fn stream_pin_activity(table: Uuid, pin: Uuid) -> Self {
+        Self(format!(
+            "table-control/stream-pin-activity/{table}/{pin}.json"
+        ))
+    }
     pub fn range_index_page(table: Uuid, hash: &[u8; 32]) -> Self {
         Self(format!(
             "tables/{table}/index/{}",
@@ -124,6 +129,7 @@ impl ObjectKey {
             || self.0 == "cluster/bootstrap.json"
             || self.0.starts_with("cluster/heartbeats/")
             || self.0.starts_with("table-control/heads/")
+            || self.0.starts_with("table-control/stream-pin-activity/")
     }
     pub fn snapshot(table_id: Uuid, commit_id: Uuid) -> Self {
         Self(format!("tables/{table_id}/{commit_id}.parquet"))
@@ -206,6 +212,7 @@ impl ObjectKey {
                     "decisions" => Self::table_decision(table, leaf),
                     "pins" => Self::table_pin(table, leaf),
                     "pin-releases" => Self::table_pin_release(table, leaf),
+                    "stream-pin-activity" => Self::stream_pin_activity(table, leaf),
                     _ => return Err(StorageError::InvalidPath),
                 }
             };
