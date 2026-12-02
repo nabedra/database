@@ -155,14 +155,20 @@ pub(in crate::engine) fn collect_projected(
         columns.push(index);
     }
     let limit = super::collect_candidate_limit(query);
+    let key_ascending = query
+        .order_by
+        .as_ref()
+        .is_none_or(|order| order.column == table.key && !order.desc);
     let mut candidates: BinaryHeap<(super::OrderedRow<'_>, usize)> = BinaryHeap::new();
     let mut payload_bytes = 0usize;
     let (source, payload) =
         snapshot::scan_partition_batches(table, bytes, file, columns, |batch| {
-            if limit == 0 {
-                return Ok(());
-            }
-            for index in matching_indices(query, batch) {
+            let take = if key_ascending || limit == 0 {
+                limit - candidates.len()
+            } else {
+                batch.num_rows()
+            };
+            for index in matching_indices(query, batch).take(take) {
                 let candidate = BatchRow { batch, index };
                 let payload = candidate.payload(kept.iter().copied());
                 crate::scheduling::with_task_limit(output_limit, || {
