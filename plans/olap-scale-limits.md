@@ -1,6 +1,6 @@
 # OLAP growth across bounded shards and metadata pages
 
-Proposed for review against main at 1489baea. This document records design decisions. The new protocol still needs an independent failure review, a model and passing model-check evidence.
+The user accepted the growth, membership and exact-count contracts and asked to preserve common-case performance. The namespace and growth models passed on design revision af7d8fd3. [Namespace recovery model](https://github.com/nabedra/database/actions/runs/46905640312/job/143547057864) ? [Paged growth model](https://github.com/nabedra/database/actions/runs/46905640312/job/143547057885)
 
 ## Public contract
 
@@ -34,6 +34,12 @@ Freeze new reservations before takeover. Enumerate all visible and initializing 
 The old 100,000-row cap is gone. Today's durable range-index summaries still use checked u64 sums for rows, shards and payload bytes. Its codec stores fixed-width sums, and validation/building imposes a 32-level index height. Stream code also converts global shard ordinals to usize. Raising the constants alone leaves future growth ceilings.
 
 Use key-based seek/resume and opaque page/path cursors for traversal, with bounded decoding per page. Use extensible exact nonnegative integers for totals that must remain global, including query.count and count aggregates. Carry these exactly through storage, execution, replication, HTTP and SDKs. Define a canonical decimal string wire representation, Python int and TypeScript bigint. Keep per-shard row offsets and per-request upload indices bounded. Eliminate narrowing conversions of global positions. Separate traversal integrity (hashes, strictly advancing ranges and acyclic paths) from an arbitrary maximum valid tree height. If an expanding summary or cursor can exceed a page, indirect it through bounded storage or avoid materializing it in the parent. Version the new on-disk and wire formats, with a fresh namespace for the demo. Old software must reject the new format before modifying it.
+
+### Common-case performance
+
+Keep row, shard and byte counters in a machine word while they fit. Use checked arithmetic and widen only on overflow. Common small-count lookup, insert, COUNT and cursor advancement must avoid allocating big integers. Use canonical decimal strings at the new public count boundary and preserve exact integer decoding in Python and TypeScript. Bound per-page and per-shard allocations before reading or decoding. A page split or a total that widens must not force a full metadata scan or a table-sized allocation. Charge multi-page scratch space to the worker budget.
+
+Before acceptance, compare base 1489baea and the implementation head on the same runner using alternating trials. Hold the dataset, cluster topology, object store, request mix, resource budgets and durability settings fixed. Measure common COUNT, point lookup, insert, CREATE/DROP and recovery at both small and enlarged namespace sizes. Record median and tail latency, throughput, object requests and peak resident memory, including recovery's coordinator peak. For each comparison, verify the returned rows and counts and report workload sizes, runner, SHAs and uncertainty. Investigate statistically significant regressions under the repository's existing performance rubric before accepting the change.
 
 ### Failure properties and cost
 
