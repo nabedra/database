@@ -17,7 +17,7 @@ import time
 import uuid
 
 from nabedra import Database
-from rel_e2e_olap import LocalCluster, QUERY, ROOT, TOKEN, report
+from rel_e2e_olap import LocalCluster, QUERY, ROOT, TOKEN, report, scheduler_state
 from acceptance_nodes import call
 from acceptance_scheduler import wait_for
 
@@ -156,8 +156,10 @@ def rss_peak(process):
 
 
 def coordinator_peaks(cluster):
-    scheduler = cluster.read_object("cluster/control.json")["scheduler"]
-    coordinator = cluster.worker_ids.index(scheduler["coordinator_node"])
+    scheduler = scheduler_state(cluster.read_object("cluster/control.json"))
+    identity = scheduler.get("coordinator_node")
+    assert identity in cluster.worker_ids, scheduler
+    coordinator = cluster.worker_ids.index(identity)
     return {"api_peak_rss_bytes": rss_peak(cluster.api),
             "scheduler_peak_rss_bytes": rss_peak(cluster.workers[coordinator])}
 
@@ -177,9 +179,9 @@ def cold_restart(cluster, retries):
     recovery_updates = cluster.start_api(cold=True, startup_timeout=120)
     ready = cluster.read_object("catalog.json")
     expected_term = before["fence"]["scheduler_term"] + 1
-    ready_control = cluster.read_object("cluster/control.json")["scheduler"]
-    assert ready_control["coordinator_node"] is None, ready_control
-    assert ready_control["scheduler_term"] == ready["fence"]["scheduler_term"] == expected_term, ready_control
+    ready_control = scheduler_state(cluster.read_object("cluster/control.json"), term=expected_term)
+    assert ready_control.get("coordinator_node") is None, ready_control
+    assert ready["fence"]["scheduler_term"] == expected_term, ready_control
     assert not ready["frozen"] and ready["epoch"] == before["epoch"] + 1
     report("namespace-cold-api-ready", elapsed_seconds=time.monotonic() - started,
            recovery_updates=recovery_updates, fence=ready["fence"])
@@ -226,13 +228,13 @@ def cold_restart(cluster, retries):
 
     wait_for(accepts_membership, "cold coordinator did not accept table.list_page", 60)
     after = cluster.read_object("catalog.json")
-    scheduler = cluster.read_object("cluster/control.json")["scheduler"]
+    scheduler = scheduler_state(cluster.read_object("cluster/control.json"), term=expected_term)
     assert before["deployment"] == after["deployment"]
     assert before["owner_cluster"] == after["owner_cluster"] == cluster.identity
     assert before["fence"]["run_id"] != after["fence"]["run_id"]
     assert after["fence"] == ready["fence"] and after["epoch"] == ready["epoch"], (ready["fence"], after["fence"])
-    assert not after["frozen"] and scheduler["scheduler_term"] == expected_term
-    assert scheduler["coordinator_node"] == cluster.worker_ids[0], scheduler
+    assert not after["frozen"]
+    assert scheduler.get("coordinator_node") == cluster.worker_ids[0], scheduler
     holder = cluster.node(0)
     assert (holder["state"], holder["registration"]) == ("ready", "verified")
     assert holder["incarnation"] != dead["incarnation"]

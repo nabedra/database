@@ -14,7 +14,7 @@ import unittest
 import uuid
 
 from olap_namespace_capacity import members, typescript_membership, verify_membership
-from rel_e2e_olap import Database, LocalCluster, QUERY, STORE_TOKEN, TOKEN, report
+from rel_e2e_olap import Database, LocalCluster, QUERY, STORE_TOKEN, TOKEN, report, scheduler_state
 from acceptance_nodes import target
 from acceptance_scheduler import JobGate, WorkerDoor, wait_for
 import local_store
@@ -170,15 +170,17 @@ class ElectionCluster(LocalCluster):
         path = f"/v1/objects/{self.namespace}{CONTROL}"
         base = self.storage["options"]["base_url"]
         headers = {"Authorization": f"Bearer {STORE_TOKEN}"}
-        expected = original["scheduler"]
+        expected = scheduler_state(original)
+        assert expected.get("coordinator_node") in self.worker_ids, expected
         for _ in range(10):
             with closing(http.client.HTTPConnection(*target(base), timeout=5)) as client:
                 client.request("GET", path, headers=headers)
                 response = client.getresponse()
                 assert response.status == 200
                 etag, current = response.getheader("ETag"), json.loads(response.read())
-                assert current["scheduler"] == expected, current["scheduler"]
-            current["scheduler"]["coordinator_node"] = None
+                scheduler = scheduler_state(current, term=expected["scheduler_term"])
+                assert scheduler == expected, scheduler
+            scheduler.pop("coordinator_node")
             current["revision"] += 1
             current["change_id"] = str(uuid.uuid4())
             with closing(http.client.HTTPConnection(*target(base), timeout=5)) as client:
@@ -305,9 +307,10 @@ def captured_heads(cluster, membership):
 
 def require_cold_vacancy(cluster, before):
     ready = cluster.namespace_root()
-    control = cluster.control()["scheduler"]
-    assert control["coordinator_node"] is None, control
-    assert control["scheduler_term"] == ready["fence"]["scheduler_term"] == before["fence"]["scheduler_term"] + 1
+    expected_term = before["fence"]["scheduler_term"] + 1
+    control = scheduler_state(cluster.control(), term=expected_term)
+    assert control.get("coordinator_node") is None, control
+    assert ready["fence"]["scheduler_term"] == expected_term, ready["fence"]
     assert ready["fence"]["run_id"] != before["fence"]["run_id"] and not ready["frozen"]
     return ready
 
@@ -329,24 +332,24 @@ def install_first_holder(cluster, former, ready):
             )
             fresh = attempt["incarnation"]
             assert proof.verified_incarnations(cluster, run, term, {identity: fresh}) == {(identity, fresh)}
-            assert cluster.control()["scheduler"]["coordinator_node"] is None
+            assert scheduler_state(cluster.control(), term=term).get("coordinator_node") is None
             assert cluster.namespace_root()["fence"] == fence
             proof.resume.set()
             worker.result(40)
 
-    assert cluster.control()["scheduler"]["coordinator_node"] == identity
+    assert scheduler_state(cluster.control(), term=term).get("coordinator_node") == identity
     publications = [(generation, control) for generation, control in cluster.publications(CONTROL)
-                    if control["scheduler"]["scheduler_term"] >= term]
-    assert {control["scheduler"]["scheduler_term"] for _, control in publications} == {term}
+                    if scheduler_state(control)["scheduler_term"] >= term]
+    assert {scheduler_state(control)["scheduler_term"] for _, control in publications} == {term}
     first_assignment, assigned = next((generation, control) for generation, control in publications
-                                      if control["scheduler"]["coordinator_node"] is not None)
+                                      if scheduler_state(control).get("coordinator_node") is not None)
     first_verification = next(
         generation for generation, control in publications
         if (member := node(control, identity))["incarnation"] == fresh
         and qualification(member) == ("ready", "verified")
     )
     assert first_verification == first_assignment
-    assert assigned["scheduler"]["coordinator_node"] == identity
+    assert scheduler_state(assigned, term=term).get("coordinator_node") == identity
     assert node(assigned, identity)["incarnation"] == fresh
     assert cluster.namespace_root()["fence"] == fence
 
@@ -354,9 +357,9 @@ def install_first_holder(cluster, former, ready):
 def cold_slow(cluster, db):
     table, retired, membership, rows, committed = seed(db)
     before = cluster.namespace_root()
-    previous = cluster.control()["scheduler"]
+    previous = scheduler_state(cluster.control(), term=before["fence"]["scheduler_term"])
     incumbent = cluster.worker_ids[0]
-    assert previous["coordinator_node"] == incumbent
+    assert previous.get("coordinator_node") == incumbent
     run, term = before["fence"]["run_id"], previous["scheduler_term"]
     assert before["fence"]["scheduler_term"] == term and committed.run_id == run
     with cluster.pending_collect(db, table, run) as (pending, gate):
@@ -402,7 +405,7 @@ def cold_reachable_stale_holder(cluster, db):
     before = cluster.namespace_root()
     run, term = before["fence"]["run_id"], before["fence"]["scheduler_term"]
     incumbent = cluster.worker_ids[0]
-    assert cluster.control()["scheduler"]["coordinator_node"] == incumbent
+    assert scheduler_state(cluster.control(), term=term).get("coordinator_node") == incumbent
     former = node(cluster.control(), incumbent)
     assert qualification(former) == ("ready", "verified")
     old_process = cluster.workers[0]
@@ -421,7 +424,7 @@ def cold_reachable_stale_holder(cluster, db):
             ) == {(incumbent, former["incarnation"])}
             assert old_process.poll() is None
             still_ready = cluster.control()
-            assert still_ready["scheduler"]["coordinator_node"] is None
+            assert scheduler_state(still_ready, term=term + 1).get("coordinator_node") is None
             assert qualification(node(still_ready, incumbent)) == ("ready", "verified")
             proof.resume.set()
             lost = wait_for(lambda: node(cluster.control(), incumbent)["state"] == "lost",
@@ -430,8 +433,9 @@ def cold_reachable_stale_holder(cluster, db):
 
         # Inspect the durable control history before replacing this exact ID.
         published = [control for _, control in cluster.publications(CONTROL)
-                     if control["scheduler"]["scheduler_term"] > term]
-        assert published and all(control["scheduler"]["coordinator_node"] is None for control in published)
+                     if scheduler_state(control)["scheduler_term"] > term]
+        assert published and all(scheduler_state(control, term=term + 1).get("coordinator_node") is None
+                                 for control in published)
         assert node(cluster.control(), incumbent)["incarnation"] == former["incarnation"]
         assert cluster.namespace_root()["fence"] == ready["fence"]
         kill(old_process)
@@ -452,7 +456,7 @@ def warm_takeover(cluster, db):
     before = cluster.namespace_root()
     run, term = before["fence"]["run_id"], before["fence"]["scheduler_term"]
     original = cluster.control()
-    incumbent = original["scheduler"]["coordinator_node"]
+    incumbent = scheduler_state(original, term=term).get("coordinator_node")
     initial = {member["node_id"]: member["incarnation"] for member in original["nodes"]
                if qualification(member) == ("ready", "verified")}
     assert len(initial) == 2 and incumbent in initial
@@ -467,21 +471,22 @@ def warm_takeover(cluster, db):
         cluster.begin_publication_log()
         def repaired():
             control = cluster.control()
-            scheduler = control["scheduler"]
-            if scheduler["coordinator_node"] is None:
+            scheduler = scheduler_state(control)
+            if scheduler.get("coordinator_node") is None:
                 return None
             assert scheduler["scheduler_term"] == term, scheduler
             return control
 
         with cluster.hold_first_holder_proof() as proof:
             vacancy = cluster.inject_warm_vacancy(original)
-            assert vacancy["scheduler"]["coordinator_node"] is None
+            assert "coordinator_node" not in scheduler_state(vacancy, term=term)
             proof.verified_incarnations(cluster, run, term, initial)
-            assert cluster.control()["scheduler"]["coordinator_node"] is None
+            assert scheduler_state(cluster.control(), term=term).get("coordinator_node") is None
             assert cluster.namespace_root()["fence"] == before["fence"]
             proof.resume.set()
             repaired_root = wait_for(repaired, "verified current-run worker did not repair vacancy", 30)
-            restored = repaired_root["scheduler"]["coordinator_node"]
+            restored = scheduler_state(repaired_root, term=term).get("coordinator_node")
+            assert restored in initial, restored
             restored_member = node(repaired_root, restored)
             assert qualification(restored_member) == ("ready", "verified")
             assert (restored, restored_member["incarnation"]) in proof.verified_incarnations(
@@ -495,9 +500,8 @@ def warm_takeover(cluster, db):
         vacancy_generation = next(generation for generation, control in publications
                                   if control["change_id"] == vacancy["change_id"])
         assigned = next(control for generation, control in publications
-                        if generation > vacancy_generation and control["scheduler"]["coordinator_node"] is not None)
-        assert assigned["scheduler"]["coordinator_node"] == restored
-        assert assigned["scheduler"]["scheduler_term"] == term
+                        if generation > vacancy_generation and scheduler_state(control).get("coordinator_node") is not None)
+        assert scheduler_state(assigned, term=term).get("coordinator_node") == restored
         assert all(not root["frozen"] and root["fence"] == before["fence"]
                    for _, root in cluster.publications(CATALOG))
 
@@ -507,9 +511,9 @@ def warm_takeover(cluster, db):
 
         def newer():
             control = cluster.control()
-            scheduler = control["scheduler"]
+            scheduler = scheduler_state(control)
             root = cluster.namespace_root()
-            if scheduler["coordinator_node"] != survivor or root["frozen"]:
+            if scheduler.get("coordinator_node") != survivor or root["frozen"]:
                 return None
             actual = root["fence"]
             if actual["scheduler_term"] != scheduler["scheduler_term"]:

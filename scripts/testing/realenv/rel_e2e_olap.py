@@ -55,6 +55,24 @@ STORE_TOKEN = "fixture-store-token"
 QUERY = {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None}
 
 
+def scheduler_state(control, *, term=None):
+    """Read the scheduler from a live OLAP control root."""
+    assert isinstance(control, dict) and type(control.get("version")) is int and control["version"] == 1
+    assert "scheduler" in control, "control root lacks scheduler"
+    scheduler = control["scheduler"]
+    counters = ("scheduler_term", "cooldown_until_ms", "backoff_until_ms", "failures")
+    assert isinstance(scheduler, dict) and set(scheduler) - {"coordinator_node"} == {*counters, "low_since_ms"}
+    assert all(type(scheduler[key]) is int and scheduler[key] >= 0 for key in counters), scheduler
+    assert scheduler["scheduler_term"] > 0, scheduler
+    assert term is None or scheduler["scheduler_term"] == term, scheduler
+    low_since = scheduler["low_since_ms"]
+    assert low_since is None or type(low_since) is int and low_since >= 0, scheduler
+    coordinator = scheduler.get("coordinator_node")
+    if coordinator is not None:
+        assert isinstance(coordinator, str) and str(uuid.UUID(coordinator)) == coordinator, scheduler
+    return scheduler
+
+
 def report(case, **details):
     print(json.dumps({"case": case, **details}, ensure_ascii=False), flush=True)
 
