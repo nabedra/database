@@ -188,19 +188,23 @@ Table and column names must match `[A-Za-z_][A-Za-z0-9_]{0,63}`. A schema has
 
 Values must have the exact declared type. A boolean is not an integer here,
 an integer does not fill a float column, and subclasses are not accepted.
-Columns are nonnullable. Full rows must contain every schema column, with no
-unknown columns or `None` values. The primary key must name a `str` or `int`
-column and must be unique. Only `format="parquet"` is supported.
+Columns are required by default. On OLAP tables, pass `nullable_columns` at
+creation to declare nullable non-key columns. Inserts and upserts may omit those
+fields or supply `None`. In an update, omitting a field leaves it alone, and
+passing `None` clears a nullable field. The primary key must name a unique,
+nonnullable `str` or `int` column. Only `format="parquet"` is supported.
 
 Obtain `Table` handles through `Database`, rather than constructing them directly.
 Each handle has immutable `id`, `name`, `key` and `format` metadata and retains
 its original schema. Input mappings are copied, and each access to
-`table.schema` returns a fresh dictionary. Changing that dictionary does not
-change the handle or server schema. Row and query operations use the table ID.
+`table.schema` returns a fresh dictionary. `table.nullable_columns` is an
+immutable set. `table.column_ids` returns a copy of the server's stable
+column IDs, or an empty dictionary for a legacy descriptor. Row and query
+operations use the table ID.
 
 | Method | Result and behavior |
 | --- | --- |
-| `db.create_table(name, schema, key, *, format="parquet")` | New `Table`; an existing name raises `ConflictError`. |
+| `db.create_table(name, schema, key, *, format="parquet", nullable_columns=())` | New `Table`; an existing name raises `ConflictError`. |
 | `db.table(name)` | One discovered `Table`; a missing name raises `NotFoundError`. |
 | `db.tables()` | `list[Table]` sorted by name; `[]` if none exist. |
 | `table.insert(row)` | `None`; an existing key raises `ConflictError`. |
@@ -211,7 +215,19 @@ change the handle or server schema. Row and query operations use the table ID.
 | `table.delete(key)` | `True` if deleted, `False` for a missing row. |
 | `table.query()` | New unfiltered `Query`, without network I/O. |
 | `table.where(expr=None, **filters)` | New filtered `Query`, without network I/O. |
+| `table.add_column(column, column_type)` | Add a nullable OLAP column and return a new `Table`. |
+| `table.drop_column(column)` | Drop a non-key OLAP column and return a new `Table`. |
 | `table.drop()` | `None`; removes the table from the server catalog. |
+
+```python
+sales = db.create_table("sales", {"id": str, "region": str}, "id", nullable_columns=["region"])
+sales.insert({"id": "s1"})
+sales = sales.add_column("amount", float)
+sales.update("s1", {"amount": 12.5})
+sales.update("s1", {"amount": None})
+missing_amount = sales.where(col("amount").is_null()).select("id").collect()
+sales = sales.drop_column("amount")
+```
 
 `insert_many` accepts an iterable, including a generator. It consumes and
 validates one bounded batch before sending anything, stopping if it exceeds
@@ -235,6 +251,11 @@ parentheses around each comparison. Python `and`, `or`, `not` and chained
 comparisons raise `TypeError` when they attempt to convert an expression to a
 boolean. Predicate nesting is limited to 32 levels, including levels introduced
 by repeated `where` calls.
+
+On OLAP tables, use `col(name).is_null()` and `col(name).is_not_null()` to
+filter on missing or present values. These predicates compose with the same
+logical operators. Reads and JSON row streams materialize missing nullable
+fields as `None`. Arrow streams retain Arrow validity bitmaps.
 
 Queries and expressions are immutable. Builders make no network requests and
 return new queries, so a base query can be reused:
@@ -406,16 +427,18 @@ requests:
 | Function | Column types | Result type | No matching rows, without `group_by` |
 | --- | --- | --- | --- |
 | `agg.count()` | none | `int` | `0` |
-| `agg.sum(column)` | `int`, `float` | the column's type | `0` or `0.0` |
+| `agg.count(column)` | any | `int` | `0` |
+| `agg.sum(column)` | `int`, `float` | the column's type | `None` |
 | `agg.avg(column)` | `int`, `float` | `float` | `None` |
 | `agg.min(column)` | `int`, `float`, `str` | the column's type | `None` |
 | `agg.max(column)` | `int`, `float`, `str` | the column's type | `None` |
 
 An `int` sum is exact. If a group's sum leaves the signed 64-bit range, the
 query fails with `LimitExceededError` ("sum exceeds int64"). An `int` average
-divides the exact sum by the row count and rounds once. A `float` sum or average
-that overflows to infinity fails with `LimitExceededError`. `bool` columns can
-be group columns but cannot be aggregated.
+divides the exact sum by the count of non-null values and rounds once. A
+`float` sum or average that overflows to infinity fails with
+`LimitExceededError`. `bool` columns can be grouped or passed to
+`agg.count(column)`.
 
 | Query method | Result and behavior |
 | --- | --- |
@@ -429,10 +452,11 @@ order, and a repeated call replaces the previous setting.
 - `where` filters rows before grouping. `limit` and `order_by` apply to groups.
 - Each result row is a `dict` with the group columns first, then the
   aggregates, in the order you passed them.
-- Without `group_by`, the result is one row before applying `limit`, even when no row matches.
-  That row is the only place a value can be `None`: `avg`, `min` and `max` of
-  no rows. Grouped rows never hold `None`. The `AggregateRow` type alias,
-  `dict[str, Scalar | None]`, describes these rows.
+- Without `group_by`, the result is one row before applying `limit`, even when
+  no row matches. A nullable group key may be `None`. `agg.count()` counts
+  rows and `agg.count(column)` counts non-null values. The other aggregates
+  return `None` when they have no non-null inputs. The SDK also accepts zero sums
+  returned by older OLAP servers.
 - Without `order_by`, groups come in ascending order of the group columns, in
   `group_by` order. With `order_by`, ties break by that same ascending order,
   also when `desc=True`. Strings compare by Unicode code point, so `"Z"` sorts

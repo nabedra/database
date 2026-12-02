@@ -1,4 +1,4 @@
-import { DB, Database, agg, col, type AggregateRow, type Query, type Scalar, type Table } from "nabedra"
+import { DB, Database, Query, agg, col, type AggregateRow, type Scalar, type Table } from "nabedra"
 import { Cache, type CacheOptions } from "nabedra/cache"
 
 const cacheOptions: CacheOptions = { namespace: "catalog", timeoutMs: 250, poolSize: 4 }
@@ -59,7 +59,7 @@ void grouped
 const totals = await orders.aggregate({
   orders: agg.count(), units: agg.sum("quantity"), avgAmount: agg.avg("amount"), firstId: agg.min("id"),
 }).collect()
-const total: { orders: bigint; units: bigint; avgAmount: number | null; firstId: string | null }[] = totals
+const total: { orders: bigint; units: bigint | null; avgAmount: number | null; firstId: string | null }[] = totals
 void total
 const anyRows: AggregateRow[] = totals
 void anyRows
@@ -68,7 +68,7 @@ const country: string = reordered[0].country
 void country
 const untyped = await (await db.table("orders")).groupBy("country").aggregate({ n: agg.count(), top: agg.max("amount") })
   .collect()
-const untypedRow: { country: Scalar; n: bigint; top: Scalar } = untyped[0]
+const untypedRow: { country: Scalar | null; n: bigint; top: Scalar | null } = untyped[0]
 void untypedRow
 const spec: agg.Aggregate<"sum", "amount"> = agg.sum("amount")
 void spec
@@ -88,6 +88,37 @@ orders.query().groupBy("missing")
 // @ts-expect-error orderBy names a column or an aggregate.
 orders.aggregate({ revenue: agg.sum("amount") }).orderBy("profit")
 void strictTotal
+
+const nullable = await db.createTable("maybe", { id: String, note: String, required: Boolean }, "id",
+  { nullableColumns: ["note"] })
+await nullable.insert({ id: "x", required: false })
+await nullable.update("x", { note: null })
+const evolved = await nullable.addColumn("price", BigInt)
+await evolved.upsert({ id: "x", required: false, price: null })
+const prices: { price: bigint | null }[] = await evolved.query().select("price").collect()
+void prices
+const directQuery = new Query(evolved)
+const directPrices: { price: bigint | null }[] = await directQuery.select("price").collect()
+void directPrices
+const stats = await evolved.groupBy("note").aggregate({
+  filled: agg.count("price"), maximum: agg.max("price"),
+}).collect()
+const groupedNullable: { note: string | null; filled: bigint; maximum: bigint | null }[] = stats
+void groupedNullable
+const dropped = await evolved.dropColumn("note")
+await dropped.update("x", { price: 4n })
+// @ts-expect-error Required columns cannot be set to null.
+await evolved.update("x", { required: null })
+// @ts-expect-error The schema must still include all required input columns.
+await evolved.insert({ id: "x" })
+// @ts-expect-error Dropped columns are no longer part of the handle.
+dropped.query().select("note")
+// @ts-expect-error The primary key cannot be dropped.
+await evolved.dropColumn("id")
+// @ts-expect-error count(column) must reference a live column.
+dropped.aggregate({ filled: agg.count("note") })
+// @ts-expect-error The primary key cannot be nullable.
+await db.createTable("invalid", { id: String }, "id", { nullableColumns: ["id"] })
 
 import { KubernetesProvider, serve } from "nabedra"
 import { GrowthTarget, type StatefulGrowthAdapter } from "nabedra/deployment"

@@ -24,7 +24,7 @@ class Aggregate:
     """One immutable aggregate: a function and the column it reads.
 
     Build it with agg.count(), agg.sum(), agg.avg(), agg.min() or agg.max().
-    column is None for count.
+    column is None for COUNT(*).
     """
 
     fn: AggregateFunction
@@ -41,9 +41,9 @@ class Aggregate:
         return aggregate
 
 
-def count() -> Aggregate:
-    """Count the rows in each group. The result is an int."""
-    return Aggregate._build("count", None)
+def count(column: str | None = None) -> Aggregate:
+    """Count all rows or the non-null values in a column. The result is an int."""
+    return Aggregate._build("count", None if column is None else validate_identifier(column))
 
 
 def sum(column: str) -> Aggregate:

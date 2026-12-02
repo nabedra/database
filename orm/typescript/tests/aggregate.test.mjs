@@ -166,7 +166,7 @@ test("builders check what they can", async t => {
     ["agg.sum() requires a bigint or number column, but 'country' is string",
       () => query.aggregate({ total: agg.sum("country") })],
     ["agg.avg() requires a bigint or number column, but 'paid' is boolean", () => query.aggregate({ mean: agg.avg("paid") })],
-    ["agg.min() requires a bigint, number or string column, but 'paid' is boolean; boolean columns can only be groupBy columns",
+    ["agg.min() requires a bigint, number or string column, but 'paid' is boolean; boolean columns support count() and grouping",
       () => query.aggregate({ low: agg.min("paid") })],
     ["agg.max() requires a bigint, number or string", () => query.aggregate({ high: agg.max("paid") })],
     ["Identifier must match", () => query.orderBy("bad name")],
@@ -253,10 +253,13 @@ test("the single row without groupBy may hold null avg, min and max", async t =>
   reply(`[${empty}]`)
   assert.deepEqual(await query.collect(),
     [{ orders: 0n, units: 0n, revenue: 0, mean: null, first: null, top: null }])
+  reply(`[${empty.replace('"units":0,"revenue":0.0', '"units":null,"revenue":null')}]`)
+  assert.deepEqual(await query.collect(),
+    [{ orders: 0n, units: null, revenue: null, mean: null, first: null, top: null }])
   reply('[{"orders":3,"units":-5,"revenue":1.25,"mean":0.5,"first":"a","top":9}]')
   assert.deepEqual(await query.collect(), [{ orders: 3n, units: -5n, revenue: 1.25, mean: 0.5, first: "a", top: 9n }])
   for (const bad of ["[]", `[${empty},${empty}]`, `[${empty.replace('"orders":0', '"orders":null')}]`,
-    `[${empty.replace('"units":0', '"units":null')}]`, `[${empty.replace('"revenue":0.0', '"revenue":0')}]`,
+    `[${empty.replace('"revenue":0.0', '"revenue":0')}]`,
     `[${empty.replace('"units":0', '"units":0.0')}]`]) {
     reply(bad)
     await assert.rejects(query.collect(), ProtocolError, bad)

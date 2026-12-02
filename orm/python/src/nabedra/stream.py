@@ -10,7 +10,7 @@ import uuid
 from ._stream_transport import _StreamChannel, _json_object
 from .client import _MAX_BODY
 from .errors import LimitExceededError, NabedraError, ProtocolError, StreamUnsupportedError, ValidationError
-from .validation import Row, Schema, validate_value
+from .validation import Row, Schema, _decode_row
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
@@ -248,30 +248,27 @@ class StreamSnapshot:
         self._lease.close()
 
 
-def _rows_decoder(schema: Schema, batch_rows: int) -> Callable[[bytes], tuple[list[Row], int]]:
+def _rows_decoder(
+    schema: Schema, nullable_columns: frozenset[str], batch_rows: int,
+) -> Callable[[bytes], tuple[list[Row], int]]:
     def decode(raw: bytes) -> tuple[list[Row], int]:
         result = _json_object(raw)
         if set(result) != {'rows'} or type(result['rows']) is not list:
             raise ProtocolError('Expected a rows batch')
         if not 0 < len(result['rows']) <= batch_rows:
             raise ProtocolError('Invalid stream batch row count')
-        rows = []
-        for row in result['rows']:
-            if type(row) is not dict or row.keys() != schema.keys():
-                raise ProtocolError('Stream row must contain exactly the projected columns')
-            try:
-                rows.append({
-                    column: validate_value(row[column], kind, column=column)
-                    for column, kind in schema.items()
-                })
-            except ValidationError:
-                raise ProtocolError('Invalid stream row scalar') from None
+        try:
+            rows = [_decode_row(row, schema, nullable_columns) for row in result['rows']]
+        except ValidationError:
+            raise ProtocolError('Invalid stream row scalar') from None
         return rows, len(rows)
 
     return decode
 
 
-def _arrow_decoder(schema: Schema, batch_rows: int) -> Callable[[bytes], tuple[RecordBatch, int]]:
+def _arrow_decoder(
+    schema: Schema, nullable_columns: frozenset[str], batch_rows: int,
+) -> Callable[[bytes], tuple[RecordBatch, int]]:
     try:
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -279,7 +276,9 @@ def _arrow_decoder(schema: Schema, batch_rows: int) -> Callable[[bytes], tuple[R
         raise StreamUnsupportedError('Arrow streaming requires the nabedra[arrow] extra') from None
 
     types = {str: pa.string(), int: pa.int64(), float: pa.float64(), bool: pa.bool_()}
-    expected = pa.schema([pa.field(column, types[kind], nullable=False) for column, kind in schema.items()])
+    expected = pa.schema([
+        pa.field(column, types[kind], nullable=column in nullable_columns) for column, kind in schema.items()
+    ])
 
     def decode(raw: bytes) -> tuple[RecordBatch, int]:
         if not raw.endswith(_ARROW_EOS):
@@ -296,10 +295,10 @@ def _arrow_decoder(schema: Schema, batch_rows: int) -> Callable[[bytes], tuple[R
                 if not 0 < batch.num_rows <= batch_rows:
                     raise ProtocolError('Invalid Arrow batch row count')
                 batch.validate(full=True)
-                for column, kind in zip(batch.columns, schema.values()):
-                    if column.null_count:
+                for column, field in zip(batch.columns, expected):
+                    if column.null_count and not field.nullable:
                         raise ProtocolError('Arrow batch contains null stream values')
-                    if kind is float and not pc.all(pc.is_finite(column)).as_py():
+                    if field.type == types[float] and pc.all(pc.is_finite(column), min_count=0).as_py() is False:
                         raise ProtocolError('Arrow batch contains nonfinite stream values')
                 try:
                     reader.read_next_batch()
@@ -317,6 +316,7 @@ def _arrow_decoder(schema: Schema, batch_rows: int) -> Callable[[bytes], tuple[R
 
 def _batch_stream(
     transport: _Transport, table_id: str, query: dict, schema: Schema, *,
+    nullable_columns: frozenset[str],
     batch_rows: int, prefetch_batches: int, format: Literal["rows", "arrow"],
     drop_last: bool, snapshot: str | None, shard: int, limit: int | None,
 ) -> BatchStream[list[Row]] | BatchStream[RecordBatch]:
@@ -339,9 +339,9 @@ def _batch_stream(
     })
     if format == 'arrow':
         return BatchStream(lease, batch_rows=batch_rows, drop_last=drop_last, limit=limit,
-                           content_type=_ARROW_CONTENT, decode=_arrow_decoder(schema, batch_rows))
+                           content_type=_ARROW_CONTENT, decode=_arrow_decoder(schema, nullable_columns, batch_rows))
     return BatchStream(lease, batch_rows=batch_rows, drop_last=drop_last, limit=limit,
-                       content_type=_JSON_CONTENT, decode=_rows_decoder(schema, batch_rows))
+                       content_type=_JSON_CONTENT, decode=_rows_decoder(schema, nullable_columns, batch_rows))
 
 
 def _stream_snapshot(transport: _Transport, table_id: str, query: dict, shards: int) -> StreamSnapshot:

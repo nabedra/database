@@ -54,6 +54,31 @@ response that keeps arriving can finish later. To track accepted work, use
 `submit` and save both IDs for later calls to `receipt`. HTTP 429 on submission is retryable and means
 the operation was not applied.
 
+## Nullable columns
+
+On an OLAP table, declare nullable non-key columns with `nullableColumns`.
+Inserts and upserts can omit those fields or pass `null`. Omitting a field in
+an update leaves it alone. Passing `null` clears a nullable field. Reads and
+JSON row streams materialize missing nullable fields as `null`. Arrow streams
+retain Arrow validity bitmaps.
+
+```typescript
+let sales = await db.createTable("sales", { id: String, region: String }, "id",
+  { nullableColumns: ["region"] })
+await sales.insert({ id: "s1" })
+const withAmount = await sales.addColumn("amount", Number)
+await withAmount.update("s1", { amount: 12.5 })
+await withAmount.update("s1", { amount: null })
+const missingAmount = await withAmount.where(col("amount").isNull()).select("id").collect()
+sales = await withAmount.dropColumn("amount")
+```
+
+`addColumn` adds a nullable column and `dropColumn` removes a non-key
+column. Use the new handle each method returns. `table.nullableColumns`
+lists the nullable columns and `table.columnIds` gives the server's stable
+`bigint` column IDs when available. `col(name).isNull()` and
+`col(name).isNotNull()` compose with other query predicates.
+
 ## Aggregates
 
 On an OLAP server, aggregates compute dashboard numbers without collecting the
@@ -87,15 +112,16 @@ Each key of the object you pass to `aggregate` names one output column. The
 | Function | Column types | Result type | No matching rows, without `groupBy` |
 | --- | --- | --- | --- |
 | `agg.count()` | none | `bigint` | `0n` |
-| `agg.sum(column)` | `BigInt`, `Number` | the column's type | `0n` or `0` |
+| `agg.count(column)` | any | `bigint` | `0n` |
+| `agg.sum(column)` | `BigInt`, `Number` | the column's type | `null` |
 | `agg.avg(column)` | `BigInt`, `Number` | `number` | `null` |
 | `agg.min(column)` | `BigInt`, `Number`, `String` | the column's type | `null` |
 | `agg.max(column)` | `BigInt`, `Number`, `String` | the column's type | `null` |
 
 A `bigint` sum is exact. If a group's sum leaves the signed 64-bit range, the
 query fails with `LimitExceededError` ("sum exceeds int64"). A float sum or
-average that overflows fails the same way. `Boolean` columns can be group
-columns but cannot be aggregated.
+average that overflows fails the same way. `Boolean` columns can be grouped
+or passed to `agg.count(column)`.
 
 `groupBy(...columns)` takes 1 to 16 unique columns of any type, and
 `aggregate({...})` takes 1 to 64 named aggregates. `Table` has both as
@@ -106,9 +132,11 @@ aggregates.
 
 - `where` filters rows before grouping. `limit` and `orderBy` apply to groups.
   `orderBy` takes a group column or an aggregate name.
-- Without `groupBy`, the result is one row before applying `limit`, even when no row matches.
-  That row is the only place a value can be `null`: `avg`, `min` and `max` of no
-  rows. The row types say so. `AggregateRow` is the untyped row type.
+- Without `groupBy`, the result is one row before applying `limit`, even when
+  no row matches. A nullable group key may be `null`. `agg.count()` counts
+  rows and `agg.count(column)` counts non-null values. The other aggregates
+  return `null` when they have no non-null inputs. The SDK also accepts zero
+  sums returned by older OLAP servers.
 - Without `orderBy`, groups come in ascending order of the group columns. With
   `orderBy`, ties break by that same ascending order, also for descending
   order. Strings compare by Unicode code point. `-0` and `0` are one group,

@@ -9,6 +9,7 @@ from .validation import Scalar, validate_identifier, validate_value
 
 _MAX_DEPTH = 32
 _COMPARISONS = frozenset(("eq", "ne", "gt", "ge", "lt", "le"))
+_NULL_PREDICATES = frozenset(("is_null", "is_not_null"))
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
@@ -53,6 +54,19 @@ class Expr:
     def __le__(self, value: Scalar) -> Expr:
         return self._compare("le", value)
 
+    def is_null(self) -> Expr:
+        """Match a column whose value is null."""
+        return self._null_predicate("is_null")
+
+    def is_not_null(self) -> Expr:
+        """Match a column whose value is present and non-null."""
+        return self._null_predicate("is_not_null")
+
+    def _null_predicate(self, op: str) -> Expr:
+        if self._node[0] != "column":
+            raise TypeError("Null predicates require a col() reference")
+        return Expr._from_node((op, self._node[1]))
+
     def _logical(self, op: str, other: Expr) -> Expr:
         if not isinstance(other, Expr):
             raise TypeError("Logical operators require another Expr")
@@ -89,6 +103,11 @@ def _predicate_to_wire(node: tuple, schema: Mapping[str, type], *, depth: int) -
     if type(node) is not tuple or not node or type(node[0]) is not str:
         raise ValidationError("Malformed predicate")
     op = node[0]
+    if op in _NULL_PREDICATES and len(node) == 2:
+        column = validate_identifier(node[1])
+        if column not in schema:
+            raise ValidationError(f"Unknown column {column!r}")
+        return {"op": op, "column": column}
     if op in _COMPARISONS and len(node) == 3:
         column = validate_identifier(node[1])
         if column not in schema:

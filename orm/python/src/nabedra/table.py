@@ -14,12 +14,15 @@ from .errors import LimitExceededError, ProtocolError, ValidationError
 from .expr import Expr
 from .query import Query
 from .validation import (
-    AggregateRow, Key, Row, Scalar, Schema, schema_from_wire, validate_format,
-    validate_identifier, validate_key, validate_row, validate_schema,
+    AggregateRow, Key, Row, Scalar, Schema, _decode_row, _validate_nullable_columns,
+    _validate_row, schema_from_wire, schema_to_wire, validate_format,
+    validate_identifier, validate_key, validate_schema,
 )
 
 _MAX_ROWS = 10_000
 _MAX_BODY = 8 * 1024 * 1024
+_DESCRIPTOR_FIELDS = {'id', 'name', 'schema', 'key', 'format'}
+_OPTIONAL_DESCRIPTOR_FIELDS = {'nullable_columns', 'column_ids'}
 
 
 def _null_result(data: object) -> None:
@@ -41,11 +44,14 @@ class Table:
     name: str
     key: str
     format: Literal['parquet']
+    nullable_columns: frozenset[str]
     _schema: Mapping[str, type]
+    _column_ids: Mapping[str, int]
     _transport: _Transport
 
     def __init__(self, transport: _Transport, descriptor: object) -> None:
-        if type(descriptor) is not dict or set(descriptor) != {'id', 'name', 'schema', 'key', 'format'}:
+        if (type(descriptor) is not dict or _DESCRIPTOR_FIELDS - descriptor.keys()
+                or descriptor.keys() - _DESCRIPTOR_FIELDS - _OPTIONAL_DESCRIPTOR_FIELDS):
             raise ProtocolError('Invalid table descriptor fields')
         table_id = descriptor['id']
         if type(table_id) is not str or len(table_id) != 36:
@@ -60,16 +66,30 @@ class Table:
         key = validate_identifier(descriptor['key'])
         format = validate_format(descriptor['format'])
         schema = validate_schema(schema_from_wire(descriptor['schema']), key=key)
+        nullable = descriptor.get('nullable_columns', [])
+        if type(nullable) is not list:
+            raise ProtocolError('Expected an array of nullable columns')
+        nullable_columns = _validate_nullable_columns(nullable, schema, key)
+        ids = descriptor.get('column_ids', {})
+        if (type(ids) is not dict or (ids and ids.keys() != schema.keys())
+                or any(type(value) is not int or not 0 <= value < 2**64 for value in ids.values())
+                or len(set(ids.values())) != len(ids)):
+            raise ProtocolError('Invalid table column IDs')
         for field, value in (('id', table_id), ('name', name), ('key', key), ('format', format),
-                             ('_schema', MappingProxyType(schema)), ('_transport', transport)):
+                             ('nullable_columns', nullable_columns), ('_schema', MappingProxyType(schema)),
+                             ('_column_ids', MappingProxyType(dict(ids))), ('_transport', transport)):
             object.__setattr__(self, field, value)
 
     @property
     def schema(self) -> Schema:
         return dict(self._schema)
 
+    @property
+    def column_ids(self) -> dict[str, int]:
+        return dict(self._column_ids)
+
     def insert(self, row: Row) -> None:
-        checked = validate_row(row, self._schema, key=self.key)
+        checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
         return self._transport.request('table.insert', {'table_id': self.id, 'row': checked}, decode=_null_result)
 
     def insert_many(self, rows: Iterable[Row]) -> int:
@@ -85,7 +105,7 @@ class Table:
         for row in iterator:
             if len(batch) == _MAX_ROWS:
                 raise LimitExceededError('Batch exceeds 10000 rows')
-            checked = validate_row(row, self._schema, key=self.key)
+            checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
             try:
                 encoded = json.dumps(checked, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
             except (ValueError, TypeError, UnicodeError, RecursionError):
@@ -108,17 +128,18 @@ class Table:
         def row_result(data: object) -> Row | None:
             if data is None:
                 return None
-            return validate_row(data, self._schema, key=self.key)
+            return _decode_row(data, self._schema, self.nullable_columns)
 
         return self._transport.request('table.get', {'table_id': self.id, 'key': checked}, decode=row_result)
 
     def update(self, key: Key, values: Row) -> bool:
         checked_key = validate_key(key, self._schema, self.key)
-        checked_values = validate_row(values, self._schema, key=self.key, partial=True)
+        checked_values = _validate_row(values, self._schema, key=self.key, partial=True,
+                                       nullable_columns=self.nullable_columns)
         return self._transport.request('table.update', {'table_id': self.id, 'key': checked_key, 'values': checked_values}, decode=_bool_result)
 
     def upsert(self, row: Row) -> None:
-        checked = validate_row(row, self._schema, key=self.key)
+        checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
         return self._transport.request('table.upsert', {'table_id': self.id, 'row': checked}, decode=_null_result)
 
     def delete(self, key: Key) -> bool:
@@ -141,6 +162,32 @@ class Table:
 
     def drop(self) -> None:
         return self._transport.request('table.drop', {'table_id': self.id}, decode=_null_result)
+
+    def add_column(self, column: str, column_type: type) -> Table:
+        """Add a nullable OLAP column and return the updated table handle."""
+        column = validate_identifier(column)
+        wire_type = schema_to_wire({column: column_type})[column]
+        payload = {'table_id': self.id, 'column': column, 'type': wire_type}
+        return self._transport.request(
+            'table.add_column', payload, decode=lambda data: self._changed_table(data, column, column_type))
+
+    def drop_column(self, column: str) -> Table:
+        """Drop a non-key OLAP column and return the updated table handle."""
+        column = validate_identifier(column)
+        if column == self.key:
+            raise ValidationError('Cannot drop the primary key')
+        return self._transport.request(
+            'table.drop_column', {'table_id': self.id, 'column': column},
+            decode=lambda data: self._changed_table(data, column, None))
+
+    def _changed_table(self, data: object, column: str, column_type: type | None) -> Table:
+        table = _table_from_descriptor(self._transport, data)
+        if (table.id.lower() != self.id.lower() or table.name != self.name
+                or table.key != self.key or table.format != self.format
+                or table._schema.get(column) is not column_type
+                or (column_type is not None and column not in table.nullable_columns)):
+            raise ProtocolError('Updated descriptor does not match the column operation')
+        return table
 
 
 def _table_from_descriptor(transport: _Transport, data: object) -> Table:

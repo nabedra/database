@@ -14,6 +14,7 @@ import {
   schemaToWire,
   validateFormat,
   validateIdentifier,
+  validateNullableColumns,
   validateSchema,
   type KeyColumn,
   type Schema,
@@ -171,24 +172,30 @@ export class Database {
     return new RequestReceipt(requestId, runId, state, result, error, this.#transport)
   }
 
-  async createTable<S extends Schema, K extends KeyColumn<S>>(
+  async createTable<S extends Schema, K extends KeyColumn<S>, N extends Exclude<keyof S & string, K> = never>(
     name: string,
     schema: S,
     key: K,
-    { format = "parquet" }: { format?: "parquet" } = {},
-  ): Promise<Table<S, K>> {
+    { format = "parquet", nullableColumns = [] }: { format?: "parquet"; nullableColumns?: readonly N[] } = {},
+  ): Promise<Table<S, K, N>> {
     name = validateIdentifier(name)
     validateIdentifier(key)
     const checked = validateSchema(schema, key)
     format = validateFormat(format)
+    const nullable = validateNullableColumns(nullableColumns, checked, key)
     const wireSchema = schemaToWire(checked)
-    const payload = { name, schema: wireSchema, key, format }
+    const payload = {
+      name, schema: wireSchema, key, format,
+      ...(nullable.size > 0 ? { nullable_columns: [...nullable].sort() } : {}),
+    }
     return this.#transport.request("table.create", payload, (data) => {
-      const table = tableFromDescriptor<S, K>(this.#transport, data)
+      const table = tableFromDescriptor<S, K, N>(this.#transport, data)
       const received = schemaToWire(table.schema)
+      const receivedNullable = table.nullableColumns
       if (table.name !== name || table.key !== key || table.format !== format
           || Object.keys(received).length !== Object.keys(wireSchema).length
-          || Object.entries(wireSchema).some(([column, type]) => received[column] !== type)) {
+          || Object.entries(wireSchema).some(([column, type]) => received[column] !== type)
+          || receivedNullable.length !== nullable.size || receivedNullable.some(column => !nullable.has(column))) {
         throw new ProtocolError("Created descriptor does not match submitted metadata")
       }
       return table

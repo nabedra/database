@@ -1,7 +1,7 @@
 """Private synchronous HTTP transport and public Database creation/discovery."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from http.client import HTTPException, IncompleteRead
 import json
 import math
@@ -24,7 +24,8 @@ from .errors import (
     UnknownOutcomeError, ValidationError,
 )
 from .validation import (
-    Schema, schema_to_wire, validate_format, validate_identifier, validate_schema,
+    Schema, _validate_nullable_columns, schema_to_wire, validate_format,
+    validate_identifier, validate_schema,
 )
 
 if TYPE_CHECKING:
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
 
 _MAX_BODY = 8 * 1024 * 1024
 _MUTATIONS = frozenset({
-    'table.create', 'table.drop', 'table.insert', 'table.insert_many',
+    'table.create', 'table.drop', 'table.add_column', 'table.drop_column', 'table.insert', 'table.insert_many',
     'table.update', 'table.upsert', 'table.delete',
 })
 _READS = frozenset({
@@ -504,19 +505,23 @@ class Database:
         return self._transport.receipt(run_id, request_id)
 
     def create_table(self, name: str, schema: Schema, key: str, *,
-                     format: Literal['parquet'] = 'parquet') -> Table:
+                     format: Literal['parquet'] = 'parquet',
+                     nullable_columns: Iterable[str] = ()) -> Table:
         from .table import _table_from_descriptor
 
         name = validate_identifier(name)
         key = validate_identifier(key)
         schema = validate_schema(schema, key=key)
         format = validate_format(format)
+        nullable = _validate_nullable_columns(nullable_columns, schema, key)
         payload = {'name': name, 'schema': schema_to_wire(schema), 'key': key, 'format': format}
+        if nullable:
+            payload['nullable_columns'] = sorted(nullable)
 
         def descriptor_result(data: object) -> Table:
             table = _table_from_descriptor(self._transport, data)
             if (table.name != name or table.schema != schema
-                    or table.key != key or table.format != format):
+                    or table.key != key or table.format != format or table.nullable_columns != nullable):
                 raise ProtocolError('Created descriptor does not match submitted metadata')
             return table
 
