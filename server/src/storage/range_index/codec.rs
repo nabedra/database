@@ -1,0 +1,418 @@
+use super::{
+    Bound, INVALID, IndexStore, IndexedShard, KeyRange, LocatedShard, MAX_RANGE_INDEX_PAGE_BYTES,
+    ObjectHash, ObjectKey, ObjectStore, RangeIndexTotals, StorageError,
+    keys::{Endpoint, ExternalKey, INLINE_KEY_BYTES, MAX_KEY_BYTES},
+};
+use crate::{partition_size::MAX_PARTITION_BYTES, protocol::ColumnType};
+use std::cmp::Ordering;
+use uuid::Uuid;
+
+const PAGE_MAGIC: &[u8; 4] = b"NBRI";
+const VERSION: u8 = 1;
+const INTERNAL: u8 = 0;
+const LEAF: u8 = 1;
+const LOWER_UNBOUNDED: u8 = 0;
+const UPPER_UNBOUNDED: u8 = 1;
+const INT64: u8 = 2;
+const UTF8: u8 = 3;
+const EXTERNAL_UTF8: u8 = 4;
+
+// At 128 entries even the largest canonical shard paths and two maximum
+// inline endpoints per entry fit in 64 KiB.
+pub(super) const MAX_ENTRIES: usize = 128;
+const MAX_OBJECT_KEY_BYTES: usize = "tables/".len() + 36 + 1 + 36 + 1 + 10 + ".parquet".len();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Child {
+    pub(super) lower: Bound,
+    pub(super) hash: ObjectHash,
+    pub(super) height: u8,
+    pub(super) totals: RangeIndexTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Leaf {
+    pub(super) lower: Bound,
+    pub(super) upper: Bound,
+    pub(super) object: String,
+    pub(super) object_sha256: ObjectHash,
+    pub(super) row_count: u64,
+    pub(super) byte_size: u64,
+    pub(super) payload_bytes: u64,
+}
+
+impl Leaf {
+    pub(super) fn check_object(
+        table_id: Uuid,
+        object: &str,
+        row_count: u64,
+        byte_size: u64,
+    ) -> Result<(), StorageError> {
+        if object.len() > MAX_OBJECT_KEY_BYTES
+            || row_count == 0
+            || !(1..=MAX_PARTITION_BYTES as u64).contains(&byte_size)
+        {
+            return Err(INVALID);
+        }
+        ObjectKey::parse_partition(object, table_id).map_err(|_| INVALID)?;
+        Ok(())
+    }
+
+    pub(super) fn totals(&self) -> RangeIndexTotals {
+        RangeIndexTotals {
+            shard_count: 1,
+            row_count: self.row_count,
+            payload_bytes: self.payload_bytes,
+        }
+    }
+
+    pub(super) async fn resolve<B: ObjectStore>(
+        &self,
+        io: &IndexStore<'_, B>,
+        ordinal: u64,
+    ) -> Result<LocatedShard, StorageError> {
+        use super::super::PartitionFile;
+
+        let range = KeyRange {
+            lower: io.resolve(&self.lower).await?,
+            upper: io.resolve(&self.upper).await?,
+        };
+        Ok(LocatedShard {
+            ordinal,
+            shard: IndexedShard {
+                file: PartitionFile {
+                    object: self.object.clone(),
+                    range,
+                    row_count: self.row_count,
+                    byte_size: self.byte_size,
+                    payload_bytes: self.payload_bytes,
+                },
+                object_sha256: self.object_sha256,
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Page {
+    Internal(Vec<Child>),
+    Leaf(Vec<Leaf>),
+}
+
+impl Page {
+    pub(super) fn lower(&self) -> &Bound {
+        match self {
+            Self::Internal(entries) => entries.first().map_or(&None, |entry| &entry.lower),
+            Self::Leaf(entries) => entries.first().map_or(&None, |entry| &entry.lower),
+        }
+    }
+
+    pub(super) fn totals(&self) -> Result<RangeIndexTotals, StorageError> {
+        fn sum(
+            totals: impl Iterator<Item = RangeIndexTotals>,
+        ) -> Result<RangeIndexTotals, StorageError> {
+            totals
+                .into_iter()
+                .try_fold(RangeIndexTotals::default(), RangeIndexTotals::checked_add)
+                .ok_or(INVALID)
+        }
+        match self {
+            Self::Internal(entries) => sum(entries.iter().map(|entry| entry.totals)),
+            Self::Leaf(entries) => sum(entries.iter().map(Leaf::totals)),
+        }
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<u8>, StorageError> {
+        let (kind, len) = match self {
+            Self::Internal(children) => (INTERNAL, children.len()),
+            Self::Leaf(entries) => (LEAF, entries.len()),
+        };
+        if len > MAX_ENTRIES {
+            return Err(StorageError::LimitExceeded);
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(PAGE_MAGIC);
+        bytes.push(VERSION);
+        bytes.push(kind);
+        bytes.extend_from_slice(&(len as u16).to_be_bytes());
+
+        match self {
+            Self::Internal(children) => {
+                for child in children {
+                    entry(&mut bytes, |out| {
+                        encode_bound(out, &child.lower, LOWER_UNBOUNDED);
+                        out.extend_from_slice(child.hash.as_bytes());
+                        out.push(child.height);
+                        put_u64(out, child.totals.shard_count);
+                        put_u64(out, child.totals.row_count);
+                        put_u64(out, child.totals.payload_bytes);
+                    });
+                }
+            }
+            Self::Leaf(leaves) => {
+                for leaf in leaves {
+                    entry(&mut bytes, |out| {
+                        encode_bound(out, &leaf.lower, LOWER_UNBOUNDED);
+                        encode_bound(out, &leaf.upper, UPPER_UNBOUNDED);
+                        out.extend_from_slice(&(leaf.object.len() as u16).to_be_bytes());
+                        out.extend_from_slice(leaf.object.as_bytes());
+                        out.extend_from_slice(leaf.object_sha256.as_bytes());
+                        put_u64(out, leaf.row_count);
+                        put_u64(out, leaf.byte_size);
+                        put_u64(out, leaf.payload_bytes);
+                    });
+                }
+            }
+        }
+        if bytes.len() > MAX_RANGE_INDEX_PAGE_BYTES {
+            return Err(StorageError::LimitExceeded);
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn decode(
+        bytes: &[u8],
+        table_id: Uuid,
+        key_type: ColumnType,
+    ) -> Result<Self, StorageError> {
+        if bytes.len() > MAX_RANGE_INDEX_PAGE_BYTES {
+            return Err(INVALID);
+        }
+        let mut input = Input(bytes);
+        if input.take(4)? != PAGE_MAGIC || input.byte()? != VERSION {
+            return Err(INVALID);
+        }
+        let kind = input.byte()?;
+        let count = usize::from(input.u16()?);
+        if count > MAX_ENTRIES {
+            return Err(INVALID);
+        }
+        let page = match kind {
+            INTERNAL if count > 0 => {
+                let mut children = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut entry = input.entry()?;
+                    let lower = entry.bound(key_type, LOWER_UNBOUNDED)?;
+                    let hash = entry.hash()?;
+                    let height = entry.byte()?;
+                    let totals = RangeIndexTotals {
+                        shard_count: entry.u64()?,
+                        row_count: entry.u64()?,
+                        payload_bytes: entry.u64()?,
+                    };
+                    entry.finish()?;
+                    children.push(Child {
+                        lower,
+                        hash,
+                        height,
+                        totals,
+                    });
+                }
+                Self::Internal(children)
+            }
+            LEAF => {
+                let mut leaves = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut entry = input.entry()?;
+                    let lower = entry.bound(key_type, LOWER_UNBOUNDED)?;
+                    let upper = entry.bound(key_type, UPPER_UNBOUNDED)?;
+                    let object_len = usize::from(entry.u16()?);
+                    if object_len > MAX_OBJECT_KEY_BYTES {
+                        return Err(INVALID);
+                    }
+                    let object = entry.string(object_len)?;
+                    let object_sha256 = entry.hash()?;
+                    let row_count = entry.u64()?;
+                    let byte_size = entry.u64()?;
+                    let payload_bytes = entry.u64()?;
+                    entry.finish()?;
+                    Leaf::check_object(table_id, &object, row_count, byte_size)?;
+                    leaves.push(Leaf {
+                        lower,
+                        upper,
+                        object,
+                        object_sha256,
+                        row_count,
+                        byte_size,
+                        payload_bytes,
+                    });
+                }
+                Self::Leaf(leaves)
+            }
+            _ => return Err(INVALID),
+        };
+        input.finish()?;
+        Ok(page)
+    }
+
+    pub(super) async fn validate<B: ObjectStore>(
+        &self,
+        io: &IndexStore<'_, B>,
+        child: &Child,
+        upper: &Bound,
+    ) -> Result<(), StorageError> {
+        if self.lower() != &child.lower || self.totals()? != child.totals {
+            return Err(INVALID);
+        }
+        match self {
+            Self::Leaf(entries) if child.height == 0 => {
+                if entries.last().map_or(&None, |last| &last.upper) != upper {
+                    return Err(INVALID);
+                }
+                for (index, leaf) in entries.iter().enumerate() {
+                    if index > 0 && (leaf.lower.is_none() || leaf.lower != entries[index - 1].upper)
+                    {
+                        return Err(INVALID);
+                    }
+                    check_interval(io, &leaf.lower, &leaf.upper).await?;
+                }
+            }
+            Self::Internal(children) if child.height > 0 => {
+                for (index, entry) in children.iter().enumerate() {
+                    if entry.height != child.height - 1
+                        || entry.totals.shard_count == 0
+                        || entry.totals.row_count < entry.totals.shard_count
+                        || (MAX_ENTRIES as u64)
+                            .checked_pow(u32::from(entry.height) + 1)
+                            .is_some_and(|capacity| entry.totals.shard_count > capacity)
+                        || (index > 0 && entry.lower.is_none())
+                    {
+                        return Err(INVALID);
+                    }
+                    check_interval(io, &entry.lower, super::child_upper(children, index, upper))
+                        .await?;
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        Ok(())
+    }
+}
+
+async fn check_interval<B: ObjectStore>(
+    io: &IndexStore<'_, B>,
+    lower: &Bound,
+    upper: &Bound,
+) -> Result<(), StorageError> {
+    let nonempty = match (lower, upper) {
+        (Some(lower), Some(upper)) => {
+            io.compare(lower.into(), upper.into()).await? == Ordering::Less
+        }
+        (None, Some(Endpoint::Int(upper))) => *upper != i64::MIN,
+        (None, Some(Endpoint::Text(upper))) => !upper.is_empty(),
+        _ => true,
+    };
+    if nonempty { Ok(()) } else { Err(INVALID) }
+}
+
+fn entry(bytes: &mut Vec<u8>, encode: impl FnOnce(&mut Vec<u8>)) {
+    let len_at = bytes.len();
+    bytes.extend_from_slice(&[0; 4]);
+    encode(bytes);
+    let len = (bytes.len() - len_at - 4) as u32;
+    bytes[len_at..len_at + 4].copy_from_slice(&len.to_be_bytes());
+}
+
+fn put_u64(bytes: &mut Vec<u8>, value: u64) {
+    bytes.extend_from_slice(&value.to_be_bytes());
+}
+
+fn encode_bound(bytes: &mut Vec<u8>, bound: &Bound, unbounded: u8) {
+    match bound {
+        None => bytes.push(unbounded),
+        Some(Endpoint::Int(value)) => {
+            bytes.push(INT64);
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        Some(Endpoint::Text(value)) => {
+            bytes.push(UTF8);
+            bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        Some(Endpoint::External(reference)) => {
+            bytes.push(EXTERNAL_UTF8);
+            bytes.extend_from_slice(&reference.len.to_be_bytes());
+            bytes.extend_from_slice(reference.first.as_bytes());
+        }
+    }
+}
+
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], StorageError> {
+        let (data, tail) = self.0.split_at_checked(len).ok_or(INVALID)?;
+        self.0 = tail;
+        Ok(data)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], StorageError> {
+        self.take(N)?.try_into().map_err(|_| INVALID)
+    }
+
+    fn byte(&mut self) -> Result<u8, StorageError> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, StorageError> {
+        Ok(u16::from_be_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, StorageError> {
+        Ok(u32::from_be_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, StorageError> {
+        Ok(u64::from_be_bytes(self.array()?))
+    }
+
+    fn string(&mut self, len: usize) -> Result<String, StorageError> {
+        Ok(std::str::from_utf8(self.take(len)?)
+            .map_err(|_| INVALID)?
+            .to_owned())
+    }
+
+    fn hash(&mut self) -> Result<ObjectHash, StorageError> {
+        Ok(ObjectHash::from_bytes(self.array()?))
+    }
+
+    fn entry(&mut self) -> Result<Self, StorageError> {
+        let len = self.u32()? as usize;
+        Ok(Self(self.take(len)?))
+    }
+
+    fn finish(self) -> Result<(), StorageError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(INVALID)
+        }
+    }
+
+    fn bound(&mut self, key_type: ColumnType, unbounded: u8) -> Result<Bound, StorageError> {
+        let tag = self.byte()?;
+        let key = match (tag, key_type) {
+            (tag, _) if tag == unbounded => return Ok(None),
+            (INT64, ColumnType::Int64) => Endpoint::Int(i64::from_be_bytes(self.array()?)),
+            (UTF8, ColumnType::Utf8) => {
+                let len = self.u32()? as usize;
+                if len > INLINE_KEY_BYTES {
+                    return Err(INVALID);
+                }
+                Endpoint::Text(self.string(len)?)
+            }
+            (EXTERNAL_UTF8, ColumnType::Utf8) => {
+                let len = self.u32()?;
+                if !(INLINE_KEY_BYTES + 1..=MAX_KEY_BYTES).contains(&(len as usize)) {
+                    return Err(INVALID);
+                }
+                Endpoint::External(ExternalKey {
+                    len,
+                    first: self.hash()?,
+                })
+            }
+            _ => return Err(INVALID),
+        };
+        Ok(Some(key))
+    }
+}

@@ -9,6 +9,8 @@ fn wide_partitions_split_below_the_encoded_byte_target() {
         name: "items".into(),
         key: "id".into(),
         format: crate::protocol::TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: Default::default(),
         schema: std::iter::once(("id".into(), crate::protocol::ColumnType::Int64))
             .chain((0..10).map(|i| (format!("c{i}"), crate::protocol::ColumnType::Int64)))
             .collect(),

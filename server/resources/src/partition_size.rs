@@ -1,9 +1,14 @@
 //! Validated, unit-bearing partition sizes. SI units use 1000 and IEC units use 1024.
 use std::{fmt, str::FromStr};
 
-pub const MAX_PARTITION_BYTES: usize = 64 * 1024 * 1024;
+/// Peak decoded allocation budget for one Parquet shard.
+pub const MAX_DECODED_PARTITION_BYTES: usize = 64 * 1024 * 1024;
+/// Closed object limit for storage and item transport.
+pub const MAX_ENCODED_PARTITION_BYTES: usize = 64 * 1024 * 1024;
+/// Existing storage and transport callers use this name for the object limit.
+pub const MAX_PARTITION_BYTES: usize = MAX_ENCODED_PARTITION_BYTES;
 
-/// A positive partition size no greater than [`MAX_PARTITION_BYTES`].
+/// A soft encoded-object target no greater than [`MAX_PARTITION_BYTES`].
 /// The private byte count keeps programmatic configuration within the same bounds as CLI input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionSize {

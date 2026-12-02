@@ -1,8 +1,11 @@
 //! Pure CPU partition encoding. The caller assigns storage identities later.
-use super::{check_envelope, encode_into, error, footer, limit, row_payload, validate_rows};
+use super::{
+    budget, check_envelope, duplicate_key, encode_into, error, footer, key_ref, limit,
+    range_contains, row_base, row_values_bytes,
+};
 use crate::{
-    partition_size::{MAX_PARTITION_BYTES, PartitionSize},
-    protocol::{ErrorCode, Key, ProtocolError, Row, Scalar, TableDescriptor},
+    partition_size::{MAX_ENCODED_PARTITION_BYTES, PartitionSize},
+    protocol::{self, ErrorCode, Key, ProtocolError, Row, RowMode, Scalar, TableDescriptor},
     storage::KeyRange,
 };
 use std::io::{self, Write};
@@ -25,10 +28,8 @@ fn key(table: &TableDescriptor, row: &Row) -> Key {
     }
 }
 
-/// Validate once, sort by typed key, then split oversized closed files at the
-/// middle key. Bounds are inclusive below and exclusive above. A singleton may
-/// exceed the soft target, but every file must fit the hard cap and footer guard.
-/// This synchronous function does no I/O and can run wholly on a worker thread.
+/// Collect closed shards for a key range. The worker budget includes collected
+/// outputs while new shards are encoded.
 pub fn encode_partition_range(
     table: &TableDescriptor,
     rows: Vec<Row>,
@@ -36,69 +37,91 @@ pub fn encode_partition_range(
     target: PartitionSize,
 ) -> Result<Vec<EncodedPartition>, ProtocolError> {
     let mut files = Vec::new();
-    encode_partition_range_each(table, rows, range, target, |part| {
+    encode_range(table, rows, range, target, true, |part| {
         files.push(part);
         Ok(())
     })?;
     Ok(files)
 }
 
-/// Emit one closed file at a time. A rejected emission stops all further encoding.
+/// Emit one closed file at a time. The consumer owns each emitted file and
+/// accounts for any files it keeps resident.
 pub(crate) fn encode_partition_range_each(
+    table: &TableDescriptor,
+    rows: Vec<Row>,
+    range: KeyRange,
+    target: PartitionSize,
+    emit: impl FnMut(EncodedPartition) -> Result<(), ProtocolError>,
+) -> Result<(), ProtocolError> {
+    encode_range(table, rows, range, target, false, emit)
+}
+
+fn encode_range(
     table: &TableDescriptor,
     mut rows: Vec<Row>,
     range: KeyRange,
     target: PartitionSize,
+    retain: bool,
     mut emit: impl FnMut(EncodedPartition) -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
-    validate_rows(table, &rows)?;
+    table.validate()?;
+    let base = row_base(table.schema.keys().map(String::as_str));
+    let mut payload = base.checked_mul(rows.len()).ok_or_else(limit)?;
     let ty = table.schema[&table.key];
     let invalid_range = || error(ErrorCode::ValidationError, "invalid partition key range");
     range.validate(ty).map_err(|_| invalid_range())?;
     for row in &rows {
-        if !range
-            .contains(&key(table, row), ty)
-            .map_err(|_| invalid_range())?
-        {
+        protocol::validate_row(row, table, RowMode::Complete)?;
+        payload = row_values_bytes(payload, row)?;
+        // Reject unsplittable rows before emitting anything from this range.
+        budget::for_write(table, std::slice::from_ref(row))?.bytes()?;
+        if !range_contains(&range, key_ref(table, row)) {
             return Err(invalid_range());
         }
     }
-    rows.sort_unstable_by(|a, b| match (&a[&table.key], &b[&table.key]) {
-        (Scalar::Int64(a), Scalar::Int64(b)) => a.cmp(b),
-        (Scalar::Utf8(a), Scalar::Utf8(b)) => a.cmp(b),
-        _ => unreachable!("validated primary key"),
-    });
     if rows.is_empty() {
         return Ok(());
     }
-    let mut pending = vec![(0, rows.len(), range)];
-    let working = super::memory_shape(table, rows.len(), rows.iter().map(row_payload).sum(), 0)?;
-    // Keep room for the next mutation's input and output buffers. Encoded
-    // bytes alone do not reflect the cost of decoding a wide partition.
+    rows.sort_unstable_by(|a, b| key_ref(table, a).cmp(&key_ref(table, b)));
+    if rows
+        .windows(2)
+        .any(|pair| key_ref(table, &pair[0]) == key_ref(table, &pair[1]))
+    {
+        return Err(duplicate_key());
+    }
+
+    let working = super::memory_shape(table, rows.len(), payload, 0)?;
+    crate::scheduling::check_task_memory(working)?;
     let memory_target =
         crate::scheduling::task_memory_limit().map_or(u64::MAX, |budget| budget / 8 * 3);
     let mut retained_encoded = 0u64;
+    let mut pending = vec![(0, rows.len(), range)];
     while let Some((start, end, range)) = pending.pop() {
         let slice = &rows[start..end];
-        let payload = slice.iter().map(row_payload).sum::<usize>();
-        let encoded_target = if slice.len() == 1 {
-            MAX_PARTITION_BYTES
-        } else {
-            let decoded = super::memory_shape(table, slice.len(), payload, 0)?;
-            // The shape charges four times the encoded file length.
-            let available = memory_target.saturating_sub(decoded) / 4;
-            target
-                .bytes()
-                .min(usize::try_from(available).unwrap_or(usize::MAX))
-        };
         let simultaneous = retained_encoded
             .checked_mul(4)
             .and_then(|bytes| bytes.checked_add(working))
             .ok_or_else(limit)?;
-        let attempt = encode_bounded(table, slice, simultaneous, encoded_target);
-        let split =
-            slice.len() > 1 && matches!(&attempt, Err(e) if e.code == ErrorCode::LimitExceeded);
-        if split {
+        let attempt = budget::for_write(table, slice).and_then(|decoded| {
+            let initial = base.checked_mul(slice.len()).ok_or_else(limit)?;
+            let payload = slice.iter().try_fold(initial, row_values_bytes)?;
+            let encoded_target = if slice.len() == 1 {
+                MAX_ENCODED_PARTITION_BYTES
+            } else {
+                let row_shape = super::memory_shape(table, slice.len(), payload, 0)?;
+                let available =
+                    memory_target.saturating_sub(row_shape.max(decoded.bytes()? as u64)) / 4;
+                target
+                    .bytes()
+                    .min(usize::try_from(available).unwrap_or(usize::MAX))
+            };
+            let working_bytes = simultaneous
+                .checked_add(decoded.bytes()? as u64)
+                .ok_or_else(limit)?;
+            let bytes = encode_bounded(table, slice, working_bytes, encoded_target)?;
+            Ok((bytes, payload))
+        });
+        if slice.len() > 1 && matches!(&attempt, Err(e) if e.code == ErrorCode::LimitExceeded) {
             let middle = start + slice.len() / 2;
             let boundary = key(table, &rows[middle]);
             pending.push((
@@ -118,10 +141,12 @@ pub(crate) fn encode_partition_range_each(
                 },
             ));
         } else {
-            let bytes = attempt?;
-            retained_encoded = retained_encoded
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(limit)?;
+            let (bytes, payload) = attempt?;
+            if retain {
+                retained_encoded = retained_encoded
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(limit)?;
+            }
             emit(EncodedPartition {
                 range,
                 row_count: slice.len() as u64,
@@ -133,7 +158,7 @@ pub(crate) fn encode_partition_range_each(
     Ok(())
 }
 
-fn encode_bounded(
+pub(super) fn encode_bounded(
     table: &TableDescriptor,
     rows: &[Row],
     working_bytes: u64,
@@ -142,6 +167,7 @@ fn encode_bounded(
     if max_bytes == 0 {
         return Err(limit());
     }
+    crate::scheduling::check_task_memory(working_bytes)?;
     let mut sink = BoundedSink {
         bytes: Vec::new(),
         exceeded: false,
@@ -153,9 +179,14 @@ fn encode_bounded(
         return Err(limit());
     }
     result?;
-    // Use exactly the decoder's envelope and raw metadata preflight. Never
-    // publish a file that its footer guard would reject.
-    footer::validate(check_envelope(&sink.bytes)?, table.schema.len())?;
+    // Use the reader's raw footer guard before allowing publication.
+    let footer_bytes = check_envelope(&sink.bytes)?;
+    let shape = footer::validate(footer_bytes, table.schema.len())?;
+    if budget::metadata(footer_bytes.len(), shape.columns, shape.groups)?
+        > budget::writer_metadata(table.schema.len(), !rows.is_empty())?
+    {
+        return Err(limit());
+    }
     Ok(sink.bytes)
 }
 

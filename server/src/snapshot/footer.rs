@@ -4,30 +4,49 @@ use super::{ProtocolError, limit, stored};
 
 const MAX_DEPTH: usize = 32;
 
-pub(super) fn validate(bytes: &[u8], columns: usize) -> Result<(), ProtocolError> {
+#[derive(Debug)]
+pub(super) struct Shape {
+    pub(super) columns: usize,
+    pub(super) groups: usize,
+}
+
+pub(super) fn validate(bytes: &[u8], max_columns: usize) -> Result<Shape, ProtocolError> {
     let mut scan = Scanner { bytes };
     let mut last = 0;
-    let mut schema_seen = false;
+    let mut columns = None;
+    let mut groups = 0;
     while let Some((id, ty)) = scan.field(&mut last)? {
         if id == 2 {
             if ty != 9 {
                 return Err(stored());
             }
             let (element, count) = scan.list()?;
-            if element != 12 || count != columns + 1 {
+            if element != 12 || count < 2 || count - 1 > max_columns {
                 return Err(stored());
             }
             for i in 0..count {
-                scan.schema_element(i == 0, columns)?;
+                scan.schema_element(i == 0, count - 1)?;
             }
-            schema_seen = true;
+            columns = Some(count - 1);
+        } else if id == 4 {
+            if ty != 9 {
+                return Err(stored());
+            }
+            let (element, count) = scan.list()?;
+            if element != 12 {
+                return Err(stored());
+            }
+            groups = count;
+            for _ in 0..count {
+                scan.skip(12, 0, false)?;
+            }
         } else {
             // Known top-level fields must have their actual wire types. In
             // particular, the dependency reads version without checking type.
             let expected = match id {
                 1 => 5,
                 3 => 6,
-                4 | 5 | 7 => 9,
+                5 | 7 => 9,
                 6 | 9 => 8,
                 8 => 12,
                 _ => ty,
@@ -38,10 +57,50 @@ pub(super) fn validate(bytes: &[u8], columns: usize) -> Result<(), ProtocolError
             scan.skip(ty, 0, true)?;
         }
     }
-    if !schema_seen || !scan.bytes.is_empty() {
+    if !scan.bytes.is_empty() {
         return Err(stored());
     }
-    Ok(())
+    Ok(Shape {
+        columns: columns.ok_or_else(stored)?,
+        groups,
+    })
+}
+
+/// Read a flat V1 PLAIN data page header without asking Parquet to allocate.
+/// Compression and dictionary modes are excluded by the storage profile.
+/// The lengths are still checked against the actual immutable chunk bytes.
+pub(super) fn data_page(chunk: &[u8]) -> Result<(usize, &[u8], &[u8]), ProtocolError> {
+    let mut scan = Scanner {
+        bytes: &chunk[..chunk.len().min(256)],
+    };
+    let (mut uncompressed, mut compressed, mut rows) = (None, None, None);
+    let mut last = 0;
+    let mut data = false;
+    while let Some((id, ty)) = scan.field(&mut last)? {
+        match (id, ty) {
+            (1, 5) if scan.i32()? == 0 => data = true,
+            (2, 5) => uncompressed = Some(usize::try_from(scan.i32()?).map_err(|_| stored())?),
+            (3, 5) => compressed = Some(usize::try_from(scan.i32()?).map_err(|_| stored())?),
+            (4, 5) => {
+                scan.i32()?;
+            }
+            (5, 12) => rows = Some(scan.data_page_rows()?),
+            _ => return Err(stored()),
+        }
+    }
+    let compressed = compressed.ok_or_else(stored)?;
+    let uncompressed = uncompressed.ok_or_else(stored)?;
+    if uncompressed > super::MAX_DECODED_PARTITION_BYTES {
+        return Err(limit());
+    }
+    if !data || uncompressed != compressed {
+        return Err(stored());
+    }
+    let header = chunk.len().min(256) - scan.bytes.len();
+    let (page, rest) = chunk[header..]
+        .split_at_checked(compressed)
+        .ok_or_else(stored)?;
+    Ok((rows.ok_or_else(stored)?, page, rest))
 }
 
 struct Scanner<'a> {
@@ -121,6 +180,24 @@ impl Scanner<'_> {
         }
         Ok((ty, n))
     }
+    fn data_page_rows(&mut self) -> Result<usize, ProtocolError> {
+        let mut last = 0;
+        let mut rows = None;
+        let mut encodings = 0;
+        while let Some((id, ty)) = self.field(&mut last)? {
+            match (id, ty) {
+                (1, 5) => rows = Some(usize::try_from(self.i32()?).map_err(|_| stored())?),
+                (2, 5) if self.i32()? == 0 => encodings += 1, // PLAIN values
+                (3 | 4, 5) if self.i32()? == 3 => encodings += 1, // RLE levels
+                _ => return Err(stored()),
+            }
+        }
+        if encodings != 3 {
+            return Err(stored());
+        }
+        rows.ok_or_else(stored)
+    }
+
     fn schema_element(&mut self, root: bool, columns: usize) -> Result<(), ProtocolError> {
         let mut last = 0;
         let (mut physical, mut repetition, mut children, mut name) = (None, None, None, false);
@@ -156,7 +233,7 @@ impl Scanner<'_> {
             physical.is_none() && children == Some(columns as i32)
         } else {
             matches!(physical, Some(0 | 2 | 5 | 6))
-                && repetition == Some(0)
+                && matches!(repetition, Some(0 | 1))
                 && matches!(children, None | Some(0))
         };
         if !name || !valid {
