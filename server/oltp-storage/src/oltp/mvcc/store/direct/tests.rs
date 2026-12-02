@@ -2322,7 +2322,7 @@ async fn o16_d06_a_split_barrier_lets_the_freeze_succeed_under_steady_direct_loa
         let stop = stop.clone();
         let template = f.put(0, None, 1);
         let row_of = f.key(0);
-        writers.spawn(async move {
+        nabedra_rt::task::spawn_in(&mut writers, async move {
             let (mut applied_count, mut refused) = (0u64, 0u64);
             let mut n = 0i64;
             while !stop.load(AtomicOrdering::SeqCst) {
