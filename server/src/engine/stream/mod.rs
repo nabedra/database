@@ -203,6 +203,7 @@ impl PinnedScan {
     pub(crate) async fn cursor_at<B: ObjectStore>(
         &self,
         storage: &Storage<B>,
+        pool: &WorkerPool,
         shard: u32,
         shards: u32,
     ) -> Result<Cursor, ProtocolError> {
@@ -220,10 +221,9 @@ impl PinnedScan {
                 Position::end(),
             )
         } else {
-            let index = storage
-                .open_range_index(self.table.id, head, head.key_type)
-                .await
-                .map_err(storage_failure)?;
+            let index =
+                crate::engine::open_accounted_index(storage, pool, self.table.id, head, false)
+                    .await?;
             let total = index.totals().await.map_err(storage_failure)?.row_count;
             let position = |located: Option<(RangeIndexPosition, u64)>| match located {
                 Some((position, offset)) => Position::indexed(position, offset),
@@ -261,14 +261,13 @@ impl PinnedScan {
     async fn indexed_shard<B: ObjectStore>(
         &self,
         storage: &Storage<B>,
+        pool: &WorkerPool,
         position: &RangeIndexPosition,
     ) -> Result<LocatedShard, ProtocolError> {
         let pin = self.durable.as_ref().ok_or_else(corrupt)?;
         let head = &pin.snapshot().index;
-        let index = storage
-            .open_range_index(self.table.id, head, head.key_type)
-            .await
-            .map_err(storage_failure)?;
+        let index =
+            crate::engine::open_accounted_index(storage, pool, self.table.id, head, false).await?;
         index
             .at_position(position)
             .await
@@ -362,7 +361,7 @@ impl PinnedScan {
             }
             let (key, successor) = match file {
                 FilePosition::Indexed(ref position) => {
-                    let located = self.indexed_shard(storage, position).await?;
+                    let located = self.indexed_shard(storage, pool, position).await?;
                     (
                         ObjectKey::parse_partition(&located.shard.file.object, self.table.id)
                             .map_err(storage_failure)?,

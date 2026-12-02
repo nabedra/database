@@ -1,6 +1,7 @@
 //! Route mutations through the captured range index and stage only changed shards.
 use super::{
-    Engine, ExecuteResult, evolve_snapshot, failure, mutation, partition, validate_row_mutation,
+    Engine, ExecuteResult, evolve_snapshot, failure, mutation, open_accounted_index, partition,
+    validate_row_mutation,
 };
 use crate::{
     protocol::{BatchPayload, ErrorCode, Key, Operation, ProtocolError, TableDescriptor},
@@ -98,10 +99,8 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let key_type = table.schema[&table.key];
         let store = self.storage();
         validate_row_mutation(table, operation)?;
-        let index = store
-            .open_range_index(table_id, &base.index, key_type)
-            .await
-            .map_err(partition::storage_failure)?;
+        let pool = self.worker_pool();
+        let index = open_accounted_index(store, pool, table_id, &base.index, false).await?;
         let mut jobs: BTreeMap<Option<Key>, (Option<IndexedShard>, Operation)> = BTreeMap::new();
         let mut result = mutation::MutationResult::Null;
         match operation {
@@ -171,15 +170,15 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 jobs.insert(lower, (source, operation.clone()));
             }
         }
+        let empty = index.head().is_empty();
+        drop(index);
         let mut next = base.index.clone();
         let object_ordinal = Arc::new(AtomicU32::new(0));
-        let pool = self.worker_pool();
         let parallelism = pool.worker_count().get();
         let mut running = FuturesOrdered::new();
         let staged = async {
             // Reserve memory in splice order. A later result holding its output
             // charge cannot block an earlier shard from obtaining its grant.
-            let empty = index.head().is_empty();
             let mut admissions = pin!(stream::iter(jobs.into_iter().rev()).then(
                 |(lower, (source, job))| async move {
                     let request = pool.request_id();
@@ -214,10 +213,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                             result = prepared.applied;
                         }
                         if prepared.changed {
-                            let index = store
-                                .open_range_index(table_id, &next, key_type)
-                                .await
-                                .map_err(partition::storage_failure)?;
+                            let index = open_accounted_index(store, pool, table_id, &next, false).await?;
                             next = splice_shard(&index, lower.as_ref(), prepared.replacements)
                                 .await
                                 .map_err(partition::storage_failure)?;

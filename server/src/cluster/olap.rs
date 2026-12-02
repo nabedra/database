@@ -44,6 +44,7 @@ pub(crate) async fn replay<B: ObjectStore>(
 
 #[derive(Default)]
 pub(crate) struct MaintenanceCursor {
+    fence: Option<CatalogFence>,
     tables: Option<Uuid>,
     metadata: Option<NamespaceSweepCursor>,
 }
@@ -67,7 +68,15 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
     if ns.is_frozen() || ns.fence() != fence || ns.owner_cluster() != owner {
         return Err(StorageError::Conflict);
     }
-    let MaintenanceCursor { tables, metadata } = cursor;
+    if cursor.fence != Some(fence) {
+        *cursor = MaintenanceCursor {
+            fence: Some(fence),
+            ..MaintenanceCursor::default()
+        };
+    }
+    let MaintenanceCursor {
+        tables, metadata, ..
+    } = cursor;
     let (tables, ()) = tokio::join!(
         async {
             *tables = sweep_tables(storage, owner, fence, *tables, cold_start).await?;

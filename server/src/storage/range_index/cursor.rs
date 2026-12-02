@@ -1,6 +1,7 @@
 use super::{
-    Bound, INVALID, IndexStore, Key, KeyRange, KeyView, LocatedShard, ObjectHash, ObjectStore,
-    Page, RangeIndex, RangeIndexTotals, StorageError, StoredRangeIndexTotals, child_upper,
+    Bound, CACHED_PATH_PAGES, INVALID, IndexStore, Key, KeyRange, KeyView, LocatedShard,
+    ObjectHash, ObjectStore, Page, RangeIndex, RangeIndexPosition, RangeIndexTotals, StorageError,
+    StoredRangeIndexTotals, child_upper,
     codec::{Leaf, MAX_ENTRIES},
     count::COUNT_OUTPUT_BYTES,
     keys::Endpoint,
@@ -12,7 +13,6 @@ use std::{
 };
 
 const TARGET_SCAN_PAGE_BYTES: usize = 64 * 1024;
-const CACHED_PATH_PAGES: usize = 8;
 
 /// An ordered traversal tied to one immutable root. Deep paths retain a bounded
 /// suffix of decoded pages and resume by inherited key when it is exhausted.
@@ -24,6 +24,7 @@ pub struct RangeIndexCursor<'a, B> {
     seek: Option<SeekKey<'a>>,
     restart_at: Bound,
     started: bool,
+    cache_pages: usize,
     stack: VecDeque<Frame>,
 }
 
@@ -80,7 +81,6 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         query: &'a KeyRange,
         start: Option<&'a Key>,
     ) -> Result<RangeIndexCursor<'a, B>, StorageError> {
-        query.validate(self.io.key_type)?;
         let start = match (start, query.lower.as_ref()) {
             (Some(Key::Int64(start)), Some(Key::Int64(lower))) if start < lower => {
                 query.lower.as_ref()
@@ -90,14 +90,41 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
             }
             (start, lower) => start.or(lower),
         };
+        self.cursor_with_seek(query, start.map(SeekKey::Input))
+    }
+
+    pub(crate) fn cursor_from_position<'a>(
+        &'a self,
+        query: &'a KeyRange,
+        position: &RangeIndexPosition,
+    ) -> Result<RangeIndexCursor<'a, B>, StorageError> {
+        position.validate(self.io.key_type)?;
+        let start = position
+            .endpoint
+            .clone()
+            .map(SeekKey::Stored)
+            .or_else(|| query.lower.as_ref().map(SeekKey::Input));
+        self.cursor_with_seek(query, start)
+    }
+
+    fn cursor_with_seek<'a>(
+        &'a self,
+        query: &'a KeyRange,
+        seek: Option<SeekKey<'a>>,
+    ) -> Result<RangeIndexCursor<'a, B>, StorageError> {
+        query.validate(self.io.key_type)?;
         Ok(RangeIndexCursor {
             io: &self.io,
             query,
             root: &self.root,
             root_hash: self.head.root,
-            seek: start.map(SeekKey::Input),
+            seek,
             restart_at: None,
             started: false,
+            cache_pages: self
+                .scratch
+                .as_ref()
+                .map_or(CACHED_PATH_PAGES, |scratch| scratch.cache_pages),
             stack: VecDeque::new(),
         })
     }
@@ -117,9 +144,13 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
                 ScanEntry::Subtree(totals) => self.io.load_totals(&totals).await?,
             };
             totals.add(&item);
-            if [&totals.shard_count, &totals.row_count, &totals.payload_bytes]
-                .iter()
-                .any(|count| count.heap_bytes() > COUNT_OUTPUT_BYTES as u64)
+            if [
+                &totals.shard_count,
+                &totals.row_count,
+                &totals.payload_bytes,
+            ]
+            .iter()
+            .any(|count| count.heap_bytes() > COUNT_OUTPUT_BYTES as u64)
             {
                 return Err(StorageError::LimitExceeded);
             }
@@ -172,6 +203,7 @@ impl<B: ObjectStore> RangeIndexCursor<'_, B> {
             seek: self.seek.clone(),
             restart_at: self.restart_at.clone(),
             started: self.started,
+            cache_pages: self.cache_pages,
             stack: self.stack.clone(),
         };
         let mut shards = Vec::new();
@@ -297,7 +329,7 @@ impl<B: ObjectStore> RangeIndexCursor<'_, B> {
                 }
             };
             self.stack.back_mut().ok_or(INVALID)?.index += 1;
-            if self.stack.len() == CACHED_PATH_PAGES {
+            if self.stack.len() == self.cache_pages {
                 let frame = self.stack.pop_front().ok_or(INVALID)?;
                 omitted.insert(frame.hash);
                 let Page::Internal(children) = frame.page.as_ref() else {

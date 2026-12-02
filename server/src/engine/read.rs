@@ -1,12 +1,16 @@
 //! One durable table snapshot per read, with bounded shard dispatch and reduction.
 use super::partition::{Buffered, PartitionTask, ReadFile, ReadInput, storage_failure};
-use super::{AggregateRow, Engine, ExecuteResult, aggregate, failure, partition, query};
+use super::{
+    AggregateRow, Engine, ExecuteResult, aggregate, failure, open_accounted_index, partition, query,
+};
 use crate::{
     protocol::{
         ErrorCode, KeyPayload, Operation, ProtocolError, Query, QueryPayload, Row, TableDescriptor,
     },
     scheduling::MemoryCharge,
-    storage::{KeyRange, ObjectStore, ReaderPin, TableSnapshot},
+    storage::{
+        KeyRange, ObjectStore, RangeIndexPosition, RangeIndexScratch, ReaderPin, TableSnapshot,
+    },
 };
 use nabedra_protocol::ExactCount;
 use std::num::NonZeroUsize;
@@ -143,12 +147,18 @@ impl<B: ObjectStore + 'static> Engine<B> {
         payload: KeyPayload,
     ) -> Result<Option<Row>, ProtocolError> {
         let table = &snapshot.descriptor;
-        let index = self
-            .storage()
-            .open_range_index(table.id, &snapshot.index, table.schema[&table.key])
-            .await
-            .map_err(storage_failure)?;
-        let Some(located) = index.route(&payload.key).await.map_err(storage_failure)? else {
+        let located = {
+            let index = open_accounted_index(
+                self.storage(),
+                self.worker_pool(),
+                table.id,
+                &snapshot.index,
+                false,
+            )
+            .await?;
+            index.route(&payload.key).await.map_err(storage_failure)?
+        };
+        let Some(located) = located else {
             return Ok(None);
         };
         let mut result = None;
@@ -351,16 +361,43 @@ impl<B: ObjectStore + 'static> Engine<B> {
     {
         let table = &snapshot.descriptor;
         let pool = self.worker_pool();
-        let index = self
-            .storage()
-            .open_range_index(table.id, &snapshot.index, table.schema[&table.key])
-            .await
-            .map_err(storage_failure)?;
         let full = KeyRange {
             lower: None,
             upper: None,
         };
-        let mut cursor = index.cursor(&full).map_err(storage_failure)?;
+        let resources = pool.resources();
+        let task_limit = resources.task_memory_limit_bytes;
+        let headroom = resources.working_bytes().saturating_sub(task_limit);
+        // Keep the seek path between file batches only when a dependent file
+        // task can still get its full grant. Otherwise retain just a fence.
+        let mut resident = None;
+        if !snapshot.index.is_empty() && headroom >= RangeIndexScratch::MINIMUM_BYTES {
+            let scratch = RangeIndexScratch::reserve_with_headroom(
+                pool.scheduler(),
+                task_limit.min(headroom),
+                true,
+                task_limit,
+            );
+            if let Ok(scratch) = scratch {
+                resident = Some(
+                    self.storage()
+                        .open_range_index_charged(
+                            table.id,
+                            &snapshot.index,
+                            snapshot.index.key_type,
+                            scratch,
+                        )
+                        .await
+                        .map_err(storage_failure)?,
+                );
+            }
+        }
+        let mut cursor = resident
+            .as_ref()
+            .map(|index| index.cursor(&full))
+            .transpose()
+            .map_err(storage_failure)?;
+        let mut resume = Some(RangeIndexPosition::first());
         // A one-shard window for ordered folds merges floating-point partials
         // in key order without buffering completed shards behind a slow read.
         let parallelism = if ordered {
@@ -370,7 +407,24 @@ impl<B: ObjectStore + 'static> Engine<B> {
         };
         let window = NonZeroUsize::new(parallelism).expect("positive worker window");
         loop {
-            let page = cursor.next_page(window).await.map_err(storage_failure)?;
+            let page = if let Some(cursor) = &mut cursor {
+                cursor.next_page(window).await.map_err(storage_failure)?
+            } else {
+                let Some(position) = resume.take() else {
+                    return Ok(());
+                };
+                let index =
+                    open_accounted_index(self.storage(), pool, table.id, &snapshot.index, false)
+                        .await?;
+                let mut cursor = index
+                    .cursor_from_position(&full, &position)
+                    .map_err(storage_failure)?;
+                let page = cursor.next_page(window).await.map_err(storage_failure)?;
+                resume = page
+                    .last()
+                    .and_then(|located| located.upper_position.clone());
+                page
+            };
             if page.is_empty() {
                 return Ok(());
             }

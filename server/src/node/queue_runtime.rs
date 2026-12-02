@@ -1030,6 +1030,7 @@ pub(crate) async fn capture_request<B: ObjectStore>(
 
 async fn authorize_retained_read(
     storage: &Storage<RuntimeStore>,
+    pool: &crate::worker_pool::WorkerPool,
     record: &RequestRecord,
 ) -> Result<()> {
     use crate::storage::{KeyRange, ObjectAccessError, ObjectKey};
@@ -1054,10 +1055,7 @@ async fn authorize_retained_read(
     if let Some(QueueCapture::Reader { table, index, .. }) = queue_capture(record)? {
         let root_key = ObjectKey::range_index_page(table, index.root.as_bytes());
         authorize(root_key).await?;
-        let root = storage
-            .open_range_index(table, &index, index.key_type)
-            .await
-            .map_err(|_| unavailable())?;
+        let root = crate::engine::open_accounted_index(storage, pool, table, &index, true).await?;
         let range = KeyRange {
             lower: None,
             upper: None,
@@ -2620,7 +2618,7 @@ impl Worker {
                             let record = self.queue.record(key.clone())?;
                             nabedra_rt::time::timeout(
                                 Duration::from_secs(30),
-                                authorize_retained_read(&storage, &record),
+                                authorize_retained_read(&storage, &self.cpu, &record),
                             )
                             .await
                             .map_err(|_| unavailable())??;

@@ -863,7 +863,7 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(response.status, 200, "{body}");
             let expected = if client % 2 == 0 {
-                json!([{"country": "ES", "events": 2}])
+                json!([{"country": "ES", "events": "2"}])
             } else {
                 json!([{"id": 1}, {"id": 2}])
             };

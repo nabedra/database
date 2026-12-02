@@ -421,12 +421,7 @@ impl Peers<'_> {
         }
         .await;
         if count && let Err(error) = &result {
-            super::count_failure(
-                request_id,
-                Some(job_id),
-                "coordinator_dispatch",
-                error.code,
-            );
+            super::count_failure(request_id, Some(job_id), "coordinator_dispatch", error.code);
         }
         let child = if may_exist {
             if verified_settled {
@@ -1264,18 +1259,37 @@ async fn query(
     let snapshot = pin.snapshot();
     let table = &snapshot.descriptor;
     op.validate_for_table(table)?;
-    let index = storage
-        .open_range_index(table.id, &snapshot.index, snapshot.index.key_type)
-        .await
-        .map_err(|error| {
-            if matches!(&op, Operation::Count(_)) {
-                super::count_failure(id, None, "coordinator_index_open", error);
-            }
-            storage_error(error)
-        })?;
+    let point = matches!(&op, Operation::Get(_));
+    let index = engine::open_accounted_index(
+        storage,
+        &peers.worker.cpu,
+        table.id,
+        &snapshot.index,
+        !point,
+    )
+    .await
+    .inspect_err(|error| {
+        if matches!(&op, Operation::Count(_)) {
+            super::count_failure(id, None, "coordinator_index_open", error.code);
+        }
+    })?;
+    let mut index = Some(index);
     let mut scan = match &op {
-        Operation::Get(p) => Scan::Point(index.route(&p.key).await.map_err(storage_error)?),
-        _ => Scan::Range(index.cursor(&FULL_RANGE).map_err(storage_error)?),
+        Operation::Get(p) => Scan::Point(
+            index
+                .take()
+                .expect("point index")
+                .route(&p.key)
+                .await
+                .map_err(storage_error)?,
+        ),
+        _ => Scan::Range(
+            index
+                .as_ref()
+                .expect("scan index")
+                .cursor(&FULL_RANGE)
+                .map_err(storage_error)?,
+        ),
     };
     let source = peers
         .worker
@@ -1383,6 +1397,8 @@ async fn query(
     if let Some(err) = failure {
         return Err(err);
     }
+    drop(scan);
+    drop(index);
     result.finish(peers, id, table.clone(), op).await
 }
 
@@ -1396,10 +1412,9 @@ async fn write_shards(
 ) -> Result<(RangeIndexHead, engine::MutationResult)> {
     let table = &snapshot.descriptor;
     engine::validate_row_mutation(table, &operation)?;
-    let index = storage
-        .open_range_index(table.id, &snapshot.index, snapshot.index.key_type)
-        .await
-        .map_err(storage_error)?;
+    let index =
+        engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &snapshot.index, false)
+            .await?;
     let target: crate::partition_size::PartitionSize = peers
         .worker
         .ready
@@ -1411,6 +1426,7 @@ async fn write_shards(
         .parse()
         .map_err(|_| invalid())?;
     let (tasks, batch_len) = plan_write(&index, table, operation, target.bytes() as u64).await?;
+    drop(index);
     if tasks.is_empty() {
         return Ok((snapshot.index.clone(), engine::MutationResult::Count(0)));
     }
@@ -1496,7 +1512,7 @@ async fn write_shards(
     if let Some(n) = batch_len {
         result = engine::MutationResult::Count(n);
     }
-    let index = splice_changes(storage, snapshot, replacements).await?;
+    let index = splice_changes(storage, &peers.worker.cpu, snapshot, replacements).await?;
     Ok((index, result))
 }
 
@@ -1610,18 +1626,15 @@ async fn plan_write(
 
 async fn splice_changes(
     storage: &DataStorage,
+    pool: &crate::worker_pool::WorkerPool,
     snapshot: &TableSnapshot,
     replacements: BTreeMap<Option<protocol::Key>, Vec<IndexedShard>>,
 ) -> Result<RangeIndexHead> {
     let mut head = snapshot.index.clone();
     let id = snapshot.descriptor.id;
-    let key_type = head.key_type;
     // Right-to-left preserves the lower fence of every earlier rewrite.
     for (lower, parts) in replacements.into_iter().rev() {
-        let index = storage
-            .open_range_index(id, &head, key_type)
-            .await
-            .map_err(storage_error)?;
+        let index = engine::open_accounted_index(storage, pool, id, &head, false).await?;
         head = engine::splice_shard(&index, lower.as_ref(), parts)
             .await
             .map_err(storage_error)?;

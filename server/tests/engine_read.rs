@@ -80,12 +80,19 @@ fn row(id: i64, text: &str, number: f64, flag: bool) -> Row {
     .into()
 }
 async fn fixture() -> (Engine<Backend>, TableDescriptor, Vec<Row>, WorkerThreads) {
-    let storage = Storage::new(Backend::default(), Namespace::new("read/").unwrap());
     let (pool, workers) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
+    fixture_with_pool(pool, workers).await
+}
+
+async fn fixture_with_pool(
+    pool: WorkerPool,
+    workers: WorkerThreads,
+) -> (Engine<Backend>, TableDescriptor, Vec<Row>, WorkerThreads) {
+    let storage = Storage::new(Backend::default(), Namespace::new("read/").unwrap());
     let engine = Engine::new(storage, pool, "1 B".parse().unwrap());
     sharded::initialize(&engine).await;
     let table = engine
@@ -179,6 +186,42 @@ fn take_parquet_reads(engine: &Engine<Backend>) -> Vec<String> {
         .into_iter()
         .filter(|key| key.ends_with(".parquet"))
         .collect()
+}
+
+#[tokio::test]
+async fn constrained_scan_releases_index_scratch_and_resumes_at_the_next_key() {
+    let budget = 4 << 20;
+    let (pool, workers) = WorkerPool::start_with_resources(
+        nabedra_database_server::config::WorkerResources {
+            max_threads: 1,
+            memory_limit_bytes: budget + (1 << 20),
+            task_memory_limit_bytes: budget,
+            control_memory_reserve_bytes: 1 << 20,
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let scheduler = pool.scheduler().clone();
+    let (engine, table, rows, workers) = fixture_with_pool(pool, workers).await;
+    assert_eq!(
+        sharded::shards(engine.storage(), &table).await.len(),
+        rows.len()
+    );
+    let held = scheduler.charge_memory(0, budget - (64 << 10)).unwrap();
+    assert_eq!(
+        engine.count(all(&table)).await.unwrap_err().code,
+        ErrorCode::Overloaded
+    );
+    assert_eq!(scheduler.usage(), vec![(0, 0, held.bytes())]);
+    drop(held);
+
+    let count = tokio::time::timeout(std::time::Duration::from_secs(5), engine.count(all(&table)))
+        .await
+        .expect("index scratch must release before the next stage")
+        .unwrap();
+    assert_eq!(count.as_u64(), Some(rows.len() as u64));
+    assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    workers.shutdown().await.unwrap();
 }
 
 #[tokio::test]

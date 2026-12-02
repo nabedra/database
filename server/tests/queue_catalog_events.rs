@@ -324,7 +324,8 @@ impl History {
             let rows = self.read_snapshot(captured.snapshot()).await;
             (
                 200,
-                serde_json::to_vec(&json!({"request_id":request,"data":rows.len()})).unwrap(),
+                serde_json::to_vec(&json!({"request_id":request,"data":rows.len().to_string()}))
+                    .unwrap(),
             )
         } else {
             let response = self

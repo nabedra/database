@@ -107,7 +107,7 @@ async fn fresh_sorted_reads_and_rejected_creates_preserve_catalog() {
     assert_eq!(engine.describe("alpha".into()).await.unwrap(), a);
     assert_eq!(
         engine.storage().backend().state.lock().unwrap().gets,
-        gets + 5
+        gets + 7 // Each lookup reads the control root, one name-index page, and its head(s).
     );
     let store = engine.storage();
     let namespace = store.load_table_namespace().await.unwrap();

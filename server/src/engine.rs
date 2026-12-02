@@ -44,8 +44,8 @@ use crate::{
         TableListPage, TableMembership,
     },
     storage::{
-        CatalogFence, LoadedTableHead, LoadedTableNamespace, ObjectStore, Storage, StorageError,
-        TableHeadState,
+        CatalogFence, LoadedTableHead, LoadedTableNamespace, ObjectStore, RangeIndex,
+        RangeIndexHead, RangeIndexScratch, Storage, StorageError, TableHeadState,
     },
     worker_pool::WorkerPool,
 };
@@ -219,7 +219,7 @@ impl<B: ObjectStore> Engine<B> {
             .storage()
             .load_table_namespace()
             .await
-            .map_err(storage_failure)?;
+            .map_err(partition::storage_failure)?;
         describe_exact(self.storage(), &namespace, id, None).await
     }
 
@@ -232,7 +232,7 @@ impl<B: ObjectStore> Engine<B> {
             .storage()
             .load_table_namespace()
             .await
-            .map_err(storage_failure)?;
+            .map_err(partition::storage_failure)?;
         membership_page(self.storage(), &namespace, payload).await
     }
 
@@ -242,7 +242,7 @@ impl<B: ObjectStore> Engine<B> {
             .storage()
             .load_table_namespace()
             .await
-            .map_err(storage_failure)?;
+            .map_err(partition::storage_failure)?;
         list_descriptors(self.storage(), &namespace, None).await
     }
 }
@@ -398,6 +398,24 @@ pub(crate) async fn list_descriptors<B: ObjectStore>(
         };
         cursor = Some(next);
     }
+}
+
+pub(crate) async fn open_accounted_index<'a, B: ObjectStore>(
+    storage: &'a Storage<B>,
+    pool: &WorkerPool,
+    table: Uuid,
+    head: &RangeIndexHead,
+    cache_path: bool,
+) -> Result<RangeIndex<'a, B>, ProtocolError> {
+    let scratch = RangeIndexScratch::reserve(
+        pool.scheduler(),
+        pool.resources().task_memory_limit_bytes,
+        cache_path && !head.is_empty(),
+    )?;
+    storage
+        .open_range_index_charged(table, head, head.key_type, scratch)
+        .await
+        .map_err(partition::storage_failure)
 }
 
 fn failure(code: ErrorCode, message: &str) -> ProtocolError {

@@ -283,31 +283,45 @@ async fn check_metadata(
     }
     let table_id = shared_table_id.unwrap();
     for ctx in tenants {
-        let bytes =
-            serde_json::to_vec(&json!({"request_id":id(99),"operation":"table.list","payload":{}}))
-                .unwrap();
-        queue_command(
-            worker,
-            root,
-            QueueCommand::Submit {
-                body: bytes,
-                context: Some(ctx.clone()),
-            },
-        )
-        .await
-        .unwrap();
-        let key = RequestKey::new(id(99), Some(ctx)).unwrap();
-        run_queued(
-            worker,
-            root.clone(),
-            worker.queue.record(key.clone()).unwrap(),
-        )
-        .await
-        .unwrap();
-        let record = worker.queue.record(key).unwrap();
-        assert_eq!(record.response_status, Some(200));
-        let value: Value = serde_json::from_slice(record.response_body.as_ref().unwrap()).unwrap();
-        assert_eq!(value["data"][0]["name"], "same");
+        for (request, operation, payload) in [
+            (id(99), "table.list", json!({})),
+            (id(991), "table.list_page", json!({"limit":1})),
+            (id(992), "table.describe_id", json!({"table_id":table_id})),
+        ] {
+            let bytes = serde_json::to_vec(
+                &json!({"request_id":request,"operation":operation,"payload":payload}),
+            )
+            .unwrap();
+            queue_command(
+                worker,
+                root,
+                QueueCommand::Submit {
+                    body: bytes,
+                    context: Some(ctx.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            let key = RequestKey::new(request, Some(ctx)).unwrap();
+            run_queued(
+                worker,
+                root.clone(),
+                worker.queue.record(key.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let record = worker.queue.record(key).unwrap();
+            assert_eq!(record.response_status, Some(200));
+            let value: Value = serde_json::from_slice(record.response_body.as_ref().unwrap()).unwrap();
+            match operation {
+                "table.list" => assert_eq!(value["data"][0]["name"], "same"),
+                "table.list_page" => assert_eq!(
+                    value["data"],
+                    json!({"entries":[{"name":"same","table_id":table_id}],"next":null}),
+                ),
+                _ => assert_eq!(value["data"]["id"], json!(table_id)),
+            }
+        }
     }
     table_id
 }

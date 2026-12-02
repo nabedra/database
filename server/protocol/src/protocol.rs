@@ -1,5 +1,6 @@
 //! Wire data and validation only. Call `parse_request`, resolve a table, then
 //! `Operation::validate_for_table` before executing table-bound operations.
+pub use crate::ExactCount;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};

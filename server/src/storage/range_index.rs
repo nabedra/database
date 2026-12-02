@@ -5,7 +5,10 @@ use super::{
     IndexedShard, KeyRange, ObjectHash, ObjectKey, ObjectStore, RangeIndexHead, RangeIndexTotals,
     Storage, StorageError, WriteCondition,
 };
-use crate::protocol::{ColumnType, Key};
+use crate::{
+    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError},
+    scheduling::{MemoryCharge, ResourceScheduler},
+};
 use nabedra_protocol::ExactCount;
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::HashSet, sync::Arc};
@@ -25,7 +28,93 @@ use keys::{Bound, Endpoint, INLINE_KEY_BYTES, KeyView, MAX_KEY_BYTES};
 mod tests;
 
 pub const MAX_RANGE_INDEX_PAGE_BYTES: usize = 64 * 1024;
+const CACHED_PATH_PAGES: usize = 8;
 const INVALID: StorageError = StorageError::InvalidCatalog;
+
+/// Retained decoded pages and space for loading the next page. A transactional
+/// batch may retain both its restart path and its working path until it commits.
+pub(crate) struct RangeIndexScratch {
+    memory: MemoryCharge,
+    cache_pages: usize,
+}
+
+impl RangeIndexScratch {
+    const DECODED_PAGE_BYTES: u64 = 2 * MAX_RANGE_INDEX_PAGE_BYTES as u64;
+    const READ_BYTES: u64 = 2 * MAX_RANGE_INDEX_PAGE_BYTES as u64;
+    pub(crate) const MINIMUM_BYTES: u64 = Self::for_pages(1);
+    pub(crate) const MAXIMUM_BYTES: u64 = Self::for_pages(CACHED_PATH_PAGES);
+
+    const fn for_pages(pages: usize) -> u64 {
+        (2 * pages as u64 + 2) * Self::DECODED_PAGE_BYTES + Self::READ_BYTES
+    }
+
+    pub(crate) fn reserve(
+        scheduler: &ResourceScheduler,
+        task_budget: u64,
+        cache_path: bool,
+    ) -> Result<Self, ProtocolError> {
+        Self::reserve_with_headroom(scheduler, task_budget, cache_path, 0)
+    }
+
+    pub(crate) fn reserve_with_headroom(
+        scheduler: &ResourceScheduler,
+        task_budget: u64,
+        cache_path: bool,
+        headroom: u64,
+    ) -> Result<Self, ProtocolError> {
+        if task_budget < Self::MINIMUM_BYTES {
+            return Err(ProtocolError::new(
+                ErrorCode::LimitExceeded,
+                "range index page needs more worker memory",
+                Outcome::NotApplied,
+            ));
+        }
+        let task_budget = task_budget.min(Self::MAXIMUM_BYTES);
+        let mut pages = if cache_path { CACHED_PATH_PAGES } else { 1 };
+        while pages > 0 {
+            let bytes = Self::for_pages(pages);
+            if bytes <= task_budget
+                && let Ok(memory) = scheduler.charge_memory_with_headroom(0, bytes, headroom)
+            {
+                return Ok(Self {
+                    memory,
+                    cache_pages: pages,
+                });
+            }
+            pages /= 2;
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Overloaded,
+            "range index page is waiting for worker memory",
+            Outcome::NotApplied,
+        ))
+    }
+
+    fn retain_root(&mut self, root: &Page) -> Result<(), StorageError> {
+        if let Page::Leaf(entries) = root {
+            let endpoints = entries.iter().flat_map(|leaf| [&leaf.lower, &leaf.upper]);
+            let text_bytes = endpoints
+                .filter_map(|bound| match bound {
+                    Some(Endpoint::Text(text)) => Some(text.capacity()),
+                    _ => None,
+                })
+                .sum::<usize>();
+            let object_bytes = entries
+                .iter()
+                .map(|leaf| leaf.object.capacity())
+                .sum::<usize>();
+            let decoded = std::mem::size_of::<Page>()
+                + entries.capacity() * std::mem::size_of::<Leaf>()
+                + text_bytes
+                + object_bytes;
+            self.memory
+                .shrink_to(decoded as u64 + MAX_RANGE_INDEX_PAGE_BYTES as u64)
+                .map_err(|_| StorageError::LimitExceeded)?;
+            self.cache_pages = 1;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocatedShard {
@@ -67,6 +156,7 @@ pub struct RangeIndex<'a, B> {
     io: IndexStore<'a, B>,
     head: RangeIndexHead,
     root: Arc<Page>,
+    scratch: Option<RangeIndexScratch>,
 }
 
 struct IndexStore<'a, B> {
@@ -83,6 +173,27 @@ impl<B: ObjectStore> Storage<B> {
         head: &RangeIndexHead,
         schema_key_type: ColumnType,
     ) -> Result<RangeIndex<'_, B>, StorageError> {
+        self.open_index(table_id, head, schema_key_type, None).await
+    }
+
+    pub(crate) async fn open_range_index_charged(
+        &self,
+        table_id: Uuid,
+        head: &RangeIndexHead,
+        schema_key_type: ColumnType,
+        scratch: RangeIndexScratch,
+    ) -> Result<RangeIndex<'_, B>, StorageError> {
+        self.open_index(table_id, head, schema_key_type, Some(scratch))
+            .await
+    }
+
+    async fn open_index(
+        &self,
+        table_id: Uuid,
+        head: &RangeIndexHead,
+        schema_key_type: ColumnType,
+        mut scratch: Option<RangeIndexScratch>,
+    ) -> Result<RangeIndex<'_, B>, StorageError> {
         head.validate(schema_key_type)?;
         let io = IndexStore {
             storage: self,
@@ -98,10 +209,14 @@ impl<B: ObjectStore> Storage<B> {
         if matches!(root.as_ref(), Page::Internal(children) if children.len() < 2) {
             return Err(INVALID);
         }
+        if let Some(scratch) = &mut scratch {
+            scratch.retain_root(&root)?;
+        }
         Ok(RangeIndex {
             io,
             head: head.clone(),
             root,
+            scratch,
         })
     }
 }

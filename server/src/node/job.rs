@@ -429,6 +429,7 @@ impl JobEnvelope {
     pub(super) async fn validate_table_capture<B: crate::storage::ObjectStore>(
         &self,
         storage: &crate::storage::Storage<B>,
+        pool: &crate::worker_pool::WorkerPool,
         fence: crate::storage::CatalogFence,
     ) -> super::http::Result<()> {
         use super::http::unavailable;
@@ -469,13 +470,15 @@ impl JobEnvelope {
             self.count_failure("worker_pin_snapshot", ErrorCode::StorageUnavailable);
             return Err(unavailable());
         }
-        let index = storage
-            .open_range_index(self.table.id, &snapshot.index, snapshot.index.key_type)
-            .await
-            .map_err(|error| {
-                self.count_failure("worker_index_open", error);
-                unavailable()
-            })?;
+        let index = crate::engine::open_accounted_index(
+            storage,
+            pool,
+            self.table.id,
+            &snapshot.index,
+            false,
+        )
+        .await
+        .inspect_err(|error| self.count_failure("worker_index_open", error.code))?;
         match self.file() {
             Some(file @ FileInput::Partition { range, .. }) => {
                 let located = match &range.lower {

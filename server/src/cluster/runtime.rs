@@ -1460,7 +1460,6 @@ async fn api_process(
     let mut maintenance_stop = stop.subscribe();
     let maintenance = task::spawn(async move {
         let mut cursor = super::olap::MaintenanceCursor::default();
-        let mut last_fence = None;
         loop {
             tokio::select! {
                 _ = maintenance_stop.changed() => break,
@@ -1472,10 +1471,6 @@ async fn api_process(
             let Ok(ns) = owner.storage.load_table_namespace().await else {
                 continue;
             };
-            if last_fence != Some(ns.fence()) {
-                cursor = super::olap::MaintenanceCursor::default();
-                last_fence = Some(ns.fence());
-            }
             match time::timeout(
                 Duration::from_secs(10),
                 super::olap::sweep_page(

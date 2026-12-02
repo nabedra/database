@@ -365,7 +365,7 @@ async fn captured_aggregate_transfers_groups_with_their_memory_charge() {
     ));
     assert_eq!(
         serde_json::to_value(rows).unwrap(),
-        serde_json::json!([{"v": true, "total": 6, "count": 3}]),
+        serde_json::json!([{"v": true, "total": 6, "count": "3"}]),
     );
 }
 

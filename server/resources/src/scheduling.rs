@@ -499,6 +499,16 @@ impl ResourceScheduler {
         Ok(reservation)
     }
     pub fn charge_memory(&self, node: u64, bytes: u64) -> Result<MemoryCharge, ProtocolError> {
+        self.charge_memory_with_headroom(node, bytes, 0)
+    }
+
+    /// Charge immediately while leaving room for a dependent stage to run.
+    pub fn charge_memory_with_headroom(
+        &self,
+        node: u64,
+        bytes: u64,
+        headroom: u64,
+    ) -> Result<MemoryCharge, ProtocolError> {
         let mut state = self.shared.state.lock().unwrap();
         if state.closed {
             return Err(resource());
@@ -507,6 +517,7 @@ impl ResourceScheduler {
         let retained = member.retained.checked_add(bytes).ok_or_else(resource)?;
         if retained
             .checked_add(member.bytes)
+            .and_then(|total| total.checked_add(headroom))
             .is_none_or(|n| n > member.limits.working_bytes())
         {
             return Err(resource());
@@ -1058,6 +1069,17 @@ mod tests {
         drop(c);
         assert!(poll_once(a.as_mut()).is_ready());
     }
+    #[tokio::test]
+    async fn m02_metadata_charges_leave_room_for_the_dependent_task() {
+        let scheduler = ResourceScheduler::new(vec![(0, limits(1, 1000))]).unwrap();
+        let cursor = scheduler.charge_memory_with_headroom(0, 200, 600).unwrap();
+        assert!(scheduler.charge_memory_with_headroom(0, 101, 600).is_err());
+        let dependent = scheduler.reserve(1, 1, 600).await.unwrap();
+        assert_eq!(scheduler.usage(), vec![(0, 1, 800)]);
+        drop((cursor, dependent));
+        assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    }
+
     #[tokio::test]
     async fn m02_queue_results_cpu_and_memory_share_one_ceiling() {
         let scheduler = ResourceScheduler::new(vec![(0, limits(4, 1000))]).unwrap();

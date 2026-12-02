@@ -612,7 +612,7 @@ async fn initial_cursor<D: Driver>(
         None
     };
     let storage = fence.checked_storage(driver, source, authority);
-    let cursor = scan.cursor_at(&storage, shard, shards).await;
+    let cursor = scan.cursor_at(&storage, driver.pool(), shard, shards).await;
     if let Some(hold) = &mut borrow {
         hold.finish().await?;
     }

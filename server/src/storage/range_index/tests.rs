@@ -4,7 +4,9 @@ use super::{
     *,
 };
 use crate::{
-    protocol::{MAX_CATALOG_BYTES, TableFormat},
+    config::WorkerResources,
+    protocol::{MAX_CATALOG_BYTES, Row, Scalar, TableDescriptor, TableFormat},
+    snapshot,
     storage::{Catalog, CatalogEntry, Download, Namespace, PartitionFile, TableData},
 };
 use std::{
@@ -678,62 +680,125 @@ async fn subtree_summary_mismatch_only_surfaces_on_audited_paths() {
 }
 
 #[tokio::test]
-async fn counts_and_row_seek_cross_u64_on_a_spliced_head() {
+async fn seek_and_splice_a_physical_shard_after_synthetic_wide_prefixes() {
     let st = storage();
-    let mut shards = int_shards(2);
-    shards[0].file.row_count = u64::MAX - shards[1].file.row_count;
-    shards[0].file.payload_bytes = u64::MAX - shards[1].file.payload_bytes;
-    let head = st
-        .build_range_index(TABLE, ColumnType::Int64, &shards)
-        .await
-        .unwrap();
-    let totals = st.range_index_totals(TABLE, &head).await.unwrap();
-    assert_eq!(totals.row_count.as_u64(), Some(u64::MAX));
-    assert_eq!(totals.payload_bytes.as_u64(), Some(u64::MAX));
-    let index = open(&st, &head).await;
-    index.verify_metadata().await.unwrap();
-    assert_eq!(
-        index.range_totals(&ALL).await.unwrap().row_count,
-        totals.row_count
-    );
-
-    let Page::Leaf(mut corrupted) = page(&st, &head) else {
-        panic!("single leaf expected");
+    let table = TableDescriptor {
+        id: TABLE,
+        name: "items".into(),
+        schema: [("id".into(), ColumnType::Utf8)].into(),
+        key: "id".into(),
+        format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: Default::default(),
     };
-    corrupted[0].row_count += 1;
-    let mut corrupted_head = head.clone();
-    corrupted_head.root = store_page(&st, &Page::Leaf(corrupted));
-    assert_eq!(
-        st.open_range_index(TABLE, &corrupted_head, head.key_type)
-            .await
-            .err(),
-        Some(INVALID)
-    );
-
-    shards[1].file.payload_bytes += 1;
-    shards[1].file.row_count += 2;
-    let widened = index
-        .splice(&shards[1].file.range, &shards[1..])
+    let rows = ["m", "z"].map(|value| Row::from([("id".into(), Scalar::Utf8(value.into()))]));
+    let bytes = snapshot::encode(&table, &rows).unwrap();
+    let first_key = Key::Utf8("m".into());
+    let lower = Some(Endpoint::Text("m".into()));
+    let object = ObjectKey::partition(TABLE, COMMIT, 0);
+    let mut shard = shard(0, Some(first_key.clone()), None);
+    shard.file.row_count = rows.len() as u64;
+    shard.file.payload_bytes = snapshot::validate_rows(&table, &rows).unwrap() as u64;
+    shard.file.byte_size = bytes.len() as u64;
+    shard.object_sha256 = ObjectHash::digest(&bytes);
+    st.put(&object, bytes.clone(), WriteCondition::Create)
         .await
         .unwrap();
-    let wire = serde_json::to_vec(&widened).unwrap();
-    assert!(wire.len() < 400);
-    let widened: RangeIndexHead = serde_json::from_slice(&wire).unwrap();
-    let changed = open(&st, &widened).await;
-    changed.verify_metadata().await.unwrap();
-    let totals = changed.totals().await.unwrap();
-    assert_eq!(totals.row_count.to_string(), "18446744073709551617");
-    assert_eq!(totals.payload_bytes.to_string(), "18446744073709551616");
-    assert_eq!(changed.range_totals(&ALL).await.unwrap(), totals);
-    let row: ExactCount = "18446744073709551616".parse().unwrap();
-    let (located, offset) = changed.seek_row(&row).await.unwrap().unwrap();
-    assert_eq!(located.shard, shards[1]);
-    assert_eq!(offset, shards[1].file.row_count - 1);
-    assert_eq!(changed.seek_row(&totals.row_count).await.unwrap(), None);
-    assert_eq!(
-        index.totals().await.unwrap().row_count.as_u64(),
-        Some(u64::MAX)
-    );
+    let replacement_object = ObjectKey::partition(TABLE, Uuid::from_u128(3), 0);
+    st.put(&replacement_object, bytes, WriteCondition::Create)
+        .await
+        .unwrap();
+    let mut replacement = shard.clone();
+    replacement.file.object = replacement_object.as_str().into();
+    let io = IndexStore {
+        storage: &st,
+        table_id: TABLE,
+        key_type: ColumnType::Utf8,
+    };
+    let right_leaf = Page::Leaf(vec![Leaf {
+        lower: lower.clone(),
+        upper: None,
+        object: shard.file.object.clone(),
+        object_sha256: shard.object_sha256,
+        row_count: shard.file.row_count,
+        payload_bytes: shard.file.payload_bytes,
+        byte_size: shard.file.byte_size,
+    }]);
+    let right = Child {
+        lower,
+        hash: store_page(&st, &right_leaf),
+        totals: right_leaf.summarize(&io, true).await.unwrap(),
+    };
+
+    // The left child's summary represents the boundary without generating
+    // billions of files. Its body is intentionally absent. The right child's
+    // index metadata and bounded Parquet payload are both real.
+    for prefix in [u32::MAX as u64, (1 << 53) - 1, u64::MAX] {
+        let word = StoredCount::Inline(prefix);
+        let left = Child {
+            lower: None,
+            hash: ObjectHash::digest(b"synthetic prefix"),
+            totals: StoredRangeIndexTotals {
+                shard_count: word,
+                row_count: word,
+                payload_bytes: word,
+            },
+        };
+        let root = Page::Internal(vec![left.clone(), right.clone()]);
+        let head = RangeIndexHead::new(
+            store_page(&st, &root),
+            root.summarize(&io, true).await.unwrap(),
+            ColumnType::Utf8,
+        );
+        let wire = serde_json::to_vec(&head).unwrap();
+        assert!(wire.len() < 400);
+        let head: RangeIndexHead = serde_json::from_slice(&wire).unwrap();
+        let pinned = open(&st, &head).await;
+        let rank = ExactCount::from(prefix) + &ExactCount::ONE;
+        let totals = pinned.totals().await.unwrap();
+        assert_eq!(totals.shard_count, rank);
+        assert_eq!(totals.row_count, rank.clone() + &ExactCount::ONE);
+        assert_eq!(
+            totals.payload_bytes,
+            ExactCount::from(prefix) + &shard.file.payload_bytes.into()
+        );
+        let (located, offset) = pinned.seek_row(&rank).await.unwrap().unwrap();
+        assert_eq!(located.shard, shard);
+        assert_eq!(offset, 1);
+        assert!(pinned.seek_row(&totals.row_count).await.unwrap().is_none());
+        let mut cursor = pinned.cursor_from(&ALL, &first_key).unwrap();
+        assert_eq!(cursor.next().await.unwrap(), Some(located));
+        assert!(cursor.next().await.unwrap().is_none());
+        let stored = st
+            .read(&object, shard.file.byte_size as usize)
+            .await
+            .unwrap();
+        shard.verify_bytes(&stored.bytes).unwrap();
+        assert_eq!(
+            snapshot::decode_partition(&table, stored.bytes.into(), &shard.file).unwrap(),
+            rows
+        );
+        assert_eq!(pinned.verify_metadata().await, Err(INVALID));
+
+        let rewritten = pinned
+            .splice(&shard.file.range, std::slice::from_ref(&replacement))
+            .await
+            .unwrap();
+        let Page::Internal(children) = page(&st, &rewritten) else {
+            panic!("internal page expected");
+        };
+        assert_eq!(children[0], left);
+        assert_eq!(
+            open(&st, &rewritten)
+                .await
+                .route(&first_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .shard,
+            replacement
+        );
+    }
 }
 
 #[tokio::test]
@@ -744,6 +809,25 @@ async fn deep_paths_resume_after_evicted_ancestors_and_allow_mutation() {
         .build_range_index(TABLE, ColumnType::Int64, &shards)
         .await
         .unwrap();
+    let scheduler = ResourceScheduler::new(vec![(
+        0,
+        WorkerResources {
+            max_threads: 1,
+            memory_limit_bytes: 3 << 30,
+            task_memory_limit_bytes: 1 << 30,
+            control_memory_reserve_bytes: 256 << 20,
+        },
+    )])
+    .unwrap();
+    let scratch =
+        RangeIndexScratch::reserve(&scheduler, RangeIndexScratch::MINIMUM_BYTES, true).unwrap();
+    let leaf = st
+        .open_range_index_charged(TABLE, &base, base.key_type, scratch)
+        .await
+        .unwrap();
+    assert!(scheduler.usage()[0].2 < RangeIndexScratch::MINIMUM_BYTES);
+    drop(leaf);
+    assert_eq!(scheduler.usage()[0].2, 0);
     let Page::Leaf(entries) = page(&st, &base) else {
         panic!("one leaf expected");
     };
@@ -777,7 +861,13 @@ async fn deep_paths_resume_after_evicted_ancestors_and_allow_mutation() {
     children.insert(0, deep_pair);
     let mut deep = base;
     deep.root = store_page(&st, &Page::Internal(children));
-    let index = open(&st, &deep).await;
+    let scratch =
+        RangeIndexScratch::reserve(&scheduler, RangeIndexScratch::MINIMUM_BYTES, true).unwrap();
+    let index = st
+        .open_range_index_charged(TABLE, &deep, deep.key_type, scratch)
+        .await
+        .unwrap();
+    assert_eq!(scheduler.usage()[0].2, RangeIndexScratch::MINIMUM_BYTES);
     index.verify_metadata().await.unwrap();
     let mut cursor = index.cursor(&ALL).unwrap();
     for expected in &shards {
@@ -798,6 +888,10 @@ async fn deep_paths_resume_after_evicted_ancestors_and_allow_mutation() {
         .splice(&replacement.file.range, std::slice::from_ref(&replacement))
         .await
         .unwrap();
+    drop(resumed);
+    drop(cursor);
+    drop(index);
+    assert_eq!(scheduler.usage()[0].2, 0);
     let index = open(&st, &next).await;
     assert_eq!(
         index

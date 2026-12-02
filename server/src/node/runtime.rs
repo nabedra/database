@@ -434,7 +434,8 @@ impl Worker {
                         return Err(unavailable());
                     }
                 }
-                job.validate_table_capture(&data.storage(), fence).await?;
+                job.validate_table_capture(&data.storage(), &self.cpu, fence)
+                    .await?;
                 let pin = self.pin;
                 cpu(&self.control_cpu, move |_| {
                     authority

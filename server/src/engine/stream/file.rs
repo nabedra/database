@@ -49,7 +49,9 @@ impl OpenFile {
         file_budget: u64,
     ) -> Result<Self, ProtocolError> {
         let (indexed, legacy) = match &cursor.position.file {
-            FilePosition::Indexed(lower) => (Some(scan.indexed_shard(storage, lower).await?), None),
+            FilePosition::Indexed(lower) => {
+                (Some(scan.indexed_shard(storage, pool, lower).await?), None)
+            }
             FilePosition::Legacy(file) => (None, Some(*file)),
             FilePosition::End => return Err(corrupt()),
         };
