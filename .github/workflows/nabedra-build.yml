@@ -502,11 +502,78 @@ jobs:
           retention-days: 14
 
   mutants:
-    name: Mutation tests on the diff
+    name: C2 mutation shard ${{ matrix.shard }}
     needs: revision
     if: contains(needs.revision.outputs.jobs, ',mutants,')
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include:
+          - {shard: "00", count: 23, digest: 665a2e9e174f12bae5497a853c9d735be47a417c73ed338db165fa8b79848085}
+          - {shard: "01", count: 23, digest: 740ad2094c04d52f9e114c15398d508d7e1ae6cd1274fd335392057a7004d1c7}
+          - {shard: "02", count: 23, digest: ff13d2a23081f7ecbd0de4017098aa159cc84e4ce409bca1f6ad056317076a34}
+          - {shard: "03", count: 23, digest: cb1962b82c76fcd6e6552ebcb6ffa64f0d0c11f3b1b234dcab1c12a7e25edbe2}
+          - {shard: "04", count: 23, digest: c08c290c8d19eb623af627d6fb908e53c3747457f627c4845896b85f5948ebdb}
+          - {shard: "05", count: 23, digest: 6c2ce68f5acaec5d0dfe25fc141e532553a7cceb171599e6b457c8a0a70363b0}
+          - {shard: "06", count: 23, digest: c31b67394332a3c54860fbc9830bd3bc08fc15e9b0413ee636891b56e00cc956}
+          - {shard: "07", count: 23, digest: e5e89c61ceb28e40edf15301ee843dd0a43c70e9bca77c350b2aca7289496687}
+          - {shard: "08", count: 23, digest: 4d0dc130dd4e6d9d06fd2b98d756ac242dd6b18ed1e437e01958fef712c58836}
+          - {shard: "09", count: 23, digest: 44f564747e0edd7a4500173df463c0c2a5e64f4093a20b03dde80b32d196e180}
+          - {shard: "10", count: 22, digest: 31681fa3e782375ab12a3fbf9a40f94d4ccc04f86c3dc117cc8ad51eecd66a0d}
+          - {shard: "11", count: 22, digest: ae21e12980999d9bd500b030b7a51ff41e235e6e1fbe57c3cdfea3141f97026a}
+          - {shard: "12", count: 22, digest: bce8d0a740678aa000dbc0e1a6e9205a90bcf25b5f2ad8e8f0a16e7c72011b8c}
+          - {shard: "13", count: 22, digest: 41277d605188616ee913762a0a0707c8f881bc77b0f9f66599ef79eaae77e1a5}
+          - {shard: "14", count: 22, digest: 8cc197a0bd5a2fec19fdafb35a74859afff4ff205f94414572ac6a084464f073}
+          - {shard: "15", count: 22, digest: 23bae9d45cde81d64ce8a7b16bbdcd6dda59c06a1cbd763d333febd8f5e12010}
+          - {shard: "16", count: 22, digest: ec253e1e339f394e91ed92e96cdbe9bb55657cebd67f8558b862f72ecbe1c6cc}
+          - {shard: "17", count: 22, digest: a3e3e7410ed9af213426b4df33343a2e57dea505dfddf2525050bea804ed4194}
+          - {shard: "18", count: 22, digest: 636b1c24678997e5bfca0bdd38ed3fb6d81e3a6078884213412f9ea57aab4e2b}
+          - {shard: "19", count: 22, digest: f078a599bf5b70ec9b717e859e07369bb29302f61f1f751563b3d57f57c33532}
+          - {shard: "20", count: 22, digest: 42befcda5fac6183d2e1f7dceb1a968ed7b8144d077bdfc5d8b418e76b642658}
+          - {shard: "21", count: 22, digest: 581785481adaa994bcc7650f9b668a920ab92c1d6f53f35d77931af17ee280f0}
+          - {shard: "22", count: 22, digest: 1ebe0e2b11387b5c2b15240848df511239ee78f751d0dfa48150dff62888789c}
+          - {shard: "23", count: 22, digest: da8c1cac8921394393a244c9090c2508f9bdb61f31f8c10c82dd0e6ff0b6f7e4}
+    env:
+      # Exact paths for the 538 candidates outside the historical A/B and fence pilot sets.
+      C2_FILES: |
+        backup/history.rs
+        mvcc.rs
+        mvcc/catalog.rs
+        mvcc/index/build.rs
+        mvcc/planner.rs
+        mvcc/planner/backup.rs
+        mvcc/planner/index.rs
+        mvcc/planner/index_build.rs
+        mvcc/planner/migration.rs
+        mvcc/planner/query.rs
+        mvcc/planner/query_metrics.rs
+        mvcc/planner/search_put.rs
+        mvcc/planner/search_read.rs
+        mvcc/planner/split.rs
+        mvcc/store.rs
+        mvcc/store/archive.rs
+        mvcc/store/direct.rs
+        mvcc/store/direct/tests.rs
+        mvcc/store/handle.rs
+        mvcc/store/handle/direct.rs
+        mvcc/store/image_archive.rs
+        mvcc/store/index.rs
+        mvcc/store/lifecycle.rs
+        mvcc/store/lineage.rs
+        mvcc/store/point.rs
+        mvcc/store/restore.rs
+        mvcc/store/row/read_vectors.rs
+        mvcc/store/scan.rs
+        mvcc/store/split_closure.rs
+        mvcc/store/split_usage.rs
+        mvcc/store/timestamp_resolution.rs
+        pool.rs
+        pool/damage.rs
+        pool/pinned.rs
+        pool/snapshot.rs
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -525,21 +592,117 @@ jobs:
           echo "$RUNNER_TEMP/mutants-bin" >> "$GITHUB_PATH"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          # The baseline runs the default-feature OLAP tests, whose fixtures invoke python3.11 by name.
+          # Default-feature OLAP test fixtures invoke python3.11 by name.
           python-version: "3.11"
-      - name: Test mutants from the merge base
+      - name: Verify the exact candidate list and run the shard
+        shell: bash
         working-directory: server
+        env:
+          C2_SHARD: ${{ matrix.shard }}
+          C2_COUNT: ${{ matrix.count }}
+          C2_DIGEST: ${{ matrix.digest }}
+          RUST_TEST_THREADS: "4"
         run: |
           test "$(git rev-parse HEAD)" = 79b7b84b876a43af8e5f4572eb5d8072f5afd0f7
           base=2cbfb7f4f94f043d1fb68aad175610d997d0fbbe
-          git diff --relative "$base" HEAD -- '*.rs' > "$RUNNER_TEMP/mutants.diff"
-          RUST_TEST_THREADS=4 cargo mutants --package nabedra-oltp-storage --file oltp-storage/src/oltp/mvcc/store/handle/search_fence.rs --in-diff "$RUNNER_TEMP/mutants.diff" --timeout 300 --build-timeout 1200 -- --lib -- --skip adv_oltp_g01_a_crash_at_every_write_of_every_entry_replays_to_the_same_state --skip o05_kv_threads_are_per_worker --skip snap1_o11 --skip ns08_ns17_l0_slowdown --skip ns10_o21_two_pools --skip ns08_o05_o06_group_commit --test-threads=4
+          evidence="$RUNNER_TEMP/c2"
+          mkdir -p "$evidence"
+          git diff --relative "$base" HEAD -- oltp-storage > "$RUNNER_TEMP/mutants.diff"
+          options=(--package nabedra-oltp-storage --in-diff "$RUNNER_TEMP/mutants.diff"
+                   --shard "$C2_SHARD/24" --sharding round-robin)
+          while IFS= read -r path; do
+            if [[ -n "$path" ]]; then
+              options+=(--file "oltp-storage/src/oltp/$path")
+            fi
+          done <<< "$C2_FILES"
+
+          cargo mutants --list "${options[@]}" | LC_ALL=C sort > "$evidence/candidates.txt"
+          test "$(wc -l < "$evidence/candidates.txt")" -eq "$C2_COUNT"
+          echo "$C2_DIGEST  $evidence/candidates.txt" | sha256sum --check
+
+          # Reserve time for collecting and uploading evidence if the shard exceeds its deadline.
+          rc=0
+          timeout --signal=INT --kill-after=90s 165m \
+            cargo mutants "${options[@]}" --jobs 1 --baseline run --timeout 300 --build-timeout 1200 \
+            --output "$evidence" -- --lib \
+            --skip adv_oltp_g01_a_crash_at_every_write_of_every_entry_replays_to_the_same_state \
+            --skip o05_kv_threads_are_per_worker --skip snap1_o11 --skip ns08_ns17_l0_slowdown \
+            --skip ns10_o21_two_pools --skip ns08_o05_o06_group_commit --test-threads=4 || rc=$?
+          echo "$rc" > "$evidence/cargo-mutants.exit"
+      - name: Classify baseline, completed mutants, and execution failures
+        run: |
+          python3.11 - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import json
+          import os
+          import re
+          import sys
+
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "c2"
+          output = evidence / "mutants.out"
+          expected = Counter((evidence / "candidates.txt").read_text().splitlines())
+          rc = int((evidence / "cargo-mutants.exit").read_text())
+
+          def report(status, message, exit_code, counts=None):
+              result = {"status": status, "message": message, "cargo_mutants_exit": rc}
+              if counts is not None:
+                  result["counts"] = dict(counts)
+              (evidence / "status.json").write_text(json.dumps(result, indent=2) + "\n")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write(f"### C2 mutation shard\n\n{status}. {message}\n")
+              print(f"{status}. {message}")
+              sys.exit(exit_code)
+
+          if rc == 4:
+              report("baseline-failed", "The unmutated test suite did not pass. See the baseline log.", 4)
+          if rc not in (0, 2, 3):
+              report("execution-failed", f"cargo-mutants exited with code {rc}. Check available logs for partial results.", 70)
+
+          try:
+              results = json.loads((output / "outcomes.json").read_text())
+              baseline = [row for row in results["outcomes"] if row["scenario"] == "Baseline"]
+              outcomes = [row for row in results["outcomes"] if row["scenario"] != "Baseline"]
+              actual = Counter(row["scenario"]["Mutant"]["name"] for row in outcomes)
+          except (OSError, ValueError, KeyError, TypeError) as error:
+              report("execution-failed", f"Could not read all outcomes. {error}", 70)
+
+          if len(baseline) != 1 or baseline[0]["summary"] != "Success":
+              report("baseline-failed", "A passing baseline was not recorded.", 4)
+          if expected != actual:
+              report("execution-failed", f"Expected {expected.total()} candidates, recorded {actual.total()} with a different inventory.", 70)
+
+          counts = Counter(row["summary"] for row in outcomes)
+          allowed = {"CaughtMutant", "MissedMutant", "Unviable", "Timeout"}
+          if counts.keys() - allowed:
+              report("execution-failed", f"Unexpected outcomes. {dict(counts)}", 70, counts)
+          counts_text = ", ".join(f"{counts[kind]} {label}" for kind, label in (
+              ("CaughtMutant", "caught"), ("MissedMutant", "missed"), ("Unviable", "unviable"), ("Timeout", "timed out")
+          ))
+          infra_pattern = re.compile(
+              r"No space left on device|cannot allocate memory|signal: 9, SIGKILL|"
+              r"error: (?:failed to|could not) download|Input/output error",
+              re.IGNORECASE,
+          )
+          for row in outcomes:
+              log = output / row["log_path"]
+              if not log.is_file() or not (output / row["diff_path"]).is_file():
+                  report("execution-failed", f"Missing mutant evidence for {row['scenario']['Mutant']['name']}.", 70, counts)
+              if row["summary"] in {"CaughtMutant", "Unviable"} and infra_pattern.search(log.read_text(errors="replace")):
+                  report("execution-failed", f"Possible runner or toolchain failure in {row['log_path']}. {counts_text}.", 70, counts)
+
+          expected_rc = 3 if counts["Timeout"] else 2 if counts["MissedMutant"] else 0
+          if rc != expected_rc:
+              report("execution-failed", f"Exit code {rc} disagrees with outcomes. {counts_text}.", 70, counts)
+          status = {0: "complete", 2: "missed-mutants", 3: "mutation-timeouts"}[rc]
+          report(status, f"Baseline passed. {actual.total()} candidates completed, with {counts_text}.", rc, counts)
+          PY
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mutants-diff
-          path: server/mutants.out/
-          if-no-files-found: ignore
+          name: vector-c2-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/c2/
+          if-no-files-found: warn
           retention-days: 14
 
   # One debug OLTP build for every job that tests it: the server, the library test executable and
