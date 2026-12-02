@@ -3,7 +3,8 @@ use crate::{
     node::http::{Result, failure, unavailable},
     protocol::ErrorCode,
     storage::{
-        CatalogFence, Decision, HistoryBudget, ObjectStore, Storage, StorageError, TableHeadState,
+        CatalogFence, Decision, HistoryBudget, NamespaceSweepCursor, ObjectStore, Storage,
+        StorageError, TableHeadState,
     },
 };
 use std::time::Duration;
@@ -41,19 +42,59 @@ pub(crate) async fn replay<B: ObjectStore>(
         .map_err(|_| unavailable())
 }
 
-/// Schedule a bounded page on each tick. The cursor cycles even after an
-/// empty data listing so delayed uploads to a retired generation are seen.
+#[derive(Default)]
+pub(crate) struct MaintenanceCursor {
+    tables: Option<Uuid>,
+    metadata: Option<NamespaceSweepCursor>,
+}
+
+impl MaintenanceCursor {
+    pub(crate) fn complete(&self) -> bool {
+        self.tables.is_none() && self.metadata.is_none()
+    }
+}
+
+/// Schedule one bounded page from each listing on each tick.
+
 pub(crate) async fn sweep_page<B: ObjectStore>(
+    storage: &Storage<B>,
+    owner: Option<Uuid>,
+    fence: CatalogFence,
+    cursor: &mut MaintenanceCursor,
+    cold_start: bool,
+) -> std::result::Result<(), StorageError> {
+    let ns = storage.load_table_namespace().await?;
+    if ns.is_frozen() || ns.fence() != fence || ns.owner_cluster() != owner {
+        return Err(StorageError::Conflict);
+    }
+    let MaintenanceCursor { tables, metadata } = cursor;
+    let (tables, ()) = tokio::join!(
+        async {
+            *tables = sweep_tables(storage, owner, fence, *tables, cold_start).await?;
+            Ok::<_, StorageError>(())
+        },
+        async {
+            match storage
+                .sweep_namespace_metadata(fence, metadata.clone(), 16)
+                .await
+            {
+                Ok(next) => *metadata = next,
+                Err(error) => {
+                    eprintln!("nabedra-db: OLAP namespace maintenance will retry ({error})");
+                }
+            }
+        },
+    );
+    tables
+}
+
+async fn sweep_tables<B: ObjectStore>(
     storage: &Storage<B>,
     owner: Option<Uuid>,
     fence: CatalogFence,
     after: Option<Uuid>,
     cold_start: bool,
 ) -> std::result::Result<Option<Uuid>, StorageError> {
-    let ns = storage.load_table_namespace().await?;
-    if ns.is_frozen() || ns.fence() != fence || ns.owner_cluster() != owner {
-        return Err(StorageError::Conflict);
-    }
     let controls = storage.list_table_controls(after, 16).await?;
     for table in controls.table_ids {
         let result = async {

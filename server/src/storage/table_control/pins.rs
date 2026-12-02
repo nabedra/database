@@ -460,8 +460,9 @@ impl<B: ObjectStore> Storage<B> {
             }
         }
         let ns = self.load_table_namespace().await?;
-        if ns
-            .binding(&base.snapshot().descriptor.name)
+        if self
+            .namespace_binding(&ns, &base.snapshot().descriptor.name)
+            .await?
             .is_some_and(|bound| bound.table_id == table)
         {
             return Ok(SweepOutcome::PendingNameRelease);

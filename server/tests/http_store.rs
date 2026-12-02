@@ -163,8 +163,13 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     assert_eq!(insert_status, 200);
     assert_eq!(inserted["data"], 12);
     let head = engine.storage().load_table_head(table_id).await.unwrap();
-    assert_eq!(head.snapshot().index.row_count, 12);
-    assert_eq!(head.snapshot().index.shard_count, 12);
+    let totals = engine
+        .storage()
+        .range_index_totals(table_id, &head.snapshot().index)
+        .await
+        .unwrap();
+    assert_eq!(totals.row_count.as_u64(), Some(12));
+    assert_eq!(totals.shard_count.as_u64(), Some(12));
     queue_tasks.stop_accepting();
     queue_tasks.drain().await;
     workers.shutdown().await.unwrap();
@@ -254,7 +259,7 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     );
     let (status, result) = request(&app, "query.count", json!({"table_id":table_id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}})).await;
     assert_eq!(status, 200);
-    assert_eq!(result["data"], 11);
+    assert_eq!(result["data"], "11");
     queue_tasks.stop_accepting();
     queue_tasks.drain().await;
     workers.shutdown().await.unwrap();

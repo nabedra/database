@@ -102,7 +102,7 @@ impl LocalQueue {
         let cold_start = self.cold_start;
         let engine = engine.clone();
         nabedra_rt::task::spawn(async move {
-            let mut after = None;
+            let mut cursor = crate::cluster::olap::MaintenanceCursor::default();
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
@@ -114,13 +114,13 @@ impl LocalQueue {
                         engine.storage(),
                         None,
                         fence,
-                        after,
+                        &mut cursor,
                         cold_start,
                     ),
                 )
                 .await
                 {
-                    Ok(Ok(next)) => after = next,
+                    Ok(Ok(())) => {}
                     Ok(Err(StorageError::Conflict)) => break,
                     Ok(Err(error)) => {
                         eprintln!("nabedra-db: OLAP maintenance will retry ({error})")
@@ -1150,7 +1150,7 @@ mod tests {
                 .status,
             200
         );
-        // A rejected CREATE has a durable decision in the format-7 namespace.
+        // A rejected CREATE has a durable decision in the paged namespace.
         let original = create(id, "taken");
         assert_eq!(
             engine

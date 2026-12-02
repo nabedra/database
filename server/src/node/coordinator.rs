@@ -22,6 +22,7 @@ use futures_util::{
     StreamExt,
     stream::{FuturesOrdered, FuturesUnordered},
 };
+use nabedra_protocol::ExactCount;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 mod resources;
@@ -308,7 +309,7 @@ impl Peers<'_> {
             if count {
                 super::count_failure(
                     result.operation_id,
-                    Some(result.ordinal),
+                    Some(result.job_id),
                     "worker_result",
                     code,
                 );
@@ -404,7 +405,7 @@ impl Peers<'_> {
         let mut may_exist = false;
         let mut verified_settled = false;
         let request_id = job.operation_id;
-        let ordinal = job.ordinal;
+        let job_id = job.job_id;
         let count = matches!(&job.task, Task::Count { .. });
         let result = async {
             child.ready().await.map_err(|_| unavailable())?;
@@ -422,7 +423,7 @@ impl Peers<'_> {
         if count && let Err(error) = &result {
             super::count_failure(
                 request_id,
-                Some(ordinal),
+                Some(job_id),
                 "coordinator_dispatch",
                 error.code,
             );
@@ -586,31 +587,20 @@ async fn execute_inner(
     let id = request.request_id;
     let value = match request.operation {
         Operation::Describe(p) => {
-            let table_id = ns.resolve(&p.name).ok_or_else(not_found)?;
+            let table_id = engine::resolve_live_name(&storage, &ns, &p.name)
+                .await?
+                .ok_or_else(not_found)?;
             let head = live_head(&storage, table_id, peers.fence).await?;
             ExecuteResult::Descriptor(head.snapshot().descriptor.clone())
         }
-        Operation::List(_) => {
-            let mut descriptors = Vec::new();
-            let mut bytes = 0usize;
-            for (_, entry) in ns.bindings().filter(|(_, entry)| entry.visible) {
-                let head = storage
-                    .load_table_head(entry.table_id)
-                    .await
-                    .map_err(table_error)?;
-                if head.fence() != peers.fence {
-                    return Err(unavailable());
-                }
-                if head.state() == TableHeadState::Live {
-                    let table = &head.snapshot().descriptor;
-                    bytes = bytes
-                        .checked_add(serde_json::to_vec(table).map_err(|_| invalid())?.len() + 1)
-                        .filter(|&n| n <= protocol::MAX_BODY_BYTES)
-                        .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
-                    descriptors.push(table.clone());
-                }
-            }
-            ExecuteResult::Descriptors(descriptors)
+        Operation::DescribeId(p) => ExecuteResult::Descriptor(
+            engine::describe_exact(&storage, &ns, p.table_id, Some(peers.fence)).await?,
+        ),
+        Operation::List(_) => ExecuteResult::Descriptors(
+            engine::list_descriptors(&storage, &ns, Some(peers.fence)).await?,
+        ),
+        Operation::ListPage(p) => {
+            ExecuteResult::TableListPage(engine::membership_page(&storage, &ns, p).await?)
         }
         Operation::Explain(p) => {
             let pin = super::queue_runtime::request_reader_pin(record, &storage)
@@ -976,7 +966,6 @@ fn envelope(
     peers: &Peers<'_>,
     snapshot: &TableSnapshot,
     pin_id: Option<Uuid>,
-    ordinal: u64,
     task: Task,
     object_sha256: Option<crate::storage::ObjectHash>,
 ) -> JobEnvelope {
@@ -998,7 +987,7 @@ fn envelope(
     };
     JobEnvelope {
         queue_binding: Some(peers.queue_binding),
-        version: 1,
+        version: job::CAPTURED_JOB_VERSION,
         cluster_id: peers.worker.ready.prepared.input.value.cluster_id,
         operation_id: peers.binding.operation_id(),
         job_id: job::logical_job_id(
@@ -1019,7 +1008,8 @@ fn envelope(
                 object_sha256,
             }),
         },
-        ordinal,
+        // The job identity and captured lower fence identify the shard.
+        ordinal: 0,
         table: snapshot.descriptor.clone(),
         task,
     }
@@ -1106,7 +1096,7 @@ impl Peers<'_> {
 struct ScanResult {
     rows: Vec<protocol::Row>,
     groups: aggregate::Groups,
-    count: u64,
+    count: ExactCount,
     charge: Option<crate::scheduling::MemoryCharge>,
 }
 
@@ -1119,10 +1109,7 @@ impl ScanResult {
         part: Partial,
     ) -> Result<()> {
         if let Partial::Count(n) = part {
-            self.count = self
-                .count
-                .checked_add(n)
-                .ok_or_else(|| error(ErrorCode::LimitExceeded))?;
+            self.count += n;
             return Ok(());
         }
         let budget = peers.worker.cpu.resources().task_memory_limit_bytes;
@@ -1217,7 +1204,10 @@ impl ScanResult {
         {
             return Ok(response::encode_success(
                 id,
-                &ExecuteResult::Count(count.min(p.query.limit.unwrap_or(u64::MAX))),
+                &ExecuteResult::Count(match p.query.limit {
+                    Some(limit) => count.min(ExactCount::from(limit)),
+                    None => count,
+                }),
                 false,
             ));
         }
@@ -1328,14 +1318,7 @@ async fn query(
                 },
                 _ => unreachable!(),
             };
-            let job = envelope(
-                peers,
-                snapshot,
-                Some(pin.pin_id()),
-                located.ordinal,
-                task,
-                Some(hash),
-            );
+            let job = envelope(peers, snapshot, Some(pin.pin_id()), task, Some(hash));
             running.push_back(peers.dispatch_job(job, &source));
         }
         let Some(received) = (match ready.pop_front() {
@@ -1445,14 +1428,14 @@ async fn write_shards(
     let mut failure = None;
     loop {
         while failure.is_none() && running.len() < frontier {
-            let Some((ordinal, (task, hash))) = pending.next() else {
+            let Some((lower, (task, hash))) = pending.next() else {
                 break;
             };
-            let job = envelope(peers, snapshot, None, ordinal, task, hash);
+            let job = envelope(peers, snapshot, None, task, hash);
             let source = &source;
-            running.push(async move { (ordinal, peers.dispatch_job(job, source).await) });
+            running.push(async move { (lower, peers.dispatch_job(job, source).await) });
         }
-        let Some((ordinal, received)) = running.next().await else {
+        let Some((lower, received)) = running.next().await else {
             break;
         };
         let (received, mut child) = match received {
@@ -1490,7 +1473,7 @@ async fn write_shards(
                     .command(Command::UploadStaged(peers.data.storage()))
                     .await
                     .map_err(owner_error)?;
-                replacements.insert(ordinal, parts);
+                replacements.insert(lower, parts);
             }
             result = match effect {
                 job::Effect::Null {} => engine::MutationResult::Null,
@@ -1517,7 +1500,7 @@ async fn write_shards(
     Ok((index, result))
 }
 
-type MutationTasks = BTreeMap<u64, (Task, Option<crate::storage::ObjectHash>)>;
+type MutationTasks = BTreeMap<Option<protocol::Key>, (Task, Option<crate::storage::ObjectHash>)>;
 
 async fn plan_write(
     index: &RangeIndex<'_, RuntimeStore>,
@@ -1529,21 +1512,24 @@ async fn plan_write(
         located: Option<LocatedShard>,
         mutation: RowMutation,
         target_bytes: u64,
-    ) -> (u64, (Task, Option<crate::storage::ObjectHash>)) {
-        let (ordinal, file, range, hash) = match located {
+    ) -> (
+        Option<protocol::Key>,
+        (Task, Option<crate::storage::ObjectHash>),
+    ) {
+        let (lower, file, range, hash) = match located {
             Some(located) => {
                 let range = located.shard.file.range.clone();
                 (
-                    located.ordinal,
+                    range.lower.clone(),
                     Some(located.shard.file.into()),
                     range,
                     Some(located.shard.object_sha256),
                 )
             }
-            None => (0, None, FULL_RANGE, None),
+            None => (None, None, FULL_RANGE, None),
         };
         (
-            ordinal,
+            lower,
             (
                 Task::Prepare {
                     file,
@@ -1576,14 +1562,14 @@ async fn plan_write(
                 let routed = located.as_ref().is_some_and(|shard| {
                     shard.shard.file.range.contains(&key, index.head().key_type) == Ok(true)
                 });
-                if !routed && index.head().shard_count != 0 {
+                if !routed && !index.head().is_empty() {
                     if !batch.is_empty() {
                         let mutation = RowMutation::InsertMany(protocol::BatchPayload {
                             table_id: table.id,
                             rows: std::mem::take(&mut batch),
                         });
-                        let (ordinal, job) = task(located.take(), mutation, target_bytes);
-                        tasks.insert(ordinal, job);
+                        let (lower, job) = task(located.take(), mutation, target_bytes);
+                        tasks.insert(lower, job);
                     }
                     located = Some(
                         index
@@ -1600,8 +1586,8 @@ async fn plan_write(
                     table_id: table.id,
                     rows: batch,
                 });
-                let (ordinal, job) = task(located, mutation, target_bytes);
-                tasks.insert(ordinal, job);
+                let (lower, job) = task(located, mutation, target_bytes);
+                tasks.insert(lower, job);
             }
             Some(n)
         }
@@ -1614,8 +1600,8 @@ async fn plan_write(
                 _ => return Err(invalid()),
             };
             let located = index.route(&key).await.map_err(storage_error)?;
-            let (ordinal, job) = task(located, mutation, target_bytes);
-            tasks.insert(ordinal, job);
+            let (lower, job) = task(located, mutation, target_bytes);
+            tasks.insert(lower, job);
             None
         }
     };
@@ -1625,52 +1611,20 @@ async fn plan_write(
 async fn splice_changes(
     storage: &DataStorage,
     snapshot: &TableSnapshot,
-    replacements: BTreeMap<u64, Vec<IndexedShard>>,
+    replacements: BTreeMap<Option<protocol::Key>, Vec<IndexedShard>>,
 ) -> Result<RangeIndexHead> {
     let mut head = snapshot.index.clone();
     let id = snapshot.descriptor.id;
     let key_type = head.key_type;
-    // Right-to-left splices keep every earlier original ordinal stable.
-    for (ordinal, mut parts) in replacements.into_iter().rev() {
+    // Right-to-left preserves the lower fence of every earlier rewrite.
+    for (lower, parts) in replacements.into_iter().rev() {
         let index = storage
             .open_range_index(id, &head, key_type)
             .await
             .map_err(storage_error)?;
-        let span = if head.shard_count == 0 {
-            0..0
-        } else if parts.is_empty() && head.shard_count > 1 {
-            // Only a single-key DELETE can empty an existing shard. Extend an
-            // adjacent immutable shard's ownership fence to retain full coverage.
-            let removed = index
-                .shard_at(ordinal)
-                .await
-                .map_err(storage_error)?
-                .ok_or_else(unavailable)?;
-            if ordinal > 0 {
-                let mut neighbor = index
-                    .shard_at(ordinal - 1)
-                    .await
-                    .map_err(storage_error)?
-                    .ok_or_else(unavailable)?
-                    .shard;
-                neighbor.file.range.upper = removed.shard.file.range.upper;
-                parts.push(neighbor);
-                ordinal - 1..ordinal + 1
-            } else {
-                let mut neighbor = index
-                    .shard_at(1)
-                    .await
-                    .map_err(storage_error)?
-                    .ok_or_else(unavailable)?
-                    .shard;
-                neighbor.file.range.lower = removed.shard.file.range.lower;
-                parts.push(neighbor);
-                0..2
-            }
-        } else {
-            ordinal..ordinal + 1
-        };
-        head = index.splice(span, &parts).await.map_err(storage_error)?;
+        head = engine::splice_shard(&index, lower.as_ref(), parts)
+            .await
+            .map_err(storage_error)?;
     }
     Ok(head)
 }

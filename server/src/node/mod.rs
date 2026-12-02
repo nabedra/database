@@ -28,9 +28,9 @@ pub(crate) mod stream;
 
 fn count_failure(
     request_id: uuid::Uuid,
-    ordinal: Option<u64>,
+    job_id: Option<uuid::Uuid>,
     phase: &'static str,
     error: impl std::fmt::Debug,
 ) {
-    tracing::warn!(target: "nabedra::olap_count", %request_id, ?ordinal, phase, ?error);
+    tracing::warn!(target: "nabedra::olap_count", %request_id, ?job_id, phase, ?error);
 }

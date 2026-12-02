@@ -2744,7 +2744,7 @@ impl Worker {
 
     async fn scoped_maintenance(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
         let mut scope = None;
-        let mut after = None;
+        let mut cursor = crate::cluster::olap::MaintenanceCursor::default();
         while !*stop.borrow() {
             tokio::select! {
                 _ = stop.changed() => break,
@@ -2765,7 +2765,7 @@ impl Worker {
                             let identity = context.storage_key().ok()?;
                             if context.validate(now_ms() / 1000).is_err()
                                 || scope.as_ref().is_some_and(|last| {
-                                    &identity < last || (&identity == last && after.is_none())
+                                    &identity < last || (&identity == last && cursor.complete())
                                 })
                             {
                                 return None;
@@ -2778,35 +2778,29 @@ impl Worker {
             };
             let Some((key, context)) = context else {
                 scope = None;
-                after = None;
+                cursor = crate::cluster::olap::MaintenanceCursor::default();
                 continue;
             };
             if scope.as_ref() != Some(&key) {
-                after = None;
+                cursor = crate::cluster::olap::MaintenanceCursor::default();
             }
             scope = Some(key);
             let page = async {
-                let Ok(grant) = self.open_database(context).await else {
-                    return None;
-                };
-                let Ok(namespace) = self.owned_namespace(&root, &grant).await else {
-                    return None;
-                };
+                let grant = self.open_database(context).await.ok()?;
+                let namespace = self.owned_namespace(&root, &grant).await.ok()?;
                 crate::cluster::olap::sweep_page(
                     &grant.storage(),
                     Some(root.cluster_id),
                     namespace.fence(),
-                    after,
+                    &mut cursor,
                     false,
                 )
                 .await
                 .ok()
-                .flatten()
             };
-            after = nabedra_rt::time::timeout(Duration::from_secs(10), page)
-                .await
-                .ok()
-                .flatten();
+            if let Ok(None) = nabedra_rt::time::timeout(Duration::from_secs(10), page).await {
+                cursor = crate::cluster::olap::MaintenanceCursor::default();
+            }
         }
     }
 
@@ -4008,7 +4002,7 @@ mod join_tests {
                 "order_by": null, "limit": 20},
         });
         let get = serde_json::json!({"table_id": id(51), "key": 0});
-        let count = serde_json::json!(100_000);
+        let count = serde_json::json!("100000");
         for refresh in 0..60 {
             let now = (refresh * 1_000) as u64;
             let mut results = Vec::new();

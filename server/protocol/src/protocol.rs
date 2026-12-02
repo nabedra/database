@@ -194,7 +194,7 @@ impl Serialize for Scalar {
     }
 }
 /// Key syntax is restricted before a schema is available.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Key {
     Utf8(String),
@@ -264,6 +264,32 @@ pub struct EmptyPayload {}
 pub struct TablePayload {
     pub table_id: Uuid,
 }
+pub const DEFAULT_TABLE_LIST_PAGE_LIMIT: usize = 100;
+pub const MAX_TABLE_LIST_PAGE_LIMIT: usize = 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListPagePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableMembership {
+    pub name: String,
+    pub table_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableListPage {
+    pub entries: Vec<TableMembership>,
+    pub next: Option<Uuid>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddColumnPayload {
@@ -320,6 +346,10 @@ pub enum Operation {
     Describe(DescribePayload),
     #[serde(rename = "table.list")]
     List(EmptyPayload),
+    #[serde(rename = "table.list_page")]
+    ListPage(ListPagePayload),
+    #[serde(rename = "table.describe_id")]
+    DescribeId(TablePayload),
     #[serde(rename = "table.drop")]
     Drop(TablePayload),
     #[serde(rename = "table.add_column")]
@@ -407,7 +437,7 @@ fn decode_request(raw: RawRequest, oltp: bool) -> Result<Request, ProtocolError>
     if oltp
         && matches!(
             raw.operation.as_str(),
-            "table.add_column" | "table.drop_column"
+            "table.add_column" | "table.drop_column" | "table.list_page" | "table.describe_id"
         )
     {
         return Err(unsupported_operation());
@@ -427,6 +457,8 @@ fn decode_operation(name: &str, p: &RawValue) -> Result<Operation, ProtocolError
         "table.create" => Operation::Create(payload(p)?),
         "table.describe" => Operation::Describe(payload(p)?),
         "table.list" => Operation::List(payload(p)?),
+        "table.list_page" => Operation::ListPage(payload(p)?),
+        "table.describe_id" => Operation::DescribeId(payload(p)?),
         "table.drop" => Operation::Drop(payload(p)?),
         "table.add_column" => Operation::AddColumn(payload(p)?),
         "table.drop_column" => Operation::DropColumn(payload(p)?),
@@ -457,6 +489,8 @@ impl Operation {
             Self::Create(_) => "table.create",
             Self::Describe(_) => "table.describe",
             Self::List(_) => "table.list",
+            Self::ListPage(_) => "table.list_page",
+            Self::DescribeId(_) => "table.describe_id",
             Self::Drop(_) => "table.drop",
             Self::AddColumn(_) => "table.add_column",
             Self::DropColumn(_) => "table.drop_column",
@@ -486,6 +520,8 @@ impl Operation {
             | Self::Delete(_) => true,
             Self::Describe(_)
             | Self::List(_)
+            | Self::ListPage(_)
+            | Self::DescribeId(_)
             | Self::Get(_)
             | Self::Collect(_)
             | Self::Count(_)
@@ -497,7 +533,9 @@ impl Operation {
     pub fn validate_oltp(&self) -> Result<(), ProtocolError> {
         let has_null = |row: &Row| row.values().any(|value| matches!(value, Scalar::Null));
         let null_value = match self {
-            Self::AddColumn(_) | Self::DropColumn(_) => return Err(unsupported_operation()),
+            Self::AddColumn(_) | Self::DropColumn(_) | Self::ListPage(_) | Self::DescribeId(_) => {
+                return Err(unsupported_operation());
+            }
             Self::Create(p) if !p.nullable_columns.is_empty() => {
                 return Err(invalid(
                     "nullable columns are only supported by the OLAP engine",
@@ -527,6 +565,12 @@ impl Operation {
             Self::AddColumn(p) => validate_identifier(&p.column),
             Self::DropColumn(p) => validate_identifier(&p.column),
             Self::Describe(p) => validate_identifier(&p.name),
+            Self::ListPage(p)
+                if p.limit
+                    .is_some_and(|n| !(1..=MAX_TABLE_LIST_PAGE_LIMIT).contains(&n)) =>
+            {
+                Err(invalid("table list page limit must be between 1 and 1000"))
+            }
             Self::InsertMany(p) if p.rows.len() > MAX_BATCH_ROWS => {
                 Err(limit("batch exceeds 10000 rows"))
             }
@@ -540,7 +584,7 @@ impl Operation {
         self.validate()?;
         table.validate()?;
         let id = match self {
-            Self::Drop(p) => p.table_id,
+            Self::Drop(p) | Self::DescribeId(p) => p.table_id,
             Self::AddColumn(p) => p.table_id,
             Self::DropColumn(p) => p.table_id,
             Self::Insert(p) | Self::Upsert(p) => p.table_id,

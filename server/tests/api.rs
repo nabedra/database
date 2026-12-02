@@ -186,7 +186,7 @@ async fn aggregate_wire_example_filters_groups_and_orders_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["data"], 2);
+    assert_eq!(result["data"], "2");
 
     workers.shutdown().await.unwrap();
 }

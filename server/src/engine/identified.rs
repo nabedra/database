@@ -21,7 +21,11 @@ pub(crate) fn operation_table_id(operation: &Operation) -> Option<Uuid> {
         Operation::Get(p) | Operation::Delete(p) => p.table_id,
         Operation::Update(p) => p.table_id,
         Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table_id,
-        Operation::Create(_) | Operation::Describe(_) | Operation::List(_) => return None,
+        Operation::Create(_)
+        | Operation::Describe(_)
+        | Operation::DescribeId(_)
+        | Operation::List(_)
+        | Operation::ListPage(_) => return None,
     })
 }
 
@@ -102,7 +106,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .map_err(|error| match error {
                 StorageError::UnsupportedCatalog => failure(
                     ErrorCode::StorageUnavailable,
-                    "standalone OLAP requires the format-7 namespace",
+                    "standalone OLAP requires the paged OLAP namespace",
                 ),
                 StorageError::Conflict => failure(
                     ErrorCode::Conflict,
@@ -640,16 +644,12 @@ mod tests {
             .put_faults
             .insert(head_key, (StorageError::Ambiguous, true));
         assert_eq!(execute(&engine, fence, &insert, None).await, 3);
-        assert!(
-            storage
-                .load_table_head(table_id)
-                .await
-                .unwrap()
-                .snapshot()
-                .index
-                .shard_count
-                > 1
-        );
+        let head = storage.load_table_head(table_id).await.unwrap();
+        let totals = storage
+            .range_index_totals(table_id, &head.snapshot().index)
+            .await
+            .unwrap();
+        assert!(totals.shard_count > ExactCount::ONE);
         assert_eq!(execute(&engine, fence, &insert, None).await, 3);
         let namespace_writes = || {
             storage
@@ -817,16 +817,8 @@ mod tests {
             .execute_table_request(&abandoned, restart, None)
             .await;
         assert!(matches!(replay, Err(error) if error.outcome == Outcome::Unknown));
-        assert_eq!(
-            storage
-                .load_table_head(replacement_id)
-                .await
-                .unwrap()
-                .snapshot()
-                .index
-                .row_count,
-            0
-        );
+        let head = storage.load_table_head(replacement_id).await.unwrap();
+        assert!(head.snapshot().index.is_empty());
         assert_eq!(
             engine.list().await.unwrap()[0].id.to_string(),
             replacement["id"].as_str().unwrap()

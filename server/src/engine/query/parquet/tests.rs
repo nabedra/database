@@ -461,7 +461,7 @@ fn old_wide_shard_supports_get_count_collect_and_aggregate() {
     let result = aggregate::reduce_collect(&table, &query, [groups], 128 << 20).unwrap();
     assert_eq!(
         serde_json::to_value(result).unwrap(),
-        json!([{"all_rows":40000,"present":0,"total":null}])
+        json!([{"all_rows":"40000","present":"0","total":null}])
     );
     let crate::engine::partition::ReadFile::Partition(file) = file else {
         unreachable!()
@@ -637,7 +637,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     };
     let before = gets();
     for _ in 0..2 {
-        assert_eq!(read("query.count", &count).await, json!(2));
+        assert_eq!(read("query.count", &count).await, json!("2"));
     }
     assert_eq!(gets(), before + 2);
 
@@ -645,7 +645,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     assert_eq!(read("query.collect", &collect).await, expected);
     assert_eq!(gets(), before + 3);
     assert_eq!(read("query.collect", &collect).await, expected);
-    assert_eq!(read("query.count", &aggregate).await, json!(1));
+    assert_eq!(read("query.count", &aggregate).await, json!("1"));
     let mut nullable = count_query(json!({
         "op":"or",
         "args":[
@@ -664,7 +664,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         json!([{"rank":2},{"rank":null}]),
     );
     assert_eq!(gets(), before + 3);
-    assert_eq!(read("query.count", &count).await, json!(2));
+    assert_eq!(read("query.count", &count).await, json!("2"));
     assert_eq!(gets(), before + 4);
 
     identified(
@@ -688,7 +688,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         Some(replacement.clone()),
     )
     .await;
-    assert_eq!(cold[0]["matched"], json!(3));
+    assert_eq!(cold[0]["matched"], json!("3"));
     assert_eq!(gets(), before + 1);
     assert_eq!(
         identified(

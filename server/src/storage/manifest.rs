@@ -271,7 +271,7 @@ impl<'de> Deserialize<'de> for ObjectHash {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RangeIndexLayout {
-    RangeIndexV1,
+    RangeIndexV2,
 }
 
 /// Immutable range-index root captured by a table head or reader pin.
@@ -280,41 +280,26 @@ enum RangeIndexLayout {
 pub struct RangeIndexHead {
     layout: RangeIndexLayout,
     pub root: ObjectHash,
-    /// Number of edges from the root to each leaf.
-    pub height: u8,
-    pub shard_count: u64,
-    pub row_count: u64,
-    pub payload_bytes: u64,
+    pub(super) totals: StoredRangeIndexTotals,
     pub key_type: ColumnType,
 }
-
-/// Limit path memory and work even if a stored descriptor is malformed.
-pub(super) const MAX_RANGE_INDEX_HEIGHT: u8 = 32;
 
 impl RangeIndexHead {
     pub(super) fn new(
         root: ObjectHash,
-        height: u8,
-        totals: RangeIndexTotals,
+        totals: StoredRangeIndexTotals,
         key_type: ColumnType,
     ) -> Self {
         Self {
-            layout: RangeIndexLayout::RangeIndexV1,
+            layout: RangeIndexLayout::RangeIndexV2,
             root,
-            height,
-            shard_count: totals.shard_count,
-            row_count: totals.row_count,
-            payload_bytes: totals.payload_bytes,
+            totals,
             key_type,
         }
     }
 
-    pub fn totals(&self) -> RangeIndexTotals {
-        RangeIndexTotals {
-            shard_count: self.shard_count,
-            row_count: self.row_count,
-            payload_bytes: self.payload_bytes,
-        }
+    pub fn is_empty(&self) -> bool {
+        self.totals.shard_count == StoredCount::Inline(0)
     }
 
     /// Check head metadata against the authoritative schema. Opening the index
@@ -322,10 +307,7 @@ impl RangeIndexHead {
     pub fn validate(&self, schema_key_type: ColumnType) -> Result<(), StorageError> {
         if self.key_type != schema_key_type
             || !matches!(self.key_type, ColumnType::Int64 | ColumnType::Utf8)
-            || self.height > MAX_RANGE_INDEX_HEIGHT
-            || (self.height > 0 && self.shard_count < 2)
-            || self.row_count < self.shard_count
-            || (self.shard_count == 0 && (self.row_count != 0 || self.payload_bytes != 0))
+            || !self.totals.is_valid()
         {
             return Err(StorageError::InvalidCatalog);
         }
@@ -333,20 +315,48 @@ impl RangeIndexHead {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum StoredCount {
+    Inline(u64),
+    Paged(ObjectHash),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredRangeIndexTotals {
+    pub(super) shard_count: StoredCount,
+    pub(super) row_count: StoredCount,
+    pub(super) payload_bytes: StoredCount,
+}
+
+impl StoredRangeIndexTotals {
+    pub(super) fn is_valid(&self) -> bool {
+        use StoredCount::{Inline, Paged};
+
+        match (self.shard_count, self.row_count, self.payload_bytes) {
+            (Inline(0), rows, bytes) => rows == Inline(0) && bytes == Inline(0),
+            (Inline(shards), Inline(rows), _) => rows >= shards,
+            (Paged(_), Inline(_), _) => false,
+            _ => true,
+        }
+    }
+}
+
+use nabedra_protocol::ExactCount;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RangeIndexTotals {
-    pub shard_count: u64,
-    pub row_count: u64,
-    pub payload_bytes: u64,
+    pub shard_count: ExactCount,
+    pub row_count: ExactCount,
+    pub payload_bytes: ExactCount,
 }
 
 impl RangeIndexTotals {
-    pub fn checked_add(self, other: Self) -> Option<Self> {
-        Some(Self {
-            shard_count: self.shard_count.checked_add(other.shard_count)?,
-            row_count: self.row_count.checked_add(other.row_count)?,
-            payload_bytes: self.payload_bytes.checked_add(other.payload_bytes)?,
-        })
+    pub(super) fn add(&mut self, other: &Self) {
+        self.shard_count += &other.shard_count;
+        self.row_count += &other.row_count;
+        self.payload_bytes += &other.payload_bytes;
     }
 }
 
@@ -360,9 +370,9 @@ pub struct IndexedShard {
 impl IndexedShard {
     pub fn totals(&self) -> RangeIndexTotals {
         RangeIndexTotals {
-            shard_count: 1,
-            row_count: self.file.row_count,
-            payload_bytes: self.file.payload_bytes,
+            shard_count: ExactCount::ONE,
+            row_count: self.file.row_count.into(),
+            payload_bytes: self.file.payload_bytes.into(),
         }
     }
 

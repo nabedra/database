@@ -44,6 +44,9 @@ QUEUE_SIZE = 64
 REQUEST_SECONDS = 15
 ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
 COMPONENT = re.compile(r'[A-Za-z0-9_.~-]+')
+IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
+PAGE_FILE = re.compile(r'[0-9a-f]{64}\.bin')
+NAMESPACE_METADATA = {'namespace-pages', 'namespace-pins', 'namespace-cursors'}
 FAULT = re.compile(r'lost-response|delay-apply=[0-9]{1,6}|status=[1-5][0-9][0-9]')
 EMBEDDED_ERROR = (b'<?xml version="1.0" encoding="UTF-8"?>\n'
                   b'<Error><Code>InternalError</Code><Message>embedded</Message></Error>')
@@ -92,6 +95,12 @@ def valid_version(value):
             and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value))
 
 
+def require_canonical_uuid(value):
+    parsed = uuid.UUID(value)
+    if parsed.int == 0 or str(parsed) != value:
+        raise ValueError('invalid object identity')
+
+
 def validate_scope(namespace, path, *, heads=False, prefix=False):
     if not isinstance(path, str) or len(path) > MAX_KEY or not path.startswith(namespace):
         raise ValueError('invalid maintenance path')
@@ -99,6 +108,21 @@ def validate_scope(namespace, path, *, heads=False, prefix=False):
     if heads and relative == 'table-control/heads/':
         return
     category, table, suffix = relative.split('/', 2)
+    if category == 'table-control' and table in NAMESPACE_METADATA:
+        if prefix:
+            if suffix or (heads and table != 'namespace-pins'):
+                raise ValueError('invalid namespace metadata prefix')
+            return
+        if table == 'namespace-pages':
+            generation, first, filename = suffix.split('/')
+            require_canonical_uuid(generation)
+            if not IDENTIFIER.fullmatch(first) or not PAGE_FILE.fullmatch(filename):
+                raise ValueError('invalid namespace page')
+        else:
+            if not suffix.endswith('.json'):
+                raise ValueError('invalid membership record')
+            require_canonical_uuid(suffix.removesuffix('.json'))
+        return
     table_id = uuid.UUID(table)
     if category != 'tables' or str(table_id) != table or table_id.int == 0:
         raise ValueError('invalid table prefix')

@@ -434,7 +434,7 @@ impl Cache {
         self.ahead.clear();
     }
 
-    pub(super) fn take(&mut self, term: u64, sequence: u64, first: Cursor) -> Option<Arc<Output>> {
+    pub(super) fn take(&mut self, term: u64, sequence: u64, first: &Cursor) -> Option<Arc<Output>> {
         self.check_term(term);
         let output = if let Some((_, output)) =
             self.last.as_ref().filter(|(cached, _)| *cached == sequence)
@@ -445,7 +445,7 @@ impl Cache {
             self.last.take();
             self.ahead.remove(&sequence).map(|ahead| ahead.output)
         };
-        output.filter(|output| output.checkpoint.first == first)
+        output.filter(|output| output.checkpoint.first == *first)
     }
 }
 
@@ -1097,7 +1097,7 @@ mod tests {
                 batch_rows: 4,
                 format: Format::Rows,
                 drop_last: false,
-                first,
+                first: first.clone(),
                 checkpoint: None,
             }),
         };

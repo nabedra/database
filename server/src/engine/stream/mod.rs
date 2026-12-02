@@ -14,8 +14,8 @@ use crate::{
     },
     scheduling::MemoryCharge,
     storage::{
-        IndexedShard, KeyRange, ObjectAccessError, ObjectKey, ObjectStore, ReaderPin, Storage,
-        TableData,
+        LocatedShard, ObjectAccessError, ObjectKey, ObjectStore, RangeIndexPosition, ReaderPin,
+        Storage, TableData,
     },
     worker_pool::WorkerPool,
 };
@@ -28,7 +28,6 @@ use std::collections::BTreeMap;
 use std::{
     collections::BTreeSet,
     io::{self, Write},
-    ops::Range,
     sync::Arc,
     time::Duration,
 };
@@ -211,42 +210,50 @@ impl PinnedScan {
             return self.cursor(shard, shards);
         };
         self.prove(storage).await?;
-        let (start, end) = self.boundaries(pin.snapshot().index.row_count, shard, shards)?;
-        let mut file = 0;
-        let mut raw_offset = start;
-        if start != 0 && start != end {
+        self.validate_shards(shard, shards)?;
+        let head = &pin.snapshot().index;
+        let (start, end) = if head.is_empty() {
+            (Position::end(), Position::end())
+        } else if shards == 1 {
+            (
+                Position::indexed(RangeIndexPosition::first(), 0),
+                Position::end(),
+            )
+        } else {
             let index = storage
-                .open_range_index(
-                    self.table.id,
-                    &pin.snapshot().index,
-                    self.table.schema[&self.table.key],
-                )
+                .open_range_index(self.table.id, head, head.key_type)
                 .await
                 .map_err(storage_failure)?;
-            let range = KeyRange {
-                lower: None,
-                upper: None,
+            let total = index.totals().await.map_err(storage_failure)?.row_count;
+            let position = |located: Option<(RangeIndexPosition, u64)>| match located {
+                Some((position, offset)) => Position::indexed(position, offset),
+                None => Position::end(),
             };
-            let mut cursor = index.cursor(&range).map_err(storage_failure)?;
-            loop {
-                let found = cursor
-                    .next()
-                    .await
-                    .map_err(storage_failure)?
-                    .ok_or_else(corrupt)?;
-                if raw_offset < found.shard.file.row_count {
-                    file = usize::try_from(found.ordinal).map_err(|_| corrupt())?;
-                    break;
-                }
-                raw_offset = raw_offset
-                    .checked_sub(found.shard.file.row_count)
-                    .ok_or_else(corrupt)?;
-            }
-        }
+            let start = if shard == 0 {
+                Position::indexed(RangeIndexPosition::first(), 0)
+            } else {
+                position(
+                    index
+                        .seek_row_position(&total.proportional(shard, shards))
+                        .await
+                        .map_err(storage_failure)?,
+                )
+            };
+            let end = if shard + 1 == shards {
+                Position::end()
+            } else {
+                position(
+                    index
+                        .seek_row_position(&total.proportional(shard + 1, shards))
+                        .await
+                        .map_err(storage_failure)?,
+                )
+            };
+            (start, end)
+        };
         Ok(Cursor {
-            file,
-            raw_offset,
-            raw_remaining: end - start,
+            position: start,
+            end,
             matches_remaining: self.query.limit,
         })
     }
@@ -254,26 +261,19 @@ impl PinnedScan {
     async fn indexed_shard<B: ObjectStore>(
         &self,
         storage: &Storage<B>,
-        file: usize,
-    ) -> Result<Option<IndexedShard>, ProtocolError> {
-        let Some(pin) = &self.durable else {
-            return Ok(None);
-        };
+        position: &RangeIndexPosition,
+    ) -> Result<LocatedShard, ProtocolError> {
+        let pin = self.durable.as_ref().ok_or_else(corrupt)?;
+        let head = &pin.snapshot().index;
         let index = storage
-            .open_range_index(
-                self.table.id,
-                &pin.snapshot().index,
-                self.table.schema[&self.table.key],
-            )
+            .open_range_index(self.table.id, head, head.key_type)
             .await
             .map_err(storage_failure)?;
-        let ordinal = u64::try_from(file).map_err(|_| corrupt())?;
-        let shard = index
-            .shard_at(ordinal)
+        index
+            .at_position(position)
             .await
             .map_err(storage_failure)?
-            .ok_or_else(corrupt)?;
-        Ok(Some(shard.shard))
+            .ok_or_else(corrupt)
     }
 
     pub(crate) fn check_query(&self, table_id: Uuid, query: &Query) -> Result<(), ProtocolError> {
@@ -286,7 +286,7 @@ impl PinnedScan {
         Ok(())
     }
 
-    fn boundaries(&self, total: u64, shard: u32, shards: u32) -> Result<(u64, u64), ProtocolError> {
+    fn validate_shards(&self, shard: u32, shards: u32) -> Result<(), ProtocolError> {
         if shard >= shards {
             return Err(error(ErrorCode::ValidationError, "invalid stream shard"));
         }
@@ -296,25 +296,23 @@ impl PinnedScan {
                 "scan limits require a single stream shard",
             ));
         }
-        let boundary = |rank| {
-            u64::try_from(u128::from(total) * u128::from(rank) / u128::from(shards))
-                .map_err(|_| corrupt())
-        };
-        Ok((boundary(shard)?, boundary(shard + 1)?))
+        Ok(())
     }
 
     pub(crate) fn cursor(&self, shard: u32, shards: u32) -> Result<Cursor, ProtocolError> {
+        self.validate_shards(shard, shards)?;
         let total = *self.file_starts.last().ok_or_else(corrupt)?;
-        let (start, end) = self.boundaries(total, shard, shards)?;
-        let file = self
-            .file_starts
-            .partition_point(|offset| *offset <= start)
-            .checked_sub(1)
-            .ok_or_else(corrupt)?;
+        let position = |rank| {
+            let row = (u128::from(total) * u128::from(rank) / u128::from(shards)) as u64;
+            let file = self.file_starts.partition_point(|offset| *offset <= row) - 1;
+            Position {
+                file: FilePosition::Legacy(file),
+                offset: row - self.file_starts[file],
+            }
+        };
         Ok(Cursor {
-            file,
-            raw_offset: start - self.file_starts[file],
-            raw_remaining: end - start,
+            position: position(shard),
+            end: position(shard + 1),
             matches_remaining: self.query.limit,
         })
     }
@@ -346,58 +344,67 @@ impl PinnedScan {
         &self,
         storage: &Storage<B>,
         pool: &WorkerPool,
-        first: Cursor,
-        next: Cursor,
+        first: &Cursor,
+        next: &Cursor,
     ) -> Result<(), ProtocolError> {
         self.prove(storage).await?;
         if first == next {
             return Ok(());
         }
-        // Readers advance to the next file at an exact boundary. A nonzero
-        // final offset includes that file, even if every row was filtered out.
-        let end = next
-            .file
-            .checked_add(usize::from(next.raw_offset != 0))
-            .ok_or_else(corrupt)?;
-        self.authorize_files(storage, pool, first.file..end).await
-    }
-
-    async fn authorize_files<B: ObjectStore>(
-        &self,
-        storage: &Storage<B>,
-        pool: &WorkerPool,
-        files: Range<usize>,
-    ) -> Result<(), ProtocolError> {
-        if files.is_empty() || (self.durable.is_none() && files.end >= self.file_starts.len()) {
-            return Err(corrupt());
-        }
         let _charge = pool.scheduler().charge_memory(0, GET_AUTH_BYTES)?;
         let deadline = nabedra_rt::time::now() + GET_AUTH_TIMEOUT;
-        for file in files {
-            let key = match self.indexed_shard(storage, file).await? {
-                Some(shard) => ObjectKey::parse_partition(&shard.file.object, self.table.id)
-                    .map_err(storage_failure)?,
-                None => self.file_key(file)?,
-            };
-            timeout_at(deadline, storage.authorize_object(&key))
-                .await
-                .map_err(|_| {
-                    error(
-                        ErrorCode::StorageUnavailable,
-                        "stream authorization timed out",
+        let mut file = first.position.file.clone();
+        let last = &next.position.file;
+        loop {
+            let is_last = &file == last;
+            if is_last && next.position.offset == 0 {
+                return Ok(());
+            }
+            let (key, successor) = match file {
+                FilePosition::Indexed(ref position) => {
+                    let located = self.indexed_shard(storage, position).await?;
+                    (
+                        ObjectKey::parse_partition(&located.shard.file.object, self.table.id)
+                            .map_err(storage_failure)?,
+                        FilePosition::after_indexed(located.upper_position),
                     )
-                })?
-                .map_err(|failure| match failure {
-                    ObjectAccessError::Denied => {
-                        error(ErrorCode::Unauthorized, "stream object access denied")
-                    }
-                    ObjectAccessError::Storage(_) => error(
-                        ErrorCode::StorageUnavailable,
-                        "stream object access check unavailable",
-                    ),
-                })?;
+                }
+                FilePosition::Legacy(file) => (
+                    self.file_key(file)?,
+                    FilePosition::Legacy(file.checked_add(1).ok_or_else(corrupt)?),
+                ),
+                FilePosition::End => return Err(corrupt()),
+            };
+            Self::authorize_file(storage, &key, deadline).await?;
+            if is_last {
+                return Ok(());
+            }
+            file = successor;
         }
-        Ok(())
+    }
+
+    async fn authorize_file<B: ObjectStore>(
+        storage: &Storage<B>,
+        key: &ObjectKey,
+        deadline: nabedra_rt::time::Instant,
+    ) -> Result<(), ProtocolError> {
+        timeout_at(deadline, storage.authorize_object(key))
+            .await
+            .map_err(|_| {
+                error(
+                    ErrorCode::StorageUnavailable,
+                    "stream authorization timed out",
+                )
+            })?
+            .map_err(|failure| match failure {
+                ObjectAccessError::Denied => {
+                    error(ErrorCode::Unauthorized, "stream object access denied")
+                }
+                ObjectAccessError::Storage(_) => error(
+                    ErrorCode::StorageUnavailable,
+                    "stream object access check unavailable",
+                ),
+            })
     }
 
     fn output_columns(&self) -> &[String] {
@@ -460,26 +467,82 @@ fn filter_columns<'a>(predicate: &'a Predicate, names: &mut BTreeSet<&'a str>) {
     }
 }
 
-/// The offset is relative to a file in the pinned manifest. On replay the
-/// reader locates its row group by prefix count before decoding selected rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A position identifies a file by its captured lower key and an offset
+/// within that file. The legacy ordinal indexes only the test manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FilePosition {
+    Legacy(usize),
+    #[serde(rename = "indexed_v2")]
+    Indexed(RangeIndexPosition),
+    End,
+}
+
+impl FilePosition {
+    fn after_indexed(upper: Option<RangeIndexPosition>) -> Self {
+        match upper {
+            Some(position) => Self::Indexed(position),
+            None => Self::End,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    file: FilePosition,
+    offset: u64,
+}
+
+impl Position {
+    fn indexed(position: RangeIndexPosition, offset: u64) -> Self {
+        Self {
+            file: FilePosition::Indexed(position),
+            offset,
+        }
+    }
+
+    fn end() -> Self {
+        Self {
+            file: FilePosition::End,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cursor {
-    file: usize,
-    raw_offset: u64,
-    raw_remaining: u64,
+    position: Position,
+    end: Position,
     matches_remaining: Option<u64>,
 }
+
 impl Cursor {
-    fn exhausted(self) -> bool {
-        self.raw_remaining == 0 || self.matches_remaining == Some(0)
+    #[cfg(test)]
+    pub(crate) fn indexed_position(&self) -> Option<&RangeIndexPosition> {
+        match &self.position.file {
+            FilePosition::Indexed(position) => Some(position),
+            _ => None,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.position == self.end || self.matches_remaining == Some(0)
     }
 
     fn visit(&mut self, matched: bool) {
-        self.raw_offset += 1;
-        self.raw_remaining -= 1;
+        self.position.offset += 1;
         if let (true, Some(remaining)) = (matched, &mut self.matches_remaining) {
             *remaining -= 1;
+        }
+    }
+
+    fn file_end(&self, file_rows: u64) -> u64 {
+        if self.position.file == self.end.file {
+            self.end.offset.min(file_rows)
+        } else {
+            file_rows
         }
     }
 }
@@ -560,12 +623,18 @@ impl ScanReader {
         storage: &Storage<B>,
         pool: &WorkerPool,
         scan: &PinnedScan,
-        cursor: Cursor,
+        cursor: &Cursor,
     ) -> Result<(), ProtocolError> {
-        if !cursor.exhausted() && self.file.as_ref().is_some_and(|file| file.at(scan, cursor)) {
-            let end = cursor.file.checked_add(1).ok_or_else(corrupt)?;
-            scan.authorize_files(storage, pool, cursor.file..end)
-                .await?;
+        if !cursor.exhausted()
+            && let Some(file) = self.file.as_ref().filter(|file| file.at(scan, cursor))
+        {
+            let _charge = pool.scheduler().charge_memory(0, GET_AUTH_BYTES)?;
+            PinnedScan::authorize_file(
+                storage,
+                file.key(),
+                nabedra_rt::time::now() + GET_AUTH_TIMEOUT,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -595,11 +664,11 @@ impl ScanReader {
             .ok_or_else(resource)?;
         let mut batch_charge = pool.scheduler().reserve_memory(job_id, 0, budget).await?;
         let mut encoder = BatchEncoder::new(&scan, options)?;
-        let mut file = self.file.take().filter(|file| file.at(&scan, cursor));
+        let mut file = self.file.take().filter(|file| file.at(&scan, &cursor));
         while !cursor.exhausted() && !encoder.full() {
             let current = match file.take() {
                 Some(file) => file,
-                None => OpenFile::load(storage, pool, &scan, cursor, file_budget).await?,
+                None => OpenFile::load(storage, pool, &scan, &cursor, file_budget).await?,
             };
             let scan = scan.clone();
             let result = pool

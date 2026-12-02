@@ -1,6 +1,6 @@
 //! Read one capped immutable object under an accounted I/O reservation. A
 //! compute worker validates and projects it, then returns only the local cache.
-use super::{Cursor, PinnedScan, corrupt, encoding::BatchEncoder, error, resource};
+use super::{Cursor, FilePosition, PinnedScan, corrupt, encoding::BatchEncoder, error, resource};
 use crate::{
     engine::{compare_rows, matches_filter, partition::storage_failure},
     protocol::{ErrorCode, ProtocolError, Row},
@@ -16,7 +16,9 @@ const RAW_ROWS_PER_JOB: usize = 1024;
 pub(super) struct OpenFile {
     catalog_commit: uuid::Uuid,
     table_id: uuid::Uuid,
-    file: usize,
+    file: FilePosition,
+    next_file: FilePosition,
+    key: ObjectKey,
     next_offset: u64,
     raw_end: u64,
     file_rows: u64,
@@ -43,26 +45,35 @@ impl OpenFile {
         storage: &Storage<B>,
         pool: &WorkerPool,
         scan: &PinnedScan,
-        cursor: Cursor,
+        cursor: &Cursor,
         file_budget: u64,
     ) -> Result<Self, ProtocolError> {
-        let indexed = scan.indexed_shard(storage, cursor.file).await?;
+        let (indexed, legacy) = match &cursor.position.file {
+            FilePosition::Indexed(lower) => (Some(scan.indexed_shard(storage, lower).await?), None),
+            FilePosition::Legacy(file) => (None, Some(*file)),
+            FilePosition::End => return Err(corrupt()),
+        };
         let partition = indexed
             .as_ref()
-            .map(|shard| &shard.file)
+            .map(|located| &located.shard.file)
             .or_else(|| match &scan.data {
-                TableData::Partitioned { files } => files.get(cursor.file),
+                TableData::Partitioned { files } => legacy.and_then(|file| files.get(file)),
                 TableData::Legacy { .. } => None,
             });
         let file_rows = match partition {
             Some(partition) => partition.row_count,
-            None => scan.file_rows(cursor.file)?,
+            None => scan.file_rows(legacy.ok_or_else(corrupt)?)?,
         };
-        let read_rows = file_rows
-            .checked_sub(cursor.raw_offset)
-            .filter(|rows| *rows > 0)
-            .ok_or_else(corrupt)?
-            .min(cursor.raw_remaining);
+        let raw_end = cursor.file_end(file_rows);
+        if raw_end <= cursor.position.offset {
+            return Err(corrupt());
+        }
+        let next_file = match legacy {
+            Some(file) => FilePosition::Legacy(file.checked_add(1).ok_or_else(corrupt)?),
+            None => FilePosition::after_indexed(
+                indexed.as_ref().ok_or_else(corrupt)?.upper_position.clone(),
+            ),
+        };
         let (max_bytes, charge_bytes) = match partition {
             Some(file) => {
                 let metadata = 128 * 1024 + (scan.table.schema.len() as u64) * 4096;
@@ -104,7 +115,7 @@ impl OpenFile {
         let key = match partition {
             Some(partition) => ObjectKey::parse_partition(&partition.object, scan.table.id)
                 .map_err(storage_failure)?,
-            None => scan.file_key(cursor.file)?,
+            None => scan.file_key(legacy.ok_or_else(corrupt)?)?,
         };
         // Do not wait with a partially filled output accumulator for another
         // stream to release a cached file. The worker can retry this batch
@@ -130,16 +141,21 @@ impl OpenFile {
             return Err(corrupt());
         }
 
-        if let Some(shard) = &indexed {
-            shard.verify_bytes(&object.bytes).map_err(storage_failure)?;
+        if let Some(located) = &indexed {
+            located
+                .shard
+                .verify_bytes(&object.bytes)
+                .map_err(storage_failure)?;
         }
 
         Ok(Self {
             catalog_commit: scan.catalog_commit,
             table_id: scan.table.id,
-            file: cursor.file,
-            next_offset: cursor.raw_offset,
-            raw_end: cursor.raw_offset + read_rows,
+            file: cursor.position.file.clone(),
+            next_file,
+            key,
+            next_offset: cursor.position.offset,
+            raw_end,
             file_rows,
             partition: partition.cloned(),
             reader: Reader::Unchecked(Bytes::from(object.bytes)),
@@ -147,15 +163,16 @@ impl OpenFile {
         })
     }
 
-    pub(super) fn at(&self, scan: &PinnedScan, cursor: Cursor) -> bool {
+    pub(super) fn key(&self) -> &ObjectKey {
+        &self.key
+    }
+
+    pub(super) fn at(&self, scan: &PinnedScan, cursor: &Cursor) -> bool {
         self.catalog_commit == scan.catalog_commit
             && self.table_id == scan.table.id
-            && self.file == cursor.file
-            && self.next_offset == cursor.raw_offset
-            && self.raw_end
-                == self
-                    .file_rows
-                    .min(cursor.raw_offset.saturating_add(cursor.raw_remaining))
+            && self.file == cursor.position.file
+            && self.next_offset == cursor.position.offset
+            && self.raw_end == cursor.file_end(self.file_rows)
     }
 
     pub(super) fn read(
@@ -174,8 +191,8 @@ impl OpenFile {
                 self.charge.shrink_to(retained)?;
             }
         }
-        let stop = (cursor.raw_offset + RAW_ROWS_PER_JOB as u64).min(self.raw_end);
-        while cursor.raw_offset < stop && !cursor.exhausted() && !encoder.full() {
+        let stop = (cursor.position.offset + RAW_ROWS_PER_JOB as u64).min(self.raw_end);
+        while cursor.position.offset < stop && !cursor.exhausted() && !encoder.full() {
             let projected;
             let row = match &mut self.reader {
                 Reader::Unchecked(_) => unreachable!("validated stream file"),
@@ -183,11 +200,13 @@ impl OpenFile {
                     projected = reader.next_row(&scan.table)?;
                     &projected
                 }
-                Reader::Legacy(rows) => rows.get(cursor.raw_offset as usize).ok_or_else(corrupt)?,
+                Reader::Legacy(rows) => rows
+                    .get(cursor.position.offset as usize)
+                    .ok_or_else(corrupt)?,
                 #[cfg(test)]
-                Reader::FullScan(rows) => {
-                    rows.get(cursor.raw_offset as usize).ok_or_else(corrupt)?
-                }
+                Reader::FullScan(rows) => rows
+                    .get(cursor.position.offset as usize)
+                    .ok_or_else(corrupt)?,
             };
             let matched = matches_filter(&scan.query, row);
             if matched {
@@ -196,11 +215,11 @@ impl OpenFile {
             cursor.visit(matched);
         }
 
-        self.next_offset = cursor.raw_offset;
-        if cursor.raw_offset == self.raw_end || cursor.exhausted() {
-            if cursor.raw_offset == self.file_rows {
-                cursor.file += 1;
-                cursor.raw_offset = 0;
+        self.next_offset = cursor.position.offset;
+        if cursor.position.offset == self.raw_end || cursor.exhausted() {
+            if cursor.position.offset == self.file_rows {
+                cursor.position.file = self.next_file;
+                cursor.position.offset = 0;
             }
             return Ok((None, cursor, encoder));
         }

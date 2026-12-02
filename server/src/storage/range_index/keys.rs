@@ -1,5 +1,6 @@
 use super::{INVALID, IndexStore, Key, KeyRange, ObjectHash, ObjectKey, ObjectStore, StorageError};
 use crate::protocol::MAX_DECODED_PAYLOAD_BYTES;
+use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, cmp::Ordering};
 
 pub(super) const INLINE_KEY_BYTES: usize = 128;
@@ -11,7 +12,13 @@ pub(super) const MAX_KEY_OBJECT_BYTES: usize = CHUNK_MAGIC.len() + 32 + CHUNK_BY
 
 pub(super) type Bound = Option<Endpoint>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub(super) enum Endpoint {
     Int(i64),
     Text(String),
@@ -20,7 +27,8 @@ pub(super) enum Endpoint {
 
 /// The first hash commits to all bytes via a chain of fixed-width byte ranges.
 /// Each range is authenticated independently before entering a comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ExternalKey {
     pub(super) len: u32,
     pub(super) first: ObjectHash,

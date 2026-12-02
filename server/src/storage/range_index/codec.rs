@@ -1,6 +1,8 @@
 use super::{
     Bound, INVALID, IndexStore, IndexedShard, KeyRange, LocatedShard, MAX_RANGE_INDEX_PAGE_BYTES,
-    ObjectHash, ObjectKey, ObjectStore, RangeIndexTotals, StorageError,
+    ObjectHash, ObjectKey, ObjectStore, RangeIndexPosition, RangeIndexTotals, StorageError,
+    StoredCount, StoredRangeIndexTotals,
+    count::PageCount,
     keys::{Endpoint, ExternalKey, INLINE_KEY_BYTES, MAX_KEY_BYTES},
 };
 use crate::{partition_size::MAX_PARTITION_BYTES, protocol::ColumnType};
@@ -8,7 +10,7 @@ use std::cmp::Ordering;
 use uuid::Uuid;
 
 const PAGE_MAGIC: &[u8; 4] = b"NBRI";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const INTERNAL: u8 = 0;
 const LEAF: u8 = 1;
 const LOWER_UNBOUNDED: u8 = 0;
@@ -26,8 +28,7 @@ const MAX_OBJECT_KEY_BYTES: usize = "tables/".len() + 36 + 1 + 36 + 1 + 10 + ".p
 pub(super) struct Child {
     pub(super) lower: Bound,
     pub(super) hash: ObjectHash,
-    pub(super) height: u8,
-    pub(super) totals: RangeIndexTotals,
+    pub(super) totals: StoredRangeIndexTotals,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,16 +61,15 @@ impl Leaf {
 
     pub(super) fn totals(&self) -> RangeIndexTotals {
         RangeIndexTotals {
-            shard_count: 1,
-            row_count: self.row_count,
-            payload_bytes: self.payload_bytes,
+            shard_count: 1u64.into(),
+            row_count: self.row_count.into(),
+            payload_bytes: self.payload_bytes.into(),
         }
     }
 
     pub(super) async fn resolve<B: ObjectStore>(
         &self,
         io: &IndexStore<'_, B>,
-        ordinal: u64,
     ) -> Result<LocatedShard, StorageError> {
         use super::super::PartitionFile;
 
@@ -78,7 +78,12 @@ impl Leaf {
             upper: io.resolve(&self.upper).await?,
         };
         Ok(LocatedShard {
-            ordinal,
+            lower_position: RangeIndexPosition {
+                endpoint: self.lower.clone(),
+            },
+            upper_position: self.upper.clone().map(|key| RangeIndexPosition {
+                endpoint: Some(key),
+            }),
             shard: IndexedShard {
                 file: PartitionFile {
                     object: self.object.clone(),
@@ -107,18 +112,69 @@ impl Page {
         }
     }
 
-    pub(super) fn totals(&self) -> Result<RangeIndexTotals, StorageError> {
-        fn sum(
-            totals: impl Iterator<Item = RangeIndexTotals>,
-        ) -> Result<RangeIndexTotals, StorageError> {
-            totals
-                .into_iter()
-                .try_fold(RangeIndexTotals::default(), RangeIndexTotals::checked_add)
-                .ok_or(INVALID)
-        }
+    pub(super) async fn summarize<B: ObjectStore>(
+        &self,
+        io: &IndexStore<'_, B>,
+        stage: bool,
+    ) -> Result<StoredRangeIndexTotals, StorageError> {
         match self {
-            Self::Internal(entries) => sum(entries.iter().map(|entry| entry.totals)),
-            Self::Leaf(entries) => sum(entries.iter().map(Leaf::totals)),
+            Self::Internal(entries) => {
+                let mut shard_count = PageCount::default();
+                let mut row_count = PageCount::default();
+                let mut payload_bytes = PageCount::default();
+                let mut paged = false;
+                for entry in entries {
+                    use StoredCount::Inline;
+
+                    let totals = &entry.totals;
+                    if let (Inline(shards), Inline(rows), Inline(bytes)) =
+                        (totals.shard_count, totals.row_count, totals.payload_bytes)
+                    {
+                        if shards == 0 || rows < shards {
+                            return Err(INVALID);
+                        }
+                        shard_count.add(shards);
+                        row_count.add(rows);
+                        payload_bytes.add(bytes);
+                    } else if totals.shard_count == Inline(0) || !io.counts_valid(totals).await? {
+                        return Err(INVALID);
+                    } else {
+                        paged = true;
+                    }
+                }
+                if !paged {
+                    return Ok(StoredRangeIndexTotals {
+                        shard_count: io.summarize_words(&shard_count, stage).await?,
+                        row_count: io.summarize_words(&row_count, stage).await?,
+                        payload_bytes: io.summarize_words(&payload_bytes, stage).await?,
+                    });
+                }
+                let counts = entries.iter().map(|entry| &entry.totals);
+                Ok(StoredRangeIndexTotals {
+                    shard_count: io
+                        .sum_counts(counts.clone().map(|totals| totals.shard_count), stage)
+                        .await?,
+                    row_count: io
+                        .sum_counts(counts.clone().map(|totals| totals.row_count), stage)
+                        .await?,
+                    payload_bytes: io
+                        .sum_counts(counts.map(|totals| totals.payload_bytes), stage)
+                        .await?,
+                })
+            }
+            Self::Leaf(entries) => {
+                let mut row_count = PageCount::default();
+                let mut payload_bytes = PageCount::default();
+                for entry in entries {
+                    row_count.add(entry.row_count);
+                    payload_bytes.add(entry.payload_bytes);
+                }
+                Ok(StoredRangeIndexTotals {
+                    shard_count: StoredCount::Inline(entries.len() as u64),
+                    row_count: io.summarize_words(&row_count, stage).await?,
+                    payload_bytes: io.summarize_words(&payload_bytes, stage).await?,
+                })
+            }
         }
     }
 
@@ -142,10 +198,7 @@ impl Page {
                     entry(&mut bytes, |out| {
                         encode_bound(out, &child.lower, LOWER_UNBOUNDED);
                         out.extend_from_slice(child.hash.as_bytes());
-                        out.push(child.height);
-                        put_u64(out, child.totals.shard_count);
-                        put_u64(out, child.totals.row_count);
-                        put_u64(out, child.totals.payload_bytes);
+                        encode_totals(out, &child.totals);
                     });
                 }
             }
@@ -194,17 +247,11 @@ impl Page {
                     let mut entry = input.entry()?;
                     let lower = entry.bound(key_type, LOWER_UNBOUNDED)?;
                     let hash = entry.hash()?;
-                    let height = entry.byte()?;
-                    let totals = RangeIndexTotals {
-                        shard_count: entry.u64()?,
-                        row_count: entry.u64()?,
-                        payload_bytes: entry.u64()?,
-                    };
+                    let totals = entry.totals()?;
                     entry.finish()?;
                     children.push(Child {
                         lower,
                         hash,
-                        height,
                         totals,
                     });
                 }
@@ -251,11 +298,12 @@ impl Page {
         child: &Child,
         upper: &Bound,
     ) -> Result<(), StorageError> {
-        if self.lower() != &child.lower || self.totals()? != child.totals {
+        if self.lower() != &child.lower || self.summarize(io, false).await? != child.totals {
             return Err(INVALID);
         }
+        io.verify_totals(&child.totals).await?;
         match self {
-            Self::Leaf(entries) if child.height == 0 => {
+            Self::Leaf(entries) => {
                 if entries.last().map_or(&None, |last| &last.upper) != upper {
                     return Err(INVALID);
                 }
@@ -267,23 +315,15 @@ impl Page {
                     check_interval(io, &leaf.lower, &leaf.upper).await?;
                 }
             }
-            Self::Internal(children) if child.height > 0 => {
+            Self::Internal(children) => {
                 for (index, entry) in children.iter().enumerate() {
-                    if entry.height != child.height - 1
-                        || entry.totals.shard_count == 0
-                        || entry.totals.row_count < entry.totals.shard_count
-                        || (MAX_ENTRIES as u64)
-                            .checked_pow(u32::from(entry.height) + 1)
-                            .is_some_and(|capacity| entry.totals.shard_count > capacity)
-                        || (index > 0 && entry.lower.is_none())
-                    {
+                    if index > 0 && entry.lower.is_none() {
                         return Err(INVALID);
                     }
                     check_interval(io, &entry.lower, super::child_upper(children, index, upper))
                         .await?;
                 }
             }
-            _ => return Err(INVALID),
         }
         Ok(())
     }
@@ -315,6 +355,23 @@ fn entry(bytes: &mut Vec<u8>, encode: impl FnOnce(&mut Vec<u8>)) {
 
 fn put_u64(bytes: &mut Vec<u8>, value: u64) {
     bytes.extend_from_slice(&value.to_be_bytes());
+}
+
+fn encode_totals(bytes: &mut Vec<u8>, totals: &StoredRangeIndexTotals) {
+    let counts = [totals.shard_count, totals.row_count, totals.payload_bytes];
+    let mut flags = 0;
+    for (index, count) in counts.iter().enumerate() {
+        if matches!(count, StoredCount::Paged(_)) {
+            flags |= 1 << index;
+        }
+    }
+    bytes.push(flags);
+    for count in counts {
+        match count {
+            StoredCount::Inline(word) => put_u64(bytes, word),
+            StoredCount::Paged(hash) => bytes.extend_from_slice(hash.as_bytes()),
+        }
+    }
 }
 
 fn encode_bound(bytes: &mut Vec<u8>, bound: &Bound, unbounded: u8) {
@@ -374,6 +431,25 @@ impl<'a> Input<'a> {
 
     fn hash(&mut self) -> Result<ObjectHash, StorageError> {
         Ok(ObjectHash::from_bytes(self.array()?))
+    }
+
+    fn totals(&mut self) -> Result<StoredRangeIndexTotals, StorageError> {
+        let flags = self.byte()?;
+        if flags >= 8 {
+            return Err(INVALID);
+        }
+        let mut count = |bit| {
+            if flags & bit == 0 {
+                Ok(StoredCount::Inline(self.u64()?))
+            } else {
+                Ok(StoredCount::Paged(self.hash()?))
+            }
+        };
+        Ok(StoredRangeIndexTotals {
+            shard_count: count(1)?,
+            row_count: count(2)?,
+            payload_bytes: count(4)?,
+        })
     }
 
     fn entry(&mut self) -> Result<Self, StorageError> {

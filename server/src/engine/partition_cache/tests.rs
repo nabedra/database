@@ -527,12 +527,12 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
     );
     assert_eq!(
         query("query.count", Value::Null, json!(["id"]), aggregates).await,
-        json!(1)
+        json!("1")
     );
     assert_eq!(gets(), cold + 1);
     assert_eq!(
         query("query.count", Value::Null, Value::Null, Value::Null).await,
-        json!(1)
+        json!("1")
     );
     assert_eq!(gets(), cold + 2);
 

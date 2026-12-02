@@ -16,6 +16,7 @@ mod query;
 mod read;
 pub(crate) mod stream;
 mod write;
+pub(crate) use write::splice_shard;
 
 pub use aggregate::AggregateRow;
 pub(crate) use identified::operation_table_id;
@@ -23,6 +24,7 @@ pub use mutation::MutationResult;
 pub(crate) use mutation::{
     create_descriptor, evolve_snapshot, staged_part_memory, validate_row_mutation,
 };
+use nabedra_protocol::ExactCount;
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
 use partition_cache::PartitionCache;
@@ -37,8 +39,14 @@ use std::sync::Arc;
 use crate::{
     commit::Coordinator,
     partition_size::PartitionSize,
-    protocol::{self, ErrorCode, Operation, Outcome, ProtocolError, Row, TableDescriptor},
-    storage::{ObjectStore, Storage, StorageError, TableHeadState},
+    protocol::{
+        self, ErrorCode, ListPagePayload, Operation, Outcome, ProtocolError, Row, TableDescriptor,
+        TableListPage, TableMembership,
+    },
+    storage::{
+        CatalogFence, LoadedTableHead, LoadedTableNamespace, ObjectStore, Storage, StorageError,
+        TableHeadState,
+    },
     worker_pool::WorkerPool,
 };
 use uuid::Uuid;
@@ -70,12 +78,13 @@ impl Engine<crate::storage::S3Store> {
 pub enum ExecuteResult {
     Descriptor(TableDescriptor),
     Descriptors(Vec<TableDescriptor>),
+    TableListPage(TableListPage),
     Null,
     Mutation(MutationResult),
     Row(Option<Row>),
     Rows(Vec<Row>),
     AggregateRows(Vec<AggregateRow>),
-    Count(u64),
+    Count(ExactCount),
     Explain(String),
 }
 
@@ -197,49 +206,197 @@ impl<B: ObjectStore> Engine<B> {
             .load_table_namespace()
             .await
             .map_err(partition::storage_failure)?;
-        let id = namespace.resolve(&name).ok_or_else(not_found)?;
-        let head = self
-            .storage()
-            .load_table_head(id)
-            .await
-            .map_err(storage_failure)?;
-        if head.state() != TableHeadState::Live {
-            return Err(not_found());
-        }
+        let id = resolve_live_name(self.storage(), &namespace, &name)
+            .await?
+            .ok_or_else(not_found)?;
+        let head = descriptor_head(self.storage(), id, None).await?;
         Ok(head.snapshot().descriptor.clone())
     }
 
-    /// Enumeration is bounded by the namespace and the wire response size.
+    /// Read the descriptor for the generation identified by a membership page.
+    pub async fn describe_id(&self, id: Uuid) -> Result<TableDescriptor, ProtocolError> {
+        let namespace = self
+            .storage()
+            .load_table_namespace()
+            .await
+            .map_err(storage_failure)?;
+        describe_exact(self.storage(), &namespace, id, None).await
+    }
+
+    pub async fn list_page(
+        &self,
+        payload: ListPagePayload,
+    ) -> Result<TableListPage, ProtocolError> {
+        Operation::ListPage(payload.clone()).validate()?;
+        let namespace = self
+            .storage()
+            .load_table_namespace()
+            .await
+            .map_err(storage_failure)?;
+        membership_page(self.storage(), &namespace, payload).await
+    }
+
+    /// Compatibility endpoint with a bounded descriptor response.
     pub async fn list(&self) -> Result<Vec<TableDescriptor>, ProtocolError> {
         let namespace = self
             .storage()
             .load_table_namespace()
             .await
-            .map_err(partition::storage_failure)?;
-        let mut bytes = 2usize;
-        let mut result = Vec::new();
-        for (_, binding) in namespace.bindings().filter(|(_, binding)| binding.visible) {
-            let head = self
-                .storage()
-                .load_table_head(binding.table_id)
-                .await
-                .map_err(storage_failure)?;
+            .map_err(storage_failure)?;
+        list_descriptors(self.storage(), &namespace, None).await
+    }
+}
+
+async fn descriptor_head<B: ObjectStore>(
+    storage: &Storage<B>,
+    id: Uuid,
+    fence: Option<CatalogFence>,
+) -> Result<LoadedTableHead, ProtocolError> {
+    let head = storage.load_table_head(id).await.map_err(storage_failure)?;
+    check_descriptor_fence(&head, fence)?;
+    if head.state() != TableHeadState::Live {
+        return Err(not_found());
+    }
+    Ok(head)
+}
+
+fn check_descriptor_fence(
+    head: &LoadedTableHead,
+    fence: Option<CatalogFence>,
+) -> Result<(), ProtocolError> {
+    if fence.is_some_and(|fence| fence != head.fence()) {
+        return Err(failure(
+            ErrorCode::StorageUnavailable,
+            "table fence changed",
+        ));
+    }
+    Ok(())
+}
+
+/// Retry if collection reclaimed the immutable root while this lookup was paused.
+pub(crate) async fn resolve_live_name<B: ObjectStore>(
+    storage: &Storage<B>,
+    namespace: &LoadedTableNamespace,
+    name: &str,
+) -> Result<Option<Uuid>, ProtocolError> {
+    let owner = namespace.owner_cluster();
+    let fence = namespace.fence();
+    let mut current = None;
+    for _ in 0..3 {
+        match storage
+            .namespace_resolve(current.as_ref().unwrap_or(namespace), name)
+            .await
+        {
+            Err(StorageError::Conflict) => {
+                let fresh = storage
+                    .load_table_namespace()
+                    .await
+                    .map_err(storage_failure)?;
+                if fresh.is_frozen() || fresh.fence() != fence || fresh.owner_cluster() != owner {
+                    return Err(failure(
+                        ErrorCode::StorageUnavailable,
+                        "table namespace changed",
+                    ));
+                }
+                current = Some(fresh);
+            }
+            result => return result.map_err(storage_failure),
+        }
+    }
+    Err(failure(
+        ErrorCode::StorageUnavailable,
+        "table namespace is busy",
+    ))
+}
+
+pub(crate) async fn describe_exact<B: ObjectStore>(
+    storage: &Storage<B>,
+    namespace: &LoadedTableNamespace,
+    id: Uuid,
+    fence: Option<CatalogFence>,
+) -> Result<TableDescriptor, ProtocolError> {
+    let head = descriptor_head(storage, id, fence).await?;
+    let descriptor = &head.snapshot().descriptor;
+    let visible = resolve_live_name(storage, namespace, &descriptor.name).await?;
+    if visible != Some(id) {
+        return Err(not_found());
+    }
+    Ok(descriptor.clone())
+}
+
+pub(crate) async fn membership_page<B: ObjectStore>(
+    storage: &Storage<B>,
+    namespace: &LoadedTableNamespace,
+    payload: ListPagePayload,
+) -> Result<TableListPage, ProtocolError> {
+    let page = storage
+        .namespace_membership_page(
+            namespace,
+            payload.cursor,
+            payload
+                .limit
+                .unwrap_or(protocol::DEFAULT_TABLE_LIST_PAGE_LIMIT),
+        )
+        .await
+        .map_err(|error| match error {
+            StorageError::NotFound => failure(ErrorCode::NotFound, "table list cursor not found"),
+            error => storage_failure(error),
+        })?;
+    Ok(TableListPage {
+        entries: page
+            .entries
+            .into_iter()
+            .map(|(name, table_id)| TableMembership { name, table_id })
+            .collect(),
+        next: page.next,
+    })
+}
+
+pub(crate) async fn list_descriptors<B: ObjectStore>(
+    storage: &Storage<B>,
+    namespace: &LoadedTableNamespace,
+    fence: Option<CatalogFence>,
+) -> Result<Vec<TableDescriptor>, ProtocolError> {
+    let limit = || {
+        failure(
+            ErrorCode::LimitExceeded,
+            "table list exceeds response limit; use table.list_page",
+        )
+    };
+    let mut bytes = 2usize;
+    let mut result = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = membership_page(
+            storage,
+            namespace,
+            ListPagePayload {
+                limit: Some(protocol::MAX_TABLE_LIST_PAGE_LIMIT),
+                cursor,
+            },
+        )
+        .await?;
+        for entry in page.entries {
+            let head = match storage.load_table_head(entry.table_id).await {
+                Ok(head) => head,
+                Err(StorageError::NotFound) => continue,
+                Err(error) => return Err(storage_failure(error)),
+            };
+            check_descriptor_fence(&head, fence)?;
             if head.state() == TableHeadState::Live {
                 let descriptor = &head.snapshot().descriptor;
                 let entry_bytes = query::body_size(descriptor)?;
                 bytes = bytes
                     .checked_add(entry_bytes + usize::from(!result.is_empty()))
-                    .filter(|bytes| *bytes <= protocol::MAX_BODY_BYTES)
-                    .ok_or_else(|| {
-                        failure(
-                            ErrorCode::LimitExceeded,
-                            "table list exceeds response limit",
-                        )
-                    })?;
+                    .filter(|bytes| *bytes <= protocol::MAX_BODY_BYTES - 128)
+                    .ok_or_else(limit)?;
                 result.push(descriptor.clone());
             }
         }
-        Ok(result)
+        let Some(next) = page.next else {
+            return Ok(result);
+        };
+        cursor = Some(next);
     }
 }
 

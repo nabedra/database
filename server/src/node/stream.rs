@@ -1191,15 +1191,15 @@ fn demand_position(
     }
     match &stream.checkpoint {
         Some(checkpoint) if sequence == checkpoint.sequence => {
-            Ok((stream, checkpoint.first, Some(checkpoint)))
+            Ok((stream, checkpoint.first.clone(), Some(checkpoint)))
         }
         Some(checkpoint)
             if checkpoint.sequence.checked_add(1) == Some(sequence)
                 && matches!(checkpoint.outcome, Frame::Bytes(_)) =>
         {
-            Ok((stream, checkpoint.next, None))
+            Ok((stream, checkpoint.next.clone(), None))
         }
-        None if sequence == 0 => Ok((stream, stream.first, None)),
+        None if sequence == 0 => Ok((stream, stream.first.clone(), None)),
         _ => Err(wire::conflict().into()),
     }
 }
@@ -1241,12 +1241,12 @@ async fn demand<D: Driver>(
             && !matches!(checkpoint.outcome, Frame::Bytes(_))
         {
             Arc::new(Output::new(checkpoint.clone(), None, None))
-        } else if let Some(output) = take_cached(&record, authority.term, sequence, first) {
+        } else if let Some(output) = take_cached(&record, authority.term, sequence, &first) {
             output
         } else {
             let _scanning = record.activity.scanning.lock().await;
             fence.verify(&driver, authority).await?;
-            match take_cached(&record, authority.term, sequence, first) {
+            match take_cached(&record, authority.term, sequence, &first) {
                 Some(output) => output,
                 None => {
                     let slot = output_slot(driver.registry())?;
@@ -1263,8 +1263,8 @@ async fn demand<D: Driver>(
             scan.authorize_examined(
                 &storage,
                 driver.pool(),
-                output.checkpoint.first,
-                output.checkpoint.next,
+                &output.checkpoint.first,
+                &output.checkpoint.next,
             )
             .await?;
         }
@@ -1326,7 +1326,7 @@ async fn demand<D: Driver>(
     Ok((reply, Some(published)))
 }
 
-fn take_cached(record: &Stored, term: u64, sequence: u64, first: Cursor) -> Option<Arc<Output>> {
+fn take_cached(record: &Stored, term: u64, sequence: u64, first: &Cursor) -> Option<Arc<Output>> {
     record
         .activity
         .cache
@@ -1371,11 +1371,17 @@ async fn scan_one<D: Driver>(
     let eviction = driver.registry().eviction.load(Ordering::Acquire);
     if record.entry.context.is_some() {
         reader
-            .authorize_retained_file(storage, driver.pool(), &scan, first)
+            .authorize_retained_file(storage, driver.pool(), &scan, &first)
             .await?;
     }
     let result = reader
-        .next_batch(storage, driver.pool(), scan, first, stream.options())
+        .next_batch(
+            storage,
+            driver.pool(),
+            scan,
+            first.clone(),
+            stream.options(),
+        )
         .await;
     if result.as_ref().is_ok_and(|batch| batch.data.is_some())
         && driver.registry().eviction.load(Ordering::Acquire) == eviction
@@ -1401,7 +1407,7 @@ async fn scan_one<D: Driver>(
             None => (batch.cursor, Frame::Eof, None),
         },
         Err(error) if retryable(&error) => return Err(error.into()),
-        Err(error) => (first, Frame::Error(error), None),
+        Err(error) => (first.clone(), Frame::Error(error), None),
     };
     let slot = bytes.is_some().then_some(slot);
     Ok(Arc::new(Output::new(
@@ -1530,9 +1536,9 @@ async fn prefetch<D: Driver>(
             let Some(next) = checkpoint.sequence.checked_add(1) else {
                 break;
             };
-            (next, checkpoint.next)
+            (next, checkpoint.next.clone())
         } else {
-            (0, stream.first)
+            (0, stream.first.clone())
         };
         let (sequence, first) = {
             let mut cache = current.activity.cache.lock().unwrap();
@@ -1547,7 +1553,7 @@ async fn prefetch<D: Driver>(
                 let Some(sequence) = sequence.checked_add(1) else {
                     break;
                 };
-                (sequence, ahead.output.checkpoint.next)
+                (sequence, ahead.output.checkpoint.next.clone())
             } else {
                 next
             }

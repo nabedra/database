@@ -8,6 +8,7 @@ use crate::{
     scheduling::MemoryCharge,
     storage::{KeyRange, ObjectStore, ReaderPin, TableSnapshot},
 };
+use nabedra_protocol::ExactCount;
 use std::num::NonZeroUsize;
 
 impl<B: ObjectStore + 'static> Engine<B> {
@@ -23,7 +24,19 @@ impl<B: ObjectStore + 'static> Engine<B> {
                     .await
                     .map(ExecuteResult::Descriptor);
             }
+            Operation::DescribeId(payload) => {
+                return self
+                    .describe_id(payload.table_id)
+                    .await
+                    .map(ExecuteResult::Descriptor);
+            }
             Operation::List(_) => return self.list().await.map(ExecuteResult::Descriptors),
+            Operation::ListPage(payload) => {
+                return self
+                    .list_page(payload)
+                    .await
+                    .map(ExecuteResult::TableListPage);
+            }
             _ => {}
         }
         let snapshot = pin
@@ -53,9 +66,14 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 .map(ExecuteResult::Count),
             Operation::Explain(payload) => {
                 let mut explanation = query::explain(&snapshot.descriptor, &payload.query)?;
+                let totals = self
+                    .storage()
+                    .range_index_totals(snapshot.descriptor.id, &snapshot.index)
+                    .await
+                    .map_err(storage_failure)?;
                 explanation.push_str(&format!(
                     "\npartitions {}; worker execution",
-                    snapshot.index.shard_count
+                    totals.shard_count
                 ));
                 query::check_body_budget(&explanation)?;
                 Ok(ExecuteResult::Explain(explanation))
@@ -104,7 +122,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         Ok(rows)
     }
 
-    pub async fn count(&self, payload: QueryPayload) -> Result<u64, ProtocolError> {
+    pub async fn count(&self, payload: QueryPayload) -> Result<ExactCount, ProtocolError> {
         let ExecuteResult::Count(count) = self.execute(Operation::Count(payload)).await? else {
             unreachable!("count returns a count");
         };
@@ -218,12 +236,12 @@ impl<B: ObjectStore + 'static> Engine<B> {
         &self,
         snapshot: &TableSnapshot,
         query: Query,
-    ) -> Result<u64, ProtocolError> {
-        let limit = query.limit.unwrap_or(u64::MAX);
-        if limit == 0 {
-            return Ok(0);
+    ) -> Result<ExactCount, ProtocolError> {
+        let limit = query.limit.map(ExactCount::from);
+        if query.limit == Some(0) {
+            return Ok(ExactCount::ZERO);
         }
-        let mut total = 0u64;
+        let mut total = ExactCount::ZERO;
         self.for_each_shard(
             snapshot,
             PartitionTask::Read(None),
@@ -237,14 +255,15 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 Ok((count, 0))
             },
             |_, part| {
-                total = total
-                    .checked_add(part.value)
-                    .ok_or_else(|| failure(ErrorCode::LimitExceeded, "count exceeds limit"))?;
+                total += part.value;
                 Ok(())
             },
         )
         .await?;
-        Ok(total.min(limit))
+        Ok(match limit {
+            Some(limit) => total.min(limit),
+            None => total,
+        })
     }
 
     async fn read_aggregates<T: Send + 'static>(

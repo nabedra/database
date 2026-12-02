@@ -11,15 +11,18 @@ use crate::protocol::{
 };
 use nabedra_rt::time::{Instant, timeout_at};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 mod namespace;
+mod namespace_index;
+mod namespace_snapshot;
 mod pins;
 pub use namespace::{
     LoadedTableNamespace, NamespaceBinding, NamespaceBindingPage, TABLE_NAMESPACE_FORMAT,
     TableCreateReservation,
 };
+pub use namespace_snapshot::{NamespaceMembershipPage, NamespaceSweepCursor};
 pub use pins::{ReaderPin, SweepOutcome};
 
 const CONTROL_FORMAT: u32 = 1;

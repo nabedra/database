@@ -403,13 +403,13 @@ async fn st04_stream_authorization_checks_only_examined_files() {
             &fixture.storage,
             &fixture.pool,
             scan.clone(),
-            first,
+            first.clone(),
             options(BatchFormat::Rows, 13),
         )
         .await
         .unwrap();
     fixture.storage.backend().reads.lock().unwrap().clear();
-    scan.authorize_examined(&fixture.storage, &fixture.pool, first, batch.cursor)
+    scan.authorize_examined(&fixture.storage, &fixture.pool, &first, &batch.cursor)
         .await
         .unwrap();
     {
@@ -422,7 +422,7 @@ async fn st04_stream_authorization_checks_only_examined_files() {
             &fixture.storage,
             &fixture.pool,
             scan.clone(),
-            batch.cursor,
+            batch.cursor.clone(),
             options(BatchFormat::Rows, 2),
         )
         .await
@@ -431,8 +431,8 @@ async fn st04_stream_authorization_checks_only_examined_files() {
     scan.authorize_examined(
         &fixture.storage,
         &fixture.pool,
-        batch.cursor,
-        successor.cursor,
+        &batch.cursor,
+        &successor.cursor,
     )
     .await
     .unwrap();
@@ -446,7 +446,7 @@ async fn st04_stream_authorization_checks_only_examined_files() {
             &fixture.storage,
             &fixture.pool,
             scan.clone(),
-            successor.cursor,
+            successor.cursor.clone(),
             BatchOptions {
                 drop_last: true,
                 ..options(BatchFormat::Rows, 32)
@@ -459,12 +459,12 @@ async fn st04_stream_authorization_checks_only_examined_files() {
     scan.authorize_examined(
         &fixture.storage,
         &fixture.pool,
-        successor.cursor,
-        eof.cursor,
+        &successor.cursor,
+        &eof.cursor,
     )
     .await
     .unwrap();
-    scan.authorize_examined(&fixture.storage, &fixture.pool, eof.cursor, eof.cursor)
+    scan.authorize_examined(&fixture.storage, &fixture.pool, &eof.cursor, &eof.cursor)
         .await
         .unwrap();
     {
@@ -524,7 +524,7 @@ async fn st02_oversize_or_dropped_tail_returns_charges_and_preserves_cursor() {
                 &fixture.storage,
                 &fixture.pool,
                 scan.clone(),
-                cursor,
+                cursor.clone(),
                 BatchOptions {
                     max_batch_bytes: 64,
                     ..opts
@@ -570,7 +570,7 @@ async fn st02_oversize_or_dropped_tail_returns_charges_and_preserves_cursor() {
                 &fixture.storage,
                 &fixture.pool,
                 scan.clone(),
-                first.cursor,
+                first.cursor.clone(),
                 opts,
             )
             .await
@@ -593,7 +593,7 @@ async fn st02_oversize_or_dropped_tail_returns_charges_and_preserves_cursor() {
                 &fixture.storage,
                 &fixture.pool,
                 scan.clone(),
-                first.cursor,
+                first.cursor.clone(),
                 BatchOptions {
                     max_batch_bytes: 64,
                     ..opts

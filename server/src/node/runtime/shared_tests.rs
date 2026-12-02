@@ -273,7 +273,12 @@ async fn check_metadata(
         assert!(record.state.terminal());
         let grant = worker.open_database(ctx.clone()).await.unwrap();
         let ns = grant.storage().load_table_namespace().await.unwrap();
-        let table_id = ns.resolve("same").unwrap();
+        let table_id = grant
+            .storage()
+            .namespace_resolve(&ns, "same")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(*shared_table_id.get_or_insert(table_id), table_id);
     }
     let table_id = shared_table_id.unwrap();
@@ -472,15 +477,15 @@ async fn check_receipts(
         .await
         .is_err()
     );
+    let control = worker.storage.load_table_namespace().await.unwrap();
     assert!(
         worker
             .storage
-            .load_table_namespace()
+            .namespace_binding_page(&control, None, 1)
             .await
             .unwrap()
-            .bindings()
-            .next()
-            .is_none()
+            .bindings
+            .is_empty()
     );
     // OLAP-2: a database still fenced by an older run (say run 9, whose root PUT may
     // be delayed in flight) must not let that run's receipt say `abandoned`.
@@ -561,12 +566,19 @@ async fn assert_partition_outage(
     let namespace = data.load_table_namespace().await.unwrap();
     let before = data.load_table_head(table_id).await.unwrap();
     let index = &before.snapshot().index;
-    assert_eq!(index.shard_count, 1);
+    assert_eq!(
+        data.range_index_totals(table_id, index)
+            .await
+            .unwrap()
+            .shard_count
+            .as_u64(),
+        Some(1)
+    );
     let file = data
         .open_range_index(table_id, index, index.key_type)
         .await
         .unwrap()
-        .shard_at(0)
+        .first_shard()
         .await
         .unwrap()
         .unwrap()

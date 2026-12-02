@@ -1459,7 +1459,7 @@ async fn api_process(
     let owner = api.clone();
     let mut maintenance_stop = stop.subscribe();
     let maintenance = task::spawn(async move {
-        let mut after = None;
+        let mut cursor = super::olap::MaintenanceCursor::default();
         let mut last_fence = None;
         loop {
             tokio::select! {
@@ -1473,7 +1473,7 @@ async fn api_process(
                 continue;
             };
             if last_fence != Some(ns.fence()) {
-                after = None;
+                cursor = super::olap::MaintenanceCursor::default();
                 last_fence = Some(ns.fence());
             }
             match time::timeout(
@@ -1482,14 +1482,16 @@ async fn api_process(
                     &owner.storage,
                     Some(owner.attached.root().cluster_id),
                     ns.fence(),
-                    after,
+                    &mut cursor,
                     cleanup_run == Some(ns.fence().run_id),
                 ),
             )
             .await
             {
-                Ok(Ok(next)) => after = next,
-                Ok(Err(StorageError::Conflict)) => after = None,
+                Ok(Ok(())) => {}
+                Ok(Err(StorageError::Conflict)) => {
+                    cursor = super::olap::MaintenanceCursor::default()
+                }
                 Ok(Err(error)) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
                 Err(_) => eprintln!("nabedra-db: OLAP maintenance page timed out"),
             }

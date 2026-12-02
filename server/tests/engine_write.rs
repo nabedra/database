@@ -200,8 +200,13 @@ async fn sharded_capacity_exceeds_the_old_table_limits() {
         row_count as u64
     );
     let head = table_head(&engine, &table).await;
-    assert_eq!(head.snapshot().index.row_count, row_count as u64);
-    assert_eq!(head.snapshot().index.payload_bytes, payload_bytes);
+    let totals = engine
+        .storage()
+        .range_index_totals(table.id, &head.snapshot().index)
+        .await
+        .unwrap();
+    assert_eq!(totals.row_count.as_u64(), Some(row_count as u64));
+    assert_eq!(totals.payload_bytes.as_u64(), Some(payload_bytes));
     let mut query = QueryPayload {
         table_id: table.id,
         query: Query {
@@ -213,7 +218,10 @@ async fn sharded_capacity_exceeds_the_old_table_limits() {
             limit: None,
         },
     };
-    assert_eq!(engine.count(query.clone()).await.unwrap(), row_count as u64);
+    assert_eq!(
+        engine.count(query.clone()).await.unwrap().as_u64(),
+        Some(row_count as u64)
+    );
 
     let last = row_count as i64 - 1;
     query.query.limit = Some(2);
@@ -326,8 +334,13 @@ async fn workflow_persists_rows_and_exact_results() {
     );
     assert_eq!(after_delete[2].range.lower, before_delete[2].range.lower);
     let head = table_head(&engine, &table).await;
-    assert_eq!(head.snapshot().index.row_count, 3);
-    assert_eq!(head.snapshot().index.shard_count, 3);
+    let totals = engine
+        .storage()
+        .range_index_totals(table.id, &head.snapshot().index)
+        .await
+        .unwrap();
+    assert_eq!(totals.row_count.as_u64(), Some(3));
+    assert_eq!(totals.shard_count.as_u64(), Some(3));
     for id in [1, 2, 4] {
         assert_eq!(
             engine
@@ -1025,8 +1038,15 @@ async fn retained_neighbor_metadata_can_exceed_the_old_table_limits() {
         [format!("write/{}", shards[0].file.object)]
     );
     let after = table_head(&engine, &table).await;
-    assert_eq!(after.snapshot().index.row_count, index.row_count + 1);
-    assert!(after.snapshot().index.payload_bytes > index.payload_bytes);
+    let old_totals = store.range_index_totals(table.id, &index).await.unwrap();
+    let new_totals = store
+        .range_index_totals(table.id, &after.snapshot().index)
+        .await
+        .unwrap();
+    let mut expected = old_totals.row_count;
+    expected += 1;
+    assert_eq!(new_totals.row_count, expected);
+    assert!(new_totals.payload_bytes > old_totals.payload_bytes);
     let after_shards = sharded::shards(store, &table).await;
     assert_eq!(
         &after_shards[after_shards.len() - neighbors as usize..],
@@ -1100,7 +1120,10 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
             limit: None,
         },
     };
-    assert_eq!(engine.count(query.clone()).await.unwrap(), 40_000);
+    assert_eq!(
+        engine.count(query.clone()).await.unwrap().as_u64(),
+        Some(40_000)
+    );
     query.query.limit = Some(2);
     assert_eq!(
         engine.collect(query.clone()).await.unwrap(),
@@ -1152,6 +1175,6 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
         Scalar::Int64(7)
     );
     query.query.limit = None;
-    assert_eq!(engine.count(query).await.unwrap(), 39_999);
+    assert_eq!(engine.count(query).await.unwrap().as_u64(), Some(39_999));
     workers.shutdown().await.unwrap();
 }

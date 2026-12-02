@@ -260,6 +260,28 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(store.request('GET', '/v1/objects/' + neighbor)[0], 200)
         self.assertEqual(post('delete_version', key=head, version_id=old_tag.strip('"'))[0], 400)
         self.assertEqual(post('list_versions', prefix=heads, cursor=None, limit=1)[0], 400)
+        entity = '9a9859aa-6ffa-4779-9db4-fa9f28fcede1'
+        pins = 'test/table-control/namespace-pins/'
+        cursors = 'test/table-control/namespace-cursors/'
+        pages = 'test/table-control/namespace-pages/'
+        pin = pins + entity + '.json'
+        cursor = cursors + entity + '.json'
+        page = pages + entity + '/Abc_01/' + 'a' * 64 + '.bin'
+        for scoped_prefix, entry in [(pins, pin), (cursors, cursor), (pages, page)]:
+            etag = put(entry)
+            self.assertEqual(list_page('list_versions', prefix=scoped_prefix,
+                                       cursor=None, limit=1)['versions'],
+                             [{'key': entry, 'version_id': etag.strip('"')}])
+            if scoped_prefix == pins:
+                self.assertEqual(list_page('list_keys', prefix=pins, after=None, limit=1),
+                                 {'keys': [pin], 'more': False})
+            else:
+                self.assertEqual(post('list_keys', prefix=scoped_prefix, after=None, limit=1)[0], 400)
+            self.assertEqual(post('delete_version', key=entry, version_id=etag.strip('"'))[0], 204)
+            self.assertEqual(store.request('GET', '/v1/objects/' + entry)[0], 404)
+        self.assertEqual(post('delete_version', key=pins+'not-a-uuid.json', version_id='g1')[0], 400)
+        self.assertEqual(post('delete_version', key=pages+entity+'/a/no-hash.bin',
+                              version_id='g1')[0], 400)
         self.assertEqual(post('list_versions', cursor={'key': neighbor, 'version_id': None}, **params)[0], 400)
         self.assertEqual(post('list_keys', prefix='test2/' + prefix[5:], after=None, limit=1)[0], 400)
         self.assertEqual(store.request('GET', '/v1/objects/test2/item')[0], 403)

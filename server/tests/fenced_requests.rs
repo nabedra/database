@@ -279,7 +279,7 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&old.body).unwrap()["data"],
-        2
+        "2"
     );
     e.release_operation_pin(Some(&pin)).await.unwrap();
     let wrong = e
@@ -317,9 +317,22 @@ async fn t03_concurrent_local_creates_recompute_cas_loser() {
     );
     assert_eq!((a.0, b.0), (200, 200));
     let namespace = e.storage().load_table_namespace().await.unwrap();
-    assert_eq!(namespace.bindings().count(), 2);
+    assert_eq!(
+        e.storage()
+            .namespace_binding_page(&namespace, None, 100)
+            .await
+            .unwrap()
+            .bindings
+            .len(),
+        2
+    );
     for name in ["alpha", "beta"] {
-        let id = namespace.resolve(name).unwrap();
+        let id = e
+            .storage()
+            .namespace_resolve(&namespace, name)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(e.storage().load_table_head(id).await.unwrap().revision(), 1);
     }
     threads.shutdown().await.unwrap();
@@ -462,82 +475,70 @@ async fn olap_1_older_catalog_formats_are_refused() {
     }
 }
 
-// A CREATE beyond the namespace byte budget must preserve existing heads,
-// return a definite 413 and keep that outcome replayable for its request ID.
 #[tokio::test]
-async fn olap_3_overfull_namespace_create_is_a_replayable_413() {
-    use nabedra_database_server::protocol::MAX_CATALOG_BYTES;
-
+async fn membership_page_keeps_the_captured_generation_across_drop_and_recreate() {
     let (e, threads) = engine().await;
-    assert_eq!(run(&e, 1, "table.create", create_items()).await.0, 200);
-    let s = e.storage();
-    let items = e.describe("items".into()).await.unwrap();
-    let head = s.load_table_head(items.id).await.unwrap();
-    let key = ObjectKey::table_namespace();
-    let stored = s.read(&key, MAX_CATALOG_BYTES).await.unwrap();
-    let mut root: Value = serde_json::from_slice(&stored.bytes).unwrap();
-    let target = MAX_CATALOG_BYTES - 128;
-    let base_size = serde_json::to_vec(&root).unwrap().len();
-    let filler = |n: usize| {
-        json!([id(0x10_0000 + n as u128), id(0x20_0000 + n as u128), true])
-    };
-    // Compute the exact bytes for each entry, then pad names to the target.
-    root["names"]["f00000"] = filler(0);
-    let entry_size = serde_json::to_vec(&root).unwrap().len() - base_size;
-    let count = (target - base_size) / entry_size;
-    let mut pad = target - base_size - count * entry_size;
-    let names = root["names"].as_object_mut().unwrap();
-    names.remove("f00000");
-    for n in 0..count {
-        let extra = pad.min(58);
-        names.insert(format!("f{n:05}{}", "x".repeat(extra)), filler(n));
-        pad -= extra;
+    let table = |name| json!({"name":name,"schema":{"id":"int64"},"key":"id","format":"parquet"});
+    let (_, a) = run(&e, 1, "table.create", table("alpha")).await;
+    let (_, original) = run(&e, 2, "table.create", table("beta")).await;
+    let (status, page) = run(&e, 3, "table.list_page", json!({"limit":1})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        page["data"]["entries"],
+        json!([{"name":"alpha","table_id":a["data"]["id"]}])
+    );
+    let cursor = page["data"]["next"].as_str().expect("next page");
+    assert_eq!(
+        run(
+            &e,
+            4,
+            "table.drop",
+            json!({"table_id":original["data"]["id"]})
+        )
+        .await
+        .0,
+        200,
+    );
+    let (status, replacement) = run(&e, 5, "table.create", table("beta")).await;
+    assert_eq!(status, 200);
+    assert_ne!(replacement["data"]["id"], original["data"]["id"]);
+
+    for request in [6, 7] {
+        let (status, page) = run(
+            &e,
+            request,
+            "table.list_page",
+            json!({"cursor":cursor,"limit":1}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            page["data"],
+            json!({
+                "entries":[{"name":"beta","table_id":original["data"]["id"]}],"next":null,
+            })
+        );
     }
-    let bytes = serde_json::to_vec(&root).unwrap();
-    assert_eq!(bytes.len(), target);
-    s.put(&key, bytes, WriteCondition::Match(&stored.etag))
-        .await
-        .unwrap();
-    let before = s.load_table_namespace().await.unwrap();
-    let other = "n".repeat(64);
-    let request = body(
-        2,
-        "table.create",
-        json!({"name":other,"schema":{"id":"int64"},"key":"id","format":"parquet"}),
-    );
-    let first = e.execute_table_request(&request, fence(1, 1), None).await;
-    let status = |response: &Result<
-        nabedra_database_server::api::response::EncodedResponse,
-        nabedra_database_server::protocol::ProtocolError,
-    >| {
-        match response {
-            Ok(response) => response.status,
-            Err(error) => error.status_code(),
-        }
-    };
-    assert_eq!(status(&first), 413);
-    let binding = s.load_table_request(id(2)).await.unwrap();
-    let retry = e.execute_table_request(&request, fence(1, 1), None).await;
-    assert_eq!(status(&retry), 413);
-    assert_eq!(s.load_table_request(id(2)).await.unwrap(), binding);
-    let after = s.load_table_namespace().await.unwrap();
     assert_eq!(
-        after.bindings().collect::<Vec<_>>(),
-        before.bindings().collect::<Vec<_>>()
-    );
-    assert_eq!(s.load_table_head(items.id).await.unwrap(), head);
-    assert_eq!(
-        s.load_table_head(binding.table_id()).await.err(),
-        Some(StorageError::NotFound)
-    );
-    let decision = e
-        .table_decision(id(2), Some(&request))
+        run(
+            &e,
+            8,
+            "table.describe_id",
+            json!({"table_id":original["data"]["id"]})
+        )
         .await
-        .unwrap()
-        .expect("a definite 413 must be recoverable from the namespace decision index");
-    let retry = retry.unwrap();
-    assert_eq!(decision.response_status, retry.status);
-    assert_eq!(decision.response_body.as_bytes(), retry.body);
+        .0,
+        404,
+    );
+    let (status, exact) = run(
+        &e,
+        9,
+        "table.describe_id",
+        json!({"table_id":replacement["data"]["id"]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(exact["data"], replacement["data"]);
     threads.shutdown().await.unwrap();
 }
 

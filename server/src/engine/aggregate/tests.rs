@@ -65,16 +65,22 @@ fn empty_global_and_grouped_queries() {
     let result = reduce_collect(&table, &query, [part], BUDGET).unwrap();
     assert_eq!(
         serde_json::to_string(&result).unwrap(),
-        r#"[{"n":0,"i_total":null,"f_total":null,"avg":null,"first":null,"last":null}]"#
+        r#"[{"n":"0","i_total":null,"f_total":null,"avg":null,"first":null,"last":null}]"#
     );
-    assert_eq!(reduce_count(&table, &query, [], BUDGET).unwrap(), 1);
+    assert_eq!(
+        reduce_count(&table, &query, [], BUDGET).unwrap().as_u64(),
+        Some(1)
+    );
     query.limit = Some(0);
     assert!(
         reduce_collect(&table, &query, [], BUDGET)
             .unwrap()
             .is_empty()
     );
-    assert_eq!(reduce_count(&table, &query, [], BUDGET).unwrap(), 0);
+    assert_eq!(
+        reduce_count(&table, &query, [], BUDGET).unwrap().as_u64(),
+        Some(0)
+    );
     query.limit = None;
     query.group_by = Some(vec!["b".into()]);
     assert!(
@@ -82,7 +88,10 @@ fn empty_global_and_grouped_queries() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(reduce_count(&table, &query, [], BUDGET).unwrap(), 0);
+    assert_eq!(
+        reduce_count(&table, &query, [], BUDGET).unwrap().as_u64(),
+        Some(0)
+    );
 }
 
 #[test]
@@ -119,9 +128,9 @@ fn float_and_bool_keys_use_signed_zero_and_tie_breaks() {
     assert_eq!(
         serde_json::to_string(&result).unwrap(),
         concat!(
-            r#"[{"f":0.0,"b":false,"n":2,"first":"a","last":"z"},"#,
-            r#"{"f":0.0,"b":true,"n":2,"first":"é","last":"Ω\n"},"#,
-            r#"{"f":1.1,"b":true,"n":2,"first":"c","last":"d"}]"#,
+            r#"[{"f":0.0,"b":false,"n":"2","first":"a","last":"z"},"#,
+            r#"{"f":0.0,"b":true,"n":"2","first":"é","last":"Ω\n"},"#,
+            r#"{"f":1.1,"b":true,"n":"2","first":"c","last":"d"}]"#,
         )
     );
 }
@@ -243,7 +252,12 @@ fn aggregate_body_group_and_memory_limits() {
         3
     );
     let part = fold(&table, &query, data(), BUDGET).unwrap();
-    assert_eq!(reduce_count(&table, &query, [part], BUDGET).unwrap(), 3);
+    assert_eq!(
+        reduce_count(&table, &query, [part], BUDGET)
+            .unwrap()
+            .as_u64(),
+        Some(3)
+    );
     query.group_by = Some(vec!["s".into()]);
     let escaped = "\0".repeat(crate::protocol::MAX_BODY_BYTES / 6);
     let part = fold(&table, &query, vec![row(1, 0.0, &escaped, false)], BUDGET).unwrap();
@@ -295,8 +309,36 @@ fn nullable_group_keys_and_partials_survive_worker_transport() {
     assert_eq!(
         serde_json::to_value(result).unwrap(),
         json!([
-            {"b":true, "all_rows":2, "present":1, "total":5.0, "mean":5.0, "least":"yes", "greatest":"yes"},
-            {"b":null, "all_rows":2, "present":0, "total":null, "mean":null, "least":null, "greatest":null},
+            {"b":true, "all_rows":"2", "present":"1", "total":5.0, "mean":5.0, "least":"yes", "greatest":"yes"},
+            {"b":null, "all_rows":"2", "present":"0", "total":null, "mean":null, "least":null, "greatest":null},
         ])
+    );
+}
+
+#[test]
+fn count_partials_widen_and_sort_numerically() {
+    let table = table();
+    let query = query(
+        &table,
+        json!(["i"]),
+        json!([{"name":"n", "fn":"count", "column":null}]),
+        json!({"column":"n", "desc":true}),
+    );
+    let part = |key: i64, rows: u64| {
+        let wire = format!(
+            r#"[ [{{"int64":{key}}}], {{"rows":{rows},"partials":[{{"count":"{rows}"}}]}} ]"#
+        );
+        Groups::decode(wire.as_bytes(), &table, &query, rows, 1, BUDGET).unwrap()
+    };
+    let boundary = u64::MAX;
+    let parts = [part(3, boundary), part(2, 10), part(1, 9), part(3, 1)];
+    let result = reduce_collect(&table, &query, parts, BUDGET).unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!([
+            {"i":3,"n":"18446744073709551616"},
+            {"i":2,"n":"10"},
+            {"i":1,"n":"9"},
+        ]),
     );
 }

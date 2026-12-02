@@ -272,7 +272,7 @@ async fn u01_startup_initializes_the_same_local_run_before_readiness() {
 #[tokio::test]
 async fn r04_startup_rejects_missing_migration_and_cold_confirmation_before_ingress() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for format in [2, 6, 7] {
+        for format in [2, 6, 8] {
             let storage =
                 Storage::new(Fake::default(), Namespace::new("eager-rejection/").unwrap());
             let fence = nabedra_database_server::storage::CatalogFence {
@@ -289,7 +289,7 @@ async fn r04_startup_rejects_missing_migration_and_cold_confirmation_before_ingr
                         .await
                         .unwrap();
                 }
-                7 => {
+                8 => {
                     storage
                         .initialize_table_namespace(fence, None)
                         .await
@@ -325,10 +325,10 @@ async fn r04_startup_rejects_missing_migration_and_cold_confirmation_before_ingr
             )
             .await
             .unwrap_err();
-            assert!(error.to_string().contains(if format == 7 {
+            assert!(error.to_string().contains(if format == 8 {
                 "cold-start"
             } else {
-                "format-7"
+                "paged OLAP namespace"
             }));
             assert!(TcpStream::connect(address).await.is_err());
             assert_eq!(

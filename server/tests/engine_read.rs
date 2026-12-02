@@ -225,8 +225,11 @@ async fn mixed_get_composed_query_count_and_metadata_explain() {
         engine.collect(payload.clone()).await.unwrap(),
         vec![[("text".into(), Scalar::Utf8("one".into()))].into()]
     );
-    assert_eq!(engine.count(payload.clone()).await.unwrap(), 1);
-    assert_eq!(engine.count(all(&table)).await.unwrap(), 3);
+    assert_eq!(
+        engine.count(payload.clone()).await.unwrap().as_u64(),
+        Some(1)
+    );
+    assert_eq!(engine.count(all(&table)).await.unwrap().as_u64(), Some(3));
     take_keys(&engine);
     assert_eq!(
         engine.explain(payload.clone()).await.unwrap(),
@@ -250,7 +253,7 @@ async fn mixed_get_composed_query_count_and_metadata_explain() {
     take_keys(&engine);
     assert_eq!(engine.get(key(&table, 1)).await.unwrap(), None);
     assert!(engine.collect(all(&table)).await.unwrap().is_empty());
-    assert_eq!(engine.count(all(&table)).await.unwrap(), 0);
+    assert_eq!(engine.count(all(&table)).await.unwrap().as_u64(), Some(0));
     assert!(take_parquet_reads(&engine).is_empty());
     workers.shutdown().await.unwrap();
 }
@@ -331,7 +334,7 @@ async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
     store.backend().fake.state.lock().unwrap().objects = good_objects;
     delete_rows(&engine, &table, &[1, 2, 3]).await;
     insert_many(&engine, &table, vec![row(8, "new", 8.0, false)]).await;
-    assert_eq!(engine.count(all(&table)).await.unwrap(), 1);
+    assert_eq!(engine.count(all(&table)).await.unwrap().as_u64(), Some(1));
     assert_eq!(engine.get(key(&table, 1)).await.unwrap(), None);
     let bad_key = KeyPayload {
         table_id: table.id,
@@ -685,7 +688,7 @@ async fn grouped_aggregates_match_a_reference_across_partitions() {
         .map(|((text, flag), values)| {
             let net = values.iter().map(|(_, number)| number).sum::<f64>();
             json!({
-                "text": text, "flag": flag, "matched": values.len(), "net": net,
+                "text": text, "flag": flag, "matched": values.len().to_string(), "net": net,
                 "id_sum": values.iter().map(|(id, _)| id).sum::<i64>(),
                 "average": net / values.len() as f64,
                 "first": values.iter().map(|(id, _)| id).min().unwrap(),
@@ -700,8 +703,8 @@ async fn grouped_aggregates_match_a_reference_across_partitions() {
         .unwrap();
     assert_eq!(serde_json::to_value(result).unwrap(), json!(expected));
     assert_eq!(
-        engine.count(payload.clone()).await.unwrap(),
-        expected.len() as u64
+        engine.count(payload.clone()).await.unwrap().as_u64(),
+        Some(expected.len() as u64)
     );
     payload.query.limit = Some(3);
     let result = engine
@@ -709,7 +712,10 @@ async fn grouped_aggregates_match_a_reference_across_partitions() {
         .await
         .unwrap();
     assert_eq!(serde_json::to_value(result).unwrap(), json!(expected[..3]));
-    assert_eq!(engine.count(payload.clone()).await.unwrap(), 3);
+    assert_eq!(
+        engine.count(payload.clone()).await.unwrap().as_u64(),
+        Some(3)
+    );
     take_keys(&engine);
     let explain = engine.explain(payload).await.unwrap();
     assert!(explain.contains("aggregate group by text, flag: matched=count(), net=sum(number)"));
@@ -790,7 +796,10 @@ async fn dr10_top_n_across_shards_above_the_old_table_row_limit() {
     }
     install_index(&engine, &table, &shards).await;
     drop(rows);
-    assert_eq!(engine.count(all(&table)).await.unwrap(), row_count as u64);
+    assert_eq!(
+        engine.count(all(&table)).await.unwrap().as_u64(),
+        Some(row_count as u64)
+    );
     assert_eq!(
         engine.collect(all(&table)).await.unwrap_err().code,
         ErrorCode::LimitExceeded
@@ -799,7 +808,10 @@ async fn dr10_top_n_across_shards_above_the_old_table_row_limit() {
     let mut payload = all(&table);
     payload.query.select = Some(vec!["id".into()]);
     payload.query.limit = Some(100);
-    assert_eq!(engine.count(payload.clone()).await.unwrap(), 100);
+    assert_eq!(
+        engine.count(payload.clone()).await.unwrap().as_u64(),
+        Some(100)
+    );
     let result = engine
         .collect(payload.clone())
         .await
