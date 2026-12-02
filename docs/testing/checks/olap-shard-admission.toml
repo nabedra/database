@@ -1,0 +1,11 @@
+id = "olap-shard-admission"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G07", "SCHED-G01"]
+scenarios = ["C02", "M02"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/shard-schema/admission", "ShardAdmission", "--module", "olap"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"
