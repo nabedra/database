@@ -28,7 +28,6 @@ class BudgetTests(unittest.TestCase):
         self.write('2026-11', 'b.json', {'metrics': {'s3_requests': 5000}})
         self.write('2026-11', 'c.json', {'check': 'no-s3'})
         self.write('2026-10', 'd.json', {'s3_requests': 10 ** 9})
-        self.assertEqual(budget.month_total(self.root, '2026-11'), (25000, 3))
         code, text = self.run_budget('2026-11')
         self.assertEqual(code, 0)
         self.assertIn('25000 in 3 records, $0.1250 of $5.00', text)
@@ -46,7 +45,9 @@ class BudgetTests(unittest.TestCase):
         self.write('2026-11', 'a.json', {'s3_requests': -1})
         self.assertEqual(self.run_budget('2026-11')[0], 2)
         self.assertEqual(self.run_budget('2026-13')[0], 2)
-        self.assertEqual(budget.requests_in({'s3_requests': True}), 0)
+        (self.root / '2026' / '11' / 'a.json').unlink()
+        self.write('2026-11', 'b.json', {'s3_requests': True})
+        self.assertIn('0 in 1 records', self.run_budget('2026-11')[1])
 
     def test_missing_month_is_zero(self):
         self.assertEqual(self.run_budget('2030-01')[0], 0)

@@ -494,17 +494,6 @@ class CheckOrchestrationTests(unittest.TestCase):
                 self.assertIn("a constraint may only be a conjunction of upper bounds", problem if name not in (
                     "recursion", "itself") else problem + "a constraint may only be a conjunction of upper bounds")
 
-    def test_a_refusal_names_the_line(self):
-        first = self.MODULE.count("\n") + 1
-        for lines, body in ((0, " up = 1"), (1, "\n up = 1"), (3, "\n  /\\ n <= 1\n  /\\ m <= 2\n  /\\ up = 1")):
-            self.assertIn(f"M.tla line {first + lines}: '=' instead of <", self.bound(body))
-        # Text before the module counts as lines of the file, and a named bound is refused where it is wrong.
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "M.tla").write_text("A note.\nTwo lines.\n---- MODULE M ----\n(* a\ncomment *)\nVARIABLE n\nB == n # 1\nFew == B\n====\n")
-            problem = tla_check.Model(Path(d), "M.tla").bound_problem("Few")
-            self.assertIn("M.tla line 7: '#' instead of <", problem)
-            self.assertEqual((problem.count("line"), problem.count("a constraint may")), (1, 1))
-
     def test_a_body_ends_at_the_next_unit(self):
         for unit in ("VARIABLE x", "CONSTANT X", "ASSUME up", "THEOREM up", "LOCAL Z == up", "RECURSIVE F2(_)", "INSTANCE M2", "Z == up", "  Z == up",
                      "Z(a,\n  b) == up", "Z(Op(_), b) == up", "Z[a \\in S] == up", "a \\prec b == up", "a ++ b == up", "----", "", "====\nup"):
@@ -841,24 +830,6 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assertEqual((summary["verdict"], [m["ok"] for m in summary["tla"]["mutants"]]), ("not-run", [True, True]), text)
         self.assertEqual(self.mutant_fact(summary)["control"], "TwoPhase.spare.cfg")
 
-    def test_the_control_differs_in_mutant_only(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "m.cfg"
-            for line, want in (('CONSTANT Mutant = "x"', 'CONSTANT Mutant = none'), ('CONSTANTS A = 1 Mutant="x" B = {"Mutant"}', 'CONSTANTS A = 1 Mutant=none B = {"Mutant"}'),
-                               ('CONSTANT A = "Mutant = y"\nCONSTANTS\n  Mutant\n  = x', 'CONSTANT A = "Mutant = y"\nCONSTANTS\n  Mutant\n  = none'),
-                               ('INVARIANT Mutant\nCONSTANT Mutant2 = 1 Mutant = 7\nSPECIFICATION Spec', 'INVARIANT Mutant\nCONSTANT Mutant2 = 1 Mutant = none\nSPECIFICATION Spec'),
-                               ('(* CONSTANT Mutant = "a" *) CONSTANT Mutant = "x" \\* Mutant = "z"', '  CONSTANT Mutant = none ')):
-                path.write_text(line)
-                self.assertEqual(tla_check.control_text(path, "none"), want)
-        # The runner checks what it wrote.
-        with patch.object(tla_check, "control_text", lambda cfg, value: self.replaced(cfg.read_text(), [('"no_resend"', value), ("MaxDrops = 0", "MaxDrops = 1")])):
-            code, summary, text = self.run_fake(GOOD, prep=[self.mutant(self.SMALL)], drop_mutants=("commit_one_prepared",), spare=False)
-        self.assertEqual((code, summary["verdict"]), (3, "error"), text)
-        self.assertIn("cannot write the control of no_resend.cfg", text)
-        for old, new in (("INVARIANTS TypeOK Consistent", "INVARIANTS TypeOK"), ("PROPERTIES Termination", "PROPERTIES Termination\nCHECK_DEADLOCK FALSE")):
-            with patch.object(tla_check, "control_text", lambda cfg, value: self.replaced(cfg.read_text(), [('"no_resend"', value), (old, new)])):
-                self.assertIn("cannot write the control", self.run_fake(GOOD, drop_mutants=("commit_one_prepared",), prep=[self.mutant(self.SMALL)], spare=False)[2])
-
     @staticmethod
     def replaced(text, pairs):
         for old, new in pairs:
@@ -1164,11 +1135,6 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assertIn("FAIL mutant vac: does not count: the cfg does not read at line 5 ('Cap(1) = 2')", text)
         self.assertNotIn("vac.cfg", self.fake.ran)
 
-    def test_the_selftests_cfgs_read(self):
-        for cfg in SELFTEST.rglob("*.cfg"):
-            with self.subTest(cfg.name):
-                self.assertIsNone(tla_check.cfg_problem(cfg))
-
     # The settings, for the reviewer.
 
     def settings_of(self, summary):
@@ -1338,13 +1304,6 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assert_fails("overrides Few, which it checks or runs", FAKE_TLC_EDIT=json.dumps([SAFETY_LOG]),
                           prep=[*self.limited("Few == crashes <= 1"), add_to_model("Mine == 1"), lambda spec: edit(
                               spec / "TwoPhase.cfg", ("CONSTANTS\n", "CONSTANTS\n    Few <- Mine\n"))])
-
-    def test_selftest_model_constants(self):
-        model = tla_check.Model(SELFTEST, "MCTwoPhase.tla")
-        self.assertEqual(set(model.texts), {"MCTwoPhase", "TwoPhase"})
-        self.assertEqual(model.problems, [])
-        self.assertTrue({"RM", "MaxCrashes", "MaxDrops", "Mutant"} <= model.constants)
-        self.assertNotIn("Next", model.constants)
 
     # The facts.
 

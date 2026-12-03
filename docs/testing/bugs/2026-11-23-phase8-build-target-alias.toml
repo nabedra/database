@@ -6,7 +6,8 @@ guarantees = []
 scenarios = []
 found_by = "review"
 found_date = "2026-11-23"
-lowest_regression = "scripts/testing/test_build_times.py::MainTests::test_revisions_use_distinct_cargo_target_directories"
+# Historical regression removed with the isolated tests. The build-times check exercises the full measurement.
+lowest_regression = "historical: scripts/testing/test_build_times.py::MainTests::test_revisions_use_distinct_cargo_target_directories"
 seed = "unknown"
 why_not_caught = "The measurement tests mocked the runner and did not check target directory isolation."
 invariant_added = "Warm and measure each revision with its own Cargo target directory."

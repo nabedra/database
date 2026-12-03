@@ -148,8 +148,30 @@ test("A02 EC2 stop needs closed Control evidence and detach waits for exact-host
   const { provider, calls } = fixture({ lifecycleAuthority: new CloudLifecycleControl(endpoint.options), localHost })
   await provider.ensureWorker({ claimId, workerId, incarnation, zone, subnetId, userData: "sealed", enrollment: worker })
   assert.equal(calls.find(([operation]) => operation === "runInstances")[1].UserData, Buffer.from("sealed").toString("base64"))
-  await provider.ensurePool({ claimId, poolId, workerId, zone, bytes: gib, kmsKeyId })
+  const slot = new Ec2PoolSlot(poolId, device, "/pool", filesystemUuid, kmsKeyId)
+  const adapter = new Ec2GrowthAdapter({ provider, adapterId, instances: { [workerId]: instanceId },
+    poolSlots: { [workerId]: slot } })
+  const provision = (action, selectedPool = poolId) => adapter.provision({ claim_id: claimId, action },
+    { worker, poolId: selectedPool, poolGeneration: 1, resourceId: volumeId }, { deadline: stamp() })
+  const addPool = { kind: "add_pool", zone, bytes: gib + 1 }
+  assert.deepEqual(await provision(addPool), { resource_id: volumeId, state: "available" })
+  assert.deepEqual(await provision(addPool), { resource_id: volumeId, state: "available" })
+  const creates = calls.filter(([name]) => name === "createVolume").map(([, args]) => args)
+  assert.equal(creates.length, 2)
+  assert.deepEqual(creates[0], creates[1])
+  assert.equal(creates[0].ClientToken, claimId)
+  assert.equal(creates[0].Size, 2)
+  assert.equal(creates[0].Encrypted, true)
   await provider.attachPool({ claimId, poolId, worker, volumeId, instanceId, device })
+
+  const expand = { kind: "expand", target_bytes: 3 * gib }
+  await assert.rejects(provision(expand, adapterId), /ownership/)
+  assert.equal(calls.filter(([name]) => name === "modifyVolume").length, 0)
+  const pending = { resource_id: volumeId, state: "awaiting_filesystem", requested_gib: 3 }
+  assert.deepEqual(await provision(expand), pending)
+  assert.deepEqual(await provision(expand), pending)
+  await assert.rejects(provision({ ...expand, target_bytes: 4 * gib }), /unfinished growth/)
+  assert.equal(calls.filter(([name]) => name === "modifyVolume").length, 1)
 
   await assert.rejects(provider.stopWorker({ claimId: drainId, instanceId }), /exact closed/)
   assert.equal(calls.filter(([name]) => name === "stopInstances").length, 0)

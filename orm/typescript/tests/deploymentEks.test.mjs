@@ -128,7 +128,15 @@ test("A02 EKS stops only with a closed permit and orphans the exact Pod before d
     return permit
   }), adminToken: "fixture-admin" })
   const provider = new KubeFixture(clusterId, { lifecycleAuthority: control })
+  provider.retention = "Delete"
+  await assert.rejects(storage(provider, claimId, worker, poolId), ProviderError)
+  assert.equal(provider.writes.length, 0)
+  provider.retention = "Retain"
   const [pool, pvc, pv] = await storage(provider, claimId, worker, poolId)
+  assert.deepEqual(pvc.spec.accessModes, ["ReadWriteOncePod"])
+  assert.match(pvc.metadata.labels["nabedra.io/content"], /^[a-z2-7]{52}$/)
+  assert.equal((await provider.ensurePool({ claimId, poolId, workerId: worker.worker_id, zone, bytes: gib })).state, "Bound")
+  assert.equal(provider.writes.length, 1)
   const create = { claimId, workerId: worker.worker_id, incarnation: worker.incarnation, zone,
     bootstrapSecret: "bootstrap-workers", cpuMillicores: 1500, memoryBytes: gib, enrollment: worker,
     pools: [{ resource_id: pool.resource_id, mount_path: expected.mount_path, filesystem_uuid: expected.filesystem_uuid }] }
@@ -145,6 +153,28 @@ test("A02 EKS stops only with a closed permit and orphans the exact Pod before d
   provider.resources.set("/pods/" + pod.metadata.name, pod)
   const target = { kind: "eks", namespace, statefulset_uid: stateful.metadata.uid, pod_uid: podUid,
     pvc_uid: pvc.metadata.uid, pv_uid: pv.metadata.uid }
+  const expandWith = (pvcBinding = pool.resource_id) => {
+    const adapter = new EksGrowthAdapter({ provider, adapterId: randomUUID(), maxVolumeGib: 2,
+      workers: { [worker.worker_id]: [launched.resource_id, podUid] }, pvcs: { [volumeId]: pvcBinding } })
+    return adapter.provision({ action: { kind: "expand", target_bytes: 2 * gib } },
+      { worker, poolId, poolGeneration: 1, resourceId: volumeId }, { deadline: now() + timeout })
+  }
+  pv.spec.csi.volumeHandle = "vol-00000002"
+  await assert.rejects(expandWith(), /exact retained same-zone EBS volume/)
+  pv.spec.csi.volumeHandle = volumeId
+  await assert.rejects(expandWith(pool.resource_id.replace(pvc.metadata.uid, randomUUID())), /UID or cluster changed/)
+  pv.spec.nodeAffinity.required.nodeSelectorTerms.push({ matchExpressions: [] })
+  await assert.rejects(expandWith(), /exact retained same-zone EBS volume/)
+  pv.spec.nodeAffinity.required.nodeSelectorTerms.pop()
+  assert.equal(provider.writes.filter(({ method }) => method === "PUT").length, 0)
+  const pending = { resource_id: volumeId, state: "awaiting_filesystem" }
+  assert.deepEqual(await expandWith(), pending)
+  assert.deepEqual(await expandWith(), pending)
+  const [expansion] = provider.writes.filter(({ method }) => method === "PUT")
+  assert.equal(provider.writes.filter(({ method }) => method === "PUT").length, 1)
+  assert.equal(expansion.value.metadata.resourceVersion, "7")
+  assert.equal(expansion.value.spec.resources.requests.storage, String(2 * gib))
+
   permit = { native_zone: zone, record: { id: drain, growth_claim: claimId, intent: { worker, native_target: target, run_id: run },
     phase: { closed: { ready: { view: { run_id: run }, ready_count: 3 },
       mount: { expected, mount_id: 7, root_inode: 8, device_major: 1, device_minor: 2 } } } } }

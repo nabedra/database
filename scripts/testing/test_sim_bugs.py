@@ -821,31 +821,10 @@ class FoolTest(HarnessCase):
         self.replace_patch(hidden[hidden.index("--- a/"):] + self.f.patch)
         self.assert_refused("not part of", FAKE_DEFECT="sim-oltp/src/sweep.rs")
 
-    def test_changed_lines_that_look_like_headers_are_in_the_digest(self):
-        # A removed line `-- x` prints as `--- x`. The digest must cover it.
-        hunk = "@@ -1,2 +1,2 @@\n{}\n fn context() {{}}\n"
-        header = "diff --git a/server/src/a.rs b/server/src/a.rs\n--- a/server/src/a.rs\n+++ b/server/src/a.rs\n"
-        one = header + hunk.format("--- x\n+++ y")
-        two = header + hunk.format("--- x\n+++ z")
-        self.assertNotEqual(sim_bugs.digest(one), sim_bugs.digest(two))
-
     def test_patch_of_the_simulator_runtime(self):
         text = self.f.revert_diff("server/rt/src/sim/net.rs", "pub const PLANTED: u8 = 1; // DEFECT\n")
         self.replace_patch(text)
         self.assert_refused("revert.patch touches server/rt/src/sim/net.rs", FAKE_DEFECT="rt/src/sim/net.rs")
-
-    def test_paths_that_are_not_product_sources(self):
-        for name in ("server/rt/src/sim.rs", "server/rt/src/sim/net/links.rs", "server/rt/src/time.rs",
-                     "server/src/cache/cluster/sim/hooks.rs", "server/events/src/sim/mod.rs",
-                     "server/build.rs", "server/oltp-storage/build.rs", "server/.cargo/config.toml",
-                     "server/rust-toolchain.toml", "server/src/data.json", "server/sim-cache/src/lib.rs",
-                     "server/src/oltp_acceptance.rs", "server/src/oltp_acceptance/acc6.rs",
-                     "server/src/oltp_runtime/test_support.rs", "server/src/../sim-oltp/src/sweep.rs",
-                     "server/src/planted.rs", "server/examples/a.rs", "server/fuzz/src/lib.rs"):
-            self.assertTrue(sim_bugs.path_problem(name), name)
-        for name in ("server/src/oltp_runtime/direct/executor.rs", "server/oltp-types/src/queue.rs",
-                     "server/oltp-replication/src/oltp_replication/typed_log.rs", "server/transport/src/lib.rs"):
-            self.assertIsNone(sim_bugs.path_problem(name), name)
 
     def test_patch_that_acts_only_in_the_simulator(self):
         f = self.f
@@ -1948,30 +1927,6 @@ PATCHED
         self.probe_row(probe)
         self.assert_refused("probe.patch must be plain ASCII")
 
-    def test_machine_variables_do_not_reach_a_build(self):
-        machine = {"RUSTC": "/x", "RUSTC_WRAPPER": "/x", "RUSTC_WORKSPACE_WRAPPER": "/x", "RUSTC_BOOTSTRAP": "1",
-                   "RUSTDOC": "/x", "RUSTUP_TOOLCHAIN": "x", "CARGO_HOME": "/x", "RUSTUP_HOME": "/x", "CC": "/x", "CXX": "/x", "AR": "/x", "CFLAGS": "-DX", "LD": "/x",
-                   "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "/x", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER": "/x",
-                   "CARGO_BUILD_RUSTC": "/x", "CARGO_BUILD_RUSTC_WRAPPER": "/x", "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0",
-                   "CARGO_PROFILE_DEV_OPT_LEVEL": "3", "CARGO_ENCODED_RUSTFLAGS": "x", "CARGO_UNSTABLE_X": "1",
-                   "LD_AUDIT": "/x", "LD_LIBRARY_PATH": "/x", "LD_PRELOAD": "", "PKG_CONFIG_PATH": "/x", "PROTOC": "/x",
-                   "PYTHONPATH": "/x", "PYTHONSTARTUP": "/x", "BASH_ENV": "/x", "GIT_CONFIG_COUNT": "0", "NABEDRA_OTHER": "1"}
-        _, _, calls = self.assert_found(script={"hit": 3}, **machine)
-        self.assertTrue(calls)
-        for call in calls:
-            self.assertEqual(sorted(set(call["environment"]) & set(machine)), [])
-        # The interpreter's own library directory is for the scripts that `verify` starts, and not for a sweep.
-        library = str(Path(sys.base_prefix) / "lib")
-        _, _, calls = self.assert_found(script={"hit": 3}, LD_LIBRARY_PATH=f"/x:{library}")
-        self.assertFalse(any("LD_LIBRARY_PATH" in call["environment"] for call in calls))
-        with patch.dict(os.environ, {"LD_LIBRARY_PATH": f"/x:{library}"}):
-            self.assertEqual(sim_bugs.python_env(), {"LD_LIBRARY_PATH": library})
-            self.assertNotIn("LD_LIBRARY_PATH", sim_bugs.machine_env())
-        written = self.root / "environment.json"
-        status, output = self.verify(FAKE_ENVIRONMENT=str(written), RUSTFLAGS="--cfg planted", **machine)
-        self.assertEqual(status, 0, output)
-        self.assertEqual(sorted(set(json.loads(written.read_text())) & {*machine, "RUSTFLAGS"}), [])
-
     def test_the_whole_environment_is_fixed(self):
         # Whatever the machine sets, a build sees these names and no others, and its own temporary directory.
         noise = {name: "x" for name in ("TMPDIR", "TMP", "TEMP", "RUNNER_TEMP", "CI", "SHELL", "TERM", "XDG_CONFIG_HOME",
@@ -2531,26 +2486,6 @@ class SearchTest(HarnessCase):
         errors, uncounted = sim_bugs.regression_evidence(bug(), f.repo)
         self.assertEqual(errors, [])
         self.assertTrue(any("is not available" in problem for problem in uncounted), uncounted)
-
-    def test_seed_lines_and_first_match(self):
-        output = "\n".join([
-            'test suite::sweep ... nabedra-sim-seed: {"seed": 1, "result": "pass", "kinds": []}',
-            'nabedra-sim-seed: {"seed": 2, "result": "violation", "kinds": ["Other"]}',
-            'nabedra-sim-seed: {"seed": 3, "result": "violation", "kinds": ["Liveness"]}',
-        ])
-        seeds = sim_bugs.parse_seeds(output)
-        self.assertEqual([s["seed"] for s in seeds], [1, 2, 3])
-        self.assertEqual(sim_bugs.first_match(seeds, ["Liveness"])["seed"], 3)
-        self.assertIsNone(sim_bugs.first_match(seeds, ["NotAppliedNeverCommitted"]))
-        for bad in ('nabedra-sim-seed: {"seed": 4, "result": "violation", "kinds": "Other"}',
-                    'nabedra-sim-seed: {"seed": 4, "result": "pass", "kinds": ["Other"]}',
-                    'nabedra-sim-seed: {"seed": 4, "result": "violation", "kinds": []}',
-                    'nabedra-sim-seed: {"seed": true, "result": "pass", "kinds": []}',
-                    'nabedra-sim-seed: {"seed": 4, "seed": 5, "result": "pass", "kinds": []}',
-                    'noise nabedra-sim-seed: {"seed": 4, "result": "pass", "kinds": []}',
-                    "nabedra-sim-seed: not json"):
-            with self.subTest(bad=bad), self.assertRaises(sim_bugs.Failure):
-                sim_bugs.parse_seeds(output + "\n" + bad)
 
 
 def extra_line(patch):

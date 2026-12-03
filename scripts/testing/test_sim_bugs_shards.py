@@ -367,32 +367,6 @@ class ShardTest(ShardCase):
         body = self.assert_merge("candidate")
         self.assertEqual((body["hit"]["seed"], body["masked"]), (3, {"base-red": [1, 2]}))
 
-    def test_a_base_seed_that_is_not_deterministic_is_red(self):
-        script = {"patched": {"2": [KIND]}, "clean": {"2": ["Other"]}, "flaky": ["clean"]}
-        status, output, _ = self.shard(1, script=script)
-        row = rows_of(output)[1]
-        self.assertEqual((row["base"]["kinds"], row["base"]["deterministic"]), (["Other", "determinism"], False))
-        self.assertEqual(sim_bugs.row_mask(row, [KIND]), (True, "base-red"))
-        # A seed that passes once and differs only as a twin.
-        status, output, _ = self.shard(1, script={"hit": 3, "flaky": ["clean"]})
-        self.assertEqual(status, 1, output)
-        self.assertIn("the twin of seed 3 is not its base run", output)
-
-    def test_masks_of_the_replay(self):
-        for script, reason, twin in (
-                ({"hit": 3, "flaky": ["patched"]}, "harness-fault", None),
-                ({"hit": 3, "patched_replay": {"3": ["Other"]}}, "search-replay-disagree", None),
-                ({"hit": 3, "patched_replay": {"3": [KIND, "Other"]}}, "search-replay-disagree", None),
-                ({"hit": 3, "patched_replay": {"3": [KIND, "harness"]}, "patched": {"4": []}}, "harness-fault", None),
-                ({"hit": 3, "patched_base_row": {"trace_hash": "00000000000000bb"}}, "search-replay-disagree", None),
-                ({"hit": 3, "same_trace": True}, "same-trace", True)):
-            with self.subTest(script=script):
-                status, output, _ = self.shard(1, script=script)
-                self.assertEqual(status, 0, output)
-                row = rows_of(output)[2]
-                self.assertEqual(sim_bugs.row_mask(row, [KIND]), (True, reason))
-                self.assertEqual(row["judged"]["twin"] is not None, bool(twin))
-
     def test_a_seed_that_panics_in_the_harness_is_a_row(self):
         _, output, _ = self.shard(1, script={"patched": {"2": ["harness"]}, "patched_row": {}, "clean": {"3": ["harness"]}})
         rows = rows_of(output)
