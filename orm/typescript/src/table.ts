@@ -1,6 +1,7 @@
 import { LimitExceededError, ProtocolError, ValidationError } from "./errors.js"
 import type { AggregatesOf } from "./agg.js"
 import type { Expr } from "./expr.js"
+import { buildJoin, type JoinOptions, type JoinQuery } from "./join.js"
 import { Query } from "./query.js"
 import { encodeJson, type JsonObject, type Transport } from "./transport.js"
 import {
@@ -145,6 +146,17 @@ export class Table<
 
   query(): Query<S, Column<S>, never, null, N> {
     return new Query(this)
+  }
+
+  /** Build a bounded native inner join within this database connection. */
+  innerJoin<R extends Schema, RK extends Column<R>, RN extends string>(
+    right: Table<R, RK, RN>, options: JoinOptions,
+  ): JoinQuery {
+    const transport = tableTransport(this)
+    if (!(right instanceof Table) || tableTransport(right) !== transport) {
+      throw new ValidationError("Both join tables must belong to the same database connection")
+    }
+    return buildJoin(transport, this, right, options)
   }
 
   where(expr: Expr | Filters<S> | null = null, filters: Filters<S> = {}): Query<S, Column<S>, never, null, N> {

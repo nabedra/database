@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from ._http_pool import ConnectionPool
 from .errors import (
-    AuthenticationError, ConflictError, LimitExceededError, NabedraError,
+    AuthenticationError, ConflictError, JoinUnsupportedError, LimitExceededError, NabedraError,
     NotFoundError, OverloadedError, ProtocolError, StorageError, TransportError,
     UnknownOutcomeError, ValidationError,
 )
@@ -310,7 +310,8 @@ class _Transport:
                             request_id=request_id, status_code=status)
 
     def _receipt_exchange(self, method: str, suffix: str, body: bytes | None,
-                          request_id: str, *, mutation: bool, timeout: float | None = None) -> tuple[int, dict]:
+                          request_id: str, *, mutation: bool, timeout: float | None = None,
+                          join: bool = False) -> tuple[int, dict]:
         request = Request(self._url.removesuffix('/v1/operations') + suffix,
                           data=body, method=method, headers={
                               **self._database_headers,
@@ -337,10 +338,15 @@ class _Transport:
             raise failure('Response lost during HTTP I/O', network=True) from None
         except HTTPException:
             raise failure('Malformed HTTP response') from None
-        if len(raw) > _MAX_BODY or content_type != 'application/json':
-            raise failure('Invalid receipt response body')
+        if len(raw) > _MAX_BODY or (not join and content_type != 'application/json'):
+            raise failure('Invalid join response body' if join else 'Invalid receipt response body')
         if length is not None and (not length.isascii() or not length.isdecimal() or int(length) != len(raw)):
             raise failure('Incomplete receipt response body', network=True)
+        if content_type != 'application/json':
+            if join and status == 404:
+                raise JoinUnsupportedError('The endpoint does not support native joins',
+                                           request_id=request_id, status_code=status)
+            raise failure('Invalid join response body')
         try:
             value = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
                                parse_constant=_invalid_constant, parse_float=_finite_float)
@@ -361,8 +367,27 @@ class _Transport:
                 or _ERROR_STATUS.get(error['code'], 500) != status
                 or error['code'] == 'outcome_unknown' and error['outcome'] != 'unknown'):
             raise failure('Invalid receipt error details')
+        if join and error['code'] == 'unsupported_operation' and error['outcome'] == 'not_applied':
+            raise JoinUnsupportedError(error['message'], request_id=request_id, status_code=status)
         raise _server_error(error['code'], error['message'], error['outcome'], read=not mutation,
                             request_id=request_id, status_code=status)
+
+    def join(self, payload: dict, decode: Callable[[object], _T]) -> _T:
+        request_id = str(uuid.uuid4())
+        try:
+            body = json.dumps({**payload, 'version': 1, 'request_id': request_id},
+                              ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            raise ValidationError('Join request must encode as finite UTF-8 JSON') from None
+        if len(body) > 32 * 1024:
+            raise LimitExceededError('Encoded join request exceeds 32 KiB')
+        status, value = self._receipt_exchange('POST', '/v1/joins', body, request_id, mutation=False, join=True)
+        if status != 200 or set(value) != {'request_id', 'data'} or value['request_id'] != request_id:
+            raise ProtocolError('Invalid join success envelope', request_id=request_id, status_code=status)
+        try:
+            return decode(value['data'])
+        except (ValidationError, LimitExceededError, ProtocolError):
+            raise ProtocolError('Invalid join result', request_id=request_id, status_code=status) from None
 
     def submit(self, operation: str, payload: dict, *, request_id: str | None = None) -> RequestReceipt:
         if not isinstance(operation, str) or operation not in _READS | _MUTATIONS:

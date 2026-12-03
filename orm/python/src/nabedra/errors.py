@@ -83,6 +83,13 @@ class StreamUnsupportedError(NabedraError):
     _default_outcome = "not_applied"
 
 
+class JoinUnsupportedError(NabedraError):
+    """The endpoint does not expose the requested native join operation."""
+
+    code = "unsupported_operation"
+    _default_outcome = "not_applied"
+
+
 class StreamExpiredError(NabedraError):
     """A stream or snapshot lease has expired."""
 

@@ -11,6 +11,7 @@ export type { AggregateRow, Key, Row, RowOf, Scalar, Schema } from "./validation
 export {
   NabedraError, ValidationError, AuthenticationError, NotFoundError, ConflictError, LimitExceededError,
   OverloadedError, StorageError, TransportError, ProtocolError, UnknownOutcomeError, StreamUnsupportedError,
+  JoinUnsupportedError,
   StreamExpiredError, StreamAbandonedError,
 } from "./errors.js"
 export { KubernetesProvider, ProviderError, type KubernetesProviderOptions, type ProviderLaunch, type ProviderNode } from "./providers.js"

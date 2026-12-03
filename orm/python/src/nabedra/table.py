@@ -1,7 +1,7 @@
 """Immutable server table handles and single-request row operations."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 from types import MappingProxyType
@@ -12,6 +12,7 @@ from .agg import Aggregate
 from .client import _Transport
 from .errors import LimitExceededError, ProtocolError, ValidationError
 from .expr import Expr
+from .join import JoinAggregate, JoinQuery, QualifiedColumn, _build_join
 from .query import Query
 from .validation import (
     AggregateRow, Key, Row, Scalar, Schema, _decode_row, _validate_nullable_columns,
@@ -149,6 +150,15 @@ class Table:
 
     def query(self) -> Query[Row]:
         return Query(self)
+
+    def inner_join(
+        self, right: Table, *, left_on: str, right_on: str,
+        left_columns: Sequence[str] | None = None, right_columns: Sequence[str] | None = None,
+        group_by: Sequence[QualifiedColumn] | None = None,
+        aggregates: Mapping[str, JoinAggregate] | None = None,
+    ) -> JoinQuery:
+        """Build a bounded native inner join within this database connection."""
+        return _build_join(self, right, left_on, right_on, left_columns, right_columns, group_by, aggregates)
 
     def where(self, expr: Expr | None = None, **filters: Scalar) -> Query[Row]:
         return self.query().where(expr, **filters)
