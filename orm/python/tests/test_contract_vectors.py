@@ -48,8 +48,16 @@ class Peer(BaseHTTPRequestHandler):
 
 
 def run_olap(url, action, inputs):
-    with Database(url, "fixture", mode="olap", database="analytics-v1", timeout=2) as db:
+    with Database(url, "fixture", mode="olap", database="analytics-v1", timeout=2, read_retries=1
+                  if action == "membership" else 0) as db:
+        if action == "membership":
+            return [{"name": entry.name, "table_id": entry.table_id} for entry in db.table_memberships()]
+        if action == "describe_id":
+            table = db.table_by_id(inputs["table_id"])
+            return {"name": table.name, "table_id": table.id}
         table = db.table(inputs["table"])
+        if action == "count_unbounded":
+            return integer_text(table.query().count())
         if action == "insert":
             return table.insert({"id": inputs["insert_id"], "age": int(inputs["insert_age"]), "active": True})
         if action == "collect_defaults":
@@ -78,6 +86,8 @@ def run_olap(url, action, inputs):
 
 
 def aggregate_result(row):
+    if type(row["people"]) is not int or row["first_id"] is not None and type(row["first_id"]) is not str:
+        raise AssertionError("Expected an integer count and a string or null first ID")
     # Ints become decimal text so both ORMs compare int64 values exactly.
     return {name: integer_text(value) if type(value) is int else value for name, value in row.items()}
 

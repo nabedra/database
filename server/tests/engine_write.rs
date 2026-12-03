@@ -45,6 +45,227 @@ async fn fixture() -> (Engine<Fake>, TableDescriptor, WorkerThreads) {
     let table = engine.create(payload).await.unwrap();
     (engine, table, workers)
 }
+async fn utf8_fence_fixture(
+    fence_bytes: usize,
+) -> (
+    Engine<Fake>,
+    TableDescriptor,
+    storage::CatalogFence,
+    WorkerThreads,
+) {
+    let resources = nabedra_database_server::config::WorkerResources {
+        max_threads: 1,
+        memory_limit_bytes: 32 << 20,
+        task_memory_limit_bytes: 31 << 20,
+        control_memory_reserve_bytes: 1 << 20,
+    };
+    let (pool, workers) =
+        WorkerPool::start_with_resources(resources, tokio::runtime::Handle::current()).unwrap();
+    let storage = Storage::new(Fake::default(), Namespace::new("write/").unwrap());
+    let engine = Engine::new(storage, pool, "1 B".parse().unwrap());
+    let fence = sharded::initialize(&engine).await;
+    let table = seed_utf8_table(&engine, "items", fence_bytes).await;
+    (engine, table, fence, workers)
+}
+
+async fn seed_utf8_table(engine: &Engine<Fake>, name: &str, fence_bytes: usize) -> TableDescriptor {
+    let table = engine
+        .create(CreatePayload {
+            name: name.into(),
+            schema: [("id".into(), ColumnType::Utf8)].into(),
+            key: "id".into(),
+            format: TableFormat::Parquet,
+            nullable_columns: Default::default(),
+        })
+        .await
+        .unwrap();
+    let seeds = ["b", "d", "f"].map(|prefix| utf8_row(prefix.repeat(fence_bytes)));
+    assert_eq!(
+        engine.mutate(batch(&table, seeds.into())).await.unwrap(),
+        Count(3)
+    );
+    let totals = engine
+        .storage()
+        .range_index_totals(
+            table.id,
+            &engine
+                .storage()
+                .load_table_head(table.id)
+                .await
+                .unwrap()
+                .snapshot()
+                .index,
+        )
+        .await
+        .unwrap();
+    assert_eq!(totals.shard_count.as_u64(), Some(3));
+    table
+}
+
+fn utf8_row(key: impl Into<String>) -> Row {
+    [("id".into(), Scalar::Utf8(key.into()))].into()
+}
+
+#[tokio::test]
+async fn one_worker_rewrites_multiple_shards_without_holding_pending_fences() {
+    let (engine, table, _, workers) = utf8_fence_fixture(256 << 10).await;
+    let rows = ["c", "e", "g"].map(utf8_row);
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        engine.mutate(batch(&table, rows.clone().into())),
+    )
+    .await
+    .expect("pending range fences must not block the first worker admission")
+    .unwrap();
+    assert_eq!(response, Count(3));
+    for (key, row) in ["c", "e", "g"].into_iter().zip(rows) {
+        assert_eq!(
+            engine
+                .get(KeyPayload {
+                    table_id: table.id,
+                    key: Key::Utf8(key.into())
+                })
+                .await
+                .unwrap(),
+            Some(row),
+        );
+    }
+    assert_eq!(engine.worker_pool().scheduler().usage(), vec![(0, 0, 0)]);
+    workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn endpoint_contention_leaves_identity_available_for_the_same_mutation() {
+    let (engine, table, fence, workers) = utf8_fence_fixture(512 << 10).await;
+    let pool = engine.worker_pool();
+    let scheduler = pool.scheduler();
+    // Metadata pages fit while the decoded pair of fences temporarily does not.
+    let blocker = scheduler
+        .charge_memory(0, pool.resources().working_bytes() - (768 << 10))
+        .unwrap();
+    let request = Request {
+        request_id: uuid::Uuid::new_v4(),
+        operation: batch(&table, vec![utf8_row("e")]),
+    };
+    let wire = serde_json::to_vec(&request).unwrap();
+    let error = engine
+        .execute_table_request(&wire, fence, None)
+        .await
+        .err()
+        .expect("endpoint memory should be temporarily unavailable");
+    assert_eq!(error.status_code(), 503);
+    assert!(
+        engine
+            .table_decision(request.request_id, Some(&wire))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(scheduler.usage(), vec![(0, 0, blocker.bytes())]);
+    drop(blocker);
+    let reply = engine
+        .execute_table_request(&wire, fence, None)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        engine
+            .execute_table_request(&wire, fence, None)
+            .await
+            .unwrap()
+            .body,
+        reply.body
+    );
+    assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_writes_release_endpoint_dependencies_before_retrying() {
+    use std::time::Duration;
+
+    let (engine, left, fence, workers) = utf8_fence_fixture(256 << 10).await;
+    let right = seed_utf8_table(&engine, "other", 256 << 10).await;
+    let gate_endpoint = |table: &TableDescriptor| {
+        let prefix = format!("write/tables/{}/index-keys/", table.id);
+        let mut state = engine.storage().backend().state.lock().unwrap();
+        // Routing compares the first chunk. Only materialization, after charging
+        // the endpoint bytes, reads the short terminal chunk of this boundary.
+        let key = state
+            .objects
+            .iter()
+            .filter(|(key, (bytes, _))| key.starts_with(&prefix) && bytes.ends_with(b"d"))
+            .min_by_key(|(_, (bytes, _))| bytes.len())
+            .map(|(key, _)| key.clone())
+            .expect("external right fence");
+        let gate = Arc::new(ReadGate::default());
+        state.read_gates.insert(key, gate.clone());
+        gate
+    };
+    let left_gate = gate_endpoint(&left);
+    let right_gate = gate_endpoint(&right);
+    let wire = |table| {
+        serde_json::to_vec(&Request {
+            request_id: uuid::Uuid::new_v4(),
+            operation: insert(table, utf8_row("a")),
+        })
+        .unwrap()
+    };
+    let left_body = wire(&left);
+    let right_body = wire(&right);
+    let left_request = parse_request(&left_body).unwrap().request_id;
+    let submit = |body: Vec<u8>| {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.execute_table_request(&body, fence, None).await })
+    };
+    let left_task = submit(left_body.clone());
+    let right_task = submit(right_body);
+    let watchdog = Duration::from_secs(4);
+    tokio::time::timeout(watchdog, async {
+        left_gate.entered.acquire().await.unwrap().forget();
+        right_gate.entered.acquire().await.unwrap().forget();
+    })
+    .await
+    .expect("both endpoint charges reached their I/O barrier");
+
+    left_gate.release.add_permits(1);
+    let refused = tokio::time::timeout(watchdog, left_task)
+        .await
+        .expect("dependent work must release its endpoints without waiting for another operation")
+        .unwrap()
+        .err()
+        .expect("right table still owns endpoint memory");
+    assert_eq!(refused.status_code(), 503);
+    assert!(
+        engine
+            .table_decision(left_request, Some(&left_body))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    right_gate.release.add_permits(1);
+    assert_eq!(
+        tokio::time::timeout(watchdog, right_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .status,
+        200,
+    );
+    assert_eq!(
+        engine
+            .execute_table_request(&left_body, fence, None)
+            .await
+            .unwrap()
+            .status,
+        200,
+    );
+    assert_eq!(engine.worker_pool().scheduler().usage(), vec![(0, 0, 0)]);
+    workers.shutdown().await.unwrap();
+}
+
 fn insert(table: &TableDescriptor, row: Row) -> Operation {
     Operation::Insert(RowPayload {
         table_id: table.id,
@@ -200,8 +421,13 @@ async fn sharded_capacity_exceeds_the_old_table_limits() {
         row_count as u64
     );
     let head = table_head(&engine, &table).await;
-    assert_eq!(head.snapshot().index.row_count, row_count as u64);
-    assert_eq!(head.snapshot().index.payload_bytes, payload_bytes);
+    let totals = engine
+        .storage()
+        .range_index_totals(table.id, &head.snapshot().index)
+        .await
+        .unwrap();
+    assert_eq!(totals.row_count.as_u64(), Some(row_count as u64));
+    assert_eq!(totals.payload_bytes.as_u64(), Some(payload_bytes));
     let mut query = QueryPayload {
         table_id: table.id,
         query: Query {
@@ -213,10 +439,13 @@ async fn sharded_capacity_exceeds_the_old_table_limits() {
             limit: None,
         },
     };
-    assert_eq!(engine.count(query.clone()).await.unwrap(), row_count as u64);
+    assert_eq!(
+        engine.count(query.clone()).await.unwrap().as_u64(),
+        Some(row_count as u64)
+    );
 
     let last = row_count as i64 - 1;
-    query.query.limit = Some(2);
+    query.query.limit = Some(2_u64.into());
     query.query.order_by = Some(OrderBy {
         column: "id".into(),
         desc: true,
@@ -326,8 +555,13 @@ async fn workflow_persists_rows_and_exact_results() {
     );
     assert_eq!(after_delete[2].range.lower, before_delete[2].range.lower);
     let head = table_head(&engine, &table).await;
-    assert_eq!(head.snapshot().index.row_count, 3);
-    assert_eq!(head.snapshot().index.shard_count, 3);
+    let totals = engine
+        .storage()
+        .range_index_totals(table.id, &head.snapshot().index)
+        .await
+        .unwrap();
+    assert_eq!(totals.row_count.as_u64(), Some(3));
+    assert_eq!(totals.shard_count.as_u64(), Some(3));
     for id in [1, 2, 4] {
         assert_eq!(
             engine
@@ -1025,8 +1259,15 @@ async fn retained_neighbor_metadata_can_exceed_the_old_table_limits() {
         [format!("write/{}", shards[0].file.object)]
     );
     let after = table_head(&engine, &table).await;
-    assert_eq!(after.snapshot().index.row_count, index.row_count + 1);
-    assert!(after.snapshot().index.payload_bytes > index.payload_bytes);
+    let old_totals = store.range_index_totals(table.id, &index).await.unwrap();
+    let new_totals = store
+        .range_index_totals(table.id, &after.snapshot().index)
+        .await
+        .unwrap();
+    let mut expected = old_totals.row_count;
+    expected += 1;
+    assert_eq!(new_totals.row_count, expected);
+    assert!(new_totals.payload_bytes > old_totals.payload_bytes);
     let after_shards = sharded::shards(store, &table).await;
     assert_eq!(
         &after_shards[after_shards.len() - neighbors as usize..],
@@ -1100,8 +1341,11 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
             limit: None,
         },
     };
-    assert_eq!(engine.count(query.clone()).await.unwrap(), 40_000);
-    query.query.limit = Some(2);
+    assert_eq!(
+        engine.count(query.clone()).await.unwrap().as_u64(),
+        Some(40_000)
+    );
+    query.query.limit = Some(2_u64.into());
     assert_eq!(
         engine.collect(query.clone()).await.unwrap(),
         vec![Row::from([("extra".into(), Scalar::Null)]); 2]
@@ -1152,6 +1396,6 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
         Scalar::Int64(7)
     );
     query.query.limit = None;
-    assert_eq!(engine.count(query).await.unwrap(), 39_999);
+    assert_eq!(engine.count(query).await.unwrap().as_u64(), Some(39_999));
     workers.shutdown().await.unwrap();
 }

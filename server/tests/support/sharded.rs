@@ -1,7 +1,7 @@
 use nabedra_database_server::{
     engine::Engine,
     protocol::TableDescriptor,
-    storage::{CatalogFence, IndexedShard, ObjectStore, Storage},
+    storage::{CatalogFence, IndexedShard, KeyRange, ObjectStore, Storage},
 };
 use uuid::Uuid;
 
@@ -27,8 +27,14 @@ pub async fn shards<B: ObjectStore>(
         .await
         .unwrap();
     let mut shards = Vec::new();
-    for ordinal in 0..index.head().shard_count {
-        shards.push(index.shard_at(ordinal).await.unwrap().unwrap().shard);
+    let mut cursor = index
+        .cursor(&KeyRange {
+            lower: None,
+            upper: None,
+        })
+        .unwrap();
+    while let Some(located) = cursor.next().await.unwrap() {
+        shards.push(located.shard);
     }
     shards
 }

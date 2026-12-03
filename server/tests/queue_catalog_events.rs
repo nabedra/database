@@ -106,7 +106,7 @@ impl Spec {
                     (200, json!(batch.len()))
                 }
             }
-            Self::Count => (200, json!(read_count.unwrap())),
+            Self::Count => (200, json!(read_count.unwrap().to_string())),
         }
     }
 }
@@ -324,7 +324,8 @@ impl History {
             let rows = self.read_snapshot(captured.snapshot()).await;
             (
                 200,
-                serde_json::to_vec(&json!({"request_id":request,"data":rows.len()})).unwrap(),
+                serde_json::to_vec(&json!({"request_id":request,"data":rows.len().to_string()}))
+                    .unwrap(),
             )
         } else {
             let response = self
@@ -426,11 +427,11 @@ impl History {
             .await
             .unwrap();
         let stale = Decision {
-            version: 1,
+            version: 2,
             id: self.identity(),
             parent: base.decision_head(),
             base_revision: base.revision(),
-            revision: base.revision() + 1,
+            revision: base.revision().saturating_add(1),
             request_id: stale_id,
             request_body: String::from_utf8(stale_body).unwrap(),
             response_status: 200,
@@ -610,11 +611,18 @@ impl History {
         let store = self.engine.storage();
         let ns = store.load_table_namespace().await.unwrap();
         assert_eq!(ns.fence(), self.fence);
-        assert_eq!(ns.resolve("items"), Some(self.table));
+        assert_eq!(
+            store.namespace_resolve(&ns, "items").await.unwrap(),
+            Some(self.table)
+        );
         let loaded = store.load_table_head(self.table).await.unwrap();
         assert_eq!(loaded.fence(), self.fence);
         assert_eq!(self.read_snapshot(loaded.snapshot()).await, self.oracle);
-        assert_eq!(loaded.snapshot().index.row_count, self.oracle.len() as u64);
+        let totals = store
+            .range_index_totals(self.table, &loaded.snapshot().index)
+            .await
+            .unwrap();
+        assert_eq!(totals.row_count.as_u64(), Some(self.oracle.len() as u64));
         let mut next = loaded.decision_head();
         let mut unique = BTreeSet::new();
         while let Some(commit) = next {
@@ -675,8 +683,14 @@ impl History {
             .await
             .unwrap();
         let mut actual = BTreeMap::new();
-        for ordinal in 0..snapshot.index.shard_count {
-            let shard = index.shard_at(ordinal).await.unwrap().unwrap().shard;
+        let mut cursor = index
+            .cursor(&KeyRange {
+                lower: None,
+                upper: None,
+            })
+            .unwrap();
+        while let Some(located) = cursor.next().await.unwrap() {
+            let shard = located.shard;
             let file = &shard.file;
             let key = ObjectKey::parse_partition(&file.object, self.table).unwrap();
             let object = store.read(&key, file.byte_size as usize).await.unwrap();
@@ -1189,7 +1203,7 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
             assert_eq!(receipt["request_id"], request.to_string());
             assert_eq!(receipt["state"], "succeeded");
             if count {
-                assert_eq!(receipt["result"], 3);
+                assert_eq!(receipt["result"], "3");
             } else {
                 assert_eq!(
                     receipt["result"],

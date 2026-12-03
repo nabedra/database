@@ -41,7 +41,8 @@ async function keepAliveServer(t) {
       request.socket.end("HTTP/1.1 invalid\r\nContent-Length: 0\r\n\r\n")
       return
     }
-    const body = encodeJson({ request_id, data: [] })
+    const data = operation === "table.list_page" ? { entries: [], next: null } : []
+    const body = encodeJson({ request_id, data })
     const headers = { "content-type": "application/json", "content-length": String(body.length + (action === "truncate" ? 5 : 0)) }
     if (action === "close") headers.connection = "close"
     response.writeHead(200, headers)

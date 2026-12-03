@@ -265,6 +265,27 @@ impl ResourceScheduler {
         node: u64,
         bytes: u64,
     ) -> Result<MemoryCharge, ProtocolError> {
+        self.reserve_input_memory(request, node, bytes, false).await
+    }
+
+    /// Take the input grant only if it can be scheduled now. A caller that
+    /// already owns prerequisite buffers must release them on contention.
+    pub async fn reserve_dependent_memory(
+        &self,
+        request: u64,
+        node: u64,
+        bytes: u64,
+    ) -> Result<MemoryCharge, ProtocolError> {
+        self.reserve_input_memory(request, node, bytes, true).await
+    }
+
+    async fn reserve_input_memory(
+        &self,
+        request: u64,
+        node: u64,
+        bytes: u64,
+        dependent: bool,
+    ) -> Result<MemoryCharge, ProtocolError> {
         let mut reservation = self
             .reserve_kind(
                 request,
@@ -272,7 +293,7 @@ impl ResourceScheduler {
                 bytes,
                 false,
                 Some(node),
-                false,
+                dependent,
                 false,
                 0,
             )
@@ -499,6 +520,16 @@ impl ResourceScheduler {
         Ok(reservation)
     }
     pub fn charge_memory(&self, node: u64, bytes: u64) -> Result<MemoryCharge, ProtocolError> {
+        self.charge_memory_with_headroom(node, bytes, 0)
+    }
+
+    /// Charge immediately while leaving room for a dependent stage to run.
+    pub fn charge_memory_with_headroom(
+        &self,
+        node: u64,
+        bytes: u64,
+        headroom: u64,
+    ) -> Result<MemoryCharge, ProtocolError> {
         let mut state = self.shared.state.lock().unwrap();
         if state.closed {
             return Err(resource());
@@ -507,6 +538,7 @@ impl ResourceScheduler {
         let retained = member.retained.checked_add(bytes).ok_or_else(resource)?;
         if retained
             .checked_add(member.bytes)
+            .and_then(|total| total.checked_add(headroom))
             .is_none_or(|n| n > member.limits.working_bytes())
         {
             return Err(resource());
@@ -1058,6 +1090,33 @@ mod tests {
         drop(c);
         assert!(poll_once(a.as_mut()).is_ready());
     }
+    #[tokio::test]
+    async fn m03_dependent_memory_refuses_a_cycle_without_waiting() {
+        let scheduler = ResourceScheduler::new(vec![(0, limits(1, 1000))]).unwrap();
+        let left = scheduler.charge_memory(0, 100).unwrap();
+        let right = scheduler.charge_memory(0, 100).unwrap();
+        let mut request = Box::pin(scheduler.reserve_dependent_memory(1, 0, 800));
+        assert!(
+            matches!(poll_once(request.as_mut()), Poll::Ready(Err(error)) if error.code == ErrorCode::Overloaded)
+        );
+        drop(left);
+        let grant = scheduler.reserve_dependent_memory(2, 0, 800).await.unwrap();
+        assert_eq!(scheduler.usage(), vec![(0, 0, 900)]);
+        drop((right, grant));
+        assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    }
+
+    #[tokio::test]
+    async fn m02_metadata_charges_leave_room_for_the_dependent_task() {
+        let scheduler = ResourceScheduler::new(vec![(0, limits(1, 1000))]).unwrap();
+        let cursor = scheduler.charge_memory_with_headroom(0, 200, 600).unwrap();
+        assert!(scheduler.charge_memory_with_headroom(0, 101, 600).is_err());
+        let dependent = scheduler.reserve(1, 1, 600).await.unwrap();
+        assert_eq!(scheduler.usage(), vec![(0, 1, 800)]);
+        drop((cursor, dependent));
+        assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    }
+
     #[tokio::test]
     async fn m02_queue_results_cpu_and_memory_share_one_ceiling() {
         let scheduler = ResourceScheduler::new(vec![(0, limits(4, 1000))]).unwrap();

@@ -1,0 +1,11 @@
+id = "olap-cold-coordinator"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G04", "OLAP-G07", "SCHED-G04"]
+scenarios = ["R01", "R03", "R04", "T05"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/cold-coordinator", "ColdCoordinator", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"

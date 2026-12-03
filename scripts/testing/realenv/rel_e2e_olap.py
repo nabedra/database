@@ -55,6 +55,24 @@ STORE_TOKEN = "fixture-store-token"
 QUERY = {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None}
 
 
+def scheduler_state(control, *, term=None):
+    """Read the scheduler from a live OLAP control root."""
+    assert isinstance(control, dict) and type(control.get("version")) is int and control["version"] == 1
+    assert "scheduler" in control, "control root lacks scheduler"
+    scheduler = control["scheduler"]
+    counters = ("scheduler_term", "cooldown_until_ms", "backoff_until_ms", "failures")
+    assert isinstance(scheduler, dict) and set(scheduler) - {"coordinator_node"} == {*counters, "low_since_ms"}
+    assert all(type(scheduler[key]) is int and scheduler[key] >= 0 for key in counters), scheduler
+    assert scheduler["scheduler_term"] > 0, scheduler
+    assert term is None or scheduler["scheduler_term"] == term, scheduler
+    low_since = scheduler["low_since_ms"]
+    assert low_since is None or type(low_since) is int and low_since >= 0, scheduler
+    coordinator = scheduler.get("coordinator_node")
+    if coordinator is not None:
+        assert isinstance(coordinator, str) and str(uuid.UUID(coordinator)) == coordinator, scheduler
+    return scheduler
+
+
 def report(case, **details):
     print(json.dumps({"case": case, **details}, ensure_ascii=False), flush=True)
 
@@ -149,8 +167,7 @@ class ShardReplyProbe(socketserver.BaseRequestHandler):
         if result["operation_id"] == probe[0] and result["result"]["kind"] == "count":
             payload = result["result"]["payload"]
             with self.server.lock:
-                probe[1].append((result["ordinal"], sender["node_id"], sender["incarnation"],
-                                 payload["source_rows"], payload["matched_rows"]))
+                probe[1].append((result["job_id"], sender["node_id"], sender["incarnation"], payload))
         return True
 
 
@@ -201,9 +218,7 @@ class LocalCluster:
         self.namespace = self.storage["options"]["namespace"]
         if self.sharded:
             for index in range(self.count):
-                door = ShardProbeDoor()
-                door.RequestHandlerClass = ShardReplyProbe
-                door.probe = None
+                door = self.make_worker_door()
                 self.worker_doors.append(door)
                 self.worker_urls[index] = door.url
         write(self.root / "auth", {"data_token": TOKEN, "admin_token": "a" * 43,
@@ -217,6 +232,12 @@ class LocalCluster:
             self.start_worker(index)
         self.wait_ready()
 
+    def make_worker_door(self):
+        door = ShardProbeDoor()
+        door.RequestHandlerClass = ShardReplyProbe
+        door.probe = None
+        return door
+
     def start_store(self):
         self.store = self.spawn(sys.executable, str(ROOT / "scripts/local_store.py"),
                                 "--database", str(self.root / "objects.sqlite"), "--port", "0",
@@ -229,10 +250,10 @@ class LocalCluster:
         self.children.append(process)
         return process
 
-    def start_api(self, *, cold=False):
+    def start_api(self, *, cold=False, startup_timeout=50):
         channel, child_channel = socket.socketpair()
         self.channels.append(channel)
-        channel.settimeout(50)
+        channel.settimeout(startup_timeout)
         extra = ["--cold-start"] if cold else []
         with child_channel:
             self.api = self.spawn(self.binary, "api", "--config", str(self.root / "api.json"),
@@ -243,9 +264,24 @@ class LocalCluster:
                        "initial_policy": {"mode": "fixed", "desired": self.count,
                                           "min_nodes": self.count, "max_nodes": self.count},
                        "provisioning": "external", "bridge": None})
-        assert receive(channel)["type"] == "prepared"
+        prepared = receive(channel)
+        assert prepared["type"] == "prepared" and prepared["cluster_id"] == self.identity, prepared
         send(channel, {"version": 1, "type": "activate"})
-        assert receive(channel)["type"] == "ready"
+        deadline = time.monotonic() + startup_timeout
+        recovery_updates = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("API did not finish startup")
+            channel.settimeout(remaining)
+            message = receive(channel)
+            assert message["version"] == 1 and message["cluster_id"] == self.identity, message
+            if message["type"] == "ready":
+                return recovery_updates
+            assert message["type"] == "recovering", message
+            recovery_updates += 1
+            report("api-recovering", cluster_id=self.identity, recovery_updates=recovery_updates,
+                   remaining_seconds=round(remaining, 2))
 
     def start_worker(self, index):
         url = self.worker_urls[index]
@@ -581,18 +617,20 @@ def verify_shard_count(db, table, cluster, expected_rows, stage):
     with cluster.observe_shards(operation_id) as hits:
         count = db.submit("query.count", {"table_id": table.id, "query": QUERY},
                           request_id=operation_id).wait(timeout=45)
-    assert count.state == "succeeded" and count.result == expected_rows, count
+    assert count.state == "succeeded" and count.result == str(expected_rows), count
     shards = {}
     workers = []
     for index, records in enumerate(hits):
         member = cluster.node(index)
         assert member and records, f"{stage}: worker {index} did not complete a shard count"
-        for ordinal, node, incarnation, source_rows, matched_rows in records:
+        for job_id, node, incarnation, payload in records:
             assert (node, incarnation) == (member["node_id"], member["incarnation"])
-            assert source_rows == matched_rows and shards.setdefault(ordinal, source_rows) == source_rows
+            assert str(uuid.UUID(job_id)) == job_id
+            assert 0 < payload["source_rows"] == payload["matched_rows"]
+            assert shards.setdefault(job_id, payload) == payload, (stage, job_id, shards[job_id], payload)
         workers.append({"node_id": member["node_id"], "incarnation": member["incarnation"],
                         "shards": len({record[0] for record in records})})
-    assert len(shards) > 1 and sum(shards.values()) == expected_rows, (stage, shards)
+    assert len(shards) > 1 and sum(shard["source_rows"] for shard in shards.values()) == expected_rows, (stage, shards)
     return shards, workers
 
 
@@ -632,6 +670,10 @@ def replacement_count(db, cluster):
     rows = [{"id": key, "payload": hashlib.shake_256(str(key).encode()).hexdigest(128)}
             for key in range(2048)]
     assert table.insert_many(rows) == len(rows)
+    def row_digest(values):
+        return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    checksum = row_digest(rows)
     before, workers = verify_shard_count(db, table, cluster, len(rows), "before-replacement")
     for role in ("worker", "scheduler"):
         coordinator = cluster.read_object("cluster/control.json")["scheduler"]["coordinator_node"]
@@ -639,12 +681,15 @@ def replacement_count(db, cluster):
                      if (member["node_id"] == coordinator) == (role == "scheduler"))
         cluster.restart(index)
         after, replacements = verify_shard_count(db, table, cluster, len(rows), "after-" + role)
-        assert before == after, (before, after)
+        assert before == after, (role, len(before), len(after))
+        recovered = table.query().order_by("id").collect()
+        assert len(recovered) == len(rows) and row_digest(recovered) == checksum, role
         for i, (old, new) in enumerate(zip(workers, replacements, strict=True)):
             assert old["node_id"] == new["node_id"]
             assert (old["incarnation"] != new["incarnation"]) == (i == index)
         workers = replacements
-        report("replacement-count", role=role, rows=len(rows), shards=len(after), verdict="pass")
+        report("replacement-count", role=role, rows=len(rows), shards=len(after),
+               sha256=checksum, workers=workers, verdict="pass")
     table.drop()
 
 
@@ -862,7 +907,7 @@ def receipts(db):
                                               request_id=request_id), "receipt-id-conflict")
     assert table.query().collect() == [{"id": 17}]
     count = db.submit("query.count", {"table_id": table.id, "query": QUERY}).wait(timeout=30)
-    assert count.state == "succeeded" and count.result == 1, count
+    assert count.state == "succeeded" and count.result == "1", count
     table.drop()
     report("receipt-summary", verdict="pass", request_id=request_id, replay=second.state)
 
@@ -1069,7 +1114,7 @@ def dashboard(db, url, token, cluster, args):
                     if fault.is_set() and receipt.state == "abandoned":
                         report("dashboard-receipt-abandoned", request_id=receipt.request_id)
                     else:
-                        assert (receipt.state, receipt.result) == ("succeeded", 1), receipt
+                        assert (receipt.state, receipt.result) == ("succeeded", "1"), receipt
             except (NabedraError, AssertionError) as error:
                 fail(kind, error)
             else:

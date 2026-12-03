@@ -11,7 +11,7 @@ MUTATIONS = frozenset({'table.create', 'table.drop', 'table.insert', 'table.inse
                        'table.update', 'table.upsert', 'table.delete'})
 FIELDS = {
     'table.create': {'name', 'schema', 'key', 'format'}, 'table.describe': {'name'},
-    'table.list': set(), 'table.drop': {'table_id'},
+    'table.describe_id': {'table_id'}, 'table.list': set(), 'table.drop': {'table_id'},
     'table.insert': {'table_id', 'row'}, 'table.insert_many': {'table_id', 'rows'},
     'table.get': {'table_id', 'key'}, 'table.update': {'table_id', 'key', 'values'},
     'table.upsert': {'table_id', 'row'}, 'table.delete': {'table_id', 'key'},
@@ -65,6 +65,13 @@ def predicate(value, depth=1):
         require(type(value['value']) is not bool or op in ('eq', 'ne'))
 
 def payload(name, p):
+    if name == 'table.list_page':
+        require(type(p) is dict and p.keys() <= {'limit', 'cursor'})
+        limit, cursor = p.get('limit'), p.get('cursor')
+        require(limit is None or type(limit) is int and 1 <= limit <= 1000)
+        if cursor is not None:
+            identity(cursor)
+        return
     require(type(name) is str and name in FIELDS)
     fields(p, FIELDS[name])
     if 'table_id' in p:
@@ -113,9 +120,7 @@ def payload(name, p):
                 fields(item, {'name', 'fn', 'column'})
                 identifier(item['name'])
                 require(item['fn'] in ('count', 'sum', 'avg', 'min', 'max'))
-                if item['fn'] == 'count':
-                    require(item['column'] is None)
-                else:
+                if item['fn'] != 'count' or item['column'] is not None:
                     identifier(item['column'])
         if q['order_by'] is not None:
             fields(q['order_by'], {'column', 'desc'})

@@ -1,14 +1,19 @@
 //! One durable table snapshot per read, with bounded shard dispatch and reduction.
 use super::partition::{Buffered, PartitionTask, ReadFile, ReadInput, storage_failure};
-use super::{AggregateRow, Engine, ExecuteResult, aggregate, failure, partition, query};
+use super::{
+    AggregateRow, Engine, ExecuteResult, aggregate, failure, open_accounted_index, partition, query,
+};
 use crate::{
     protocol::{
         ErrorCode, KeyPayload, Operation, ProtocolError, Query, QueryPayload, Row, TableDescriptor,
     },
     scheduling::MemoryCharge,
-    storage::{KeyRange, ObjectStore, ReaderPin, TableSnapshot},
+    storage::{
+        KeyRange, ObjectStore, RangeIndexPosition, RangeIndexScratch, ReaderPin, TableSnapshot,
+    },
 };
-use std::num::NonZeroUsize;
+use nabedra_protocol::ExactCount;
+use std::{num::NonZeroUsize, sync::Arc};
 
 impl<B: ObjectStore + 'static> Engine<B> {
     pub(super) async fn execute_read(
@@ -23,7 +28,19 @@ impl<B: ObjectStore + 'static> Engine<B> {
                     .await
                     .map(ExecuteResult::Descriptor);
             }
+            Operation::DescribeId(payload) => {
+                return self
+                    .describe_id(payload.table_id)
+                    .await
+                    .map(ExecuteResult::Descriptor);
+            }
             Operation::List(_) => return self.list().await.map(ExecuteResult::Descriptors),
+            Operation::ListPage(payload) => {
+                return self
+                    .list_page(payload)
+                    .await
+                    .map(ExecuteResult::TableListPage);
+            }
             _ => {}
         }
         let snapshot = pin
@@ -53,9 +70,14 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 .map(ExecuteResult::Count),
             Operation::Explain(payload) => {
                 let mut explanation = query::explain(&snapshot.descriptor, &payload.query)?;
+                let totals = self
+                    .storage()
+                    .range_index_totals(snapshot.descriptor.id, &snapshot.index)
+                    .await
+                    .map_err(storage_failure)?;
                 explanation.push_str(&format!(
                     "\npartitions {}; worker execution",
-                    snapshot.index.shard_count
+                    totals.shard_count
                 ));
                 query::check_body_budget(&explanation)?;
                 Ok(ExecuteResult::Explain(explanation))
@@ -104,7 +126,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         Ok(rows)
     }
 
-    pub async fn count(&self, payload: QueryPayload) -> Result<u64, ProtocolError> {
+    pub async fn count(&self, payload: QueryPayload) -> Result<ExactCount, ProtocolError> {
         let ExecuteResult::Count(count) = self.execute(Operation::Count(payload)).await? else {
             unreachable!("count returns a count");
         };
@@ -125,22 +147,30 @@ impl<B: ObjectStore + 'static> Engine<B> {
         payload: KeyPayload,
     ) -> Result<Option<Row>, ProtocolError> {
         let table = &snapshot.descriptor;
-        let index = self
-            .storage()
-            .open_range_index(table.id, &snapshot.index, table.schema[&table.key])
-            .await
-            .map_err(storage_failure)?;
-        let Some(located) = index.route(&payload.key).await.map_err(storage_failure)? else {
+        let located = {
+            let index = open_accounted_index(
+                self.storage(),
+                self.worker_pool(),
+                table.id,
+                &snapshot.index,
+                false,
+            )
+            .await?;
+            index.route(&payload.key).await.map_err(storage_failure)?
+        };
+        let Some(located) = located else {
             return Ok(None);
         };
         let mut result = None;
+        let retains_endpoints = located.endpoint_bytes() != 0;
         partition::for_each_downloaded(
             self.worker_pool(),
             self.storage(),
             table.clone(),
-            vec![(0, ReadFile::Indexed(located.shard))],
+            vec![(0, ReadFile::Indexed(Arc::new(located)))],
             |file| Some(file.clone()),
             PartitionTask::Read(self.partition_cache()),
+            retains_endpoints,
             move |_, table, file, read| {
                 let (_, _, row) =
                     partition::get_input(table, file.expect("point shard"), read, &payload.key)?;
@@ -164,7 +194,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         snapshot: &TableSnapshot,
         query: Query,
     ) -> Result<Vec<Row>, ProtocolError> {
-        if query.limit == Some(0) {
+        if query.limit_u64() == Some(0) {
             return Ok(Vec::new());
         }
         let table = &snapshot.descriptor;
@@ -217,13 +247,16 @@ impl<B: ObjectStore + 'static> Engine<B> {
     async fn read_count(
         &self,
         snapshot: &TableSnapshot,
-        query: Query,
-    ) -> Result<u64, ProtocolError> {
-        let limit = query.limit.unwrap_or(u64::MAX);
-        if limit == 0 {
-            return Ok(0);
+        mut query: Query,
+    ) -> Result<ExactCount, ProtocolError> {
+        let limit = query.limit.take();
+        if limit
+            .as_ref()
+            .is_some_and(crate::protocol::QueryLimit::is_zero)
+        {
+            return Ok(ExactCount::ZERO);
         }
-        let mut total = 0u64;
+        let mut total = ExactCount::ZERO;
         self.for_each_shard(
             snapshot,
             PartitionTask::Read(None),
@@ -237,14 +270,12 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 Ok((count, 0))
             },
             |_, part| {
-                total = total
-                    .checked_add(part.value)
-                    .ok_or_else(|| failure(ErrorCode::LimitExceeded, "count exceeds limit"))?;
+                total += part.value;
                 Ok(())
             },
         )
         .await?;
-        Ok(total.min(limit))
+        Ok(query::limit_count(total, limit.as_ref()))
     }
 
     async fn read_aggregates<T: Send + 'static>(
@@ -332,16 +363,43 @@ impl<B: ObjectStore + 'static> Engine<B> {
     {
         let table = &snapshot.descriptor;
         let pool = self.worker_pool();
-        let index = self
-            .storage()
-            .open_range_index(table.id, &snapshot.index, table.schema[&table.key])
-            .await
-            .map_err(storage_failure)?;
         let full = KeyRange {
             lower: None,
             upper: None,
         };
-        let mut cursor = index.cursor(&full).map_err(storage_failure)?;
+        let resources = pool.resources();
+        let task_limit = resources.task_memory_limit_bytes;
+        let headroom = resources.working_bytes().saturating_sub(task_limit);
+        // Keep the seek path between file batches only when a dependent file
+        // task can still get its full grant. Otherwise retain just a fence.
+        let mut resident = None;
+        if !snapshot.index.is_empty() && headroom >= RangeIndexScratch::MINIMUM_BYTES {
+            let scratch = RangeIndexScratch::reserve_with_headroom(
+                pool.scheduler(),
+                task_limit,
+                true,
+                task_limit,
+            );
+            if let Ok(scratch) = scratch {
+                resident = Some(
+                    self.storage()
+                        .open_range_index_charged(
+                            table.id,
+                            &snapshot.index,
+                            snapshot.index.key_type,
+                            scratch,
+                        )
+                        .await
+                        .map_err(storage_failure)?,
+                );
+            }
+        }
+        let mut cursor = resident
+            .as_ref()
+            .map(|index| index.cursor(&full))
+            .transpose()
+            .map_err(storage_failure)?;
+        let mut resume = Some(RangeIndexPosition::first());
         // A one-shard window for ordered folds merges floating-point partials
         // in key order without buffering completed shards behind a slow read.
         let parallelism = if ordered {
@@ -351,13 +409,31 @@ impl<B: ObjectStore + 'static> Engine<B> {
         };
         let window = NonZeroUsize::new(parallelism).expect("positive worker window");
         loop {
-            let page = cursor.next_page(window).await.map_err(storage_failure)?;
+            let page = if let Some(cursor) = &mut cursor {
+                cursor.next_page(window).await.map_err(storage_failure)?
+            } else {
+                let Some(position) = resume.take() else {
+                    return Ok(());
+                };
+                let index =
+                    open_accounted_index(self.storage(), pool, table.id, &snapshot.index, false)
+                        .await?;
+                let mut cursor = index
+                    .cursor_from_position(&full, &position)
+                    .map_err(storage_failure)?;
+                let page = cursor.next_page(window).await.map_err(storage_failure)?;
+                resume = page
+                    .last()
+                    .and_then(|located| located.upper_position.clone());
+                page
+            };
             if page.is_empty() {
                 return Ok(());
             }
+            let retains_endpoints = page.iter().any(|located| located.endpoint_bytes() != 0);
             let inputs = page
                 .into_iter()
-                .map(|located| ReadFile::Indexed(located.shard))
+                .map(|located| ReadFile::Indexed(Arc::new(located)))
                 .enumerate()
                 .collect();
             partition::for_each_downloaded(
@@ -367,6 +443,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 inputs,
                 |file| Some(file.clone()),
                 task,
+                retains_endpoints,
                 work.clone(),
                 &mut consume,
             )

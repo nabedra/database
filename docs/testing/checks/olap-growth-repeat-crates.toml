@@ -1,0 +1,12 @@
+id = "olap-growth-repeat-crates"
+module = "olap"
+kinds = ["U"]
+guarantees = ["OLAP-G08", "SCHED-G01"]
+scenarios = []
+tiers = ["T1"]
+# Wire validation and scheduler charging at the crate boundary.
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "crates"]
+cwd = "."
+timeout_s = 1800
+needs = []
+result_parser = "exit-code"

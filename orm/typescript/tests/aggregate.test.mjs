@@ -214,18 +214,18 @@ test("grouped rows decode with exact types in request order", async t => {
     orders: agg.count(), units: agg.sum("quantity"), revenue: agg.sum("amount"), mean: agg.avg("quantity"),
     first: agg.min("id"), top: agg.max("amount"),
   })
-  const row = '"country":"ES","paid":true,"orders":2,"units":9223372036854775807,"revenue":10.5,"mean":4.5,'
+  const row = '"country":"ES","paid":true,"orders":"2","units":9223372036854775807,"revenue":10.5,"mean":4.5,'
     + '"first":"o-1","top":7.0'
-  reply(`[{"top":7.0,"first":"o-1","mean":4.5,"revenue":10.5,"units":9223372036854775807,"orders":2,"paid":true,"country":"ES"}]`)
+  reply(`[{"top":7.0,"first":"o-1","mean":4.5,"revenue":10.5,"units":9223372036854775807,"orders":"2","paid":true,"country":"ES"}]`)
   const rows = await query.collect()
   assert.deepEqual(rows, [{ country: "ES", paid: true, orders: 2n, units: 9223372036854775807n, revenue: 10.5, mean: 4.5,
     first: "o-1", top: 7 }])
   assert.deepEqual(Object.keys(rows[0]), ["country", "paid", "orders", "units", "revenue", "mean", "first", "top"])
   const bad = [
-    row.replace("9223372036854775807", "9223372036854775808"), row.replace('"orders":2', '"orders":2.0'),
+    row.replace("9223372036854775807", "9223372036854775808"), row.replace('"orders":"2"', '"orders":2.0'),
     row.replace('"mean":4.5', '"mean":4'), row.replace('"top":7.0', '"top":7'), row.replace('"o-1"', "1"),
     row.replace('"paid":true', '"paid":1'), row.replace('"mean":4.5', '"mean":null'), row.replace('"o-1"', "null"),
-    row.replace('"orders":2', '"orders":null'), row.replace(',"top":7.0', ""), row + ',"extra":1',
+    row.replace('"orders":"2"', '"orders":null'), row.replace(',"top":7.0', ""), row + ',"extra":1',
   ]
   for (const item of bad) {
     reply(`[{${item}}]`)
@@ -233,8 +233,8 @@ test("grouped rows decode with exact types in request order", async t => {
   }
   reply(`[{${row}},{${row}},{${row}}]`)
   await assert.rejects(query.limit(2).collect(), ProtocolError)
-  reply("3")
-  assert.equal(await query.count(), 3)
+  reply('"3"')
+  assert.equal(await query.count(), 3n)
   const counted = requests.at(-1)
   assert.equal(counted.operation, "query.count")
   assert.deepEqual(counted.payload.query.group_by, ["country", "paid"])
@@ -249,16 +249,16 @@ test("the single row without groupBy may hold null avg, min and max", async t =>
     orders: agg.count(), units: agg.sum("quantity"), revenue: agg.sum("amount"), mean: agg.avg("amount"),
     first: agg.min("id"), top: agg.max("quantity"),
   })
-  const empty = '{"orders":0,"units":0,"revenue":0.0,"mean":null,"first":null,"top":null}'
+  const empty = '{"orders":"0","units":0,"revenue":0.0,"mean":null,"first":null,"top":null}'
   reply(`[${empty}]`)
   assert.deepEqual(await query.collect(),
     [{ orders: 0n, units: 0n, revenue: 0, mean: null, first: null, top: null }])
   reply(`[${empty.replace('"units":0,"revenue":0.0', '"units":null,"revenue":null')}]`)
   assert.deepEqual(await query.collect(),
     [{ orders: 0n, units: null, revenue: null, mean: null, first: null, top: null }])
-  reply('[{"orders":3,"units":-5,"revenue":1.25,"mean":0.5,"first":"a","top":9}]')
+  reply('[{"orders":"3","units":-5,"revenue":1.25,"mean":0.5,"first":"a","top":9}]')
   assert.deepEqual(await query.collect(), [{ orders: 3n, units: -5n, revenue: 1.25, mean: 0.5, first: "a", top: 9n }])
-  for (const bad of ["[]", `[${empty},${empty}]`, `[${empty.replace('"orders":0', '"orders":null')}]`,
+  for (const bad of ["[]", `[${empty},${empty}]`, `[${empty.replace('"orders":"0"', '"orders":null')}]`,
     `[${empty.replace('"revenue":0.0', '"revenue":0')}]`,
     `[${empty.replace('"units":0', '"units":0.0')}]`]) {
     reply(bad)
@@ -267,8 +267,8 @@ test("the single row without groupBy may hold null avg, min and max", async t =>
   reply("[]")
   assert.deepEqual(await query.limit(0).collect(), [])
   assert.deepEqual(await query.limit(0n).collect(), [])
-  reply("1")
-  assert.equal(await query.count(), 1)
+  reply('"1"')
+  assert.equal(await query.count(), 1n)
 })
 
 test("server errors keep their meaning", async t => {

@@ -82,10 +82,11 @@ const mutations = new Set([
   "table.upsert", "table.delete",
 ])
 const reads = new Set([
-  "table.describe", "table.list", "table.get", "query.collect", "query.count", "query.explain",
+  "table.describe", "table.describe_id", "table.list", "table.list_page",
+  "table.get", "query.collect", "query.count", "query.explain",
 ])
 const strictIntegers = new Set([
-  "table.create", "table.describe", "table.list", "table.add_column", "table.drop_column",
+  "table.create", "table.describe", "table.describe_id", "table.list", "table.add_column", "table.drop_column",
   "table.get", "query.collect", "query.count", "table.insert_many",
 ])
 

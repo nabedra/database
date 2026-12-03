@@ -25,9 +25,10 @@ from acceptance_nodes import FrontDoor, announcement, target, write, send, recei
 
 
 class JobGate:
-    def __init__(self):
+    def __init__(self, *, on_job=None):
         self.entered = threading.Event()
         self.release = threading.Event()
+        self.on_job = on_job
         self.permits = {}
         self.entered_nodes = set()
         self.lock = threading.Lock()
@@ -132,6 +133,7 @@ class GateForward:
             path = first[0].split(b' ')[1].decode()
             operation = None
             sender = receiver = None
+            signed_queue = any(line.lower().startswith(b'x-nabedra-queue-signature: ') for line in first[1:])
             for line in first[1:]:
                 name, value = line.split(b':', 1)
                 if name.lower() == b'x-nabedra-auth':
@@ -143,7 +145,8 @@ class GateForward:
                     self.trace = {'command': claims['command'], 'class': claims['class'],
                                   'sender': claims['sender_node'], 'receiver': claims['receiver'],
                                   'sender_process': claims['sender_process'], 'term': claims['scheduler_term'],
-                                  'started': time.monotonic(), 'finished': None}
+                                  'receiver_incarnation': claims['receiver_incarnation'],
+                                  'signed': signed_queue, 'started': time.monotonic(), 'finished': None}
                     with self.server.lock:
                         self.server.queue_requests.append(self.trace)
                         refuse_snapshot = (claims['command'] == 'snapshot'
@@ -160,6 +163,8 @@ class GateForward:
                 self.server.requests.append((path, operation, sender, receiver))
                 gate = self.server.gates.get(operation) if path == '/internal/v1/jobs' else None
             if gate is not None:
+                if gate.on_job is not None:
+                    gate.on_job(auth)
                 gate.entered.set()
                 if not gate.wait(receiver):
                     return
@@ -181,9 +186,9 @@ class GateForward:
                 header, body = read_http_message(self.request, header, cap=reply_cap)
                 exchange = stream_exchange(json.loads(body), self.trace, header)
             if self.trace and self.trace['command'] == 'snapshot' and self.server.snapshot_exchange:
+                header, body = read_http_message(self.request, header)
+                self.trace['snapshot_after'] = json.loads(body).get('after')
                 exchange = self.server.snapshot_exchange(self.trace)
-                if exchange is not None:
-                    header, _ = read_http_message(self.request, header)
             if exchange is not None and not exchange.before():
                 return
             with socket.create_connection(self.server.target, timeout=5) as upstream:
@@ -731,7 +736,7 @@ def run(binary):
             assert abandoned['state'] == 'abandoned' and abandoned['result'] is None
             assert committed['state'] == 'succeeded'
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == 1001, count
+            assert status == 200 and count['data'] == '1001', count
             evidence.append('R04/T04: explicit cold fence abandoned outstanding read, retained durable mutation')
             print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))
         except BaseException:

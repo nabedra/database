@@ -160,18 +160,16 @@ async fn aggregate_wire_example_filters_groups_and_orders_over_http() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let text = std::str::from_utf8(&bytes).unwrap();
-    assert!(
-        text.contains(
-            r#"{"country":"ES","status":"paid","revenue":8.0,"orders":2,"avg_amount":4.0}"#
-        )
-    );
+    assert!(text.contains(
+        r#"{"country":"ES","status":"paid","revenue":8.0,"orders":"2","avg_amount":4.0}"#
+    ));
     let result: Value = serde_json::from_str(text).unwrap();
     assert_eq!(
         result,
         json!({"request_id": ID, "data": [
-            {"country": "ES", "status": "paid", "revenue": 8.0, "orders": 2, "avg_amount": 4.0},
-            {"country": "ES", "status": "open", "revenue": 4.0, "orders": 1, "avg_amount": 4.0},
-            {"country": "US", "status": "open", "revenue": 4.0, "orders": 1, "avg_amount": 4.0}
+            {"country": "ES", "status": "paid", "revenue": 8.0, "orders": "2", "avg_amount": 4.0},
+            {"country": "ES", "status": "open", "revenue": 4.0, "orders": "1", "avg_amount": 4.0},
+            {"country": "US", "status": "open", "revenue": 4.0, "orders": "1", "avg_amount": 4.0}
         ]})
     );
 
@@ -186,7 +184,7 @@ async fn aggregate_wire_example_filters_groups_and_orders_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["data"], 2);
+    assert_eq!(result["data"], "2");
 
     workers.shutdown().await.unwrap();
 }

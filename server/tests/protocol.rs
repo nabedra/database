@@ -309,15 +309,15 @@ fn query_depth_and_limits_are_enforced() {
 fn query_limit_accepts_unbounded_integer_wire_syntax() {
     let long_integer = "9".repeat(4096);
     let accepted = [
-        ("null", None),
-        ("0", Some(0)),
-        ("1", Some(1)),
-        ("100001", Some(100001)),
-        ("9223372036854775808", Some(1_u64 << 63)),
-        ("18446744073709551614", Some(u64::MAX - 1)),
-        ("18446744073709551615", Some(u64::MAX)),
-        ("18446744073709551616", Some(u64::MAX)),
-        (long_integer.as_str(), Some(u64::MAX)),
+        "null",
+        "0",
+        "1",
+        "100001",
+        "9223372036854775808",
+        "18446744073709551614",
+        "18446744073709551615",
+        "18446744073709551616",
+        long_integer.as_str(),
     ];
     let rejected = [
         "-1",
@@ -339,24 +339,39 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
         r#"{"$serde_json::private::RawValue":"18446744073709551616"}"#,
     ];
     for op in ["query.collect", "query.count", "query.explain"] {
-        let parse_limit = |literal: &str| {
+        let parse_limit = |literal: &str, oltp: bool| {
             let raw = format!(
                 r#"{{"request_id":"{ID}","operation":"{op}","payload":{{"table_id":"{ID}","query":{{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":{literal}}}}}}}"#
             );
-            parse_request(raw.as_bytes())
+            if oltp {
+                nabedra_database_server::protocol::parse_oltp_request(raw.as_bytes())
+            } else {
+                parse_request(raw.as_bytes())
+            }
         };
-        for (literal, expected) in accepted {
-            let parsed = parse_limit(literal).unwrap_or_else(|e| panic!("{op} {literal}: {e}"));
+        for literal in accepted {
+            let parsed =
+                parse_limit(literal, false).unwrap_or_else(|e| panic!("{op} {literal}: {e}"));
             let (Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p)) =
-                parsed.operation
+                &parsed.operation
             else {
                 panic!("expected query operation");
             };
-            assert_eq!(p.query.limit, expected, "{op} {literal}");
+            assert_eq!(
+                serde_json::to_string(&p.query.limit).unwrap(),
+                literal,
+                "{op}"
+            );
+            assert_eq!(
+                p.query.limit_u64(),
+                literal.parse::<u64>().ok(),
+                "{op} {literal}"
+            );
+            assert_eq!(parse_limit(literal, true).unwrap(), parsed);
         }
         for literal in rejected {
             assert_eq!(
-                parse_limit(literal).unwrap_err().code,
+                parse_limit(literal, false).unwrap_err().code,
                 ErrorCode::ValidationError,
                 "{op} {literal}"
             );
@@ -541,7 +556,7 @@ fn count_requests_and_results_have_no_legacy_table_ceiling() {
         let Operation::Count(payload) = request.operation else {
             panic!("count operation")
         };
-        assert_eq!(payload.query.limit, Some(n));
+        assert_eq!(payload.query.limit_u64(), Some(n));
         let response = SuccessResponse {
             request_id: uuid::Uuid::parse_str(ID).unwrap(),
             data: n,

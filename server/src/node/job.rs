@@ -15,6 +15,8 @@ use serde_json::value::RawValue;
 use std::{borrow::Cow, collections::BTreeSet, fmt};
 use uuid::Uuid;
 
+pub(super) const CAPTURED_JOB_VERSION: u32 = 2;
+
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 /// Escaped JSON row-array bound; the public response cap belongs to the reducer.
 pub const MAX_INTERNAL_ROW_BYTES: usize = 6 * MAX_DECODED_PARTITION_BYTES + 2;
@@ -404,7 +406,7 @@ impl From<PartitionFile> for FileInput {
 impl JobEnvelope {
     pub(super) fn count_failure(&self, phase: &'static str, error: impl std::fmt::Debug) {
         if matches!(&self.task, Task::Count { .. }) {
-            super::count_failure(self.operation_id, Some(self.ordinal), phase, error);
+            super::count_failure(self.operation_id, Some(self.job_id), phase, error);
         }
     }
 
@@ -427,6 +429,7 @@ impl JobEnvelope {
     pub(super) async fn validate_table_capture<B: crate::storage::ObjectStore>(
         &self,
         storage: &crate::storage::Storage<B>,
+        pool: &crate::worker_pool::WorkerPool,
         fence: crate::storage::CatalogFence,
     ) -> super::http::Result<()> {
         use super::http::unavailable;
@@ -467,38 +470,42 @@ impl JobEnvelope {
             self.count_failure("worker_pin_snapshot", ErrorCode::StorageUnavailable);
             return Err(unavailable());
         }
-        let index = storage
-            .open_range_index(self.table.id, &snapshot.index, snapshot.index.key_type)
-            .await
-            .map_err(|error| {
-                self.count_failure("worker_index_open", error);
-                unavailable()
-            })?;
+        let index = crate::engine::open_accounted_index(
+            storage,
+            pool,
+            self.table.id,
+            &snapshot.index,
+            false,
+        )
+        .await
+        .inspect_err(|error| self.count_failure("worker_index_open", error.code))?;
         match self.file() {
-            Some(file) => {
-                let located = index
-                    .shard_at(self.ordinal)
-                    .await
-                    .map_err(|error| {
-                        self.count_failure("worker_index_lookup", error);
-                        unavailable()
-                    })?
-                    .ok_or_else(|| {
-                        self.count_failure(
-                            "worker_index_lookup",
-                            crate::storage::StorageError::NotFound,
-                        );
-                        unavailable()
-                    })?;
-                if Some(located.shard.object_sha256) != capture.object_sha256
-                    || &FileInput::from(located.shard.file) != file
+            Some(file @ FileInput::Partition { range, .. }) => {
+                let located = match &range.lower {
+                    Some(lower) => index.route(lower).await,
+                    None => index.first_shard().await,
+                }
+                .map_err(|error| {
+                    self.count_failure("worker_index_lookup", error);
+                    unavailable()
+                })?
+                .ok_or_else(|| {
+                    self.count_failure(
+                        "worker_index_lookup",
+                        crate::storage::StorageError::NotFound,
+                    );
+                    unavailable()
+                })?;
+                let (shard, _endpoint_memory) = located.into_parts();
+                if Some(shard.object_sha256) != capture.object_sha256
+                    || &FileInput::from(shard.file) != file
                 {
                     self.count_failure("worker_index_shard", ErrorCode::StorageUnavailable);
                     return Err(unavailable());
                 }
             }
-            None if index.head().shard_count == 0 => {}
-            None => return Err(unavailable()),
+            None if index.head().is_empty() => {}
+            _ => return Err(unavailable()),
         }
         Ok(())
     }
@@ -525,20 +532,26 @@ impl JobEnvelope {
                     && binding.sequence > 0,
             )?;
         }
+        let version = if self.snapshot.table_capture.is_some() {
+            CAPTURED_JOB_VERSION
+        } else {
+            1
+        };
         check(
-            self.version == 1
+            self.version == version
                 && digest(&self.request_digest)
                 && safe(&self.snapshot.catalog_etag, MAX_CATALOG_ETAG_BYTES),
         )?;
         self.table.validate().map_err(|_| invalid())?;
         if let Some(capture) = &self.snapshot.table_capture {
+            check(self.ordinal == 0)?;
             let lower = match self.file() {
                 Some(FileInput::Partition { range, .. }) => {
                     check(capture.object_sha256.is_some())?;
                     range.lower.as_ref()
                 }
                 None => {
-                    check(capture.object_sha256.is_none() && self.ordinal == 0)?;
+                    check(capture.object_sha256.is_none())?;
                     check(matches!(&self.task, Task::Prepare { range, .. }
                         if range.lower.is_none() && range.upper.is_none()))?;
                     None
@@ -1188,7 +1201,7 @@ mod queue_binding_tests {
         )
     }
     #[test]
-    fn indexed_job_binds_file_bytes_and_preserves_a_wide_ordinal() {
+    fn indexed_job_binds_file_bytes_and_requires_the_captured_job_version() {
         let (mut job, _, _) = fixture();
         let file = PartitionFile {
             object: ObjectKey::partition(job.table.id, Uuid::from_u128(9), 0)
@@ -1210,12 +1223,13 @@ mod queue_binding_tests {
             pin_id: Some(Uuid::from_u128(10)),
             object_sha256: Some(object),
         });
-        job.ordinal = u64::from(u32::MAX) + 1;
         job.table.column_ids.insert("id".into(), 1);
         job.task = Task::Get {
             file: file.into(),
             key: Key::Int64(1),
         };
+        assert!(job.validate().is_err());
+        job.version = CAPTURED_JOB_VERSION;
         let decoded = parse_job(&encode_job(&job).unwrap()).unwrap();
         assert_eq!(decoded, job);
         assert!(decoded.verify_file_bytes(b"file").is_ok());

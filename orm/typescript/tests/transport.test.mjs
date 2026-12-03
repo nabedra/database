@@ -96,7 +96,7 @@ test("receipt identity and uncertain writes survive client and HTTP boundaries",
     if (fault === "expire") return outcomeError(404, "not_found", "receipt expired")
     if (authorization !== "Bearer token") return outcomeError(401, "unauthorized", "scope mismatch")
     const state = fault === "bad-state" ? "running" : "succeeded"
-    return reply(response, 200, { request_id: requestId, run_id: runId, state, result: ["ok"], error: null })
+    return reply(response, 200, { request_id: requestId, run_id: runId, state, result: "18446744073709551617", error: null })
   }))
 
   const endpoint = address + "/mount///"
@@ -117,18 +117,21 @@ test("receipt identity and uncertain writes survive client and HTTP boundaries",
   assert.equal(seen.length, preflight)
 
   const requestId = randomUUID()
-  const accepted = await transport.submit("table.list", {}, requestId)
+  const countPayload = { table_id: runId, query: {
+    select: null, filter: null, group_by: null, aggregates: null, order_by: null, limit: null,
+  } }
+  const accepted = await transport.submit("query.count", countPayload, requestId)
   assert.equal(accepted.state, "queued")
   const terminal = await new Transport(endpoint, "token").receipt(accepted.runId, accepted.requestId)
   assert.equal(terminal.requestId, requestId)
-  assert.deepEqual(terminal.result, ["ok"])
+  assert.equal(terminal.result, "18446744073709551617")
   fault = "receipt-busy"
   const beforeWait = seen.length
   const receipt = new RequestReceipt(requestId, runId, "queued", null, null, transport)
-  assert.deepEqual((await receipt.wait({ timeout: 2, pollInterval: 0.001 })).result, ["ok"])
+  assert.equal((await receipt.wait({ timeout: 2, pollInterval: 0.001 })).result, "18446744073709551617")
   assert.deepEqual(seen.slice(beforeWait).map(entry => entry.route),
     Array(2).fill(`/mount/v1/requests/${runId}/${requestId}`))
-  assert.equal((await transport.submit("table.list", {}, requestId)).runId, runId)
+  assert.equal((await transport.submit("query.count", countPayload, requestId)).runId, runId)
   await assert.rejects(transport.submit("table.describe", { name: "different" }, requestId), ConflictError)
   await assert.rejects(new Transport(endpoint, "different").receipt(runId, requestId), AuthenticationError)
   fault = "bad-state"

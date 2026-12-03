@@ -1,0 +1,12 @@
+id = "olap-growth-repeat-sdk"
+module = "orm-python"
+kinds = ["U"]
+guarantees = ["ORM-G01"]
+scenarios = []
+tiers = ["T1"]
+# SDK fixtures check public exports, validation, and response decoding.
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "sdk"]
+cwd = "."
+timeout_s = 1800
+needs = ["node", "python-orm"]
+result_parser = "exit-code"

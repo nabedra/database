@@ -1,0 +1,16 @@
+id = "olap-namespace-oracle"
+module = "olap"
+kinds = ["D", "U"]
+guarantees = ["OLAP-G04", "OLAP-G05", "OLAP-G06"]
+scenarios = ["R04", "T05", "T06", "U01"]
+tiers = ["T1"]
+command = ["bash", "-ec", '''
+test=storage::table_control::tests::namespace_oracle::seeded_namespace_matches_serial_oracle
+cargo test --manifest-path server/Cargo.toml --locked --no-default-features --features olap --lib "$test" -- --exact --nocapture
+python3 scripts/testing/repeat_gate.py --features olap --expect 1 --server-lib "$test"
+python3 scripts/testing/olap_namespace_mutants.py
+''']
+cwd = "."
+timeout_s = 3600
+needs = []
+result_parser = "exit-code"

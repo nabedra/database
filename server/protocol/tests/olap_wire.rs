@@ -382,3 +382,39 @@ fn count_column_accepts_each_existing_column_type() {
     let query: Query = serde_json::from_value(wire).unwrap();
     assert!(query.validate(&table.schema).is_err());
 }
+
+#[test]
+fn namespace_page_and_generation_lookup_are_olap_only() {
+    for (name, payload) in [
+        ("table.list_page", json!({})),
+        ("table.list_page", json!({"limit":1000,"cursor":TABLE_ID})),
+        ("table.describe_id", json!({"table_id":TABLE_ID})),
+    ] {
+        let wire = request_wire(name, payload);
+        let raw = bytes(&wire);
+        let request = parse_request(&raw).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert!(!request.operation.is_mutation());
+        assert_eq!(
+            request.operation.validate_oltp().unwrap_err().code,
+            ErrorCode::UnsupportedOperation
+        );
+        assert_eq!(
+            parse_oltp_request(&raw).unwrap_err().code,
+            ErrorCode::UnsupportedOperation
+        );
+    }
+
+    for payload in [
+        json!({"limit":0}),
+        json!({"limit":1001}),
+        json!({"cursor":"foreign"}),
+        json!({"limit":1,"after":"alpha"}),
+    ] {
+        let raw = bytes(&request_wire("table.list_page", payload));
+        assert_eq!(
+            parse_request(&raw).unwrap_err().code,
+            ErrorCode::ValidationError
+        );
+    }
+}

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -260,6 +261,31 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(store.request('GET', '/v1/objects/' + neighbor)[0], 200)
         self.assertEqual(post('delete_version', key=head, version_id=old_tag.strip('"'))[0], 400)
         self.assertEqual(post('list_versions', prefix=heads, cursor=None, limit=1)[0], 400)
+        entity = '9a9859aa-6ffa-4779-9db4-fa9f28fcede1'
+        pins = 'test/table-control/namespace-pins/'
+        cursors = 'test/table-control/namespace-cursors/'
+        pages = 'test/table-control/namespace-pages/'
+        pin = pins + entity + '.json'
+        cursor = cursors + entity + '.json'
+        page = pages + entity + '/Abc_01/' + 'a' * 64 + '.bin'
+        for scoped_prefix, entry in [(pins, pin), (cursors, cursor), (pages, page)]:
+            etag = put(entry)
+            self.assertEqual(list_page('list_versions', prefix=scoped_prefix,
+                                       cursor=None, limit=1)['versions'],
+                             [{'key': entry, 'version_id': etag.strip('"')}])
+            if scoped_prefix == pins:
+                self.assertEqual(list_page('list_keys', prefix=pins, after=None, limit=1),
+                                 {'keys': [pin], 'more': False})
+                self.assertEqual(list_page('list_versions', prefix=pin, cursor=None, limit=2),
+                                 {'versions': [{'key': pin, 'version_id': etag.strip('"')}],
+                                  'next': None})
+            else:
+                self.assertEqual(post('list_keys', prefix=scoped_prefix, after=None, limit=1)[0], 400)
+            self.assertEqual(post('delete_version', key=entry, version_id=etag.strip('"'))[0], 204)
+            self.assertEqual(store.request('GET', '/v1/objects/' + entry)[0], 404)
+        self.assertEqual(post('delete_version', key=pins+'not-a-uuid.json', version_id='g1')[0], 400)
+        self.assertEqual(post('delete_version', key=pages+entity+'/a/no-hash.bin',
+                              version_id='g1')[0], 400)
         self.assertEqual(post('list_versions', cursor={'key': neighbor, 'version_id': None}, **params)[0], 400)
         self.assertEqual(post('list_keys', prefix='test2/' + prefix[5:], after=None, limit=1)[0], 400)
         self.assertEqual(store.request('GET', '/v1/objects/test2/item')[0], 403)
@@ -271,6 +297,84 @@ class MaintenanceTests(unittest.TestCase):
         oversized = b' ' * (64 * 1024 + 1)
         self.assertEqual(store.request('POST', '/v1/maintenance', oversized,
                                        {'Content-Type': 'application/json'})[0], 413)
+
+
+    def test_exact_version_batch_is_scoped_atomic_and_replayable(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = StoreProcess(Path(temp.name) / 'store.sqlite', ('--namespace', 'test/'))
+        self.addCleanup(store.stop)
+        store.start()
+        prefix = 'test/tables/9a9859aa-6ffa-4779-9db4-fa9f28fcede1/'
+        route = '/v1/maintenance/delete_versions'
+        headers = {'Content-Type': 'application/json'}
+
+        capability = route + '/capability'
+        status, response_headers, body = store.request('POST', capability)
+        self.assertEqual((status, body), (204, b''))
+        self.assertEqual(response_headers['X-Nabedra-Storage-Capability'], 'delete_versions_v1')
+        self.assertEqual(store.request('POST', capability,
+                                       headers={'Authorization': 'Bearer wrong'})[0], 401)
+        self.assertEqual(store.request('POST', capability, b'x')[0], 413)
+        status, response_headers, body = store.request('POST', capability + '/unknown')
+        self.assertEqual((status, response_headers['Content-Length'], body), (404, '0', b''))
+
+        def put(key, match=None):
+            condition = {'If-None-Match': '*'} if match is None else {'If-Match': match}
+            status, response_headers, _ = store.request('PUT', '/v1/objects/' + key,
+                                                       b'data', condition)
+            self.assertEqual(status, 204)
+            return response_headers['ETag']
+
+        def get(key):
+            return store.request('GET', '/v1/objects/' + key)
+
+        def post(versions, extra_headers=None):
+            return store.request('POST', route, json.dumps({'versions': versions}).encode(),
+                                 {**headers, **(extra_headers or {})})
+
+        versions = []
+        for index in range(16):
+            key = prefix + str(index)
+            versions.append({'key': key, 'version_id': put(key).strip('"')})
+        stale = versions[14]
+        replacement = put(stale['key'], '"' + stale['version_id'] + '"')
+        missing = {'key': prefix + 'missing', 'version_id': 'g1'}
+        foreign = {**versions[-1], 'key': 'other/' + versions[-1]['key'].removeprefix('test/')}
+        self.assertEqual(post(versions + [foreign])[0], 400)
+        self.assertEqual(post(versions + [{**versions[-1], 'version_id': 'g1\x00'}])[0], 400)
+        self.assertEqual(post(versions, {'Authorization': 'Bearer wrong'})[0], 401)
+        self.assertEqual(post([])[0], 400)
+        self.assertEqual(post(versions[:1] * 1001)[0], 400)
+        duplicate = b'{"versions":[{"key":"a","key":"b","version_id":"g1"}]}'
+        self.assertEqual(store.request('POST', route, duplicate, headers)[0], 400)
+        self.assertEqual(store.request('POST', route, headers={**headers, 'Content-Length': str(8 * 1024 * 1024 + 1)})[0], 413)
+        self.assertEqual([get(entry['key'])[0] for entry in versions], [200] * 16)
+
+        with sqlite3.connect(store.database) as connection:
+            connection.execute(
+                "CREATE TRIGGER fail_delete BEFORE DELETE ON objects "
+                "WHEN OLD.key LIKE '%/15' BEGIN SELECT RAISE(ABORT, 'test failure'); END"
+            )
+        self.assertEqual(post(versions + [missing])[0], 503)
+        self.assertEqual([get(entry['key'])[0] for entry in versions], [200] * 16)
+        with sqlite3.connect(store.database) as connection:
+            connection.execute('DROP TRIGGER fail_delete')
+
+        # One request deletes 15 current versions and skips the stale version.
+        for _ in range(2):
+            status, _, body = post(versions)
+            self.assertEqual((status, body), (204, b''))
+            self.assertEqual([get(entry['key'])[0] for entry in versions],
+                             [404] * 14 + [200, 404])
+            self.assertEqual(get(stale['key'])[1]['ETag'], replacement)
+        self.assertEqual(post([missing])[0], 204)
+
+        store.stop()
+        store.start()
+        self.assertEqual([get(entry['key'])[0] for entry in versions],
+                         [404] * 14 + [200, 404])
+        self.assertEqual(get(stale['key'])[1]['ETag'], replacement)
 
 
 FAULT = 'X-Nabedra-Test-Fault'

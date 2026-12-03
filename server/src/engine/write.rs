@@ -1,6 +1,7 @@
 //! Route mutations through the captured range index and stage only changed shards.
 use super::{
-    Engine, ExecuteResult, evolve_snapshot, failure, mutation, partition, validate_row_mutation,
+    Engine, ExecuteResult, evolve_snapshot, failure, mutation, open_accounted_index, partition,
+    validate_row_mutation,
 };
 use crate::{
     protocol::{BatchPayload, ErrorCode, Operation, ProtocolError, TableDescriptor},
@@ -8,13 +9,13 @@ use crate::{
     snapshot::{self, EncodedPartition},
     storage::{
         IndexedShard, KeyRange, LocatedShard, ObjectHash, ObjectKey, ObjectStore, PartitionFile,
-        RangeIndex, RangeIndexHead, Storage, StorageError, TableSnapshot, WriteCondition,
+        RangeIndex, RangeIndexHead, RangeIndexPosition, Storage, StorageError, TableSnapshot,
+        WriteCondition,
     },
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream, stream::FuturesOrdered};
 use std::{
-    collections::BTreeMap,
     pin::pin,
     sync::{
         Arc,
@@ -95,14 +96,12 @@ impl<B: ObjectStore + 'static> Engine<B> {
     ) -> Result<(mutation::MutationResult, RangeIndexHead), ProtocolError> {
         let table = &base.descriptor;
         let table_id = table.id;
-        let key_type = table.schema[&table.key];
         let store = self.storage();
         validate_row_mutation(table, operation)?;
-        let index = store
-            .open_range_index(table_id, &base.index, key_type)
-            .await
-            .map_err(partition::storage_failure)?;
-        let mut jobs = BTreeMap::new();
+        let pool = self.worker_pool();
+        let index = open_accounted_index(store, pool, table_id, &base.index, false).await?;
+        let mut jobs: Vec<(RangeIndexPosition, Operation)> = Vec::new();
+        let mut prefetched = None;
         let mut result = mutation::MutationResult::Null;
         match operation {
             Operation::InsertMany(batch) => {
@@ -111,31 +110,31 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 rows.sort_unstable_by(|a, b| {
                     crate::query_semantics::compare(&a[&table.key], &b[&table.key])
                 });
-                let mut routed: Option<LocatedShard> = None;
+                let mut upper = None;
                 for row in rows {
                     let key = partition::row_key(table, row);
-                    if base.index.shard_count != 0 {
-                        let same_shard = routed
-                            .as_ref()
-                            .map(|located| located.shard.file.range.contains(&key, key_type))
-                            .transpose()
+                    if jobs.is_empty()
+                        || !index
+                            .below_upper_bound(&key, upper.as_ref())
+                            .await
                             .map_err(partition::storage_failure)?
-                            .unwrap_or(false);
-                        if !same_shard {
-                            routed = index
-                                .route(&key)
-                                .await
-                                .map_err(partition::storage_failure)?;
-                        }
+                    {
+                        let (position, end) = index
+                            .route_bounds(&key)
+                            .await
+                            .map_err(partition::storage_failure)?
+                            .unwrap_or_else(|| (RangeIndexPosition::first(), None));
+                        upper = end;
+                        jobs.push((
+                            position,
+                            Operation::InsertMany(BatchPayload {
+                                table_id,
+                                rows: Vec::new(),
+                            }),
+                        ));
                     }
-                    let ordinal = routed.as_ref().map_or(0, |located| located.ordinal);
-                    let job = jobs.entry(ordinal).or_insert_with(|| {
-                        Operation::InsertMany(BatchPayload {
-                            table_id,
-                            rows: Vec::new(),
-                        })
-                    });
-                    let Operation::InsertMany(batch) = job else {
+                    let (_, Operation::InsertMany(batch)) = jobs.last_mut().expect("routed shard")
+                    else {
                         unreachable!()
                     };
                     batch.rows.push(row.clone());
@@ -155,47 +154,70 @@ impl<B: ObjectStore + 'static> Engine<B> {
                         ));
                     }
                 };
-                let ordinal = index
+                prefetched = index
                     .route(&key)
                     .await
-                    .map_err(partition::storage_failure)?
-                    .map_or(0, |located| located.ordinal);
-                jobs.insert(ordinal, operation.clone());
+                    .map_err(partition::storage_failure)?;
+                let position = prefetched
+                    .as_ref()
+                    .map_or_else(RangeIndexPosition::first, |source| {
+                        source.lower_position.clone()
+                    });
+                jobs.push((position, operation.clone()));
             }
         }
+        let empty = index.head().is_empty();
+        // A single shard can reuse the open index. Other jobs keep only fences.
+        if !empty
+            && prefetched.is_none()
+            && let [(position, _)] = jobs.as_slice()
+        {
+            prefetched = index
+                .at_position(position)
+                .await
+                .map_err(partition::storage_failure)?;
+        }
+        drop(index);
         let mut next = base.index.clone();
         let object_ordinal = Arc::new(AtomicU32::new(0));
-        let pool = self.worker_pool();
         let parallelism = pool.worker_count().get();
         let mut running = FuturesOrdered::new();
         let staged = async {
             // Reserve memory in splice order. A later result holding its output
             // charge cannot block an earlier shard from obtaining its grant.
-            let captured = &index;
             let mut admissions = pin!(stream::iter(jobs.into_iter().rev()).then(
-                |(ordinal, job)| async move {
-                    let source = captured.shard_at(ordinal).await
-                        .map_err(partition::storage_failure)?
-                        .map(|located| located.shard);
+                |(position, job)| {
+                    let prefetched = prefetched.take();
+                    async move {
+                    let source = if prefetched.is_some() || empty {
+                        prefetched
+                    } else {
+                        let index = open_accounted_index(store, pool, table_id, &base.index, false).await?;
+                        index.at_position(&position).await.map_err(partition::storage_failure)?
+                    };
                     let request = pool.request_id();
                     let task_budget = pool.resources().task_memory_limit_bytes;
                     let budget = match &source {
                         Some(source) => {
+                            let task_budget = task_budget.saturating_sub(source.endpoint_bytes());
+                            let file = &source.shard.file;
                             let budget = mutation::rewrite_memory(
                                 table,
-                                &source.file,
+                                file,
                                 mutation::rewrite_inputs(&job),
                                 self.partition_size(),
                             )?
                             .min(task_budget);
-                            with_task_limit(budget, || check_task_memory(4 * source.file.byte_size))?;
+                            with_task_limit(budget, || check_task_memory(4 * file.byte_size))?;
                             budget
                         }
-                        None if captured.head().shard_count == 0 && ordinal == 0 => task_budget,
+                        None if empty => task_budget,
                         None => return Err(partition::storage_failure(StorageError::InvalidCatalog)),
                     };
-                    let charge = pool.scheduler().reserve_memory(request, 0, budget).await?;
-                    Ok::<_, ProtocolError>((ordinal, source, job, request, charge))
+                    let retains_endpoints = source.as_ref().is_some_and(|source| source.endpoint_bytes() != 0);
+                        let charge = partition::reserve_partition_memory(pool, request, budget, retains_endpoints).await?;
+                    Ok::<_, ProtocolError>((position, source, job, request, charge))
+                    }
                 }
             ));
             let mut exhausted = false;
@@ -203,29 +225,28 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 tokio::select! {
                     biased;
                     output = running.next(), if !running.is_empty() => {
-                        let (ordinal, prepared): (u64, PreparedShard) =
+                        let (position, prepared): (RangeIndexPosition, PreparedShard) =
                             output.expect("admitted shard")?;
                         if !matches!(operation, Operation::InsertMany(_)) {
                             result = prepared.applied;
                         }
                         if prepared.changed {
-                            let index = store
-                                .open_range_index(table_id, &next, key_type)
+                            let index = open_accounted_index(store, pool, table_id, &next, false).await?;
+                            next = splice_shard(&index, &position, prepared.replacements)
                                 .await
                                 .map_err(partition::storage_failure)?;
-                            next = splice_shard(&index, ordinal, prepared.replacements).await?;
                         }
                     }
                     input = admissions.next(), if !exhausted && running.len() < parallelism => {
                         if let Some(input) = input {
-                            let (ordinal, source, job, request, charge) = input?;
+                            let (position, source, job, request, charge) = input?;
                             let object_ordinal = object_ordinal.clone();
                             running.push_back(async move {
                                 self.prepare_shard(
                                     table, source, job, request, charge, decision_id, object_ordinal,
                                 )
                                 .await
-                                .map(|prepared| (ordinal, prepared))
+                                .map(|prepared| (position, prepared))
                             });
                         } else {
                             exhausted = true;
@@ -249,7 +270,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
     async fn prepare_shard(
         &self,
         table: &TableDescriptor,
-        source: Option<IndexedShard>,
+        source: Option<LocatedShard>,
         job: Operation,
         request: u64,
         charge: MemoryCharge,
@@ -259,11 +280,11 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let table_id = table.id;
         let input = if let Some(source) = source {
             // A captured index leaf has already validated the encoded size.
-            let key = ObjectKey::parse_partition(&source.file.object, table_id)
+            let key = ObjectKey::parse_partition(&source.shard.file.object, table_id)
                 .map_err(partition::storage_failure)?;
             let bytes = self
                 .storage()
-                .read(&key, source.file.byte_size as usize)
+                .read(&key, source.shard.file.byte_size as usize)
                 .await
                 .map_err(partition::storage_failure)?
                 .bytes;
@@ -296,11 +317,12 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 };
                 let (result, changed) = if let Some((source, bytes)) = input {
                     source
+                        .shard
                         .verify_bytes(&bytes)
                         .map_err(partition::storage_failure)?;
                     mutation::rewrite(
                         &worker_table,
-                        &source.file,
+                        &source.shard.file,
                         Bytes::from(bytes),
                         &job,
                         target,
@@ -332,51 +354,57 @@ impl<B: ObjectStore + 'static> Engine<B> {
     }
 }
 
-async fn splice_shard<B: ObjectStore>(
+/// Replace one shard in the staged root, retaining full coverage if it emptied.
+pub(crate) async fn splice_shard<B: ObjectStore>(
     index: &RangeIndex<'_, B>,
-    ordinal: u64,
+    position: &RangeIndexPosition,
     mut replacements: Vec<IndexedShard>,
-) -> Result<RangeIndexHead, ProtocolError> {
-    let source = index
-        .shard_at(ordinal)
-        .await
-        .map_err(partition::storage_failure)?;
-    let mut span = ordinal..ordinal;
-    if let Some(source) = source {
-        span.end = ordinal.checked_add(1).ok_or_else(ordinal_limit)?;
-        if let Some(last) = replacements.last_mut() {
-            // A deletion on the right may have extended this shard's upper
-            // fence since preparation. Its data and all split points still hold.
-            last.file.range.upper = source.shard.file.range.upper;
-        } else if index.head().shard_count > 1 {
-            // Extend a live neighbor to cover the emptied range. Use the staged
-            // root so adjacent empty ranges coalesce in descending order.
-            if let Some(mut right) = index
-                .shard_at(span.end)
-                .await
-                .map_err(partition::storage_failure)?
-            {
-                span.end = span.end.checked_add(1).ok_or_else(ordinal_limit)?;
-                right.shard.file.range.lower = source.shard.file.range.lower;
-                replacements.push(right.shard);
-            } else {
-                let mut left = index
-                    .shard_at(ordinal - 1)
-                    .await
-                    .map_err(partition::storage_failure)?
-                    .ok_or_else(ordinal_limit)?;
-                span.start -= 1;
-                left.shard.file.range.upper = None;
-                replacements.push(left.shard);
-            }
+) -> Result<RangeIndexHead, StorageError> {
+    let mut memory = Vec::new();
+    let (mut span, successor) = match index.at_position(position).await? {
+        Some(located) => {
+            let successor = located.upper_position.clone();
+            let (source, charge) = located.into_parts();
+            memory.extend(charge);
+            (source.file.range, successor)
         }
-    } else if index.head().shard_count != 0 || ordinal != 0 {
-        return Err(partition::storage_failure(StorageError::InvalidCatalog));
+        None if index.head().is_empty() && *position == RangeIndexPosition::first() => {
+            (FULL_RANGE, None)
+        }
+        None => return Err(StorageError::InvalidCatalog),
+    };
+    if let Some(last) = replacements.last_mut() {
+        // A deletion on the right can extend the last fence before this
+        // earlier rewrite reaches the staged root.
+        if last.file.range.upper != span.upper {
+            memory.extend(index.retain_range_copy(None, span.upper.as_ref())?);
+            last.file.range.upper = span.upper.clone();
+        }
+    } else if let Some(successor) = successor {
+        let (mut right, charge) = index
+            .at_position(&successor)
+            .await?
+            .ok_or(StorageError::InvalidCatalog)?
+            .into_parts();
+        memory.extend(charge);
+        memory
+            .extend(index.retain_range_copy(span.lower.as_ref(), right.file.range.upper.as_ref())?);
+        span.upper = right.file.range.upper.clone();
+        right.file.range.lower = span.lower.clone();
+        replacements.push(right);
+    } else if let Some(lower) = &span.lower {
+        let (mut left, charge) = index
+            .shard_before(lower)
+            .await?
+            .ok_or(StorageError::InvalidCatalog)?
+            .into_parts();
+        memory.extend(charge);
+        memory.extend(index.retain_range_copy(left.file.range.lower.as_ref(), None)?);
+        span.lower = left.file.range.lower.clone();
+        left.file.range.upper = None;
+        replacements.push(left);
     }
-    index
-        .splice(span, &replacements)
-        .await
-        .map_err(partition::storage_failure)
+    index.splice(&span, &replacements).await
 }
 
 fn apply_and_encode(

@@ -1,0 +1,23 @@
+id = "OLAP-WARM-STALE-READ-ATTEMPT"
+title = "An old read attempt can settle the rebased receipt after warm takeover"
+class = "fence-lifecycle-order"
+module = "olap"
+guarantees = ["OLAP-G07"]
+scenarios = ["R01", "R05", "R06", "F03"]
+found_by = "acceptance"
+found_date = "2026-12-03"
+lowest_regression = "server/src/node/queue_runtime.rs::old_read_error_cannot_settle_the_rebased_receipt_at_retry_limit"
+seed = "unknown"
+why_not_caught = "Earlier warm recovery checks did not deliver an error from a superseded read after the successor rebased its receipt at the retry limit."
+invariant_added = "Only the exact current attempt can change a receipt or its retry budget. A verified newer thawed term can redispatch a read while the original durable pin and physical worker charges remain available to old I/O."
+fix_commits = ["844bcae527053164782c29415ba963c3569bf172"]
+revert_patch_ok = false
+# The warm takeover process case passed 4/5 on 07d51586. One accepted read timed out
+# in https://github.com/nabedra/database/actions/runs/46991953457. The timeout
+# recorded the process symptom. The focused case injects the old error after
+# rebasing and verifies the successor receipt and retry budget stay intact.
+# The stale-error, local-retirement and pin-retention tests each passed 50/50
+# in https://github.com/nabedra/database/actions/runs/47071829994.
+# The warm process case passed 5/5 on the fix in
+# https://github.com/nabedra/database/actions/runs/47071830394.
+# The full revert conflicts at corpus baseline bdf8d679.

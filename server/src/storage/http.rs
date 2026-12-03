@@ -1,8 +1,8 @@
 //! Authenticated conditional-object HTTP transport. No redirects or PUT retries.
 
 use super::{
-    Download, KeyPage, Namespace, ObjectAccessError, ObjectKey, ObjectStore, StorageError,
-    VersionCursor, VersionPage, WriteCondition,
+    Download, KeyPage, Namespace, ObjectAccessError, ObjectKey, ObjectStore, ObjectVersion,
+    StorageError, VersionCursor, VersionPage, WriteCondition,
     listing::{
         check_cursor, check_delete_version, check_list_prefix, validate_limit,
         validate_version_page,
@@ -23,11 +23,13 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, ReadBuf},
+    sync::OnceCell,
     time::Sleep,
 };
 use tokio_util::io::StreamReader;
@@ -35,6 +37,11 @@ use tokio_util::io::StreamReader;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OBJECT: usize = 80 * 1024 * 1024;
+const MAX_KEY: usize = 4096;
+const MAX_DELETE_BATCH_BODY: usize = 8 * 1024 * 1024;
+const MAINTENANCE_PATH: &str = "/v1/maintenance";
+const DELETE_BATCH_PATH: &str = "/v1/maintenance/delete_versions";
+const DELETE_BATCH_CAPABILITY_PATH: &str = "/v1/maintenance/delete_versions/capability";
 
 /// Construct with `new(base_url, namespace, bearer_token, optional_ca_pem)`.
 /// Construction performs only local validation. Connect timeout is 5s and the
@@ -48,6 +55,7 @@ pub struct HttpStore {
     base: String,
     namespace: Namespace,
     authorization: HeaderValue,
+    delete_batch_supported: Arc<OnceCell<bool>>,
     #[cfg(test)]
     startup_ca_argument: Option<Vec<u8>>,
     /// Test-only: each queued value is sent once, on the next request, as
@@ -66,6 +74,15 @@ fn component_path(path: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
         })
 }
+fn empty_204_framing(headers: &HeaderMap) -> bool {
+    // The local store sends Content-Length: 0. Hyper suppresses 204
+    // bodies, so validate the framing directly before acknowledging writes.
+    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+    !headers.contains_key(header::TRANSFER_ENCODING)
+        && lengths.next().is_none_or(|value| value.as_bytes() == b"0")
+        && lengths.next().is_none()
+}
+
 // String tokens use a reversible Latin-1 mapping for RFC obs-text bytes.
 fn tag_bytes(tag: &str) -> Option<Vec<u8>> {
     let bytes: Vec<u8> = tag
@@ -136,7 +153,7 @@ impl HttpStore {
         }
         let ns = namespace.as_str().strip_suffix('/').ok_or(invalid)?;
         if !component_path(ns)
-            || namespace.as_str().len() + "catalog.json".len() > 4096
+            || namespace.as_str().len() + "catalog.json".len() > MAX_KEY
             || bearer_token.is_empty()
             || !bearer_token.bytes().all(|b| (33..=126).contains(&b))
         {
@@ -194,6 +211,7 @@ impl HttpStore {
             base: base_url.trim_end_matches('/').into(),
             namespace,
             authorization,
+            delete_batch_supported: Arc::default(),
             #[cfg(test)]
             startup_ca_argument: ca_pem.map(<[u8]>::to_vec),
             #[cfg(test)]
@@ -201,7 +219,7 @@ impl HttpStore {
         })
     }
     fn key(&self, key: &str) -> Result<ObjectKey, StorageError> {
-        if key.len() > 4096 || !component_path(key) {
+        if key.len() > MAX_KEY || !component_path(key) {
             return Err(StorageError::InvalidPath);
         }
         ObjectKey::parse_relative(
@@ -276,10 +294,20 @@ impl HttpStore {
         operation: Maintenance<'_>,
         expected_status: u16,
     ) -> Result<Bytes, StorageError> {
+        let bytes = serde_json::to_vec(&operation).map_err(|_| StorageError::Configuration)?;
+        self.maintenance_at(MAINTENANCE_PATH, bytes, expected_status)
+            .await
+    }
+
+    async fn maintenance_at(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        expected_status: u16,
+    ) -> Result<Bytes, StorageError> {
         // A whole page of 4 KiB ASCII keys, opaque IDs and JSON escapes.
         const MAX_RESPONSE: usize = 32 * 1024 * 1024;
-        let bytes = serde_json::to_vec(&operation).map_err(|_| StorageError::Configuration)?;
-        let mut request = self.request_at("POST", "/v1/maintenance", bytes)?;
+        let mut request = self.request_at("POST", path, bytes)?;
         request.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
@@ -290,7 +318,9 @@ impl HttpStore {
                 .request(request)
                 .await
                 .map_err(|_| StorageError::Unavailable)?;
-            if response.status().as_u16() != expected_status {
+            if response.status().as_u16() != expected_status
+                || (expected_status == 204 && !empty_204_framing(response.headers()))
+            {
                 return Err(StorageError::Unavailable);
             }
             Limited::new(response.into_body(), MAX_RESPONSE)
@@ -301,6 +331,37 @@ impl HttpStore {
         })
         .await
         .map_err(|_| StorageError::Unavailable)?
+    }
+    async fn probe_delete_batch(&self) -> Result<bool, StorageError> {
+        let request = self.request_at("POST", DELETE_BATCH_CAPABILITY_PATH, Vec::new())?;
+        let response = nabedra_rt::time::timeout(REQUEST_TIMEOUT, self.client.request(request))
+            .await
+            .map_err(|_| StorageError::Unavailable)?
+            .map_err(|_| StorageError::Unavailable)?;
+        let headers = response.headers();
+        match response.status().as_u16() {
+            204 if empty_204_framing(headers)
+                && headers
+                    .get_all("x-nabedra-storage-capability")
+                    .iter()
+                    .map(HeaderValue::as_bytes)
+                    .eq([b"delete_versions_v1".as_slice()]) =>
+            {
+                Ok(true)
+            }
+            // The legacy handler authenticates the probe before rejecting
+            // this unknown route with an explicitly empty response.
+            404 if !headers.contains_key(header::TRANSFER_ENCODING)
+                && headers
+                    .get_all(header::CONTENT_LENGTH)
+                    .iter()
+                    .map(HeaderValue::as_bytes)
+                    .eq([b"0".as_slice()]) =>
+            {
+                Ok(false)
+            }
+            _ => Err(StorageError::Unavailable),
+        }
     }
 }
 /// The authenticated origin applies its own namespace grant to each operation.
@@ -366,17 +427,8 @@ impl ObjectStore for HttpStore {
             412 => Err(StorageError::Conflict),
             400 | 401 | 403 | 411 | 413 | 414 | 417 => Err(StorageError::Unavailable),
             204 => {
-                // The helper sends exactly Content-Length: 0. Accept absent CL
-                // too, as HTTP defines 204 as bodyless. Never accept TE or a
-                // positive/duplicate CL even though Hyper suppresses 204 bodies.
                 let headers = response.headers();
-                let lengths: Vec<_> = headers.get_all(header::CONTENT_LENGTH).iter().collect();
-                if headers.contains_key(header::TRANSFER_ENCODING)
-                    || lengths.len() > 1
-                    || lengths
-                        .first()
-                        .is_some_and(|value| value.as_bytes() != b"0")
-                {
+                if !empty_204_framing(headers) {
                     return Err(StorageError::Ambiguous);
                 }
                 etag(headers).ok_or(StorageError::Ambiguous)
@@ -454,6 +506,44 @@ impl ObjectStore for HttpStore {
             .await?;
         Ok(())
     }
+
+    async fn delete_versions(&self, versions: &[ObjectVersion]) -> Result<(), StorageError> {
+        validate_limit(versions.len())?;
+        for version in versions {
+            check_delete_version(&self.namespace, &version.key, &version.version_id)?;
+            if version.key.len() > MAX_KEY
+                || !component_path(version.key.strip_suffix('/').unwrap_or(&version.key))
+            {
+                return Err(StorageError::InvalidPath);
+            }
+        }
+
+        // Probing with an empty body lets the legacy origin send its definitive
+        // response before a large request body can be cut off by a close.
+        if !*self
+            .delete_batch_supported
+            .get_or_try_init(|| self.probe_delete_batch())
+            .await?
+        {
+            for version in versions {
+                self.delete_version(&version.key, &version.version_id)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        #[derive(serde::Serialize)]
+        struct DeleteBatch<'a> {
+            versions: &'a [ObjectVersion],
+        }
+        let bytes = serde_json::to_vec(&DeleteBatch { versions })
+            .map_err(|_| StorageError::Configuration)?;
+        if bytes.len() > MAX_DELETE_BATCH_BODY {
+            return Err(StorageError::LimitExceeded);
+        }
+        self.maintenance_at(DELETE_BATCH_PATH, bytes, 204).await?;
+        Ok(())
+    }
 }
 struct DeadlineReader<R> {
     inner: Pin<Box<R>>,
@@ -487,6 +577,39 @@ mod maintenance_tests {
         net::TcpListener,
     };
 
+    async fn read_maintenance(
+        listener: &TcpListener,
+    ) -> (BufReader<tokio::net::TcpStream>, String, Value) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        let request = line;
+        let mut line = String::new();
+        let mut length: usize = 0;
+        let mut bearer = false;
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            bearer |= line.eq_ignore_ascii_case("authorization: Bearer test-token\r\n");
+        }
+        assert!(bearer);
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let body = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        (stream, request, body)
+    }
+
     #[tokio::test]
     async fn maintenance_uses_scoped_pagination_and_exact_version_deletes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -519,28 +642,9 @@ mod maintenance_tests {
                 ),
             ];
             for (expected, reply) in request_response {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = BufReader::new(stream);
-                let mut line = String::new();
-                stream.read_line(&mut line).await.unwrap();
-                assert_eq!(line, "POST /v1/maintenance HTTP/1.1\r\n");
-                let mut length: usize = 0;
-                let mut bearer = false;
-                loop {
-                    line.clear();
-                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                    bearer |= line.eq_ignore_ascii_case("authorization: Bearer test-token\r\n");
-                }
-                assert!(bearer);
-                let mut body = vec![0; length];
-                stream.read_exact(&mut body).await.unwrap();
-                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                let (mut stream, request, body) = read_maintenance(&listener).await;
+                assert_eq!(request, "POST /v1/maintenance HTTP/1.1\r\n");
+                assert_eq!(body, expected);
                 let response = match reply {
                     Some(reply) => {
                         let body = reply.to_string();
@@ -571,6 +675,185 @@ mod maintenance_tests {
             .delete_version(&key, &second.versions[0].version_id)
             .await
             .unwrap();
+        origin.await.unwrap();
+    }
+
+    const BATCH_REQUEST: &str = "POST /v1/maintenance/delete_versions HTTP/1.1\r\n";
+    const PROBE_REQUEST: &str = "POST /v1/maintenance/delete_versions/capability HTTP/1.1\r\n";
+    const SINGLE_REQUEST: &str = "POST /v1/maintenance HTTP/1.1\r\n";
+    const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn batch_probes_once_then_sends_one_authenticated_delete_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let namespace = Namespace::new("db").unwrap();
+        let prefix = format!("db/tables/{}/", uuid::Uuid::from_u128(1));
+        let versions: Vec<_> = (0..16)
+            .map(|index| ObjectVersion {
+                key: format!("{prefix}object-{index}"),
+                version_id: format!("g{index}"),
+            })
+            .collect();
+        let store = HttpStore::new(&base, namespace, "test-token", None).unwrap();
+
+        let sent = versions.clone();
+        let failures = [
+            (400, ""),
+            (401, ""),
+            (403, ""),
+            (404, ""),
+            (413, ""),
+            (500, ""),
+            (503, ""),
+        ];
+        let malformed_probes = [
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nX-Nabedra-Storage-Capability: delete_versions_v1\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nX-Nabedra-Storage-Capability: delete_versions_v1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nX-Nabedra-Storage-Capability: delete_versions_v1\r\nX-Nabedra-Storage-Capability: delete_versions_v1\r\nConnection: close\r\n\r\n",
+        ];
+        let malformed_acks = [
+            "HTTP/1.1 204 No Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        ];
+        let origin = tokio::spawn(async move {
+            for response in malformed_probes {
+                let (mut stream, request, body) = read_maintenance(&listener).await;
+                assert_eq!(request, PROBE_REQUEST);
+                assert!(body.is_null());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            let (mut stream, request, body) = read_maintenance(&listener).await;
+            assert_eq!(request, PROBE_REQUEST);
+            assert!(body.is_null());
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nX-Nabedra-Storage-Capability: delete_versions_v1\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            drop(stream);
+
+            for _ in 0..2 {
+                let (mut stream, request, body) = read_maintenance(&listener).await;
+                assert_eq!(request, BATCH_REQUEST);
+                assert_eq!(body, json!({"versions": sent}));
+                stream.write_all(NO_CONTENT).await.unwrap();
+            }
+            for (status, reply) in failures {
+                let (mut stream, request, body) = read_maintenance(&listener).await;
+                assert_eq!(request, BATCH_REQUEST);
+                assert_eq!(body, json!({"versions": &sent[..2]}));
+                stream
+                    .write_all(format!(
+                        "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    ).as_bytes())
+                    .await
+                    .unwrap();
+            }
+            for response in malformed_acks {
+                let (mut stream, request, body) = read_maintenance(&listener).await;
+                assert_eq!(request, BATCH_REQUEST);
+                assert_eq!(body, json!({"versions": &sent[..2]}));
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            // Dropping the accepted request before responding is ambiguous.
+            let (_, request, _) = read_maintenance(&listener).await;
+            assert_eq!(request, BATCH_REQUEST);
+        });
+
+        assert_eq!(
+            store.delete_versions(&[]).await,
+            Err(StorageError::LimitExceeded)
+        );
+        let too_many = vec![versions[0].clone(); crate::storage::listing::MAX_LIST_PAGE + 1];
+        assert_eq!(
+            store.delete_versions(&too_many).await,
+            Err(StorageError::LimitExceeded)
+        );
+        let mut invalid = versions.clone();
+        invalid.last_mut().unwrap().key = format!("foreign/{prefix}object");
+        assert_eq!(
+            store.delete_versions(&invalid).await,
+            Err(StorageError::InvalidPath)
+        );
+
+        for _ in malformed_probes {
+            assert_eq!(
+                store.delete_versions(&versions).await,
+                Err(StorageError::Unavailable)
+            );
+        }
+        store.delete_versions(&versions).await.unwrap();
+        store.clone().delete_versions(&versions).await.unwrap();
+        for _ in 0..=failures.len() + malformed_acks.len() {
+            assert_eq!(
+                store.delete_versions(&versions[..2]).await,
+                Err(StorageError::Unavailable)
+            );
+        }
+        origin.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_legacy_probe_precedes_any_mutation_with_a_maximal_input() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let namespace = Namespace::new("db").unwrap();
+        let prefix = format!("db/tables/{}/", uuid::Uuid::from_u128(1));
+        let version = ObjectVersion {
+            key: format!("{prefix}{}", "x".repeat(4096 - prefix.len())),
+            version_id: "\\".repeat(1024),
+        };
+        let versions = vec![version.clone(); crate::storage::listing::MAX_LIST_PAGE];
+        let store = HttpStore::new(&base, namespace, "test-token", None).unwrap();
+
+        let origin = tokio::spawn(async move {
+            for (status, reply) in [
+                (400, ""),
+                (401, ""),
+                (404, "unexpected response"),
+                (404, ""),
+            ] {
+                let (mut stream, request, body) = read_maintenance(&listener).await;
+                assert_eq!(request, PROBE_REQUEST);
+                assert!(body.is_null());
+                stream
+                    .write_all(format!(
+                        "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    ).as_bytes())
+                    .await
+                    .unwrap();
+            }
+
+            // Fail the first single delete of the maximal batch, then replay
+            // a smaller list through the same cached legacy capability.
+            for status in [503, 204, 204] {
+                let (mut stream, request, body) = read_maintenance(&listener).await;
+                assert_eq!(request, SINGLE_REQUEST);
+                assert_eq!(
+                    body,
+                    json!({"operation":"delete_version","key":version.key,"version_id":version.version_id})
+                );
+                if status == 204 {
+                    stream.write_all(NO_CONTENT).await.unwrap();
+                } else {
+                    stream
+                        .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        for _ in 0..4 {
+            assert_eq!(
+                store.delete_versions(&versions).await,
+                Err(StorageError::Unavailable)
+            );
+        }
+        store.clone().delete_versions(&versions[..2]).await.unwrap();
         origin.await.unwrap();
     }
 }

@@ -14,7 +14,7 @@ use crate::{
     scheduling::{MemoryCharge, check_task_memory, with_task_limit},
     snapshot,
     storage::{
-        IndexedShard, KeyRange, ObjectHash, ObjectKey, ObjectStore, PartitionFile, Storage,
+        KeyRange, LocatedShard, ObjectHash, ObjectKey, ObjectStore, PartitionFile, Storage,
         StorageError,
     },
     worker_pool::WorkerPool,
@@ -26,28 +26,35 @@ use std::{cmp::Ordering, sync::Arc};
 pub(super) enum ReadFile {
     Legacy { object: String, row_count: u64 },
     Partition(PartitionFile),
-    Indexed(IndexedShard),
+    Indexed(Arc<LocatedShard>),
 }
 
 impl ReadFile {
+    fn endpoint_bytes(&self) -> u64 {
+        match self {
+            Self::Indexed(located) => located.endpoint_bytes(),
+            _ => 0,
+        }
+    }
+
     pub(super) fn partition(&self) -> Option<&PartitionFile> {
         match self {
             Self::Partition(file) => Some(file),
-            Self::Indexed(shard) => Some(&shard.file),
+            Self::Indexed(located) => Some(&located.shard.file),
             Self::Legacy { .. } => None,
         }
     }
 
     fn digest(&self) -> Option<ObjectHash> {
         match self {
-            Self::Indexed(shard) => Some(shard.object_sha256),
+            Self::Indexed(located) => Some(located.shard.object_sha256),
             _ => None,
         }
     }
 
     pub(super) fn verify_digest(&self, bytes: &[u8]) -> Result<(), ProtocolError> {
-        if let Self::Indexed(shard) = self {
-            shard.verify_bytes(bytes).map_err(storage_failure)?;
+        if let Self::Indexed(located) = self {
+            located.shard.verify_bytes(bytes).map_err(storage_failure)?;
         }
         Ok(())
     }
@@ -112,13 +119,31 @@ pub(crate) async fn download_file_reserving<B: ObjectStore>(
     let budget = pool.resources().task_memory_limit_bytes;
     let reserve = reserve.min(budget);
     let (object, cap) = download_shape(table, &file, reserve)?;
-    let charge = pool.scheduler().reserve_memory(request, 0, reserve).await?;
+    let charge =
+        reserve_partition_memory(pool, request, reserve, file.endpoint_bytes() != 0).await?;
     let bytes = download_bytes(storage, &file, &object, cap).await?;
     Ok(DownloadedFile {
         file,
         bytes,
         charge,
     })
+}
+
+/// Avoid waiting on a dependent file grant while a request owns endpoint
+/// buffers that another request may need in order to finish its own grant.
+pub(super) async fn reserve_partition_memory(
+    pool: &WorkerPool,
+    request: u64,
+    bytes: u64,
+    retains_endpoints: bool,
+) -> Result<MemoryCharge, ProtocolError> {
+    if retains_endpoints {
+        pool.scheduler()
+            .reserve_dependent_memory(request, 0, bytes)
+            .await
+    } else {
+        pool.scheduler().reserve_memory(request, 0, bytes).await
+    }
 }
 
 fn download_shape(
@@ -432,6 +457,7 @@ pub(super) async fn for_each_downloaded<B, I, T, S, F, C>(
     inputs: Vec<(usize, I)>,
     select: S,
     task: PartitionTask<'_>,
+    retains_endpoints: bool,
     work: F,
     mut consume: C,
 ) -> Result<(), ProtocolError>
@@ -453,7 +479,6 @@ where
     let mut running = FuturesUnordered::new();
     let mut error = None;
     let resources = pool.resources();
-    let task_limit = resources.task_memory_limit_bytes;
     let parallelism = pool.worker_count().get();
     loop {
         while error.is_none() && running.len() < parallelism {
@@ -461,6 +486,8 @@ where
                 break;
             };
             let selected = select(&input);
+            let endpoints = selected.as_ref().map_or(0, ReadFile::endpoint_bytes);
+            let task_limit = resources.task_memory_limit_bytes.saturating_sub(endpoints);
             let budget = task.memory(&table, selected.as_ref(), task_limit);
             let work = work.clone();
             let table = table.clone();
@@ -470,10 +497,8 @@ where
                     .as_ref()
                     .map(|file| download_shape(&table, file, task_limit))
                     .transpose()?;
-                let charge = pool
-                    .scheduler()
-                    .reserve_memory(request, 0, budget.min(task_limit))
-                    .await?;
+                let charge =
+                    reserve_partition_memory(pool, request, budget, retains_endpoints).await?;
                 let cache = selected.as_ref().and_then(|selected| {
                     let file = selected.partition()?;
                     prepare_cache(

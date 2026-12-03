@@ -81,7 +81,8 @@ impl PreparedPublication {
         decision: Decision,
     ) -> Result<Self, StorageError> {
         let old = base.catalog();
-        if decision.id == old.commit_id
+        if decision.version != Decision::LEGACY_FORMAT
+            || decision.id == old.commit_id
             || decision.parent != old.decision_head
             || decision.base_revision != old.revision
             || old.revision.checked_add(1) != Some(decision.revision)

@@ -246,6 +246,12 @@ test("managed serve negotiates the provider bridge and reaps startup failures", 
   assert.deepEqual(JSON.parse(failureLine), { code: "bind_failed" })
   failed.lines.close()
   assert.deepEqual(await within(failed.finished, 15_000, "fatal fixture did not exit"), [1, null])
+
+  const foreign = run("foreign_recovery")
+  const [foreignLine] = await within(once(foreign.lines, "line"), 15_000, "foreign recovery frame was accepted")
+  assert.deepEqual(JSON.parse(foreignLine), { code: "protocol_error" })
+  foreign.lines.close()
+  assert.deepEqual(await within(foreign.finished, 15_000, "foreign recovery fixture did not exit"), [1, null])
 })
 
 const liveBinary = process.env.NABEDRA_TEST_SERVER_BINARY

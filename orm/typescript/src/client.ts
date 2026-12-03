@@ -1,8 +1,9 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { ProtocolError, TransportError, ValidationError } from "./errors.js"
+import { NabedraError, NotFoundError, ProtocolError, TransportError, ValidationError } from "./errors.js"
 import { tableFromDescriptor, type Table } from "./table.js"
 import {
   floatToken,
+  hasFields,
   isJsonObject,
   retryableRead,
   Transport,
@@ -49,7 +50,28 @@ export interface RequestReceiptWaitOptions {
   pollInterval?: number
 }
 
+/** A name and table generation captured in an OLAP membership snapshot. */
+export class TableMembership {
+  constructor(readonly name: string, readonly tableId: string) {
+    Object.freeze(this)
+  }
+}
+
+interface MembershipPage {
+  entries: TableMembership[]
+  next: string | null
+}
+
+const tablePageSize = 100
+const maxTablePageSize = 1000
 const terminalStates: ReadonlySet<ReceiptState> = new Set(["succeeded", "failed", "abandoned"])
+
+function tableUuid(value: unknown, ErrorType: typeof NabedraError = ValidationError): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/.test(value)) {
+    throw new ErrorType("Table identity or cursor must be a canonical UUID")
+  }
+  return value
+}
 
 function scalarToken(value: unknown): unknown {
   return typeof value === "number" ? floatToken(value) : value
@@ -219,7 +241,82 @@ export class Database {
     })
   }
 
+  /** Read the current descriptor of an exact OLAP table generation. */
+  async tableById(tableId: string): Promise<Table> {
+    tableId = tableUuid(tableId)
+    return this.#transport.request("table.describe_id", { table_id: tableId }, (data) => {
+      const table = tableFromDescriptor(this.#transport, data)
+      if (table.id !== tableId) throw new ProtocolError("Described table ID does not match requested ID")
+      return table
+    })
+  }
+
+  /** Yield sorted OLAP names and IDs from one snapshot, a page at a time. */
+  async *tableMemberships(pageSize: number = tablePageSize): AsyncIterableIterator<TableMembership> {
+    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > maxTablePageSize) {
+      throw new ValidationError("Table page size must be an integer from 1 to 1000")
+    }
+    yield* this.#tableMemberships(await this.#membershipPage(pageSize), pageSize)
+  }
+
+  async *#tableMemberships(page: MembershipPage, limit: number): AsyncIterableIterator<TableMembership> {
+    let lastName: string | null = null
+    while (true) {
+      yield* page.entries
+      if (page.next === null) return
+      if (page.entries.length > 0) lastName = page.entries[page.entries.length - 1].name
+      page = await this.#membershipPage(limit, page.next, lastName)
+    }
+  }
+
+  #membershipPage(limit: number, cursor: string | null = null, lastName: string | null = null): Promise<MembershipPage> {
+    return this.#transport.request("table.list_page", { limit, ...(cursor === null ? {} : { cursor }) }, (data) => {
+      if (!hasFields(data, "entries", "next") || !Array.isArray(data.entries) || data.entries.length > limit) {
+        throw new ProtocolError("Invalid table membership page")
+      }
+      const next = data.next === null ? null : tableUuid(data.next, ProtocolError)
+      if (next !== null && next === cursor) throw new ProtocolError("Table membership cursor did not advance")
+      const seenIds = new Set<string>()
+      let previous = lastName
+      const entries = data.entries.map((entry: unknown) => {
+        if (!hasFields(entry, "name", "table_id")) throw new ProtocolError("Invalid table membership entry")
+        const name = validateIdentifier(entry.name)
+        const tableId = tableUuid(entry.table_id, ProtocolError)
+        if ((previous !== null && name <= previous) || seenIds.has(tableId)) {
+          throw new ProtocolError("Table memberships must have sorted unique names and unique IDs")
+        }
+        seenIds.add(tableId)
+        previous = name
+        return new TableMembership(name, tableId)
+      })
+      return { entries, next }
+    })
+  }
+
+  /** Load live descriptors for captured memberships, sorted by name. */
   async tables(): Promise<Table[]> {
+    let page: MembershipPage
+    try {
+      page = await this.#membershipPage(tablePageSize)
+    } catch (error) {
+      if (error instanceof NabedraError && error.code === "unsupported_operation") return this.#legacyTables()
+      throw error
+    }
+
+    const tables: Table[] = []
+    for await (const entry of this.#tableMemberships(page, tablePageSize)) {
+      try {
+        const table = await this.tableById(entry.tableId)
+        if (table.name !== entry.name) throw new ProtocolError("Described table name does not match captured membership")
+        tables.push(table)
+      } catch (error) {
+        if (!(error instanceof NotFoundError)) throw error
+      }
+    }
+    return tables
+  }
+
+  #legacyTables(): Promise<Table[]> {
     return this.#transport.request("table.list", {}, (data) => {
       if (!Array.isArray(data)) throw new ProtocolError("Expected a table descriptor list")
       const tables = data.map((item: unknown) => tableFromDescriptor(this.#transport, item))

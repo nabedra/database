@@ -310,7 +310,7 @@ async fn st01_partition_and_group_replay_matches_serial_query() {
         [3, 17, 19, 21, 23].map(|id| Scalar::Utf8(format!("row-{id}-é")))
     );
 
-    query.limit = Some(0);
+    query.limit = Some(0_u64.into());
     let zero = Arc::new(PinnedScan::capture(&catalog, table.id, query.clone()).unwrap());
     fixture.storage.backend().reads.lock().unwrap().clear();
     assert!(
@@ -403,13 +403,13 @@ async fn st04_stream_authorization_checks_only_examined_files() {
             &fixture.storage,
             &fixture.pool,
             scan.clone(),
-            first,
+            first.clone(),
             options(BatchFormat::Rows, 13),
         )
         .await
         .unwrap();
     fixture.storage.backend().reads.lock().unwrap().clear();
-    scan.authorize_examined(&fixture.storage, &fixture.pool, first, batch.cursor)
+    scan.authorize_examined(&fixture.storage, &fixture.pool, &first, &batch.cursor)
         .await
         .unwrap();
     {
@@ -422,7 +422,7 @@ async fn st04_stream_authorization_checks_only_examined_files() {
             &fixture.storage,
             &fixture.pool,
             scan.clone(),
-            batch.cursor,
+            batch.cursor.clone(),
             options(BatchFormat::Rows, 2),
         )
         .await
@@ -431,8 +431,8 @@ async fn st04_stream_authorization_checks_only_examined_files() {
     scan.authorize_examined(
         &fixture.storage,
         &fixture.pool,
-        batch.cursor,
-        successor.cursor,
+        &batch.cursor,
+        &successor.cursor,
     )
     .await
     .unwrap();
@@ -446,7 +446,7 @@ async fn st04_stream_authorization_checks_only_examined_files() {
             &fixture.storage,
             &fixture.pool,
             scan.clone(),
-            successor.cursor,
+            successor.cursor.clone(),
             BatchOptions {
                 drop_last: true,
                 ..options(BatchFormat::Rows, 32)
@@ -459,12 +459,12 @@ async fn st04_stream_authorization_checks_only_examined_files() {
     scan.authorize_examined(
         &fixture.storage,
         &fixture.pool,
-        successor.cursor,
-        eof.cursor,
+        &successor.cursor,
+        &eof.cursor,
     )
     .await
     .unwrap();
-    scan.authorize_examined(&fixture.storage, &fixture.pool, eof.cursor, eof.cursor)
+    scan.authorize_examined(&fixture.storage, &fixture.pool, &eof.cursor, &eof.cursor)
         .await
         .unwrap();
     {
@@ -524,7 +524,7 @@ async fn st02_oversize_or_dropped_tail_returns_charges_and_preserves_cursor() {
                 &fixture.storage,
                 &fixture.pool,
                 scan.clone(),
-                cursor,
+                cursor.clone(),
                 BatchOptions {
                     max_batch_bytes: 64,
                     ..opts
@@ -570,7 +570,7 @@ async fn st02_oversize_or_dropped_tail_returns_charges_and_preserves_cursor() {
                 &fixture.storage,
                 &fixture.pool,
                 scan.clone(),
-                first.cursor,
+                first.cursor.clone(),
                 opts,
             )
             .await
@@ -593,7 +593,7 @@ async fn st02_oversize_or_dropped_tail_returns_charges_and_preserves_cursor() {
                 &fixture.storage,
                 &fixture.pool,
                 scan.clone(),
-                first.cursor,
+                first.cursor.clone(),
                 BatchOptions {
                     max_batch_bytes: 64,
                     ..opts
@@ -774,4 +774,60 @@ async fn st01_st02_u01_local_serve_streams_over_one_connection() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn stream_checkpoint_preserves_limits_above_one_word() {
+    let limit = serde_json::from_str("18446744073709551616").unwrap();
+    let mut cursor = Cursor {
+        position: Position::indexed(RangeIndexPosition::first(), 0),
+        end: Position::end(),
+        matches_remaining: Some(limit),
+    };
+    cursor.visit(false);
+    assert!(!cursor.exhausted());
+    let wire = serde_json::to_vec(&cursor).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&wire).unwrap()["matches_remaining"]
+            .to_string(),
+        "18446744073709551616",
+    );
+    let mut resumed: Cursor = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(resumed, cursor);
+    resumed.visit(true);
+    assert_eq!(
+        resumed
+            .matches_remaining
+            .as_ref()
+            .and_then(QueryLimit::as_u64),
+        Some(u64::MAX)
+    );
+    resumed.visit(true);
+    assert_eq!(
+        resumed
+            .matches_remaining
+            .as_ref()
+            .and_then(QueryLimit::as_u64),
+        Some(u64::MAX - 1)
+    );
+    assert!(!resumed.exhausted());
+
+    for (wide, remaining) in [
+        ("10000000000000000000000000", "9999999999999999999999999"),
+        ("18446744073709551617", "18446744073709551616"),
+    ] {
+        resumed.matches_remaining = serde_json::from_str(wide).unwrap();
+        resumed.visit(true);
+        assert_eq!(
+            resumed.matches_remaining.as_ref().unwrap().to_string(),
+            remaining
+        );
+    }
+
+    resumed.matches_remaining = None;
+    resumed.visit(true);
+    assert!(!resumed.exhausted());
+    resumed.matches_remaining = Some(1_u64.into());
+    resumed.visit(true);
+    assert!(resumed.exhausted());
 }

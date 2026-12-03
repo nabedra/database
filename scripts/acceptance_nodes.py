@@ -167,8 +167,8 @@ def write(path, value):
     path.chmod(0o600)
 
 
-def call(base, operation, payload, token, request_id=None):
-    conn = http.client.HTTPConnection(*target(base), timeout=30)
+def call(base, operation, payload, token, request_id=None, *, timeout=30):
+    conn = http.client.HTTPConnection(*target(base), timeout=timeout)
     try:
         body = json.dumps({"request_id": request_id or str(uuid.uuid4()),
                            "operation": operation, "payload": payload})
@@ -280,7 +280,7 @@ def run(binary):
             status, value = call(api_door.url, "query.collect", query, auth["data_token"])
             assert status == 200 and value["data"] == rows, value
             status, value = call(api_door.url, "query.count", query, auth["data_token"])
-            assert status == 200 and value["data"] == len(rows), value
+            assert status == 200 and value["data"] == str(len(rows)), value
             # A partition worker detects an existing primary key. A stale
             # table ID is detected by the coordinator. Both must preserve
             # their own diagnostics through queued settlement and public HTTP.

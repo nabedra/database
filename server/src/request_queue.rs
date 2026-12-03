@@ -346,9 +346,11 @@ fn initial_read_reservation(
             // Settlement charges the encoded size before it reports success.
             let query = &payload.query;
             let rows = match (&query.aggregates, &query.group_by) {
-                (Some(_), None) => Some(query.limit.map_or(1, |limit| limit.min(1))),
+                (Some(_), None) => Some(query.limit_u64().unwrap_or(1).min(1)),
                 _ => query
                     .limit
+                    .as_ref()
+                    .map(|limit| limit.as_u64().unwrap_or(u64::MAX))
                     .or(estimate_unlimited_collects.then_some(ESTIMATED_UNLIMITED_COLLECT_ROWS)),
             };
             Some(rows.map_or(protocol::MAX_BODY_BYTES, |rows| {

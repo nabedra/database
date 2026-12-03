@@ -39,7 +39,9 @@ if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', init.get('name', '')) is None:
     sys.exit(24)
 Path(os.environ['STATE']).with_suffix('.init').write_text(json.dumps(init))
 r={'version':1,'type':'prepared','cluster_id':'11111111-1111-4111-8111-111111111111','bound_url':'http://127.0.0.1:8000','authorize_url':None}
-send(r); receive(); del r['authorize_url']; r['type']='ready'; send(r)
+send(r); receive()
+send({'version':1,'type':'recovering','cluster_id':r['cluster_id']})
+del r['authorize_url']; r['type']='ready'; send(r)
 receive()
 '''.replace('@VERSION@', CLI_VERSION)
 

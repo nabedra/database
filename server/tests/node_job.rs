@@ -414,6 +414,8 @@ fn captured_shard_job_binds_the_table_schema_pin_and_digest() {
     });
     wire["job_id"] = json!("21c717f4-c158-31ca-489b-22afd8be8d06");
     let parse = |value: &Value| parse_job(&serde_json::to_vec(value).unwrap());
+    assert!(parse(&wire).is_err()); // Captured work requires job wire version 2.
+    wire["version"] = json!(2);
     let first = parse(&wire).unwrap();
     assert_eq!(parse_job(&encode_job(&first).unwrap()).unwrap(), first);
     let mut retry = wire.clone();

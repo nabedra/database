@@ -9,7 +9,67 @@ use crate::{
 use serde_json::json;
 use std::time::Duration;
 
+mod namespace_oracle;
+
 const NS: &str = "sharded/";
+
+#[tokio::test]
+async fn warm_replayed_read_does_not_release_the_original_pin_during_drop() {
+    use crate::{
+        config::WorkerResources,
+        node::queue_runtime::{QueueCapture, release_settled_capture},
+        scheduling::ResourceScheduler,
+    };
+    let store = storage(SimObjectStore::new());
+    let old = fence(1);
+    let next = fence(2);
+    store.initialize_table_namespace(old, None).await.unwrap();
+    let table = id(10);
+    reserve(&store, old, table, "a", 100).await;
+    store.finish_table_create(old, table, "a").await.unwrap();
+    let pin = id(300);
+    let captured = store.pin_table_reader(table, old, pin).await.unwrap();
+    let file = ObjectKey::partition(table, id(400), 0);
+    store
+        .put(&file, vec![1], WriteCondition::Create)
+        .await
+        .unwrap();
+    let peer = ResourceScheduler::new(vec![(0, WorkerResources::default())]).unwrap();
+    let late_reader = peer.charge_memory(0, 1024).unwrap();
+
+    store
+        .freeze_table_namespace(old, next, FenceTransition::Takeover)
+        .await
+        .unwrap();
+    store.recover_table_namespace(next).await.unwrap();
+    drop_table(&store, store.load_table_head(table).await.unwrap()).await;
+    store.finish_table_drop(next, table).await.unwrap();
+
+    release_settled_capture(
+        &store,
+        Some(QueueCapture::Reader {
+            table,
+            pin,
+            index: captured.snapshot().index.clone(),
+        }),
+        next,
+    )
+    .await;
+    assert_eq!(store.load_reader_pin(table, pin).await.unwrap(), captured);
+    assert_eq!(
+        store.sweep_retired_table(table, 16).await.unwrap(),
+        SweepOutcome::Pinned
+    );
+    assert_eq!(
+        store.read(&file, 1).await.unwrap().bytes,
+        vec![1],
+        "the late old read can still fetch physical data"
+    );
+    assert!(!store.resume_reader_pin_release(table, pin).await.unwrap());
+    assert_eq!(peer.usage(), vec![(0, 0, 1024)]);
+    drop(late_reader);
+    assert_eq!(peer.usage(), vec![(0, 0, 0)]);
+}
 
 #[tokio::test]
 async fn retired_stream_pin_cutoff_fences_missing_activity_and_spares_query() {
@@ -173,11 +233,11 @@ fn decision(
     let request_id = id(request);
     let base_revision = base.map_or(0, LoadedTableHead::revision);
     Decision {
-        version: 1,
+        version: Decision::TABLE_FORMAT,
         id: id(commit),
         parent: base.and_then(LoadedTableHead::decision_head),
         base_revision,
-        revision: base_revision + 1,
+        revision: base_revision.saturating_add(1),
         request_id,
         request_body: json!({"request_id": request_id, "operation": operation, "payload": payload})
             .to_string(),
@@ -328,7 +388,10 @@ async fn takeover_recovers_reserved_create_without_a_head_and_fences_old_puts() 
     let create = reserve(&store, fence(1), a, "a", 100).await;
     assert_eq!(store.load_table_head(a).await, Err(StorageError::NotFound));
     assert_eq!(
-        store.load_table_namespace().await.unwrap().resolve("a"),
+        store
+            .namespace_resolve(&store.load_table_namespace().await.unwrap(), "a")
+            .await
+            .unwrap(),
         None
     );
     reserve(&store, fence(1), b, "b", 101).await;
@@ -355,7 +418,10 @@ async fn takeover_recovers_reserved_create_without_a_head_and_fences_old_puts() 
     let restarted = storage(backend.clone());
     let live = restarted.recover_table_namespace(fence(2)).await.unwrap();
     assert!(!live.is_frozen());
-    assert_eq!(live.resolve("a"), Some(a));
+    assert_eq!(
+        restarted.namespace_resolve(&live, "a").await.unwrap(),
+        Some(a)
+    );
     let head_a = restarted.load_table_head(a).await.unwrap();
     assert_eq!(head_a.fence(), fence(2));
     assert!(matches!(
@@ -461,7 +527,10 @@ async fn independent_heads_and_replay_survive_lost_reply_drop_and_recreate() {
         .unwrap();
     restarted.finish_table_drop(fence(1), old).await.unwrap();
     assert_eq!(
-        restarted.load_table_namespace().await.unwrap().resolve("a"),
+        restarted
+            .namespace_resolve(&restarted.load_table_namespace().await.unwrap(), "a")
+            .await
+            .unwrap(),
         Some(successor)
     );
     restarted
@@ -843,7 +912,10 @@ async fn create_conflict_is_durable_across_lost_reply_drop_recreate_and_takeover
         TableCreateReservation::Rejected(expected.clone())
     );
     assert_eq!(
-        restarted.load_table_namespace().await.unwrap().resolve("a"),
+        restarted
+            .namespace_resolve(&restarted.load_table_namespace().await.unwrap(), "a")
+            .await
+            .unwrap(),
         None
     );
     let successor = id(12);
@@ -871,284 +943,6 @@ async fn create_conflict_is_durable_across_lost_reply_drop_recreate_and_takeover
             .unwrap()
             .table_id(),
         successor
-    );
-}
-
-enum NamespaceFixture {
-    Compact,
-    Legacy,
-}
-
-// Fill a namespace to its writable name limit without creating thousands of
-// table heads. Tests only operate on the real table and the CREATE under test.
-async fn fill_namespace(backend: &SimObjectStore, layout: NamespaceFixture) {
-    let catalog = key(ObjectKey::table_namespace());
-    let (bytes, etag) = backend.object(&catalog).unwrap();
-    let mut root: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let encode_binding = |table, request, visible| match layout {
-        NamespaceFixture::Compact => json!([table, request, visible]),
-        NamespaceFixture::Legacy => {
-            json!({"table_id": table, "request_id": request, "visible": visible})
-        }
-    };
-    let names = root["names"].as_object_mut().unwrap();
-    for binding in names.values_mut() {
-        *binding = if binding.is_object() {
-            encode_binding(
-                binding["table_id"].clone(),
-                binding["request_id"].clone(),
-                binding["visible"].clone(),
-            )
-        } else {
-            encode_binding(binding[0].clone(), binding[1].clone(), binding[2].clone())
-        };
-    }
-    let mut max_metadata = root.clone();
-    if matches!(layout, NamespaceFixture::Compact) {
-        max_metadata["revision"] = json!(u64::MAX);
-        max_metadata["epoch"] = json!(u64::MAX);
-        max_metadata["fence"]["scheduler_term"] = json!(u64::MAX);
-        max_metadata["create_rejections"] = json!("0".repeat(64));
-    }
-    let base_bytes = serde_json::to_vec(&max_metadata).unwrap().len();
-    let mut remaining = MAX_CATALOG_BYTES - base_bytes;
-    let names = root["names"].as_object_mut().unwrap();
-    // The comma, quoted name and colon add four bytes beyond the name itself.
-    let entry_overhead = encode_binding(json!(id(1)), json!(id(1)), json!(false))
-        .to_string()
-        .len()
-        + 4;
-    let min_entry = entry_overhead + 9;
-    let max_entry = entry_overhead + 64;
-    for i in 0.. {
-        let size = if remaining > max_entry {
-            max_entry.min(remaining - min_entry)
-        } else {
-            remaining
-        };
-        let name = format!("f{i:08}{}", "x".repeat(size - min_entry));
-        names.insert(
-            name,
-            encode_binding(json!(id(10_000 + i)), json!(id(20_000 + i)), json!(false)),
-        );
-        remaining -= size;
-        if remaining == 0 {
-            break;
-        }
-    }
-    max_metadata["names"] = root["names"].clone();
-    assert_eq!(
-        serde_json::to_vec(&max_metadata).unwrap().len(),
-        MAX_CATALOG_BYTES
-    );
-    backend
-        .put(
-            &catalog,
-            serde_json::to_vec(&root).unwrap(),
-            WriteCondition::Match(&etag),
-        )
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn create_capacity_rejection_replays_exactly_after_lost_reply_and_recreate() {
-    let backend = SimObjectStore::new();
-    let store = storage(backend.clone());
-    store
-        .initialize_table_namespace(fence(1), None)
-        .await
-        .unwrap();
-    let table = id(10);
-    reserve(&store, fence(1), table, "table_to_drop", 100).await;
-    let head = store
-        .finish_table_create(fence(1), table, "table_to_drop")
-        .await
-        .unwrap();
-    fill_namespace(&backend, NamespaceFixture::Compact).await;
-
-    let (binding, snapshot, mut candidate) =
-        create_candidate(&store, fence(1), id(11), "new_name", 101).await;
-    backend.inject(Rule::put(&key(ObjectKey::catalog()), Fault::LostResponse));
-    let TableCreateReservation::Rejected(expected) = store
-        .reserve_table(
-            fence(1),
-            &binding,
-            "new_name",
-            snapshot.clone(),
-            candidate.clone(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("namespace capacity must settle as a rejection");
-    };
-    assert_eq!(expected.response_status, 413);
-    assert_eq!(expected.request_body, candidate.request_body);
-    let response: crate::protocol::ErrorResponse =
-        serde_json::from_str(&expected.response_body).unwrap();
-    assert_eq!(response.request_id, Some(binding.request_id()));
-    assert_eq!(
-        response.error.code,
-        crate::protocol::ErrorCode::LimitExceeded
-    );
-    assert_eq!(response.error.outcome, crate::protocol::Outcome::NotApplied);
-    assert_eq!(response.error.message, "table namespace exceeds size limit");
-    assert_eq!(
-        store.load_table_head(binding.table_id()).await,
-        Err(StorageError::NotFound)
-    );
-
-    drop_table(&store, head).await;
-    store.finish_table_drop(fence(1), table).await.unwrap();
-    let restarted = storage(backend);
-    let binding = restarted
-        .load_table_request(binding.request_id())
-        .await
-        .unwrap();
-    assert_eq!(
-        restarted
-            .replay_table_request(&binding, budget())
-            .await
-            .unwrap(),
-        Some(expected.clone())
-    );
-    candidate.id = id(802);
-    assert_eq!(
-        restarted
-            .reserve_table(fence(1), &binding, "new_name", snapshot, candidate)
-            .await
-            .unwrap(),
-        TableCreateReservation::Rejected(expected.clone())
-    );
-    let successor = id(12);
-    reserve(&restarted, fence(1), successor, "new_name", 102).await;
-    let successor_head = restarted
-        .finish_table_create(fence(1), successor, "new_name")
-        .await
-        .unwrap();
-    drop_table_with_request(&restarted, successor_head, 201).await;
-    restarted
-        .finish_table_drop(fence(1), successor)
-        .await
-        .unwrap();
-    let replacement = id(13);
-    reserve(&restarted, fence(1), replacement, "new_name", 103).await;
-    restarted
-        .finish_table_create(fence(1), replacement, "new_name")
-        .await
-        .unwrap();
-    assert_eq!(
-        restarted
-            .replay_table_request(&binding, budget())
-            .await
-            .unwrap(),
-        Some(expected)
-    );
-    assert_eq!(
-        restarted
-            .load_table_namespace()
-            .await
-            .unwrap()
-            .resolve("new_name"),
-        Some(replacement)
-    );
-}
-
-#[tokio::test]
-async fn delayed_create_capacity_rejection_cannot_override_success() {
-    let backend = SimObjectStore::new();
-    let store = storage(backend.clone());
-    store
-        .initialize_table_namespace(fence(1), None)
-        .await
-        .unwrap();
-    let table = id(10);
-    reserve(&store, fence(1), table, "table_to_drop", 100).await;
-    let head = store
-        .finish_table_create(fence(1), table, "table_to_drop")
-        .await
-        .unwrap();
-    fill_namespace(&backend, NamespaceFixture::Compact).await;
-    let (binding, snapshot, candidate) =
-        create_candidate(&store, fence(1), id(11), "new_name", 101).await;
-    backend.inject(Rule::put(
-        &key(ObjectKey::catalog()),
-        Fault::DelayApply { steps: 1000 },
-    ));
-    assert_eq!(
-        store
-            .reserve_table(
-                fence(1),
-                &binding,
-                "new_name",
-                snapshot.clone(),
-                candidate.clone()
-            )
-            .await,
-        Err(StorageError::Ambiguous)
-    );
-    assert_eq!(backend.delayed_len(), 1);
-    assert_eq!(
-        store
-            .replay_table_request(&binding, budget())
-            .await
-            .unwrap(),
-        None
-    );
-
-    drop_table(&store, head).await;
-    store.finish_table_drop(fence(1), table).await.unwrap();
-    assert!(matches!(
-        store
-            .reserve_table(fence(1), &binding, "new_name", snapshot, candidate.clone())
-            .await
-            .unwrap(),
-        TableCreateReservation::Reserved(_)
-    ));
-    backend.apply_delayed();
-    store
-        .finish_table_create(fence(1), binding.table_id(), "new_name")
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .replay_table_request(&binding, budget())
-            .await
-            .unwrap(),
-        Some(candidate)
-    );
-}
-
-#[tokio::test]
-async fn first_create_rejection_fits_a_full_legacy_namespace() {
-    let backend = SimObjectStore::new();
-    let store = storage(backend.clone());
-    store
-        .initialize_table_namespace(fence(1), None)
-        .await
-        .unwrap();
-    reserve(&store, fence(1), id(10), "a", 100).await;
-    store
-        .finish_table_create(fence(1), id(10), "a")
-        .await
-        .unwrap();
-    fill_namespace(&backend, NamespaceFixture::Legacy).await;
-    let (binding, snapshot, decision) = create_candidate(&store, fence(1), id(11), "a", 101).await;
-    let TableCreateReservation::Rejected(expected) = store
-        .reserve_table(fence(1), &binding, "a", snapshot, decision)
-        .await
-        .unwrap()
-    else {
-        panic!("occupied name must settle as a conflict");
-    };
-    assert_eq!(expected.response_status, 409);
-    assert_eq!(
-        storage(backend)
-            .replay_table_request(&binding, budget())
-            .await
-            .unwrap(),
-        Some(expected)
     );
 }
 
@@ -1359,6 +1153,19 @@ async fn legacy_and_sharded_catalog_initializers_reject_each_others_format() {
         sharded.initialize_catalog().await,
         Err(StorageError::UnsupportedCatalog)
     ));
+    let prior = storage(SimObjectStore::new());
+    prior
+        .put(
+            &ObjectKey::table_namespace(),
+            br#"{"format_version":7}"#.to_vec(),
+            WriteCondition::Create,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        prior.initialize_table_namespace(fence(1), None).await,
+        Err(StorageError::UnsupportedCatalog)
+    );
     let legacy = storage(SimObjectStore::new());
     legacy.initialize_catalog().await.unwrap();
     assert_eq!(
@@ -1488,4 +1295,1238 @@ async fn missing_staged_range_root_cannot_be_published() {
         Err(StorageError::InvalidCatalog)
     );
     assert_eq!(store.load_table_head(table).await.unwrap(), base);
+}
+
+#[tokio::test]
+async fn takeover_restarts_multi_level_recovery_from_the_captured_names() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let name = |i| format!("name_{i:03}_{}", "x".repeat(55));
+    let count = 96_u128;
+    let mut expected = std::collections::BTreeMap::new();
+    for shuffle in 0..count {
+        let i = shuffle * 37 % count;
+        let table = id(100 + i);
+        let name = name(i);
+        reserve(&store, fence(1), table, &name, 10_000 + i).await;
+        if i % 4 != 0 {
+            let head = store
+                .finish_table_create(fence(1), table, &name)
+                .await
+                .unwrap();
+            if i % 4 == 1 {
+                drop_table_with_request(&store, head, 20_000 + i).await;
+                continue;
+            }
+        }
+        expected.insert(name, table);
+    }
+
+    let frozen = store
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    backend.inject(Rule::get(
+        &key(ObjectKey::table_head(id(170))),
+        Fault::Status(404),
+    ));
+    assert_eq!(
+        store.recover_table_namespace(fence(2)).await,
+        Err(StorageError::InvalidCatalog)
+    );
+    assert_eq!(store.load_table_namespace().await.unwrap(), frozen);
+    assert_eq!(
+        store.load_table_head(id(100)).await.unwrap().fence(),
+        fence(2)
+    );
+    assert_eq!(
+        store.load_table_head(id(191)).await.unwrap().fence(),
+        fence(1)
+    );
+
+    let restarted = storage(backend);
+    let live = restarted.recover_table_namespace(fence(2)).await.unwrap();
+    let mut after = None;
+    let mut observed = std::collections::BTreeMap::new();
+    loop {
+        let page = restarted
+            .namespace_binding_page(&live, after.as_deref(), 7)
+            .await
+            .unwrap();
+        for (name, binding) in page.bindings {
+            assert!(binding.visible);
+            assert!(observed.insert(name, binding.table_id).is_none());
+            assert_eq!(
+                restarted
+                    .load_table_head(binding.table_id)
+                    .await
+                    .unwrap()
+                    .fence(),
+                fence(2)
+            );
+        }
+        let Some(next) = page.next else { break };
+        after = Some(next);
+    }
+    assert_eq!(observed, expected);
+}
+
+async fn sweep_namespace(store: &Storage<SimObjectStore>, fence: CatalogFence, now: u64) {
+    let mut cursor = None;
+    loop {
+        cursor = store
+            .sweep_namespace_metadata_at(fence, cursor, 2, now)
+            .await
+            .unwrap();
+        if cursor.is_none() {
+            return;
+        }
+    }
+}
+
+fn captured_page(root: &LoadedTableNamespace) -> ObjectKey {
+    let page = root.root.names.as_ref().unwrap();
+    ObjectKey::namespace_name_page(page.generation, &page.first, &page.hash)
+}
+
+#[tokio::test]
+async fn membership_pins_capture_old_generations_after_renewal_and_lost_cas_reply() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    for (offset, name) in ["a", "b", "c"].into_iter().enumerate() {
+        let table = id(100 + offset as u128);
+        reserve(&store, fence(1), table, name, 1_000 + offset as u128).await;
+        store
+            .finish_table_create(fence(1), table, name)
+            .await
+            .unwrap();
+    }
+    let fourth = id(103);
+    reserve(&store, fence(1), fourth, "d", 1_003).await;
+    store
+        .finish_table_create(fence(1), fourth, "d")
+        .await
+        .unwrap();
+    let old = store.load_table_namespace().await.unwrap();
+    let old_page = captured_page(&old);
+    let start = crate::node::queue_runtime::now_ms();
+    let first = store
+        .namespace_membership_page_with_clock(&old, None, 1, &|| start)
+        .await
+        .unwrap();
+    assert_eq!(first.entries, vec![("a".to_owned(), id(100))]);
+    assert!(first.next.is_some());
+    drop_table(&store, store.load_table_head(id(101)).await.unwrap()).await;
+    store.finish_table_drop(fence(1), id(101)).await.unwrap();
+    reserve(&store, fence(1), id(110), "b", 1_010).await;
+    store
+        .finish_table_create(fence(1), id(110), "b")
+        .await
+        .unwrap();
+    let restarted = storage(backend.clone());
+    restarted
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    let live = restarted.recover_table_namespace(fence(2)).await.unwrap();
+
+    let minute = 60 * 1000;
+    let renewed = start + 14 * minute;
+    backend.inject(Rule::put(
+        "table-control/namespace-pins/",
+        Fault::LostResponse,
+    ));
+    let second = restarted
+        .namespace_membership_page_with_clock(&live, first.next, 1, &|| renewed)
+        .await
+        .unwrap();
+    assert_eq!(second.entries, vec![("b".into(), id(101))]);
+    assert!(second.next.is_some());
+
+    let later = start + 16 * minute;
+    sweep_namespace(&restarted, fence(2), later).await;
+    assert!(backend.object(&key(old_page.clone())).is_some());
+    assert_eq!(
+        restarted
+            .namespace_membership_page_with_clock(&live, first.next, 1, &|| later)
+            .await,
+        Err(StorageError::NotFound)
+    );
+    let tail = restarted
+        .namespace_membership_page_with_clock(&live, second.next, 2, &|| later)
+        .await
+        .unwrap();
+    assert_eq!(
+        tail.entries,
+        vec![("c".into(), id(102)), ("d".into(), id(103))]
+    );
+    assert!(tail.next.is_none());
+    assert_eq!(
+        restarted.namespace_resolve(&live, "b").await.unwrap(),
+        Some(id(110))
+    );
+
+    sweep_namespace(&restarted, fence(2), start + 30 * minute).await;
+    assert!(backend.object(&key(old_page)).is_none());
+    assert_eq!(
+        restarted
+            .namespace_membership_page_with_clock(&live, second.next, 2, &|| start + 30 * minute)
+            .await,
+        Err(StorageError::NotFound)
+    );
+    assert_eq!(
+        restarted.namespace_resolve(&live, "b").await.unwrap(),
+        Some(id(110))
+    );
+}
+
+async fn wait_for_namespace_fault(backend: &SimObjectStore) {
+    nabedra_rt::time::timeout(Duration::from_secs(5), async {
+        while backend.fired().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn delayed_membership_pin_rechecks_the_root_before_admitting_a_cursor() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    for (name, table, request) in [("a", id(10), 100), ("b", id(11), 101)] {
+        reserve(&store, fence(1), table, name, request).await;
+        store
+            .finish_table_create(fence(1), table, name)
+            .await
+            .unwrap();
+    }
+    let captured = store.load_table_namespace().await.unwrap();
+    let old_page = captured_page(&captured);
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    backend.inject(Rule::put(
+        "table-control/namespace-pins/",
+        Fault::Hold(gate.clone()),
+    ));
+    let reader = storage(backend.clone());
+    let listing =
+        tokio::spawn(async move { reader.namespace_membership_page(&captured, None, 1).await });
+    wait_for_namespace_fault(&backend).await;
+
+    drop_table(&store, store.load_table_head(id(11)).await.unwrap()).await;
+    store.finish_table_drop(fence(1), id(11)).await.unwrap();
+    reserve(&store, fence(1), id(12), "b", 102).await;
+    store
+        .finish_table_create(fence(1), id(12), "b")
+        .await
+        .unwrap();
+    let now = crate::node::queue_runtime::now_ms() + 61_000;
+    sweep_namespace(&store, fence(1), now).await;
+    assert!(backend.object(&key(old_page)).is_none());
+    gate.add_permits(1);
+
+    let page = listing.await.unwrap().unwrap();
+    assert_eq!(page.entries, vec![("a".to_owned(), id(10))]);
+    assert!(page.next.is_some());
+    let live = store.load_table_namespace().await.unwrap();
+    let tail = store
+        .namespace_membership_page(&live, page.next, 1)
+        .await
+        .unwrap();
+    assert_eq!(tail.entries, vec![("b".to_owned(), id(12))]);
+}
+
+#[tokio::test]
+async fn maintenance_seals_a_staged_writer_and_resweeps_delayed_name_pages() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let (binding, snapshot, decision) = create_candidate(&store, fence(1), id(10), "a", 100).await;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    backend.inject(Rule::put(
+        &key(ObjectKey::table_namespace()),
+        Fault::Hold(gate.clone()),
+    ));
+    let writer = storage(backend.clone());
+    let retry = (binding.clone(), snapshot.clone(), decision.clone());
+    let publication = tokio::spawn(async move {
+        writer
+            .reserve_table(fence(1), &binding, "a", snapshot, decision)
+            .await
+    });
+    wait_for_namespace_fault(&backend).await;
+    let old_key = backend
+        .applied()
+        .into_iter()
+        .find(|put| put.key.contains("table-control/namespace-pages/"))
+        .unwrap()
+        .key;
+    let now = crate::node::queue_runtime::now_ms();
+    sweep_namespace(&store, fence(1), now).await;
+    assert!(backend.object(&old_key).is_some());
+    let (_, generation) = backend.object(&old_key).unwrap();
+    store
+        .backend
+        .delete_version(&old_key, &generation)
+        .await
+        .unwrap();
+    backend.inject(Rule::put(&old_key, Fault::DelayApply { steps: 1_000 }));
+    let old_path = ObjectKey::parse_relative(old_key.strip_prefix(NS).unwrap()).unwrap();
+    let staged = backend
+        .applied()
+        .into_iter()
+        .find(|put| put.key == old_key)
+        .unwrap();
+    assert_eq!(
+        store
+            .put(&old_path, staged.bytes, WriteCondition::Create)
+            .await,
+        Err(StorageError::Ambiguous)
+    );
+    let later = now + 61_000;
+    sweep_namespace(&store, fence(1), later).await;
+    gate.add_permits(1);
+    assert_eq!(publication.await.unwrap(), Err(StorageError::Conflict));
+    backend.apply_delayed();
+    assert!(backend.object(&old_key).is_some());
+
+    let (binding, snapshot, decision) = retry;
+    store
+        .reserve_table(fence(1), &binding, "a", snapshot, decision)
+        .await
+        .unwrap();
+    let live = store.load_table_namespace().await.unwrap();
+    let new_key = key(captured_page(&live));
+    assert_ne!(old_key, new_key);
+    assert_eq!(old_key.rsplit('/').next(), new_key.rsplit('/').next());
+    sweep_namespace(&store, fence(1), later).await;
+    assert!(backend.object(&old_key).is_none());
+    assert!(backend.object(&new_key).is_some());
+    store
+        .finish_table_create(fence(1), id(10), "a")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn expiration_wins_against_a_delayed_membership_pin_renewal() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    for (name, table, request) in [("a", id(10), 100), ("b", id(11), 101), ("c", id(12), 102)] {
+        reserve(&store, fence(1), table, name, request).await;
+        store
+            .finish_table_create(fence(1), table, name)
+            .await
+            .unwrap();
+    }
+    let old = store.load_table_namespace().await.unwrap();
+    let old_page = captured_page(&old);
+    let now = crate::node::queue_runtime::now_ms();
+    let first = store
+        .namespace_membership_page_with_clock(&old, None, 1, &|| now)
+        .await
+        .unwrap();
+    let continuation = first.next.unwrap();
+    drop_table(&store, store.load_table_head(id(11)).await.unwrap()).await;
+    store.finish_table_drop(fence(1), id(11)).await.unwrap();
+
+    let clock = Arc::new(AtomicU64::new(now + 14 * 60 * 1_000));
+    let task_clock = clock.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    backend.inject(Rule::put(
+        "table-control/namespace-pins/",
+        Fault::Hold(gate.clone()),
+    ));
+    let reader = storage(backend.clone());
+    let live = reader.load_table_namespace().await.unwrap();
+    let pending = tokio::spawn(async move {
+        reader
+            .namespace_membership_page_with_clock(&live, Some(continuation), 1, &|| {
+                task_clock.load(Ordering::Acquire)
+            })
+            .await
+    });
+    wait_for_namespace_fault(&backend).await;
+    let expired = now + 16 * 60 * 1_000;
+    clock.store(expired, Ordering::Release);
+    sweep_namespace(&store, fence(1), expired).await;
+    assert!(backend.object(&key(old_page)).is_none());
+    gate.add_permits(1);
+    assert_eq!(pending.await.unwrap(), Err(StorageError::NotFound));
+    let live = store.load_table_namespace().await.unwrap();
+    assert_eq!(
+        store.namespace_resolve(&live, "c").await.unwrap(),
+        Some(id(12))
+    );
+    assert_eq!(
+        store
+            .namespace_membership_page_with_clock(&live, Some(continuation), 1, &|| expired)
+            .await,
+        Err(StorageError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn saturated_head_revision_preserves_commits_replay_and_fencing() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    let create = reserve(&store, fence(1), table, "a", 100).await;
+    let head = store
+        .finish_table_create(fence(1), table, "a")
+        .await
+        .unwrap();
+    let mut near_ceiling = head.head;
+    near_ceiling.revision = u64::MAX - 1;
+    store
+        .write_table_head(&near_ceiling, WriteCondition::Match(&head.etag))
+        .await
+        .unwrap();
+
+    let base = store.load_table_head(table).await.unwrap();
+    let (first, publication) = mutation(&store, base, 501, 201).await;
+    assert!(
+        matches!(publication.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(d) if d.base_revision == u64::MAX - 1 && d.revision == u64::MAX)
+    );
+    let base = store.load_table_head(table).await.unwrap();
+    let base_decision = base.decision_head();
+    let base_nonce = base.head.publication_nonce;
+    let (stale, pre_pin) = mutation(&store, base, 502, 202).await;
+
+    let pin = id(700);
+    store.pin_table_reader(table, fence(1), pin).await.unwrap();
+    store.release_reader_pin(table, pin).await.unwrap();
+    let base = store.load_table_head(table).await.unwrap();
+    assert_eq!(base.revision(), u64::MAX);
+    assert_eq!(base.decision_head(), base_decision);
+    assert_ne!(base.head.publication_nonce, base_nonce);
+    assert_eq!(
+        pre_pin.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::NeedsRecompute
+    );
+    assert_eq!(
+        store.replay_table_request(&stale, budget()).await.unwrap(),
+        None
+    );
+
+    let (second, publication) = mutation(&store, base, 503, 203).await;
+    backend.inject(Rule::put(
+        &key(ObjectKey::table_head(table)),
+        Fault::LostResponse,
+    ));
+    assert!(
+        matches!(publication.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(d) if d.base_revision == u64::MAX && d.revision == u64::MAX)
+    );
+    let base = store.load_table_head(table).await.unwrap();
+    let (obsolete, publication) = mutation(&store, base, 504, 204).await;
+    backend.inject(Rule::put(
+        &key(ObjectKey::table_head(table)),
+        Fault::DelayApply { steps: 1_000 },
+    ));
+    assert_eq!(
+        publication.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Unknown
+    );
+
+    store
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    let restarted = storage(backend.clone());
+    restarted.recover_table_namespace(fence(2)).await.unwrap();
+    backend.apply_delayed();
+    assert_eq!(
+        restarted
+            .replay_table_request(&obsolete, budget())
+            .await
+            .unwrap(),
+        None
+    );
+    let adopted = restarted.load_table_head(table).await.unwrap();
+    assert_eq!(adopted.fence(), fence(2));
+    assert_eq!(adopted.revision(), u64::MAX);
+    assert_eq!(adopted.decision_head(), Some(id(503)));
+    let (third, publication) = mutation(&restarted, adopted, 505, 205).await;
+    assert!(
+        matches!(publication.publish(&restarted, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(d) if d.parent == Some(id(503)) && d.revision == u64::MAX)
+    );
+
+    let latest = restarted.load_table_head(table).await.unwrap();
+    let drop = drop_table_with_request(&restarted, latest, 301).await;
+    restarted.finish_table_drop(fence(2), table).await.unwrap();
+    for binding in [create, first, second, third, drop] {
+        assert!(
+            restarted
+                .replay_table_request(&binding, budget())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_takeover_rechecks_authorization_after_adoption_and_cannot_thaw_a_successor() {
+    use std::sync::Arc;
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(10);
+    reserve(&store, fence(1), table, "a", 100).await;
+    let frozen = store
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .recover_table_namespace_checked(
+                fence(2),
+                |_| {},
+                || async { Err::<(), _>(StorageError::Conflict) },
+            )
+            .await,
+        Err(StorageError::Conflict)
+    );
+    assert_eq!(
+        store.load_table_head(table).await.unwrap().fence(),
+        fence(2)
+    );
+    assert_eq!(store.load_table_namespace().await.unwrap(), frozen);
+
+    let adopted = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let old_owner = storage(backend);
+    let (reached, allow) = (adopted.clone(), release.clone());
+    let obsolete = tokio::spawn(async move {
+        old_owner
+            .recover_table_namespace_checked(
+                fence(2),
+                |_| {},
+                || async {
+                    reached.add_permits(1);
+                    allow.acquire().await.unwrap().forget();
+                    Ok(())
+                },
+            )
+            .await
+    });
+    adopted.acquire().await.unwrap().forget();
+    let successor = store
+        .freeze_table_namespace(fence(2), fence(3), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    release.add_permits(1);
+    assert_eq!(obsolete.await.unwrap(), Err(StorageError::Conflict));
+    assert_eq!(store.load_table_namespace().await.unwrap(), successor);
+    store.recover_table_namespace(fence(3)).await.unwrap();
+    assert_eq!(
+        store
+            .resolve_table_name("a", fence(3))
+            .await
+            .unwrap()
+            .fence(),
+        fence(3)
+    );
+}
+
+struct DelayedNamespaceReads {
+    backend: SimObjectStore,
+    path: &'static str,
+    delay: Duration,
+    reads: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+    namespace_page_puts: std::sync::atomic::AtomicUsize,
+}
+
+impl DelayedNamespaceReads {
+    fn new(backend: SimObjectStore, path: &'static str, delay: Duration) -> Self {
+        Self {
+            backend,
+            path,
+            delay,
+            reads: Default::default(),
+            namespace_page_puts: Default::default(),
+        }
+    }
+
+    fn reads_of(&self, path: &str) -> usize {
+        self.reads
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+impl ObjectStore for DelayedNamespaceReads {
+    async fn get(&self, path: &str) -> Result<super::super::Download, StorageError> {
+        if path.contains(self.path) {
+            *self
+                .reads
+                .lock()
+                .unwrap()
+                .entry(path.to_owned())
+                .or_default() += 1;
+            nabedra_rt::time::sleep(self.delay).await;
+        }
+        self.backend.get(path).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        condition: WriteCondition<'_>,
+    ) -> Result<String, StorageError> {
+        if path.contains("table-control/namespace-pages/") {
+            self.namespace_page_puts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.backend.put(path, bytes, condition).await
+    }
+
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<super::super::KeyPage, StorageError> {
+        self.backend.list_keys(prefix, after, limit).await
+    }
+
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        after: Option<&super::super::VersionCursor>,
+        limit: usize,
+    ) -> Result<super::super::VersionPage, StorageError> {
+        self.backend.list_versions(prefix, after, limit).await
+    }
+
+    async fn delete_version(&self, path: &str, version: &str) -> Result<(), StorageError> {
+        self.backend.delete_version(path, version).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_namespace_marks_continue_alongside_ddl_and_table_sweeps() {
+    use crate::cluster::olap::{MaintenanceCursor, sweep_page};
+
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    for (name, table, request) in [("a", id(10), 100), ("z", id(11), 101)] {
+        reserve(&store, fence(1), table, name, request).await;
+        store
+            .finish_table_create(fence(1), table, name)
+            .await
+            .unwrap();
+    }
+    let captured = store.load_table_namespace().await.unwrap();
+    let mut pins = Vec::new();
+    for _ in 0..16 {
+        let listing = store
+            .namespace_membership_page(&captured, None, 1)
+            .await
+            .unwrap();
+        pins.push(listing.next.unwrap());
+    }
+    let stage = captured.root.stage();
+    let mut obsolete = Vec::new();
+    for i in 0..24u128 {
+        let name = format!("m{i:02}");
+        let orphan = store
+            .edit_namespace_index(
+                None,
+                stage,
+                &name,
+                Some(NamespaceBinding {
+                    table_id: id(1_000 + i),
+                    request_id: id(2_000 + i),
+                    visible: false,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        obsolete.push(key(ObjectKey::namespace_name_page(
+            orphan.generation,
+            &orphan.first,
+            &orphan.hash,
+        )));
+    }
+    let mut rotated = captured.root.clone();
+    rotated.rotate_generation(crate::node::queue_runtime::now_ms());
+    store
+        .replace_table_namespace(rotated, &captured.etag)
+        .await
+        .unwrap();
+
+    let slow = Storage::new(
+        DelayedNamespaceReads::new(
+            backend.clone(),
+            "table-control/namespace-pages/",
+            Duration::from_millis(60),
+        ),
+        Namespace::new(NS).unwrap(),
+    );
+    let [mut tables, mut metadata] = MaintenanceCursor::lanes();
+    let old_timeout = Duration::from_secs(10);
+    // This is the former runtime policy. Cancellation partway through mark
+    // must not delete either the candidate versions or a pinned root.
+    assert!(
+        nabedra_rt::time::timeout(
+            old_timeout,
+            sweep_page(&slow, None, fence(1), &mut metadata, false)
+        )
+        .await
+        .is_err()
+    );
+    assert!(obsolete.iter().all(|key| backend.object(key).is_some()));
+    assert!(backend.object(&key(captured_page(&captured))).is_some());
+
+    let started = nabedra_rt::time::now();
+    let (mark, ()) = tokio::join!(
+        sweep_page(&slow, None, fence(1), &mut metadata, false),
+        async {
+            for i in 0..3u128 {
+                nabedra_rt::time::sleep(Duration::from_secs(1)).await;
+                let table = id(100 + i);
+                reserve(&store, fence(1), table, "another", 300 + i).await;
+                let head = store
+                    .finish_table_create(fence(1), table, "another")
+                    .await
+                    .unwrap();
+                let shard = ObjectKey::partition(table, id(10_000 + i), 0);
+                store
+                    .put(&shard, vec![1], WriteCondition::Create)
+                    .await
+                    .unwrap();
+                drop_table_with_request(&store, head, 400 + i).await;
+                sweep_page(&slow, None, fence(1), &mut tables, false)
+                    .await
+                    .unwrap();
+                assert!(backend.object(&key(shard)).is_none());
+                let live = store.load_table_namespace().await.unwrap();
+                let page = store
+                    .namespace_membership_page(&live, Some(pins[i as usize]), 1)
+                    .await
+                    .unwrap();
+                assert_eq!(page.entries, vec![("z".to_owned(), id(11))]);
+            }
+        },
+    );
+    mark.unwrap();
+    assert!(nabedra_rt::time::now() - started > old_timeout);
+    assert!(obsolete.iter().any(|key| backend.object(key).is_none()));
+    assert!(backend.object(&key(captured_page(&captured))).is_some());
+}
+
+#[tokio::test]
+async fn ddl_seals_an_overdue_generation_when_a_sweep_loses_the_catalog_cas() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    let original = store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let catalog = key(ObjectKey::table_namespace());
+    let (bytes, etag) = backend.object(&catalog).unwrap();
+    let mut root: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    root["generation_deadline"] = json!(1);
+    backend
+        .put(
+            &catalog,
+            serde_json::to_vec(&root).unwrap(),
+            WriteCondition::Match(&etag),
+        )
+        .await
+        .unwrap();
+
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    backend.inject(Rule::put(&catalog, Fault::Hold(gate.clone())));
+    let collector = storage(backend.clone());
+    let sweep =
+        tokio::spawn(async move { collector.sweep_namespace_metadata(fence(1), None, 16).await });
+    wait_for_namespace_fault(&backend).await;
+    reserve(&store, fence(1), id(10), "a", 100).await;
+    store
+        .finish_table_create(fence(1), id(10), "a")
+        .await
+        .unwrap();
+    let live = store.load_table_namespace().await.unwrap();
+    assert_ne!(original.root.generation, live.root.generation);
+    gate.add_permits(1);
+    assert!(sweep.await.unwrap().is_ok());
+    assert_eq!(
+        store.namespace_resolve(&live, "a").await.unwrap(),
+        Some(id(10))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_transient_recovery_failure_retries_without_rewalking_the_namespace() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    for i in 0..55u128 {
+        let name = format!("name_{i:03}_{}", "x".repeat(55));
+        let table = id(100 + i);
+        reserve(&store, fence(1), table, &name, 1_000 + i).await;
+        store
+            .finish_table_create(fence(1), table, &name)
+            .await
+            .unwrap();
+    }
+
+    store
+        .freeze_table_namespace(fence(1), fence(2), FenceTransition::Takeover)
+        .await
+        .unwrap();
+    let late = key(ObjectKey::table_head(id(148)));
+    backend.inject(Rule::get(&late, Fault::Status(503)));
+    let slow = Storage::new(
+        DelayedNamespaceReads::new(backend, "table-control/heads/", Duration::from_millis(750)),
+        Namespace::new(NS).unwrap(),
+    );
+    let start = nabedra_rt::time::now();
+    let mut previous = start;
+    let mut adopted = 0;
+    let recovered = slow
+        .recover_table_namespace_checked(
+            fence(2),
+            |name| {
+                let time = nabedra_rt::time::now();
+                assert!(time - previous < Duration::from_secs(30));
+                previous = time;
+                adopted += usize::from(name.is_some());
+            },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    assert!(!recovered.is_frozen());
+    assert!(nabedra_rt::time::now() - start > Duration::from_secs(40));
+    assert_eq!(adopted, 55);
+    assert_eq!(slow.backend.reads_of(&late), 2);
+    assert_eq!(
+        slow.backend.reads_of(&key(ObjectKey::table_head(id(100)))),
+        1
+    );
+}
+
+#[tokio::test]
+async fn retired_descriptor_is_not_found_after_name_reuse_and_cold_start() {
+    use crate::{
+        engine::{describe_exact, list_descriptors},
+        protocol::ErrorCode,
+    };
+
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let retired = id(10);
+    reserve(&store, fence(1), retired, "same", 100).await;
+    let original = store
+        .finish_table_create(fence(1), retired, "same")
+        .await
+        .unwrap();
+    let before_drop = store.load_table_namespace().await.unwrap();
+
+    drop_table(&store, original).await;
+    store.finish_table_drop(fence(1), retired).await.unwrap();
+    let successor = id(11);
+    reserve(&store, fence(1), successor, "same", 101).await;
+    store
+        .finish_table_create(fence(1), successor, "same")
+        .await
+        .unwrap();
+
+    let cold = CatalogFence {
+        run_id: id(2),
+        scheduler_term: 1,
+    };
+    let restarted = storage(backend.clone());
+    restarted
+        .freeze_table_namespace(fence(1), cold, FenceTransition::ColdStart)
+        .await
+        .unwrap();
+    let live = restarted.recover_table_namespace(cold).await.unwrap();
+    let tombstone = restarted.load_table_head(retired).await.unwrap();
+    assert_eq!(tombstone.state(), TableHeadState::Retired);
+    assert_eq!(tombstone.fence(), fence(1));
+
+    for expected in [None, Some(cold)] {
+        let gone = describe_exact(&restarted, &live, retired, expected)
+            .await
+            .unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+        assert_eq!(gone.status_code(), 404);
+        let current = describe_exact(&restarted, &live, successor, expected)
+            .await
+            .unwrap();
+        assert_eq!(current.id, successor);
+        assert_eq!(current.name, "same");
+    }
+    assert!(
+        list_descriptors(&restarted, &before_drop, Some(cold))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        describe_exact(&restarted, &live, successor, Some(fence(1)))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::StorageUnavailable
+    );
+    backend.inject(Rule::get(
+        &key(ObjectKey::table_head(successor)),
+        Fault::Status(503),
+    ));
+    assert_eq!(
+        describe_exact(&restarted, &live, successor, Some(cold))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::StorageUnavailable
+    );
+}
+
+#[tokio::test]
+async fn ddl_fast_paths_save_object_requests_with_identical_durable_receipts() {
+    // At one KiB per test page, 8 names stay in one leaf while 36
+    // names split into a branch and leaf path.
+    for names in [8u128, 36] {
+        let mut counts = Vec::new();
+        for fast in [false, true] {
+            let backend = SimObjectStore::new();
+            let store = storage(backend.clone());
+            store
+                .initialize_table_namespace(fence(1), None)
+                .await
+                .unwrap();
+            for i in 0..names {
+                let name = format!("existing_{i:03}");
+                let table = id(100 + i);
+                reserve(&store, fence(1), table, &name, 1_000 + i).await;
+                store
+                    .finish_table_create(fence(1), table, &name)
+                    .await
+                    .unwrap();
+            }
+
+            let table = id(42);
+            let name = "existing_020_new";
+            let (binding, snapshot, decision) =
+                create_candidate(&store, fence(1), table, name, 400).await;
+            let creates_before = (backend.requests(), backend.applied().len());
+            let actual = if fast {
+                store
+                    .publish_table_create(fence(1), &binding, name, snapshot, decision.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            } else {
+                assert!(matches!(
+                    store
+                        .reserve_table(fence(1), &binding, name, snapshot, decision.clone())
+                        .await
+                        .unwrap(),
+                    TableCreateReservation::Reserved(_)
+                ));
+                store
+                    .finish_table_create(fence(1), table, name)
+                    .await
+                    .unwrap();
+                store
+                    .replay_table_request(&binding, budget())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let create = (
+                backend.requests() - creates_before.0,
+                backend.applied().len() - creates_before.1,
+            );
+            assert_eq!(actual, decision);
+            assert_eq!(
+                store
+                    .replay_table_request(&binding, budget())
+                    .await
+                    .unwrap(),
+                Some(decision)
+            );
+
+            let head = store.load_table_head(table).await.unwrap();
+            let drop_binding = drop_table_with_request(&store, head, 401).await;
+            let drops_before = (backend.requests(), backend.applied().len());
+            if fast {
+                store.finish_table_drop(fence(1), table).await.unwrap();
+            } else {
+                assert!(
+                    store
+                        .replay_table_request(&drop_binding, budget())
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            let drop = (
+                backend.requests() - drops_before.0,
+                backend.applied().len() - drops_before.1,
+            );
+            assert!(
+                store
+                    .replay_table_request(&drop_binding, budget())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                store.resolve_table_name(name, fence(1)).await,
+                Err(StorageError::NotFound)
+            );
+            counts.push((create, drop));
+        }
+        let [(classic_create, classic_drop), (fast_create, fast_drop)] = counts.as_slice() else {
+            unreachable!()
+        };
+        println!(
+            "DDL object requests / applied PUTs at {names} names: CREATE {classic_create:?} -> {fast_create:?}, DROP release {classic_drop:?} -> {fast_drop:?}"
+        );
+        assert!(classic_create.0 - fast_create.0 >= 10);
+        assert!(classic_drop.0 - fast_drop.0 >= 1);
+        assert_eq!(classic_create.1, fast_create.1);
+        assert_eq!(classic_drop.1, fast_drop.1);
+    }
+}
+
+#[tokio::test]
+async fn fresh_create_uses_the_persisted_intent_and_replays_an_uncertain_promotion() {
+    let backend = SimObjectStore::new();
+    let store = storage(backend.clone());
+    store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let table = id(42);
+    let name = "name";
+    let (binding, snapshot, original) = create_candidate(&store, fence(1), table, name, 400).await;
+    let catalog = key(ObjectKey::table_namespace());
+
+    // A previous attempt staged a different decision ID and lost the
+    // reservation CAS. The fast path must return the first persisted intent.
+    backend.inject(Rule::put(&catalog, Fault::Status(409)));
+    assert_eq!(
+        store
+            .reserve_table(fence(1), &binding, name, snapshot.clone(), original.clone())
+            .await,
+        Err(StorageError::Conflict)
+    );
+    let mut retry = original.clone();
+    retry.id = id(901);
+    backend.inject(Rule::put(&catalog, Fault::LostResponse).after(1));
+    assert_eq!(
+        store
+            .publish_table_create(fence(1), &binding, name, snapshot, retry)
+            .await
+            .unwrap(),
+        Some(original.clone())
+    );
+    assert_eq!(
+        store
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        Some(original)
+    );
+
+    let next = id(43);
+    let (binding, snapshot, decision) =
+        create_candidate(&store, fence(1), next, "pending", 402).await;
+    // Lose the promotion CAS, after reservation and head creation. Replay
+    // must publish the original name and prove exactly its stored decision.
+    backend.inject(Rule::put(&catalog, Fault::Status(409)).after(1));
+    assert_eq!(
+        store
+            .publish_table_create(fence(1), &binding, "pending", snapshot, decision.clone())
+            .await,
+        Err(StorageError::Conflict)
+    );
+    assert_eq!(
+        store.resolve_table_name("pending", fence(1)).await,
+        Err(StorageError::NotFound)
+    );
+    assert_eq!(
+        store
+            .replay_table_request(&binding, budget())
+            .await
+            .unwrap(),
+        Some(decision)
+    );
+    assert_eq!(
+        store
+            .resolve_table_name("pending", fence(1))
+            .await
+            .unwrap()
+            .table_id(),
+        next
+    );
+}
+
+#[tokio::test]
+async fn namespace_stage_witnesses_save_attempted_puts_without_reusing_a_sealed_generation() {
+    use std::sync::atomic::Ordering;
+
+    let backend = SimObjectStore::new();
+    let store = Storage::new(
+        DelayedNamespaceReads::new(backend.clone(), "unmatched", Duration::ZERO),
+        Namespace::new(NS).unwrap(),
+    );
+    let base = store
+        .initialize_table_namespace(fence(1), None)
+        .await
+        .unwrap();
+    let name = "witness";
+    let binding = Some(NamespaceBinding {
+        table_id: id(10),
+        request_id: id(20),
+        visible: true,
+    });
+    let count = || store.backend.namespace_page_puts.load(Ordering::Relaxed);
+    let initial = store
+        .edit_namespace_index(None, base.root.stage(), name, binding)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_key = ObjectKey::namespace_name_page(initial.generation, &initial.first, &initial.hash);
+    assert_eq!(count(), 1);
+    let from_witness = store
+        .edit_namespace_index(None, base.root.stage(), name, binding)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from_witness, initial);
+    assert_eq!(
+        count(),
+        1,
+        "two identical active-generation stages use one attempted PUT"
+    );
+
+    // A witness still verifies the object's contents before stage succeeds.
+    let (_, version) = backend.object(&key(old_key.clone())).unwrap();
+    backend
+        .put(
+            &key(old_key.clone()),
+            vec![0],
+            WriteCondition::Match(&version),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .edit_namespace_index(None, base.root.stage(), name, binding)
+            .await,
+        Err(StorageError::Conflict)
+    );
+    assert_eq!(count(), 1);
+
+    // In a sealed generation GC can remove even a witnessed staged object.
+    // Recreating it from the old CAS input cannot publish over the winner.
+    let now = crate::node::queue_runtime::now_ms();
+    let mut rotated = base.root.clone();
+    rotated.rotate_generation(now);
+    let live = store
+        .replace_table_namespace(rotated, &base.etag)
+        .await
+        .unwrap();
+    let mut cursor = None;
+    loop {
+        cursor = store
+            .sweep_namespace_metadata_at(fence(1), cursor, 2, now)
+            .await
+            .unwrap();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(backend.object(&key(old_key)).is_none());
+    let rebuilt = store
+        .edit_namespace_index(None, base.root.stage(), name, binding)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rebuilt, initial);
+    assert_eq!(count(), 2);
+    let mut stale = base.root;
+    stale.names = Some(rebuilt);
+    assert_eq!(
+        store.replace_table_namespace(stale, &base.etag).await,
+        Err(StorageError::Conflict)
+    );
+
+    let staged = store
+        .edit_namespace_index(None, live.root.stage(), name, binding)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(staged.hash, initial.hash);
+    assert_ne!(staged.generation, initial.generation);
+    assert_eq!(count(), 3);
+    let mut current = live.root;
+    current.rotate_generation(now);
+    current.names = Some(staged);
+    let visible = store
+        .replace_table_namespace(current, &live.etag)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.namespace_binding(&visible, name).await.unwrap(),
+        binding
+    );
 }

@@ -3,7 +3,7 @@ use nabedra_database_server::{
     engine::Engine,
     executor::Executor,
     runtime,
-    storage::{Namespace, Storage},
+    storage::{Namespace, ObjectKey, Storage, WriteCondition},
     worker_pool::WorkerPool,
 };
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
@@ -272,7 +272,7 @@ async fn u01_startup_initializes_the_same_local_run_before_readiness() {
 #[tokio::test]
 async fn r04_startup_rejects_missing_migration_and_cold_confirmation_before_ingress() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for format in [2, 6, 7] {
+        for format in [2, 6, 7, 8] {
             let storage =
                 Storage::new(Fake::default(), Namespace::new("eager-rejection/").unwrap());
             let fence = nabedra_database_server::storage::CatalogFence {
@@ -289,11 +289,26 @@ async fn r04_startup_rejects_missing_migration_and_cold_confirmation_before_ingr
                         .await
                         .unwrap();
                 }
-                7 => {
+                7 | 8 => {
                     storage
                         .initialize_table_namespace(fence, None)
                         .await
                         .unwrap();
+                    if format == 7 {
+                        let key = ObjectKey::catalog();
+                        let source = storage.read(&key, 1 << 20).await.unwrap();
+                        let mut root: serde_json::Value =
+                            serde_json::from_slice(&source.bytes).unwrap();
+                        root["format_version"] = serde_json::json!(format);
+                        storage
+                            .put(
+                                &key,
+                                serde_json::to_vec(&root).unwrap(),
+                                WriteCondition::Match(&source.etag),
+                            )
+                            .await
+                            .unwrap();
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -325,10 +340,10 @@ async fn r04_startup_rejects_missing_migration_and_cold_confirmation_before_ingr
             )
             .await
             .unwrap_err();
-            assert!(error.to_string().contains(if format == 7 {
+            assert!(error.to_string().contains(if format == 8 {
                 "cold-start"
             } else {
-                "format-7"
+                "paged OLAP namespace"
             }));
             assert!(TcpStream::connect(address).await.is_err());
             assert_eq!(

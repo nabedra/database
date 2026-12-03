@@ -80,12 +80,19 @@ fn row(id: i64, text: &str, number: f64, flag: bool) -> Row {
     .into()
 }
 async fn fixture() -> (Engine<Backend>, TableDescriptor, Vec<Row>, WorkerThreads) {
-    let storage = Storage::new(Backend::default(), Namespace::new("read/").unwrap());
     let (pool, workers) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .unwrap();
+    fixture_with_pool(pool, workers).await
+}
+
+async fn fixture_with_pool(
+    pool: WorkerPool,
+    workers: WorkerThreads,
+) -> (Engine<Backend>, TableDescriptor, Vec<Row>, WorkerThreads) {
+    let storage = Storage::new(Backend::default(), Namespace::new("read/").unwrap());
     let engine = Engine::new(storage, pool, "1 B".parse().unwrap());
     sharded::initialize(&engine).await;
     let table = engine
@@ -182,6 +189,42 @@ fn take_parquet_reads(engine: &Engine<Backend>) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn constrained_scan_releases_index_scratch_and_resumes_at_the_next_key() {
+    let budget = 4 << 20;
+    let (pool, workers) = WorkerPool::start_with_resources(
+        nabedra_database_server::config::WorkerResources {
+            max_threads: 1,
+            memory_limit_bytes: budget + (1 << 20),
+            task_memory_limit_bytes: budget,
+            control_memory_reserve_bytes: 1 << 20,
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let scheduler = pool.scheduler().clone();
+    let (engine, table, rows, workers) = fixture_with_pool(pool, workers).await;
+    assert_eq!(
+        sharded::shards(engine.storage(), &table).await.len(),
+        rows.len()
+    );
+    let held = scheduler.charge_memory(0, budget - (64 << 10)).unwrap();
+    assert_eq!(
+        engine.count(all(&table)).await.unwrap_err().code,
+        ErrorCode::Overloaded
+    );
+    assert_eq!(scheduler.usage(), vec![(0, 0, held.bytes())]);
+    drop(held);
+
+    let count = tokio::time::timeout(std::time::Duration::from_secs(5), engine.count(all(&table)))
+        .await
+        .expect("index scratch must release before the next stage")
+        .unwrap();
+    assert_eq!(count.as_u64(), Some(rows.len() as u64));
+    assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
+    workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn mixed_get_composed_query_count_and_metadata_explain() {
     let (engine, table, rows, workers) = fixture().await;
     let shards = sharded::shards(engine.storage(), &table).await;
@@ -225,8 +268,11 @@ async fn mixed_get_composed_query_count_and_metadata_explain() {
         engine.collect(payload.clone()).await.unwrap(),
         vec![[("text".into(), Scalar::Utf8("one".into()))].into()]
     );
-    assert_eq!(engine.count(payload.clone()).await.unwrap(), 1);
-    assert_eq!(engine.count(all(&table)).await.unwrap(), 3);
+    assert_eq!(
+        engine.count(payload.clone()).await.unwrap().as_u64(),
+        Some(1)
+    );
+    assert_eq!(engine.count(all(&table)).await.unwrap().as_u64(), Some(3));
     take_keys(&engine);
     assert_eq!(
         engine.explain(payload.clone()).await.unwrap(),
@@ -250,7 +296,7 @@ async fn mixed_get_composed_query_count_and_metadata_explain() {
     take_keys(&engine);
     assert_eq!(engine.get(key(&table, 1)).await.unwrap(), None);
     assert!(engine.collect(all(&table)).await.unwrap().is_empty());
-    assert_eq!(engine.count(all(&table)).await.unwrap(), 0);
+    assert_eq!(engine.count(all(&table)).await.unwrap().as_u64(), Some(0));
     assert!(take_parquet_reads(&engine).is_empty());
     workers.shutdown().await.unwrap();
 }
@@ -307,7 +353,7 @@ async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
         }
         install_index(&engine, &table, &shards).await;
         let mut limited = all(&table);
-        limited.query.limit = Some(1);
+        limited.query.limit = Some(1_u64.into());
         assert_eq!(
             engine.collect(limited.clone()).await.unwrap_err().code,
             ErrorCode::StorageUnavailable,
@@ -331,7 +377,7 @@ async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
     store.backend().fake.state.lock().unwrap().objects = good_objects;
     delete_rows(&engine, &table, &[1, 2, 3]).await;
     insert_many(&engine, &table, vec![row(8, "new", 8.0, false)]).await;
-    assert_eq!(engine.count(all(&table)).await.unwrap(), 1);
+    assert_eq!(engine.count(all(&table)).await.unwrap().as_u64(), Some(1));
     assert_eq!(engine.get(key(&table, 1)).await.unwrap(), None);
     let bad_key = KeyPayload {
         table_id: table.id,
@@ -685,7 +731,7 @@ async fn grouped_aggregates_match_a_reference_across_partitions() {
         .map(|((text, flag), values)| {
             let net = values.iter().map(|(_, number)| number).sum::<f64>();
             json!({
-                "text": text, "flag": flag, "matched": values.len(), "net": net,
+                "text": text, "flag": flag, "matched": values.len().to_string(), "net": net,
                 "id_sum": values.iter().map(|(id, _)| id).sum::<i64>(),
                 "average": net / values.len() as f64,
                 "first": values.iter().map(|(id, _)| id).min().unwrap(),
@@ -700,16 +746,19 @@ async fn grouped_aggregates_match_a_reference_across_partitions() {
         .unwrap();
     assert_eq!(serde_json::to_value(result).unwrap(), json!(expected));
     assert_eq!(
-        engine.count(payload.clone()).await.unwrap(),
-        expected.len() as u64
+        engine.count(payload.clone()).await.unwrap().as_u64(),
+        Some(expected.len() as u64)
     );
-    payload.query.limit = Some(3);
+    payload.query.limit = Some(3_u64.into());
     let result = engine
         .execute(Operation::Collect(payload.clone()))
         .await
         .unwrap();
     assert_eq!(serde_json::to_value(result).unwrap(), json!(expected[..3]));
-    assert_eq!(engine.count(payload.clone()).await.unwrap(), 3);
+    assert_eq!(
+        engine.count(payload.clone()).await.unwrap().as_u64(),
+        Some(3)
+    );
     take_keys(&engine);
     let explain = engine.explain(payload).await.unwrap();
     assert!(explain.contains("aggregate group by text, flag: matched=count(), net=sum(number)"));
@@ -790,7 +839,10 @@ async fn dr10_top_n_across_shards_above_the_old_table_row_limit() {
     }
     install_index(&engine, &table, &shards).await;
     drop(rows);
-    assert_eq!(engine.count(all(&table)).await.unwrap(), row_count as u64);
+    assert_eq!(
+        engine.count(all(&table)).await.unwrap().as_u64(),
+        Some(row_count as u64)
+    );
     assert_eq!(
         engine.collect(all(&table)).await.unwrap_err().code,
         ErrorCode::LimitExceeded
@@ -798,8 +850,11 @@ async fn dr10_top_n_across_shards_above_the_old_table_row_limit() {
 
     let mut payload = all(&table);
     payload.query.select = Some(vec!["id".into()]);
-    payload.query.limit = Some(100);
-    assert_eq!(engine.count(payload.clone()).await.unwrap(), 100);
+    payload.query.limit = Some(100_u64.into());
+    assert_eq!(
+        engine.count(payload.clone()).await.unwrap().as_u64(),
+        Some(100)
+    );
     let result = engine
         .collect(payload.clone())
         .await
@@ -821,14 +876,14 @@ async fn dr10_top_n_across_shards_above_the_old_table_row_limit() {
         column: "c0".into(),
         desc: true,
     });
-    payload.query.limit = Some(10);
+    payload.query.limit = Some(10_u64.into());
     let expected: Vec<Row> = (0..row_count)
         .filter(|id| id % 17 == 16 && id % 2 == 0)
         .take(10)
         .map(|id| [("c1".into(), Scalar::Int64(id * 2))].into())
         .collect();
     assert_eq!(engine.collect(payload.clone()).await.unwrap(), expected);
-    payload.query.limit = Some(0);
+    payload.query.limit = Some(0_u64.into());
     assert!(engine.collect(payload).await.unwrap().is_empty());
     workers.shutdown().await.unwrap();
 }

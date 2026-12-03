@@ -1,0 +1,12 @@
+id = "olap-growth-repeat-integration"
+module = "olap"
+kinds = ["U"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-G08"]
+scenarios = ["Q01", "U02"]
+tiers = ["T1"]
+# Component checks include CPU saturation and malformed ingress on the local router.
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "integration"]
+cwd = "."
+timeout_s = 3600
+needs = []
+result_parser = "exit-code"

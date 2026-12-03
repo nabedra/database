@@ -156,7 +156,7 @@ fn collect_checks_local_order_filter_keys_counts_and_constructed_controls() {
     let Task::Collect { query, .. } = &mut limited_job.task else {
         unreachable!()
     };
-    query.limit = Some(2);
+    query.limit = Some(2_u64.into());
     assert!(r.validate_for(&limited_job).is_err());
     let mut unexpected = rows.clone();
     unexpected[0].insert("ok".into(), Scalar::Bool(true));

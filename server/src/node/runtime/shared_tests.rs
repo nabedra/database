@@ -273,36 +273,55 @@ async fn check_metadata(
         assert!(record.state.terminal());
         let grant = worker.open_database(ctx.clone()).await.unwrap();
         let ns = grant.storage().load_table_namespace().await.unwrap();
-        let table_id = ns.resolve("same").unwrap();
+        let table_id = grant
+            .storage()
+            .namespace_resolve(&ns, "same")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(*shared_table_id.get_or_insert(table_id), table_id);
     }
     let table_id = shared_table_id.unwrap();
     for ctx in tenants {
-        let bytes =
-            serde_json::to_vec(&json!({"request_id":id(99),"operation":"table.list","payload":{}}))
-                .unwrap();
-        queue_command(
-            worker,
-            root,
-            QueueCommand::Submit {
-                body: bytes,
-                context: Some(ctx.clone()),
-            },
-        )
-        .await
-        .unwrap();
-        let key = RequestKey::new(id(99), Some(ctx)).unwrap();
-        run_queued(
-            worker,
-            root.clone(),
-            worker.queue.record(key.clone()).unwrap(),
-        )
-        .await
-        .unwrap();
-        let record = worker.queue.record(key).unwrap();
-        assert_eq!(record.response_status, Some(200));
-        let value: Value = serde_json::from_slice(record.response_body.as_ref().unwrap()).unwrap();
-        assert_eq!(value["data"][0]["name"], "same");
+        for (request, operation, payload) in [
+            (id(99), "table.list", json!({})),
+            (id(991), "table.list_page", json!({"limit":1})),
+            (id(992), "table.describe_id", json!({"table_id":table_id})),
+        ] {
+            let bytes = serde_json::to_vec(
+                &json!({"request_id":request,"operation":operation,"payload":payload}),
+            )
+            .unwrap();
+            queue_command(
+                worker,
+                root,
+                QueueCommand::Submit {
+                    body: bytes,
+                    context: Some(ctx.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            let key = RequestKey::new(request, Some(ctx)).unwrap();
+            run_queued(
+                worker,
+                root.clone(),
+                worker.queue.record(key.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+            let record = worker.queue.record(key).unwrap();
+            assert_eq!(record.response_status, Some(200));
+            let value: Value = serde_json::from_slice(record.response_body.as_ref().unwrap()).unwrap();
+            match operation {
+                "table.list" => assert_eq!(value["data"][0]["name"], "same"),
+                "table.list_page" => assert_eq!(
+                    value["data"],
+                    json!({"entries":[{"name":"same","table_id":table_id}],"next":null}),
+                ),
+                _ => assert_eq!(value["data"]["id"], json!(table_id)),
+            }
+        }
     }
     table_id
 }
@@ -472,15 +491,15 @@ async fn check_receipts(
         .await
         .is_err()
     );
+    let control = worker.storage.load_table_namespace().await.unwrap();
     assert!(
         worker
             .storage
-            .load_table_namespace()
+            .namespace_binding_page(&control, None, 1)
             .await
             .unwrap()
-            .bindings()
-            .next()
-            .is_none()
+            .bindings
+            .is_empty()
     );
     // OLAP-2: a database still fenced by an older run (say run 9, whose root PUT may
     // be delayed in flight) must not let that run's receipt say `abandoned`.
@@ -561,12 +580,19 @@ async fn assert_partition_outage(
     let namespace = data.load_table_namespace().await.unwrap();
     let before = data.load_table_head(table_id).await.unwrap();
     let index = &before.snapshot().index;
-    assert_eq!(index.shard_count, 1);
+    assert_eq!(
+        data.range_index_totals(table_id, index)
+            .await
+            .unwrap()
+            .shard_count
+            .as_u64(),
+        Some(1)
+    );
     let file = data
         .open_range_index(table_id, index, index.key_type)
         .await
         .unwrap()
-        .shard_at(0)
+        .first_shard()
         .await
         .unwrap()
         .unwrap()

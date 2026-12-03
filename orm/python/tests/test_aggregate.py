@@ -229,23 +229,25 @@ class AggregateTests(unittest.TestCase):
                             mean=agg.avg("quantity"), first=agg.min("id"), top=agg.max("amount")))
         row = {"country": "ES", "paid": True, "orders": 2, "units": 9223372036854775807, "revenue": 10.5,
                "mean": 4.5, "first": "o-1", "top": 7.0}
-        self.reply([dict(reversed(row.items()))])
+        wire_row = row | {"orders": "2"}
+        self.reply([dict(reversed(wire_row.items()))])
         result = query.collect()
         self.assertEqual(result, [row])
         self.assertEqual(list(result[0]), list(row))  # Group keys, then aggregates, in request order.
         bad_rows = [
-            row | {"units": 9223372036854775808}, row | {"orders": 2.0}, row | {"mean": 4}, row | {"top": 7},
-            row | {"first": 1}, row | {"paid": 1}, row | {"mean": None}, row | {"first": None}, row | {"orders": None},
-            {k: v for k, v in row.items() if k != "top"}, row | {"extra": 1},
+            wire_row | {"units": 9223372036854775808}, wire_row | {"orders": 2.0},
+            wire_row | {"mean": 4}, wire_row | {"top": 7}, wire_row | {"first": 1}, wire_row | {"paid": 1},
+            wire_row | {"mean": None}, wire_row | {"first": None}, wire_row | {"orders": None},
+            {k: v for k, v in wire_row.items() if k != "top"}, wire_row | {"extra": 1},
         ]
         for bad in bad_rows:
             self.reply([bad])
             with self.subTest(row=bad), self.assertRaises(ProtocolError):
                 query.collect()
-        self.reply([row, row, row])
+        self.reply([wire_row, wire_row, wire_row])
         with self.assertRaises(ProtocolError):
             query.limit(2).collect()
-        self.reply(3)
+        self.reply("3")
         self.assertEqual(query.count(), 3)
         self.assertEqual(self.server.seen[-1]["operation"], "query.count")
         self.assertEqual(self.server.seen[-1]["payload"]["query"], query._to_wire())
@@ -258,22 +260,23 @@ class AggregateTests(unittest.TestCase):
         query = self.orders.aggregate(orders=agg.count(), units=agg.sum("quantity"), revenue=agg.sum("amount"),
                                       mean=agg.avg("amount"), first=agg.min("id"), top=agg.max("quantity"))
         empty = {"orders": 0, "units": 0, "revenue": 0.0, "mean": None, "first": None, "top": None}
-        self.reply([empty])
+        wire_empty = empty | {"orders": "0"}
+        self.reply([wire_empty])
         self.assertEqual(query.collect(), [empty])
         null_sums = empty | {"units": None, "revenue": None}
-        self.reply([null_sums])
+        self.reply([null_sums | {"orders": "0"}])
         self.assertEqual(query.collect(), [null_sums])
         full = {"orders": 3, "units": -5, "revenue": 1.25, "mean": 0.5, "first": "a", "top": 9}
-        self.reply([full])
+        self.reply([full | {"orders": "3"}])
         self.assertEqual(query.collect(), [full])
-        for bad in ([], [empty, empty], [empty | {"orders": None}],
-                    [empty | {"revenue": 0}], [empty | {"units": 0.0}]):
+        for bad in ([], [wire_empty, wire_empty], [wire_empty | {"orders": None}],
+                    [wire_empty | {"revenue": 0}], [wire_empty | {"units": 0.0}]):
             self.reply(bad)
             with self.subTest(data=bad), self.assertRaises(ProtocolError):
                 query.collect()
         self.reply([])
         self.assertEqual(query.limit(0).collect(), [])
-        self.reply(1)
+        self.reply("1")
         self.assertEqual(query.count(), 1)
 
     def test_server_errors_keep_their_meaning(self):

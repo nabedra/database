@@ -10,7 +10,7 @@ import {
 import { tableTransport, type Table } from "./table.js"
 import type { JsonObject } from "./transport.js"
 import {
-  decodeRow, isRecord, validateIdentifier, validateSchema, validateValue,
+  decodeRow, isRecord, uint64Max, validateIdentifier, validateSchema, validateValue,
   type Column, type DefaultNullable, type Filters, type RowOf, type Scalar, type ScalarType, type Schema,
 } from "./validation.js"
 
@@ -49,6 +49,7 @@ interface ResultColumn {
   readonly name: string
   readonly kind: ScalarType
   readonly nullable: boolean
+  readonly isCount?: boolean
 }
 
 const states = new WeakMap<object, QueryState>()
@@ -63,6 +64,12 @@ const aggregateTypes: ReadonlyMap<AggregateFunction, readonly ScalarType[]> = ne
 const typeNames: ReadonlyMap<ScalarType, string> = new Map<ScalarType, string>([
   [BigInt, "bigint"], [Number, "number"], [String, "string"], [Boolean, "boolean"],
 ])
+
+function decodeCount(value: unknown, allowNumeric = false): bigint {
+  if (typeof value === "string" && /^(?:0|[1-9][0-9]*)(?![\s\S])/.test(value)) return BigInt(value)
+  if (allowNumeric && typeof value === "bigint" && value >= 0n && value <= uint64Max) return value
+  throw new ProtocolError("Expected an exact nonnegative count")
+}
 
 function stateOf(query: object): QueryState {
   const state = states.get(query)
@@ -147,6 +154,7 @@ function aggregateColumns(state: QueryState, aggregates: NonNullable<QueryState[
       name,
       kind: fn === "count" ? BigInt : fn === "avg" ? Number : state.schema[column!],
       nullable: fn !== "count" && (state.groupBy === null || state.nullableColumns.has(column!)),
+      isCount: fn === "count",
     })),
   ]
 }
@@ -156,9 +164,10 @@ function decodeResultRow(data: unknown, columns: readonly ResultColumn[]): Recor
     || columns.some(({ name }) => !Object.hasOwn(data, name))) {
     throw new ProtocolError("Row must contain exactly the result columns")
   }
-  return Object.fromEntries(columns.map(({ name, kind, nullable }) => [
-    name, nullable && data[name] === null ? null : validateValue(data[name], kind, name),
-  ]))
+  return Object.fromEntries(columns.map(({ name, kind, nullable, isCount }) => {
+    const value = data[name]
+    return [name, isCount ? decodeCount(value) : nullable && value === null ? null : validateValue(value, kind, name)]
+  }))
 }
 
 /**
@@ -344,16 +353,14 @@ export class Query<
   }
 
   /** Count a fresh snapshot after applying the explicit query limit. With aggregate(), count the groups. */
-  count(): Promise<number> {
+  count(): Promise<bigint> {
     const state = stateOf(this)
     const query = toWire(state)
     return tableTransport(state.table).request(
       "query.count", { table_id: state.table.id, query }, (data) => {
-        if (typeof data !== "bigint" || data < 0n || data > Number.MAX_SAFE_INTEGER
-          || (state.limit !== null && data > state.limit)) {
-          throw new ProtocolError("Count must be a nonnegative integer within the query limit")
-        }
-        return Number(data)
+        const count = decodeCount(data, true)
+        if (state.limit !== null && count > state.limit) throw new ProtocolError("Count exceeds the query limit")
+        return count
       },
     )
   }

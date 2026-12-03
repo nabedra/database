@@ -5,6 +5,9 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub(super) const TABLE_HEAD_PREFIX: &str = "table-control/heads/";
+pub(super) const NAMESPACE_PAGES_PREFIX: &str = "table-control/namespace-pages/";
+pub(super) const NAMESPACE_PINS_PREFIX: &str = "table-control/namespace-pins/";
+pub(super) const NAMESPACE_CURSORS_PREFIX: &str = "table-control/namespace-cursors/";
 pub const MAX_LIST_PAGE: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,8 +68,14 @@ pub(super) fn check_list_prefix(
     let relative = prefix
         .strip_prefix(namespace.as_str())
         .ok_or(StorageError::InvalidPath)?;
-    if !versions && relative == TABLE_HEAD_PREFIX {
+    if (!versions && relative == TABLE_HEAD_PREFIX)
+        || relative == NAMESPACE_PINS_PREFIX
+        || versions && matches!(relative, NAMESPACE_PAGES_PREFIX | NAMESPACE_CURSORS_PREFIX)
+    {
         return Ok(());
+    }
+    if versions && relative.starts_with(NAMESPACE_PINS_PREFIX) {
+        return ObjectKey::parse_relative(relative).map(drop);
     }
     check_data_prefix(relative)
 }
@@ -90,7 +99,22 @@ pub(super) fn check_delete_version(
 ) -> Result<(), StorageError> {
     let relative = key
         .strip_prefix(namespace.as_str())
-        .and_then(|key| key.strip_prefix("tables/"))
+        .ok_or(StorageError::InvalidPath)?;
+    if [
+        NAMESPACE_PAGES_PREFIX,
+        NAMESPACE_PINS_PREFIX,
+        NAMESPACE_CURSORS_PREFIX,
+    ]
+    .into_iter()
+    .any(|prefix| relative.starts_with(prefix))
+    {
+        if !valid_version(version) {
+            return Err(StorageError::InvalidPath);
+        }
+        return ObjectKey::parse_relative(relative).map(drop);
+    }
+    let relative = relative
+        .strip_prefix("tables/")
         .ok_or(StorageError::InvalidPath)?;
     let (id, suffix) = relative.split_once('/').ok_or(StorageError::InvalidPath)?;
     check_data_prefix(&format!("tables/{id}/"))?;

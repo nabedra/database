@@ -140,13 +140,38 @@ class GatewayTests(unittest.TestCase):
             payload(name,p)
             with self.assertRaises(ValueError):
                 payload(name,{**p,'unknown':0})
+
+    def test_membership_payloads(self):
+        forwarded = []
+        gateway = self.gateway(lambda request: forwarded.append(json.loads(request.content)) or response(request))
+        gateway.middleware(storage)
+
+        def send_read(name, value):
+            body = json.dumps({'request_id': RID, 'operation': name, 'payload': value}).encode()
+            return self.call(gateway, body).status
+
+        self.assertEqual(send_read('table.describe_id', {'table_id': TID}), 200)
+        for value in ({}, {'limit': 1}, {'cursor': TID}, {'limit': 1000, 'cursor': TID},
+                      {'limit': None, 'cursor': None}):
+            self.assertEqual(send_read('table.list_page', value), 200)
+            self.assertEqual(forwarded[-1]['payload'], value)
+        for value in ({'bad': 1}, {'limit': 0}, {'limit': 1001}, {'limit': True}, {'limit': 1.0},
+                      {'cursor': 'bad'}):
+            with self.subTest(value=value):
+                self.assertEqual(send_read('table.list_page', value), 400)
+        self.assertEqual(send_read('table.describe_id', {}), 400)
+        self.assertEqual(len(forwarded), 6)
+
     def test_aggregate_query_shape(self):
         from nabedra.gateway_protocol import payload
         q={'select':None,'filter':None,'group_by':['country','paid'],'aggregates':[{'name':'orders','fn':'count','column':None},{'name':'revenue','fn':'sum','column':'amount'}],'order_by':{'column':'revenue','desc':True},'limit':20}
         payload('query.collect',{'table_id':TID,'query':q})
+        payload('query.collect', {'table_id': TID, 'query': q | {
+            'aggregates': [{'name': 'n', 'fn': 'count', 'column': 'x'}],
+        }})
         many=[{'name':f'a{i}','fn':'min','column':'x'} for i in range(65)]
         for change in ({'group_by':[]},{'group_by':['x','x']},{'group_by':[f'k{i}' for i in range(17)]},{'group_by':'x'},
-                       {'aggregates':[]},{'aggregates':many},{'aggregates':[{'name':'n','fn':'count','column':'x'}]},
+                       {'aggregates':[]},{'aggregates':many},{'aggregates':[{'name':'n','fn':'count','column':'bad name'}]},
                        {'aggregates':[{'name':'n','fn':'sum','column':None}]},{'aggregates':[{'name':'n','fn':'median','column':'x'}]},
                        {'aggregates':[{'name':'bad name','fn':'count','column':None}]},{'aggregates':[{'name':'n','fn':'count'}]},
                        {'aggregates':[{'name':'n','fn':'count','column':None,'extra':1}]}):
@@ -276,16 +301,19 @@ assert not any(n in sys.modules for n in ('flask','django','fastapi','starlette'
             calls.append(req)
             r=Reply()
             if req.method=='GET':
-                r.body=json.dumps({'request_id':RID,'run_id':RUN,'state':'succeeded','result':[], 'error':None}).encode()
+                r.body=json.dumps({'request_id':RID,'run_id':RUN,'state':'succeeded',
+                                   'result':'18446744073709551617', 'error':None}).encode()
             elif req.full_url.endswith('/v1/requests'):
                 r.status=202;r.body=json.dumps({'request_id':RID,'run_id':RUN,'state':'queued'}).encode()
             else:
-                rid=json.loads(req.data)['request_id'];r.body=json.dumps({'request_id':rid,'data':[]}).encode()
+                rid=json.loads(req.data)['request_id']
+                r.body=json.dumps({'request_id':rid,'data':{'entries':[], 'next':None}}).encode()
             return r
         db._transport._opener.open=MagicMock(side_effect=open)
         db.tables()
-        receipt=db.submit('table.list',{},request_id=RID)
-        receipt.poll()
+        query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
+        receipt=db.submit('query.count', {'table_id': TID, 'query': query}, request_id=RID)
+        self.assertEqual(receipt.poll().result, '18446744073709551617')
         self.assertEqual(len(calls),3)
         for req in calls:
             self.assertEqual(dict((k.lower(),v) for k,v in req.header_items())['x-nabedra-database'],'tenant-a')

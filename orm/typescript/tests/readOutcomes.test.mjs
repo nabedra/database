@@ -113,7 +113,7 @@ test("readRetries resend reads only", async t => {
   const { users } = await fixture.table({ readRetries: 3 })
   fixture.replies.push(unknown, [429, { code: "overloaded", message: "busy", outcome: "not_applied" }])
   fixture.fallback = 7
-  assert.equal(await users.query().count(), 7)
+  assert.equal(await users.query().count(), 7n)
   assert.equal(fixture.seen.length, 3)
   assert.equal(new Set(fixture.seen.map(({ value }) => value.request_id)).size, 3)
   fixture.seen.length = 0

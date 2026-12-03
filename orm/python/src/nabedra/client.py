@@ -1,7 +1,7 @@
 """Private synchronous HTTP transport and public Database creation/discovery."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from http.client import HTTPException, IncompleteRead
 import json
 import math
@@ -37,9 +37,11 @@ _MUTATIONS = frozenset({
     'table.update', 'table.upsert', 'table.delete',
 })
 _READS = frozenset({
-    'table.describe', 'table.list', 'table.get',
+    'table.describe', 'table.describe_id', 'table.list', 'table.list_page', 'table.get',
     'query.collect', 'query.count', 'query.explain',
 })
+_TABLE_PAGE_SIZE = 100
+_MAX_TABLE_PAGE_SIZE = 1000
 _ERROR_STATUS = {
     'validation_error': 400, 'unsupported_operation': 400, 'unauthorized': 401,
     'not_found': 404, 'conflict': 409, 'limit_exceeded': 413, 'overloaded': 429,
@@ -421,6 +423,24 @@ def _receipt_uuid(value, *, protocol=False):
     return value
 
 
+def _table_uuid(value: object, *, protocol: bool = False) -> str:
+    if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value):
+        return value
+    error = ProtocolError if protocol else ValidationError
+    raise error('Table identity or cursor must be a canonical UUID')
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class TableMembership:
+    """A name and table generation captured in an OLAP membership snapshot."""
+
+    name: str
+    table_id: str
+
+
+_MembershipPage = tuple[list[TableMembership], str | None]
+
+
 @dataclass(frozen=True)
 class RequestReceipt:
     """A recoverable queue identity. Polling never submits an operation again."""
@@ -469,8 +489,8 @@ class RequestReceipt:
 class Database:
     """Synchronous table operations through the server API.
 
-    Mode records the workload preference. Both modes currently use the same
-    execution engine. Construction performs no network I/O. Authentication uses
+    Mode records the workload preference. The server selects the engine.
+    Construction performs no network I/O. Authentication uses
     an explicit token or NABEDRA_TOKEN and is required when an operation starts.
     """
 
@@ -498,7 +518,7 @@ class Database:
 
     @property
     def mode(self) -> Literal['olap', 'oltp']:
-        """Requested workload preference; both modes share the current engine."""
+        """Requested workload preference. The server selects the engine."""
         return self._mode
 
     def submit(self, operation: str, payload: dict, *, request_id: str | None = None) -> RequestReceipt:
@@ -545,7 +565,88 @@ class Database:
 
         return self._transport.request('table.describe', {'name': name}, decode=descriptor_result)
 
+    def table_by_id(self, table_id: str) -> Table:
+        """Read the current descriptor of an exact OLAP table generation."""
+        from .table import _table_from_descriptor
+
+        table_id = _table_uuid(table_id)
+
+        def descriptor_result(data: object) -> Table:
+            table = _table_from_descriptor(self._transport, data)
+            if table.id != table_id:
+                raise ProtocolError('Described table ID does not match requested ID')
+            return table
+
+        return self._transport.request('table.describe_id', {'table_id': table_id}, decode=descriptor_result)
+
+    def table_memberships(self, *, page_size: int = _TABLE_PAGE_SIZE) -> Iterator[TableMembership]:
+        """Yield sorted OLAP names and IDs from one snapshot, a page at a time."""
+        if type(page_size) is not int or not 1 <= page_size <= _MAX_TABLE_PAGE_SIZE:
+            raise ValidationError('Table page size must be an integer from 1 to 1000')
+        yield from self._table_memberships(self._membership_page(page_size), page_size)
+
+    def _table_memberships(self, page: _MembershipPage, limit: int) -> Iterator[TableMembership]:
+        last_name = None
+        while True:
+            entries, cursor = page
+            yield from entries
+            if cursor is None:
+                return
+            if entries:
+                last_name = entries[-1].name
+            page = self._membership_page(limit, cursor, last_name)
+
+    def _membership_page(self, limit: int, cursor: str | None = None,
+                         last_name: str | None = None) -> _MembershipPage:
+        payload: dict[str, int | str] = {'limit': limit}
+        if cursor is not None:
+            payload['cursor'] = cursor
+
+        def decode(data: object) -> _MembershipPage:
+            if (type(data) is not dict or data.keys() != {'entries', 'next'}
+                    or type(data['entries']) is not list or len(data['entries']) > limit):
+                raise ProtocolError('Invalid table membership page')
+            next_cursor = data['next']
+            if next_cursor is not None and _table_uuid(next_cursor, protocol=True) == cursor:
+                raise ProtocolError('Table membership cursor did not advance')
+            entries = []
+            seen_ids = set()
+            previous = last_name
+            for entry in data['entries']:
+                if type(entry) is not dict or entry.keys() != {'name', 'table_id'}:
+                    raise ProtocolError('Invalid table membership entry')
+                name = validate_identifier(entry['name'])
+                table_id = _table_uuid(entry['table_id'], protocol=True)
+                if (previous is not None and name <= previous) or table_id in seen_ids:
+                    raise ProtocolError('Table memberships must have sorted unique names and unique IDs')
+                entries.append(TableMembership(name, table_id))
+                seen_ids.add(table_id)
+                previous = name
+            return entries, next_cursor
+
+        return self._transport.request('table.list_page', payload, decode=decode)
+
     def tables(self) -> list[Table]:
+        """Load live descriptors for captured memberships, sorted by name."""
+        try:
+            page = self._membership_page(_TABLE_PAGE_SIZE)
+        except NabedraError as error:
+            if error.code == 'unsupported_operation':
+                return self._legacy_tables()
+            raise
+
+        tables = []
+        for entry in self._table_memberships(page, _TABLE_PAGE_SIZE):
+            try:
+                table = self.table_by_id(entry.table_id)
+            except NotFoundError:
+                continue
+            if table.name != entry.name:
+                raise ProtocolError('Described table name does not match captured membership')
+            tables.append(table)
+        return tables
+
+    def _legacy_tables(self) -> list[Table]:
         from .table import _table_from_descriptor
 
         def list_result(data: object) -> list[Table]:

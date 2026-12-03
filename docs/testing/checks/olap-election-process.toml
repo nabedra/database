@@ -1,0 +1,16 @@
+id = "olap-election-process"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G07"]
+scenarios = ["R04", "R06"]
+tiers = ["T1"]
+# Real supervisor and worker connections exercise slow cold adoption and warm receipt recovery.
+command = ["bash", "-ec", '''
+cargo build --manifest-path server/Cargo.toml --locked --release --no-default-features --features olap --bin nabedra-db
+export NABEDRA_TEST_OLAP_ELECTION_BINARY="$PWD/server/target/release/nabedra-db"
+python3 -u scripts/testing/olap_growth_repeat.py election
+''']
+cwd = "."
+timeout_s = 3600
+needs = ["node", "python-orm"]
+result_parser = "exit-code"

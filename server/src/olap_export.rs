@@ -3,12 +3,14 @@
 use crate::{
     migration_interchange::{ArchiveHeader, ArchiveSummary, ArchiveWriter, SourceEngine},
     protocol::{ErrorCode, Outcome, ProtocolError},
+    scheduling::with_task_limit,
     storage::{
         KeyRange, LoadedTableNamespace, ObjectKey, ObjectStore, Storage, TableHeadState,
         TableSnapshot,
     },
     worker_pool::WorkerPool,
 };
+use nabedra_protocol::ExactCount;
 use sha2::{Digest as _, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -27,6 +29,7 @@ pub async fn export_offline<B: ObjectStore + Clone + Send + Sync + 'static>(
     destination: &Path,
 ) -> Result<ArchiveSummary, ProtocolError> {
     let destination = destination.to_path_buf();
+    let task_budget = pool.resources().task_memory_limit_bytes;
     pool.submit(0, move |_, runtime| {
         let captured = runtime
             .block_on(storage.read(&ObjectKey::catalog(), crate::protocol::MAX_CATALOG_BYTES))
@@ -72,12 +75,10 @@ pub async fn export_offline<B: ObjectStore + Clone + Send + Sync + 'static>(
         let mut digest = Sha256::new();
         digest.update(&captured.bytes);
         if let Some(namespace) = &namespace {
-            for (name, binding) in namespace.bindings() {
-                let snapshot =
-                    runtime.block_on(load_snapshot(&storage, namespace, name, binding.table_id))?;
+            let mut snapshots = NamespaceSnapshots::new(&storage, namespace);
+            while let Some(snapshot) = runtime.block_on(snapshots.next())? {
                 add_snapshot_digest(&mut digest, &snapshot)?;
                 let table = &snapshot.descriptor;
-                writer.begin_table(table.clone())?;
                 let index = runtime
                     .block_on(storage.open_range_index(
                         table.id,
@@ -85,38 +86,62 @@ pub async fn export_offline<B: ObjectStore + Clone + Send + Sync + 'static>(
                         table.schema[&table.key],
                     ))
                     .map_err(|_| storage_error())?;
+                let total = runtime
+                    .block_on(index.totals())
+                    .map_err(|_| storage_error())?
+                    .row_count;
+                if total.as_u64().is_none() {
+                    return Err(ProtocolError::new(
+                        ErrorCode::LimitExceeded,
+                        "the row count exceeds the migration archive format",
+                        Outcome::NotApplied,
+                    ));
+                }
+                writer.begin_table(table.clone())?;
                 let all = KeyRange {
                     lower: None,
                     upper: None,
                 };
                 let mut cursor = index.cursor(&all).map_err(|_| storage_error())?;
-                while let Some(located) = runtime
-                    .block_on(cursor.next())
-                    .map_err(|_| storage_error())?
+                while let Some(located) =
+                    runtime
+                        .block_on(cursor.next())
+                        .map_err(|error| match error {
+                            crate::storage::StorageError::LimitExceeded => endpoint_limit(),
+                            _ => storage_error(),
+                        })?
                 {
-                    let shard = located.shard;
-                    let file = &shard.file;
-                    let length = usize::try_from(file.byte_size).map_err(|_| storage_error())?;
-                    crate::snapshot::check_memory_shape(
-                        table,
-                        usize::try_from(file.row_count).map_err(|_| storage_error())?,
-                        usize::try_from(file.payload_bytes).map_err(|_| storage_error())?,
-                        length,
-                    )?;
-                    let key = ObjectKey::parse_partition(&file.object, table.id)
-                        .map_err(|_| storage_error())?;
-                    let object = runtime
-                        .block_on(storage.read(&key, length))
-                        .map_err(|_| storage_error())?;
-                    shard
-                        .verify_bytes(&object.bytes)
-                        .map_err(|_| storage_error())?;
-                    let rows = crate::snapshot::decode_partition(table, object.bytes.into(), file)?;
-                    for row in rows {
-                        writer.row(row)?;
-                    }
+                    let file_budget = task_budget
+                        .checked_sub(located.endpoint_bytes())
+                        .ok_or_else(endpoint_limit)?;
+                    with_task_limit(file_budget, || {
+                        let shard = located.shard;
+                        let file = &shard.file;
+                        let length =
+                            usize::try_from(file.byte_size).map_err(|_| storage_error())?;
+                        crate::snapshot::check_memory_shape(
+                            table,
+                            usize::try_from(file.row_count).map_err(|_| storage_error())?,
+                            usize::try_from(file.payload_bytes).map_err(|_| storage_error())?,
+                            length,
+                        )?;
+                        let key = ObjectKey::parse_partition(&file.object, table.id)
+                            .map_err(|_| storage_error())?;
+                        let object = runtime
+                            .block_on(storage.read(&key, length))
+                            .map_err(|_| storage_error())?;
+                        shard
+                            .verify_bytes(&object.bytes)
+                            .map_err(|_| storage_error())?;
+                        let rows =
+                            crate::snapshot::decode_partition(table, object.bytes.into(), file)?;
+                        for row in rows {
+                            writer.row(row)?;
+                        }
+                        Ok::<_, ProtocolError>(())
+                    })?;
                 }
-                if writer.end_table()?.rows != snapshot.index.row_count {
+                if ExactCount::from(writer.end_table()?.rows) != total {
                     return Err(storage_error());
                 }
             }
@@ -173,6 +198,13 @@ fn storage_error() -> ProtocolError {
         Outcome::Unknown,
     )
 }
+fn endpoint_limit() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::LimitExceeded,
+        "offline export exceeds worker memory for shard boundaries",
+        Outcome::NotApplied,
+    )
+}
 fn conflict() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Conflict,
@@ -182,7 +214,7 @@ fn conflict() -> ProtocolError {
 }
 
 // A legacy archive reads the manifest already on disk. It shares no startup
-// or mutation path with the format-7 namespace.
+// or mutation path with the paged namespace.
 fn legacy_tables(
     bytes: &[u8],
 ) -> Result<std::collections::BTreeMap<String, crate::storage::CatalogEntry>, ProtocolError> {
@@ -250,26 +282,55 @@ fn export_legacy_tables<B: ObjectStore>(
     Ok(())
 }
 
-async fn load_snapshot<B: ObjectStore>(
-    storage: &Storage<B>,
-    namespace: &LoadedTableNamespace,
-    name: &str,
-    table: uuid::Uuid,
-) -> Result<TableSnapshot, ProtocolError> {
-    if namespace.resolve(name) != Some(table) {
-        return Err(storage_error());
+struct NamespaceSnapshots<'a, B> {
+    storage: &'a Storage<B>,
+    namespace: &'a LoadedTableNamespace,
+    page: std::vec::IntoIter<(String, crate::storage::NamespaceBinding)>,
+    after: Option<String>,
+    exhausted: bool,
+}
+
+impl<'a, B: ObjectStore> NamespaceSnapshots<'a, B> {
+    fn new(storage: &'a Storage<B>, namespace: &'a LoadedTableNamespace) -> Self {
+        Self {
+            storage,
+            namespace,
+            page: Vec::new().into_iter(),
+            after: None,
+            exhausted: false,
+        }
     }
-    let head = storage
-        .load_table_head(table)
-        .await
-        .map_err(|_| storage_error())?;
-    if head.state() != TableHeadState::Live
-        || head.fence() != namespace.fence()
-        || head.snapshot().descriptor.name != name
-    {
-        return Err(storage_error());
+
+    async fn next(&mut self) -> Result<Option<TableSnapshot>, ProtocolError> {
+        loop {
+            if let Some((name, binding)) = self.page.next() {
+                let head = self
+                    .storage
+                    .load_table_head(binding.table_id)
+                    .await
+                    .map_err(|_| storage_error())?;
+                if !binding.visible
+                    || head.state() != TableHeadState::Live
+                    || head.fence() != self.namespace.fence()
+                    || head.snapshot().descriptor.name != name
+                {
+                    return Err(storage_error());
+                }
+                return Ok(Some(head.snapshot().clone()));
+            }
+            if self.exhausted {
+                return Ok(None);
+            }
+            let page = self
+                .storage
+                .namespace_binding_page(self.namespace, self.after.as_deref(), 100)
+                .await
+                .map_err(|_| storage_error())?;
+            self.after = page.next;
+            self.exhausted = self.after.is_none();
+            self.page = page.bindings.into_iter();
+        }
     }
-    Ok(head.snapshot().clone())
 }
 
 fn add_snapshot_digest(digest: &mut Sha256, snapshot: &TableSnapshot) -> Result<(), ProtocolError> {
@@ -286,8 +347,8 @@ async fn snapshot_digest<B: ObjectStore>(
 ) -> Result<[u8; 32], ProtocolError> {
     let mut digest = Sha256::new();
     digest.update(root);
-    for (name, binding) in namespace.bindings() {
-        let snapshot = load_snapshot(storage, namespace, name, binding.table_id).await?;
+    let mut snapshots = NamespaceSnapshots::new(storage, namespace);
+    while let Some(snapshot) = snapshots.next().await? {
         add_snapshot_digest(&mut digest, &snapshot)?;
     }
     Ok(digest.finalize().into())

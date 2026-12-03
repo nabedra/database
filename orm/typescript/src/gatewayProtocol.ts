@@ -8,6 +8,7 @@ export const mutations = new Set([
 const fieldsByOperation: ReadonlyMap<string, readonly string[]> = new Map([
   ["table.create", ["name", "schema", "key", "format"]],
   ["table.describe", ["name"]],
+  ["table.describe_id", ["table_id"]],
   ["table.list", []],
   ["table.drop", ["table_id"]],
   ["table.insert", ["table_id", "row"]],
@@ -85,6 +86,13 @@ function predicate(value: unknown, depth: number): void {
 
 export function operationPayload(name: unknown, value: unknown): asserts value is JsonObject {
   requireProtocol(typeof name === "string")
+  if (name === "table.list_page") {
+    requireProtocol(isJsonObject(value) && Object.keys(value).every(key => key === "limit" || key === "cursor"))
+    const { limit, cursor } = value
+    requireProtocol(limit === null || limit === undefined || typeof limit === "bigint" && limit >= 1n && limit <= 1000n)
+    if (cursor !== null && cursor !== undefined) identity(cursor)
+    return
+  }
   const expected = fieldsByOperation.get(name)
   requireProtocol(expected)
   fields(value, expected)
@@ -136,8 +144,7 @@ export function operationPayload(name: unknown, value: unknown): asserts value i
         fields(item, ["name", "fn", "column"])
         identifier(item.name)
         requireProtocol(["count", "sum", "avg", "min", "max"].includes(item.fn as string))
-        if (item.fn === "count") requireProtocol(item.column === null)
-        else identifier(item.column)
+        if (item.fn !== "count" || item.column !== null) identifier(item.column)
       }
     }
     if (query.order_by !== null) {

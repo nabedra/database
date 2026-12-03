@@ -21,13 +21,14 @@ from . import agg
 from .query import Query
 from .stream import BatchStream, StreamSnapshot
 from .table import Table
-from .client import Database, DB, RequestReceipt
+from .client import Database, DB, RequestReceipt, TableMembership
 from .cache import Cache
 from .cluster import Cluster
 
 __all__ = [
     "Scalar", "Key", "Row", "AggregateRow", "Schema",
     "Cache", "Database", "DB", "RequestReceipt", "Cluster", "Expr", "col", "agg", "Query", "Table",
+    "TableMembership",
     "NabedraError", "ValidationError", "AuthenticationError", "NotFoundError",
     "ConflictError", "LimitExceededError", "OverloadedError", "StorageError",
     "TransportError", "ProtocolError", "UnknownOutcomeError",

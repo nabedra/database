@@ -2,13 +2,19 @@
 import json
 import threading
 import unittest
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import nabedra
 from nabedra import errors
 
 TABLE_ID = '12345678-1234-4234-8234-123456789abc'
+OTHER_ID = '22345678-1234-4234-8234-123456789abc'
+CURSOR = '32345678-1234-4234-8234-123456789abc'
+NEXT_CURSOR = '42345678-1234-4234-8234-123456789abc'
 SCHEMA = {'id': str, 'age': int, 'active': bool, 'score': float}
+UNSUPPORTED = {'code': 'unsupported_operation', 'message': 'OLAP only', 'outcome': 'not_applied'}
+MISSING = {'code': 'not_found', 'message': 'Missing table or cursor', 'outcome': 'not_applied'}
 
 
 def descriptor(**changes):
@@ -23,9 +29,10 @@ class ClientAPITests(unittest.TestCase):
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 cls.seen.append(request)
+                status, result = cls.replies.popleft() if cls.replies else (cls.status, cls.result)
                 body = json.dumps({'request_id': request['request_id'],
-                                   'data' if cls.status == 200 else 'error': cls.result}).encode()
-                self.send_response(cls.status)
+                                   'data' if status == 200 else 'error': result}).encode()
+                self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
@@ -45,6 +52,7 @@ class ClientAPITests(unittest.TestCase):
 
     def setUp(self):
         type(self).seen = []
+        type(self).replies = deque()
         self.reply(descriptor())
         self.db = nabedra.Database(f'http://127.0.0.1:{self.server.server_port}/', 'test', timeout=5)
 
@@ -75,7 +83,8 @@ class ClientAPITests(unittest.TestCase):
         discovered = self.db.table('users')
         self.assertEqual(self.seen[-1]['payload'], {'name': 'users'})
         self.assertEqual(self.seen[-1]['operation'], 'table.describe')
-        self.reply([descriptor(name='accounts'), descriptor(id='22345678-1234-4234-8234-123456789abc')])
+        self.reply([descriptor(name='accounts'), descriptor(id=OTHER_ID)])
+        self.replies.append((400, UNSUPPORTED))
         tables = self.db.tables()
         self.assertEqual([t.name for t in tables], ['accounts', 'users'])
         self.assertEqual(self.seen[-1]['operation'], 'table.list')
@@ -85,6 +94,7 @@ class ClientAPITests(unittest.TestCase):
             self.assertIsNone(table.get('missing'))
             self.assertEqual(self.seen[-1]['payload'], {'table_id': table.id, 'key': 'missing'})
         self.reply([])
+        self.replies.append((400, UNSUPPORTED))
         self.assertEqual(self.db.tables(), [])
 
     def test_malformed_discovery_and_mutation_ambiguity(self):
@@ -106,8 +116,78 @@ class ClientAPITests(unittest.TestCase):
                        [other, descriptor(id=other['id'])],
                        [other, descriptor(id=other['id'].upper())]]:
             self.reply(result)
+            self.replies.append((400, UNSUPPORTED))
             with self.subTest(result=result), self.assertRaises(errors.ProtocolError):
                 self.db.tables()
+
+    def test_membership_is_lazy_and_keeps_captured_generation(self):
+        iterator = self.db.table_memberships(page_size=1)
+        self.assertEqual(self.seen, [])
+        self.reply({'entries': [{'name': 'accounts', 'table_id': OTHER_ID}], 'next': CURSOR})
+        first = next(iterator)
+        self.assertIsInstance(first, nabedra.TableMembership)
+        self.assertEqual((first.name, first.table_id), ('accounts', OTHER_ID))
+        self.assertEqual(self.seen[-1]['payload'], {'limit': 1})
+
+        replacement_id = '52345678-1234-4234-8234-123456789abc'
+        self.reply(descriptor(id=replacement_id))
+        self.assertEqual(self.db.table('users').id, replacement_id)
+        self.replies.extend([
+            (200, {'entries': [], 'next': NEXT_CURSOR}),
+            (200, {'entries': [{'name': 'users', 'table_id': TABLE_ID}], 'next': None}),
+        ])
+        entry = next(iterator)
+        self.assertEqual((entry.name, entry.table_id), ('users', TABLE_ID))
+        self.assertEqual([req['payload'] for req in self.seen[-2:]], [
+            {'limit': 1, 'cursor': CURSOR}, {'limit': 1, 'cursor': NEXT_CURSOR},
+        ])
+        self.reply(MISSING, 404)
+        with self.assertRaises(errors.NotFoundError):
+            self.db.table_by_id(entry.table_id)
+        self.assertEqual(self.seen[-1]['payload'], {'table_id': TABLE_ID})
+        self.assertEqual(list(iterator), [])
+
+    def test_paged_tables_skip_missing_generations_and_keep_current_schema(self):
+        self.replies.extend([
+            (200, {'entries': [{'name': 'accounts', 'table_id': OTHER_ID}], 'next': CURSOR}),
+            (404, MISSING),
+            (200, {'entries': [{'name': 'users', 'table_id': TABLE_ID}], 'next': None}),
+            (200, descriptor(schema={'id': 'utf8'})),
+        ])
+        tables = self.db.tables()
+        self.assertEqual([(t.name, t.id, t.schema) for t in tables], [('users', TABLE_ID, {'id': str})])
+        self.assertEqual([req['operation'] for req in self.seen], [
+            'table.list_page', 'table.describe_id', 'table.list_page', 'table.describe_id',
+        ])
+
+    def test_membership_invalid_inputs_and_order(self):
+        for value in (0, 1001, True, 1.5, '1'):
+            with self.assertRaises(errors.ValidationError):
+                next(self.db.table_memberships(page_size=value))
+        with self.assertRaises(errors.ValidationError):
+            self.db.table_by_id('bad')
+        self.assertEqual(self.seen, [])
+
+        self.reply(descriptor(id=OTHER_ID))
+        with self.assertRaises(errors.ProtocolError):
+            self.db.table_by_id(TABLE_ID)
+        self.replies.extend([
+            (200, {'entries': [{'name': 'users', 'table_id': TABLE_ID}], 'next': CURSOR}),
+            (200, {'entries': [{'name': 'accounts', 'table_id': OTHER_ID}], 'next': None}),
+        ])
+        with self.assertRaises(errors.ProtocolError):
+            list(self.db.table_memberships())
+
+    def test_long_legal_count_does_not_change_interpreter_limit(self):
+        import sys
+
+        query = self.db.table('users').query()
+        limit = sys.get_int_max_str_digits()
+        self.reply('1' + '0' * 6000)
+        self.assertEqual(query.count(), 10**6000)
+        self.reply([{'total': '1' + '0' * 6000}])
+        self.assertEqual(query.aggregate(total=nabedra.agg.count()).collect(), [{'total': 10**6000}])
+        self.assertEqual(sys.get_int_max_str_digits(), limit)
 
     def test_terminals_are_fresh_and_projected_rows_can_omit_key(self):
         table = self.db.table('users')

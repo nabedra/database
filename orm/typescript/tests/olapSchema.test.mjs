@@ -119,7 +119,7 @@ test("null predicates and COUNT(column) encode correctly and nullable aggregate 
   })
 
   const result = { region: null, rows: 2n, paid: 2n, filled: 0n, total: null, average: null, maximum: null }
-  reply([result])
+  reply([{ ...result, rows: "2", paid: "2", filled: "0" }])
   const stats = table.groupBy("region").aggregate({
     rows: agg.count(), paid: agg.count("paid"), filled: agg.count("amount"),
     total: agg.sum("amount"), average: agg.avg("amount"), maximum: agg.max("amount"),
@@ -130,10 +130,10 @@ test("null predicates and COUNT(column) encode correctly and nullable aggregate 
     { name: "paid", fn: "count", column: "paid" },
     { name: "filled", fn: "count", column: "amount" },
   ])
-  reply([{ ...result, filled: null }])
+  reply([{ ...result, rows: "2", paid: "2", filled: null }])
   await assert.rejects(stats.collect(), ProtocolError)
   const totals = { filled: 0n, total: null }
-  reply([totals])
+  reply([{ ...totals, filled: "0" }])
   assert.deepEqual(await table.aggregate({ filled: agg.count("amount"), total: agg.sum("amount") }).collect(), [totals])
   for (const malformed of [
     { ...evolved, nullable_columns: ["id"] }, { ...evolved, column_ids: { id: 1n } },

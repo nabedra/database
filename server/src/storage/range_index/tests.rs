@@ -4,7 +4,9 @@ use super::{
     *,
 };
 use crate::{
-    protocol::{MAX_CATALOG_BYTES, TableFormat},
+    config::WorkerResources,
+    protocol::{MAX_CATALOG_BYTES, Row, Scalar, TableDescriptor, TableFormat},
+    snapshot,
     storage::{Catalog, CatalogEntry, Download, Namespace, PartitionFile, TableData},
 };
 use std::{
@@ -13,7 +15,7 @@ use std::{
     sync::Mutex,
 };
 
-const TABLE: Uuid = Uuid::from_u128(1);
+pub(super) const TABLE: Uuid = Uuid::from_u128(1);
 const COMMIT: Uuid = Uuid::from_u128(2);
 const ALL: KeyRange = KeyRange {
     lower: None,
@@ -22,7 +24,7 @@ const ALL: KeyRange = KeyRange {
 const PREFIX: &str = "range-index-test";
 
 #[derive(Default)]
-struct MemoryStore(Mutex<Objects>);
+pub(super) struct MemoryStore(Mutex<Objects>);
 
 #[derive(Default)]
 struct Objects {
@@ -30,14 +32,38 @@ struct Objects {
     creates: Vec<String>,
     reads: Vec<String>,
     ambiguous_create: bool,
+    read_fault_after_create: Option<(String, ReadFault)>,
+}
+
+enum ReadFault {
+    Fail,
+    Pause(Arc<tokio::sync::Notify>),
 }
 
 impl ObjectStore for MemoryStore {
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
-        let mut objects = self.0.lock().unwrap();
-        objects.reads.push(key.to_owned());
-        let bytes = objects.contents.get(key).ok_or(StorageError::NotFound)?;
-        Ok(Download::from_bytes(bytes.clone(), "test-etag".into()))
+        let fault = {
+            let mut objects = self.0.lock().unwrap();
+            objects.reads.push(key.to_owned());
+            if !objects.creates.is_empty()
+                && objects
+                    .read_fault_after_create
+                    .as_ref()
+                    .is_some_and(|(path, _)| path == key)
+            {
+                objects.read_fault_after_create.take().unwrap().1
+            } else {
+                let bytes = objects.contents.get(key).ok_or(StorageError::NotFound)?;
+                return Ok(Download::from_bytes(bytes.clone(), "test-etag".into()));
+            }
+        };
+        match fault {
+            ReadFault::Fail => Err(StorageError::Unavailable),
+            ReadFault::Pause(signal) => {
+                signal.notify_one();
+                std::future::pending().await
+            }
+        }
     }
 
     async fn put(
@@ -60,7 +86,7 @@ impl ObjectStore for MemoryStore {
     }
 }
 
-fn storage() -> Storage<MemoryStore> {
+pub(super) fn storage() -> Storage<MemoryStore> {
     Storage::new(MemoryStore::default(), Namespace::new(PREFIX).unwrap())
 }
 
@@ -147,10 +173,10 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
         .build_range_index(TABLE, ColumnType::Int64, &shards)
         .await
         .unwrap();
-    assert_eq!(head.height, 1);
-    assert_eq!(head.shard_count, count as u64);
-    assert_eq!(head.row_count, count as u64 * 7);
-    assert_eq!(head.payload_bytes, count as u64 * 4096);
+    let totals = st.range_index_totals(TABLE, &head).await.unwrap();
+    assert_eq!(totals.shard_count.as_u64(), Some(count as u64));
+    assert_eq!(totals.row_count.as_u64(), Some(count as u64 * 7));
+    assert_eq!(totals.payload_bytes.as_u64(), Some(count as u64 * 4096));
 
     let mut legacy = Catalog::empty();
     legacy.tables.insert(
@@ -163,7 +189,7 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
             data: TableData::Partitioned {
                 files: shards.iter().map(|shard| shard.file.clone()).collect(),
             },
-            row_count: head.row_count,
+            row_count: totals.row_count.as_u64().unwrap(),
         },
     );
     assert!(serde_json::to_vec(&legacy).unwrap().len() > MAX_CATALOG_BYTES);
@@ -204,12 +230,11 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
         (i64::MAX, count - 1),
     ] {
         let routed = pinned.route(&Key::Int64(key)).await.unwrap().unwrap();
-        assert_eq!(routed.ordinal, ordinal as u64);
         assert_eq!(routed.shard, shards[ordinal]);
     }
     assert_eq!(st.backend().0.lock().unwrap().reads.len(), 5);
     assert_eq!(pinned.route(&Key::Utf8("wrong".into())).await, Err(INVALID));
-    assert_eq!(pinned.shard_at(count as u64).await.unwrap(), None);
+    assert_eq!(pinned.seek_row(&totals.row_count).await.unwrap(), None);
 
     let key = (MAX_ENTRIES * 2) as i64;
     let middle = KeyRange {
@@ -224,21 +249,21 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
         first
             .iter()
             .chain(&last)
-            .map(|shard| shard.ordinal)
+            .map(|shard| shard.shard.file.range.lower.clone())
             .collect::<Vec<_>>(),
-        vec![key as u64, key as u64 + 1, key as u64 + 2]
+        [key, key + 1, key + 2].map(|key| Some(Key::Int64(key)))
     );
     assert!(cursor.next_page(limit).await.unwrap().is_empty());
     assert_eq!(
         pinned
-            .cursor_from(&ALL, key as u64)
+            .cursor_from(&ALL, &Key::Int64(key))
             .unwrap()
             .next()
             .await
             .unwrap()
             .unwrap()
-            .ordinal,
-        key as u64
+            .shard,
+        shards[key as usize]
     );
 
     let full_leaf = KeyRange {
@@ -247,8 +272,13 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
     };
     st.backend().0.lock().unwrap().reads.clear();
     assert_eq!(
-        pinned.range_totals(&full_leaf).await.unwrap().shard_count,
-        MAX_ENTRIES as u64
+        pinned
+            .range_totals(&full_leaf)
+            .await
+            .unwrap()
+            .shard_count
+            .as_u64(),
+        Some(MAX_ENTRIES as u64)
     );
     assert!(st.backend().0.lock().unwrap().reads.is_empty());
 
@@ -256,16 +286,16 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
         panic!("root must be internal");
     };
     let index = count / 2;
-    let start = index as u64;
+    let start = Key::Int64(index as i64);
     let replacement = rewritten(&shards[index], index as u32);
     st.backend().0.lock().unwrap().creates.clear();
     let next = pinned
-        .splice(start..start + 1, std::slice::from_ref(&replacement))
+        .splice(&replacement.file.range, std::slice::from_ref(&replacement))
         .await
         .unwrap();
     {
         let objects = st.backend().0.lock().unwrap();
-        assert_eq!(objects.creates.len(), usize::from(head.height) + 1);
+        assert_eq!(objects.creates.len(), 2);
         assert!(
             objects
                 .creates
@@ -283,7 +313,7 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
     assert_eq!(
         open(&st, &next)
             .await
-            .shard_at(start)
+            .route(&start)
             .await
             .unwrap()
             .unwrap()
@@ -291,7 +321,7 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
         replacement
     );
     assert_eq!(
-        pinned.shard_at(start).await.unwrap().unwrap().shard,
+        pinned.route(&start).await.unwrap().unwrap().shard,
         shards[index]
     );
 
@@ -304,42 +334,37 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
         shard(count as u32 + 2, Some(Key::Int64(1)), Some(Key::Int64(2))),
     ];
     st.backend().0.lock().unwrap().creates.clear();
-    let split = pinned.splice(0..2, &first_two).await.unwrap();
-    assert_eq!(split.height, 2);
-    assert_eq!(split.shard_count, head.shard_count + 1);
+    let first_span = KeyRange {
+        lower: None,
+        upper: Some(Key::Int64(2)),
+    };
+    let split = pinned.splice(&first_span, &first_two).await.unwrap();
+    let totals = st.range_index_totals(TABLE, &split).await.unwrap();
+    assert_eq!(totals.shard_count.as_u64(), Some(count as u64 + 1));
     assert_eq!(st.backend().0.lock().unwrap().creates.len(), 5);
     let expanded = open(&st, &split).await;
     expanded.verify_metadata().await.unwrap();
     assert_eq!(
-        expanded
-            .route(&Key::Int64(0))
-            .await
-            .unwrap()
-            .unwrap()
-            .ordinal,
-        1
+        expanded.route(&Key::Int64(0)).await.unwrap().unwrap().shard,
+        first_two[1]
     );
     assert_eq!(
         expanded.route(&Key::Int64(1)).await.unwrap().unwrap().shard,
         first_two[2]
     );
     assert_eq!(
-        expanded
-            .route(&Key::Int64(2))
-            .await
-            .unwrap()
-            .unwrap()
-            .ordinal,
-        3
+        expanded.route(&Key::Int64(2)).await.unwrap().unwrap().shard,
+        shards[2]
     );
 
     let mut all = expanded.cursor(&ALL).unwrap();
     let mut seen = 0;
     while let Some(shard) = all.next().await.unwrap() {
-        assert_eq!(shard.ordinal, seen);
+        let expected = first_two.get(seen).unwrap_or_else(|| &shards[seen - 1]);
+        assert_eq!(&shard.shard, expected);
         seen += 1;
     }
-    assert_eq!(seen, split.shard_count);
+    assert_eq!(seen, count + 1);
 }
 
 #[tokio::test]
@@ -362,23 +387,25 @@ async fn cross_page_delete_and_replanning_preserve_other_shards() {
     let other = rewritten(&shards[right], 1);
 
     // Stage both plans from the captured base. A CAS loser would discard its
-    // staged head and replan from the winner's shifted ordinals.
+    // staged head and replan from the winner's captured ranges.
     let loser = reader
-        .splice(right as u64..right as u64 + 1, std::slice::from_ref(&other))
+        .splice(&other.file.range, std::slice::from_ref(&other))
         .await
         .unwrap();
     let winner = reader
-        .splice(left as u64..left as u64 + 2, std::slice::from_ref(&merged))
+        .splice(&merged.file.range, std::slice::from_ref(&merged))
         .await
         .unwrap();
     assert_ne!(winner.root, loser.root);
     let winning = open(&st, &winner).await;
     winning.verify_metadata().await.unwrap();
     let key = Key::Int64(right as i64);
-    let ordinal = winning.route(&key).await.unwrap().unwrap().ordinal;
-    assert_eq!(ordinal, right as u64 - 1);
+    assert_eq!(
+        winning.route(&key).await.unwrap().unwrap().shard,
+        shards[right]
+    );
     let final_head = winning
-        .splice(ordinal..ordinal + 1, std::slice::from_ref(&other))
+        .splice(&other.file.range, std::slice::from_ref(&other))
         .await
         .unwrap();
     let final_index = open(&st, &final_head).await;
@@ -397,10 +424,10 @@ async fn cross_page_delete_and_replanning_preserve_other_shards() {
     last.file.range.upper = None;
     st.backend().0.lock().unwrap().creates.clear();
     let erase = final_index
-        .splice(1..final_head.shard_count, &[last.clone()])
+        .splice(&last.file.range, std::slice::from_ref(&last))
         .await
         .unwrap();
-    assert_eq!(erase.height, 0);
+    assert!(matches!(page(&st, &erase), Page::Leaf(_)));
     assert_eq!(st.backend().0.lock().unwrap().creates.len(), 1);
     let remaining = open(&st, &erase).await;
     assert_eq!(
@@ -412,8 +439,12 @@ async fn cross_page_delete_and_replanning_preserve_other_shards() {
             .shard,
         last
     );
-    let empty = remaining.splice(0..2, &[]).await.unwrap();
-    assert_eq!(empty.totals(), RangeIndexTotals::default());
+    let empty = remaining.splice(&ALL, &[]).await.unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(
+        st.range_index_totals(TABLE, &empty).await.unwrap(),
+        RangeIndexTotals::default()
+    );
     assert!(
         open(&st, &empty)
             .await
@@ -424,6 +455,75 @@ async fn cross_page_delete_and_replanning_preserve_other_shards() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn external_bounds_are_charged_together_and_follow_the_returned_shard() {
+    let st = storage();
+    let key_bytes = 384 * 1024;
+    let lower = Key::Utf8("a".repeat(key_bytes));
+    let upper = Key::Utf8("c".repeat(key_bytes));
+    let key = Key::Utf8("b".into());
+    let shards = [
+        shard(0, None, Some(lower.clone())),
+        shard(1, Some(lower), Some(upper.clone())),
+        shard(2, Some(upper), None),
+    ];
+    let head = st
+        .build_range_index(TABLE, ColumnType::Utf8, &shards)
+        .await
+        .unwrap();
+    let scheduler = ResourceScheduler::new(vec![(
+        0,
+        WorkerResources {
+            max_threads: 1,
+            memory_limit_bytes: 8 << 20,
+            task_memory_limit_bytes: 4 << 20,
+            control_memory_reserve_bytes: 1 << 20,
+        },
+    )])
+    .unwrap();
+
+    let scratch =
+        RangeIndexScratch::reserve(&scheduler, RangeIndexScratch::MINIMUM_BYTES, true).unwrap();
+    let index = st
+        .open_range_index_charged(TABLE, &head, head.key_type, scratch)
+        .await
+        .unwrap();
+    let root_bytes = scheduler.usage()[0].2;
+    assert_eq!(
+        index.route(&key).await.unwrap_err(),
+        StorageError::LimitExceeded
+    );
+    assert_eq!(scheduler.usage()[0].2, root_bytes);
+    let mut scan = index.cursor(&ALL).unwrap();
+    let window = NonZeroUsize::new(8).unwrap();
+    let first = scan.next_page(window).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].endpoint_bytes(), key_bytes as u64);
+    drop(first);
+    assert_eq!(
+        scan.next_page(window).await.unwrap_err(),
+        StorageError::LimitExceeded
+    );
+    assert_eq!(scheduler.usage()[0].2, root_bytes);
+    let object = scan.next_object().await.unwrap().unwrap();
+    assert_eq!(object.as_str(), shards[1].file.object);
+    assert_eq!(scheduler.usage()[0].2, root_bytes);
+    drop(scan);
+    drop(index);
+
+    let scratch = RangeIndexScratch::reserve(&scheduler, 2 << 20, true).unwrap();
+    let index = st
+        .open_range_index_charged(TABLE, &head, head.key_type, scratch)
+        .await
+        .unwrap();
+    let located = index.route(&key).await.unwrap().unwrap();
+    drop(index);
+    assert_eq!(located.shard, shards[1]);
+    assert_eq!(scheduler.usage()[0].2, (2 * key_bytes) as u64);
+    drop(located);
+    assert_eq!(scheduler.usage()[0].2, 0);
 }
 
 #[tokio::test]
@@ -449,8 +549,8 @@ async fn external_keys_route_across_authenticated_chunks() {
             .await
             .unwrap()
             .unwrap()
-            .ordinal,
-        0
+            .shard,
+        shards[0]
     );
     assert_eq!(
         pinned.route(&lower).await.unwrap().unwrap().shard,
@@ -460,28 +560,54 @@ async fn external_keys_route_across_authenticated_chunks() {
         pinned.route(&upper).await.unwrap().unwrap().shard,
         shards[2]
     );
+    let first = pinned.first_shard().await.unwrap().unwrap();
+    assert_eq!(first.lower_position, RangeIndexPosition::first());
+    let second_position = first.upper_position.unwrap();
+    let checkpoint = serde_json::to_vec(&Some(second_position.clone())).unwrap();
+    assert!(checkpoint.len() < 256);
+    let restored: Option<RangeIndexPosition> = serde_json::from_slice(&checkpoint).unwrap();
+    assert_eq!(restored.as_ref(), Some(&second_position));
+    assert_eq!(
+        pinned
+            .at_position(restored.as_ref().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .shard,
+        shards[1]
+    );
+    assert_eq!(
+        pinned
+            .seek_row_position(&ExactCount::from(7))
+            .await
+            .unwrap(),
+        Some((second_position, 0))
+    );
     assert_eq!(
         pinned
             .route(&Key::Utf8(format!("{prefix}c")))
             .await
             .unwrap()
             .unwrap()
-            .ordinal,
-        2
+            .shard,
+        shards[2]
     );
     let mut cursor = pinned.cursor(&ALL).unwrap();
     assert_eq!(cursor.next_page(NonZeroUsize::MAX).await.unwrap().len(), 1);
     assert_eq!(
-        cursor.next_page(NonZeroUsize::MAX).await.unwrap()[0].ordinal,
-        1
+        cursor.next_page(NonZeroUsize::MAX).await.unwrap()[0].shard,
+        shards[1]
     );
     assert_eq!(
-        cursor.next_page(NonZeroUsize::MAX).await.unwrap()[0].ordinal,
-        2
+        cursor.next_page(NonZeroUsize::MAX).await.unwrap()[0].shard,
+        shards[2]
     );
     let replacement = rewritten(&shards[1], 1);
     st.backend().0.lock().unwrap().creates.clear();
-    pinned.splice(1..2, &[replacement]).await.unwrap();
+    pinned
+        .splice(&replacement.file.range, std::slice::from_ref(&replacement))
+        .await
+        .unwrap();
     assert_eq!(st.backend().0.lock().unwrap().creates.len(), 1);
 
     let Page::Leaf(entries) = page(&st, &head) else {
@@ -526,15 +652,15 @@ async fn malformed_page_content_and_head_descriptors_fail_closed() {
             .is_err()
     );
     let json = serde_json::to_value(&head).unwrap();
-    assert_eq!(json["layout"], "range_index_v1");
+    assert_eq!(json["layout"], "range_index_v2");
     let mut wrong = json.clone();
     wrong["root"] = serde_json::Value::String(head.root.to_string().to_uppercase());
     assert!(serde_json::from_value::<RangeIndexHead>(wrong).is_err());
     let mut wrong = json.clone();
-    wrong["layout"] = serde_json::Value::String("range_index_v2".into());
+    wrong["layout"] = serde_json::Value::String("range_index_v1".into());
     assert!(serde_json::from_value::<RangeIndexHead>(wrong).is_err());
     let mut wrong = json;
-    wrong["shard_count"] = serde_json::json!(4);
+    wrong["totals"]["shard_count"] = serde_json::json!(4);
     let wrong = serde_json::from_value::<RangeIndexHead>(wrong).unwrap();
     assert_eq!(
         st.open_range_index(TABLE, &wrong, ColumnType::Int64)
@@ -574,7 +700,7 @@ async fn malformed_page_content_and_head_descriptors_fail_closed() {
     );
 
     let valid_bytes = Page::Leaf(valid.clone()).encode().unwrap();
-    for (offset, value) in [(0, 0), (4, 2), (5, 0), (7, u8::MAX), (8, u8::MAX), (12, 1)] {
+    for (offset, value) in [(0, 0), (4, 1), (5, 0), (7, u8::MAX), (8, u8::MAX), (12, 1)] {
         let mut bytes = valid_bytes.clone();
         bytes[offset] = value;
         let mut wrong = head.clone();
@@ -626,61 +752,397 @@ async fn subtree_summary_mismatch_only_surfaces_on_audited_paths() {
     let Page::Internal(mut children) = page(&st, &original) else {
         panic!("internal page expected");
     };
-    children[1].totals.row_count += 1;
-    children[2].totals.row_count -= 1;
+    children[1].totals.row_count = StoredCount::Inline(MAX_ENTRIES as u64 * 7 + 1);
+    children[2].totals.row_count = StoredCount::Inline(MAX_ENTRIES as u64 * 7 - 1);
     let mut broken = original.clone();
     broken.root = store_page(&st, &Page::Internal(children));
     let index = open(&st, &broken).await;
-    let last_valid = MAX_ENTRIES as u64 - 1;
-    assert!(index.shard_at(last_valid).await.unwrap().is_some());
-    assert_eq!(index.shard_at(last_valid + 1).await, Err(INVALID));
+    let last_valid = Key::Int64(MAX_ENTRIES as i64 - 1);
+    assert!(index.route(&last_valid).await.unwrap().is_some());
+    assert_eq!(
+        index.route(&Key::Int64(MAX_ENTRIES as i64)).await,
+        Err(INVALID)
+    );
     assert_eq!(index.verify_metadata().await, Err(INVALID));
-    let mut cursor = index.cursor_from(&ALL, last_valid).unwrap();
+    let mut cursor = index.cursor_from(&ALL, &last_valid).unwrap();
     assert_eq!(cursor.next_page(NonZeroUsize::MAX).await, Err(INVALID));
-    assert_eq!(cursor.next().await.unwrap().unwrap().ordinal, last_valid);
+    assert_eq!(
+        cursor.next().await.unwrap().unwrap().shard.file.range.lower,
+        Some(last_valid)
+    );
 }
 
 #[tokio::test]
-async fn totals_are_checked_u64s_independent_of_request_limits() {
+async fn seek_and_splice_a_physical_shard_after_synthetic_wide_prefixes() {
     let st = storage();
-    let mut shards = int_shards(2);
-    shards[0].file.row_count = u64::MAX - shards[1].file.row_count;
-    shards[0].file.payload_bytes = u64::MAX - shards[1].file.payload_bytes;
-    let head = st
+    let table = TableDescriptor {
+        id: TABLE,
+        name: "items".into(),
+        schema: [("id".into(), ColumnType::Utf8)].into(),
+        key: "id".into(),
+        format: TableFormat::Parquet,
+        nullable_columns: Default::default(),
+        column_ids: Default::default(),
+    };
+    let rows = ["m", "z"].map(|value| Row::from([("id".into(), Scalar::Utf8(value.into()))]));
+    let bytes = snapshot::encode(&table, &rows).unwrap();
+    let first_key = Key::Utf8("m".into());
+    let lower = Some(Endpoint::Text("m".into()));
+    let object = ObjectKey::partition(TABLE, COMMIT, 0);
+    let mut shard = shard(0, Some(first_key.clone()), None);
+    shard.file.row_count = rows.len() as u64;
+    shard.file.payload_bytes = snapshot::validate_rows(&table, &rows).unwrap() as u64;
+    shard.file.byte_size = bytes.len() as u64;
+    shard.object_sha256 = ObjectHash::digest(&bytes);
+    st.put(&object, bytes.clone(), WriteCondition::Create)
+        .await
+        .unwrap();
+    let replacement_object = ObjectKey::partition(TABLE, Uuid::from_u128(3), 0);
+    st.put(&replacement_object, bytes, WriteCondition::Create)
+        .await
+        .unwrap();
+    let mut replacement = shard.clone();
+    replacement.file.object = replacement_object.as_str().into();
+    let io = IndexStore {
+        storage: &st,
+        table_id: TABLE,
+        key_type: ColumnType::Utf8,
+    };
+    let right_leaf = Page::Leaf(vec![Leaf {
+        lower: lower.clone(),
+        upper: None,
+        object: shard.file.object.clone(),
+        object_sha256: shard.object_sha256,
+        row_count: shard.file.row_count,
+        payload_bytes: shard.file.payload_bytes,
+        byte_size: shard.file.byte_size,
+    }]);
+    let right = Child {
+        lower,
+        hash: store_page(&st, &right_leaf),
+        totals: right_leaf.summarize(&io, true).await.unwrap(),
+    };
+
+    // The left child's summary represents the boundary without generating
+    // billions of files. Its body is intentionally absent. The right child's
+    // index metadata and bounded Parquet payload are both real.
+    for prefix in [u32::MAX as u64, (1 << 53) - 1, u64::MAX] {
+        let word = StoredCount::Inline(prefix);
+        let left = Child {
+            lower: None,
+            hash: ObjectHash::digest(b"synthetic prefix"),
+            totals: StoredRangeIndexTotals {
+                shard_count: word,
+                row_count: word,
+                payload_bytes: word,
+            },
+        };
+        let root = Page::Internal(vec![left.clone(), right.clone()]);
+        let head = RangeIndexHead::new(
+            store_page(&st, &root),
+            root.summarize(&io, true).await.unwrap(),
+            ColumnType::Utf8,
+        );
+        let wire = serde_json::to_vec(&head).unwrap();
+        assert!(wire.len() < 400);
+        let head: RangeIndexHead = serde_json::from_slice(&wire).unwrap();
+        let pinned = open(&st, &head).await;
+        let rank = ExactCount::from(prefix) + &ExactCount::ONE;
+        let totals = pinned.totals().await.unwrap();
+        assert_eq!(totals.shard_count, rank);
+        assert_eq!(totals.row_count, rank.clone() + &ExactCount::ONE);
+        assert_eq!(
+            totals.payload_bytes,
+            ExactCount::from(prefix) + &shard.file.payload_bytes.into()
+        );
+        let (located, offset) = pinned.seek_row(&rank).await.unwrap().unwrap();
+        assert_eq!(located.shard, shard);
+        assert_eq!(offset, 1);
+        assert!(pinned.seek_row(&totals.row_count).await.unwrap().is_none());
+        let mut cursor = pinned.cursor_from(&ALL, &first_key).unwrap();
+        assert_eq!(cursor.next().await.unwrap(), Some(located));
+        assert!(cursor.next().await.unwrap().is_none());
+        let stored = st
+            .read(&object, shard.file.byte_size as usize)
+            .await
+            .unwrap();
+        shard.verify_bytes(&stored.bytes).unwrap();
+        assert_eq!(
+            snapshot::decode_partition(&table, stored.bytes.into(), &shard.file).unwrap(),
+            rows
+        );
+        assert_eq!(pinned.verify_metadata().await, Err(INVALID));
+
+        let rewritten = pinned
+            .splice(&shard.file.range, std::slice::from_ref(&replacement))
+            .await
+            .unwrap();
+        let Page::Internal(children) = page(&st, &rewritten) else {
+            panic!("internal page expected");
+        };
+        assert_eq!(children[0], left);
+        assert_eq!(
+            open(&st, &rewritten)
+                .await
+                .route(&first_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .shard,
+            replacement
+        );
+    }
+}
+
+#[tokio::test]
+async fn deep_paths_resume_after_evicted_ancestors_and_allow_mutation() {
+    let st = storage();
+    let shards = int_shards(4);
+    let base = st
         .build_range_index(TABLE, ColumnType::Int64, &shards)
         .await
         .unwrap();
-    assert_eq!(head.row_count, u64::MAX);
-    assert_eq!(head.payload_bytes, u64::MAX);
-    let index = open(&st, &head).await;
-    index.verify_metadata().await.unwrap();
-    assert_eq!(index.range_totals(&ALL).await.unwrap().row_count, u64::MAX);
-
-    let Page::Leaf(mut corrupted) = page(&st, &head) else {
-        panic!("single leaf expected");
+    let scheduler = ResourceScheduler::new(vec![(
+        0,
+        WorkerResources {
+            max_threads: 1,
+            memory_limit_bytes: 3 << 30,
+            task_memory_limit_bytes: 1 << 30,
+            control_memory_reserve_bytes: 256 << 20,
+        },
+    )])
+    .unwrap();
+    let scratch =
+        RangeIndexScratch::reserve(&scheduler, RangeIndexScratch::MINIMUM_BYTES, true).unwrap();
+    let leaf = st
+        .open_range_index_charged(TABLE, &base, base.key_type, scratch)
+        .await
+        .unwrap();
+    assert!(scheduler.usage()[0].2 < RangeIndexScratch::MINIMUM_BYTES);
+    drop(leaf);
+    assert_eq!(scheduler.usage()[0].2, 0);
+    let Page::Leaf(entries) = page(&st, &base) else {
+        panic!("one leaf expected");
     };
-    corrupted[0].row_count += 1;
-    let mut corrupted_head = head.clone();
-    corrupted_head.root = store_page(&st, &Page::Leaf(corrupted));
+    let mut children = Vec::new();
+    for leaf in entries {
+        let lower = leaf.lower.clone();
+        let totals = StoredRangeIndexTotals {
+            shard_count: StoredCount::Inline(1),
+            row_count: StoredCount::Inline(leaf.row_count),
+            payload_bytes: StoredCount::Inline(leaf.payload_bytes),
+        };
+        let mut child = Child {
+            lower,
+            hash: store_page(&st, &Page::Leaf(vec![leaf])),
+            totals,
+        };
+        for _ in 0..65 {
+            child.hash = store_page(&st, &Page::Internal(vec![child.clone()]));
+        }
+        children.push(child);
+    }
+    let deep_pair = Child {
+        lower: None,
+        hash: store_page(&st, &Page::Internal(children.drain(..2).collect())),
+        totals: StoredRangeIndexTotals {
+            shard_count: StoredCount::Inline(2),
+            row_count: StoredCount::Inline(14),
+            payload_bytes: StoredCount::Inline(8192),
+        },
+    };
+    children.insert(0, deep_pair);
+    let mut deep = base;
+    deep.root = store_page(&st, &Page::Internal(children));
+    let scratch =
+        RangeIndexScratch::reserve(&scheduler, RangeIndexScratch::MINIMUM_BYTES, true).unwrap();
+    let index = st
+        .open_range_index_charged(TABLE, &deep, deep.key_type, scratch)
+        .await
+        .unwrap();
+    assert_eq!(scheduler.usage()[0].2, RangeIndexScratch::MINIMUM_BYTES);
+    index.verify_metadata().await.unwrap();
+    let mut cursor = index.cursor(&ALL).unwrap();
+    for expected in &shards {
+        assert_eq!(&cursor.next().await.unwrap().unwrap().shard, expected);
+    }
+    assert!(cursor.next().await.unwrap().is_none());
+    let resume_at = Key::Int64(2);
+    let mut resumed = index.cursor_from(&ALL, &resume_at).unwrap();
+    assert_eq!(resumed.next().await.unwrap().unwrap().shard, shards[2]);
+    assert_eq!(resumed.next().await.unwrap().unwrap().shard, shards[3]);
+    assert!(resumed.next().await.unwrap().is_none());
     assert_eq!(
-        st.open_range_index(TABLE, &corrupted_head, head.key_type)
+        index.shard_before(&resume_at).await.unwrap().unwrap().shard,
+        shards[1]
+    );
+    let replacement = rewritten(&shards[3], 3);
+    let next = index
+        .splice(&replacement.file.range, std::slice::from_ref(&replacement))
+        .await
+        .unwrap();
+    drop(resumed);
+    drop(cursor);
+    drop(index);
+    assert_eq!(scheduler.usage()[0].2, 0);
+    let index = open(&st, &next).await;
+    assert_eq!(
+        index
+            .route(&Key::Int64(i64::MAX))
             .await
-            .err(),
-        Some(INVALID)
+            .unwrap()
+            .unwrap()
+            .shard,
+        replacement
     );
+    index.verify_metadata().await.unwrap();
+}
 
-    let mut overflow = shards[1].clone();
-    overflow.file.payload_bytes += 1;
+#[tokio::test]
+async fn wide_comb_rewrite_reloads_evicted_parents_with_minimum_grant() {
+    const DEPTH: usize = 65;
+    const SIBLINGS: usize = MAX_ENTRIES - 1;
+    const SHARDS: usize = DEPTH * SIBLINGS + 1;
+    // The string contents alone exceed the grant if every ancestor lives
+    // until the tail leaf is written. Each ancestor also has decoded child
+    // records and would retain cloned output metadata for every prefix sibling.
+    assert!(DEPTH * SIBLINGS * INLINE_KEY_BYTES > RangeIndexScratch::MINIMUM_BYTES as usize);
+    fn fence(index: usize) -> Option<Key> {
+        (index != 0 && index < SHARDS)
+            .then(|| Key::Utf8(format!("{index:012}{}", "x".repeat(INLINE_KEY_BYTES - 12))))
+    }
+
+    let st = storage();
+    let io = IndexStore {
+        storage: &st,
+        table_id: TABLE,
+        key_type: ColumnType::Utf8,
+    };
+    let store_shard = async |ordinal: usize| {
+        let part = shard(ordinal as u32, fence(ordinal), fence(ordinal + 1));
+        let leaf = Page::Leaf(vec![Leaf {
+            lower: io
+                .encode_bound(part.file.range.lower.as_ref())
+                .await
+                .unwrap(),
+            upper: io
+                .encode_bound(part.file.range.upper.as_ref())
+                .await
+                .unwrap(),
+            object: part.file.object.clone(),
+            object_sha256: part.object_sha256,
+            row_count: part.file.row_count,
+            byte_size: part.file.byte_size,
+            payload_bytes: part.file.payload_bytes,
+        }]);
+        Child {
+            lower: leaf.lower().clone(),
+            hash: store_page(&st, &leaf),
+            totals: leaf.summarize(&io, false).await.unwrap(),
+        }
+    };
+    let mut tail = store_shard(SHARDS - 1).await;
+    let mut evicted_parent = tail.hash;
+    for level in (0..DEPTH).rev() {
+        let mut children = Vec::with_capacity(MAX_ENTRIES);
+        for ordinal in level * SIBLINGS..(level + 1) * SIBLINGS {
+            children.push(store_shard(ordinal).await);
+        }
+        evicted_parent = tail.hash;
+        children.push(tail);
+        let page = Page::Internal(children);
+        tail = Child {
+            lower: page.lower().clone(),
+            hash: store_page(&st, &page),
+            totals: page.summarize(&io, false).await.unwrap(),
+        };
+    }
+    let head = RangeIndexHead::new(tail.hash, tail.totals, ColumnType::Utf8);
+    let original = shard((SHARDS - 1) as u32, fence(SHARDS - 1), None);
+    let replacement = rewritten(&original, (SHARDS - 1) as u32);
+    let scheduler = ResourceScheduler::new(vec![(
+        0,
+        WorkerResources {
+            max_threads: 1,
+            memory_limit_bytes: 3 << 30,
+            task_memory_limit_bytes: 1 << 30,
+            control_memory_reserve_bytes: 256 << 20,
+        },
+    )])
+    .unwrap();
+    let open = || async {
+        let scratch =
+            RangeIndexScratch::reserve(&scheduler, RangeIndexScratch::MINIMUM_BYTES, false)
+                .unwrap();
+        st.open_range_index_charged(TABLE, &head, head.key_type, scratch)
+            .await
+            .unwrap()
+    };
+    let index = open().await;
+    {
+        let mut objects = st.backend().0.lock().unwrap();
+        objects.creates.clear();
+        objects.read_fault_after_create = Some((page_key(evicted_parent), ReadFault::Fail));
+    }
+    // The evicted parent must be fetched after staging the new leaf. The
+    // original stack retained all ancestors and ignored this injected fault.
     assert_eq!(
-        index.splice(1..2, &[overflow]).await,
-        Err(StorageError::LimitExceeded)
-    );
-    shards[1].file.row_count += 1;
-    assert_eq!(
-        st.build_range_index(TABLE, ColumnType::Int64, &shards)
+        index
+            .splice(&replacement.file.range, std::slice::from_ref(&replacement))
             .await,
-        Err(StorageError::LimitExceeded)
+        Err(StorageError::Unavailable)
     );
+    assert_eq!(scheduler.usage()[0].2, RangeIndexScratch::MINIMUM_BYTES);
+    assert!(!st.backend().0.lock().unwrap().creates.is_empty());
+    drop(index);
+    assert_eq!(scheduler.usage()[0].2, 0);
+
+    let paused = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut objects = st.backend().0.lock().unwrap();
+        objects.creates.clear();
+        objects.read_fault_after_create =
+            Some((page_key(evicted_parent), ReadFault::Pause(paused.clone())));
+    }
+    let rewrite = async {
+        let index = open().await;
+        index
+            .splice(&replacement.file.range, std::slice::from_ref(&replacement))
+            .await
+    };
+    tokio::select! {
+        outcome = rewrite => panic!("rewrite finished ahead of the pause: {outcome:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified()) => result.unwrap(),
+    }
+    assert_eq!(scheduler.usage()[0].2, 0);
+
+    let index = open().await;
+    let key = fence(SHARDS - 1).unwrap();
+    assert_eq!(index.route(&key).await.unwrap().unwrap().shard, original);
+    let changed = index
+        .splice(&replacement.file.range, std::slice::from_ref(&replacement))
+        .await
+        .unwrap();
+    drop(index);
+    assert_eq!(scheduler.usage()[0].2, 0);
+    let updated = st
+        .open_range_index(TABLE, &changed, changed.key_type)
+        .await
+        .unwrap();
+    updated.verify_metadata().await.unwrap();
+    assert_eq!(
+        updated.route(&key).await.unwrap().unwrap().shard,
+        replacement
+    );
+    assert_eq!(
+        updated.totals().await.unwrap().shard_count.as_u64(),
+        Some(SHARDS as u64)
+    );
+    let (Page::Internal(before), Page::Internal(after)) = (page(&st, &head), page(&st, &changed))
+    else {
+        panic!("comb root changed shape");
+    };
+    assert_eq!(before[..SIBLINGS], after[..SIBLINGS]);
 }
 
 #[tokio::test]
@@ -699,8 +1161,15 @@ async fn create_reconciles_matching_bytes_and_rejects_conflicting_bytes() {
     let pinned = open(&st, &head).await;
     assert_eq!(pinned.route(&Key::Int64(0)).await.unwrap(), None);
     let count = MAX_ENTRIES + 1;
-    let inserted = pinned.splice(0..0, &int_shards(count)).await.unwrap();
-    assert_eq!(inserted.shard_count, count as u64);
+    let inserted = pinned.splice(&ALL, &int_shards(count)).await.unwrap();
+    assert_eq!(
+        st.range_index_totals(TABLE, &inserted)
+            .await
+            .unwrap()
+            .shard_count
+            .as_u64(),
+        Some(count as u64)
+    );
     let key = page_key(head.root);
     {
         let mut objects = st.backend().0.lock().unwrap();

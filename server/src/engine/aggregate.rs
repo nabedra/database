@@ -5,6 +5,7 @@ use crate::protocol::{
 };
 use crate::query_semantics::{compare, matches_filter};
 use arrow_array::{Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use nabedra_protocol::ExactCount;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use std::{
     cmp::Ordering,
@@ -18,7 +19,31 @@ use std::{
 #[derive(Debug)]
 pub struct AggregateRow {
     columns: Arc<[String]>,
-    values: Vec<Option<Scalar>>,
+    values: Vec<Option<AggregateValue>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum AggregateValue {
+    Scalar(Scalar),
+    Count(ExactCount),
+}
+
+impl AggregateValue {
+    fn compare(a: Option<&Self>, b: Option<&Self>) -> Ordering {
+        match (a, b) {
+            (Some(Self::Count(a)), Some(Self::Count(b))) => a.cmp(b),
+            (a, b) => compare(Self::scalar(a), Self::scalar(b)),
+        }
+    }
+
+    fn scalar(value: Option<&Self>) -> &Scalar {
+        match value {
+            Some(Self::Scalar(value)) => value,
+            None => &Scalar::Null,
+            Some(Self::Count(_)) => unreachable!("one type per result column"),
+        }
+    }
 }
 
 impl Serialize for AggregateRow {
@@ -89,6 +114,7 @@ impl Eq for GroupKey {}
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Group {
+    // The row count authenticates a worker shard partial and is local to that shard.
     rows: u64,
     partials: Box<[Partial]>,
 }
@@ -96,7 +122,7 @@ struct Group {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Partial {
-    Count(u64),
+    Count(ExactCount),
     Int { sum: i128, valid: u64 },
     // Store the bits so even an intermediate infinity survives the worker hop.
     Float { bits: u64, valid: u64 },
@@ -113,10 +139,12 @@ impl Partial {
     ) -> Result<(), ProtocolError> {
         match (self, value) {
             (_, Some(ScalarRef::Null)) => {}
-            (Self::Count(count), _) => *count = add_count(*count, 1)?,
+            (Self::Count(count), _) => *count += 1,
             (Self::Int { sum, valid }, Some(ScalarRef::Int64(value))) => {
-                *sum += i128::from(value);
                 *valid = add_count(*valid, 1)?;
+                *sum = sum
+                    .checked_add(i128::from(value))
+                    .ok_or_else(|| limit("sum exceeds int128"))?;
             }
             (Self::Float { bits, valid }, Some(ScalarRef::Float64(value))) => {
                 *bits = (f64::from_bits(*bits) + value).to_bits();
@@ -135,7 +163,7 @@ impl Partial {
 
     fn merge(&mut self, other: Self) -> Result<(), ProtocolError> {
         match (self, other) {
-            (Self::Count(count), Self::Count(other)) => *count = add_count(*count, other)?,
+            (Self::Count(count), Self::Count(other)) => *count += &other,
             (
                 Self::Int { sum, valid },
                 Self::Int {
@@ -144,7 +172,9 @@ impl Partial {
                 },
             ) => {
                 *valid = add_count(*valid, count)?;
-                *sum += other;
+                *sum = sum
+                    .checked_add(other)
+                    .ok_or_else(|| limit("sum exceeds int128"))?;
             }
             (
                 Self::Float { bits, valid },
@@ -180,11 +210,11 @@ impl Partial {
         Ok(())
     }
 
-    fn finish(self, function: AggregateFn) -> Result<Option<Scalar>, ProtocolError> {
+    fn finish(self, function: AggregateFn) -> Result<Option<AggregateValue>, ProtocolError> {
         let value = match (self, function) {
-            (Self::Count(count), AggregateFn::Count) => Some(Scalar::Int64(
-                i64::try_from(count).map_err(|_| limit("count exceeds int64"))?,
-            )),
+            (Self::Count(count), AggregateFn::Count) => {
+                return Ok(Some(AggregateValue::Count(count)));
+            }
             (
                 Self::Int { valid: 0, .. } | Self::Float { valid: 0, .. },
                 AggregateFn::Sum | AggregateFn::Avg,
@@ -204,11 +234,12 @@ impl Partial {
             }
             _ => return Err(invalid_partial()),
         };
-        Ok(value)
+        Ok(value.map(AggregateValue::Scalar))
     }
 
     fn heap_bytes(&self) -> u64 {
         match self {
+            Self::Count(value) => value.heap_bytes(),
             Self::Min(Some(value)) | Self::Max(Some(value)) => scalar_heap_bytes(&value.0),
             _ => 0,
         }
@@ -473,7 +504,9 @@ impl Groups {
                     .is_some_and(|c| table.nullable_columns.contains(c));
                 let valid_count = |count| count <= group.rows && (nullable || count == group.rows);
                 let valid = match (partial, spec.function, ty) {
-                    (Partial::Count(count), AggregateFn::Count, _) => valid_count(*count),
+                    (Partial::Count(count), AggregateFn::Count, _) => {
+                        count.as_u64().is_some_and(valid_count)
+                    }
                     (
                         Partial::Int { sum, valid },
                         AggregateFn::Sum | AggregateFn::Avg,
@@ -538,7 +571,7 @@ fn new_group(table: &TableDescriptor, query: &Query) -> Group {
         .expect("aggregate query")
         .iter()
         .map(|spec| match spec.function {
-            AggregateFn::Count => Partial::Count(0),
+            AggregateFn::Count => Partial::Count(ExactCount::ZERO),
             AggregateFn::Sum | AggregateFn::Avg => {
                 match table.schema[spec.column.as_ref().expect("aggregate column")] {
                     ColumnType::Int64 => Partial::Int { sum: 0, valid: 0 },
@@ -670,11 +703,11 @@ pub(crate) fn merge_into(
             Entry::Occupied(mut entry) => {
                 let current = entry.get_mut();
                 let prior = partials_heap_bytes(current);
-                current.rows = add_count(current.rows, incoming.rows)?;
                 for (partial, other) in current.partials.iter_mut().zip(incoming.partials) {
                     partial.merge(other)?;
                 }
                 merged.bytes = merged.bytes - incoming_bytes - prior + partials_heap_bytes(current);
+                check_memory(merged.bytes, memory_limit)?;
             }
         }
     }
@@ -682,7 +715,8 @@ pub(crate) fn merge_into(
 }
 
 fn add_count(a: u64, b: u64) -> Result<u64, ProtocolError> {
-    a.checked_add(b).ok_or_else(|| limit("count exceeds limit"))
+    a.checked_add(b)
+        .ok_or_else(|| limit("numeric aggregate row count exceeds limit"))
 }
 
 fn merge(
@@ -709,7 +743,8 @@ fn merge(
 fn finalize(
     query: &Query,
     group: Group,
-) -> Result<impl Iterator<Item = Result<Option<Scalar>, ProtocolError>> + '_, ProtocolError> {
+) -> Result<impl Iterator<Item = Result<Option<AggregateValue>, ProtocolError>> + '_, ProtocolError>
+{
     let specs = query.aggregates.as_ref().ok_or_else(invalid_partial)?;
     Ok(group
         .partials
@@ -725,7 +760,7 @@ pub(crate) fn reduce_collect(
     memory_limit: u64,
 ) -> Result<Vec<AggregateRow>, ProtocolError> {
     let groups = merge(table, query, parts, memory_limit)?;
-    let len = super::query::limited_len(groups.len(), query.limit);
+    let len = super::query::limited_len(groups.len(), query.limit_u64());
     let columns: Arc<[String]> = query
         .group_by
         .iter()
@@ -747,7 +782,7 @@ pub(crate) fn reduce_collect(
         len
     };
     let row_bytes =
-        (size_of::<AggregateRow>() + columns.len() * size_of::<Option<Scalar>>()) as u64;
+        (size_of::<AggregateRow>() + columns.len() * size_of::<Option<AggregateValue>>()) as u64;
     // Field values move out of partials. Bound the row vectors as well as the group table.
     check_memory(groups.bytes + materialized as u64 * row_bytes, memory_limit)?;
     let mut rows = Vec::new();
@@ -761,7 +796,11 @@ pub(crate) fn reduce_collect(
             continue;
         }
         let mut values = Vec::with_capacity(columns.len());
-        values.extend(key.0.into_iter().map(|value| Some(value.0)));
+        values.extend(
+            key.0
+                .into_iter()
+                .map(|value| Some(AggregateValue::Scalar(value.0))),
+        );
         for value in finalize(query, group)? {
             values.push(value?);
         }
@@ -780,10 +819,8 @@ pub(crate) fn reduce_collect(
             .expect("validated sort column");
         let keys = query.group_by.as_ref().map_or(0, Vec::len);
         rows.sort_unstable_by(|a, b| {
-            let ordering = compare(
-                a.values[column].as_ref().unwrap_or(&Scalar::Null),
-                b.values[column].as_ref().unwrap_or(&Scalar::Null),
-            );
+            let ordering =
+                AggregateValue::compare(a.values[column].as_ref(), b.values[column].as_ref());
             let ordering = if order.desc {
                 ordering.reverse()
             } else {
@@ -793,7 +830,7 @@ pub(crate) fn reduce_collect(
                 a.values[..keys]
                     .iter()
                     .zip(&b.values[..keys])
-                    .map(|(a, b)| compare(a.as_ref().unwrap(), b.as_ref().unwrap()))
+                    .map(|(a, b)| AggregateValue::compare(a.as_ref(), b.as_ref()))
                     .find(|order| !order.is_eq())
                     .unwrap_or(Ordering::Equal)
             })
@@ -809,15 +846,15 @@ pub(crate) fn reduce_count(
     query: &Query,
     parts: impl IntoIterator<Item = Groups>,
     memory_limit: u64,
-) -> Result<u64, ProtocolError> {
+) -> Result<ExactCount, ProtocolError> {
     let groups = merge(table, query, parts, memory_limit)?;
-    let len = super::query::limited_len(groups.len(), query.limit);
+    let len = super::query::limited_len(groups.len(), query.limit_u64());
     for group in groups.entries.into_values() {
         for value in finalize(query, group)? {
             value?;
         }
     }
-    Ok(len as u64)
+    Ok(ExactCount::from(len as u64))
 }
 
 fn check_memory(bytes: u64, maximum: u64) -> Result<(), ProtocolError> {

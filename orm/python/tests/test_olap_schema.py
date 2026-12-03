@@ -121,7 +121,7 @@ class OlapSchemaTests(unittest.TestCase):
         })
         result = {'region': None, 'rows': 2, 'paid': 2, 'filled': 0,
                   'total': None, 'average': None, 'maximum': None}
-        self.reply([result])
+        self.reply([result | {'rows': '2', 'paid': '2', 'filled': '0'}])
         stats = table.group_by('region').aggregate(
             rows=agg.count(), paid=agg.count('paid'), filled=agg.count('amount'),
             total=agg.sum('amount'), average=agg.avg('amount'), maximum=agg.max('amount'),
@@ -132,11 +132,11 @@ class OlapSchemaTests(unittest.TestCase):
             {'name': 'paid', 'fn': 'count', 'column': 'paid'},
             {'name': 'filled', 'fn': 'count', 'column': 'amount'},
         ])
-        self.reply([result | {'filled': None}])
+        self.reply([result | {'rows': '2', 'paid': '2', 'filled': None}])
         with self.assertRaises(ProtocolError):
             stats.collect()
         totals = {'filled': 0, 'total': None}
-        self.reply([totals])
+        self.reply([totals | {'filled': '0'}])
         self.assertEqual(table.aggregate(filled=agg.count('amount'), total=agg.sum('amount')).collect(), [totals])
         for malformed in (
             EVOLVED | {'nullable_columns': ['id']}, EVOLVED | {'column_ids': {'id': 1}},

@@ -1,0 +1,11 @@
+id = "olap-paged-growth"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-STR-G01"]
+scenarios = ["U01", "M01", "ST01"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/paged-growth", "PagedGrowth", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"

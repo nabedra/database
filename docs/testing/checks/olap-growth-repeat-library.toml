@@ -1,0 +1,12 @@
+id = "olap-growth-repeat-library"
+module = "olap"
+kinds = ["U"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-STR-G01", "OLAP-STR-G04"]
+scenarios = ["ST02"]
+tiers = ["T1"]
+# Library cases cover stream batch limits and checkpoint recovery with fixture registries.
+command = ["python3", "-u", "scripts/testing/olap_growth_repeat.py", "library"]
+cwd = "."
+timeout_s = 5400
+needs = []
+result_parser = "exit-code"

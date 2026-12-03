@@ -15,7 +15,7 @@ const root = ["AuthenticationError", "AwsCredentials", "BatchStream", "Cache", "
   "Expr", "Gateway", "GatewayContext", "HTTPResponse", "KubernetesProvider", "LimitExceededError",
   "NabedraError", "NotFoundError", "OverloadedError", "ProtocolError", "ProviderError", "Query",
   "RequestReceipt", "S3", "StorageError", "StreamAbandonedError", "StreamExpiredError", "StreamSnapshot",
-  "StreamUnsupportedError", "Table", "TransportError", "UnknownOutcomeError", "ValidationError", "agg", "col", "serve"]
+  "StreamUnsupportedError", "Table", "TableMembership", "TransportError", "UnknownOutcomeError", "ValidationError", "agg", "col", "serve"]
 
 const eventValues = ["Batch", "Event", "Events", "EventsError", "EventsProtocolError", "EventsTransportError",
   "EventsUnknownOutcomeError", "Lease", "PublishRecord", "Subscription"]
@@ -42,7 +42,7 @@ test("package has the Python ORM and Events exports with camelCase public member
   assert.deepEqual(classMembers(Cache.prototype), ["close", "delete", "expire", "get", "increment", "persist", "set", "ttlMs"])
   assert.equal(new orm.Database("http://localhost", "test", { mode: "olap" }).mode, "olap")
   assert.deepEqual(classMembers(orm.Database.prototype),
-    ["close", "createTable", "mode", "receipt", "submit", "table", "tables"])
+    ["close", "createTable", "mode", "receipt", "submit", "table", "tableById", "tableMemberships", "tables"])
   assert.deepEqual(classMembers(orm.Table.prototype),
     ["addColumn", "aggregate", "columnIds", "delete", "drop", "dropColumn", "get", "groupBy", "insert", "insertMany",
       "nullableColumns", "query", "schema", "update", "upsert", "where"])

@@ -6,7 +6,7 @@ use crate::{
     storage::{
         CatalogFence, Decision, FenceTransition, HistoryBudget, LoadedClusterCatalog,
         LoadedTableHead, PreparedTablePublication, PublicationOutcome, ReaderPin,
-        TableCreateReservation, TableRequestBinding, TableSnapshot,
+        TableRequestBinding, TableSnapshot,
     },
 };
 use tokio::time::Duration;
@@ -21,7 +21,11 @@ pub(crate) fn operation_table_id(operation: &Operation) -> Option<Uuid> {
         Operation::Get(p) | Operation::Delete(p) => p.table_id,
         Operation::Update(p) => p.table_id,
         Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table_id,
-        Operation::Create(_) | Operation::Describe(_) | Operation::List(_) => return None,
+        Operation::Create(_)
+        | Operation::Describe(_)
+        | Operation::DescribeId(_)
+        | Operation::List(_)
+        | Operation::ListPage(_) => return None,
     })
 }
 
@@ -62,13 +66,11 @@ fn decision(
 ) -> Result<Decision, ProtocolError> {
     let base_revision = base.map_or(0, LoadedTableHead::revision);
     Ok(Decision {
-        version: 1,
+        version: Decision::TABLE_FORMAT,
         id,
         parent: base.and_then(LoadedTableHead::decision_head),
         base_revision,
-        revision: base_revision
-            .checked_add(1)
-            .ok_or_else(|| failure(ErrorCode::LimitExceeded, "table revision exhausted"))?,
+        revision: base_revision.saturating_add(1),
         request_id: request.request_id,
         request_body: String::from_utf8(bytes.to_vec()).map_err(|_| unavailable())?,
         response_status: encoded.status,
@@ -102,7 +104,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .map_err(|error| match error {
                 StorageError::UnsupportedCatalog => failure(
                     ErrorCode::StorageUnavailable,
-                    "standalone OLAP requires the format-7 namespace",
+                    "standalone OLAP requires the paged OLAP namespace",
                 ),
                 StorageError::Conflict => failure(
                     ErrorCode::Conflict,
@@ -429,6 +431,10 @@ impl<B: ObjectStore + 'static> Engine<B> {
                 PublicationOutcome::Terminal(decision) => {
                     if decision.response_status == 200
                         && matches!(request.operation, Operation::Drop(_))
+                        && storage
+                            .finish_table_drop(fence, binding.table_id())
+                            .await
+                            .is_err()
                     {
                         return self
                             .replay_table_decision(&binding, budget)
@@ -475,21 +481,17 @@ impl<B: ObjectStore + 'static> Engine<B> {
             return Err(response_error(&encoded)?);
         }
         let decision = decision(request, body, None, nabedra_rt::ids::uuid_v4(), encoded)?;
-        match Box::pin(storage.reserve_table(fence, binding, &payload.name, snapshot, decision))
-            .await
+        match Box::pin(storage.publish_table_create(
+            fence,
+            binding,
+            &payload.name,
+            snapshot,
+            decision,
+        ))
+        .await
         {
-            Ok(TableCreateReservation::Reserved(_)) => {}
-            Ok(TableCreateReservation::Rejected(decision)) => return Ok(Some(decision)),
-            Err(StorageError::Conflict | StorageError::Ambiguous) => {
-                return self.replay_table_decision(binding, budget).await;
-            }
-            Err(_) => return Err(unavailable()),
-        }
-        match storage
-            .finish_table_create(fence, table_id, &payload.name)
-            .await
-        {
-            Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
+            Ok(Some(decision)) => Ok(Some(decision)),
+            Ok(None) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
                 self.replay_table_decision(binding, budget).await
             }
             Err(_) => Err(unavailable()),
@@ -640,16 +642,12 @@ mod tests {
             .put_faults
             .insert(head_key, (StorageError::Ambiguous, true));
         assert_eq!(execute(&engine, fence, &insert, None).await, 3);
-        assert!(
-            storage
-                .load_table_head(table_id)
-                .await
-                .unwrap()
-                .snapshot()
-                .index
-                .shard_count
-                > 1
-        );
+        let head = storage.load_table_head(table_id).await.unwrap();
+        let totals = storage
+            .range_index_totals(table_id, &head.snapshot().index)
+            .await
+            .unwrap();
+        assert!(totals.shard_count > ExactCount::ONE);
         assert_eq!(execute(&engine, fence, &insert, None).await, 3);
         let namespace_writes = || {
             storage
@@ -817,16 +815,8 @@ mod tests {
             .execute_table_request(&abandoned, restart, None)
             .await;
         assert!(matches!(replay, Err(error) if error.outcome == Outcome::Unknown));
-        assert_eq!(
-            storage
-                .load_table_head(replacement_id)
-                .await
-                .unwrap()
-                .snapshot()
-                .index
-                .row_count,
-            0
-        );
+        let head = storage.load_table_head(replacement_id).await.unwrap();
+        assert!(head.snapshot().index.is_empty());
         assert_eq!(
             engine.list().await.unwrap()[0].id.to_string(),
             replacement["id"].as_str().unwrap()

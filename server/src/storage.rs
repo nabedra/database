@@ -82,6 +82,33 @@ impl ObjectKey {
     pub fn table_namespace() -> Self {
         Self::catalog()
     }
+    pub(super) fn namespace_name_page(generation: Uuid, first: &str, hash: &ObjectHash) -> Self {
+        Self(format!(
+            "{}{generation}/{first}/{hash}.bin",
+            listing::NAMESPACE_PAGES_PREFIX
+        ))
+    }
+    pub(super) fn namespace_page_parts(path: &str) -> Option<(Uuid, &str, ObjectHash)> {
+        let path = path.strip_prefix(listing::NAMESPACE_PAGES_PREFIX)?;
+        let (generation, tail) = path.split_once('/')?;
+        let epoch = Uuid::parse_str(generation).ok()?;
+        if epoch.is_nil() || epoch.to_string() != generation {
+            return None;
+        }
+        let (first, file) = tail.split_once('/')?;
+        crate::protocol::validate_identifier(first).ok()?;
+        let hash = decision_index::parse_hex(file.strip_suffix(".bin")?)?;
+        Some((epoch, first, ObjectHash::from_bytes(hash)))
+    }
+    pub(super) fn namespace_pin(pin: Uuid) -> Self {
+        Self(format!("{}{pin}.json", listing::NAMESPACE_PINS_PREFIX))
+    }
+    pub(super) fn namespace_cursor(cursor: Uuid) -> Self {
+        Self(format!(
+            "{}{cursor}.json",
+            listing::NAMESPACE_CURSORS_PREFIX
+        ))
+    }
     pub fn table_head(table: Uuid) -> Self {
         Self(format!("table-control/heads/{table}.json"))
     }
@@ -130,6 +157,7 @@ impl ObjectKey {
             || self.0.starts_with("cluster/heartbeats/")
             || self.0.starts_with("table-control/heads/")
             || self.0.starts_with("table-control/stream-pin-activity/")
+            || self.0.starts_with(listing::NAMESPACE_PINS_PREFIX)
     }
     pub fn snapshot(table_id: Uuid, commit_id: Uuid) -> Self {
         Self(format!("tables/{table_id}/{commit_id}.parquet"))
@@ -172,6 +200,11 @@ impl ObjectKey {
             let hash = decision_index::parse_hex(hash).ok_or(StorageError::InvalidPath)?;
             return Ok(Self::decision_index_page(&hash));
         }
+        if path.starts_with(listing::NAMESPACE_PAGES_PREFIX) {
+            let (generation, first, hash) =
+                Self::namespace_page_parts(path).ok_or(StorageError::InvalidPath)?;
+            return Ok(Self::namespace_name_page(generation, first, &hash));
+        }
         for (prefix, constructor) in [
             ("decisions/", Self::decision as fn(Uuid) -> Self),
             ("control-decisions/", Self::control_decision),
@@ -179,6 +212,8 @@ impl ObjectKey {
             ("table-control/heads/", Self::table_head),
             ("table-control/requests/", Self::table_request),
             ("table-control/creates/", Self::table_create),
+            (listing::NAMESPACE_PINS_PREFIX, Self::namespace_pin),
+            (listing::NAMESPACE_CURSORS_PREFIX, Self::namespace_cursor),
         ] {
             if let Some(id) = path
                 .strip_prefix(prefix)
@@ -186,7 +221,7 @@ impl ObjectKey {
             {
                 let id = Uuid::parse_str(id).map_err(|_| StorageError::InvalidPath)?;
                 let key = constructor(id);
-                return if key.0 == path {
+                return if !id.is_nil() && key.0 == path {
                     Ok(key)
                 } else {
                     Err(StorageError::InvalidPath)
@@ -363,7 +398,8 @@ pub trait ObjectStore: Send + Sync {
     ) -> impl Future<Output = Result<KeyPage, StorageError>> + Send {
         async { Err(StorageError::Unavailable) }
     }
-    /// List actual versions, including delete markers and unversioned null versions.
+    /// List actual versions, including delete markers and unversioned null
+    /// versions. Order by key, with the current version first for each key.
     fn list_versions(
         &self,
         _prefix: &str,
@@ -401,6 +437,7 @@ pub struct Storage<B> {
     backend: B,
     namespace: Namespace,
     index_cache: decision_index::PageCache,
+    name_stage_witnesses: table_control::NameStageWitnesses,
 }
 
 struct CheckedReads<'a, B, F> {
@@ -440,6 +477,7 @@ impl<B: ObjectStore> Storage<B> {
             backend,
             namespace,
             index_cache: Default::default(),
+            name_stage_witnesses: Default::default(),
         }
     }
     #[cfg(any(test, feature = "s3"))]
@@ -527,7 +565,7 @@ impl<B: ObjectStore> Storage<B> {
                 format_version: u32,
             }
             if decision::object::<Version>(&object.bytes, MAX_CATALOG_BYTES)
-                .is_ok_and(|version| version.format_version == TABLE_NAMESPACE_FORMAT)
+                .is_ok_and(|version| matches!(version.format_version, 7 | TABLE_NAMESPACE_FORMAT))
             {
                 Err(StorageError::UnsupportedCatalog)
             } else {

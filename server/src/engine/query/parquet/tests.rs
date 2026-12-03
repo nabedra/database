@@ -151,7 +151,7 @@ fn partition_get_and_collect_match_row_evaluation() {
                 desc,
             });
             for limit in [None, Some(0), Some(20), Some(1100)] {
-                query.limit = limit;
+                query.limit = limit.map(crate::protocol::QueryLimit::from);
                 assert_eq!(
                     try_collect(&table, &file, bytes.clone(), &query, &mut None, u64::MAX),
                     Some((
@@ -259,7 +259,7 @@ fn check_rejection(table: &TableDescriptor, file: &PartitionFile, bytes: Bytes, 
     assert!(try_get(table, file, bytes.clone(), key, &mut None).is_none());
     assert!(try_collect(table, file, bytes.clone(), query, &mut None, u64::MAX).is_none());
     let no_rows = Query {
-        limit: Some(0),
+        limit: Some(0_u64.into()),
         ..query.clone()
     };
     assert!(try_collect(table, file, bytes.clone(), &no_rows, &mut None, u64::MAX).is_none());
@@ -412,7 +412,7 @@ fn old_wide_shard_supports_get_count_collect_and_aggregate() {
     assert_eq!(row.unwrap()["value"], Scalar::Null);
 
     let mut query = count_query(json!({"op":"is_null", "column":"value"}));
-    query.limit = Some(2);
+    query.limit = Some(2_u64.into());
     query.select = Some(vec!["value".into()]);
     let (_, _, count) =
         partition::count_downloaded(&table, &file, part.bytes.clone(), &query).unwrap();
@@ -461,7 +461,7 @@ fn old_wide_shard_supports_get_count_collect_and_aggregate() {
     let result = aggregate::reduce_collect(&table, &query, [groups], 128 << 20).unwrap();
     assert_eq!(
         serde_json::to_value(result).unwrap(),
-        json!([{"all_rows":40000,"present":0,"total":null}])
+        json!([{"all_rows":"40000","present":"0","total":null}])
     );
     let crate::engine::partition::ReadFile::Partition(file) = file else {
         unreachable!()
@@ -614,7 +614,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         column: "rank".into(),
         desc: true,
     });
-    collect.limit = Some(2);
+    collect.limit = Some(2_u64.into());
     let mut count = count_query(json!({"op":"eq","column":"rank","value":4}));
     count.limit = None;
     let mut aggregate = count.clone();
@@ -637,7 +637,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     };
     let before = gets();
     for _ in 0..2 {
-        assert_eq!(read("query.count", &count).await, json!(2));
+        assert_eq!(read("query.count", &count).await, json!("2"));
     }
     assert_eq!(gets(), before + 2);
 
@@ -645,7 +645,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
     assert_eq!(read("query.collect", &collect).await, expected);
     assert_eq!(gets(), before + 3);
     assert_eq!(read("query.collect", &collect).await, expected);
-    assert_eq!(read("query.count", &aggregate).await, json!(1));
+    assert_eq!(read("query.count", &aggregate).await, json!("1"));
     let mut nullable = count_query(json!({
         "op":"or",
         "args":[
@@ -664,7 +664,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         json!([{"rank":2},{"rank":null}]),
     );
     assert_eq!(gets(), before + 3);
-    assert_eq!(read("query.count", &count).await, json!(2));
+    assert_eq!(read("query.count", &count).await, json!("2"));
     assert_eq!(gets(), before + 4);
 
     identified(
@@ -688,7 +688,7 @@ async fn identified_collect_and_aggregate_share_cache_while_direct_counts_bypass
         Some(replacement.clone()),
     )
     .await;
-    assert_eq!(cold[0]["matched"], json!(3));
+    assert_eq!(cold[0]["matched"], json!("3"));
     assert_eq!(gets(), before + 1);
     assert_eq!(
         identified(
@@ -799,6 +799,7 @@ impl CacheReadFixture {
             vec![(0, partition::ReadFile::Partition(self.file.clone()))],
             |file| Some(file.clone()),
             partition::PartitionTask::Read(Some(&self.cache)),
+            false,
             move |_, table, file, read| {
                 let (_, _, row) = partition::get_input(
                     table,

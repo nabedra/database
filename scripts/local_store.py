@@ -4,7 +4,10 @@
 PUT requires Content-Length. Bodyless GET accepts an absent length or zero.
 Keys use two or more slash-separated, nonempty ASCII unreserved components.
 With --namespace, the bearer is scoped to that prefix and can use
-POST /v1/maintenance. SQLite retains one version per key.
+POST /v1/maintenance. SQLite retains one version per key. A client can probe
+POST /v1/maintenance/delete_versions/capability with an empty body, then use
+POST /v1/maintenance/delete_versions for up to 1,000 exact key/version deletes.
+The batch request is limited to 8 MiB and commits in one SQLite transaction.
 Run on trusted local networks only: bearer authentication does not provide TLS.
 
 With --test-faults only, the store honours the request header
@@ -36,6 +39,15 @@ import uuid
 MAX_BODY = 80 * 1024 * 1024
 MAX_KEY = 4096
 MAX_MAINTENANCE_BODY = 64 * 1024
+MAX_DELETE_BATCH_BODY = 8 * 1024 * 1024
+MAINTENANCE_PATH = '/v1/maintenance'
+DELETE_BATCH_PATH = '/v1/maintenance/delete_versions'
+DELETE_BATCH_CAPABILITY_PATH = '/v1/maintenance/delete_versions/capability'
+MAINTENANCE_BODY_LIMITS = {
+    MAINTENANCE_PATH: MAX_MAINTENANCE_BODY,
+    DELETE_BATCH_PATH: MAX_DELETE_BATCH_BODY,
+    DELETE_BATCH_CAPABILITY_PATH: 0,
+}
 MAX_LIST_PAGE = 1000
 WORKERS = 4
 # Shard reads arrive in windows of 16 alongside control and receipt traffic.
@@ -44,6 +56,11 @@ QUEUE_SIZE = 64
 REQUEST_SECONDS = 15
 ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
 COMPONENT = re.compile(r'[A-Za-z0-9_.~-]+')
+IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
+PAGE_FILE = re.compile(r'[0-9a-f]{64}\.bin')
+NAMESPACE_METADATA = {'namespace-pages', 'namespace-pins', 'namespace-cursors'}
+# A stale ID is a no-op, even if a conditional PUT replaced this key.
+DELETE_EXACT_VERSION = "DELETE FROM objects WHERE key=? AND ? = 'g' || generation"
 FAULT = re.compile(r'lost-response|delay-apply=[0-9]{1,6}|status=[1-5][0-9][0-9]')
 EMBEDDED_ERROR = (b'<?xml version="1.0" encoding="UTF-8"?>\n'
                   b'<Error><Code>InternalError</Code><Message>embedded</Message></Error>')
@@ -92,6 +109,12 @@ def valid_version(value):
             and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value))
 
 
+def require_canonical_uuid(value):
+    parsed = uuid.UUID(value)
+    if parsed.int == 0 or str(parsed) != value:
+        raise ValueError('invalid object identity')
+
+
 def validate_scope(namespace, path, *, heads=False, prefix=False):
     if not isinstance(path, str) or len(path) > MAX_KEY or not path.startswith(namespace):
         raise ValueError('invalid maintenance path')
@@ -99,11 +122,57 @@ def validate_scope(namespace, path, *, heads=False, prefix=False):
     if heads and relative == 'table-control/heads/':
         return
     category, table, suffix = relative.split('/', 2)
+    if category == 'table-control' and table in NAMESPACE_METADATA:
+        if prefix:
+            if not suffix and (not heads or table == 'namespace-pins'):
+                return
+            if heads or table != 'namespace-pins':
+                raise ValueError('invalid namespace metadata prefix')
+        if table == 'namespace-pages':
+            generation, first, filename = suffix.split('/')
+            require_canonical_uuid(generation)
+            if not IDENTIFIER.fullmatch(first) or not PAGE_FILE.fullmatch(filename):
+                raise ValueError('invalid namespace page')
+        else:
+            if not suffix.endswith('.json'):
+                raise ValueError('invalid membership record')
+            require_canonical_uuid(suffix.removesuffix('.json'))
+        return
     table_id = uuid.UUID(table)
     if category != 'tables' or str(table_id) != table or table_id.int == 0:
         raise ValueError('invalid table prefix')
     if (prefix and suffix) or (suffix and not valid_path(suffix.removesuffix('/'))):
         raise ValueError('invalid table path')
+
+
+def validate_exact_version(namespace, key, version):
+    validate_scope(namespace, key)
+    if not valid_version(version):
+        raise ValueError('invalid version')
+    return key, version
+
+
+def delete_versions(connection, namespace, request):
+    if not isinstance(request, dict) or request.keys() != {'versions'}:
+        raise ValueError('invalid version delete batch')
+    versions = request['versions']
+    if not isinstance(versions, list) or not 1 <= len(versions) <= MAX_LIST_PAGE:
+        raise ValueError('invalid version delete batch size')
+
+    deletes = []
+    for version in versions:
+        if not isinstance(version, dict) or version.keys() != {'key', 'version_id'}:
+            raise ValueError('invalid version delete entry')
+        deletes.append(validate_exact_version(namespace, version['key'], version['version_id']))
+
+    connection.execute('BEGIN IMMEDIATE')
+    try:
+        connection.executemany(DELETE_EXACT_VERSION, deletes)
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    return len(deletes)
 
 
 def maintenance(connection, namespace, request):
@@ -113,13 +182,8 @@ def maintenance(connection, namespace, request):
     if not isinstance(operation, str):
         raise ValueError('invalid maintenance operation')
     if operation == 'delete_version' and request.keys() == {'operation', 'key', 'version_id'}:
-        key, version = request['key'], request['version_id']
-        validate_scope(namespace, key)
-        if not valid_version(version):
-            raise ValueError('invalid version')
-        # A stale ID is a no-op, even if a conditional PUT replaced this key.
-        connection.execute("DELETE FROM objects WHERE key=? AND ? = 'g' || generation",
-                           (key, version))
+        delete = validate_exact_version(namespace, request['key'], request['version_id'])
+        connection.execute(DELETE_EXACT_VERSION, delete)
         return None
 
     cursor_field = {'list_keys': 'after', 'list_versions': 'cursor'}.get(operation)
@@ -144,10 +208,16 @@ def maintenance(connection, namespace, request):
         raise ValueError('invalid cursor key')
     # Prefixes end in '/', so replacing it with '0' caps the indexed range.
     # The version cursor is exclusive by key for this single-version store.
-    rows = connection.execute(
-        'SELECT key, generation FROM objects WHERE key >= ? AND key < ? AND key > ? '
-        'ORDER BY key LIMIT ?', (prefix, prefix[:-1] + '0', after or '', limit + 1),
-    ).fetchall()
+    if prefix.endswith('/'):
+        rows = connection.execute(
+            'SELECT key, generation FROM objects WHERE key >= ? AND key < ? AND key > ? '
+            'ORDER BY key LIMIT ?', (prefix, prefix[:-1] + '0', after or '', limit + 1),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            'SELECT key, generation FROM objects WHERE key = ? AND key > ?',
+            (prefix, after or ''),
+        ).fetchall()
     more = len(rows) > limit
     if operation == 'list_keys':
         return {'keys': [key for key, _ in rows[:limit]], 'more': more}
@@ -237,7 +307,7 @@ class Handler(BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         self.reply(code)
 
-    def reply(self, status, body=b'', etag=None, content_type=None):
+    def reply(self, status, body=b'', etag=None, content_type=None, capability=None):
         self.close_connection = True
         self.send_response(status)
         self.send_header('Content-Length', str(len(body)))
@@ -246,6 +316,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('ETag', etag)
         if content_type is not None:
             self.send_header('Content-Type', content_type)
+        if capability is not None:
+            self.send_header('X-Nabedra-Storage-Capability', capability)
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -298,9 +370,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(401)
             return None
         if maintenance:
-            if target != '/v1/maintenance' or self.server.namespace is None:
+            limit = MAINTENANCE_BODY_LIMITS.get(target)
+            if limit is None or self.server.namespace is None:
                 self.reply(404)
-            elif length > MAX_MAINTENANCE_BODY:
+            elif length > limit:
                 self.reply(413)
             else:
                 return target, length
@@ -400,16 +473,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.reply(204, etag=tag(generation))
 
+    def observe_version_deletes(self, requested, removed):
+        """Observe a successful delete in performance test handlers."""
+
     def do_POST(self):
         validated = self.validate(maintenance=True)
         if validated is None:
             return
-        _, length = validated
-        if self.headers.get_all('Content-Type') != ['application/json']:
-            self.reply(400)
-            return
+        target, length = validated
         if self.headers.get_all('Expect'):
             self.reply(417)
+            return
+        if target == DELETE_BATCH_CAPABILITY_PATH:
+            self.reply(204, capability='delete_versions_v1')
+            return
+        if self.headers.get_all('Content-Type') != ['application/json']:
+            self.reply(400)
             return
         body = self.rfile.read(length)
         if len(body) != length:
@@ -418,7 +497,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = json.loads(body, object_pairs_hook=unique_fields)
             with closing(connect(self.server.database)) as connection:
-                response = maintenance(connection, self.server.namespace, request)
+                if target == DELETE_BATCH_PATH:
+                    requested = delete_versions(connection, self.server.namespace, request)
+                    response = None
+                else:
+                    response = maintenance(connection, self.server.namespace, request)
+                    requested = 1 if response is None else 0
+                removed = connection.total_changes
         except (ValueError, RecursionError):
             self.reply(400)
             return
@@ -426,6 +511,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(503)
             return
         if response is None:
+            self.observe_version_deletes(requested, removed)
             self.reply(204)
         else:
             self.reply(200, json.dumps(response, separators=(',', ':')).encode(),

@@ -148,7 +148,7 @@ def run(binary):
             assert code == 'incompatible_cluster', code
             assert document(cluster, 'scheduler/catalog.json')['fence'] == fence
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == 1, count
+            assert status == 200 and count['data'] == '1', count
             evidence.append('S02: a wrong-identity cold start is refused as incompatible_cluster and never fences the live catalog')
             # Full stop. Nothing holds the previous run's queue any more, and an
             # unrelated server now answers 200 on every route at the old worker address.
@@ -176,7 +176,7 @@ def run(binary):
             cluster.start_worker(40, 1)
             wait_for(lambda: ready(cluster)[0] == 200, 'readiness did not follow the new coordinator', 60)
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == 1, count
+            assert status == 200 and count['data'] == '1', count
             evidence.append('S01/DR-5: the cold start reports ready only when its coordinator answers, then serves the row')
             # A standalone database: a catalog and no cluster control root.
             standalone = dict(config, storage=dict(config['storage'], options=dict(
@@ -218,7 +218,7 @@ def run(binary):
             code, _ = refused(cluster, cluster.root / 'changed.json', cold=True)
             assert code == 'incompatible_cluster', code
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == 1, count
+            assert status == 200 and count['data'] == '1', count
             assert {k: v for k, v in objects(cluster, 'scheduler/').items() if k in before and 'heartbeats' not in k and not k.endswith('control.json')} == \
                 {k: v for k, v in before.items() if 'heartbeats' not in k and not k.endswith('control.json')}
             evidence.append('S02: the same cluster UUID with changed credentials is refused as incompatible_cluster')

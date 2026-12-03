@@ -14,7 +14,7 @@ import time
 from uuid import uuid4
 
 from ._cli_config import ConfigError, IncompatibleCluster, protected_write, read_json
-from ._serve_process import _DIAGNOSTIC_BYTES, _Owner, _Interrupted, _message, _STARTUP_SECONDS
+from ._serve_process import _DIAGNOSTIC_BYTES, _Owner, _Interrupted, _message, _receive_ready, _STARTUP_SECONDS
 from .validation import validate_identifier
 
 STARTUP_FAILED = ('nabedra: the server failed to start (startup_failed). If the storage already holds a '
@@ -121,8 +121,7 @@ def supervise(binary, config, count, *, cold_start=False, cluster_name='Nabedra'
             first = owner.receive(deadline)
             _message(first, 'prepared', False)
             owner.send(dict(version=1, type='activate'), deadline)
-            ready = owner.receive(deadline)
-            _message(ready, 'ready', False)
+            ready = _receive_ready(owner, first, deadline, False)
             if any(first[k] != ready[k] for k in ('cluster_id', 'bound_url')):
                 raise RuntimeError('API readiness mismatch')
             auth = read_json(config['auth_file'], secret=True)
@@ -142,7 +141,8 @@ def supervise(binary, config, count, *, cold_start=False, cluster_name='Nabedra'
                 protected_write(worker_path, bootstrap)
                 owner.start_worker(binary, worker_path)
             # API is ready, but process launch does not prove worker enrollment.
-            owner.announce(ready['bound_url'], deadline, event='nabedra.serve.launched')
+            owner.announce(ready['bound_url'], time.monotonic() + _STARTUP_SECONDS,
+                           event='nabedra.serve.launched')
             record = owner.receive(None)
             _message(record, 'fatal', False)
             raise RuntimeError('Unexpected API message')

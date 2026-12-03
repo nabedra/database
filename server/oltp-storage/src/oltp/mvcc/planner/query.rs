@@ -5,14 +5,14 @@ use crate::oltp::mvcc::{
     store::scan::{ScanDomain, ScanPage, ScanRequest},
 };
 use crate::{
-    oltp::{pool::{ByteClass, ScratchLease}, read_attempt::ScheduledReadError},
+    oltp::{
+        pool::{ByteClass, ScratchLease},
+        read_attempt::ScheduledReadError,
+    },
     protocol::Query,
     query_semantics,
 };
-use nabedra_oltp_types::{
-    owned::OwnedCommand,
-    authority::ReadScope,
-};
+use nabedra_oltp_types::{authority::ReadScope, owned::OwnedCommand};
 use serde::{
     Serialize,
     ser::{SerializeMap, SerializeSeq},
@@ -57,7 +57,7 @@ impl QueryAccess {
 
 fn result_cap(query: &Query) -> usize {
     query
-        .limit
+        .limit_u64()
         .unwrap_or(u64::MAX)
         .min((protocol::MAX_RESULT_ROWS + 1) as u64) as usize
 }
@@ -542,7 +542,7 @@ impl NativePlanner {
                 && state
                     .order
                     .query
-                    .limit
+                    .limit_u64()
                     .is_some_and(|limit| state.matched >= limit)
             {
                 return Ok((state, None, true));
@@ -646,7 +646,7 @@ impl NativePlanner {
                     shared.encode(
                         &state
                             .matched
-                            .min(state.order.query.limit.unwrap_or(u64::MAX)),
+                            .min(state.order.query.limit_u64().unwrap_or(u64::MAX)),
                         protocol::MAX_BODY_BYTES - 128,
                     )
                 } else {

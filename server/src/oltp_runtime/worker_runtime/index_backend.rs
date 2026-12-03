@@ -891,7 +891,7 @@ mod tests {
             .collect();
         expected.sort_by(|a, b| crate::query_semantics::compare_rows(table, &query, a, b));
         let count = expected.len() as u64;
-        expected.truncate(query.limit.unwrap_or(u64::MAX).min(usize::MAX as u64) as usize);
+        expected.truncate(query.limit_u64().unwrap_or(u64::MAX).min(usize::MAX as u64) as usize);
         if let Some(select) = &query.select {
             for row in &mut expected {
                 row.retain(|key, _| select.contains(key));
@@ -909,7 +909,7 @@ mod tests {
                 json!({"table_id":table.id,"query":query})
             )
             .await,
-            json!(count.min(query.limit.unwrap_or(u64::MAX)))
+            json!(count.min(query.limit_u64().unwrap_or(u64::MAX)))
         );
     }
     async fn reject_mixed_predicate(app: &axum::Router, table: Uuid) {

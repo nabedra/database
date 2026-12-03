@@ -15,7 +15,8 @@ use crate::{
     config::WorkerResources,
     partition_size::PartitionSize,
     storage::{
-        CatalogFence, Download, FenceTransition, KeyRange, Namespace, StorageError, WriteCondition,
+        CatalogFence, Download, FenceTransition, KeyRange, Namespace, RangeIndexPosition,
+        StorageError, WriteCondition,
         sim::{Fault, SimObjectStore},
     },
     worker_pool::WorkerThreads,
@@ -210,7 +211,7 @@ impl World {
     }
 
     /// The pinned manifest's partition objects, in scan order, with row counts.
-    async fn files(&self) -> Vec<(String, u64)> {
+    async fn files(&self) -> Vec<(String, u64, RangeIndexPosition)> {
         let storage = self.engine.storage();
         let head = storage.load_table_head(self.table).await.unwrap();
         let snapshot = head.snapshot();
@@ -229,7 +230,11 @@ impl World {
         let mut cursor = index.cursor(&range).unwrap();
         let mut files = Vec::new();
         while let Some(shard) = cursor.next().await.unwrap() {
-            files.push((shard.shard.file.object, shard.shard.file.row_count));
+            files.push((
+                shard.shard.file.object,
+                shard.shard.file.row_count,
+                shard.lower_position,
+            ));
         }
         files
     }
@@ -427,7 +432,7 @@ struct Session<'w> {
     local: Local,
     request_id: Uuid,
     opened: Opened,
-    files: Vec<(String, u64)>,
+    files: Vec<(String, u64, RangeIndexPosition)>,
     /// The next sequence the client demands.
     next: u64,
     /// True when the coordinator may have committed `next` but the reply was lost.
@@ -467,7 +472,7 @@ impl<'w> Session<'w> {
             let Some(index) = self
                 .files
                 .iter()
-                .position(|(object, _)| key.ends_with(object))
+                .position(|(object, _, _)| key.ends_with(object))
             else {
                 continue;
             };
@@ -518,8 +523,10 @@ impl<'w> Session<'w> {
         let Kind::Stream(stream) = &record.entry.kind else {
             return None;
         };
-        let cursor = serde_json::to_value(stream.checkpoint.as_ref()?.first).ok()?;
-        cursor["file"].as_u64().map(|file| file as usize)
+        let position = stream.checkpoint.as_ref()?.first.indexed_position()?;
+        self.files
+            .iter()
+            .position(|(_, _, lower)| lower == position)
     }
 
     fn receive(&mut self, sequence: u64, seen: Seen) -> Result<(), String> {

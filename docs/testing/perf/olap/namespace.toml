@@ -1,0 +1,44 @@
+name = "OLAP common operations at two namespace sizes"
+module = "olap"
+command = [
+    "sh", "-eu", "-c",
+    '''
+if [ "$3" = base ]; then
+    revision="$NABEDRA_PERF_BASE_SHA"
+else
+    revision="$NABEDRA_PERF_HEAD_SHA"
+fi
+exec python3.11 scripts/testing/olap_namespace_ab.py trial --binary "$1" --work "$2" --side "$3" --revision "$revision"
+''',
+    "olap-namespace-benchmark", "{bin}", "{work}", "{side}",
+]
+warmup = 1
+rounds = 24
+threshold_pct = 5
+timeout_s = 480
+
+# These are within-trial latency quantiles. Recovery contributes one observation
+# at each namespace size per trial, so its across-trial tail is descriptive.
+[metrics]
+"small.count.p50_ms" = '(?m)^small\.count\.p50_ms=(\d+\.\d+)$'
+"small.count.p99_ms" = '(?m)^small\.count\.p99_ms=(\d+\.\d+)$'
+"small.get.p50_ms" = '(?m)^small\.get\.p50_ms=(\d+\.\d+)$'
+"small.get.p99_ms" = '(?m)^small\.get\.p99_ms=(\d+\.\d+)$'
+"small.insert.p50_ms" = '(?m)^small\.insert\.p50_ms=(\d+\.\d+)$'
+"small.insert.p99_ms" = '(?m)^small\.insert\.p99_ms=(\d+\.\d+)$'
+"small.create.p50_ms" = '(?m)^small\.create\.p50_ms=(\d+\.\d+)$'
+"small.create.p99_ms" = '(?m)^small\.create\.p99_ms=(\d+\.\d+)$'
+"small.drop.p50_ms" = '(?m)^small\.drop\.p50_ms=(\d+\.\d+)$'
+"small.drop.p99_ms" = '(?m)^small\.drop\.p99_ms=(\d+\.\d+)$'
+"small.recovery.p50_ms" = '(?m)^small\.recovery\.p50_ms=(\d+\.\d+)$'
+"large.count.p50_ms" = '(?m)^large\.count\.p50_ms=(\d+\.\d+)$'
+"large.count.p99_ms" = '(?m)^large\.count\.p99_ms=(\d+\.\d+)$'
+"large.get.p50_ms" = '(?m)^large\.get\.p50_ms=(\d+\.\d+)$'
+"large.get.p99_ms" = '(?m)^large\.get\.p99_ms=(\d+\.\d+)$'
+"large.insert.p50_ms" = '(?m)^large\.insert\.p50_ms=(\d+\.\d+)$'
+"large.insert.p99_ms" = '(?m)^large\.insert\.p99_ms=(\d+\.\d+)$'
+"large.create.p50_ms" = '(?m)^large\.create\.p50_ms=(\d+\.\d+)$'
+"large.create.p99_ms" = '(?m)^large\.create\.p99_ms=(\d+\.\d+)$'
+"large.drop.p50_ms" = '(?m)^large\.drop\.p50_ms=(\d+\.\d+)$'
+"large.drop.p99_ms" = '(?m)^large\.drop\.p99_ms=(\d+\.\d+)$'
+"large.recovery.p50_ms" = '(?m)^large\.recovery\.p50_ms=(\d+\.\d+)$'

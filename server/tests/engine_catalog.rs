@@ -54,14 +54,16 @@ async fn creation_publishes_a_namespace_binding_and_an_empty_table_head() {
     let store = engine.storage();
     let namespace = store.load_table_namespace().await.unwrap();
     let head = store.load_table_head(table.id).await.unwrap();
-    assert_eq!(namespace.resolve("mixed"), Some(table.id));
+    assert_eq!(
+        store.namespace_resolve(&namespace, "mixed").await.unwrap(),
+        Some(table.id)
+    );
     assert_eq!(head.state(), TableHeadState::Live);
     assert_eq!(head.fence(), namespace.fence());
     assert_eq!(head.snapshot().descriptor, table);
     assert_eq!(head.revision(), 1);
     assert_ne!(head.decision_head(), Some(table.id));
-    assert_eq!(head.snapshot().index.row_count, 0);
-    assert_eq!(head.snapshot().index.shard_count, 0);
+    assert!(head.snapshot().index.is_empty());
     assert_eq!(
         table.column_ids.keys().collect::<Vec<_>>(),
         table.schema.keys().collect::<Vec<_>>()
@@ -105,7 +107,7 @@ async fn fresh_sorted_reads_and_rejected_creates_preserve_catalog() {
     assert_eq!(engine.describe("alpha".into()).await.unwrap(), a);
     assert_eq!(
         engine.storage().backend().state.lock().unwrap().gets,
-        gets + 5
+        gets + 7 // Each lookup reads the control root, one name-index page, and its head(s).
     );
     let store = engine.storage();
     let namespace = store.load_table_namespace().await.unwrap();
@@ -137,8 +139,16 @@ async fn fresh_sorted_reads_and_rejected_creates_preserve_catalog() {
     assert_eq!(decision.response_body.as_bytes(), response.body);
     let after = store.load_table_namespace().await.unwrap();
     assert_eq!(
-        namespace.bindings().collect::<Vec<_>>(),
-        after.bindings().collect::<Vec<_>>()
+        store
+            .namespace_binding_page(&namespace, None, 100)
+            .await
+            .unwrap()
+            .bindings,
+        store
+            .namespace_binding_page(&after, None, 100)
+            .await
+            .unwrap()
+            .bindings
     );
     assert_eq!(store.load_table_head(a.id).await.unwrap(), a_head);
     assert_eq!(store.load_table_head(z.id).await.unwrap(), z_head);

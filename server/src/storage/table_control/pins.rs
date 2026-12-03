@@ -280,7 +280,7 @@ impl<B: ObjectStore> Storage<B> {
                 return Err(StorageError::Conflict);
             }
             let mut head = base.head;
-            head.advance()?;
+            head.advance();
             head.pins.insert(pin_id);
             match self
                 .write_table_head(&head, WriteCondition::Match(&base.etag))
@@ -348,7 +348,7 @@ impl<B: ObjectStore> Storage<B> {
             if !present && head.state == TableHeadState::Retired {
                 return Ok(());
             }
-            head.advance()?;
+            head.advance();
             match self
                 .write_table_head(&head, WriteCondition::Match(&base.etag))
                 .await
@@ -460,8 +460,9 @@ impl<B: ObjectStore> Storage<B> {
             }
         }
         let ns = self.load_table_namespace().await?;
-        if ns
-            .binding(&base.snapshot().descriptor.name)
+        if self
+            .namespace_binding(&ns, &base.snapshot().descriptor.name)
+            .await?
             .is_some_and(|bound| bound.table_id == table)
         {
             return Ok(SweepOutcome::PendingNameRelease);

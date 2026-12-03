@@ -6,7 +6,10 @@ use super::{
     },
     state::{Control, ControlError, LeaseState, Provisioning},
 };
-use crate::{node::auth::EnrollmentProof, storage::StorageError};
+use crate::{
+    node::auth::EnrollmentProof,
+    storage::{CatalogFence, StorageError},
+};
 use std::fmt;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -247,13 +250,11 @@ pub(crate) fn fence_readiness(
     candidate(root, owner, base(root, owner)?, proposal, root.clone())
 }
 
-#[allow(dead_code)] // Later runtime uses this pure calculation.
-pub(crate) fn ready_candidate(
+fn check_readiness(
     root: &Control,
     owner: Owner,
     input: &ReadinessInput,
-    proposal: Uuid,
-) -> Result<MembershipCandidate, StorageError> {
+) -> Result<(usize, OwnershipObservation), StorageError> {
     let observation = base(root, owner)?;
     require(
         input.cluster_id == root.cluster_id
@@ -265,18 +266,68 @@ pub(crate) fn ready_candidate(
         .nodes
         .binary_search_by_key(&input.member.node_id, |n| n.node_id)
         .map_err(|_| StorageError::Conflict)?;
-    let n = &root.nodes[i];
+    require(root.nodes[i] == input.member && input.member.resource_id.is_some())?;
+    Ok((i, observation))
+}
+
+#[allow(dead_code)] // Later runtime uses this pure calculation.
+pub(crate) fn ready_candidate(
+    root: &Control,
+    owner: Owner,
+    input: &ReadinessInput,
+    proposal: Uuid,
+) -> Result<MembershipCandidate, StorageError> {
+    let (i, observation) = check_readiness(root, owner, input)?;
     require(
-        n == &input.member
-            && n.state == NodeState::Starting
-            && n.registration == Registration::Registered
-            && n.resource_id.is_some(),
+        input.member.state == NodeState::Starting
+            && input.member.registration == Registration::Registered,
     )?;
     let mut result = root.clone();
     result.nodes[i].state = NodeState::Ready;
     result.nodes[i].registration = Registration::Verified;
     candidate(root, owner, observation, proposal, result)
 }
+/// Use a fresh, authenticated observation of the exact member's queue run
+/// under an already thawed, unassigned term. The caller rechecks that fence
+/// under its control-publication lock and submits against the observed ETag.
+pub(crate) fn unassigned_candidate(
+    root: &Control,
+    owner: Owner,
+    input: &ReadinessInput,
+    fence: CatalogFence,
+    worker_run: Uuid,
+    proposal: Uuid,
+) -> Result<MembershipCandidate, StorageError> {
+    let (i, observation) = check_readiness(root, owner, input)?;
+    require(
+        root.scheduler.coordinator_node.is_none()
+            && root.scheduler.scheduler_term == fence.scheduler_term
+            && fence.scheduler_term > 0
+            && !worker_run.is_nil(),
+    )?;
+    let ready = input.member.state == NodeState::Ready
+        && input.member.registration == Registration::Verified;
+    let starting = input.member.state == NodeState::Starting
+        && input.member.registration == Registration::Registered;
+    require(ready || starting)?;
+    let mut result = root.clone();
+    if worker_run != fence.run_id {
+        result.nodes[i].state = NodeState::Lost;
+    } else {
+        require(
+            ready
+                || !root.nodes.iter().any(|member| {
+                    member.state == NodeState::Ready
+                        && member.registration == Registration::Verified
+                }),
+        )?;
+        result.nodes[i].state = NodeState::Ready;
+        result.nodes[i].registration = Registration::Verified;
+        result.scheduler.coordinator_node = Some(input.member.node_id);
+    }
+    candidate(root, owner, observation, proposal, result)
+}
+
 #[allow(dead_code)] // C03d/runtime follows.
 pub(crate) fn loss_candidate(
     root: &Control,

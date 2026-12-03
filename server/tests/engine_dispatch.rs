@@ -84,7 +84,7 @@ async fn parsed_workflow_dispatches_all_fifteen_wire_shapes() {
     );
     assert_eq!(
         data(&engine, "query.count", empty_query.clone()).await,
-        json!(0)
+        json!("0")
     );
     assert!(
         data(&engine, "query.explain", empty_query)
@@ -169,7 +169,10 @@ async fn parsed_workflow_dispatches_all_fifteen_wire_shapes() {
         data(&engine, "query.collect", query.clone()).await,
         json!([{"id":1,"text":"updated"},{"id":2,"text":"two"}])
     );
-    assert_eq!(data(&engine, "query.count", query.clone()).await, json!(2));
+    assert_eq!(
+        data(&engine, "query.count", query.clone()).await,
+        json!("2")
+    );
     let explain = data(&engine, "query.explain", query).await;
     assert!(explain.as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(

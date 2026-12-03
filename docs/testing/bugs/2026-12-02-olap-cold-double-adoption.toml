@@ -1,0 +1,26 @@
+id = "OLAP-COLD-DOUBLE-ADOPTION"
+title = "A retained cold coordinator can force a second namespace adoption during enrollment"
+class = "fence-lifecycle-order"
+module = "olap"
+guarantees = ["OLAP-G04", "OLAP-G07", "SCHED-G04"]
+scenarios = ["R01", "R03", "R04", "T05"]
+found_by = "acceptance"
+found_date = "2026-12-02"
+lowest_regression = "specs/olap/cold-coordinator/ColdCoordinator.tla::SingleColdAdoption"
+seed = "unknown"
+why_not_caught = "Small namespace restarts finished the extra adoption within the worker enrollment deadline. The capacity profile makes the heartbeat grace and a second full adoption exceed that deadline."
+invariant_added = "An explicit supervised cold activation publishes a vacant scheduler term before adoption. The first current-run worker is verified and assigned at that same term, and an exact old-run proof cannot elect or retire a replacement incarnation."
+fix_commits = ["91a2bf5394c27ef0520e743d6f72497ef053a164", "7e2ddd89283a3d17090fdaaed57336a0e48e1a25"]
+revert_patch_ok = false
+# Worker enrollment exited on 0e6c63ba in
+# https://github.com/nabedra/database/actions/runs/46981061209. The instrumented
+# run on 0e7fd2d6 advanced from scheduler term 1 to 3 in
+# https://github.com/nabedra/database/actions/runs/46985264059.
+# The ColdCoordinator model passed over 2,996 distinct states at 7cc6731a.
+# Its double_adoption mutant violated SingleColdAdoption in a 10-state trace
+# in https://github.com/nabedra/database/actions/runs/46986657773.
+# On 844bcae5, the 8,000-create capacity case advanced from term 1 to 2 in
+# 41.17 s (25.68 s API, 15.46 s worker). Slow cold, same-run warm, and
+# reachable old-run election cases each passed 5/5 in
+# https://github.com/nabedra/database/actions/runs/47071830394.
+# Reverting the listed commits conflicts at corpus baseline bdf8d679.
