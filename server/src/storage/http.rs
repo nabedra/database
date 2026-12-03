@@ -637,7 +637,7 @@ mod maintenance_tests {
 
         let server_prefix = prefix.clone();
         let server_key = key.clone();
-        let origin = tokio::spawn(async move {
+        let origin = nabedra_rt::task::spawn(async move {
             let request_response = [
                 (
                     json!({"operation":"list_versions","prefix":server_prefix,"cursor":null,"limit":1}),
@@ -712,7 +712,7 @@ mod maintenance_tests {
         let version_request =
             json!({"operation":"list_versions","prefix":key,"cursor":null,"limit":1});
 
-        let origin = tokio::spawn(async move {
+        let origin = nabedra_rt::task::spawn(async move {
             for (expected, status, reply) in [
                 (prefix_request.clone(), "400 Bad Request", json!({})),
                 (
@@ -804,7 +804,7 @@ mod maintenance_tests {
             "HTTP/1.1 204 No Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
             "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
         ];
-        let origin = tokio::spawn(async move {
+        let origin = nabedra_rt::task::spawn(async move {
             for response in malformed_probes {
                 let (mut stream, request, body) = read_maintenance(&listener).await;
                 assert_eq!(request, PROBE_REQUEST);
@@ -895,7 +895,7 @@ mod maintenance_tests {
         let versions = vec![version.clone(); crate::storage::listing::MAX_LIST_PAGE];
         let store = HttpStore::new(&base, namespace, "test-token", None).unwrap();
 
-        let origin = tokio::spawn(async move {
+        let origin = nabedra_rt::task::spawn(async move {
             for (status, reply) in [
                 (400, ""),
                 (401, ""),

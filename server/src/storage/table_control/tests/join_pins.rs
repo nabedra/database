@@ -122,7 +122,7 @@ async fn rejects_impossible_cut_and_retries_with_fresh_pins_in_request_order() {
         },
         Namespace::new(NS).unwrap(),
     );
-    let acquire = tokio::spawn(async move {
+    let acquire = nabedra_rt::task::spawn(async move {
         // Canonical witness is A even though B is the request's left input.
         reader.capture_join_pins(b, a, owner(), authorize).await
     });
@@ -197,7 +197,9 @@ async fn retirement_mid_capture_never_rebinds_generation_and_self_join_pins_once
     ));
     let reader = storage(backend.clone());
     let acquire =
-        tokio::spawn(async move { reader.capture_join_pins(a, b, owner(), authorize).await });
+        nabedra_rt::task::spawn(
+            async move { reader.capture_join_pins(a, b, owner(), authorize).await },
+        );
     wait_for_namespace_fault(&backend).await;
     drop_table(&store, store.load_table_head(a).await.unwrap()).await;
     store.finish_table_drop(fence(1), a).await.unwrap();

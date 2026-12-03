@@ -161,7 +161,7 @@ async fn bearer_collect_returns_complete_raw_and_grouped_joins_through_http() {
     if let Some(python) = std::env::var_os("NABEDRA_JOIN_SDK_PYTHON") {
         let endpoint = format!("http://{address}");
         let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../orm/python/src");
-        let output = tokio::task::spawn_blocking(move || {
+        let output = nabedra_rt::task::spawn_blocking(move || {
             std::process::Command::new(python)
                 .env("PYTHONPATH", sdk)
                 .arg("-c")
