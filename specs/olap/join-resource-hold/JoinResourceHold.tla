@@ -13,7 +13,8 @@ Init ==
            pins |-> {}, readers |-> {}, planned |-> TRUE, spill |-> FALSE,
            submitted |-> FALSE, pending |-> FALSE, grant |-> TRUE,
            fault |-> 0, oldChecked |-> FALSE, servedStale |-> FALSE,
-           claim |-> 0, staleClaim |-> FALSE, swept |-> FALSE]
+           claim |-> 0, staleClaim |-> FALSE, openerRetired |-> FALSE,
+           openerClaimChecked |-> FALSE, swept |-> FALSE]
 
 Pin(s) ==
     /\ job.phase = "opening" /\ job.grant /\ s \notin job.pins
@@ -52,7 +53,13 @@ RestoreGrant ==
 
 Takeover ==
     /\ job.phase \in {"opening", "active"} /\ job.term = 1
-    /\ job' = [job EXCEPT !.owner = 2, !.term = 2]
+    /\ job' = [job EXCEPT !.owner = 2, !.term = 2, !.openerRetired = TRUE]
+
+ClaimRetiredOpener ==
+    /\ job.phase = "active" /\ job.openerRetired /\ job.owner = 2
+    /\ job.grant /\ job.readers # {} /\ ~job.openerClaimChecked
+    /\ job' = [job EXCEPT !.openerClaimChecked = TRUE,
+                         !.pins = IF Mutant = "trust_opener_death" THEN {} ELSE @]
 
 Close ==
     /\ job.phase \in {"opening", "active"}
@@ -103,7 +110,7 @@ Next ==
     \/ \E s \in Sides : Pin(s) \/ \E q \in Clients : BeginRead(q, s)
     \/ Open \/ DrainWork \/ SendSpill \/ ApplySpill
     \/ LoseGrant \/ RestoreGrant \/ Takeover \/ Close \/ ColdStop
-    \/ ReplyOld \/ ClaimFromOldOwner \/ Cleanup \/ UNCHANGED vars
+    \/ ReplyOld \/ ClaimFromOldOwner \/ ClaimRetiredOpener \/ Cleanup \/ UNCHANGED vars
 
 (* An admitted storage operation eventually resolves once the provider recovers.
    A missing tenant grant is not assumed to be restored. *)
