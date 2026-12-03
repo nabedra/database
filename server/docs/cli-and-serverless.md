@@ -1,6 +1,6 @@
 # CLI and server gateway
 
-Install the 0.3.0 server and CLI as shown in the
+Install the 0.4.0 server and CLI as shown in the
 [getting-started guide](../README.md#get-started). On a development checkout,
 `python3.11 scripts/install_nabedra.py --prefix .nabedra` builds the locked
 release binary and installs the CLI. Activate that environment with
@@ -10,7 +10,7 @@ The CLI looks for `NABEDRA_SERVER_BINARY`, then an environment-local
 executable, then one on `PATH`. It requires the same major and minor server
 version. An invalid explicit override is an error. Startup never runs Cargo.
 
-Install `nabedra[database,gateway]==0.3.0` in the application environment
+Install `nabedra[database,gateway]==0.4.0` in the application environment
 when you host a gateway. Add the `aws` extra for Boto3 credential discovery.
 
 ## Configure and run
@@ -83,7 +83,8 @@ Startup refuses a prefix with an incompatible catalog or cluster identity.
 Run only one first setup per prefix. If first setup was interrupted, or a
 stale setup record remains, leave the prefix intact and contact support.
 The server never advises deleting the prefix. To create a separate database,
-use an empty prefix. The sharded OLAP engine opens namespace format 7.
+use an empty prefix. For older OLAP catalogs, follow the
+[format 8 upgrade instructions](../../docs/releases/v0.4.0.md#upgrade).
 
 ### Serverless compute
 

@@ -15,7 +15,7 @@ credentials supplied by server middleware.
 Install from PyPI with Python 3.11+:
 
 ```sh
-python3.11 -m pip install 'nabedra[database]==0.3.0'
+python3.11 -m pip install 'nabedra[database]==0.4.0'
 export NABEDRA_TOKEN='<same-token-configured-on-your-server>'
 ```
 
@@ -541,7 +541,7 @@ count semantics. Worker count is independent of partition count and can change
 on restart. A fenced worker scheduler shares compute and memory across requests.
 Mutation preparation writes immutable shard and index objects. A conditional update to the table head publishes the operation and its durable decision.
 
-Each Parquet shard has a decoded memory budget of 64 MiB. The writer splits rows by primary-key range to fit the budget. A single row that exceeds it fails the mutation. Dropping a table retires its UUID. Cleanup reclaims that generation's data after its readers finish. Use a fresh format 7 namespace for the demo.
+Each Parquet shard has a decoded memory budget of 64 MiB. The writer splits rows by primary-key range to fit the budget. A single row that exceeds it fails the mutation. Dropping a table retires its UUID. Cleanup reclaims that generation's data after its readers finish.
 
 The API provides atomic batches, basic aggregates and direct OLAP row
 and Arrow snapshot streaming. General transactions across calls, joins,

@@ -15,7 +15,7 @@ gave the server:
 
 ```sh
 python3.11 -m venv .venv
-.venv/bin/python -m pip install 'nabedra[database]==0.3.0'
+.venv/bin/python -m pip install 'nabedra[database]==0.4.0'
 export NABEDRA_TOKEN='<same-token-configured-on-your-server>'
 ```
 

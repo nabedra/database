@@ -43,7 +43,9 @@ A configured provider can establish a new empty run only after fresh inventory
 proves that every retained member stopped, as described in
 [provider configuration](../../docs/testing/provisioning-adapters.md).
 
-A fresh OLAP deployment initializes a fenced format 7 namespace. Use a fresh prefix when moving from a format 6 catalog.
+A fresh OLAP deployment initializes a fenced format 8 namespace. See
+[storage compatibility](#existing-storage-and-cluster-compatibility) before
+reusing a prefix.
 
 For local `serve`, `--execution-config PATH` and `--resources-config PATH` read
 strict JSON configuration objects matching
@@ -262,9 +264,9 @@ on all ready workers. Compute saturation queues accepted work within those caps.
 A submission refused for ingress or queue capacity returns HTTP 429
 `overloaded` with outcome `not_applied`. Retry it with backoff. An accepted
 read can also settle as overloaded if it cannot retain its result within
-the shared byte budget. Task and result limits can reject a request even
-when the table is within its logical limits. Coordination and ingress
-limits are separate from compute grants and queue storage.
+the shared byte budget. Task and result limits apply to each request.
+Coordination and ingress limits are separate from compute grants and queue
+storage.
 
 For example:
 
@@ -434,12 +436,21 @@ Schemas contain 1 to 128 columns. The base types are `utf8`, signed `int64`, fin
 | --- | --- |
 | Encoded JSON request or response | 8 MiB including the envelope |
 | Insert batch or collected result | 10,000 rows |
-| Namespace object | 1 MiB |
+| Namespace control root | 4 KiB |
+| Namespace index page | 16 KiB |
+| Table-head object | 1 MiB |
 | Range-index page | 64 KiB |
 | Columns per table | 128 |
 | Decoded working memory per Parquet shard | 64 MiB |
 
-Table row count and total payload can grow across shards. Object transport, worker admission and response limits apply independently. Use a stream for a result that exceeds the collect limit.
+Table rows and data grow across Parquet shards. Table names grow across
+namespace index pages. This layout supports growth past the former
+100,000-row logical table and 1 MiB single-object name catalog limits. Use
+`table.list_page` for discovery when the full `table.list` response would
+exceed 8 MiB. A membership page accepts a limit from 1 to 1,000 names and can
+return a continuation cursor. Use a stream for a result that exceeds the
+collect limit. Storage and worker resources still bound what each deployment
+can support.
 
 Workers reserve memory for the encoded object, decoded data, query state and
 any mutation output. The writer splits rows to fit the decoded shard budget
@@ -520,7 +531,7 @@ Historical implementation details are recorded in the notes for
 
 ## Sharded OLAP demo
 
-For the format 7 demo, run the following from the repository root on Linux or
+For the format 8 demo, run the following from the repository root on Linux or
 WSL with Python 3.11+ and the repository Rust toolchain. This builds the OLAP
 server and starts fresh local worker processes and object storage. The checks
 cover independent table commits, cold replay, a million-row scan on two workers,
@@ -570,12 +581,17 @@ distributed idle proof.
 
 ## Existing storage and cluster compatibility
 
-The sharded OLAP engine accepts namespace format 7. Reuse an existing prefix only with
-a compatible catalog and the original deployment identity. Preserve the
-configuration, auth file, cluster name and worker template settings for a
-supervised deployment. Reopen native data with native `nabedra-db serve`.
-Use a fresh prefix for data from older catalog formats and reload it from
-your source. There is no in-place migration.
+Nabedra OLAP 0.4.0 creates and opens namespace format 8. Reuse an existing
+prefix only with a compatible catalog and the original deployment identity.
+Preserve the configuration, auth file, cluster name and worker template
+settings for a supervised deployment. Reopen native data with native
+`nabedra-db serve`.
+
+When moving from format 7 or earlier, keep the old prefix and configuration
+intact. Start 0.4.0 on a new empty prefix, recreate schemas, and validate an
+application-level reload from the original dataset before directing clients to
+the new prefix. In-place upgrades and downgrades are unsupported. See the
+[0.4.0 upgrade instructions](../../docs/releases/v0.4.0.md#upgrade).
 
 First setup records its progress in `cluster/bootstrap.json` before writing
 the catalog and the control root. Run only one setup or server against a
