@@ -200,7 +200,7 @@ class SelectTests(MatrixFixtureTests):
         self.assertEqual(sel["paired_ab"], {"cache": ["server/src/cache/store/map.rs"]})
         text = matrix.render_select(sel)
         self.assertIn("`cache-unit`", text)
-        self.assertIn("Paired A/B required", text)
+        self.assertIn("Hot paths for a performance claim", text)
 
     def test_unmapped_path_selects_every_t1_check(self):
         sel = matrix.select(self.fx.paths, self.diff_sha, self.docker_sha)

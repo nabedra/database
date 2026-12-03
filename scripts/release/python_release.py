@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -13,8 +14,8 @@ from prepare import PYPI, pypi_version, registry_get
 
 
 def credentials(path):
-    if sys.stdout.isatty():
-        raise ValueError("The publisher must capture credentials without displaying them.")
+    if os.isatty(3):
+        raise ValueError("Release credentials require a private pipe.")
     token_keys = ("CARGO_REGISTRY_TOKEN", "PYPI_API_TOKEN", "PYPIP_TOKEN")
     values = {}
     for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -35,8 +36,10 @@ def credentials(path):
     pypi = values.get("PYPI_API_TOKEN") or values.get("PYPIP_TOKEN")
     if not cargo or not pypi:
         raise ValueError(f"Expected CARGO_REGISTRY_TOKEN and PYPI_API_TOKEN (or PYPIP_TOKEN) in {path}.")
-    print(cargo)
-    print(pypi)
+    # The publisher supplies descriptor 3. Running the helper directly never
+    # writes secrets to stdout (including a non-interactive terminal log).
+    with os.fdopen(3, 'w', encoding='utf-8') as pipe:
+        print(cargo, pypi, sep='\n', file=pipe)
 
 
 def artifacts(directory, version, record):

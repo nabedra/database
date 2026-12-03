@@ -40,7 +40,7 @@ pypi_token=
 if [[ $mode == publish ]]; then
     common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
     token_file=${NABEDRA_RELEASE_ENV:-"${common_dir%/.git}/.env"}
-    tokens=$(python3 scripts/release/python_release.py credentials "$token_file")
+    tokens=$(python3 scripts/release/python_release.py credentials "$token_file" 3>&1 >/dev/null)
     cargo_token=${tokens%%$'\n'*}
     pypi_token=${tokens#*$'\n'}
     unset tokens
