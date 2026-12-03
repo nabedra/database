@@ -249,12 +249,12 @@ async fn committed_shards_preserve_duplicate_bags_and_release_both_pins_after_fa
 /// writes and reports load, join and pin settlement timing separately.
 #[tokio::test]
 #[ignore = "hosted Parquet join scale fixture"]
-async fn grouped_join_reads_more_than_250k_committed_fact_rows() {
+async fn grouped_join_reads_over_one_million_committed_fact_rows() {
     use crate::{
         engine::equijoin::{GroupKeyValue, GroupValue},
         protocol::MAX_BATCH_ROWS,
     };
-    const FACT_ROWS: i64 = 260_001;
+    const FACT_ROWS: i64 = 1_000_001;
     let backend = SimObjectStore::new();
     let storage = Storage::new(backend, Namespace::new("join_execution_scale/").unwrap());
     let (pool, workers) = WorkerPool::start(
