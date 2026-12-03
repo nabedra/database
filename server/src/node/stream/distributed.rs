@@ -790,12 +790,7 @@ impl Worker {
 
     async fn stream_authority(&self) -> Result<(Authority, Control), ProtocolError> {
         let root = self.root().await?;
-        let own = self
-            .signer
-            .sender()
-            .node_id()
-            .ok_or_else(wire::unavailable)?;
-        if scheduler(&root)?.node_id != own {
+        if !self.owns_queue_scheduler(&root) {
             return Err(wire::unavailable());
         }
         let fence = self.stream_fence(&root).await?;

@@ -2854,7 +2854,7 @@ impl Worker {
         Ok(())
     }
 
-    fn owns_queue_scheduler(&self, root: &Control) -> bool {
+    pub(super) fn owns_queue_scheduler(&self, root: &Control) -> bool {
         let sender = self.signer.sender();
         scheduler(root).is_ok_and(|node| {
             Some(node.node_id) == sender.node_id()

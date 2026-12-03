@@ -3,6 +3,9 @@
 use super::*;
 use crate::storage::listing::{data_prefix, validate_limit, validate_version_page};
 
+mod renewable;
+pub(crate) use renewable::{ProtectionEpoch, StreamProtectionOwner};
+
 pub(super) const MAX_READER_PINS: usize = 1024;
 const CAS_ATTEMPTS: usize = 8;
 const MAX_STREAM_READERS: usize = 96;
@@ -18,6 +21,8 @@ pub struct ReaderPin {
     snapshot: TableSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hard_expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewable_version: Option<u32>,
 }
 
 impl ReaderPin {
@@ -47,6 +52,11 @@ impl ReaderPin {
         if self.pin_id != pin || self.pin_id.is_nil() || self.snapshot.descriptor.id != table {
             return Err(StorageError::InvalidCatalog);
         }
+        if self.renewable_version.is_some()
+            && (self.renewable_version != Some(1) || self.hard_expires_at.is_some())
+        {
+            return Err(StorageError::UnsupportedCatalog);
+        }
         self.fence.validate()?;
         self.snapshot.validate()
     }
@@ -69,6 +79,8 @@ struct StreamPinActivity {
     term: u64,
     terminal: bool,
     readers: BTreeSet<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protection: Option<ProtectionEpoch>,
 }
 
 impl<B: ObjectStore> Storage<B> {
@@ -125,7 +137,7 @@ impl<B: ObjectStore> Storage<B> {
         reader: Uuid,
     ) -> Result<(), StorageError> {
         self.update_stream_pin(&ObjectKey::stream_pin_activity(table, pin), |state| {
-            if state.terminal {
+            if state.terminal || state.protection.is_some() {
                 return Err(StorageError::NotFound);
             }
             if state.term > term {
@@ -178,6 +190,9 @@ impl<B: ObjectStore> Storage<B> {
     ) -> Result<(), StorageError> {
         let state = self
             .update_stream_pin(&ObjectKey::stream_pin_activity(table, pin), |state| {
+                if state.protection.is_some() {
+                    return Err(StorageError::Conflict);
+                }
                 if state.terminal {
                     return Ok(false);
                 }
@@ -215,7 +230,8 @@ impl<B: ObjectStore> Storage<B> {
         expected: CatalogFence,
         pin_id: Uuid,
     ) -> Result<ReaderPin, StorageError> {
-        self.admit_reader_pin(table, expected, pin_id, None).await
+        self.admit_reader_pin(table, expected, pin_id, None, None)
+            .await
     }
 
     pub(crate) async fn pin_table_stream(
@@ -225,7 +241,7 @@ impl<B: ObjectStore> Storage<B> {
         pin_id: Uuid,
         hard_expires_at: u64,
     ) -> Result<ReaderPin, StorageError> {
-        self.admit_reader_pin(table, expected, pin_id, Some(hard_expires_at))
+        self.admit_reader_pin(table, expected, pin_id, Some(hard_expires_at), None)
             .await
     }
 
@@ -235,6 +251,7 @@ impl<B: ObjectStore> Storage<B> {
         expected: CatalogFence,
         pin_id: Uuid,
         hard_expires_at: Option<u64>,
+        renewable_version: Option<u32>,
     ) -> Result<ReaderPin, StorageError> {
         if pin_id.is_nil() {
             return Err(StorageError::InvalidPath);
@@ -252,7 +269,9 @@ impl<B: ObjectStore> Storage<B> {
             }
             if base.head.pins.contains(&pin_id) {
                 let pin = self.read_pin_record(table, pin_id).await?;
-                if pin.hard_expires_at.is_some() != hard_expires_at.is_some() {
+                if pin.hard_expires_at.is_some() != hard_expires_at.is_some()
+                    || pin.renewable_version != renewable_version
+                {
                     return Err(StorageError::Conflict);
                 }
                 return Ok(pin);
@@ -272,6 +291,7 @@ impl<B: ObjectStore> Storage<B> {
                 fence: expected,
                 snapshot: base.snapshot().clone(),
                 hard_expires_at,
+                renewable_version,
             };
             self.write_immutable(&key, bounded(&pin, MAX_CATALOG_BYTES)?, MAX_CATALOG_BYTES)
                 .await?;
@@ -402,11 +422,13 @@ impl<B: ObjectStore> Storage<B> {
         pin_id: Uuid,
         now: u64,
     ) -> Result<bool, StorageError> {
-        if !self
-            .read_pin_record(table, pin_id)
-            .await?
-            .past_stream_sweep_cutoff(now)
-        {
+        let pin = self.read_pin_record(table, pin_id).await?;
+        if pin.renewable_version.is_some() {
+            return self
+                .expire_renewable_stream_pin_at(table, pin_id, now)
+                .await;
+        }
+        if !pin.past_stream_sweep_cutoff(now) {
             return Ok(false);
         }
         self.update_stream_pin(&ObjectKey::stream_pin_activity(table, pin_id), |state| {

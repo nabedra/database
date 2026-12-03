@@ -734,6 +734,21 @@ async fn open_stream<D: Driver>(
     if let Some(previous) = driver.registry().get(&key) {
         return reopen(&driver, authority, previous, digest, false).await;
     }
+    // Keep legacy replicated bytes when unset. A configured cohort persists
+    // the effective policy so a successor never substitutes its own value.
+    let configured_idle_ms = if std::env::var_os("NABEDRA_OLAP_STREAM_IDLE_MS").is_some() {
+        let duration = crate::config::OlapStreamIdle::from_env().map_err(|_| {
+            wire::fail(
+                ErrorCode::ValidationError,
+                "NABEDRA_OLAP_STREAM_IDLE_MS must be a positive millisecond duration",
+            )
+        })?;
+        now.checked_add(duration.as_millis())
+            .ok_or_else(wire::unavailable)?;
+        std::num::NonZeroU64::new(duration.as_millis())
+    } else {
+        None
+    };
 
     let (scan, first, expires_at, dependency, _working, _pin_gate) = match &open.snapshot_id {
         Some(snapshot_id) => {
@@ -797,7 +812,17 @@ async fn open_stream<D: Driver>(
                 expires_at: fence.expires_at,
             };
             let entry = stream_entry(
-                authority, context, digest, body, key, &open, opened, scan, first, now,
+                authority,
+                context,
+                digest,
+                body,
+                key,
+                &open,
+                opened,
+                scan,
+                first,
+                driver.now(),
+                configured_idle_ms,
             )?;
             let reply = commit_open(driver, authority, entry, None).await;
             drop(working);
@@ -811,7 +836,17 @@ async fn open_stream<D: Driver>(
         expires_at,
     };
     let entry = stream_entry(
-        authority, context, digest, body, key, &open, opened, scan, first, now,
+        authority,
+        context,
+        digest,
+        body,
+        key,
+        &open,
+        opened,
+        scan,
+        first,
+        driver.now(),
+        configured_idle_ms,
     )?;
     commit_open(driver, authority, entry, dependency).await
 }
@@ -866,7 +901,18 @@ fn stream_entry(
     scan: Arc<PinnedScan>,
     first: Cursor,
     now: u64,
+    configured_idle_ms: Option<std::num::NonZeroU64>,
 ) -> Result<Entry, ProtocolError> {
+    let stream = Stream {
+        opened,
+        batch_rows: open.batch_rows,
+        format: open.format,
+        drop_last: open.drop_last,
+        first,
+        checkpoint: None,
+        configured_idle_ms,
+    };
+    let idle_at = stream.idle_deadline(now)?;
     Ok(Entry {
         key,
         run: authority.run,
@@ -875,15 +921,8 @@ fn stream_entry(
         accepted_request: Some(accepted_request),
         context,
         scan: Some(scan),
-        kind: Kind::Stream(Stream {
-            opened,
-            batch_rows: open.batch_rows,
-            format: open.format,
-            drop_last: open.drop_last,
-            first,
-            checkpoint: None,
-        }),
-        idle_at: now.saturating_add(state::IDLE_MS),
+        kind: Kind::Stream(stream),
+        idle_at,
         closed_at: None,
     })
 }
@@ -1299,7 +1338,7 @@ async fn demand<D: Driver>(
         };
         stream.checkpoint = Some(output.checkpoint.clone());
         entry.version = Version::advance(Some(entry.version), authority.term)?;
-        entry.idle_at = driver.now().saturating_add(state::IDLE_MS);
+        entry.idle_at = stream.idle_deadline(driver.now())?;
         entry.context = context;
         driver
             .commit(authority, entry, Some(record.entry.version), None)
