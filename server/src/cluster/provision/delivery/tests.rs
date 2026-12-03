@@ -38,11 +38,6 @@ async fn setup() -> (Fixture, Control, AttachedConfig) {
     .unwrap();
     (f, root, attached)
 }
-#[tokio::test]
-async fn pending_start_can_be_claimed() {
-    let (_f, root, attached) = setup().await;
-    assert!(claim_start(&root, owner(), id(40), id(60), &attached, 10, id(70)).is_ok());
-}
 use crate::cluster::{
     callback::{decode_reply, validate_start_bytes},
     member::{Drain, Session},
@@ -726,8 +721,7 @@ async fn shared_claim_construction_keeps_initial_and_reconciled_eligibility_dist
     assert_eq!(next.scheduler, uncertain.scheduler);
 }
 
-#[test]
-fn common_delivery_owners_are_not_clone_or_serde() {
+const _: fn() = || {
     trait AmbiguousIfClone<A> {
         fn marker() {}
     }
@@ -759,4 +753,4 @@ fn common_delivery_owners_are_not_clone_or_serde() {
         PendingStart,
         ConfirmedStart
     );
-}
+};

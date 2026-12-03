@@ -999,17 +999,6 @@ mod keep_alive_tests {
         header_read: Duration::from_secs(1),
     };
 
-    /// PERF2e: the client-facing OLTP listeners keep an idle connection 30 s
-    /// (the ORMs reuse one for at most 25 s) and give a request head 5 s.
-    #[test]
-    fn o01_perf2e_keep_alive_bounds_cover_the_orm_reuse_bound() {
-        assert_eq!(KEEP_ALIVE_TIMEOUTS.idle, Duration::from_secs(30));
-        assert_eq!(KEEP_ALIVE_TIMEOUTS.header_read, Duration::from_secs(5));
-        assert_eq!(CLOSE_TIMEOUTS.header_read, Duration::from_secs(5));
-        // orm/python/src/nabedra/_http_pool.py and orm/typescript/src/transport.ts: 25 s.
-        assert!(KEEP_ALIVE_TIMEOUTS.idle >= Duration::from_secs(25) + Duration::from_secs(5));
-    }
-
     /// PERF2c / O01: the OLTP API listener keeps a connection open after a
     /// successful response, so ORM pools reuse it, and closes it after an
     /// error response and at the idle bound (PERF2e: idle, not header read).

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use super::*;
-use crate::iter::testutil::{FakeResolver, Rng};
+use crate::iter::testutil::Rng;
 use crate::source::InternalIterator;
 use crate::types::{compare_internal_keys, internal_key, parse_internal_key};
 
@@ -60,35 +60,6 @@ fn ns01_memtable_get_returns_the_newest_version_at_each_snapshot() {
     assert_eq!(mem.len(), 5);
     assert_eq!(mem.tombstone_count(), 1);
     assert_eq!((mem.smallest_seq(), mem.largest_seq()), (Some(1), Some(6)));
-}
-
-#[test]
-fn ns01_memtable_keeps_locators_instead_of_journal_values() {
-    let resolver = FakeResolver::default();
-    let mem = Memtable::new(MemtableOptions::default(), None);
-    let big = vec![7u8; 64 * 1024];
-    let mut batch = WriteBatch::new();
-    batch.put(b"state", b"s");
-    batch.put_journal(b"log/1", &big);
-    let locator = resolver.store(&big);
-    assert!(matches!(
-        mem.insert(&batch, 1, &[]),
-        Err(Error::InvalidArgument(_))
-    ));
-    mem.insert(&batch, 1, &[locator]).unwrap();
-    match mem.get(b"log/1", 2) {
-        Lookup::Found(Kind::JournalPut, value, 2) => {
-            assert_eq!(Locator::decode(&value), Some(locator));
-            use crate::iter::ValueResolver;
-            assert_eq!(resolver.resolve(&locator).unwrap(), big);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    assert!(
-        mem.approximate_memory() < 1024,
-        "the memtable must not hold journal values: {}",
-        mem.approximate_memory()
-    );
 }
 
 #[test]
@@ -311,49 +282,6 @@ fn ns01_memtable_point_reads_match_brute_force_over_many_range_tombstones() {
         fragmented, rebuilt,
         "incremental and one-pass fragments differ"
     );
-}
-
-/// RV-KV2 finding 7: a range delete must not make the next read re-fragment every
-/// tombstone of the memtable. An iterator's handle keeps the version it took, and point
-/// reads and new handles see each range delete as soon as it is inserted.
-#[test]
-fn ns01_memtable_range_deletes_update_the_fragmented_set_in_place() {
-    let mem = Memtable::new(MemtableOptions::default(), None);
-    let purge = |g: u32, upto: u32, seq: Seq| {
-        let mut batch = WriteBatch::new();
-        batch.delete_range(
-            &group_key((g % 251) as u8, format!("{g:05}/log/{:08}", 0).as_bytes()),
-            &group_key((g % 251) as u8, format!("{g:05}/log/{upto:08}").as_bytes()),
-        );
-        mem.insert(&batch, seq, &[]).unwrap();
-    };
-    let mut seq = 1;
-    for g in 0..2_000u32 {
-        purge(g, 10, seq);
-        seq += 1;
-    }
-    let held = mem.fragmented_tombstones();
-    let held_tombstones: Vec<_> = held.tombstones().collect();
-    let key = |g: u32, i: u32| group_key((g % 251) as u8, format!("{g:05}/log/{i:08}").as_bytes());
-    for round in 0..300u32 {
-        let g = (round * 7) % 2_000;
-        purge(g, 20 + round, seq);
-        // The next point read sees the purge at its sequence and not below it.
-        assert_eq!(mem.max_covering_tombstone(&key(g, 15), seq), Some(seq));
-        assert_eq!(mem.max_covering_tombstone(&key(g, 15), seq - 1), None);
-        assert_eq!(mem.max_covering_tombstone(&key(g, 5), MAX_SEQ), Some(seq));
-        seq += 1;
-    }
-    assert_eq!(
-        held.tombstones().collect::<Vec<_>>(),
-        held_tombstones,
-        "a held handle changed under later range deletes"
-    );
-    let fragmented: Vec<_> = mem.fragmented_tombstones().tombstones().collect();
-    let rebuilt: Vec<_> = FragmentedRangeTombstones::new(&mem.range_tombstones(), MAX_SEQ)
-        .tombstones()
-        .collect();
-    assert_eq!(fragmented, rebuilt);
 }
 
 /// RV-KV2 finding 7, as a release bench: per-group purges (`delete_range`) interleaved

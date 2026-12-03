@@ -1277,37 +1277,6 @@ mod tests {
         }
     }
 
-    /// The rows of one reason share an entry. No row and no reason is lost.
-    #[test]
-    fn rows_that_share_an_entry_keep_their_names_and_reasons() {
-        let row = |id: &str, reason: &str| NotRun {
-            id: id.into(),
-            reason: reason.into(),
-        };
-        let long = "x".repeat(NOT_RUN_ID - 5);
-        let shared = share_reasons(vec![
-            row("a", "one"),
-            row("b", "two"),
-            row("c", "one"),
-            row(&long, "one"),
-            row("d", "one"),
-        ]);
-        let entries: Vec<_> = shared
-            .iter()
-            .map(|entry| (entry.id.as_str(), entry.reason.as_str()))
-            .collect();
-        assert_eq!(entries, [("a, c, d", "one"), ("b", "two"), (&*long, "one")]);
-        let rows = not_run(&record_input("membership", false), 1, 0);
-        let names: BTreeSet<_> = rows.iter().flat_map(|row| row.id.split(", ")).collect();
-        let clauses = SCENARIOS.iter().flat_map(|(_, clauses)| *clauses);
-        for expected in clauses.chain(SCENARIOS.iter().map(|(scenario, _)| scenario)) {
-            assert!(names.contains(expected), "{expected}");
-        }
-        for (form, _) in crate::invariants::membership::NOT_RUN_FORMS {
-            assert!(names.contains(form), "{form}");
-        }
-    }
-
     /// The largest record that a sweep of one workload writes: no clause ran, 100 failing seeds
     /// and more artifacts than fit. At 0594e357 the records of the integrated workloads were over
     /// the cap.

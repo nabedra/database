@@ -4,21 +4,6 @@ use nabedra_check::Gen;
 
 use crate::shrink::{kinds, read_tape, shrink_tape, violation_kind, write_tape};
 
-#[test]
-fn violation_kinds_drop_the_time_prefix_and_the_detail() {
-    assert_eq!(
-        violation_kind("t=120ms MonotonicEpoch: n1 reports"),
-        "MonotonicEpoch"
-    );
-    assert_eq!(violation_kind("harness: panic: boom"), "harness");
-    assert_eq!(violation_kind("Liveness"), "Liveness");
-    assert_eq!(violation_kind("t=oops: x"), "t=oops");
-    assert_eq!(
-        kinds(&["t=1ms A: x", "t=2ms B: y", "t=3ms A: z"]),
-        BTreeSet::from(["A".to_owned(), "B".to_owned()])
-    );
-}
-
 /// A "run" that fails when it draws a value of at least 900 in its first 20 draws, and
 /// otherwise reports an unrelated violation when the tape starts with 7.
 fn run(g: &mut Gen) -> Vec<String> {

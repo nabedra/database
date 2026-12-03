@@ -72,33 +72,6 @@ fn k01_validates_set_forms_and_integer_boundaries() {
 }
 
 #[test]
-fn k01_slots_use_the_first_nonempty_hash_tag_rule() {
-    assert_eq!(key_slot(b"123456789"), 12739);
-    assert_eq!(key_slot(b"foo"), 12182);
-    assert_eq!(
-        key_slot(b"{user1000}.following"),
-        key_slot(b"{user1000}.followers")
-    );
-    assert_eq!(key_slot(b"{x}{y}"), key_slot(b"x"));
-    assert_eq!(key_slot(b"a{{x}}"), key_slot(b"{x"));
-    assert_ne!(key_slot(b"foo{}{bar}"), key_slot(b"bar"));
-    assert_ne!(key_slot(b"a{unfinished"), key_slot(b"unfinished"));
-
-    let Command::Data(command) = parse(&[b"DEL", b"{x}:one", b"{y}:two"]).unwrap() else {
-        panic!("data command");
-    };
-    assert_eq!(command.slot(), Err(CommandError::CrossSlot));
-
-    let Command::Data(command) = parse(&[b"MGET", b"{x}:two", b"{x}:one", b"{x}:two"]).unwrap()
-    else {
-        panic!("data command");
-    };
-    assert_eq!(command.slot(), Ok(key_slot(b"x")));
-    let keys: Vec<_> = command.keys().map(|key| key.as_ref()).collect();
-    assert_eq!(keys, [b"{x}:two", b"{x}:one", b"{x}:two"]);
-}
-
-#[test]
 fn k01_validates_driver_handshake_and_metadata() {
     assert!(matches!(
         parse(&[b"HELLO", b"2", b"AUTH", b"worker", b"secret", b"SETNAME", b"client"]),

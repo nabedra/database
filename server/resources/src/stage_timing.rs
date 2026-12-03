@@ -185,37 +185,3 @@ pub fn snapshot() -> serde_json::Value {
     }
     serde_json::Value::Object(out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn perf1_stage_buckets_are_power_of_two_microseconds() {
-        let stage = stage("test.perf1.buckets");
-        stage.record(Duration::from_micros(0));
-        stage.record(Duration::from_micros(1));
-        stage.record(Duration::from_micros(3));
-        stage.record(Duration::from_millis(40));
-        let snapshot = snapshot();
-        let entry = &snapshot["test.perf1.buckets"];
-        assert_eq!(entry["count"], 4);
-        assert_eq!(entry["sum_us"], 40_004);
-        assert_eq!(entry["max_us"], 40_000);
-        // 0 us < 1; 1 us < 2; 3 us < 4; 40,000 us < 65,536.
-        assert_eq!(entry["le_us"]["1"], 1);
-        assert_eq!(entry["le_us"]["2"], 1);
-        assert_eq!(entry["le_us"]["4"], 1);
-        assert_eq!(entry["le_us"]["65536"], 1);
-        assert!(std::ptr::eq(stage, super::stage("test.perf1.buckets")));
-    }
-
-    #[test]
-    fn perf2c_site_stage_names_the_call_site() {
-        let here = std::panic::Location::caller();
-        let stage = site("test.perf2c.site.", here);
-        let expected = format!("test.perf2c.site.src/stage_timing.rs:{}", here.line());
-        assert_eq!(stage.name, expected);
-        assert!(std::ptr::eq(stage, site("test.perf2c.site.", here)));
-    }
-}

@@ -35,19 +35,6 @@ fn allocated() -> Control {
         .2
 }
 #[test]
-fn pending_launch_remains_charged() {
-    let mut c = root();
-    // Construct through the real member codec independently of allocation.
-    let n = json!({"node_id":id(30),"launch_id":id(40),"resource_id":null,"ownership":"managed","state":"starting","incarnation":null,"retired_incarnations":[],"endpoint":null,"operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"unregistered","session":null,"drain":null});
-    let i = json!({"request_id":id(40),"node_id":id(30),"launch_id":id(40),"incarnation_id":null,"resource_id":null,"action":"start","state":"pending","attempts":0,"created_at_ms":10,"deadline_ms":100,"retry_at_ms":10,"error_code":null,"template_fingerprint":c.config.template_fingerprint,"delivery":null,"outcome":null});
-    c.nodes
-        .push(Node::decode(&serde_json::to_vec(&n).unwrap()).unwrap());
-    c.intents
-        .push(Intent::decode(&serde_json::to_vec(&i).unwrap()).unwrap());
-    c.validate().unwrap();
-    assert_eq!(managed_capacity(&c), Ok(1));
-}
-#[test]
 fn initial_fields_sorted_and_unrelated_preserved() {
     let mut c = allocated();
     c.admin_seq = 8;

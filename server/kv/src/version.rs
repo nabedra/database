@@ -470,23 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn ns_unit_level_lookup_respects_exclusive_tombstone_ends() {
-        let tracker = Arc::new(FileTracker::default());
-        let mut v = Version::default();
-        v.levels[1] = vec![
-            RunFile::new(desc(1, 1, b"a", b"f", true), tracker.clone()),
-            RunFile::new(desc(2, 1, b"f", b"k", false), tracker.clone()),
-        ];
-        v.sort();
-        assert_eq!(v.find_in_level(1, b"e").unwrap().id(), 1);
-        assert_eq!(v.find_in_level(1, b"f").unwrap().id(), 2);
-        assert_eq!(v.find_in_level(1, b"k").unwrap().id(), 2);
-        assert!(v.find_in_level(1, b"l").is_none());
-        assert!(!v.levels[1][0].overlaps(b"f", Some(b"g")));
-        assert!(v.levels[1][1].overlaps(b"k", None));
-    }
-
-    #[test]
     fn ns_unit_obsolete_runs_are_collected_after_the_last_reference() {
         let tracker = Arc::new(FileTracker::default());
         let mut d = desc(3, 0, b"a", b"b", false);

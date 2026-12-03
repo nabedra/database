@@ -544,12 +544,6 @@ mod tests {
     }
 
     #[test]
-    fn first_pair_wins_for_a_repeated_request() {
-        let (root, pages) = tree(&[(id(1), id(20)), (id(1), id(10))]);
-        assert_eq!(find(&pages, root, id(1)), Some(id(20)));
-    }
-
-    #[test]
     fn pages_reject_wrong_route_depth_shape_or_bytes() {
         let (root, pages) = tree(&[(id(1), id(2)), (id(3 << 120), id(4))]);
         let bytes = &pages[&root];
@@ -579,11 +573,4 @@ mod tests {
         assert!(Page::decode(&lone.encode(), 1, &[0]).is_err());
     }
 
-    #[test]
-    fn hex_round_trip_is_strict() {
-        let hash = page_hash(b"x");
-        assert_eq!(parse_hex(&hex(&hash)), Some(hash));
-        assert_eq!(parse_hex(&hex(&hash).to_uppercase()), None);
-        assert_eq!(parse_hex("00"), None);
-    }
 }

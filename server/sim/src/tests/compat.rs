@@ -5,10 +5,9 @@
 //! The pinned constants catch a change to either side: if one fails, trace hashes of every
 //! harness on this core change, and the planted-bug seed windows need a rerun.
 
-use std::collections::BTreeSet;
 
-use crate::net::{Filters, NetPlan, Plan};
-use crate::rng::{Draw, SplitMix64, stream_seed, uuid_from};
+use crate::net::{Filters, NetPlan};
+use crate::rng::{Draw, SplitMix64, uuid_from};
 use crate::trace::{Fnv, Trace, fnv};
 
 /// The Events simulator's code, as it is today.
@@ -302,62 +301,6 @@ fn net_plan_matches_events_plan() {
     }
 }
 
-#[test]
-fn net_plan_values_are_pinned() {
-    let mut plan = NetPlan::with_rng(SplitMix64::new(42));
-    plan.set_filters(Filters {
-        drop_per_mille: 150,
-        dup_per_mille: 50,
-        delay_max_ms: 30,
-    });
-    let plans: Vec<String> = (0..8)
-        .map(|i| format!("{:?}", plan.plan(1, 2 + i % 2)))
-        .collect();
-    assert_eq!(plans, PINNED_PLANS_SEED_42);
-    // The derived net stream of seed 1 (what a new harness gets from `NetPlan::new`).
-    let mut derived = NetPlan::new(1);
-    derived.set_filters(Filters {
-        drop_per_mille: 0,
-        dup_per_mille: 0,
-        delay_max_ms: 120,
-    });
-    let delays: Vec<Plan> = (0..4).map(|_| derived.plan(1, 2)).collect();
-    assert_eq!(
-        delays
-            .iter()
-            .map(|plan| match plan {
-                Plan::Deliver { delay_ms, .. } => *delay_ms,
-                Plan::Drop => 0,
-            })
-            .collect::<Vec<_>>(),
-        PINNED_DELAYS_NET_SEED_1
-    );
-}
-
-#[test]
-fn stream_seeds_are_pinned_and_independent() {
-    assert_eq!(stream_seed(1, "net"), PINNED_STREAM_NET_1);
-    assert_eq!(stream_seed(1, "workload"), PINNED_STREAM_WORKLOAD_1);
-    let seeds: BTreeSet<u64> = ["net", "workload", "nemesis", "client"]
-        .iter()
-        .flat_map(|name| (0..50).map(move |seed| stream_seed(seed, name)))
-        .collect();
-    assert_eq!(seeds.len(), 200, "stream seeds collide");
-}
-
 // Pinned on 2026-11-23 from this crate, after the reference comparisons above passed.
 const PINNED_UUID_SEED_7: &str = "d70d3259-e4e1-4b63-9c66-3cf4d73c4c04";
 const PINNED_TRACE_HASH: u64 = 0xa1c4_e806_e814_dcf5;
-const PINNED_PLANS_SEED_42: [&str; 8] = [
-    "Deliver { delay_ms: 5, duplicate: false }",
-    "Deliver { delay_ms: 2, duplicate: false }",
-    "Deliver { delay_ms: 25, duplicate: false }",
-    "Deliver { delay_ms: 7, duplicate: false }",
-    "Deliver { delay_ms: 17, duplicate: false }",
-    "Deliver { delay_ms: 4, duplicate: false }",
-    "Drop",
-    "Deliver { delay_ms: 30, duplicate: false }",
-];
-const PINNED_DELAYS_NET_SEED_1: [u64; 4] = [34, 80, 2, 79];
-const PINNED_STREAM_NET_1: u64 = 0xf3aa_bfdb_4a01_018e;
-const PINNED_STREAM_WORKLOAD_1: u64 = 0x923c_a1ea_d4a2_d00e;

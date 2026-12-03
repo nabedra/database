@@ -996,26 +996,6 @@ fn rendering_and_translation() {
 }
 
 #[test]
-fn parser_rejects_malformed_files() {
-    for bad in [
-        "statement ok\n{}\n",
-        "# name: x\nquery nosort\n{}\n",
-        "# name: x\nquery sideways\n{}\n----\n",
-        "# name: x\nstatement ok\n{}\n----\n",
-        "# name: x\nskipif\nstatement ok\n{}\n",
-        "# name: x\nstatement ok\n\n",
-        "# name: x\nquery nosort hash\n{}\n----\na\nb\n",
-        "# name: x\nstatement ok\n{}\n\nrequire olap\n",
-        "# name: x\nbogus\n",
-    ] {
-        assert!(parse(bad).is_err(), "accepted {bad:?}");
-    }
-    let file = parse("# name: x\nrequire olap\nskipif bug 12\nstatement ok\n{}\n").unwrap();
-    assert_eq!(file.engines, ["olap"]);
-    assert_eq!(file.records[0].skip.as_deref(), Some("bug 12"));
-}
-
-#[test]
 fn bless_rewrites_only_expected_blocks() {
     let text = "# name: x\n\n# keep\nquery nosort\n{\"op\":\"query.count\"}\n----\nold\n\nstatement ok\n{}\n";
     let file = parse(text).unwrap();

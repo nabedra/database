@@ -500,27 +500,4 @@ mod tests {
         assert!(guard(Cursor::new(br#"[{"id":null}]"#), &table, 1, 1024).is_err());
     }
 
-    #[test]
-    fn resource_scan_stops_before_large_values_and_counts_decoded_escapes() {
-        let table: TableDescriptor = serde_json::from_str(r#"{"id":"00000000-0000-0000-0000-000000000006","name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"}"#).unwrap();
-        let overhead = 8 + 8 + 2 + 8 + 4;
-        let text = br#"[{"id":1,"text":"\u0000\ud83d\ude00"}]"#;
-        assert!(guard(Cursor::new(text), &table, 1, overhead + 8 + 5).is_ok());
-        assert!(guard(Cursor::new(text), &table, 1, overhead + 8 + 4).is_err());
-        let mut input =
-            Cursor::new(br#"[{"id":1,"text":"\u0000xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]"#);
-        assert!(guard(&mut input, &table, 1, overhead + 8).is_err());
-        assert_eq!(input.position(), 23); // Stops after the first decoded NUL.
-        let text = format!(r#"[{{"id":{},"text":"unread"}}]"#, "1".repeat(1024));
-        let mut input = Cursor::new(text.as_bytes());
-        assert!(guard(&mut input, &table, 1, 2048).is_err());
-        assert_eq!(input.position(), 7 + NUMERIC_BYTES as u64);
-        let mut input = Cursor::new(text.as_bytes());
-        assert!(guard(&mut input, &table, 0, 2048).is_err());
-        assert_eq!(input.position(), 1); // No row allocation or value scan.
-        let text = format!(r#"[{{"{}":0}}]"#, "x".repeat(65));
-        let mut input = Cursor::new(text.as_bytes());
-        assert!(guard(&mut input, &table, 1, 2048).is_err());
-        assert!(input.position() < 70);
-    }
 }

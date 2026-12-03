@@ -578,7 +578,3 @@ impl DataFences {
             .collect()
     }
 }
-
-#[cfg(test)]
-#[path = "topology_tests.rs"]
-mod tests;

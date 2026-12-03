@@ -708,8 +708,7 @@ async fn pending_allocation_refuses_wrong_expected_root_unknown_and_conflict() {
         assert!(pending.confirm(outcome).is_err());
     }
 }
-#[test]
-fn plans_and_retained_owner_are_not_clone_or_serde() {
+const _: fn() = || {
     trait NotClone<A> {
         fn marker() {}
     }
@@ -727,7 +726,7 @@ fn plans_and_retained_owner_are_not_clone_or_serde() {
     impl<T: serde::de::DeserializeOwned> NotDeserialize<u8> for T {}
     macro_rules! opaque {($($t:ty),*)=>{$(let _=<$t as NotClone<_>>::marker;let _=<$t as NotSerialize<_>>::marker;let _=<$t as NotDeserialize<_>>::marker;)*}}
     opaque!(StopPlan, ExistingStop);
-}
+};
 
 #[tokio::test]
 async fn lost_allocation_reply_exact_read_can_confirm_but_gated_takeover_cannot() {

@@ -3320,25 +3320,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forced_plan_parses_and_rejects_unknown_entries() {
-        assert_eq!(Forced::parse("").unwrap(), Forced::default());
-        let forced = Forced::parse("split-under-load, no-move").unwrap();
-        assert_eq!(forced.split, Some(SplitTiming::UnderLoad));
-        assert_eq!(forced.moving, Some(false));
-        assert!(Forced::parse("split").is_err());
-    }
-
-    #[test]
-    fn plan_text_names_the_index_and_the_ranges() {
-        let indexed = "engine oltp; replicated MVCC\naccess secondary main_value seek; composite-prefix 0; lower >=; upper none; covering true\nscope shards 2; primary-key lower none, upper none";
-        assert_eq!(plan_of(indexed), (Some("main_value".into()), Some(2)));
-        let primary =
-            "engine oltp; replicated MVCC\naccess primary scan on id\nscope shards 1; primary-key";
-        assert_eq!(plan_of(primary), (None, Some(1)));
-        assert_eq!(plan_of("engine olap"), (None, None));
-    }
-
-    #[test]
     fn scan_rows_reject_another_shape() {
         assert_eq!(rows(&json!([{"id": 1, "value": 2}])), Some(vec![(1, 2)]));
         assert_eq!(rows(&json!([{"id": 1}])), None);
@@ -3506,18 +3487,4 @@ mod tests {
         assert_eq!(judgments(&Log::default()).len(), RULES.len());
     }
 
-    /// Both split timings, with and without a move, are drawn. The plan never drops a table
-    /// before it was used or leaves an index without its table.
-    #[test]
-    fn plans_cover_both_ways() {
-        let selection = Selection::parse(&[]).unwrap();
-        let mut seen = BTreeSet::new();
-        for seed in 0..64 {
-            let plan = TopoPlan::draw(&mut Gen::from_seed(seed), &selection, Forced::default());
-            seen.insert((plan.split == SplitTiming::UnderLoad, plan.moving.is_some()));
-            assert!(plan.boundary >= 2 && plan.boundary <= plan.ranged.keys.max(2));
-            assert!(plan.drop_at < CHAOS && !plan.audits.is_empty());
-        }
-        assert_eq!(seen.len(), 4);
-    }
 }

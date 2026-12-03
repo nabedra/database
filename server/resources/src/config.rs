@@ -173,22 +173,3 @@ impl WorkerResources {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_receipt_budget_fits_fixed_worker() {
-        let execution = ExecutionConfig::default();
-        let resources = WorkerResources {
-            max_threads: 4,
-            memory_limit_bytes: 3 << 30,
-            task_memory_limit_bytes: 1 << 30,
-            control_memory_reserve_bytes: 256 << 20,
-        };
-
-        assert_eq!(execution.max_retained_result_bytes_per_worker, 512 << 20);
-        assert_eq!(resources.validate_execution(&execution), Ok(()));
-    }
-}

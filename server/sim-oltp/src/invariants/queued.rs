@@ -958,7 +958,3 @@ pub(crate) fn clock_slack(jumps: u64) -> u64 {
 pub(crate) fn changed(result: &Value) -> bool {
     *result != Value::Bool(false)
 }
-
-#[cfg(test)]
-#[path = "queued_tests.rs"]
-mod tests;

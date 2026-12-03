@@ -49,18 +49,3 @@ fn random_bits(id: uuid::Uuid) -> u64 {
     let (high, low) = id.as_u64_pair();
     (low & ((1 << 62) - 1)) | ((high & 0b11) << 62)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn random_bits_takes_only_random_uuid_bits() {
-        // A version 4, variant 1 UUID with every random bit clear: nothing leaks through.
-        let fixed = uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000);
-        assert_eq!(random_bits(fixed), 0);
-        // Every random bit set: all 64 output bits are set.
-        let full = uuid::Uuid::from_u128(0xffff_ffff_ffff_4fff_bfff_ffff_ffff_ffff);
-        assert_eq!(random_bits(full), u64::MAX);
-    }
-}

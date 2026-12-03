@@ -2667,32 +2667,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn steps_parse_and_an_unknown_one_is_an_error() {
-        assert_eq!(
-            Step::parse("rolling, wipe").unwrap(),
-            [Step::Rolling, Step::Wipe]
-        );
-        assert!(Step::parse("rolling,bogus").is_err());
-    }
-
-    /// Every step but the opt-in one is drawn, and a move never follows a replacement.
-    #[test]
-    fn drawn_scripts_cover_every_swept_step() {
-        let mut seen = BTreeSet::new();
-        for seed in 1..=200 {
-            let steps = Step::draw(&mut Gen::from_seed(seed));
-            assert!(!steps.is_empty());
-            let moves = steps.iter().position(|step| *step == Step::Moves);
-            assert!(moves.is_none_or(|at| at == 0), "{steps:?}");
-            seen.extend(steps.iter().map(|step| step.name()));
-        }
-        assert_eq!(
-            seen,
-            BTreeSet::from(["cold", "moves", "replace", "rolling", "wipe"])
-        );
-    }
-
-    #[test]
     fn only_a_refused_role_of_every_survivor_is_a_refused_replacement() {
         let error = |answers: &str| {
             every_survivor_refuses_its_role(

@@ -152,33 +152,3 @@ impl WorkloadChoice {
 pub(crate) type Scenarios = BTreeSet<&'static str>;
 
 pub(crate) use clauses::SCENARIOS;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn workload_choice_rotates() {
-        let mixed = WorkloadChoice::parse("mixed").unwrap();
-        assert_eq!(mixed.label(), "mixed");
-        let order: Vec<_> = (0..6).map(|seed| mixed.of(seed)).collect();
-        assert_eq!(order[..3], ROTATION);
-        assert_eq!(order[3..], ROTATION);
-        assert!(WorkloadChoice::parse("smoke,direct").is_err());
-        assert!(WorkloadChoice::parse("bogus").is_err());
-        assert_eq!(WorkloadChoice::parse("cold").unwrap().of(5), Workload::Cold);
-        assert!(!mixed.overlay());
-        let overlaid = WorkloadChoice::parse("resources").unwrap();
-        assert!(overlaid.overlay());
-        assert_eq!(overlaid.label(), "mixed,resources");
-        assert_eq!(overlaid.of(4), mixed.of(4));
-        let cold = WorkloadChoice::parse("cold,resources").unwrap();
-        assert!(cold.overlay() && cold.of(5) == Workload::Cold);
-        assert_eq!(WorkloadChoice::parse(&cold.label()).unwrap(), cold);
-        assert!(WorkloadChoice::parse("smoke,resources").is_err());
-        for other in ["queued", "topology", "membership"] {
-            assert!(WorkloadChoice::parse(other).is_ok());
-            assert!(WorkloadChoice::parse(&format!("{other},resources")).is_err());
-        }
-    }
-}

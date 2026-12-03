@@ -59,6 +59,25 @@ fn round_trip_and_canonical_fingerprint_preserve_complete_outgoing_template() {
 }
 
 #[test]
+fn fixed_worker_template_admits_default_retained_results_budget() {
+    let mut fixed = fixture();
+    fixed["resources"] = json!({
+        "max_threads": 4,
+        "memory_limit_bytes": 3u64 << 30,
+        "task_memory_limit_bytes": 1u64 << 30,
+        "control_memory_reserve_bytes": 256 << 20,
+    });
+
+    let admitted = decode(&fixed).unwrap();
+    assert_eq!(
+        admitted.execution.max_retained_result_bytes_per_worker,
+        512 << 20
+    );
+    let encoded = admitted.encode().unwrap();
+    assert_eq!(Template::decode(&encoded).unwrap(), admitted);
+}
+
+#[test]
 fn strict_objects_required_nulls_duplicates_and_integer_tokens() {
     for input in [b"[]".as_slice(), b"null", b"{}"] {
         assert!(Template::decode(input).is_err());

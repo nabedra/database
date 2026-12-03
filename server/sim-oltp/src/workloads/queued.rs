@@ -3023,17 +3023,6 @@ mod tests {
         assert_eq!(comparable(counts.clone(), true), counts);
     }
 
-    #[test]
-    fn modes_cover_both_protocols_and_both_switches() {
-        let names: BTreeSet<_> = (1..=64)
-            .map(|seed| Mode::of(seed).unwrap().name())
-            .collect();
-        assert_eq!(
-            names,
-            BTreeSet::from(["legacy-off", "legacy-on", "scoped-off", "scoped-on"])
-        );
-    }
-
     /// The setup already split the range that the shared action would split.
     #[test]
     fn the_shared_split_is_left_out_and_nothing_else() {

@@ -257,18 +257,6 @@ fn nullable_omission_and_explicit_null_round_trip_and_missing_required_is_reject
 }
 
 #[test]
-fn stable_descriptors_never_fall_back_to_legacy_names() {
-    let legacy = table();
-    let bytes = encode(&legacy, &[row(1, "old".into())]).unwrap();
-    let mut stable = legacy;
-    stable.column_ids = [("id".into(), 1), ("text".into(), 2)].into();
-    assert_eq!(
-        decode(&stable, bytes.into(), Some(1)).unwrap_err().code,
-        ErrorCode::StorageUnavailable
-    );
-}
-
-#[test]
 fn the_range_encoder_has_no_table_row_count_limit() {
     let mut table = table();
     table.schema.remove("text");

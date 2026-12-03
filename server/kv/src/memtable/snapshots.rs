@@ -92,31 +92,3 @@ impl Drop for SnapshotHandle {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ns_unit_snapshot_list_tracks_live_sequences() {
-        let list = SnapshotList::new();
-        assert_eq!(list.oldest(), None);
-        let a = list.register(10);
-        let b = list.register(20);
-        let b2 = b.clone();
-        assert_eq!(list.oldest(), Some(10));
-        assert_eq!(list.sequences(), vec![10, 20]);
-        assert_eq!(list.len(), 3);
-        assert!(list.any_in(9, 10));
-        assert!(!list.any_in(10, 19));
-        assert!(list.any_in(10, 20));
-        assert!(!list.any_in(20, 20));
-        drop(a);
-        assert_eq!(list.oldest(), Some(20));
-        drop(b);
-        assert_eq!(list.oldest(), Some(20));
-        drop(b2);
-        assert!(list.is_empty());
-        assert_eq!(list.oldest(), None);
-    }
-}

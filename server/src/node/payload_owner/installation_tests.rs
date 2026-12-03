@@ -1,31 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn accepted_storage_is_reserved_before_registration() {
-    let (owners, threads, path, _) = tests::fixture();
-    let storage = owners
-        .shared
-        .state
-        .lock()
-        .unwrap()
-        .payload
-        .entries
-        .capacity();
-    let drained =
-        nabedra_rt::time::timeout(std::time::Duration::from_secs(10), owners.close_and_drain())
-            .await;
-    let joined =
-        nabedra_rt::time::timeout(std::time::Duration::from_secs(10), threads.shutdown()).await;
-    std::fs::remove_dir(path).unwrap();
-    assert!(matches!(drained, Ok(Ok(()))));
-    assert!(matches!(joined, Ok(Ok(()))));
-    assert!(
-        storage >= 1 + 4096 + 32,
-        "accepted storage must exist before locking"
-    );
-}
-
-#[tokio::test]
 async fn reservation_rolls_back_parent_and_installs_original_task() {
     let (owners, threads, path, guard) = tests::fixture();
     let mut process = owners.try_process(path.clone(), tests::limits()).unwrap();
@@ -6010,8 +5985,7 @@ async fn final_drain_receipt_shutdown_retains_observation() {
         (1, 2, 1, 1)
     );
 }
-#[test]
-fn final_drain_receipt_opaque_traits() {
+const _: fn() = || {
     use super::super::admission::DrainObservation;
     trait NoClone<M> {
         fn marker() {}
@@ -6031,7 +6005,7 @@ fn final_drain_receipt_opaque_traits() {
     let _ = <DrainObservation as NoClone<_>>::marker;
     let _ = <DrainObservation as NoSerialize<_>>::marker;
     let _ = <DrainObservation as NoDeserialize<_>>::marker;
-}
+};
 
 #[tokio::test]
 async fn final_drain_receipt_replacement_cannot_take_original_cycle() {

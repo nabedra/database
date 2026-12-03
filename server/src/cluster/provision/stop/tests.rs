@@ -700,8 +700,7 @@ async fn wrong_successor_and_same_uuid_different_complete_contents_release_nothi
     }
 }
 
-#[test]
-fn claim_owners_are_not_clone_or_serde() {
+const _: fn() = || {
     trait NotClone<A> {
         fn marker() {}
     }
@@ -719,7 +718,7 @@ fn claim_owners_are_not_clone_or_serde() {
     impl<T: serde::de::DeserializeOwned> NotDeserialize<u8> for T {}
     macro_rules! opaque {($($t:ty),*)=>{$(let _=<$t as NotClone<_>>::marker;let _=<$t as NotSerialize<_>>::marker;let _=<$t as NotDeserialize<_>>::marker;)*}}
     opaque!(StopClaim, PendingStop, ConfirmedStop);
-}
+};
 
 #[tokio::test]
 async fn lost_claim_reply_exact_read_jointly_confirms_but_gated_takeover_releases_nothing() {

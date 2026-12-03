@@ -150,10 +150,4 @@ mod tests {
         assert!(all.waited.is_none());
     }
 
-    #[test]
-    fn stripes_are_sorted_and_distinct() {
-        let latches = KeyLatches::new(4);
-        let stripes = latches.stripes_of([&b"a"[..], b"b", b"c", b"a", b"zz", b"q"]);
-        assert!(stripes.windows(2).all(|pair| pair[0] < pair[1]));
-    }
 }

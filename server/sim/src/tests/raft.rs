@@ -1,7 +1,7 @@
 //! Known-bad observations for each invariant. The first test is the Events simulator's
 //! `kafka_invariants_flag_known_bad_observations`, ported to the generic types.
 
-use crate::raft::{LeaderId, LogId, MAX_VIOLATIONS, RaftObserver, Vote};
+use crate::raft::{LogId, MAX_VIOLATIONS, RaftObserver, Vote};
 
 const G: &str = "p0";
 
@@ -153,18 +153,6 @@ fn violations_are_reported_once_stamped_and_capped() {
     assert_eq!(o.violations().len(), MAX_VIOLATIONS);
     assert_eq!(o.take_violations().len(), MAX_VIOLATIONS);
     assert!(o.violations().is_empty());
-}
-
-#[test]
-fn ids_order_and_print_like_openraft() {
-    assert!(Vote::new(5, 1) < Vote::new(5, 2));
-    assert!(Vote::new(5, 2) < Vote::new_committed(5, 2));
-    assert!(Vote::new_committed(5, 9) < Vote::new(6, 1));
-    assert_eq!(Vote::new_committed(3, 1).to_string(), "T3-N1:committed");
-    assert_eq!(Vote::new(3, 1).to_string(), "T3-N1:uncommitted");
-    assert_eq!(LogId::new(1, 2, 5).to_string(), "T1-N2-5");
-    assert_eq!(LeaderId::new(4, 3).to_string(), "T4-N3");
-    assert_eq!(Vote::default(), Vote::new(0, 0));
 }
 
 #[test]

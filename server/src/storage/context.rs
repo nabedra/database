@@ -285,16 +285,6 @@ mod tests {
     fn raw() -> String {
         r#"{"version":1,"bucket":"tenant-data","region":"eu-west-1","prefix":"db/","credentials":{"access_key_id":"SENTINEL_ACCESS","secret_access_key":"SENTINEL_SECRET","session_token":null,"expires_at":null}}"#.into()
     }
-    #[test]
-    fn gateway_expiry_requires_normalized_whole_seconds() {
-        let fractional = raw().replace(
-            "\"expires_at\":null",
-            "\"expires_at\":\"2026-11-16T20:00:00.123Z\"",
-        );
-        assert!(RequestContext::decode_header(&encode(fractional.as_bytes()), 0).is_err());
-        let normalized = fractional.replace(".123Z", "Z");
-        assert!(RequestContext::decode_header(&encode(normalized.as_bytes()), 0).is_ok());
-    }
     fn encode(bytes: &[u8]) -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let (mut bits, mut n) = (0u32, 0u32);

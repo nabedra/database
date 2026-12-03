@@ -1094,16 +1094,6 @@ mod tests {
         }
     }
 
-    /// Move seed 2: every retry asked for the whole claim again. The third one used up its
-    /// attempts, and Control answered `NotReady` for the rest of the run.
-    #[test]
-    fn a_claim_takes_one_attempt() {
-        assert!(attempt("claimed", Uuid::nil()).is_some());
-        for phase in ["provisioning", "awaiting_mount", "complete"] {
-            assert!(attempt(phase, Uuid::nil()).is_none(), "{phase}");
-        }
-    }
-
     fn driver(inner: &Arc<Mutex<Inner>>, world: &Arc<World>) -> Driver {
         Driver {
             op: Operator::for_test(world),

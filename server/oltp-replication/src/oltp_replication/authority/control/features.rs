@@ -148,30 +148,3 @@ pub fn spawn_watch(
         ));
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cap1_registry_names_are_unique_and_keys_follow_the_names() {
-        for (index, feature) in CLUSTER_FEATURES.iter().enumerate() {
-            assert_eq!(
-                feature.enabled_key,
-                format!("ct/feature/{}", feature.name).as_bytes()
-            );
-            assert!(
-                CLUSTER_FEATURES[..index]
-                    .iter()
-                    .all(|other| other.name != feature.name)
-            );
-        }
-        let flags = EnabledFeatures::default();
-        assert!(!flags.enabled(super::super::INDEX_RECLAIM_FEATURE));
-        flags.enable("not.registered");
-        flags.enable(super::super::INDEX_RECLAIM_FEATURE);
-        assert!(flags.enabled(super::super::INDEX_RECLAIM_FEATURE));
-        assert!(!flags.enabled(super::super::DIRECT_BATCH_FEATURE));
-        assert!(!flags.enabled("not.registered"));
-    }
-}

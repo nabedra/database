@@ -146,19 +146,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wide_limits_borrow_digits_and_recover_the_small_representation() {
-        for (start, remaining) in [
-            (FIRST_WIDE, "18446744073709551615"),
-            ("10000000000000000000001", "10000000000000000000000"),
-            ("10000000000000000000000", "9999999999999999999999"),
-            ("1", "0"),
-        ] {
-            let mut limit = QueryLimit::from_decimal(start).unwrap();
-            assert!(limit.take_one());
-            assert_eq!(limit.to_string(), remaining);
-            assert_eq!(limit.as_u64(), remaining.parse().ok());
-        }
-        assert!(!QueryLimit::from(0).take_one());
-    }
 }

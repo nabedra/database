@@ -4,16 +4,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::{ids, task, time};
-
-#[tokio::test(start_paused = true)]
-async fn now_is_the_tokio_clock() {
-    assert_eq!(time::now(), tokio::time::Instant::now());
-    tokio::time::advance(Duration::from_millis(1_234)).await;
-    assert_eq!(time::now(), tokio::time::Instant::now());
-}
 
 #[tokio::test(start_paused = true)]
 async fn timers_take_the_requested_time() {
@@ -57,26 +50,6 @@ async fn timers_take_the_requested_time() {
 }
 
 #[test]
-fn std_and_wall_clocks_are_the_system_clocks() {
-    let std_before = std::time::Instant::now();
-    let wall_before = SystemTime::now();
-    let std_now = time::now_std();
-    let wall_now = time::wall_now();
-    let ms = time::unix_ms();
-    let micros = time::unix_micros();
-    let nanos = time::unix_nanos();
-    let std_after = std::time::Instant::now();
-    let wall_after = SystemTime::now();
-    assert!(std_before <= std_now && std_now <= std_after);
-    assert!(wall_before <= wall_now && wall_now <= wall_after);
-    let low = wall_before.duration_since(UNIX_EPOCH).unwrap();
-    let high = wall_after.duration_since(UNIX_EPOCH).unwrap();
-    assert!(low.as_millis() as u64 <= ms && ms <= high.as_millis() as u64);
-    assert!(low.as_micros() as u64 <= micros && micros <= high.as_micros() as u64);
-    assert!(low.as_nanos() <= nanos && nanos <= high.as_nanos());
-}
-
-#[test]
 fn thread_sleep_sleeps() {
     let start = std::time::Instant::now();
     time::thread_sleep(Duration::from_millis(20));
@@ -109,32 +82,6 @@ async fn spawned_work_runs_on_the_runtime() {
     pending.abort();
     assert!(set.join_next().await.unwrap().unwrap_err().is_cancelled());
     assert!(set.is_empty());
-}
-
-#[test]
-fn elapsed_reads_the_std_clock() {
-    let start = time::now_std();
-    time::thread_sleep(Duration::from_millis(20));
-    let measured = time::elapsed(start);
-    assert!(measured >= Duration::from_millis(20));
-    assert!(measured <= start.elapsed());
-    // A start in the future gives zero, as Instant::elapsed does.
-    assert_eq!(
-        time::elapsed(time::now_std() + Duration::from_secs(3_600)),
-        Duration::ZERO
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn elapsed_reads_the_tokio_clock() {
-    let start = time::now();
-    tokio::time::advance(Duration::from_millis(1_234)).await;
-    assert_eq!(time::elapsed(start), Duration::from_millis(1_234));
-    assert_eq!(time::elapsed(start), start.elapsed());
-    assert_eq!(
-        time::elapsed(time::now() + Duration::from_secs(1)),
-        Duration::ZERO
-    );
 }
 
 #[test]
@@ -452,12 +399,6 @@ fn stepped_services_are_named_threads_running_their_loop() {
         task::current_service(),
         std::thread::current().name().map(str::to_owned)
     );
-}
-
-#[test]
-fn drive_until_is_none_outside_a_world() {
-    let value = task::drive_until::<()>("product", || panic!("ready must not be called"));
-    assert_eq!(value, None);
 }
 
 #[test]

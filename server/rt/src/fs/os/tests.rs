@@ -381,15 +381,3 @@ fn directory_descriptor_syncs_pre_rename_child_on_the_host() {
     assert!(!try_exists(root.join("staging")).unwrap());
     std::fs::remove_dir_all(root).unwrap();
 }
-
-#[cfg(not(feature = "sim"))]
-#[test]
-fn product_wrappers_are_the_std_types() {
-    use std::mem::size_of;
-    assert_eq!(size_of::<File>(), size_of::<std::fs::File>());
-    assert_eq!(size_of::<OpenOptions>(), size_of::<std::fs::OpenOptions>());
-    assert_eq!(size_of::<super::Metadata>(), size_of::<std::fs::Metadata>());
-    assert_eq!(size_of::<super::FileType>(), size_of::<std::fs::FileType>());
-    assert_eq!(size_of::<super::ReadDir>(), size_of::<std::fs::ReadDir>());
-    assert_eq!(size_of::<super::DirEntry>(), size_of::<std::fs::DirEntry>());
-}

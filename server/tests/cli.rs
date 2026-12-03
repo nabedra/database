@@ -8,17 +8,35 @@ use nabedra_database_server::{
 #[test]
 fn partition_size_spellings_allow_default_and_explicit_workers() {
     for flag in ["--partition-size", "--partition_size"] {
-        for worker_args in [vec![], vec!["--workers", "7"]] {
-            let mut args = vec!["nabedra-db", "serve", flag, "64MiB"];
-            let expected_workers = if worker_args.is_empty() { 4 } else { 7 };
-            args.extend(worker_args);
-            let parsed = Cli::try_parse_from(args);
-            assert!(parsed.is_ok(), "{flag}: {parsed:?}");
-            let Command::Serve(options) = parsed.unwrap().command else {
-                panic!("expected serve")
-            };
-            assert_eq!(options.partition_size.bytes(), 67_108_864);
-            assert_eq!(options.workers, expected_workers);
+        for (input, expected_bytes) in [
+            ("1 B", 1),
+            ("64MiB", 67_108_864),
+            ("67108864B", 67_108_864),
+            ("64kb", 64_000),
+            ("64 kb", 64_000),
+            ("64 Kb", 64_000),
+            ("64 KB", 64_000),
+            ("64kib", 65_536),
+            ("1 MiB", 1_048_576),
+            ("2 mB", 2_000_000),
+            (" \t61 mIb\n", 63_963_136),
+            ("64 MB", 64_000_000),
+            ("64000000b", 64_000_000),
+            ("65 MiB", 65 * 1024 * 1024),
+        ] {
+            for (worker_args, expected_workers) in [(&[][..], 4), (&["--workers", "7"][..], 7)] {
+                let mut args = vec!["nabedra-db", "serve", flag, input];
+                args.extend_from_slice(worker_args);
+                let Command::Serve(options) = Cli::try_parse_from(args).unwrap().command else {
+                    panic!("expected serve");
+                };
+                assert_eq!(
+                    options.partition_size.bytes(),
+                    expected_bytes,
+                    "{flag} {input}"
+                );
+                assert_eq!(options.workers, expected_workers);
+            }
         }
     }
 }
@@ -27,15 +45,30 @@ fn partition_size_spellings_allow_default_and_explicit_workers() {
 fn partition_size_cli_rejects_invalid_values_and_shows_alias() {
     for flag in ["--partition-size", "--partition_size"] {
         for value in [
+            "",
             "64",
             "0 B",
+            "-1 KB",
+            "+1 KB",
             "1.0 MB",
+            "0.5 MiB",
+            "1e3 B",
             "81 MiB",
             "83886081B",
+            "83886081 B",
+            "18446744073709551616 B",
+            "18446744073709551615 MiB",
             "1 GB",
+            "KB",
+            "1 K B",
+            "1_000 B",
             "1 B garbage",
+            "garbage 1 B",
+            "1 MB 2 B",
+            "1\0B",
         ] {
-            let error = Cli::try_parse_from(["nabedra-db", "serve", flag, value]).unwrap_err();
+            let error = Cli::try_parse_from(["nabedra-db", "serve", &format!("{flag}={value}")])
+                .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ValueValidation, "{flag} {value}");
             assert!(
                 error.to_string().contains("83886080 B (80 MiB)"),
@@ -160,7 +193,7 @@ fn command_shape_typed_inputs_and_clap_controls() {
         ("--aws-region", "value"),
     ] {
         assert!(
-            Cli::try_parse_from(["nabedra-db", "serve", flag, value]).is_err(),
+            Cli::try_parse_from(["nabedra-db", "serve", &format!("{flag}={value}")]).is_err(),
             "{flag} {value}"
         );
     }
