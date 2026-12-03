@@ -1,0 +1,12 @@
+id = "olap-stream-renewable"
+module = "olap-stream"
+kinds = ["T"]
+guarantees = ["OLAP-STR-G01", "OLAP-STR-G03", "OLAP-STR-G04", "OLAP-STR-G05"]
+scenarios = ["ST01", "ST04", "ST05"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap-stream/renewable",
+           "RenewableStream", "--module", "olap-stream", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"

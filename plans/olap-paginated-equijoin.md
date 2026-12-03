@@ -1,5 +1,7 @@
 # Paginated OLAP equijoins
 
+The [renewable OLAP stream design](olap-renewable-stream.md) supersedes this plan's client lifecycle terms. An ordinary join collects the full result within its output memory reservation. Explicit streaming uses the existing OLAP stream interface, with an administrative idle timeout and no absolute lifetime for active work. The snapshot, spill and continuation safety reasoning below remains in scope.
+
 This is the public join design for large tables. The [bounded prototype](olap-native-equijoin.md) supplies a candidate common-cut technique and an in-memory execution candidate. Its fixed combined input, match and total output ceilings do not apply to the public join. The pinned-index count is an independent change. The earlier T checks do not qualify the continuation, spill or failover protocol described here.
 
 ## SDK contract
