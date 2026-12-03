@@ -36,6 +36,14 @@ returned `storage_unavailable` for all attempted joins. The previous
 maintenance allowlist rejected the join-intent namespace, so the two
 versions must be deployed together for these receipts.
 
+The default projection smoke used SDK commit `5e108b0f` against supervised
+server revision `da625b12`. Python on the coordinator guest and TypeScript
+in WSL each collected the two tables by supplying only the join keys. Both
+returned `[null, 1, 7, "L"]` on the left and `[20, 2, 7, "R"]` on the
+right. With the explicit left projection `["label", "id"]`, both returned
+`["L", 1]` and the same complete right side. Python also checked that the
+result order agreed across freshly created and reopened handles.
+
 ## Million-row public SDK join
 
 The integrated preview at `da625b12` ran the release-size fixture through the
