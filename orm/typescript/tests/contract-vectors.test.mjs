@@ -20,6 +20,21 @@ async function runOlap(url, action, input) {
       const table = await db.tableById(input.table_id)
       return { name: table.name, table_id: table.id }
     }
+    if (action === "list") {
+      return (await db.tables()).map(table => ({ name: table.name, table_id: table.id }))
+    }
+    if (action === "create" || action === "insert_many" || action === "drop") {
+      const table = await db.createTable(input.monitor_table, { active: "bool", age: "int64", id: "utf8" }, "id")
+      if (action === "create") return { name: table.name, table_id: table.id }
+      if (action === "insert_many") {
+        return await table.insertMany([
+          { active: true, age: BigInt(input.insert_age), id: input.insert_id },
+          { active: false, age: BigInt(input.minimum_age), id: "second" },
+        ])
+      }
+      assert.equal(await table.drop(), undefined)
+      return null
+    }
     const table = await db.table(input.table)
     if (action === "count_unbounded") return bigintText(await table.query().count())
     if (action === "insert") {
