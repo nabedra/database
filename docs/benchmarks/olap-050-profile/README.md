@@ -176,3 +176,26 @@ returned the expected 25 groups on all 15 executions. Its median was
 read and the join by nation name in Python. Spark's native join median
 was 1,127 ms. The candidate's native join remains unmeasured on these
 tables. [SDK-assisted samples](candidate-sdk-assisted-join.json)
+
+## Concurrent supplier writes
+
+On the candidate server and SDK, each arm created a fresh table and wrote
+the initial 99,000 suppliers in the same twenty batches of up to 5,000.
+One, two or four independent SDK connections submitted disjoint batches.
+The timer included all writes through acknowledgement. Outside the timer
+the client checked the visible count, all 25 grouped counts and sums, and
+the final key of every batch. All 120 batches acknowledged all their rows,
+and all six tables passed these checks.
+
+| Concurrent clients | First arm | Reversed-order arm |
+| ---: | ---: | ---: |
+| 1 | 12.17 s | 14.19 s |
+| 2 | 11.12 s | 11.87 s |
+| 4 | 9.18 s | 10.71 s |
+
+Four clients took about 75% of the single-client time in both sweeps.
+Spark's paired 2.36 s initial load remains faster. This exploratory
+measurement used explicit independent writes to the same table. Each
+batch had its own commit. The whole load had no atomic commit. The
+laptop was shared with other development work. [Script](parallel_load.py)
+and [raw samples](parallel-loads.jsonl).
