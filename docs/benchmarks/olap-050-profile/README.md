@@ -169,3 +169,10 @@ improvement from Python preparation alone. A preliminary Spark startup
 attempt exited before recording any observation while the second worker
 was registering. The complete run began after both workers were ready.
 [All paired samples and topology](candidate-spark-paired.json)
+
+The supplemental SDK-assisted join on the same three candidate tables
+returned the expected 25 groups on all 15 executions. Its median was
+796 ms. Each timed request included server aggregation, a fresh dimension
+read and the join by nation name in Python. Spark's native join median
+was 1,127 ms. The candidate's native join remains unmeasured on these
+tables. [SDK-assisted samples](candidate-sdk-assisted-join.json)
