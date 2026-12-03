@@ -92,3 +92,51 @@ opposite directions. This run does not establish an end-to-end bulk-load
 speedup attributable to the SDK change.
 
 [Raw paired write samples](paired-writes.jsonl)
+
+## Count from the pinned index
+
+The public Python SDK counted the same 100,000 committed suppliers on the
+three persisted tables. Each sweep mixed five counts per table with seeded
+point reads, filter/projection and grouped counts and sums. Every returned
+value matched the original oracle. The client, TLS, store and two workers
+used the original three guests. Spark services were stopped. Timings include
+the synchronous SDK request and materialization.
+
+The parent and candidate used hosted Rust 1.94.1 release builds. Each arm
+started a fresh supervisor with the same persisted store and waited for two
+registered workers. Startup and readiness probes were outside the timer.
+The order was candidate, parent, parent, candidate. Before those four arms,
+the published 0.4.0 executable completed a separate control sweep. The
+five sweeps yielded 300 verified reads.
+
+| Median client latency (ms) | Count all | Point | Filter and project | Grouped count and sum |
+| --- | ---: | ---: | ---: | ---: |
+| Released 0.4.0 replay (15 per operation) | 1,057.34 | 567.92 | 1,063.95 | 1,063.46 |
+| Immediate parent (30 per operation) | 518.14 | 271.42 | 512.21 | 517.58 |
+| Candidate (30 per operation) | 160.48 | 273.38 | 525.73 | 517.90 |
+
+Count was **3.23× faster than its immediate parent**. The two candidate
+count medians were 160.56 and 160.40 ms. The two parent medians were
+520.24 and 512.39 ms. Point, filter and grouped controls showed no
+speedup from this change. The parent contains intervening commits since
+the published 0.4.0 build. Its lower latency on all four operations is
+already present before this patch.
+
+The earlier Spark count median was 658 ms, or about **4.1×** the candidate
+median. Spark was measured in the original paired experiment with both
+systems resident. A 100× result on that workload would require 6.58 ms.
+[Original Spark and Nabedra trials](https://github.com/nabedra/database/pull/220)
+
+The [parent build](https://github.com/nabedra/database/actions/runs/47169115662)
+was pinned to `b3439ecae1dbf563b4e88c85e7edc8db7ae67cc9`. The
+[candidate build](https://github.com/nabedra/database/actions/runs/47168882596)
+was pinned to `2aba8785091049559d3aed592cc794111e68d280`. Both report
+the development tree's existing 0.4.0 version banner. Source identities
+and executable checksums were verified before each arm.
+
+The [read sweep](read_sweep.py) imports the original paired runner and
+uses its fixture paths and existing table names. It checks all four
+operations after their individual timed calls. Raw sweeps are available
+for the [released control](count-release-replay.jsonl), [first candidate](count-candidate-first.jsonl),
+[first parent](count-parent-first.jsonl), [second parent](count-parent-second.jsonl)
+and [second candidate](count-candidate-second.jsonl).

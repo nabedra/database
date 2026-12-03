@@ -1,0 +1,15 @@
+id = "olap-pinned-count-runtime"
+module = "olap"
+kinds = ["D", "U"]
+guarantees = ["OLAP-G06"]
+scenarios = ["U01", "U02", "J06"]
+tiers = ["T1"]
+command = ["bash", "-ec", '''
+cargo test --locked --manifest-path server/Cargo.toml --lib standalone_replays_dropped_generation_and_keeps_old_pins
+cargo build --locked --manifest-path server/Cargo.toml --no-default-features --features olap --bin nabedra-db
+python3 scripts/acceptance_nodes.py --binary server/target/debug/nabedra-db
+''']
+cwd = "."
+timeout_s = 1800
+needs = []
+result_parser = "exit-code"
