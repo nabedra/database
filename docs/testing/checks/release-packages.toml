@@ -1,32 +1,16 @@
 id = "release-packages"
-module = "testing"
+module = "release"
 kinds = ["R"]
 guarantees = []
 tiers = ["T1"]
-# Use the same workspace verification as publish.sh with Cargo's temporary
-# registry. Prepare the Python archives from committed source as publish.sh does.
 command = ["bash", "-euc", '''
-set -o pipefail
-unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN PYPI_API_TOKEN
-version=$(python3 scripts/release/version.py check)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-
-(cd server && cargo publish --workspace --dry-run --locked --registry crates-io \
-    --color never --target-dir "$scratch/cargo") 2>&1 | tee "$scratch/cargo.log"
-while read -r crate _; do
-    [[ -z "$crate" || "$crate" == \#* ]] && continue
-    grep -Fq -- "Verifying $crate v$version " "$scratch/cargo.log"
-done < scripts/release/publish_order.txt
-
-mkdir -p "$scratch/source"
-git archive HEAD orm/python | tar -x -C "$scratch/source"
 python3 -m venv "$scratch/python"
-"$scratch/python/bin/python" -m pip install --disable-pip-version-check build==1.3.0 twine==6.2.0
-"$scratch/python/bin/python" -m build --outdir "$scratch/dist" "$scratch/source/orm/python"
-test -s "$scratch/dist/nabedra-$version.tar.gz"
-test -s "$scratch/dist/nabedra-$version-py3-none-any.whl"
-"$scratch/python/bin/python" -m twine check --strict "$scratch"/dist/*
+export PATH="$scratch/python/bin:$PATH"
+export NABEDRA_RELEASE_STATE="$scratch/state"
+python3 -m pip install --disable-pip-version-check build==1.3.0 twine==6.2.0
+bash scripts/release/publish.sh --check-packages "$(git rev-parse HEAD)"
 ''']
 cwd = "."
 timeout_s = 3600
