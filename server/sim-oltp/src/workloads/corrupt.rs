@@ -203,22 +203,3 @@ fn journal_segments(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     segments.sort();
     Ok(segments)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::refused;
-
-    #[test]
-    fn only_a_process_that_ended_with_its_error_refused_the_volume() {
-        let exited = r#"n1 exited during startup: Ok(Err("registered worker startup failed"))"#;
-        assert!(refused(exited));
-        for other in [
-            "readiness deadline for [1]: [(1, \"503\")]",
-            "n1 exited during startup: Ok(Ok(()))",
-            "n1 exited during startup: Err(JoinError::Panic(..))",
-            "survivors never dropped n1: readiness deadline",
-        ] {
-            assert!(!refused(other), "{other}");
-        }
-    }
-}

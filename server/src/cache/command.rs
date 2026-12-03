@@ -584,6 +584,3 @@ fn hash_tag(key: &[u8]) -> &[u8] {
     }
     key
 }
-
-#[cfg(test)]
-mod tests;

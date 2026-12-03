@@ -404,6 +404,214 @@ mod tests {
         }
     }
 
+    /// Valkey 8.1.11 wire replies captured from its command parser.
+    #[tokio::test]
+    async fn malformed_commands_keep_a_cache_session_usable() {
+        use crate::cache::standalone::Standalone;
+        use crate::cache::store::{EvictionPolicy, TurnLimits};
+
+        let config = ListenerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            tls: None,
+            acl: Acl::new(Vec::new()).unwrap(),
+            anonymous: true,
+            limits: Default::default(),
+            turn_reserve_bytes: 0,
+        };
+        let backend = Standalone::new(
+            1 << 20,
+            EvictionPolicy::NoEviction,
+            16,
+            TurnLimits::default(),
+        );
+        let (mut client, server) = tokio::io::duplex(16 << 10);
+        let mut requests = Vec::new();
+        let mut replies = Vec::new();
+        let mut send = |words: &[&[u8]], expected: &[u8]| {
+            use std::io::Write;
+            write!(requests, "*{}\r\n", words.len()).unwrap();
+            for word in words {
+                write!(requests, "${}\r\n", word.len()).unwrap();
+                requests.extend_from_slice(word);
+                requests.extend_from_slice(b"\r\n");
+            }
+            replies.extend_from_slice(expected);
+        };
+        send(&[b"SET", b"k", b"value"], b"+OK\r\n");
+        let cases: &[(&[&[u8]], &[u8])] = &[
+            (
+                &[b"GET"],
+                b"ERR wrong number of arguments for 'get' command",
+            ),
+            (
+                &[b"get", b"a", b"b"],
+                b"ERR wrong number of arguments for 'get' command",
+            ),
+            (
+                &[b"SET", b"k"],
+                b"ERR wrong number of arguments for 'set' command",
+            ),
+            (
+                &[b"DEL"],
+                b"ERR wrong number of arguments for 'del' command",
+            ),
+            (
+                &[b"EXISTS"],
+                b"ERR wrong number of arguments for 'exists' command",
+            ),
+            (
+                &[b"MGET"],
+                b"ERR wrong number of arguments for 'mget' command",
+            ),
+            (
+                &[b"TTL"],
+                b"ERR wrong number of arguments for 'ttl' command",
+            ),
+            (
+                &[b"pttl", b"a", b"b"],
+                b"ERR wrong number of arguments for 'pttl' command",
+            ),
+            (
+                &[b"EXPIRE", b"k"],
+                b"ERR wrong number of arguments for 'expire' command",
+            ),
+            (
+                &[b"PEXPIRE", b"k"],
+                b"ERR wrong number of arguments for 'pexpire' command",
+            ),
+            (
+                &[b"PERSIST"],
+                b"ERR wrong number of arguments for 'persist' command",
+            ),
+            (
+                &[b"InCrBy", b"k"],
+                b"ERR wrong number of arguments for 'incrby' command",
+            ),
+            (
+                &[b"PING", b"a", b"b"],
+                b"ERR wrong number of arguments for 'ping' command",
+            ),
+            (
+                &[b"ECHO"],
+                b"ERR wrong number of arguments for 'echo' command",
+            ),
+            (
+                &[b"ECHO", b"a", b"b"],
+                b"ERR wrong number of arguments for 'echo' command",
+            ),
+            (
+                &[b"AUTH"],
+                b"ERR wrong number of arguments for 'auth' command",
+            ),
+            (&[b"AUTH", b"a", b"b", b"c"], b"ERR syntax error"),
+            (
+                &[b"CLIENT"],
+                b"ERR wrong number of arguments for 'client' command",
+            ),
+            (
+                &[b"CLIENT", b"SETNAME"],
+                b"ERR wrong number of arguments for 'client|setname' command",
+            ),
+            (
+                &[b"client", b"setname", b"a", b"b"],
+                b"ERR wrong number of arguments for 'client|setname' command",
+            ),
+            (
+                &[b"CLIENT", b"SETINFO", b"LIB-NAME"],
+                b"ERR wrong number of arguments for 'client|setinfo' command",
+            ),
+            (
+                &[b"COMMAND", b"COUNT", b"x"],
+                b"ERR wrong number of arguments for 'command|count' command",
+            ),
+            (
+                &[b"COMMAND", b"GETKEYS"],
+                b"ERR wrong number of arguments for 'command|getkeys' command",
+            ),
+            (
+                &[b"COMMAND", b"GETKEYS", b"GET"],
+                b"ERR Invalid number of arguments specified for command",
+            ),
+            (
+                &[b"COMMAND", b"GETKEYS", b"GET", b"a", b"b"],
+                b"ERR Invalid number of arguments specified for command",
+            ),
+            (
+                &[b"CLUSTER"],
+                b"ERR wrong number of arguments for 'cluster' command",
+            ),
+            (
+                &[b"CLUSTER", b"SLOTS", b"x"],
+                b"ERR wrong number of arguments for 'cluster|slots' command",
+            ),
+            (
+                &[b"CLUSTER", b"SHARDS", b"x"],
+                b"ERR wrong number of arguments for 'cluster|shards' command",
+            ),
+            (
+                &[b"CLUSTER", b"KEYSLOT"],
+                b"ERR wrong number of arguments for 'cluster|keyslot' command",
+            ),
+            (
+                &[b"CLUSTER", b"KEYSLOT", b"a", b"b"],
+                b"ERR wrong number of arguments for 'cluster|keyslot' command",
+            ),
+        ];
+        for (words, expected) in cases {
+            let encoded = [b"-".as_slice(), expected, b"\r\n"].concat();
+            send(words, &encoded);
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        for words in [
+            &[b"DEBUG".as_slice(), b"DIGEST"][..],
+            &[b"debug", b"SET-ACTIVE-EXPIRE", b"0"],
+            &[b"DEBUG", b"SLEEP", b"1"],
+            &[b"DEBUG"],
+        ] {
+            send(words, b"-ERR unknown or unsupported command\r\n");
+        }
+        send(
+            &[
+                b"COMMAND",
+                b"GETKEYS",
+                b"SET",
+                b"k",
+                b"value",
+                b"PX",
+                b"9223372036854775807",
+            ],
+            b"*1\r\n$1\r\nk\r\n",
+        );
+        send(&[b"GET", b"k"], b"$5\r\nvalue\r\n");
+        send(&[b"SET", b"binary", b"\0\r\n\xffxy"], b"+OK\r\n");
+        send(&[b"SET", b"empty", b""], b"+OK\r\n");
+        send(
+            &[b"MGET", b"missing", b"empty", b"binary"],
+            b"*3\r\n$-1\r\n$0\r\n\r\n$6\r\n\0\r\n\xffxy\r\n",
+        );
+        send(
+            &[b"INCRBY", b"min", b"-9223372036854775808"],
+            b":-9223372036854775808\r\n",
+        );
+        send(
+            &[b"INCRBY", b"max", b"9223372036854775807"],
+            b":9223372036854775807\r\n",
+        );
+        send(&[b"QUIT", b"ignored"], b"+OK\r\n");
+
+        let client = async move {
+            for fragment in requests.chunks(7) {
+                client.write_all(fragment).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            let mut actual = Vec::new();
+            client.read_to_end(&mut actual).await.unwrap();
+            assert_eq!(actual, replies, "{}", String::from_utf8_lossy(&actual));
+        };
+        let (result, ()) = tokio::join!(serve_connection(server, &config, &backend, 1), client);
+        result.unwrap();
+    }
+
     #[test]
     fn k02_pipeline_compacts_within_backing_budget() {
         const LIMIT: usize = 1088 * 1024;

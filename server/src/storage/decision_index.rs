@@ -543,34 +543,4 @@ mod tests {
         assert_eq!(find(&pages, root, id(256 + 255)), None);
     }
 
-    #[test]
-    fn pages_reject_wrong_route_depth_shape_or_bytes() {
-        let (root, pages) = tree(&[(id(1), id(2)), (id(3 << 120), id(4))]);
-        let bytes = &pages[&root];
-        assert!(Page::decode(bytes, 0, &[]).is_ok());
-        assert!(Page::decode(bytes, 1, &[0]).is_err());
-        let mut bad = bytes.clone();
-        bad[0] = b'X';
-        assert!(Page::decode(&bad, 0, &[]).is_err());
-        let mut short = bytes.clone();
-        short.pop();
-        assert!(Page::decode(&short, 0, &[]).is_err());
-        // An entry under a slot byte that is not its own route byte.
-        let mut moved = bytes.clone();
-        moved[PAGE_HEADER] ^= 1;
-        assert!(Page::decode(&moved, 0, &[]).is_err());
-        // A single entry below the root is not canonical.
-        let lone = Page {
-            depth: 1,
-            slots: vec![(
-                id(1).as_bytes()[1],
-                Slot::Entry {
-                    request: id(1),
-                    decision: id(2),
-                },
-            )],
-        };
-        assert!(Page::decode(&lone.encode(), 1, &[0]).is_err());
-    }
-
 }

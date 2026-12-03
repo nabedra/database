@@ -167,11 +167,10 @@ fn unavailable(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sim"))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "sim")]
     #[test]
     fn local_docker_lease_clock_uses_simulated_wall_jumps() {
         use nabedra_rt::sim::{self, EPOCH_MS, NodeClock};
@@ -202,5 +201,4 @@ mod tests {
             .await;
         });
     }
-
 }

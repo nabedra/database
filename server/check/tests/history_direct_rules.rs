@@ -13,9 +13,7 @@
 //! is neither a valid control nor a planned reproduction (`dr-repro` report).
 
 use nabedra_check::checker::direct::results::OTHER_BODY_UNKNOWN;
-use nabedra_check::checker::direct::{
-    self, InsertConflict, Options, ROW_CONFLICT, insert_conflict,
-};
+use nabedra_check::checker::direct::{self, Options, ROW_CONFLICT};
 use nabedra_check::checker::linearizable::DEFAULT_MAX_CONFIGS;
 use nabedra_check::checker::{Anomaly, Verdict};
 use nabedra_check::history::{Event, EventType, Outcome, pair, read_jsonl, reindex};
