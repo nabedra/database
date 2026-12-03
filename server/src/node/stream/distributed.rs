@@ -788,7 +788,7 @@ impl Worker {
         Ok(root)
     }
 
-    async fn stream_authority(&self) -> Result<(Authority, Control), ProtocolError> {
+    pub(super) async fn stream_authority(&self) -> Result<(Authority, Control), ProtocolError> {
         let root = self.root().await?;
         if !self.owns_queue_scheduler(&root) {
             return Err(wire::unavailable());
@@ -1256,12 +1256,27 @@ async fn collect_join(
         }
     };
     let scratch = worker.join_spool_operation()?;
-    let encoded =
-        join::run_scoped_with_spill(store, pool, owner, &request, Some(scratch), authorize)
-            .await
-            .unwrap_or_else(|error| {
-                crate::api::response::encode_error(Some(request.request_id()), error)
-            });
+    let cleanup = &worker.queue.join_retry;
+    let cleanup_lease = cleanup.reserve(worker, context.as_ref())?;
+    let attempts = std::sync::Mutex::new(Vec::new());
+    let result = join::run_scoped_recorded(
+        store,
+        pool,
+        owner,
+        &request,
+        Some(scratch),
+        authorize,
+        |attempt| attempts.lock().unwrap().push(attempt),
+    )
+    .await;
+    if result.is_err() {
+        // The detached owner has finished every read and spill job. The
+        // exact attempts it registered can now be settled by maintenance.
+        cleanup.defer(cleanup_lease, owner, attempts.into_inner().unwrap());
+    }
+    let encoded = result.unwrap_or_else(|error| {
+        crate::api::response::encode_error(Some(request.request_id()), error)
+    });
     charge.shrink_to(encoded.body.capacity() as u64 + 128)?;
     Ok(WorkerReply::Join {
         status: encoded.status,

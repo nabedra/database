@@ -176,7 +176,7 @@ async fn process<B: ObjectStore + 'static>(
         let lease = cleanup.reserve()?;
         let attempts = Mutex::new(Vec::new());
         let store = state.engine.storage();
-        let result = run_admitted(
+        let result = run_scoped_recorded(
             store,
             state.engine.worker_pool(),
             owner,
@@ -257,6 +257,7 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Result<JoinRequest, ProtocolError> 
 
 /// The caller retains the scoped storage grant and bounded response
 /// reservation, and independently owns and drains this operation.
+#[cfg(test)]
 pub(crate) async fn run_scoped<B, F, Fut>(
     store: &Storage<B>,
     pool: &crate::worker_pool::WorkerPool,
@@ -272,6 +273,7 @@ where
     run_scoped_with_spill(store, pool, owner, request, None, authorize).await
 }
 
+#[cfg(test)]
 pub(crate) async fn run_scoped_with_spill<B, F, Fut>(
     store: &Storage<B>,
     pool: &crate::worker_pool::WorkerPool,
@@ -285,10 +287,10 @@ where
     F: Fn(JoinPinOwner) -> Fut + Send + Sync,
     Fut: Future<Output = Result<(), StorageError>> + Send,
 {
-    run_admitted(store, pool, owner, request, scratch, authorize, |_| {}).await
+    run_scoped_recorded(store, pool, owner, request, scratch, authorize, |_| {}).await
 }
 
-async fn run_admitted<B, F, Fut>(
+pub(crate) async fn run_scoped_recorded<B, F, Fut>(
     store: &Storage<B>,
     pool: &crate::worker_pool::WorkerPool,
     owner: JoinPinOwner,

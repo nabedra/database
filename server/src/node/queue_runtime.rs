@@ -452,6 +452,8 @@ impl Reply {
 }
 pub(super) struct QueueRuntime {
     pub(super) streams: Arc<super::stream::Registry>,
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) join_retry: super::stream::join_retry::JoinRetry,
     queue: Mutex<Option<RequestQueue>>,
     retained_data: Mutex<BTreeMap<RequestKey, super::runtime::DataGrant>>,
     pub(super) seen: Mutex<queue_transport::ReplayCache>,
@@ -489,6 +491,8 @@ impl QueueRuntime {
     pub(super) fn new() -> Self {
         Self {
             streams: Arc::new(super::stream::Registry::new()),
+            #[cfg(any(test, feature = "olap-join-preview"))]
+            join_retry: super::stream::join_retry::JoinRetry::new(),
             queue: Mutex::new(None),
             retained_data: Mutex::new(BTreeMap::new()),
             seen: Mutex::new(queue_transport::ReplayCache::new()),
@@ -2988,6 +2992,8 @@ impl Worker {
             })
         });
         let stream_reaper = super::stream::start_pin_reaper(&self, stop.clone());
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        let join_reaper = super::stream::join_retry::start(&self, stop.clone());
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             if *stop.borrow() {
@@ -3121,6 +3127,8 @@ impl Worker {
         }
         while tasks.join_next().await.is_some() {}
         let _ = stream_reaper.await;
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        let _ = join_reaper.await;
         if let Some(sweeper) = sweeper {
             let _ = sweeper.await;
         }

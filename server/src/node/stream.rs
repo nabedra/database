@@ -3,6 +3,8 @@ mod distributed;
 #[cfg(any(test, feature = "olap-join-preview"))]
 pub(in crate::node) use distributed::recover_join_intents;
 pub(in crate::node) use distributed::start_pin_reaper;
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(in crate::node) mod join_retry;
 #[cfg(test)]
 mod sim_tests;
 mod state;
