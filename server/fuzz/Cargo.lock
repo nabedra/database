@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-database"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-events"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-fuzz"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-kv"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "libc",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-protocol"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "num-bigint",
  "serde",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-resources"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "nabedra-protocol",
  "nabedra-rt",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-rt"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "tokio",

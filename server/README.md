@@ -17,7 +17,7 @@ Your policy must allow conditional writes. See the
 Install the server and Python CLI.
 
 ```sh
-cargo install nabedra-database --version 0.3.1 --locked
+cargo install nabedra-database --version 0.4.0 --locked
 nabedra-db --version
 python3.11 -m venv .venv
 . .venv/bin/activate

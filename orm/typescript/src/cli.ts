@@ -19,7 +19,7 @@ import { encodeJson, isJsonObject, type JsonObject } from "./transport.js"
 import { validateIdentifier } from "./validation.js"
 
 const configName = "nabedra-database.json"
-const cliVersion = "0.3.1"
+const cliVersion = "0.4.0"
 const binaryFailure = "Cannot launch compatible nabedra-db. Set NABEDRA_SERVER_BINARY to an executable file path or put nabedra-db on PATH."
 const startupFailed = "nabedra: the server failed to start (startup_failed). If the storage already holds a "
   + "database, use the config and auth file from its first launch, unchanged. After a full stop, add --cold-start."

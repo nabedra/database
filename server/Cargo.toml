@@ -22,21 +22,21 @@ default-members = ["."]
 exclude = ["events", "fuzz"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 readme = "README.md"
 
 [workspace.dependencies]
-nabedra-check = { path = "check", version = "=0.3.1" }
-nabedra-database = { path = ".", version = "=0.3.1", default-features = false }
-nabedra-kv = { path = "kv", version = "=0.3.1" }
-nabedra-oltp-replication = { path = "oltp-replication", version = "=0.3.1" }
-nabedra-oltp-storage = { path = "oltp-storage", version = "=0.3.1" }
-nabedra-oltp-types = { path = "oltp-types", version = "=0.3.1" }
-nabedra-protocol = { path = "protocol", version = "=0.3.1" }
-nabedra-resources = { path = "resources", version = "=0.3.1" }
-nabedra-rt = { path = "rt", version = "=0.3.1" }
-nabedra-sim = { path = "sim", version = "=0.3.1" }
-nabedra-transport = { path = "transport", version = "=0.3.1" }
+nabedra-check = { path = "check", version = "=0.4.0" }
+nabedra-database = { path = ".", version = "=0.4.0", default-features = false }
+nabedra-kv = { path = "kv", version = "=0.4.0" }
+nabedra-oltp-replication = { path = "oltp-replication", version = "=0.4.0" }
+nabedra-oltp-storage = { path = "oltp-storage", version = "=0.4.0" }
+nabedra-oltp-types = { path = "oltp-types", version = "=0.4.0" }
+nabedra-protocol = { path = "protocol", version = "=0.4.0" }
+nabedra-resources = { path = "resources", version = "=0.4.0" }
+nabedra-rt = { path = "rt", version = "=0.4.0" }
+nabedra-sim = { path = "sim", version = "=0.4.0" }
+nabedra-transport = { path = "transport", version = "=0.4.0" }
 
 [lib]
 name = "nabedra_database_server"
