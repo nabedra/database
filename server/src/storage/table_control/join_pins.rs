@@ -125,6 +125,24 @@ impl<B: ObjectStore> Storage<B> {
         F: Fn(JoinPinOwner) -> Fut + Send + Sync,
         Fut: Future<Output = Result<(), StorageError>> + Send,
     {
+        self.capture_join_pins_recorded(left, right, owner, authorize, |_| {})
+            .await
+    }
+
+    /// Inform the admitted owner of every confirmed intent before pin admission.
+    /// The caller can retry unsettled attempts after its operation drains.
+    pub(crate) async fn capture_join_pins_recorded<F, Fut>(
+        &self,
+        left: Uuid,
+        right: Uuid,
+        owner: JoinPinOwner,
+        authorize: F,
+        on_intent: impl Fn(Uuid) + Send + Sync,
+    ) -> Result<CapturedJoinPins, StorageError>
+    where
+        F: Fn(JoinPinOwner) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<(), StorageError>> + Send,
+    {
         for retry in 0..=1 {
             authorize(owner).await?;
             // Only admit extant generations. Even when a table is retired
@@ -151,6 +169,7 @@ impl<B: ObjectStore> Storage<B> {
             )
             .await?;
 
+            on_intent(attempt);
             let result = async {
                 authorize(owner).await?;
                 let pair = self.admit_join_pins(&intent).await?;

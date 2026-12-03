@@ -35,6 +35,8 @@ struct ApiState<B: ObjectStore> {
     queue: Arc<queue::LocalQueue>,
     streams: crate::node::stream::Local,
     stream_frontend: Arc<stream::Frontend>,
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    join_scratch: Option<join::Scratch>,
 }
 
 impl<B: ObjectStore + 'static> stream::Backend for ApiState<B> {
@@ -120,6 +122,8 @@ pub(crate) fn router_with_queue_startup<B: ObjectStore + 'static>(
 ) -> Result<(Router, Executor, Arc<queue::LocalQueue>), ProtocolError> {
     let queue = queue::LocalQueue::new(&engine, execution, cold_start)?;
     let tasks = queue.executor();
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    let join_scratch = join::Scratch::configured()?;
     let router = Router::new();
     #[cfg(any(test, feature = "olap-join-preview"))]
     let router = router.route(join::PATH, post(join::collect::<B>));
@@ -140,6 +144,8 @@ pub(crate) fn router_with_queue_startup<B: ObjectStore + 'static>(
                 queue: queue.clone(),
                 streams: crate::node::stream::Local::new(),
                 stream_frontend,
+                #[cfg(any(test, feature = "olap-join-preview"))]
+                join_scratch,
             })),
         tasks,
         queue,

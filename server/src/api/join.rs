@@ -4,6 +4,7 @@ use super::{
     ApiState, Body, Request, Response, State, authenticated, complete_body, failure,
     json_content_type, not_applied, read_bounded_body, response::EncodedResponse,
 };
+use crate::node::spool::SpoolOperation;
 use crate::{
     engine::{
         Engine,
@@ -18,11 +19,13 @@ use crate::{
     storage::{CatalogFence, ObjectStore, Storage, StorageError, join_pins::JoinPinOwner},
 };
 use bytes::Bytes;
+mod spill;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
+pub(super) use spill::Scratch;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -168,20 +171,29 @@ async fn process<B: ObjectStore + 'static>(
             incarnation: state.queue.join_incarnation(),
             fence,
         };
+        let cleanup = state.queue.join_cleanup();
+        let lease = cleanup.reserve()?;
+        let attempts = Mutex::new(Vec::new());
         let store = state.engine.storage();
-        let encoded = run_scoped(
+        let result = run_admitted(
             store,
             state.engine.worker_pool(),
             owner,
             &request,
+            state.join_scratch.as_ref().map(Scratch::operation),
             |actual| async move {
                 if actual != owner {
                     return Err(StorageError::Conflict);
                 }
                 standalone_fence(store, owner.fence).await
             },
+            |attempt| attempts.lock().unwrap().push(attempt),
         )
-        .await?;
+        .await;
+        if result.is_err() {
+            cleanup.defer(lease, owner, attempts.into_inner().unwrap());
+        }
+        let encoded = result?;
         charge.shrink_to(encoded.body.capacity() as u64 + 128)?;
         Ok((
             encoded.status,
@@ -256,15 +268,49 @@ where
     F: Fn(JoinPinOwner) -> Fut + Send + Sync,
     Fut: Future<Output = Result<(), StorageError>> + Send,
 {
+    run_scoped_with_spill(store, pool, owner, request, None, authorize).await
+}
+
+pub(crate) async fn run_scoped_with_spill<B, F, Fut>(
+    store: &Storage<B>,
+    pool: &crate::worker_pool::WorkerPool,
+    owner: JoinPinOwner,
+    request: &JoinRequest,
+    scratch: Option<Arc<SpoolOperation>>,
+    authorize: F,
+) -> Result<EncodedResponse, ProtocolError>
+where
+    B: ObjectStore,
+    F: Fn(JoinPinOwner) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<(), StorageError>> + Send,
+{
+    run_admitted(store, pool, owner, request, scratch, authorize, |_| {}).await
+}
+
+async fn run_admitted<B, F, Fut>(
+    store: &Storage<B>,
+    pool: &crate::worker_pool::WorkerPool,
+    owner: JoinPinOwner,
+    request: &JoinRequest,
+    scratch: Option<Arc<SpoolOperation>>,
+    authorize: F,
+    on_intent: impl Fn(Uuid) + Send + Sync,
+) -> Result<EncodedResponse, ProtocolError>
+where
+    B: ObjectStore,
+    F: Fn(JoinPinOwner) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<(), StorageError>> + Send,
+{
     if owner.request != request.request_id() {
         return Err(storage_error(StorageError::Conflict));
     }
     let pins = store
-        .capture_join_pins(
+        .capture_join_pins_recorded(
             request.left.table_id,
             request.right.table_id,
             owner,
             &authorize,
+            on_intent,
         )
         .await
         .map_err(storage_error)?;
@@ -338,6 +384,15 @@ where
     }
     .await;
 
+    let execute = match (execute, scratch) {
+        (Err(JoinError::NeedsSpill), Some(scratch)) => {
+            spill::collect(store, pool, &pins, request, limit, scratch, || {
+                authorize(owner)
+            })
+            .await
+        }
+        (result, _) => result,
+    };
     // Storage and blocking decoder work have completed. Both releases settle
     // before any result is made visible, even when execution failed.
     store
@@ -377,20 +432,100 @@ async fn standalone_fence<B: ObjectStore>(
     Ok(())
 }
 
-pub(super) fn spawn_cold_recovery<B: ObjectStore + 'static>(
+const RECOVERY_SLOTS: usize = 32;
+
+pub(super) struct JoinCleanup {
+    slots: Arc<tokio::sync::Semaphore>,
+    pending: Mutex<VecDeque<Drained>>,
+}
+
+struct Drained {
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    owner: JoinPinOwner,
+    attempts: Vec<Uuid>,
+}
+
+impl JoinCleanup {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(RECOVERY_SLOTS)),
+            pending: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    fn reserve(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ProtocolError> {
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| not_applied(ErrorCode::Overloaded, "join cleanup admission is full"))
+    }
+
+    fn defer(
+        &self,
+        slot: tokio::sync::OwnedSemaphorePermit,
+        owner: JoinPinOwner,
+        attempts: Vec<Uuid>,
+    ) {
+        if !attempts.is_empty() {
+            self.pending.lock().unwrap().push_back(Drained {
+                _slot: slot,
+                owner,
+                attempts,
+            });
+        }
+    }
+
+    async fn reap<B: ObjectStore>(
+        &self,
+        store: &Storage<B>,
+        fence: CatalogFence,
+    ) -> Result<(), StorageError> {
+        let entry = self.pending.lock().unwrap().pop_front();
+        let Some(mut entry) = entry else {
+            return Ok(());
+        };
+        while let Some(&attempt) = entry.attempts.last() {
+            let expected = entry.owner;
+            let result = store
+                .settle_join_pin_intent(attempt, |actual| async move {
+                    if actual != expected || actual.fence != fence {
+                        return Err(StorageError::Conflict);
+                    }
+                    standalone_fence(store, fence).await
+                })
+                .await;
+            if let Err(error) = result {
+                self.pending.lock().unwrap().push_back(entry);
+                return Err(error);
+            }
+            entry.attempts.pop();
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn spawn_recovery<B: ObjectStore + 'static>(
     engine: Engine<B>,
     mut stop: tokio::sync::watch::Receiver<bool>,
     fence: CatalogFence,
+    cold_start: bool,
+    cleanup: Arc<JoinCleanup>,
 ) {
     nabedra_rt::task::spawn(async move {
         let mut after = None;
         loop {
             let result = tokio::select! {
                 _ = stop.changed() => break,
-                result = recover_page(engine.storage(), fence, after) => result,
+                result = async {
+                    cleanup.reap(engine.storage(), fence).await?;
+                    if cold_start {
+                        after = recover_page(engine.storage(), fence, after).await?;
+                    }
+                    Ok(())
+                } => result,
             };
             match result {
-                Ok(next) => after = next,
+                Ok(()) => {}
                 Err(StorageError::Conflict) => break,
                 Err(error) => eprintln!("nabedra-db: standalone join cleanup will retry ({error})"),
             }
@@ -401,7 +536,6 @@ pub(super) fn spawn_cold_recovery<B: ObjectStore + 'static>(
         }
     });
 }
-
 /// Only invoked after the explicit standalone cold-start contract, where the
 /// operator has confirmed the former serving process or processes have exited.
 /// Fencing by itself does not prove death. Skip intents still in the live run.
