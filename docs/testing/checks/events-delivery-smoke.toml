@@ -1,0 +1,11 @@
+id = "events-delivery-smoke"
+module = "events"
+kinds = ["S", "H"]
+guarantees = []
+scenarios = []
+tiers = ["T1"]
+command = ["cargo", "test", "--locked", "--features", "sim", "--lib", "sim::tests::seed_sweep", "--", "--exact", "--nocapture", "--test-threads=1"]
+cwd = "server/events"
+timeout_s = 900
+result_parser = "cargo-test"
+env = { RUSTFLAGS = "--cfg tokio_unstable", NABEDRA_SEEDS = "1", NABEDRA_SEED = "1", NABEDRA_SIM_VERIFY_REPLAY = "1" }

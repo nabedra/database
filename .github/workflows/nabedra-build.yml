@@ -54,9 +54,9 @@ on:
         required: true
         type: string
       base:
-        description: Base jobs (kv, features, clippy, Cache, OLAP, nabedra-check, OLTP, Events)
+        description: Run broad base jobs in addition to the selected checks
         type: boolean
-        default: true
+        default: false
       jobs:
         description: "Comma-separated opt-in jobs: direct, acceptance, o02, growth, rep1, rep4-mixed, o22, blackhole, migrate, live3, live3-fixture, campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1, ab, insn, engine-tests, check-tests, features, clippy, quarantine, fuzz, mutants"
         type: string
@@ -159,6 +159,7 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           BASE: ${{ inputs.base || false }}
           JOBS: ${{ inputs.jobs }}
+          CHECK_IDS: ${{ inputs.checks }}
           SCENARIOS: ${{ inputs.scenarios }}
           TESTS: ${{ inputs.tests }}
           REPEAT: ${{ inputs.repeat }}
@@ -170,6 +171,7 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           head=$(git rev-parse HEAD)
           if [ "$EVENT" = workflow_dispatch ]; then
+            [[ "$BASE" == true || -n "$CHECK_IDS$JOBS$SCENARIOS$TESTS" ]] || fail "Select checks, jobs, scenarios, tests, or base=true"
             [[ "$SHA_INPUT" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be a full 40-character commit, got '$SHA_INPUT'"
             [ "$head" = "$SHA_INPUT" ] || fail "checked out $head, expected $SHA_INPUT"
             [[ "$REQUEST_ID" =~ ^[A-Za-z0-9._-]{1,80}$ ]] || fail "request_id must be 1-80 of [A-Za-z0-9._-]"

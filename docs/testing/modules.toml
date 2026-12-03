@@ -43,6 +43,7 @@ modules = ["olap", "olap-stream", "scheduler"]
 
 [[module]]
 name = "oltp"
+smoke_checks = ["oltp-sim-smoke"]
 level = "L3"
 register = "docs/testing/guarantees/oltp.md"
 paths = [
@@ -136,6 +137,7 @@ hot_paths = [
 
 [[module]]
 name = "olap"
+smoke_checks = ["olap-demo-smoke"]
 level = "L2"
 register = "docs/testing/guarantees/olap.md"
 paths = [
@@ -218,6 +220,7 @@ hot_paths = [
 
 [[module]]
 name = "olap-stream"
+smoke_checks = ["olap-stream-sim"]
 level = "L2"
 register = "docs/testing/guarantees/olap-stream.md"
 paths = [
@@ -247,6 +250,7 @@ hot_paths = [
 
 [[module]]
 name = "scheduler"
+smoke_checks = ["olap-demo-smoke"]
 level = "L1"
 register = "docs/testing/guarantees/scheduler.md"
 paths = [
@@ -282,6 +286,7 @@ hot_paths = [
 
 [[module]]
 name = "cache"
+smoke_checks = ["cache-resp-smoke"]
 level = "L2"
 register = "docs/testing/guarantees/cache.md"
 paths = [
@@ -316,6 +321,7 @@ hot_paths = [
 
 [[module]]
 name = "events"
+smoke_checks = ["events-delivery-smoke"]
 level = "L2"
 register = "docs/testing/guarantees/events.md"
 paths = [
@@ -335,6 +341,7 @@ hot_paths = [
 
 [[module]]
 name = "orm-python"
+smoke_checks = ["orm-contract-vectors-python"]
 level = "L1"
 register = "docs/testing/guarantees/orm.md"
 paths = [
@@ -351,6 +358,7 @@ hot_paths = [
 
 [[module]]
 name = "orm-typescript"
+smoke_checks = ["orm-contract-vectors-typescript"]
 level = "L1"
 register = "docs/testing/guarantees/orm.md"
 paths = [
@@ -367,6 +375,7 @@ hot_paths = [
 
 [[module]]
 name = "lsm"
+smoke_checks = ["lsm-campaign-sim-smoke"]
 level = "L3"
 register = "docs/testing/guarantees/lsm.md"
 paths = [
@@ -382,6 +391,7 @@ hot_paths = [
 
 [[module]]
 name = "check"
+smoke_checks = ["check-history"]
 level = "L1"
 paths = [
   "server/check/**",
@@ -390,6 +400,7 @@ hot_paths = []
 
 [[module]]
 name = "sim"
+smoke_checks = ["lsm-campaign-sim-smoke"]
 level = "L1"
 paths = [
   "server/sim/**",
@@ -408,6 +419,7 @@ hot_paths = []
 
 [[module]]
 name = "testing"
+smoke_checks = ["testing-matrix"]
 level = "L1"
 paths = [
   "scripts/release/**",
@@ -421,6 +433,7 @@ hot_paths = []
 
 [[module]]
 name = "ci"
+smoke_checks = ["testing-matrix"]
 level = "L1"
 paths = [
   ".github/**",
