@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tomllib
 
-from catalog import lang_of
+from catalog import lang_of, scan_file
 from repeat_gate import (
     ROOT, RUST_EXACT, RUST_TEST_NAME, language, repeat_test, resolve_rust_test, test_command,
 )
@@ -37,7 +37,7 @@ def load_tests():
     if catalog["schema"] != "nabedra.olap-growth-repeat/1":
         raise ValueError(f"{CATALOG}: unrecognized catalog schema")
     tests = []
-    # Keep the original revision's selection intact and record later cases separately.
+    # Keep the original coverage separate from later additions, updating IDs as tests move.
     groups = [*catalog["files"].items(), *catalog["follow_up"].items()]
     for file, names in groups:
         kind = lang_of(file)
@@ -71,6 +71,17 @@ def lane_for(test):
 
 def real_case(test):
     return test["file"] in {ELECTION, LIVE_NODE, LOCAL_STORE, HTTP_STORE}
+
+
+def validate_sdk_selectors(tests):
+    available = set()
+    for file in sorted({test["file"] for test in tests}):
+        path = ROOT / file
+        if path.is_file():
+            available.update(entry["id"] for entry in scan_file(file, path.read_text(encoding="utf-8")))
+    missing = [test["id"] for test in tests if test["id"] not in available]
+    if missing:
+        raise SystemExit("Missing OLAP growth SDK selectors:\n  " + "\n  ".join(missing))
 
 
 def compile_tests(package, selectors, features):
@@ -207,6 +218,8 @@ def main():
     selected = [test for test in tests if lane_for(test) == args.lane]
     if not selected:
         raise SystemExit(f"no catalog tests selected for {args.lane}")
+    if args.lane in {"sdk", "live-sdk"}:
+        validate_sdk_selectors(selected)
     counts = Counter(5 if real_case(test) else 50 for test in selected)
     print(f"{args.lane}: {len(selected)}/{len(tests)} catalog tests "
           f"({counts[50]} component at 50 repetitions, {counts[5]} process-backed at 5)", flush=True)

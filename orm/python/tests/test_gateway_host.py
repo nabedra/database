@@ -13,7 +13,8 @@ from nabedra.gateway import Gateway, S3, AwsCredentials
 
 RID = '11111111-1111-4111-8111-111111111111'
 RUN = '33333333-3333-4333-8333-333333333333'
-BODY = (' {"request_id":"'+RID+'", "operation":"table.insert", "payload": {"table_id":"22222222-2222-4222-8222-222222222222","row":{"n":1e0}}} ').encode()
+TID = '22222222-2222-4222-8222-222222222222'
+BODY = (' {"request_id":"'+RID+'", "operation":"table.insert", "payload": {"table_id":"'+TID+'","row":{"n":1e0}}} ').encode()
 
 
 class HostTests(unittest.TestCase):
@@ -85,3 +86,48 @@ class HostTests(unittest.TestCase):
         self.assertEqual([x[2] for x in seen],[BODY,BODY,b''])
         self.assertNotIn('sentinel',' '.join(logs))
         self.assertFalse(any(n in sys.modules for n in ('flask','django','starlette','fastapi')))
+
+    def test_gateway_forwards_valid_aggregate_queries_and_rejects_malformed_ones(self):
+        query = {
+            'select': None, 'filter': None, 'group_by': ['country', 'paid'],
+            'aggregates': [{'name': 'orders', 'fn': 'count', 'column': None},
+                           {'name': 'revenue', 'fn': 'sum', 'column': 'amount'}],
+            'order_by': {'column': 'revenue', 'desc': True}, 'limit': 20,
+        }
+        count_column = query | {'aggregates': [{'name': 'n', 'fn': 'count', 'column': 'x'}]}
+        missing_group = {key: value for key, value in query.items() if key != 'group_by'}
+        malformed = [
+            {'group_by': []}, {'group_by': ['x', 'x']}, {'group_by': [f'k{i}' for i in range(17)]},
+            {'group_by': 'x'}, {'aggregates': []},
+            {'aggregates': [{'name': f'a{i}', 'fn': 'min', 'column': 'x'} for i in range(65)]},
+            {'aggregates': [{'name': 'n', 'fn': 'count', 'column': 'bad name'}]},
+            {'aggregates': [{'name': 'n', 'fn': 'sum', 'column': None}]},
+            {'aggregates': [{'name': 'n', 'fn': 'median', 'column': 'x'}]},
+            {'aggregates': [{'name': 'bad name', 'fn': 'count', 'column': None}]},
+            {'aggregates': [{'name': 'n', 'fn': 'count'}]},
+            {'aggregates': [{'name': 'n', 'fn': 'count', 'column': None, 'extra': 1}]},
+        ]
+        seen = []
+
+        def upstream(method, path, headers, body):
+            seen.append(json.loads(body)['payload']['query'])
+            return 200, (), json.dumps({'request_id': RID, 'data': []}).encode()
+
+        with endpoint(upstream) as compute, Gateway(cluster_url=compute, token='compute-token') as gateway:
+            @gateway.middleware
+            def authorize(ctx):
+                ctx.principal = 'user'
+                ctx.storage = S3('app-test', region='eu-west-1', credentials=AwsCredentials('access', 'secret'))
+
+            def send(value):
+                body = json.dumps({'request_id': RID, 'operation': 'query.collect',
+                                   'payload': {'table_id': TID, 'query': value}}).encode()
+                return gateway.handle(method='POST', path='/v1/operations',
+                                      headers=(('Content-Type', 'application/json'),), body=body)
+
+            for value in (query, count_column):
+                self.assertEqual(send(value).status, 200)
+            for value in [missing_group, *(query | change for change in malformed)]:
+                with self.subTest(query=value):
+                    self.assertEqual(send(value).status, 400)
+        self.assertEqual(seen, [query, count_column])

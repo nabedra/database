@@ -74,6 +74,12 @@ class ClientAPITests(unittest.TestCase):
             ('Bearer environment-token', 'tenant-a'),
             ('Bearer explicit-token', 'tenant-a'),
         ])
+        for token in ('', 'unsafe\nsecret'):
+            with self.subTest(token=token), patch.dict(os.environ, {'NABEDRA_TOKEN': token}):
+                with self.assertRaises(errors.ValidationError):
+                    with nabedra.Database(self.url, database='tenant-a') as database:
+                        database.tables()
+        self.assertEqual(len(self.seen), 2)
 
     def test_create_discover_list_and_fixed_handles(self):
         created = self.db.create_table('users', SCHEMA, 'id')

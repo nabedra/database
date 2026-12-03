@@ -106,6 +106,27 @@ class ReceiptsTests(unittest.TestCase):
             client.submit('table.describe', {'name': 'other'}, request_id=identity)
         self.assertEqual(len(self.requests), 1)
 
+    def test_client_selector_reaches_submission_and_poll(self):
+        table_id = str(uuid.uuid4())
+        query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
+        identity = str(uuid.uuid4())
+        with Database(self.url, 'scope-token', database='tenant-a') as database:
+            receipt = database.submit('query.count', {'table_id': table_id, 'query': query}, request_id=identity)
+            type(self).state, type(self).result = 'succeeded', '18446744073709551617'
+            self.assertEqual(receipt.poll().result, '18446744073709551617')
+        for selector in ('../bad', 'bad\r\nheader', ''):
+            with self.subTest(selector=selector), self.assertRaises(ValidationError):
+                with Database(self.url, 'scope-token', database=selector) as database:
+                    database.submit('query.count', {'table_id': table_id, 'query': query}, request_id=identity)
+        self.assertEqual(self.selectors, ['tenant-a', 'tenant-a'])
+        self.assertEqual(self.seen, [
+            ('/v1/requests', 'Bearer scope-token', {
+                'request_id': identity, 'operation': 'query.count',
+                'payload': {'table_id': table_id, 'query': query},
+            }),
+            (f'/v1/requests/{self.run_id}/{identity}', 'Bearer scope-token', None),
+        ])
+
     def test_q06_expiration_is_explicit_and_never_resubmits(self):
         receipt = Database(self.url, 'scope-token').submit('table.list', {})
         type(self).expired = True
