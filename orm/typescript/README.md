@@ -194,6 +194,9 @@ chart, store the day in its own column and group by it.
 
 Use the TypeScript SDK from the 0.5.0 source tree with an OLAP server built with
 `olap-join-preview`. Open both tables through the same database connection.
+For the SQLite-backed HTTP object store, follow the
+[preview setup](https://github.com/nabedra/database/blob/main/docs/releases/v0.5.0.md#native-inner-join-preview).
+
 For example, to group matching supplier sales by nation:
 
 ```ts

@@ -90,6 +90,9 @@ follow the
 
 Use the 0.5.0 Python SDK with an OLAP server built with
 `olap-join-preview`. Both tables must come from the same database connection.
+For the SQLite-backed HTTP object store, follow the
+[preview setup](https://github.com/nabedra/database/blob/main/docs/releases/v0.5.0.md#native-inner-join-preview).
+
 For example, given suppliers with a nation key and sales in cents, and a
 nation table with a key and name, group the matching sales by nation:
 
