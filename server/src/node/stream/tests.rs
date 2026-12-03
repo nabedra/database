@@ -154,6 +154,121 @@ fn open(run: Uuid, table_id: Uuid, depth: u8) -> Open {
     }
 }
 
+#[tokio::test]
+async fn renewable_stream_read_rechecks_protection_on_same_sequence_replay() {
+    let (engine, _threads, run, table) = seeded().await;
+    let local = Local::new();
+    local.registry.set_run(run, false).unwrap();
+    let driver = LocalDriver {
+        registry: local.registry.clone(),
+        changes: local.changes.clone(),
+        engine: engine.clone(),
+        run,
+    };
+    let authority = driver.authority().await.unwrap();
+    let owner = driver.protection_owner(authority).unwrap();
+    let open = open(run, table, 0);
+    let pin = nabedra_rt::ids::uuid_v4();
+    let initial = crate::storage::ProtectionEpoch {
+        owner,
+        generation: 1,
+        deadline_ms: now_ms() + 120_000,
+    };
+    let captured = engine
+        .storage()
+        .admit_renewable_stream_pin(table, pin, initial)
+        .await
+        .unwrap();
+    let scan = Arc::new(PinnedScan::from_reader_pin(captured, open.query.clone()).unwrap());
+    let source = driver.source(None).await.unwrap();
+    let first = initial_cursor(
+        &driver,
+        authority,
+        &source,
+        &scan,
+        &ReadFence {
+            expires_at: u64::MAX,
+            dependency: None,
+            renewable: Some((table, pin)),
+        },
+        0,
+        1,
+    )
+    .await
+    .unwrap();
+    let (digest, body) = accepted_body(&open).unwrap();
+    let id = nabedra_rt::ids::uuid_v4();
+    let entry = stream_entry(
+        authority,
+        None,
+        digest,
+        body,
+        Key {
+            scope: Scope::from_context(None).unwrap(),
+            id: open.request_id,
+        },
+        &open,
+        Opened {
+            stream_id: id,
+            run_id: run,
+            prefetch_batches: 0,
+            expires_at: u64::MAX,
+        },
+        scan,
+        first,
+        now_ms(),
+        std::num::NonZeroU64::new(3_600_000),
+    )
+    .unwrap();
+    commit_open(driver.clone(), authority, entry, None)
+        .await
+        .unwrap();
+    let batch = || Request::Batch {
+        run_id: run,
+        stream_id: id,
+        sequence: 0,
+    };
+    let Reply::Batch(first) = call(driver.clone(), batch(), None).await.unwrap() else {
+        panic!("initial renewable demand did not return data");
+    };
+    let bytes = first.bytes.to_vec();
+    drop(first);
+    let renewed = crate::storage::ProtectionEpoch {
+        generation: 2,
+        deadline_ms: initial.deadline_ms + 120_000,
+        ..initial
+    };
+    engine
+        .storage()
+        .advance_renewable_stream_pin(table, pin, initial, renewed)
+        .await
+        .unwrap();
+    let Reply::Batch(replayed) = call(driver.clone(), batch(), None).await.unwrap() else {
+        panic!("renewal changed replay framing");
+    };
+    assert_eq!(replayed.bytes.as_ref(), bytes);
+    drop(replayed);
+    let advanced = crate::storage::ProtectionEpoch {
+        owner: crate::storage::StreamProtectionOwner {
+            term: owner.term + 1,
+            incarnation: nabedra_rt::ids::uuid_v4(),
+            session: nabedra_rt::ids::uuid_v4(),
+            ..owner
+        },
+        generation: 3,
+        ..renewed
+    };
+    engine
+        .storage()
+        .advance_renewable_stream_pin(table, pin, renewed, advanced)
+        .await
+        .unwrap();
+    assert!(matches!(
+        call(driver, batch(), None).await,
+        Err(Error::Protocol(error)) if error.code == ErrorCode::StorageUnavailable
+    ));
+}
+
 async fn opened(local: &Local, engine: &Engine<Store>, run: Uuid, body: Open) -> Opened {
     let Reply::Opened(opened) = local.call(engine, run, Request::Open(body)).await.unwrap() else {
         panic!("stream did not open");

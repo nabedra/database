@@ -118,6 +118,18 @@ trait Driver: Clone + Send + Sync + 'static {
     fn now(&self) -> u64 {
         now_ms()
     }
+    fn protection_owner(
+        &self,
+        authority: Authority,
+    ) -> Result<crate::storage::StreamProtectionOwner, ProtocolError> {
+        // Standalone authority is a single serving process for each run.
+        Ok(crate::storage::StreamProtectionOwner {
+            run: authority.run,
+            term: authority.term,
+            incarnation: authority.run,
+            session: authority.run,
+        })
+    }
     fn authority(&self) -> impl Future<Output = Result<Authority, ProtocolError>> + Send;
     fn source(
         &self,
@@ -447,6 +459,7 @@ fn check_commit(
 struct ReadFence {
     expires_at: u64,
     dependency: Option<Dependency>,
+    renewable: Option<(Uuid, Uuid)>,
 }
 
 impl ReadFence {
@@ -457,6 +470,11 @@ impl ReadFence {
                 key: entry.key.clone(),
                 version: entry.version,
                 handle: entry.handle_id(),
+            }),
+            renewable: entry.scan.as_ref().and_then(|scan| {
+                let pin = scan.durable_pin()?;
+                pin.renewable()
+                    .then_some((pin.snapshot().descriptor.id, pin.pin_id()))
             }),
         }
     }
@@ -474,6 +492,22 @@ impl ReadFence {
         self.check(driver.registry(), driver.now())
     }
 
+    async fn verify_protection<D: Driver>(
+        &self,
+        driver: &D,
+        source: &Source<D::Store>,
+        authority: Authority,
+    ) -> Result<(), Error> {
+        if let Some((table, pin)) = self.renewable {
+            source
+                .storage()
+                .current_renewable_stream_pin(table, pin, driver.protection_owner(authority)?)
+                .await
+                .map_err(pin_read_error)?;
+        }
+        Ok(())
+    }
+
     fn checked_storage<'a, D: Driver>(
         &'a self,
         driver: &'a D,
@@ -483,6 +517,9 @@ impl ReadFence {
         // A single scan step can open several index pages and shards.
         source.storage().checked_reads(move || async move {
             self.verify(driver, authority)
+                .await
+                .map_err(|_| StorageError::Unavailable)?;
+            self.verify_protection(driver, source, authority)
                 .await
                 .map_err(|_| StorageError::Unavailable)
         })
@@ -597,6 +634,7 @@ async fn capture<D: Driver>(
         ReadFence {
             expires_at,
             dependency: None,
+            renewable: None,
         },
         source,
         charge,
@@ -614,8 +652,8 @@ async fn initial_cursor<D: Driver>(
 ) -> Result<Cursor, Error> {
     fence.verify(driver, authority).await?;
     // A fresh pin has no registered handle that could initiate early release.
-    let mut borrow = if fence.dependency.is_some() {
-        StreamPinRead::begin(source, scan, authority).await?
+    let mut borrow = if fence.dependency.is_some() || fence.renewable.is_some() {
+        StreamPinRead::begin(driver, source, scan, authority).await?
     } else {
         None
     };
@@ -880,6 +918,10 @@ async fn opened_reply<D: Driver>(
 ) -> Result<Served, Error> {
     let fence = ReadFence::for_entry(&record.entry);
     fence.verify(driver, authority).await?;
+    if fence.renewable.is_some() {
+        let source = driver.source(record.entry.context.clone()).await?;
+        fence.verify_protection(driver, &source, authority).await?;
+    }
     let reply = match &record.entry.kind {
         Kind::Snapshot(snapshot) => Reply::SnapshotOpened(snapshot.opened.clone()),
         Kind::Stream(stream) => {
@@ -948,7 +990,7 @@ async fn reopen<D: Driver>(
     let source = driver.source(stored.entry.context.clone()).await?;
     check_namespace(driver, &source, authority).await?;
     fence.verify(driver, authority).await?;
-    let mut borrow = StreamPinRead::begin(&source, scan, authority).await?;
+    let mut borrow = StreamPinRead::begin(driver, &source, scan, authority).await?;
     let proof = scan
         .prove(&fence.checked_storage(driver, &source, authority))
         .await;
@@ -1132,11 +1174,31 @@ async fn release_stream_pin<D: Driver>(
     if awaiting_stream_sweep_cutoff(&record.entry, driver.now()) {
         return Ok(false);
     }
-    source
-        .storage()
-        .seal_stream_pin(pin.snapshot().descriptor.id, pin.pin_id(), authority.term)
-        .await
-        .map_err(|_| close_outcome_unknown())?;
+    let store = source.storage();
+    let table = pin.snapshot().descriptor.id;
+    if pin.renewable() {
+        match store
+            .current_renewable_stream_pin(table, pin.pin_id(), driver.protection_owner(authority)?)
+            .await
+        {
+            Ok(epoch) => store
+                .seal_renewable_stream_pin(table, pin.pin_id(), epoch)
+                .await
+                .map_err(|_| close_outcome_unknown())?,
+            Err(StorageError::Conflict | StorageError::NotFound) => {
+                return store
+                    .resume_reader_pin_release(table, pin.pin_id())
+                    .await
+                    .map_err(|_| close_outcome_unknown().into());
+            }
+            Err(_) => return Err(close_outcome_unknown().into()),
+        }
+    } else {
+        store
+            .seal_stream_pin(table, pin.pin_id(), authority.term)
+            .await
+            .map_err(|_| close_outcome_unknown())?;
+    }
     Ok(true)
 }
 
@@ -1156,7 +1218,8 @@ struct StreamPinRead<B: ObjectStore + 'static> {
 }
 
 impl<B: ObjectStore + 'static> StreamPinRead<B> {
-    async fn begin(
+    async fn begin<D: Driver<Store = B>>(
+        driver: &D,
         source: &Source<B>,
         scan: &PinnedScan,
         authority: Authority,
@@ -1174,14 +1237,26 @@ impl<B: ObjectStore + 'static> StreamPinRead<B> {
             pin: pin.pin_id(),
             reader: Some(reader),
         };
-        hold.source
-            .storage()
-            .begin_stream_pin_read(hold.table, hold.pin, authority.term, reader)
-            .await
-            .map_err(|error| match error {
-                StorageError::NotFound => Error::expired(),
-                _ => wire::unavailable().into(),
-            })?;
+        let store = hold.source.storage();
+        if pin.renewable() {
+            let epoch = store
+                .current_renewable_stream_pin(
+                    hold.table,
+                    hold.pin,
+                    driver.protection_owner(authority)?,
+                )
+                .await
+                .map_err(pin_read_error)?;
+            store
+                .begin_renewable_stream_pin_read(hold.table, hold.pin, epoch, reader)
+                .await
+                .map_err(pin_read_error)?;
+        } else {
+            store
+                .begin_stream_pin_read(hold.table, hold.pin, authority.term, reader)
+                .await
+                .map_err(pin_read_error)?;
+        }
         Ok(Some(hold))
     }
 
@@ -1197,6 +1272,12 @@ impl<B: ObjectStore + 'static> StreamPinRead<B> {
     }
 }
 
+fn pin_read_error(error: StorageError) -> Error {
+    match error {
+        StorageError::NotFound => Error::expired(),
+        _ => wire::unavailable().into(),
+    }
+}
 impl<B: ObjectStore + 'static> Drop for StreamPinRead<B> {
     fn drop(&mut self) {
         let Some(reader) = self.reader.take() else {
@@ -1279,7 +1360,7 @@ async fn demand<D: Driver>(
     check_namespace(&driver, &source, authority).await?;
     let scan = record.entry.scan.as_ref().ok_or_else(Error::expired)?;
     fence.verify(&driver, authority).await?;
-    let mut borrow = StreamPinRead::begin(&source, scan, authority).await?;
+    let mut borrow = StreamPinRead::begin(&driver, &source, scan, authority).await?;
     let storage = fence.checked_storage(&driver, &source, authority);
     let result = async {
         scan.prove(&storage).await?;
@@ -1348,6 +1429,9 @@ async fn demand<D: Driver>(
     };
     let published = ReadFence::for_entry(&updated.entry);
     published.verify(&driver, authority).await?;
+    published
+        .verify_protection(&driver, &source, authority)
+        .await?;
     let reply = match &output.checkpoint.outcome {
         Frame::Bytes(_) => {
             let expires_at = updated.entry.hard_expires_at();
@@ -1615,7 +1699,7 @@ async fn prefetch<D: Driver>(
         let scan = current.entry.scan.as_ref().ok_or_else(Error::expired)?;
         let fence = ReadFence::for_entry(&current.entry);
         fence.verify(driver, authority).await?;
-        let mut borrow = StreamPinRead::begin(&source, scan, authority).await?;
+        let mut borrow = StreamPinRead::begin(driver, &source, scan, authority).await?;
         let storage = fence.checked_storage(driver, &source, authority);
         let output = scan_one(
             driver,

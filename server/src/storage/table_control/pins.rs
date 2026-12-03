@@ -39,6 +39,10 @@ impl ReaderPin {
         self.hard_expires_at
     }
 
+    pub(crate) fn renewable(&self) -> bool {
+        self.renewable_version.is_some()
+    }
+
     pub(crate) fn past_stream_sweep_cutoff(&self, now: u64) -> bool {
         self.hard_expires_at
             .and_then(|expiry| expiry.checked_add(STREAM_SWEEP_GRACE_MS))

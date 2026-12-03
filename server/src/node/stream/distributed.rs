@@ -407,6 +407,19 @@ impl Driver for WorkerDriver {
         &self.0.cpu
     }
 
+    fn protection_owner(
+        &self,
+        authority: Authority,
+    ) -> Result<crate::storage::StreamProtectionOwner, ProtocolError> {
+        let signer = self.0.signer.sender();
+        Ok(crate::storage::StreamProtectionOwner {
+            run: authority.run,
+            term: authority.term,
+            incarnation: signer.incarnation().ok_or_else(wire::unavailable)?,
+            session: signer.session_id().ok_or_else(wire::unavailable)?,
+        })
+    }
+
     async fn authority(&self) -> Result<Authority, ProtocolError> {
         if self.registry().stopped.load(Ordering::Acquire) {
             return Err(wire::unavailable());
@@ -1105,6 +1118,17 @@ async fn handle(
         }
         worker.queue.streams.observe(authority)?;
         if let Some(fence) = reply_fence {
+            if fence.renewable.is_some() {
+                let driver = WorkerDriver(worker.clone(), authority.term);
+                let source = driver.source(context.clone()).await?;
+                fence
+                    .verify_protection(&driver, &source, authority)
+                    .await
+                    .map_err(|error| match error {
+                        Error::Protocol(error) => error,
+                        Error::Stream(_) => wire::unavailable(),
+                    })?;
+            }
             let now = now_ms();
             let accepted = fence.check(&worker.queue.streams, now).and_then(|()| {
                 crate::request_queue::admission::validate_context(

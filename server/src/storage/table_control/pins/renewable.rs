@@ -47,6 +47,26 @@ impl ProtectionEpoch {
 }
 
 impl<B: ObjectStore> Storage<B> {
+    pub(crate) async fn current_renewable_stream_pin(
+        &self,
+        table: Uuid,
+        pin: Uuid,
+        owner: StreamProtectionOwner,
+    ) -> Result<ProtectionEpoch, StorageError> {
+        let (state, _) = self
+            .read_stream_pin_activity(&ObjectKey::stream_pin_activity(table, pin))
+            .await?;
+        if state.terminal {
+            return Err(StorageError::NotFound);
+        }
+        let epoch = state.protection.ok_or(StorageError::InvalidCatalog)?;
+        if epoch.owner != owner {
+            return Err(StorageError::Conflict);
+        }
+        epoch.require_live()?;
+        Ok(epoch)
+    }
+
     /// The caller first records durable cleanup intent and checks its current
     /// signed owner and cursor phase. Legacy pin sweep cannot expire this pin.
     pub(crate) async fn admit_renewable_stream_pin(
