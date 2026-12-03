@@ -15,6 +15,45 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Launch-time demand-idle reservation for newly negotiated OLAP streams.
+#[cfg(feature = "olap")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OlapStreamIdle(std::num::NonZeroU64);
+
+#[cfg(feature = "olap")]
+impl Default for OlapStreamIdle {
+    fn default() -> Self {
+        Self(std::num::NonZeroU64::new(3_600_000).expect("one hour is nonzero"))
+    }
+}
+
+#[cfg(feature = "olap")]
+impl OlapStreamIdle {
+    pub(crate) fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| env::var(name))
+    }
+
+    pub(crate) fn from_lookup(
+        lookup: impl FnOnce(&str) -> Result<String, VarError>,
+    ) -> Result<Self, ConfigError> {
+        const INVALID: ConfigError = ConfigError::new(
+            "NABEDRA_OLAP_STREAM_IDLE_MS must be a positive 64-bit millisecond duration",
+        );
+        let value = match lookup("NABEDRA_OLAP_STREAM_IDLE_MS") {
+            Ok(value) => value,
+            Err(VarError::NotPresent) => return Ok(Self::default()),
+            Err(VarError::NotUnicode(_)) => return Err(INVALID),
+        };
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        value.parse().map(Self).map_err(|_| INVALID)
+    }
+
+    pub(crate) fn as_millis(self) -> u64 {
+        self.0.get()
+    }
+}
 /// Plain inputs for the future CLI parser.
 #[derive(Debug, Clone, clap::Args)]
 pub struct ServeOptions {
