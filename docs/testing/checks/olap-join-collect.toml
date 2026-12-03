@@ -7,6 +7,9 @@ tiers = ["T1"]
 command = ["bash", "-ec", '''
 NABEDRA_JOIN_SDK_PYTHON=python3 cargo test --locked --features olap-join-preview --lib api::join::tests -- --nocapture
 cargo test --locked --features olap-join-preview --lib engine::join_execution::tests -- --nocapture
+cargo test --locked --features olap-join-preview --lib join_cleanup_preflights_both_read_scopes_on_http -- --nocapture
+cargo test --locked --features olap-join-preview --lib renewable_stream_holds_retired_snapshot_until_all_owner_reads_drain -- --nocapture
+cargo test --locked --features olap-join-preview --lib st04_recovery_restores_a_complete_record_missing_from_the_new_owner -- --nocapture
 cargo test --locked --features olap-join-preview --lib external_join_merges_over_250k_pinned_rows_and_pages_all_skew_pairs -- --ignored --nocapture
 ''']
 cwd = "server"
