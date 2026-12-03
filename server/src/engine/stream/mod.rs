@@ -26,6 +26,7 @@ use serde_json::value::RawValue;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     io::{self, Write},
     sync::Arc,
@@ -734,8 +735,8 @@ impl ScanOutput for BatchEncoder {
         BatchEncoder::full(self)
     }
 
-    fn push(&mut self, scan: &PinnedScan, row: &Row) -> Result<bool, ProtocolError> {
-        BatchEncoder::push(self, scan, row)?;
+    fn push(&mut self, scan: &PinnedScan, row: Cow<'_, Row>) -> Result<bool, ProtocolError> {
+        BatchEncoder::push(self, scan, &row)?;
         Ok(true)
     }
 }
@@ -771,7 +772,7 @@ impl ScanOutput for ProjectedRows {
         self.retained >= self.limit
     }
 
-    fn push(&mut self, scan: &PinnedScan, row: &Row) -> Result<bool, ProtocolError> {
+    fn push(&mut self, scan: &PinnedScan, row: Cow<'_, Row>) -> Result<bool, ProtocolError> {
         // Match snapshot::memory_shape's retained-row accounting. Only decoded
         // output columns are copied. The primary key used solely for file
         // validation is still owned and charged by the decoder.
@@ -789,11 +790,24 @@ impl ScanOutput for ProjectedRows {
             };
         }
         self.rows.try_reserve(1).map_err(|_| resource())?;
-        let row = scan
-            .output_columns()
-            .iter()
-            .map(|name| (name.clone(), row[name].clone()))
-            .collect();
+        let columns = scan.output_columns();
+        let row = match row {
+            Cow::Owned(mut row) => {
+                // A native join only adds the primary key for shard validation.
+                // Move the decoded map, including its UTF-8 buffers, into the batch.
+                if row.len() != columns.len() && !columns.contains(&scan.table.key) {
+                    row.remove(&scan.table.key);
+                }
+                if row.len() != columns.len() {
+                    row.retain(|name, _| columns.contains(name));
+                }
+                row
+            }
+            Cow::Borrowed(row) => columns
+                .iter()
+                .map(|name| (name.clone(), row[name].clone()))
+                .collect(),
+        };
         self.rows.push(row);
         self.retained = retained;
         Ok(true)
