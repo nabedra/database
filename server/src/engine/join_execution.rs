@@ -17,7 +17,10 @@ use crate::{
     storage::{ObjectStore, ReaderPin, Storage, StorageError, join_pins::CapturedJoinPins},
     worker_pool::WorkerPool,
 };
-use std::{collections::BTreeSet, future::Future, mem::size_of, num::NonZeroUsize, sync::Arc};
+use std::{
+    collections::BTreeSet, future::Future, mem::size_of, num::NonZeroUsize, ops::ControlFlow,
+    sync::Arc,
+};
 
 #[cfg(test)]
 mod tests;
@@ -135,25 +138,48 @@ where
     F: Fn() -> Fut + Send + Sync,
     Fut: Future<Output = Result<(), StorageError>> + Send,
 {
+    execute_limited(storage, pool, pins, request, None, authorize).await
+}
+
+pub(crate) async fn execute_limited<B, F, Fut>(
+    storage: &Storage<B>,
+    pool: &WorkerPool,
+    pins: &CapturedJoinPins,
+    request: ProjectedJoin<'_>,
+    limit: Option<usize>,
+    authorize: F,
+) -> Result<JoinedRows, JoinError>
+where
+    B: ObjectStore,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Result<(), StorageError>> + Send,
+{
     let budget = JoinBudget::new(pool)?;
     let mut charge = pool.scheduler().charge_memory(0, budget.output)?;
     let mut output = ProjectedOutput::default();
     let (read, projection) = projection_input(pins, &request)?;
-    run_join(storage, pool, pins, &read, &budget, &authorize, |rows| {
-        for pair in rows {
-            let bytes = joined_row_bytes(&projection, pair)?;
-            if bytes > budget.output.saturating_sub(output.bytes) {
-                return Err(JoinError::Operation(ProtocolError::new(
-                    ErrorCode::LimitExceeded,
-                    "complete join result exceeds the collection memory budget",
-                    Outcome::NotApplied,
-                )));
+    if limit == Some(0) {
+        authorize().await.map_err(storage_failure)?;
+    } else {
+        run_join(storage, pool, pins, &read, &budget, &authorize, |rows| {
+            for pair in rows {
+                let bytes = joined_row_bytes(&projection, pair)?;
+                if bytes > budget.output.saturating_sub(output.bytes) {
+                    return Err(JoinError::Operation(ProtocolError::new(
+                        ErrorCode::LimitExceeded,
+                        "complete join result exceeds the collection memory budget",
+                        Outcome::NotApplied,
+                    )));
+                }
+                output.push(&projection, pair, bytes)?;
+                if limit == Some(output.rows.len()) {
+                    return Ok(ControlFlow::Break(()));
+                }
             }
-            output.push(&projection, pair, bytes)?;
-        }
-        Ok(())
-    })
-    .await?;
+            Ok(ControlFlow::Continue(()))
+        })
+        .await?;
+    }
     charge.shrink_to(output.bytes)?;
     Ok(JoinedRows {
         rows: output.rows,
@@ -206,7 +232,7 @@ where
                 output.flush(&mut deliver)?;
             }
         }
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     })
     .await?;
     output.flush(&mut deliver)
@@ -324,7 +350,8 @@ where
     }
 
     run_join(storage, pool, pins, &read, &budget, &authorize, |pairs| {
-        group.push_batch(pairs)
+        group.push_batch(pairs)?;
+        Ok(ControlFlow::Continue(()))
     })
     .await?;
     let result = group.finish()?;
@@ -342,7 +369,9 @@ async fn run_join<B, F, Fut>(
     read: &ReadPlan<'_>,
     budget: &JoinBudget,
     authorize: &F,
-    mut visit: impl for<'a> FnMut(&mut dyn Iterator<Item = JoinPair<'a>>) -> Result<(), JoinError>
+    mut visit: impl for<'a> FnMut(
+        &mut dyn Iterator<Item = JoinPair<'a>>,
+    ) -> Result<ControlFlow<()>, JoinError>
     + Send,
 ) -> Result<(), JoinError>
 where
@@ -443,7 +472,7 @@ where
     drop(cpu);
 
     let mut reader = ScanReader::default();
-    while !build_rows.is_empty() && !probe_cursor.exhausted() {
+    'probe: while !build_rows.is_empty() && !probe_cursor.exhausted() {
         let (next, batch, _batch_charge) = reader
             .next_projected_rows(
                 &checked,
@@ -462,14 +491,16 @@ where
         while pairs.peek().is_some() {
             let _cpu = scheduler.reserve_on(scheduler_request, 1, 0, 0).await?;
             authorize().await.map_err(storage_failure)?;
-            visit(&mut pairs.by_ref().take(1024))?;
+            if visit(&mut pairs.by_ref().take(1024))?.is_break() {
+                break 'probe;
+            }
         }
     }
     drop(reader);
     authorize().await.map_err(storage_failure)?;
     Ok(())
 }
-fn projected_scan(
+pub(super) fn projected_scan(
     pin: &ReaderPin,
     key: &str,
     columns: &[&str],

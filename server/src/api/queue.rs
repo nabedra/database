@@ -128,7 +128,26 @@ impl LocalQueue {
                 }
             });
         }
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        if cold_start {
+            super::join::spawn_cold_recovery(
+                engine.clone(),
+                self.maintenance_stop.subscribe(),
+                fence,
+            );
+        }
         Ok(fence)
+    }
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) fn join_incarnation(&self) -> Uuid {
+        self.member
+    }
+
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) async fn join_read_slot(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, ProtocolError> {
+        self.read_slots.acquire().await.map_err(|_| unavailable())
     }
     pub(super) async fn submit<B: ObjectStore + 'static>(
         self: &Arc<Self>,
@@ -527,9 +546,7 @@ impl LocalQueue {
                 self.settle_receipt(engine, receipt).await
             }
             Ok(receipt) => Ok(receipt),
-            Err(error)
-                if run != current.run_id || error == QueueError::NotFound =>
-            {
+            Err(error) if run != current.run_id || error == QueueError::NotFound => {
                 let observed = self
                     .state
                     .lock()
