@@ -124,15 +124,25 @@ def compare(connection, tables):
         check = {'case': label, 'rows': len(expected)}
         if tables is not None:
             started = perf_counter()
-            result = tables[left].inner_join(
+            query = tables[left].inner_join(
                 tables[right], left_on=join_column(left), right_on=join_column(right),
                 left_columns=list(left_columns), right_columns=list(right_columns),
             )
+            result = query.collect()
             check['request_seconds'] = perf_counter() - started
             require_equal(all(type(row) is tuple and len(row) == 2 and
                               all(type(side) is tuple for side in row) for row in result),
                           True, f'{label} result shape')
             require_equal(typed_bag(result), typed_bag(expected), label)
+            with query.stream(batch_rows=2) as batches:
+                streamed = []
+                for batch in batches:
+                    require_equal(0 < len(batch) <= 2, True, f'{label} batch length')
+                    streamed.extend(batch)
+            require_equal(typed_bag(streamed), typed_bag(expected), f'{label} streamed')
+            limited = typed_bag(query.limit(3).collect())
+            require_equal(limited.total(), min(3, len(expected)), f'{label} logical limit')
+            require_equal(limited <= typed_bag(expected), True, f'{label} limited bag')
         checks.append(check)
 
     for right in ('right', 'empty'):
@@ -142,10 +152,11 @@ def compare(connection, tables):
         check = {'case': label, 'rows': expected.total()}
         if tables is not None:
             started = perf_counter()
-            result = tables['left'].inner_join(
+            query = tables['left'].inner_join(
                 tables[right], left_on='join_key', right_on=join_column(right),
                 group_by=list(GROUPS), aggregates=AGGREGATES.copy(),
             )
+            result = query.collect()
             check['request_seconds'] = perf_counter() - started
             require_equal(all(type(row['values']['matches']) is int and
                               (row['values']['balance_cents'] is None or
@@ -153,6 +164,13 @@ def compare(connection, tables):
                           True, f'{label} aggregate scalar types')
             require_equal(Counter((tuple(row['key']), row['values']['matches'], row['values']['balance_cents'])
                                   for row in result), expected, label)
+            with query.stream(batch_rows=2) as batches:
+                streamed = Counter()
+                for batch in batches:
+                    require_equal(0 < len(batch) <= 2, True, f'{label} batch length')
+                    streamed.update((tuple(row['key']), row['values']['matches'], row['values']['balance_cents'])
+                                    for row in batch)
+            require_equal(streamed, expected, f'{label} streamed')
         checks.append(check)
     return checks
 
