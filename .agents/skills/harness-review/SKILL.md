@@ -60,6 +60,8 @@ Without a previous run it covers the last 7 days. It measures landed changes, ti
 merged, repair work, hot files, open PRs, CI queues and runtimes, and the size of the skills. It
 counts subjects and file names, so treat its repair and category numbers as pointers to read.
 
+For the delivery pilot, compare after twenty comparable requests or two weeks. Group by the original acceptance goal and target tier. Report sample size, median and p90 request-to-verified-result, incomplete requests, first-pass success, runner minutes and seven-day reopens. Keep private chat timestamps in the local ledger and publish aggregate measures. Compare like workloads before claiming a speedup.
+
 Then read, and note each delay with its source:
 
 - every merged PR's title and body, and the commits and review comments of the slowest and the most
