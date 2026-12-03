@@ -1,0 +1,24 @@
+name = "OLAP GET and INSERT during namespace version reclamation"
+module = "olap"
+command = [
+    "sh", "-eu", "-c",
+    '''
+if [ "$3" = base ]; then
+    revision="$NABEDRA_PERF_BASE_SHA"
+else
+    revision="$NABEDRA_PERF_HEAD_SHA"
+fi
+exec python3.11 scripts/testing/olap_namespace_cleanup_ab.py trial --binary "$1" --work "$2" --side "$3" --revision "$revision"
+''',
+    "olap-namespace-cleanup-benchmark", "{bin}", "{work}", "{side}",
+]
+warmup = 1
+rounds = 6
+threshold_pct = 5
+timeout_s = 480
+
+[metrics]
+"get.p50_ms" = '(?m)^get\.p50_ms=(\d+\.\d+)$'
+"get.p99_ms" = '(?m)^get\.p99_ms=(\d+\.\d+)$'
+"insert.p50_ms" = '(?m)^insert\.p50_ms=(\d+\.\d+)$'
+"insert.p99_ms" = '(?m)^insert\.p99_ms=(\d+\.\d+)$'

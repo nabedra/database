@@ -285,6 +285,9 @@ jobs:
           # spec:target, one leg each; ab_specs selects a subset (default all).
           all="cache/get-hit:cache events/publish:events olap/streaming:olap olap/streaming-sparse:olap olap/namespace:olap"
           all+=" oltp/point-update:oltp oltp/queued-update:oltp kv/store:kv sim/oltp-seeds:sim"
+          if [[ ",$AB_SPECS," == *",olap/namespace-cleanup,"* ]]; then
+            all+=" olap/namespace-cleanup:olap"
+          fi
           for spec in ${AB_SPECS//,/ }; do [[ " $all " == *" $spec:"* ]] || { echo "::error::unknown ab spec '$spec'"; exit 1; }; done
           legs=()
           for entry in $all; do
@@ -2533,9 +2536,9 @@ jobs:
       - name: Paired run
         run: |
           out="$RUNNER_TEMP/ab-out/$NAME"; mkdir -p "$out"
-          if [ "$SPEC" = olap/namespace ]; then
-            export NABEDRA_PERF_EVIDENCE="$out/trials"
-          fi
+          case "$SPEC" in
+            olap/namespace|olap/namespace-cleanup) export NABEDRA_PERF_EVIDENCE="$out/trials" ;;
+          esac
           start=$(date +%s)
           set +e
           # shellcheck disable=SC2086 # AB_ROOTS is empty or two --<side>-root options.
@@ -2544,9 +2547,12 @@ jobs:
           set -e
           echo "ab.py exit $status after $(( $(date +%s) - start )) s (base \`${AB_BASE::10}\`, head \`${TESTED_SHA::10}\`, drivers $AB_DRIVERS)" | tee -a "$GITHUB_STEP_SUMMARY"
           cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
-          if [ "$SPEC" = olap/namespace ]; then
-            python3.11 scripts/testing/olap_namespace_ab.py summary "$out" | tee "$out/workloads.md" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          case "$SPEC" in
+            olap/namespace)
+              python3.11 scripts/testing/olap_namespace_ab.py summary "$out" | tee "$out/workloads.md" >> "$GITHUB_STEP_SUMMARY" ;;
+            olap/namespace-cleanup)
+              python3.11 scripts/testing/olap_namespace_cleanup_ab.py summary "$out" | tee "$out/workloads.md" >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
           exit "$status"
       - if: always()
         uses: actions/upload-artifact@v4

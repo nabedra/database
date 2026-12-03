@@ -91,10 +91,10 @@ class CountingHandler(local_store.Handler):
         super().reply(status, body, etag, content_type, capability)
 
 
-def serve_store(path):
+def serve_store(path, handler=CountingHandler):
     local_store.initialize(path)
     with local_store.StoreServer(("127.0.0.1", 0), path, STORE_TOKEN, namespace="customer/") as store:
-        store.RequestHandlerClass = CountingHandler
+        store.RequestHandlerClass = handler
         store.counters = Counter()
         store.counter_lock = threading.Lock()
 
@@ -109,13 +109,15 @@ def serve_store(path):
 
 
 class Cluster(LocalCluster):
+    store_script = __file__
+
     def __init__(self, binary, root):
         super().__init__(binary, root, count=2, partition_size=PARTITION_SIZE)
         self.template["resources"] = WORKER_RESOURCES
 
     def start_store(self):
         self.env["TOKIO_WORKER_THREADS"] = "2"
-        self.store = self.spawn(sys.executable, __file__, "store", str(self.root / "objects.sqlite"))
+        self.store = self.spawn(sys.executable, self.store_script, "store", str(self.root / "objects.sqlite"))
         address = announcement(self.store)
         self.counter_url = f"http://{address['host']}:{address['port']}{COUNTERS_PATH}"
         return address
@@ -287,21 +289,26 @@ def phase(cluster, stages, name):
     record["object_traffic"] = dict(cluster.counters() - start_counts)
 
 
+def seed_namespace(wire, namespace_size):
+    members = {}
+    for index in range(namespace_size):
+        name = f"fixture_{index:04d}_" + "x" * 50
+        _, members[name] = wire.create(name)
+    table = next(iter(members.values()))
+    rows = [sample_row(i) for i in range(SEED_ROWS)]
+    _, inserted = wire("table.insert_many", {"table_id": table, "rows": rows})
+    assert type(inserted) is int and inserted == SEED_ROWS, inserted
+    wire.membership(members)
+    wire.rows(table, SEED_ROWS)
+    return members, table, rows
+
+
 def benchmark(cluster, stages, namespace_size, count_wire):
     wire = Wire(cluster, count_wire)
     with phase(cluster, stages, "cold_start"):
         cluster.start()
     with phase(cluster, stages, "seed"):
-        members = {}
-        for index in range(namespace_size):
-            name = f"fixture_{index:04d}_" + "x" * 50
-            _, members[name] = wire.create(name)
-        table = next(iter(members.values()))
-        rows = [sample_row(i) for i in range(SEED_ROWS)]
-        _, inserted = wire("table.insert_many", {"table_id": table, "rows": rows})
-        assert type(inserted) is int and inserted == SEED_ROWS, inserted
-        wire.membership(members)
-        wire.rows(table, SEED_ROWS)
+        members, table, rows = seed_namespace(wire, namespace_size)
 
     rng = random.Random(SEED)
     keys = [rng.randrange(SEED_ROWS) for _ in range(OPS["get"] + WARMUP)]

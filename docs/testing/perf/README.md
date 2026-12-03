@@ -17,6 +17,7 @@ python3.11 scripts/testing/ab.py docs/testing/perf/oltp/point-update.toml \
 | `olap/streaming` | Matching OLAP binaries and the streaming fixture. Set `NABEDRA_PERF_BASE_SHA`, `NABEDRA_PERF_HEAD_SHA` and `NABEDRA_PERF_FIXTURE_SHA` to the source revisions. | Medians of the steady-state next-batch p99 and the first-batch p99 across prefetch depths, dense profile. |
 | `olap/streaming-sparse` | As `olap/streaming`. | The sparse/wide profile, with ordinary requests during the stream: steady-state p50 and first-batch p99; steady-state p99 is reported. |
 | [`olap/namespace`](olap/namespace.md) | Two Linux OLAP release binaries using one raw HTTP driver. | COUNT, GET, insert, CREATE and DROP p50/p99, plus cold recovery time at 8 and 384 tables. |
+| [`olap/namespace-cleanup`](olap/namespace-cleanup.md) | Explicitly selected Linux A/B spec for the pinned pre-batch and batch revisions. | GET and insert p50/p99 during verified namespace version removals at 384 tables. |
 | `oltp/point-update` | Linux OLTP binaries and Docker. Set `NABEDRA_PERF_OLTP_IMAGE` to a locally available image with the benchmark's runtime dependencies. | Medians of the phase p50 (5%) and p99 (10%) latencies for direct updates at 20 offered requests/s. |
 | `oltp/queued-update` | As `oltp/point-update`. | The same workload with direct OLTP off, so updates take the queued path. |
 | `sim/oltp-seeds` | The release `nabedra-sim` binary, built with `RUSTFLAGS='--cfg tokio_unstable'`. | Wall time of a smoke sweep of seeds 1 to 8, each run twice for replay. |
