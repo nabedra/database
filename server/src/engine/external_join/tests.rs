@@ -138,6 +138,38 @@ fn local_spill_pages_replay_exact_bytes_and_group_all_nulls_before_publishing() 
     );
 }
 
+#[test]
+fn local_spill_rejects_a_modified_frame_before_returning_a_pair() {
+    let scratch = Scratch::new();
+    let spool = scratch.operation(1 << 20);
+    let sort = SortLimits::new(128 << 10, 4 << 10).unwrap();
+    let row = [("id".into(), Scalar::Int64(1))].into();
+    let mut left = RunBuilder::new(spool.clone(), sort).unwrap();
+    let mut right = RunBuilder::new(spool, sort).unwrap();
+    left.push_row(&row, "id", &["id"]).unwrap();
+    right.push_row(&row, "id", &["id"]).unwrap();
+    let join = SpilledJoin::new(left.finish().unwrap(), right.finish().unwrap());
+    // The test owns this unique private scratch. Corrupt only the numeric
+    // payload while leaving the lengths, type tag and join key intact.
+    let spool_dir = fs::read_dir(&scratch.parent)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = fs::read_dir(spool_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut frame = fs::read(&path).unwrap();
+    *frame.last_mut().unwrap() ^= 1;
+    fs::write(path, frame).unwrap();
+    assert!(matches!(join.collect(1024, 256 << 10),
+        Err(JoinError::Operation(error)) if error.code == ErrorCode::StorageUnavailable));
+}
+
 async fn seed(
     engine: &Engine<SimObjectStore>,
     name: &str,
@@ -251,7 +283,7 @@ async fn pinned_spill(left_rows: i64, left_hot: usize, right_hot: usize, page_ro
         .await
         .unwrap();
     let sort = SortLimits::new(512 << 10, 8 << 10).unwrap();
-    let start = std::time::Instant::now();
+    let start = nabedra_rt::time::now_std();
     let join = spill_pins(
         store,
         &pool,
@@ -272,7 +304,7 @@ async fn pinned_spill(left_rows: i64, left_hot: usize, right_hot: usize, page_ro
     )
     .await
     .unwrap();
-    let sort_ms = start.elapsed().as_millis();
+    let sort_ms = nabedra_rt::time::elapsed(start).as_millis();
 
     let request = pool.request_id();
     let verified = pool.submit_request(request, 1, 2 << 20, move |_, _| {
@@ -307,12 +339,12 @@ async fn pinned_spill(left_rows: i64, left_hot: usize, right_hot: usize, page_ro
             let columns = [SpillGroupColumn { side: Side::Right, position: 1 }];
             let aggregates = [SpillAggregate::Count { label: "matches" },
                 SpillAggregate::Sum { label: "amount", column: SpillGroupColumn { side: Side::Left, position: 1 } }];
-            let started = std::time::Instant::now();
+            let started = nabedra_rt::time::now_std();
             let groups = GroupedSpill::build(&join, spool, sort, 1 << 20, &columns, &aggregates)?;
             let values: Value = serde_json::from_slice(&groups.collect(4096, 1 << 20)?).unwrap();
             let expected_sum = (0..left_hot as i64).filter(|id| id % 17 != 0).map(|id| id % 101 - 47).sum::<i64>() * right_hot as i64;
             assert_eq!(values, json!([{"key":["all"],"values":{"matches":matches.to_string(),"amount":expected_sum}}]));
-            Ok((pages, started.elapsed().as_millis()))
+            Ok((pages, nabedra_rt::time::elapsed(started).as_millis()))
         };
         Ok(verify())
     }).await.unwrap().receive().await.unwrap();

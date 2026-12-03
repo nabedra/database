@@ -8,6 +8,7 @@ use crate::{
     node::spool::{SpoolOperation, SpoolPayload, SpoolReader, SpoolWriter},
     protocol::Row,
 };
+use sha2::{Digest, Sha256};
 use std::{
     io::{BufReader, Read, Seek, SeekFrom},
     mem::size_of,
@@ -17,7 +18,9 @@ use std::{
 const FAN_IN: usize = 8;
 const IO_BYTES: usize = 8 * 1024;
 const BOOKKEEPING: usize = 16 * 1024;
-const PREFIX: usize = size_of::<u32>();
+const LENGTH_BYTES: usize = size_of::<u32>();
+const CHECKSUM_BYTES: usize = 32;
+const PREFIX: usize = LENGTH_BYTES + CHECKSUM_BYTES;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SortLimits {
@@ -290,9 +293,9 @@ impl RunReader {
                 .seek(SeekFrom::Start(position))
                 .map_err(|_| corrupt())?;
         }
-        let mut length = [0; PREFIX];
-        input.read_exact(&mut length).map_err(|_| corrupt())?;
-        let length = u32::from_le_bytes(length) as usize;
+        let mut prefix = [0; PREFIX];
+        input.read_exact(&mut prefix).map_err(|_| corrupt())?;
+        let length = u32::from_le_bytes(prefix[..LENGTH_BYTES].try_into().unwrap()) as usize;
         let next = position
             .checked_add(PREFIX as u64)
             .and_then(|p| p.checked_add(length as u64))
@@ -303,6 +306,10 @@ impl RunReader {
         }
         self.data.resize(length, 0);
         input.read_exact(&mut self.data).map_err(|_| corrupt())?;
+        let checksum: [u8; CHECKSUM_BYTES] = Sha256::digest(&self.data).into();
+        if checksum != prefix[LENGTH_BYTES..] {
+            return Err(corrupt());
+        }
         Record::parse(&self.data)?;
         self.position = Some(position);
         self.next = next;
@@ -344,7 +351,10 @@ impl RunWriter {
     }
 
     fn write(&mut self, frame: &[u8]) -> Result<(), JoinError> {
-        self.append(&(frame.len() as u32).to_le_bytes())?;
+        let mut prefix = [0; PREFIX];
+        prefix[..LENGTH_BYTES].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+        prefix[LENGTH_BYTES..].copy_from_slice(&Sha256::digest(frame));
+        self.append(&prefix)?;
         self.append(frame)
     }
 
