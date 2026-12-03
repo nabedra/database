@@ -11,8 +11,11 @@ lowest_regression = "server/src/storage/table_control/tests.rs::retired_descript
 seed = "unknown"
 why_not_caught = "The original membership test described the captured UUID before a new fence. A retired head removed from the namespace keeps its earlier fence after takeover."
 invariant_added = "A retired UUID returns NotFound after cold restart and name reuse. The successor remains visible, and stale fences or object-store failures on live heads remain storage errors."
-fix_commits = []
+fix_commits = ["8a0b28c610d261ecec9e24f6d476a87482a1452b"]
 revert_patch_ok = false
-status = "open"
-owner = "zPy52"
-expires = "2027-01-02"
+# The cold restart returned storage_unavailable on f2d6b494 in
+# https://github.com/nabedra/database/actions/runs/46918301303. Capacity passed
+# on 8a0b28c6 in https://github.com/nabedra/database/actions/runs/46923237354.
+# The focused regression passed 50/50 in
+# https://github.com/nabedra/database/actions/runs/46926228957
+# (olap-growth-repeat-library). The full revert conflicts at bdf8d679.

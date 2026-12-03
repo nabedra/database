@@ -10,8 +10,8 @@ lowest_regression = "server/tests/engine_write.rs::endpoint_contention_leaves_id
 seed = "unknown"
 why_not_caught = "The endpoint budget test checked an intrinsic size violation without retrying an identified mutation after temporary pressure."
 invariant_added = "A temporary worker memory refusal creates no durable decision. Releasing the held charge lets the same request ID and body commit once and replay the successful response."
-fix_commits = []
+fix_commits = ["fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6"]
 revert_patch_ok = false
-status = "open"
-owner = "PR #214"
-expires = "2026-12-09"
+# The same-identity retry regression passed 50/50 in
+# https://github.com/nabedra/database/actions/runs/46926228957
+# (olap-growth-repeat-integration). The full revert conflicts at bdf8d679.

@@ -10,10 +10,8 @@ lowest_regression = "server/tests/engine_write.rs::concurrent_writes_release_end
 seed = "unknown"
 why_not_caught = "Previous shard tests did not overlap external-fence ownership with an otherwise feasible worker grant."
 invariant_added = "Pending writes retain compact fences. If a running read or write holds decoded fences and cannot acquire its next memory grant, it releases those buffers and reports retryable contention without waiting."
-fix_commits = []
+fix_commits = ["fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6"]
 revert_patch_ok = false
-status = "open"
-owner = "PR #214"
-expires = "2026-12-09"
-# The local scheduler regression passed. The two-table barrier and single-worker
-# multi-shard regressions await linked execution.
+# The two-table contention and single-worker multi-shard regressions each
+# passed 50/50 in https://github.com/nabedra/database/actions/runs/46926228957
+# (olap-growth-repeat-integration). The full revert conflicts at bdf8d679.

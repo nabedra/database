@@ -10,10 +10,11 @@ lowest_regression = "server/src/node/stream/state.rs::replicated_stream_entry_ro
 seed = 10030864465722282693
 why_not_caught = "Direct cursor tests did not decode through the internally tagged stream entry used during coordinator recovery."
 invariant_added = "Replicated entry decoding preserves the checkpoint's exact numeric limit, including limits above u64::MAX."
-fix_commits = []
+fix_commits = ["fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6"]
 revert_patch_ok = false
-status = "open"
-owner = "PR #214"
-expires = "2026-12-09"
-# The f2d6b494 CI simulation failed at this seed. An isolated tagged-Serde
-# probe reproduced the failure at 4 and 2^64 and passed with the new decoder.
+# Seed 10030864465722282693 failed on f2d6b494 in
+# https://github.com/nabedra/database/actions/runs/46918301303. An isolated
+# tagged-Serde probe reproduced the failure at 4 and 2^64. The replicated
+# checkpoint regression passed 50/50 in
+# https://github.com/nabedra/database/actions/runs/46926228957
+# (olap-growth-repeat-library). The full revert conflicts at bdf8d679.
