@@ -190,6 +190,28 @@ describes the same rules in full. Joins, `HAVING`, expressions inside
 aggregates, distinct counts and time bucketing are not available; for a per-day
 chart, store the day in its own column and group by it.
 
+## Native inner join preview
+
+Use the SDK from this branch with an OLAP server built with
+`olap-join-preview`. Open both tables through the same database connection.
+For example, to group matching supplier sales by nation:
+
+```ts
+const sales = await suppliers.innerJoin(nations, {
+  leftOn: "nation", rightOn: "nation",
+  groupBy: [["right", "name"]],
+  aggregates: { orders: ["count"], total: ["sum", "left", "cents"] },
+}).collect()
+```
+
+Groups contain a `key` array and labeled aggregate `values`. For individual
+matches, specify `leftColumns` and `rightColumns` in place of the grouping
+and aggregates. The result contains one pair of projected arrays for each
+match, including all duplicates. Null join keys match no row. A collection
+that exceeds the server's result budget raises `LimitExceededError`. Use
+`.limit(n)` to request at most `n` pairs or finished groups. Join streaming
+is under development.
+
 ## Streaming
 
 Queries can also stream their results in batches:
