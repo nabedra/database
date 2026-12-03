@@ -55,6 +55,21 @@ def run_olap(url, action, inputs):
         if action == "describe_id":
             table = db.table_by_id(inputs["table_id"])
             return {"name": table.name, "table_id": table.id}
+        if action == "list":
+            return [{"name": table.name, "table_id": table.id} for table in db.tables()]
+        if action in ("create", "insert_many", "drop"):
+            table = db.create_table(inputs["monitor_table"], {"active": bool, "age": int, "id": str}, "id")
+            if action == "create":
+                return {"name": table.name, "table_id": table.id}
+            if action == "insert_many":
+                result = table.insert_many([
+                    {"active": True, "age": int(inputs["insert_age"]), "id": inputs["insert_id"]},
+                    {"active": False, "age": int(inputs["minimum_age"]), "id": "second"},
+                ])
+                if type(result) is not int:
+                    raise AssertionError("Expected a numeric batch count")
+                return result
+            return table.drop()
         table = db.table(inputs["table"])
         if action == "count_unbounded":
             return integer_text(table.query().count())

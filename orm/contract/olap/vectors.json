@@ -1,6 +1,7 @@
 {
   "input": {
     "table": "users",
+    "monitor_table": "mon_host_20261202",
     "table_id": "00000000-0000-0000-0000-000000000010",
     "minimum_age": "9007199254740993",
     "insert_age": "9223372036854775807",
@@ -8,6 +9,110 @@
     "limit": 2
   },
   "operations": {
+    "create": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.create\",\"payload\":{\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000011\",\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\",\"column_ids\":{\"active\":1,\"age\":2,\"id\":3}}}"
+      },
+      "result": {
+        "name": "mon_host_20261202",
+        "table_id": "00000000-0000-0000-0000-000000000011"
+      }
+    },
+    "insert_many": {
+      "setup": [
+        "create"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.insert_many\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000011\",\"rows\":[{\"active\":true,\"age\":9223372036854775807,\"id\":\"雪\"},{\"active\":false,\"age\":9007199254740993,\"id\":\"second\"}]}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":2}"
+      },
+      "result": 2
+    },
+    "list_unsupported": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"unsupported_operation\",\"message\":\"unsupported operation\",\"outcome\":\"not_applied\"}}"
+      },
+      "result": null
+    },
+    "list": {
+      "setup": [
+        "list_unsupported"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list\",\"payload\":{}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"00000000-0000-0000-0000-000000000011\",\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\",\"column_ids\":{\"active\":1,\"age\":2,\"id\":3}}]}"
+      },
+      "result": [
+        {
+          "name": "mon_host_20261202",
+          "table_id": "00000000-0000-0000-0000-000000000011"
+        }
+      ]
+    },
+    "drop": {
+      "setup": [
+        "create"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.drop\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000011\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":null}"
+      },
+      "result": null
+    },
     "membership_first": {
       "setup": [],
       "request": {
@@ -319,6 +424,74 @@
     }
   },
   "cases": [
+    {
+      "name": "create returns the new table identity",
+      "operation": "create"
+    },
+    {
+      "name": "create rejects a name conflict",
+      "operation": "create",
+      "response": {
+        "status": 409,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"conflict\",\"message\":\"table name already exists\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "ConflictError",
+        "status_code": 409,
+        "code": "conflict",
+        "outcome": "not_applied",
+        "message": "table name already exists"
+      }
+    },
+    {
+      "name": "batch insert preserves wide integers and returns the full numeric count",
+      "operation": "insert_many"
+    },
+    {
+      "name": "partial batch confirmation leaves the write uncertain",
+      "operation": "insert_many",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":1}"
+      },
+      "error": {
+        "type": "UnknownOutcomeError",
+        "status_code": 200,
+        "code": "outcome_unknown",
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "legacy table list returns descriptors on unsupported pagination",
+      "operation": "list"
+    },
+    {
+      "name": "legacy table list accepts an empty catalog",
+      "operation": "list",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[]}"
+      },
+      "result": []
+    },
+    {
+      "name": "drop uses the table identity and accepts null",
+      "operation": "drop"
+    },
+    {
+      "name": "drop reports a missing table generation",
+      "operation": "drop",
+      "response": {
+        "status": 404,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"not_found\",\"message\":\"table not found\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "NotFoundError",
+        "status_code": 404,
+        "code": "not_found",
+        "outcome": "not_applied"
+      }
+    },
     {
       "name": "count exceeds u64 with exact decimal digits",
       "operation": "count_unbounded"
