@@ -18,7 +18,7 @@ use crate::{
     scheduling::MemoryCharge,
     storage::{
         CatalogFence, ObjectStore, Storage, StorageError,
-        join_pins::{JoinPinAttempt, JoinPinOwner},
+        join_pins::{JoinPinActivity, JoinPinEvent, JoinPinOwner},
     },
 };
 use bytes::Bytes;
@@ -177,7 +177,10 @@ async fn process<B: ObjectStore + 'static>(
         };
         let cleanup = state.queue.join_cleanup();
         let lease = cleanup.reserve()?;
-        let attempts = Mutex::new(Vec::new());
+        let operation = cleanup
+            .activity
+            .admit()
+            .ok_or_else(|| not_applied(ErrorCode::Overloaded, "join cleanup admission is full"))?;
         let store = state.engine.storage();
         let result = run_scoped_recorded(
             store,
@@ -191,11 +194,12 @@ async fn process<B: ObjectStore + 'static>(
                 }
                 standalone_fence(store, owner.fence).await
             },
-            |attempt| attempts.lock().unwrap().push(attempt),
+            |attempt| operation.record(attempt),
         )
         .await;
+        let confirmed = operation.finish();
         if result.is_err() {
-            cleanup.defer(lease, owner, attempts.into_inner().unwrap());
+            cleanup.defer(lease, owner, confirmed);
         }
         let encoded = result?;
         charge.shrink_to(encoded.body.capacity() as u64 + 128)?;
@@ -300,7 +304,7 @@ pub(crate) async fn run_scoped_recorded<B, F, Fut>(
     request: &JoinRequest,
     scratch: Option<Arc<SpoolOperation>>,
     authorize: F,
-    on_intent: impl Fn(JoinPinAttempt) + Send + Sync,
+    on_intent: impl Fn(JoinPinEvent) + Send + Sync,
 ) -> Result<EncodedResponse, ProtocolError>
 where
     B: ObjectStore,
@@ -442,19 +446,21 @@ const RECOVERY_SLOTS: usize = 32;
 
 pub(super) struct JoinCleanup {
     slots: Arc<tokio::sync::Semaphore>,
+    activity: JoinPinActivity,
     pending: Mutex<VecDeque<Drained>>,
 }
 
 struct Drained {
     _slot: tokio::sync::OwnedSemaphorePermit,
     owner: JoinPinOwner,
-    attempts: Vec<JoinPinAttempt>,
+    attempts: Vec<Uuid>,
 }
 
 impl JoinCleanup {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             slots: Arc::new(tokio::sync::Semaphore::new(RECOVERY_SLOTS)),
+            activity: JoinPinActivity::new(),
             pending: Mutex::new(VecDeque::new()),
         })
     }
@@ -470,7 +476,7 @@ impl JoinCleanup {
         &self,
         slot: tokio::sync::OwnedSemaphorePermit,
         owner: JoinPinOwner,
-        attempts: Vec<JoinPinAttempt>,
+        attempts: Vec<Uuid>,
     ) {
         if !attempts.is_empty() {
             self.pending.lock().unwrap().push_back(Drained {
@@ -490,10 +496,10 @@ impl JoinCleanup {
         let Some(mut entry) = entry else {
             return Ok(());
         };
-        while let Some(attempt) = entry.attempts.last_mut() {
+        while let Some(&attempt) = entry.attempts.last() {
             let expected = entry.owner;
             let result = store
-                .settle_join_pin_attempt(attempt, |actual| async move {
+                .settle_join_pin_intent(attempt, |actual| async move {
                     if actual != expected || actual.fence != fence {
                         return Err(StorageError::Conflict);
                     }
@@ -515,19 +521,31 @@ pub(super) fn spawn_recovery<B: ObjectStore + 'static>(
     mut stop: tokio::sync::watch::Receiver<bool>,
     fence: CatalogFence,
     cold_start: bool,
+    incarnation: Uuid,
     cleanup: Arc<JoinCleanup>,
 ) {
     nabedra_rt::task::spawn(async move {
         let mut after = None;
+        let mut live_after = None;
         loop {
             let result = tokio::select! {
                 _ = stop.changed() => break,
                 result = async {
-                    cleanup.reap(engine.storage(), fence).await?;
+                    let confirmed = cleanup.reap(engine.storage(), fence).await;
+                    if cleanup.activity.started() {
+                        live_after = recover_live_page(
+                            engine.storage(),
+                            fence,
+                            incarnation,
+                            &cleanup.activity,
+                            live_after,
+                        )
+                        .await?;
+                    }
                     if cold_start {
                         after = recover_page(engine.storage(), fence, after).await?;
                     }
-                    Ok(())
+                    confirmed
                 } => result,
             };
             match result {
@@ -542,6 +560,25 @@ pub(super) fn spawn_recovery<B: ObjectStore + 'static>(
         }
     });
 }
+
+async fn recover_live_page<B: ObjectStore>(
+    store: &Storage<B>,
+    fence: CatalogFence,
+    incarnation: Uuid,
+    activity: &JoinPinActivity,
+    after: Option<Uuid>,
+) -> Result<Option<Uuid>, StorageError> {
+    standalone_fence(store, fence).await?;
+    store
+        .sweep_live_join_pin_intents(after, activity, incarnation, |owner| async move {
+            if owner.fence != fence {
+                return Err(StorageError::NotFound);
+            }
+            standalone_fence(store, fence).await
+        })
+        .await
+}
+
 /// Only invoked after the explicit standalone cold-start contract, where the
 /// operator has confirmed the former serving process or processes have exited.
 /// Fencing by itself does not prove death. Skip intents still in the live run.

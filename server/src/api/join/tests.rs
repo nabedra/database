@@ -322,7 +322,7 @@ async fn live_recovery_reaps_unconfirmed_join_intents() {
     let left = table(&engine, "a").await;
     let right = table(&engine, "b").await;
     let store = engine.storage();
-    let cleanup = JoinCleanup::new();
+    let cleanup = JoinPinActivity::new();
     let owner = JoinPinOwner {
         request: Uuid::from_u128(3),
         incarnation: Uuid::from_u128(4),
@@ -338,10 +338,18 @@ async fn live_recovery_reaps_unconfirmed_join_intents() {
     .unwrap();
 
     // Keep an unrelated live attempt even with identical owner metadata.
+    let live_operation = cleanup.admit().unwrap();
     let live_pair = store
-        .capture_join_pins(left, right, owner, |_| standalone_fence(store, fence))
+        .capture_join_pins_recorded(
+            left,
+            right,
+            owner,
+            |_| standalone_fence(store, fence),
+            |attempt| live_operation.record(attempt),
+        )
         .await
         .unwrap();
+    let sweep = |after| recover_live_page(store, fence, owner.incarnation, &cleanup, after);
     for fault in [
         Fault::Status(404),
         Fault::LostResponse,
@@ -353,8 +361,7 @@ async fn live_recovery_reaps_unconfirmed_join_intents() {
         if lost {
             backend.inject(Rule::get(INTENTS, Fault::Status(503)));
         }
-        let lease = cleanup.reserve().unwrap();
-        let attempts = Mutex::new(Vec::new());
+        let operation = cleanup.admit().unwrap();
         assert!(
             run_scoped_recorded(
                 store,
@@ -363,20 +370,12 @@ async fn live_recovery_reaps_unconfirmed_join_intents() {
                 &request,
                 None,
                 |_| standalone_fence(store, fence),
-                |attempt| attempts.lock().unwrap().push(attempt),
+                |attempt| operation.record(attempt),
             )
             .await
             .is_err()
         );
-        cleanup.defer(lease, owner, attempts.into_inner().unwrap());
-        assert_eq!(
-            cleanup.slots.available_permits(),
-            if lost || delayed {
-                RECOVERY_SLOTS - 1
-            } else {
-                RECOVERY_SLOTS
-            }
-        );
+        assert!(operation.finish().is_empty());
 
         if delayed {
             for _ in 0..3 {
@@ -384,29 +383,44 @@ async fn live_recovery_reaps_unconfirmed_join_intents() {
                     store.list_join_pin_intents(None, 4).await.unwrap().attempts,
                     [live_pair.attempt()]
                 );
-                assert_eq!(
-                    cleanup.reap(store, fence).await,
-                    Err(StorageError::Ambiguous)
-                );
+                assert_eq!(sweep(None).await.unwrap(), None);
             }
             assert_eq!(backend.delayed_len(), 1);
             backend.apply_delayed();
         }
-        let visible = store.list_join_pin_intents(None, 4).await.unwrap();
-        assert_eq!(visible.attempts.len(), if lost || delayed { 2 } else { 1 });
-        cleanup.reap(store, fence).await.unwrap();
+        if lost || delayed {
+            let visible = store.list_join_pin_intents(None, 4).await.unwrap();
+            assert_eq!(visible.attempts.len(), 2);
+            assert_eq!(sweep(None).await.unwrap(), None);
+        }
         assert_eq!(
             store.list_join_pin_intents(None, 4).await.unwrap().attempts,
             [live_pair.attempt()],
             "live retry must remove the failed request's exact intent; lost response: {lost}"
         );
-        assert_eq!(cleanup.slots.available_permits(), RECOVERY_SLOTS);
         for (table, pin) in [(left, live_pair.left()), (right, live_pair.right())] {
             let head = store.load_table_head(table).await.unwrap();
             assert_eq!(head.reader_pins().collect::<Vec<_>>(), [pin.pin_id()]);
         }
     }
 
+    let operation = cleanup.admit().unwrap();
+    let result = run_scoped_recorded(
+        store,
+        engine.worker_pool(),
+        owner,
+        &request,
+        None,
+        |_| standalone_fence(store, fence),
+        |attempt| operation.record(attempt),
+    )
+    .await
+    .unwrap();
+    assert_eq!(operation.finish().len(), 1);
+    assert_eq!(result.status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&result.body).unwrap();
+    assert_eq!(response["data"]["rows"].as_array().unwrap().len(), 4);
+    assert_eq!(live_operation.finish(), [live_pair.attempt()]);
     store
         .settle_join_pin_intent(live_pair.attempt(), |_| standalone_fence(store, fence))
         .await

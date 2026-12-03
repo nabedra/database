@@ -1281,8 +1281,7 @@ async fn collect_join(
     };
     let scratch = worker.join_spool_operation()?;
     let cleanup = &worker.queue.join_retry;
-    let cleanup_lease = cleanup.reserve(worker, context.as_ref())?;
-    let attempts = std::sync::Mutex::new(Vec::new());
+    let (lease, operation) = cleanup.reserve(worker, context.as_ref())?;
     let result = join::run_scoped_recorded(
         store,
         pool,
@@ -1290,13 +1289,17 @@ async fn collect_join(
         &request,
         Some(scratch),
         authorize,
-        |attempt| attempts.lock().unwrap().push(attempt),
+        |attempt| operation.record(attempt),
     )
     .await;
+    let confirmed = operation.finish();
     if result.is_err() {
-        // The detached owner has finished every read and spill job. The
-        // exact attempts it registered can now be settled by maintenance.
-        cleanup.defer(cleanup_lease, owner, attempts.into_inner().unwrap());
+        cleanup.defer(lease, owner, confirmed);
+    }
+    if let Some(context) = context.as_ref()
+        && let Err(error) = cleanup.remember_scope(worker, context)
+    {
+        tracing::debug!(?error, "could not retain join sweep scope");
     }
     let encoded = result.unwrap_or_else(|error| {
         crate::api::response::encode_error(Some(request.request_id()), error)

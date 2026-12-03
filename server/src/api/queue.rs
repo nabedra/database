@@ -138,6 +138,7 @@ impl LocalQueue {
             self.maintenance_stop.subscribe(),
             fence,
             cold_start,
+            self.member,
             self.join_cleanup.clone(),
         );
         Ok(fence)

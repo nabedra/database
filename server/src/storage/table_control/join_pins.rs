@@ -1,7 +1,15 @@
 //! Common-cut capture under an immutable, namespace-scoped cleanup intent.
 use super::*;
 use crate::storage::listing::{JOIN_PIN_INTENTS_PREFIX, validate_limit, validate_version_page};
-use std::future::Future;
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const JOIN_PIN_INTENT_FORMAT: u32 = 1;
 
@@ -13,11 +21,84 @@ pub(crate) struct JoinPinOwner {
     pub(crate) fence: CatalogFence,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum JoinPinAttempt {
-    MayHavePins(Uuid),
-    Unconfirmed(Uuid),
-    ConfirmedWithoutPins(Uuid),
+const ACTIVE_OPERATIONS: usize = 32;
+
+pub(crate) struct JoinPinActivity {
+    slots: Arc<Semaphore>,
+    active: Mutex<HashSet<Uuid>>,
+    started: AtomicBool,
+}
+
+pub(crate) struct JoinPinOperation<'a> {
+    activity: &'a JoinPinActivity,
+    slot: Option<OwnedSemaphorePermit>,
+    attempts: Mutex<Vec<Uuid>>,
+    confirmed: Mutex<Vec<Uuid>>,
+}
+
+pub(crate) enum JoinPinEvent {
+    Started(Uuid),
+    Confirmed(Uuid),
+    Unconfirmed,
+}
+
+impl JoinPinActivity {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(ACTIVE_OPERATIONS)),
+            active: Mutex::new(HashSet::new()),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn admit(&self) -> Option<JoinPinOperation<'_>> {
+        Some(JoinPinOperation {
+            activity: self,
+            slot: Some(self.slots.clone().try_acquire_owned().ok()?),
+            attempts: Mutex::new(Vec::new()),
+            confirmed: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn is_active(&self, attempt: Uuid) -> bool {
+        self.active.lock().unwrap().contains(&attempt)
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+}
+
+impl JoinPinOperation<'_> {
+    pub(crate) fn record(&self, event: JoinPinEvent) {
+        match event {
+            JoinPinEvent::Started(attempt) => {
+                self.activity.active.lock().unwrap().insert(attempt);
+                self.attempts.lock().unwrap().push(attempt);
+            }
+            JoinPinEvent::Confirmed(attempt) => self.confirmed.lock().unwrap().push(attempt),
+            JoinPinEvent::Unconfirmed => self.activity.started.store(true, Ordering::Release),
+        }
+    }
+
+    /// Call only after all work using this operation's pins has drained.
+    pub(crate) fn finish(mut self) -> Vec<Uuid> {
+        let mut active = self.activity.active.lock().unwrap();
+        for attempt in self.attempts.get_mut().unwrap().drain(..) {
+            active.remove(&attempt);
+        }
+        std::mem::take(self.confirmed.get_mut().unwrap())
+    }
+}
+
+impl Drop for JoinPinOperation<'_> {
+    fn drop(&mut self) {
+        if !self.attempts.get_mut().unwrap().is_empty() {
+            // A cancelled or unwound owner has not proved drain. Protect its
+            // attempts and keep their slot until the process exits.
+            self.slot.take().unwrap().forget();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +224,7 @@ impl<B: ObjectStore> Storage<B> {
         right: Uuid,
         owner: JoinPinOwner,
         authorize: F,
-        on_intent: impl Fn(JoinPinAttempt) + Send + Sync,
+        on_intent: impl Fn(JoinPinEvent) + Send + Sync,
     ) -> Result<CapturedJoinPins, StorageError>
     where
         F: Fn(JoinPinOwner) -> Fut + Send + Sync,
@@ -184,36 +265,16 @@ impl<B: ObjectStore> Storage<B> {
             };
             intent.validate(self.namespace.as_str(), attempt)?;
             let bytes = bounded(&intent, SMALL_CONTROL_BYTES)?;
-            let write = self.put(&key, bytes.clone(), WriteCondition::Create).await;
-            match write {
-                Ok(ref etag) if !etag.is_empty() => {}
-                Ok(_) | Err(StorageError::Conflict | StorageError::Ambiguous) => {
-                    let confirmation = self
-                        .read(&key, SMALL_CONTROL_BYTES)
-                        .await
-                        .map_err(uncertain_absence)
-                        .and_then(|object| {
-                            if object.bytes == bytes {
-                                Ok(())
-                            } else {
-                                Err(StorageError::Conflict)
-                            }
-                        });
-                    if let Err(error) = confirmation {
-                        if write != Err(StorageError::Conflict) {
-                            on_intent(JoinPinAttempt::Unconfirmed(attempt));
-                        }
-                        join_storage_trace("confirm_intent", error);
-                        return Err(error);
+            on_intent(JoinPinEvent::Started(attempt));
+            self.write_immutable(&key, bytes, SMALL_CONTROL_BYTES)
+                .await
+                .inspect_err(|error| {
+                    if *error != StorageError::NotFound {
+                        on_intent(JoinPinEvent::Unconfirmed);
                     }
-                }
-                Err(error) => {
-                    join_storage_trace("confirm_intent", error);
-                    return Err(error);
-                }
-            }
-
-            on_intent(JoinPinAttempt::MayHavePins(attempt));
+                    join_storage_trace("confirm_intent", *error);
+                })?;
+            on_intent(JoinPinEvent::Confirmed(attempt));
             let result = async {
                 authorize(owner)
                     .await
@@ -364,37 +425,11 @@ impl<B: ObjectStore> Storage<B> {
         F: Fn(JoinPinOwner) -> Fut + Send + Sync,
         Fut: Future<Output = Result<(), StorageError>> + Send,
     {
-        self.settle_join_pin_attempt(
-            &mut JoinPinAttempt::MayHavePins(attempt),
-            authorize_settlement,
-        )
-        .await
-    }
-
-    pub(crate) async fn settle_join_pin_attempt<F, Fut>(
-        &self,
-        attempt: &mut JoinPinAttempt,
-        authorize_settlement: F,
-    ) -> Result<(), StorageError>
-    where
-        F: Fn(JoinPinOwner) -> Fut + Send + Sync,
-        Fut: Future<Output = Result<(), StorageError>> + Send,
-    {
-        let id = match *attempt {
-            JoinPinAttempt::MayHavePins(id)
-            | JoinPinAttempt::Unconfirmed(id)
-            | JoinPinAttempt::ConfirmedWithoutPins(id) => id,
-        };
         let record = match self
-            .read(&ObjectKey::join_pin_intent(id), SMALL_CONTROL_BYTES)
+            .read(&ObjectKey::join_pin_intent(attempt), SMALL_CONTROL_BYTES)
             .await
         {
             Ok(record) => record,
-            // This Create may still apply. Keep the bounded recovery slot
-            // until the exact intent is visible under current authority.
-            Err(StorageError::NotFound) if matches!(attempt, JoinPinAttempt::Unconfirmed(_)) => {
-                return Err(StorageError::Ambiguous);
-            }
             Err(StorageError::NotFound) => return Ok(()),
             Err(error) => {
                 join_storage_trace("read_intent_for_settlement", error);
@@ -402,17 +437,45 @@ impl<B: ObjectStore> Storage<B> {
             }
         };
         let intent: JoinPinIntent = object(&record.bytes, SMALL_CONTROL_BYTES)?;
-        intent.validate(self.namespace.as_str(), id)?;
+        intent.validate(self.namespace.as_str(), attempt)?;
         authorize_settlement(intent.owner).await?;
-        if matches!(attempt, JoinPinAttempt::MayHavePins(_)) {
-            self.release_join_pin_targets(&intent).await?;
-            authorize_settlement(intent.owner).await?;
-        } else {
-            // There was exactly one Create and no pin admission on this path.
-            // Remember visibility across a possibly applied version deletion.
-            *attempt = JoinPinAttempt::ConfirmedWithoutPins(id);
+        self.release_join_pin_targets(&intent).await?;
+        authorize_settlement(intent.owner).await?;
+        self.delete_join_pin_intent(attempt).await
+    }
+
+    pub(crate) async fn sweep_live_join_pin_intents<F, Fut>(
+        &self,
+        after: Option<Uuid>,
+        activity: &JoinPinActivity,
+        incarnation: Uuid,
+        authorize: F,
+    ) -> Result<Option<Uuid>, StorageError>
+    where
+        F: Fn(JoinPinOwner) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<(), StorageError>> + Send,
+    {
+        let page = self.list_join_pin_intents(after, 16).await?;
+        for attempt in page.attempts {
+            let result = self
+                .settle_join_pin_intent(attempt, |owner| {
+                    let authorize = &authorize;
+                    async move {
+                        if owner.incarnation != incarnation || activity.is_active(attempt) {
+                            return Err(StorageError::NotFound);
+                        }
+                        authorize(owner).await
+                    }
+                })
+                .await;
+            if let Err(error) = result
+                && error != StorageError::NotFound
+            {
+                // Continue past a broken record and revisit it after wrap.
+                tracing::warn!(?error, "live join pin intent sweep will retry");
+            }
         }
-        self.delete_join_pin_intent(id).await
+        Ok(page.next)
     }
 
     async fn release_join_pin_targets(&self, intent: &JoinPinIntent) -> Result<(), StorageError> {
