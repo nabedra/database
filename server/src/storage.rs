@@ -420,6 +420,17 @@ pub trait ObjectStore: Send + Sync {
     ) -> impl Future<Output = Result<VersionPage, StorageError>> + Send {
         async { Err(StorageError::Unavailable) }
     }
+
+    /// Adapters with separately deployed maintenance allowlists can check
+    /// join-intent discovery and exact-version lookup before admission.
+    fn preflight_join_cleanup(
+        &self,
+        _prefix: &str,
+        _fresh_key: &str,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Idempotent removal of the exact key/version, without making a delete marker.
     fn delete_version(
         &self,
@@ -471,6 +482,15 @@ where
     async fn authorize_get(&self, key: &str) -> Result<(), ObjectAccessError> {
         (self.check)().await.map_err(ObjectAccessError::Storage)?;
         self.backend.authorize_get(key).await
+    }
+
+    async fn preflight_join_cleanup(
+        &self,
+        prefix: &str,
+        fresh_key: &str,
+    ) -> Result<(), StorageError> {
+        (self.check)().await?;
+        self.backend.preflight_join_cleanup(prefix, fresh_key).await
     }
 
     async fn put(

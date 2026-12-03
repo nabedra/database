@@ -78,6 +78,21 @@ impl ObjectStore for RuntimeStore {
             Self::S3(s) => Box::pin(s.list_versions(prefix, cursor, limit)).await,
         }
     }
+    async fn preflight_join_cleanup(
+        &self,
+        prefix: &str,
+        fresh_key: &str,
+    ) -> Result<(), StorageError> {
+        match self {
+            Self::Http(store) => store.preflight_join_cleanup(prefix, fresh_key).await,
+            #[cfg(test)]
+            Self::Fixture { backend, .. } => {
+                backend.preflight_join_cleanup(prefix, fresh_key).await
+            }
+            #[cfg(feature = "s3")]
+            Self::S3(_) => Ok(()),
+        }
+    }
     async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {
         match self {
             Self::Http(s) => s.delete_version(key, version_id).await,

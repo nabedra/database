@@ -159,6 +159,15 @@ impl<B: ObjectStore> Storage<B> {
                     .inspect_err(|error| join_storage_trace("right_preflight", *error))?;
             }
             let attempt = nabedra_rt::ids::uuid_v4();
+            let key = ObjectKey::join_pin_intent(attempt);
+            let namespace = self.namespace.as_str();
+            self.backend
+                .preflight_join_cleanup(
+                    &format!("{namespace}{JOIN_PIN_INTENTS_PREFIX}"),
+                    &format!("{namespace}{}", key.as_str()),
+                )
+                .await
+                .inspect_err(|error| join_storage_trace("cleanup_preflight", *error))?;
             let intent = JoinPinIntent {
                 format_version: JOIN_PIN_INTENT_FORMAT,
                 namespace: self.namespace.as_str().into(),
@@ -169,7 +178,7 @@ impl<B: ObjectStore> Storage<B> {
             };
             intent.validate(self.namespace.as_str(), attempt)?;
             self.write_immutable(
-                &ObjectKey::join_pin_intent(attempt),
+                &key,
                 bounded(&intent, SMALL_CONTROL_BYTES)?,
                 SMALL_CONTROL_BYTES,
             )
