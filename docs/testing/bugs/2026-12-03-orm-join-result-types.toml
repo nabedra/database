@@ -1,0 +1,14 @@
+id = "IMPL-orm-join-result-types"
+title = "Join options do not determine the result type seen by SDK callers"
+class = "other"
+module = "orm-python"
+guarantees = ["ORM-G01"]
+scenarios = ["O01", "D01"]
+found_by = "review"
+found_date = "2026-12-03"
+lowest_regression = "orm/typescript/tests/orm.types.ts"
+seed = "unknown"
+why_not_caught = "The existing consumer type check awaited join collection without inspecting the inferred result, and source imports did not exercise the installed Python wheel."
+invariant_added = "Raw joins expose positional pairs and grouped joins expose group records after a logical limit. The installed Python wheel carries the typing marker so external checkers can enforce these types."
+fix_commits = ["30fa8e65411bdf9bfb734dfb9cb46746e2a6537a", "469c128e39843dd46749ca3a95c3ab59e40b7ba9"]
+revert_patch_ok = false
