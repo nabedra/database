@@ -22,7 +22,7 @@ for (const name of ["nabedra-url", "nabedra-auth-file", "sqlite-oracle"]) {
 }
 const oracle = JSON.parse(await readFile(options["sqlite-oracle"], "utf8"))
 assert.equal(oracle.mode, "oracle-only")
-assert.ok(["paged", "release"].includes(oracle.scale))
+assert.ok(["paged", "large", "release"].includes(oracle.scale))
 const groupedOracle = oracle.checks.find(check => check.case === "scale-grouped")
 const rawOracle = oracle.checks.find(check => check.case === "scale-skew")
 assert.ok(groupedOracle && rawOracle)
@@ -56,7 +56,7 @@ async function seed(name, schema, nullableColumns, size, row) {
 async function run() {
   const setup = performance.now()
   const fact = await seed("fact", { id: BigInt, join_key: BigInt, cents: BigInt }, ["cents"], factRows,
-    n => ({ id: BigInt(n), join_key: BigInt(n), cents: n % 17 === 0 ? null : BigInt(n % 101 - 47) }))
+    n => ({ id: BigInt(n), join_key: BigInt(n % dimensionRows), cents: n % 17 === 0 ? null : BigInt(n % 101 - 47) }))
   const dimension = await seed("dimension", { id: BigInt, match_key: BigInt, bucket: String }, [], dimensionRows,
     n => ({ id: BigInt(n), match_key: BigInt(n), bucket: "all" }))
   const left = await seed("left", { id: BigInt, join_key: BigInt }, ["join_key"], leftRows + 1,
@@ -89,7 +89,7 @@ async function run() {
     leftOn: "join_key", rightOn: "match_key", leftColumns: ["id"], rightColumns: ["id"],
   })
   const groupCheck = { ...groupedOracle, first_batch_seconds: firstGroup, request_seconds: groupSeconds }
-  if (options["collect-only"] && oracle.scale === "release") {
+  if (options["collect-only"] && ["large", "release"].includes(oracle.scale)) {
     const started = performance.now()
     await assert.rejects(() => raw.collect(), error =>
       error instanceof LimitExceededError && error.statusCode === 413)

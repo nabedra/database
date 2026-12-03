@@ -1,0 +1,14 @@
+{
+  "case": "grouped-output-budget",
+  "sqlite": "3.54.1",
+  "input_rows": [
+    4300,
+    1
+  ],
+  "sqlite_groups": 4300,
+  "key_payload_bytes_lower_bound": 9460000,
+  "outcome": "limit_exceeded",
+  "message": "response body exceeds 8 MiB",
+  "request_seconds": 0.6612757789998795,
+  "limited_collect_rows": 1
+}

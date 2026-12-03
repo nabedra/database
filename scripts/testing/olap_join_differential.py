@@ -64,7 +64,12 @@ EXPECTED_GROUPS = Counter({
     ((None, None), 1, -15): 1,
     (('y', 'b'), 1, None): 1,
 })
-SCALE = {'paged': (2_049, 37, 41), 'release': (1_050_001, 1_001, 1_003)}
+# Facts, dimension rows, and matches per side of the separate skew fixture.
+SCALE = {
+    'paged': (2_049, 2_049, 37, 41),
+    'large': (250_003, 7, 1_001, 1_003),
+    'release': (1_050_001, 7, 1_001, 1_003),
+}
 SCALE_AGGREGATES = {'matches': ('count',), 'balance_cents': ('sum', 'left', 'cents')}
 
 
@@ -181,10 +186,10 @@ def compare(connection, tables, collect_only):
     return checks
 
 
-def fact_rows(rows):
+def fact_rows(rows, dimensions):
     for row_id in range(rows):
         cents = None if row_id % 17 == 0 else row_id % 101 - 47
-        yield row_id, row_id, cents
+        yield row_id, row_id % dimensions, cents
 
 
 def dimension_rows(rows):
@@ -197,7 +202,7 @@ def skew_rows(rows):
 
 
 def scale_oracle(connection, sizes):
-    rows, left_rows, right_rows = sizes
+    rows, dimensions, left_rows, right_rows = sizes
     connection.executescript('''
         CREATE TABLE fact (id INTEGER PRIMARY KEY, join_key INTEGER, cents INTEGER);
         CREATE TABLE dimension (id INTEGER PRIMARY KEY, match_key INTEGER, bucket TEXT);
@@ -205,8 +210,8 @@ def scale_oracle(connection, sizes):
         CREATE TABLE skew_right (id INTEGER PRIMARY KEY, match_key INTEGER);
     ''')
     with connection:
-        connection.executemany('INSERT INTO fact VALUES (?, ?, ?)', fact_rows(rows))
-        connection.executemany('INSERT INTO dimension VALUES (?, ?, ?)', dimension_rows(rows))
+        connection.executemany('INSERT INTO fact VALUES (?, ?, ?)', fact_rows(rows, dimensions))
+        connection.executemany('INSERT INTO dimension VALUES (?, ?, ?)', dimension_rows(dimensions))
         connection.executemany('INSERT INTO skew_left VALUES (?, ?)', skew_rows(left_rows))
         connection.executemany('INSERT INTO skew_right VALUES (?, ?)', skew_rows(right_rows))
     connection.execute('CREATE UNIQUE INDEX dimension_key ON dimension(match_key)')
@@ -225,11 +230,11 @@ def scale_oracle(connection, sizes):
 
 
 def load_scale(database, args, stack, sizes):
-    rows, left_rows, right_rows = sizes
+    rows, dimensions, left_rows, right_rows = sizes
     prefix = f'join_scale_{uuid4().hex[:12]}'
     specs = (
-        ('fact', {'id': int, 'join_key': int, 'cents': int}, ['cents'], fact_rows(rows)),
-        ('dimension', {'id': int, 'match_key': int, 'bucket': str}, [], dimension_rows(rows)),
+        ('fact', {'id': int, 'join_key': int, 'cents': int}, ['cents'], fact_rows(rows, dimensions)),
+        ('dimension', {'id': int, 'match_key': int, 'bucket': str}, [], dimension_rows(dimensions)),
         ('left', {'id': int, 'join_key': int}, ['join_key'], skew_rows(left_rows)),
         ('right', {'id': int, 'match_key': int}, ['match_key'], skew_rows(right_rows)),
     )
@@ -246,7 +251,7 @@ def load_scale(database, args, stack, sizes):
 
 
 def check_scale(tables, sizes, expected, args):
-    rows, left_rows, right_rows = sizes
+    rows, dimensions, left_rows, right_rows = sizes
     (bucket, grouped_count, cents), pair_count = expected
     grouped = tables['fact'].inner_join(
         tables['dimension'], left_on='join_key', right_on='match_key',
@@ -271,7 +276,7 @@ def check_scale(tables, sizes, expected, args):
     require_equal(tuple(result[0]['key']), (bucket,), 'scale group key')
     for label, value in (('matches', grouped_count), ('balance_cents', cents)):
         require_equal(type(values[label]) is int and values[label] == value, True, f'scale {label}')
-    group_check = {'case': 'scale-grouped', 'input_rows': [rows, rows], 'rows': 1,
+    group_check = {'case': 'scale-grouped', 'input_rows': [rows, dimensions], 'rows': 1,
                    'matched_pairs': grouped_count, 'balance_cents': cents,
                    'first_batch_seconds': first, 'request_seconds': perf_counter() - started}
 
@@ -279,7 +284,7 @@ def check_scale(tables, sizes, expected, args):
         tables['right'], left_on='join_key', right_on='match_key',
         left_columns=['id'], right_columns=['id'],
     )
-    if args.collect_only and args.scale == 'release':
+    if args.collect_only and args.scale in ('large', 'release'):
         from nabedra import LimitExceededError
 
         started = perf_counter()
@@ -289,7 +294,7 @@ def check_scale(tables, sizes, expected, args):
             require_equal(error.status_code, 413, 'oversize join collect status')
             return [group_check, {'case': 'scale-skew', 'expected_pairs': pair_count,
                                   'outcome': 'limit_exceeded', 'request_seconds': perf_counter() - started}]
-        raise AssertionError('The release skew fixture exceeds the full-result byte budget')
+        raise AssertionError('The scale skew fixture exceeds the full-result byte budget')
     # Ordinal bitset verifies the exact bag without imposing row order or
     # retaining the output. The excluded nullable rows fall outside the domain.
     seen = bytearray((pair_count + 7) // 8)
@@ -353,6 +358,63 @@ def load_nabedra(database, stack):
     return tables
 
 
+def check_grouped_output_budget(database, stack, oracle):
+    rows = 4_300
+    label_bytes = 2_200
+    oracle.executescript('''
+        CREATE TABLE wide_fact (join_key INTEGER, label TEXT);
+        CREATE TABLE wide_dimension (id INTEGER);
+        INSERT INTO wide_dimension VALUES (1);
+    ''')
+    labels = [str(index).ljust(label_bytes, 'x') for index in range(rows)]
+    oracle.executemany('INSERT INTO wide_fact VALUES (1, ?)', ((label,) for label in labels))
+    expected = dict(oracle.execute('''
+        SELECT label, COUNT(*) FROM wide_fact JOIN wide_dimension ON join_key = id GROUP BY label
+    '''))
+    require_equal(len(expected), rows, 'wide SQLite grouped rows')
+    minimum_bytes = sum(len(key.encode('utf-8')) for key in expected)
+    if minimum_bytes <= 8 * 1024 * 1024:
+        raise AssertionError('The fixture must exceed the full-result byte budget')
+    check = {
+        'case': 'grouped-output-budget', 'input_rows': [rows, 1],
+        'sqlite_groups': len(expected), 'key_payload_bytes_lower_bound': minimum_bytes,
+    }
+    if database is None:
+        return check
+
+    from nabedra import LimitExceededError
+
+    prefix = f'join_group_cap_{uuid4().hex[:12]}'
+    facts = database.create_table(f'{prefix}_fact', {'id': int, 'join_key': int, 'label': str}, key='id')
+    stack.callback(facts.drop)
+    dimension = database.create_table(f'{prefix}_dim', {'id': int}, key='id')
+    stack.callback(dimension.drop)
+    require_equal(dimension.insert_many([{'id': 1}]), 1, 'wide dimension insert ACK')
+    for start in range(0, rows, 500):
+        indexes = range(start, min(start + 500, rows))
+        require_equal(facts.insert_many(
+            {'id': index, 'join_key': 1, 'label': labels[index]} for index in indexes
+        ), len(indexes), 'wide fact insert ACK')
+
+    grouped = facts.inner_join(
+        dimension, left_on='join_key', right_on='id',
+        group_by=[('left', 'label')], aggregates={'matches': ('count',)},
+    )
+    started = perf_counter()
+    try:
+        grouped.collect()
+    except LimitExceededError as error:
+        check.update(outcome=error.code, message=str(error), status_code=error.status_code,
+                     request_seconds=perf_counter() - started)
+    else:
+        raise AssertionError('Oversized grouped join unexpectedly collected')
+    limited = grouped.limit(1).collect()
+    require_equal(len(limited), 1, 'wide grouped join with limit(1)')
+    require_equal(limited[0]['values']['matches'], expected[limited[0]['key'][0]],
+                  'wide grouped limited result against SQLite')
+    return dict(check, limited_collect_rows=len(limited))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--nabedra-url')
@@ -362,6 +424,7 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--oracle-only', action='store_true')
     parser.add_argument('--collect-only', action='store_true', help='exercise only the bounded native collect endpoint')
+    parser.add_argument('--check-output-budget', action='store_true', help='add an oversized grouped collect')
     parser.add_argument('--scale', choices=SCALE, help='add paged CI or large release fixtures')
     parser.add_argument('--insert-batch-rows', type=int, default=5_000)
     parser.add_argument('--page-rows', type=int, default=257)
@@ -370,7 +433,7 @@ def main():
         parser.error('Supply --nabedra-url and --nabedra-auth-file for a live run')
     if not (1 <= args.insert_batch_rows <= 10_000 and 1 <= args.page_rows <= 1_000):
         parser.error('Insert batches need 1–10,000 rows and result pages need 1–1,000 rows')
-    if args.scale and args.page_rows >= SCALE[args.scale][1] * SCALE[args.scale][2]:
+    if args.scale and args.page_rows >= SCALE[args.scale][2] * SCALE[args.scale][3]:
         parser.error('Scale fixture must span more than one result page')
     with ExitStack() as stack:
         if args.scale:
@@ -389,13 +452,15 @@ def main():
             sizes = SCALE[args.scale]
             grouped, pairs = scale_oracle(connection, sizes)
             if database is None:
-                checks.extend([{'case': 'scale-grouped', 'input_rows': [sizes[0], sizes[0]],
+                checks.extend([{'case': 'scale-grouped', 'input_rows': [sizes[0], sizes[1]],
                                 'rows': 1, 'matched_pairs': grouped[1], 'balance_cents': grouped[2]},
-                               {'case': 'scale-skew', 'input_rows': [sizes[1] + 1, sizes[2] + 1],
+                               {'case': 'scale-skew', 'input_rows': [sizes[2] + 1, sizes[3] + 1],
                                 'rows': pairs}])
             else:
                 tables, setup_seconds = load_scale(database, args, stack, sizes)
                 checks.extend(check_scale(tables, sizes, (grouped, pairs), args))
+        if args.check_output_budget:
+            checks.append(check_grouped_output_budget(database, stack, connection))
     report = json.dumps({'mode': 'oracle-only' if args.oracle_only else 'live',
                          'collect_only': args.collect_only,
                          'sqlite': sqlite3.sqlite_version, 'scale': args.scale,
