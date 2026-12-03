@@ -1015,9 +1015,10 @@ pub(crate) async fn capture_request<B: ObjectStore>(
                 .pin_table_reader(table, fence, pin)
                 .await
                 .map_err(|error| match error {
-                    StorageError::NotFound => {
-                        http::operation_error(crate::protocol::ErrorCode::NotFound, "table not found")
-                    }
+                    StorageError::NotFound => http::operation_error(
+                        crate::protocol::ErrorCode::NotFound,
+                        "table not found",
+                    ),
                     StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
                     _ => unavailable(),
                 })?;
@@ -2866,8 +2867,11 @@ impl Worker {
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
         mut cursor: crate::cluster::olap::MaintenanceCursor,
+        _recover_join: bool,
     ) {
         let mut scope = None;
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        let mut join_after = None;
         while !*stop.borrow() {
             tokio::select! {
                 _ = stop.changed() => break,
@@ -2881,6 +2885,10 @@ impl Worker {
             if !self.owns_queue_scheduler(&root) {
                 continue;
             }
+            #[cfg(any(test, feature = "olap-join-preview"))]
+            let join_complete = join_after.is_none();
+            #[cfg(not(any(test, feature = "olap-join-preview")))]
+            let join_complete = true;
             let context = {
                 let queue = self.queue.queue.lock().unwrap();
                 queue.as_ref().and_then(|q| {
@@ -2890,7 +2898,8 @@ impl Worker {
                             let identity = context.storage_key().ok()?;
                             if context.validate(now_ms() / 1000).is_err()
                                 || scope.as_ref().is_some_and(|last| {
-                                    &identity < last || (&identity == last && cursor.complete())
+                                    &identity < last
+                                        || (&identity == last && cursor.complete() && join_complete)
                                 })
                             {
                                 return None;
@@ -2904,10 +2913,18 @@ impl Worker {
             let Some((key, context)) = context else {
                 scope = None;
                 cursor.reset();
+                #[cfg(any(test, feature = "olap-join-preview"))]
+                {
+                    join_after = None;
+                }
                 continue;
             };
             if scope.as_ref() != Some(&key) {
                 cursor.reset();
+                #[cfg(any(test, feature = "olap-join-preview"))]
+                {
+                    join_after = None;
+                }
             }
             scope = Some(key);
             let page = async {
@@ -2919,14 +2936,29 @@ impl Worker {
                     .owned_namespace(&root, &grant)
                     .await
                     .map_err(|_| StorageError::Unavailable)?;
-                crate::cluster::olap::sweep_page(
-                    &grant.storage(),
-                    Some(root.cluster_id),
-                    namespace.fence(),
-                    &mut cursor,
-                    false,
-                )
-                .await
+                let store = grant.storage();
+                if !cursor.complete() {
+                    crate::cluster::olap::sweep_page(
+                        &store,
+                        Some(root.cluster_id),
+                        namespace.fence(),
+                        &mut cursor,
+                        false,
+                    )
+                    .await?;
+                }
+                #[cfg(any(test, feature = "olap-join-preview"))]
+                if _recover_join {
+                    join_after = super::stream::recover_join_intents(
+                        &self,
+                        &store,
+                        &root,
+                        namespace.fence(),
+                        join_after,
+                    )
+                    .await?;
+                }
+                Ok(())
             };
             let swept = tokio::select! {
                 _ = stop.changed() => break,
@@ -2950,8 +2982,8 @@ impl Worker {
             let stop = stop.clone();
             nabedra_rt::task::spawn(async move {
                 tokio::join!(
-                    state.clone().scoped_maintenance(stop.clone(), tables),
-                    state.scoped_maintenance(stop, metadata),
+                    state.clone().scoped_maintenance(stop.clone(), tables, true),
+                    state.scoped_maintenance(stop, metadata, false),
                 );
             })
         });

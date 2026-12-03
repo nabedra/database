@@ -1,5 +1,7 @@
 //! OLAP stream leases and deterministic batch replay. Only workers own lookahead.
 mod distributed;
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(in crate::node) use distributed::recover_join_intents;
 pub(in crate::node) use distributed::start_pin_reaper;
 #[cfg(test)]
 mod sim_tests;
@@ -8,6 +10,8 @@ mod state;
 mod tests;
 pub(crate) mod wire;
 
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(crate) use distributed::remote_join;
 pub(super) use distributed::{PATH, handler};
 pub(crate) use distributed::{release, remote, renew};
 pub(super) use state::Registry;
@@ -326,6 +330,8 @@ async fn call_fenced<D: Driver>(
             }),
             None,
         )),
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        Request::CollectJoin { .. } => Err(wire::invalid().into()),
         Request::Open(open) => open_stream(driver, authority, scope, context, open, now).await,
         Request::OpenSnapshot(open) => open_snapshot(driver, authority, scope, context, open).await,
         Request::Batch {

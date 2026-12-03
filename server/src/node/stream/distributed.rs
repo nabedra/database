@@ -148,6 +148,11 @@ enum ControlReply {
 enum WorkerReply {
     Control(ControlReply),
     Batch(Batch),
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    Join {
+        status: u16,
+        body: Bytes,
+    },
 }
 
 struct StagedReply {
@@ -248,6 +253,45 @@ pub(crate) async fn remote(
     }
 }
 
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(crate) async fn remote_join(
+    client: &http::HttpClient,
+    signer: &http::Signer,
+    root: &Control,
+    request: String,
+    context: Option<RequestContext>,
+    budget: &ResourceScheduler,
+) -> Result<(u16, Bytes), ProtocolError> {
+    let node = scheduler(root)?;
+    let (reply, charge) = exchange(
+        client,
+        signer,
+        root,
+        node,
+        &Command::StreamRequest {
+            request: Request::CollectJoin { request },
+            context,
+            delivery: None,
+        },
+        crate::protocol::MAX_BODY_BYTES,
+        |bytes| budget.charge_memory(0, bytes as u64 + 128),
+    )
+    .await?;
+    match reply {
+        WorkerReply::Join { status, body } => Ok((
+            status,
+            Bytes::from_owner(ChargedBytes {
+                bytes: body,
+                _charge: charge,
+            }),
+        )),
+        WorkerReply::Control(ControlReply::Error {
+            error: Error::Protocol(error),
+        }) => Err(error),
+        _ => Err(wire::invalid()),
+    }
+}
+
 pub(crate) async fn release(
     client: &http::HttpClient,
     signer: &http::Signer,
@@ -335,6 +379,17 @@ async fn exchange<T>(
             },
             release: None,
         }),
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        3 if bytes.len() > 3 && bytes.len() - 3 <= crate::protocol::MAX_BODY_BYTES => {
+            let status = u16::from_be_bytes([bytes[1], bytes[2]]);
+            if axum::http::StatusCode::from_u16(status).is_err() {
+                return Err(wire::invalid());
+            }
+            WorkerReply::Join {
+                status,
+                body: Bytes::from(bytes).slice(3..),
+            }
+        }
         _ => return Err(wire::invalid()),
     };
     Ok((reply, charge))
@@ -525,6 +580,89 @@ pub(in crate::node) fn start_pin_reaper(
                 after = None;
             }
         }
+    })
+}
+
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(in crate::node) async fn recover_join_intents(
+    worker: &Worker,
+    store: &crate::storage::Storage<RuntimeStore>,
+    expected: &Control,
+    fence: crate::storage::CatalogFence,
+    after: Option<Uuid>,
+) -> Result<Option<Uuid>, crate::storage::StorageError> {
+    use crate::storage::StorageError;
+
+    if !expected.nodes.iter().any(|node| {
+        node.incarnation
+            .is_some_and(|incarnation| terminated_join_owner(expected, incarnation))
+    }) {
+        return Ok(None);
+    }
+
+    let page = store.list_join_pin_intents(after, 16).await?;
+    for attempt in page.attempts {
+        let result = store
+            .settle_join_pin_intent(attempt, |owner| async move {
+                let (authority, root) = worker
+                    .stream_authority()
+                    .await
+                    .map_err(|_| StorageError::Conflict)?;
+                let current = scheduler(&root).map_err(|_| StorageError::Conflict)?;
+                let sender = worker.signer.sender();
+                if root.cluster_id != expected.cluster_id
+                    || authority.run != fence.run_id
+                    || authority.term != fence.scheduler_term
+                    || Some(current.node_id) != sender.node_id()
+                    || current.incarnation != sender.incarnation()
+                    || current.session.as_ref().map(|session| session.id) != sender.session_id()
+                {
+                    return Err(StorageError::Conflict);
+                }
+                let namespace = store.load_table_namespace().await?;
+                if namespace.is_frozen()
+                    || namespace.fence() != fence
+                    || namespace.owner_cluster() != Some(root.cluster_id)
+                {
+                    return Err(StorageError::Conflict);
+                }
+                if owner.fence.scheduler_term >= fence.scheduler_term
+                    || !terminated_join_owner(&root, owner.incarnation)
+                {
+                    return Err(StorageError::NotFound);
+                }
+                Ok(())
+            })
+            .await;
+        match result {
+            Ok(()) | Err(StorageError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(page.next)
+}
+
+#[cfg(any(test, feature = "olap-join-preview"))]
+fn terminated_join_owner(root: &Control, incarnation: Uuid) -> bool {
+    use crate::cluster::member::{Action, IntentOutcome, IntentState, Ownership};
+
+    // Lost membership, a replacement incarnation, and a network timeout do
+    // not prove an execution has stopped. Accept retained provider evidence
+    // only when it binds the exact old worker and physical resource.
+    root.nodes.iter().any(|node| {
+        node.incarnation == Some(incarnation)
+            && node.state == NodeState::Stopped
+            && node.ownership == Ownership::Managed
+            && node.resource_id.as_ref().is_some_and(|resource| {
+                root.intents.iter().any(|intent| {
+                    intent.action == Action::Stop
+                        && intent.state == IntentState::Completed
+                        && intent.outcome == Some(IntentOutcome::Terminated)
+                        && intent.incarnation_id == Some(incarnation)
+                        && intent.node_id == node.node_id
+                        && intent.resource_id.as_ref() == Some(resource)
+                })
+            })
     })
 }
 
@@ -920,7 +1058,7 @@ async fn handle(
         "stream_reset" | "stream_page" | "stream_release" => CONTROL_REPLY_BYTES,
         _ => return Err(wire::invalid()),
     };
-    let transport = worker.queue.transport(&class)?;
+    let mut transport = Some(worker.queue.transport(&class)?);
     let length = http::framing(&headers, cap, false)?.ok_or_else(wire::invalid)?;
     let reserve = |bytes| match class.as_str() {
         "bootstrap" => worker.charge_stream_bootstrap(bytes),
@@ -931,8 +1069,8 @@ async fn handle(
         "stream_request" | "stream_install" => predicate_decode_bytes(length),
         _ => 0,
     };
-    let _ingress =
-        reserve(64 * 1024 + length as u64 * 5 + decode).map_err(|_| wire::overloaded())?;
+    let mut ingress =
+        Some(reserve(64 * 1024 + length as u64 * 5 + decode).map_err(|_| wire::overloaded())?);
     let bytes = http::read_small(
         request.into_body(),
         length,
@@ -958,9 +1096,11 @@ async fn handle(
         } => (context.clone(), *delivery),
         _ => (None, None),
     };
-    let (mut reply, reply_fence) = accept(worker, &root, sender, command)
-        .await
-        .unwrap_or_else(|error| (WorkerReply::Control(ControlReply::Error { error }), None));
+    let (mut reply, reply_fence) =
+        accept(worker, &root, sender, command, &mut transport, &mut ingress)
+            .await
+            .unwrap_or_else(|error| (WorkerReply::Control(ControlReply::Error { error }), None));
+    let transport = transport.ok_or_else(wire::unavailable)?;
     if expected == "stream_request" {
         let (authority, current) = worker.stream_authority().await?;
         if authority.term != root.scheduler.scheduler_term
@@ -1012,6 +1152,11 @@ async fn handle(
             prefix[1..].copy_from_slice(&batch.expires_at.to_be_bytes());
             (Bytes::copy_from_slice(&prefix), batch.bytes)
         }
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        WorkerReply::Join { status, body } => {
+            let [high, low] = status.to_be_bytes();
+            (Bytes::copy_from_slice(&[3, high, low]), body)
+        }
     };
     let body = Bytes::from_owner(TransportBytes {
         bytes: body,
@@ -1039,11 +1184,104 @@ impl AsRef<[u8]> for TransportBytes {
     }
 }
 
+#[cfg(any(test, feature = "olap-join-preview"))]
+async fn collect_join(
+    worker: &Arc<Worker>,
+    expected: &Control,
+    body: String,
+    context: Option<RequestContext>,
+) -> Result<WorkerReply, ProtocolError> {
+    use crate::{
+        api::join,
+        protocol::MAX_BODY_BYTES,
+        storage::{StorageError, join_pins::JoinPinOwner},
+    };
+
+    let node = scheduler(expected)?;
+    let identity = worker.signer.sender();
+    if Some(node.node_id) != identity.node_id()
+        || node.incarnation != identity.incarnation()
+        || node.session.as_ref().map(|session| session.id) != identity.session_id()
+    {
+        return Err(wire::unavailable());
+    }
+
+    let driver = WorkerDriver(worker.clone(), expected.scheduler.scheduler_term);
+    let authority = driver.authority().await?;
+    let source = driver.source(context.clone()).await?;
+    let request = join::parse_request(body.as_bytes())?;
+    let owner = JoinPinOwner {
+        request: request.request_id(),
+        incarnation: node.incarnation.ok_or_else(wire::unavailable)?,
+        fence: crate::storage::CatalogFence {
+            run_id: authority.run,
+            scheduler_term: authority.term,
+        },
+    };
+    let store = source.storage();
+    let pool = driver.pool();
+    let scheduler_budget = pool.scheduler();
+    let _request_memory = scheduler_budget.charge_memory(0, 16 * join::REQUEST_BYTES as u64)?;
+    let mut charge = scheduler_budget.charge_memory(0, (3 * MAX_BODY_BYTES + 128) as u64)?;
+    let authorize = |actual| {
+        let context = context.as_ref();
+        async move {
+            if actual != owner {
+                return Err(StorageError::Conflict);
+            }
+            let (current, root) = worker
+                .stream_authority()
+                .await
+                .map_err(|_| StorageError::Conflict)?;
+            let current_node = scheduler(&root).map_err(|_| StorageError::Conflict)?;
+            if current != authority
+                || root.cluster_id != expected.cluster_id
+                || current_node.node_id != node.node_id
+                || current_node.incarnation != node.incarnation
+                || current_node.session.as_ref().map(|session| session.id)
+                    != node.session.as_ref().map(|session| session.id)
+                || worker.queue.streams.stopped.load(Ordering::Acquire)
+            {
+                return Err(StorageError::Conflict);
+            }
+            crate::request_queue::admission::validate_context(
+                &root.template,
+                context,
+                now_ms() / 1000,
+            )
+            .map_err(|_| StorageError::Conflict)?;
+            let namespace = store.load_table_namespace().await?;
+            if namespace.is_frozen()
+                || namespace.fence() != owner.fence
+                || namespace.owner_cluster() != Some(root.cluster_id)
+            {
+                return Err(StorageError::Conflict);
+            }
+            Ok(())
+        }
+    };
+    let encoded = join::run_scoped(store, pool, owner, &request, authorize)
+        .await
+        .unwrap_or_else(|error| {
+            crate::api::response::encode_error(Some(request.request_id()), error)
+        });
+    charge.shrink_to(encoded.body.capacity() as u64 + 128)?;
+    Ok(WorkerReply::Join {
+        status: encoded.status,
+        body: Bytes::from_owner(ChargedBytes {
+            bytes: Bytes::from(encoded.body),
+            _charge: charge,
+        }),
+    })
+}
+
 async fn accept(
     worker: &Arc<Worker>,
     root: &Control,
     sender: Option<Uuid>,
     command: Command,
+    _transport: &mut Option<OwnedSemaphorePermit>,
+    _ingress: &mut Option<MemoryCharge>,
 ) -> Result<(WorkerReply, Option<ReadFence>), Error> {
     let reply = match command {
         Command::StreamRequest {
@@ -1062,6 +1300,22 @@ async fn accept(
                 context.as_ref(),
                 now_ms() / 1000,
             )?;
+            #[cfg(any(test, feature = "olap-join-preview"))]
+            if let Request::CollectJoin { request } = request {
+                let worker = worker.clone();
+                let root = root.clone();
+                let transport = _transport.take().ok_or_else(wire::unavailable)?;
+                let ingress = _ingress.take().ok_or_else(wire::unavailable)?;
+                let (reply, transport) = nabedra_rt::task::spawn(async move {
+                    let _ingress = ingress;
+                    let result = collect_join(&worker, &root, request, context).await;
+                    (result, transport)
+                })
+                .await
+                .map_err(|_| wire::unavailable())?;
+                *_transport = Some(transport);
+                return Ok((reply?, None));
+            }
             let (reply, fence) = call_fenced(
                 WorkerDriver(worker.clone(), root.scheduler.scheduler_term),
                 request,
