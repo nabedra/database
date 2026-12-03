@@ -6,6 +6,9 @@ pub(crate) mod aggregate;
 // The admitted join caller will use this internal operator after cursor qualification.
 #[allow(dead_code)]
 pub(crate) mod equijoin;
+// This internal spill operator is separate from durable cursor admission.
+#[allow(dead_code)]
+pub(crate) mod external_join;
 mod identified;
 mod job;
 #[allow(
