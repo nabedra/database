@@ -30,7 +30,7 @@ The independent read added renewal applied with a lost reply, exact re-read of i
 
 ### Local model result
 
-The pinned TLC 1.8.0 run completed exhaustively with 355,364 distinct states, depth 27 and every one of 20 actions covered. All nine named mutants failed on their expected properties. This result is local and unattested. The modeled renewals and adoption appear in the baseline's action coverage. Hosted verification on this revision remains the implementation gate.
+The pinned TLC 1.8.0 run completed exhaustively with 355,364 distinct states, depth 27 and every one of 20 actions covered. All nine named mutants failed on their expected properties. The modeled renewals and adoption appear in the baseline's action coverage. The exact design SHA `f8c2416875c80c150475d78fe912eb28b1feeff3` passed hosted T1. [Attested design run](https://github.com/nabedra/database/actions/runs/47176482284)
 
 | Counterexample | States |
 | --- | ---: |
@@ -43,3 +43,9 @@ The pinned TLC 1.8.0 run completed exhaustively with 355,364 distinct states, de
 | A reply from a departed owner becomes visible | 6 |
 | Abandoned idle never closes | 10, lasso |
 | Closed stream never releases | 9, lasso |
+
+### Runtime qualification
+
+The storage checkpoint at `333d680c99ff83843ca8aed3740d2ca27a76627f` adds fenced renewable pin epochs, idempotent retry of an ambiguously applied renew, and a terminal sweep that preserves registered readers from prior owners. The directed storage journey passed locally. It renews through a lost reply, adopts under a new term, rejects the old owner, observes a retired table remain readable, and reclaims it after the last reader actually drains. The existing checkpoint takeover journey also passed with an opted-in idle duration captured in its replicated entry and a mutated duration rejected.
+
+The existing runtime applies a configured idle duration when the admin sets `NABEDRA_OLAP_STREAM_IDLE_MS`, and retains the legacy absolute cutoff during this intermediate deployment. Unset config keeps the legacy serialized record. The full renewable promise requires owner-driven heartbeat renewal, lifecycle phase publication before work and across delivery, pre-admission intent recovery in both runtime modes, and the same-run join stream execution boundary. No renewable cursor capability is advertised on this checkpoint.
