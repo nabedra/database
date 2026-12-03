@@ -283,6 +283,106 @@ with Database(sys.argv[1], token="join-test", mode="olap") as db:
 }
 
 #[tokio::test]
+async fn live_recovery_reaps_unconfirmed_join_intents() {
+    const INTENTS: &str = "table-control/join-pin-intents/";
+    let backend = SimObjectStore::new();
+    let store = Storage::new(backend.clone(), Namespace::new("join_live_retry/").unwrap());
+    let (pool, workers) = WorkerPool::start(
+        NonZeroUsize::new(2).unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let engine = Engine::new(store, pool, "1 MiB".parse().unwrap());
+    let fence = CatalogFence {
+        run_id: Uuid::from_u128(17),
+        scheduler_term: 1,
+    };
+    engine.initialize_standalone_namespace(fence, false).await.unwrap();
+    let left = table(&engine, "a").await;
+    let right = table(&engine, "b").await;
+    let store = engine.storage();
+    let cleanup = JoinCleanup::new();
+    let owner = JoinPinOwner {
+        request: Uuid::from_u128(3),
+        incarnation: Uuid::from_u128(4),
+        fence,
+    };
+    let request = serde_json::from_value(json!({
+        "version": 1,
+        "request_id": owner.request,
+        "left": {"table_id": left, "key": "k"},
+        "right": {"table_id": right, "key": "k"},
+        "output": {"kind": "rows", "left_columns": ["id"], "right_columns": ["id"]},
+    }))
+    .unwrap();
+
+    // Keep an unrelated live attempt even with identical owner metadata.
+    let live_pair = store
+        .capture_join_pins(left, right, owner, |_| standalone_fence(store, fence))
+        .await
+        .unwrap();
+    for fault in [
+        Fault::Status(404),
+        Fault::LostResponse,
+        Fault::DelayApply { steps: 1000 },
+    ] {
+        let lost = matches!(fault, Fault::LostResponse);
+        let delayed = matches!(fault, Fault::DelayApply { .. });
+        backend.inject(Rule::put(INTENTS, fault));
+        if lost {
+            backend.inject(Rule::get(INTENTS, Fault::Status(503)));
+        }
+        let lease = cleanup.reserve().unwrap();
+        let attempts = Mutex::new(Vec::new());
+        assert!(
+            run_scoped_recorded(
+                store,
+                engine.worker_pool(),
+                owner,
+                &request,
+                None,
+                |_| standalone_fence(store, fence),
+                |attempt| attempts.lock().unwrap().push(attempt),
+            )
+            .await
+            .is_err()
+        );
+        cleanup.defer(lease, owner, attempts.into_inner().unwrap());
+
+        if delayed {
+            for _ in 0..3 {
+                assert_eq!(
+                    store.list_join_pin_intents(None, 4).await.unwrap().attempts,
+                    [live_pair.attempt()]
+                );
+                let _ = cleanup.reap(store, fence).await;
+            }
+            assert_eq!(backend.delayed_len(), 1);
+            backend.apply_delayed();
+        }
+        let visible = store.list_join_pin_intents(None, 4).await.unwrap();
+        assert_eq!(visible.attempts.len(), if lost || delayed { 2 } else { 1 });
+        cleanup.reap(store, fence).await.unwrap();
+        assert_eq!(
+            store.list_join_pin_intents(None, 4).await.unwrap().attempts,
+            [live_pair.attempt()],
+            "live retry must remove the failed request's exact intent; lost response: {lost}"
+        );
+        assert_eq!(cleanup.slots.available_permits(), RECOVERY_SLOTS);
+        for (table, pin) in [(left, live_pair.left()), (right, live_pair.right())] {
+            let head = store.load_table_head(table).await.unwrap();
+            assert_eq!(head.reader_pins().collect::<Vec<_>>(), [pin.pin_id()]);
+        }
+    }
+
+    store
+        .settle_join_pin_intent(live_pair.attempt(), |_| standalone_fence(store, fence))
+        .await
+        .unwrap();
+    workers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cold_recovery_settles_only_older_run_intents() {
     let store = Storage::new(SimObjectStore::new(), Namespace::new("join_cold/").unwrap());
     let (pool, workers) = WorkerPool::start(
