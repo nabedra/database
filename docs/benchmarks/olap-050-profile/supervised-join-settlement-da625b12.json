@@ -1,0 +1,27 @@
+{
+  "status": "verified",
+  "server_revision": "da625b12d68585691a860d7631368be2fdb2b244",
+  "build_run": "https://github.com/nabedra/database/actions/runs/47181181394",
+  "fixture": "scripts/testing/realenv/olap_join_settlement_retry.py",
+  "environment": "fixed three-VM supervised OLAP preview with the SQLite HTTP object store",
+  "request_id": "ddce7bba-5be6-4f3e-a77a-a09d01144920",
+  "execution_owner_incarnation": "f8a22305-a68c-4c68-bc80-49587d44b5a1",
+  "fault": {
+    "stage": "delete_intent_version",
+    "count": 1,
+    "http_status": 503
+  },
+  "recovery": {
+    "retry_settle_ms": 1524,
+    "pin_releases_confirmed": 2,
+    "active_fixture_pins": 0,
+    "fixture_intent_present": false,
+    "preexisting_intents_preserved": 8
+  },
+  "adapter_restoration": {
+    "original_sha256": "adb4afcf086b26b1568b1695be97f0f1d8f85f7576b0332021a8889038c5d397",
+    "restored_sha256": "adb4afcf086b26b1568b1695be97f0f1d8f85f7576b0332021a8889038c5d397",
+    "service_active": true
+  },
+  "fixture_artifacts": "/mnt/bench/.join-settlement-FbdYJ7PG"
+}
