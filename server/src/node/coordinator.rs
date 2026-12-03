@@ -1288,9 +1288,8 @@ async fn query(
     let table = &snapshot.descriptor;
     op.validate_for_table(table)?;
     if let Operation::Count(payload) = &op
-        && let Some(count) = engine::index_count(storage, snapshot, &payload.query)
-            .await
-            .map_err(storage_error)?
+        && let Some(count) =
+            engine::index_count(storage, &peers.worker.cpu, snapshot, &payload.query).await?
     {
         return Ok(count_response(id, count, &payload.query));
     }
