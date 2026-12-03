@@ -1,0 +1,14 @@
+id = "DESIGN-olap-join-adopted-pin-cleanup"
+title = "Retirement of the original join opener can release an adopted cursor's input pins"
+class = "resource-release-order"
+module = "olap"
+guarantees = ["OLAP-G06", "OLAP-G07"]
+scenarios = ["J08"]
+found_by = "review"
+found_date = "2026-12-03"
+lowest_regression = "specs/olap/join-resource-hold/mutants/trust_opener_death.cfg"
+seed = "unknown"
+why_not_caught = "The earlier owner proof tracked the immutable intent's opener without a counterexample for cleanup racing a live successor."
+invariant_added = "Order cursor adopt and close through one lifecycle CAS. Fence new readers before close and settle readers from every authorized incarnation before releasing either pin."
+fix_commits = ["278ec6470d5248a05ff1883e810ff3c3df38896b"]
+revert_patch_ok = false

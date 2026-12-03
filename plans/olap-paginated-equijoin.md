@@ -84,4 +84,24 @@ The [resource composition model](../specs/olap/join-resource-hold/JoinResourceHo
 
 On the paginated design commit `d74eb16df64238ceb5d114a5a27c78ce65066ed9`, the exhaustive common-cut check visited 785,564 states at depth 29, covered all 21 actions and caught all 10 mutants. The cursor check visited 5,205 states at depth 29, covered all 17 actions and caught all nine mutants. The named failures include a missing second witness check (10 states), a reopened late pin (10), replay of a changed page after transport loss (14), a missing pair after a page boundary (18), stale publication (7) and failure to settle a closed reader (lasso at 8). [Attested T1 results](https://github.com/nabedra/database/actions/runs/47169347764)
 
-Resource composition T1 results are pending.
+On the reviewed design commit `278ec6470d5248a05ff1883e810ff3c3df38896b`, all three T1 checks completed exhaustively. Counterexample lengths below count states. The three eventuality mutants have lasso traces. All actions were covered. [Attested design gate](https://github.com/nabedra/database/actions/runs/47172353443)
+
+| Model | Distinct states | Depth | Actions | Minimum coverage | Mutants caught (states) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Equijoin | 785,564 | 29 | 21 | 10,944 | dedupe (11), early_unpin (7), legacy_accept (3), omit_release_fence (10), omit_sum (9), overrun (9), publish_prefix (9), rollback_live_owner (7), skip_witness (10), stuck_recovery (10) |
+| JoinCursor | 5,205 | 29 | 17 | 80 | allow_old (3), destabilize_replay (14), foreign_cursor (13), release_running (6), reply_precommit (4), skip_pair (19), stale_publish (7), stuck_reader (11), unbounded_runs (5) |
+| JoinResourceHold | 4,247 | 20 | 19 | 4 | claim_stale (4), drop_during_read (8), forget_tombstone (11), serve_old_run (3), stuck_cleanup (6), trust_opener_death (7) |
+
+### Retired opener cleanup counterexample
+
+The original cleanup rule could consult the intent's opener incarnation without considering subsequent cursor ownership. The shortest `trust_opener_death` counterexample breaks BothInputsProtected.
+
+1. Owner 1 registers the durable intent before acquisition.
+2. Owner 1 acquires the first input pin.
+3. Owner 2 takes the next term and owner 1 retires.
+4. Owner 2 acquires the second pin.
+5. Owner 2 opens the cursor with both pins.
+6. A client starts a read under owner 2.
+7. Cleanup trusts owner 1's retirement and removes both pins while the read remains active.
+
+The lifecycle CAS now orders closing against adoption and new read admission. The closing owner must settle readers from every owner incarnation before it releases the pins. J08 and the implementation trace workload must reproduce the race with a live successor. [Design bug record](../docs/testing/bugs/2026-12-03-olap-join-adopted-pin-cleanup.toml)
