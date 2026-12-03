@@ -1,4 +1,6 @@
-# Native OLAP inner equijoin for 0.5.0
+# Bounded OLAP inner equijoin design prototype
+
+This earlier prototype describes one bounded physical execution path and the common-cut protocol. The [paginated join design](olap-paginated-equijoin.md) defines the large-table public contract. Its inputs, matched pairs and total results do not inherit this prototype's ceilings.
 
 ## Public contract
 
