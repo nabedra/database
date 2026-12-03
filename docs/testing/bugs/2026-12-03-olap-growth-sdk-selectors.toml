@@ -1,0 +1,17 @@
+id = "OLAP-GROWTH-SDK-SELECTORS"
+title = "The OLAP growth gate selected removed Python and TypeScript SDK tests"
+class = "other"
+module = "testing"
+guarantees = ["ORM-G01", "ORM-G02"]
+scenarios = []
+found_by = "campaign"
+found_date = "2026-12-03"
+lowest_regression = "python3 scripts/testing/olap_growth_repeat.py sdk --dry-run"
+seed = "unknown"
+why_not_caught = "The renamed and removed fixtures left the repetition catalog stale, and the runner discovered missing selectors only after starting the campaign."
+invariant_added = "Every SDK growth selector resolves in the checked-out sources before running repetitions, and a repetition counts only when the exact test passes."
+fix_commits = ["d10398bc80ffe2c7290497e1d082509217ba86e8"]
+revert_patch_ok = false
+# https://github.com/nabedra/database/actions/runs/47113547946/job/144278492071
+# reproduced four stale selectors on 3dfe0624. The restored catalog ran all
+# 24 SDK cases once locally. The full revert conflicts at bdf8d679.
