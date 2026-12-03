@@ -33,6 +33,7 @@ pub(crate) use query::{
     reduce_collect, retained_collect_table,
 };
 pub(crate) use query::{compare_rows, matches_filter};
+pub(crate) use read::index_count;
 use serde::Serialize;
 use std::sync::Arc;
 

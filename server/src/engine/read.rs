@@ -9,7 +9,8 @@ use crate::{
     },
     scheduling::MemoryCharge,
     storage::{
-        KeyRange, ObjectStore, RangeIndexPosition, RangeIndexScratch, ReaderPin, TableSnapshot,
+        KeyRange, ObjectStore, RangeIndexPosition, RangeIndexScratch, ReaderPin, Storage,
+        StorageError, TableSnapshot,
     },
 };
 use nabedra_protocol::ExactCount;
@@ -256,6 +257,12 @@ impl<B: ObjectStore + 'static> Engine<B> {
         {
             return Ok(ExactCount::ZERO);
         }
+        if let Some(total) = index_count(self.storage(), snapshot, &query)
+            .await
+            .map_err(storage_failure)?
+        {
+            return Ok(query::limit_count(total, limit.as_ref()));
+        }
         let mut total = ExactCount::ZERO;
         self.for_each_shard(
             snapshot,
@@ -450,6 +457,22 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .await?;
         }
     }
+}
+
+/// Read the exact count from the captured index when no predicate or grouping
+/// needs shard data. Callers must validate the operation and hold its reader pin.
+pub(crate) async fn index_count<B: ObjectStore>(
+    storage: &Storage<B>,
+    snapshot: &TableSnapshot,
+    query: &Query,
+) -> Result<Option<ExactCount>, StorageError> {
+    if query.filter.is_some() || query.is_aggregate() {
+        return Ok(None);
+    }
+    let totals = storage
+        .range_index_totals(snapshot.descriptor.id, &snapshot.index)
+        .await?;
+    Ok(Some(totals.row_count))
 }
 
 fn keep_charge(
