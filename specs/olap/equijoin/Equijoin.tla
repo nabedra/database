@@ -6,14 +6,15 @@ CONSTANTS Mutant, Clients, Nodes
 VARIABLES heads, cuts, rollout, term, qs
 
 vars == <<heads, cuts, rollout, term, qs>>
-Phases == {"idle", "sent", "admitted", "left", "witness", "both",
+Phases == {"idle", "sent", "admitted", "intent", "left", "witness", "both",
            "scan", "ready", "drain", "dead", "done"}
 Pairs == (1..3) \X (1..3)
 Blank == [phase |-> "idle", owner |-> 0, fence |-> 0, left |-> 0,
           witness |-> 0, right |-> 0, held |-> {}, self |-> FALSE,
           grouped |-> FALSE, compatible |-> FALSE, work |-> 0, build |-> {},
           out |-> {}, status |-> "none", inFlight |-> FALSE,
-          count |-> 0, sum |-> 0, readSafe |-> TRUE]
+          count |-> 0, sum |-> 0, readSafe |-> TRUE,
+          intent |-> FALSE, closed |-> FALSE, late |-> FALSE]
 
 HeadPair == <<heads[1], heads[2]>>
 Init ==
@@ -24,7 +25,7 @@ Init ==
     /\ qs = [q \in Clients |-> Blank]
 
 Supports(n) == (rollout = 1 /\ n = 1) \/ rollout = 2
-Active(q) == qs[q].phase \in {"admitted", "left", "witness", "both", "scan",
+Active(q) == qs[q].phase \in {"admitted", "intent", "left", "witness", "both", "scan",
                               "ready", "drain", "dead"}
 Slots == Cardinality({q \in Clients : Active(q)})
 Live(s) == heads[s] < 4
@@ -72,8 +73,13 @@ Admit(q) ==
             ![q].fence = term, ![q].compatible = allowed]
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
-PinLeft(q) ==
+RegisterIntent(q) ==
     /\ qs[q].phase = "admitted"
+    /\ qs' = [qs EXCEPT ![q].phase = "intent", ![q].intent = TRUE]
+    /\ UNCHANGED <<heads, cuts, term, rollout>>
+
+PinLeft(q) ==
+    /\ qs[q].phase = "intent"
     /\ Valid(q) /\ Live(1)
     /\ qs' = [qs EXCEPT ![q].phase = IF qs[q].self THEN "scan" ELSE "left",
                          ![q].held = {1}, ![q].left = heads[1],
@@ -151,14 +157,14 @@ Reply(q) ==
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
 Cancel(q) ==
-    /\ qs[q].phase \in {"admitted", "left", "witness", "both", "scan", "ready"}
+    /\ qs[q].phase \in {"admitted", "intent", "left", "witness", "both", "scan", "ready"}
     /\ IF Mutant = "early_unpin" /\ qs[q].phase = "scan" /\ HasPins(q)
           THEN qs' = [qs EXCEPT ![q].held = {}]
           ELSE Drain(q, "cancel")
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
 Crash(q) ==
-    /\ qs[q].phase \in {"admitted", "left", "witness", "both", "scan", "ready"}
+    /\ qs[q].phase \in {"admitted", "intent", "left", "witness", "both", "scan", "ready"}
     /\ qs' = [qs EXCEPT ![q].phase = "dead", ![q].status = "lost", ![q].inFlight = FALSE,
                          ![q].out = {}, ![q].build = {}, ![q].count = 0, ![q].sum = 0]
     /\ UNCHANGED <<heads, cuts, term, rollout>>
@@ -172,8 +178,15 @@ Recover(q) ==
 AmbiguousRight(q) ==
     /\ qs[q].phase = "witness"
     /\ Valid(q) /\ Live(2)
-    /\ qs' = [qs EXCEPT ![q].phase = "drain", ![q].held = {1, 2},
+    /\ qs' = [qs EXCEPT ![q].phase = "drain", ![q].late = TRUE,
                          ![q].status = "conflict"]
+    /\ UNCHANGED <<heads, cuts, term, rollout>>
+
+LateRight(q) ==
+    /\ qs[q].late
+    /\ qs' = [qs EXCEPT ![q].late = FALSE,
+                         ![q].held = IF qs[q].closed \/ ~Live(2) \/ ~Valid(q)
+                                     THEN @ ELSE @ \cup {2}]
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
 Settle(q) ==
@@ -185,20 +198,22 @@ Settle(q) ==
 Release(q) ==
     /\ qs[q].phase = "drain"
     /\ ~qs[q].inFlight
-    /\ qs' = [qs EXCEPT ![q].phase = "done", ![q].held = {}, ![q].build = {}]
+    /\ qs' = [qs EXCEPT ![q].phase = "done", ![q].held = {}, ![q].build = {},
+                         ![q].closed = qs[q].intent /\ Mutant # "omit_release_fence"]
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
 RejectInvalid(q) ==
-    /\ qs[q].phase = "admitted"
+    /\ qs[q].phase = "intent"
     /\ ~Valid(q) \/ ~Live(1)
     /\ Drain(q, "conflict")
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
-Drive(q) == Admit(q) \/ PinLeft(q) \/ Witness(q) \/ PinRight(q) \/ Validate(q)
+Drive(q) == Admit(q) \/ RegisterIntent(q) \/ PinLeft(q) \/ Witness(q) \/ PinRight(q) \/ Validate(q)
             \/ Scan(q) \/ Reply(q) \/ Recover(q) \/ Release(q) \/ Settle(q) \/ RejectInvalid(q)
 Terminal == UNCHANGED vars
 Next ==
-    \/ \E q \in Clients : Send(q) \/ Drive(q) \/ Cancel(q) \/ Crash(q) \/ AmbiguousRight(q)
+    \/ \E q \in Clients : Send(q) \/ Drive(q) \/ Cancel(q) \/ Crash(q)
+                            \/ AmbiguousRight(q) \/ LateRight(q)
     \/ \E s \in 1..2 : Publish(s)
     \/ Flip
     \/ Fence
@@ -206,7 +221,7 @@ Next ==
 Spec == Init /\ [][Next]_vars /\ \A q \in Clients : WF_vars(Drive(q))
 
 TypeOK ==
-    /\ heads \in [1..2 -> 1..4] /\ cuts \subseteq (1..4 \X 1..4)
+    /\ heads \in [1..2 -> 1..4] /\ cuts \subseteq ((1..4) \X (1..4))
     /\ rollout \in 0..4 /\ term \in 1..2
     /\ \A q \in Clients :
         /\ qs[q].phase \in Phases
@@ -240,6 +255,9 @@ ProtectedRead ==
     \A q \in Clients :
         /\ qs[q].readSafe
         /\ (qs[q].phase \in {"scan", "ready"} \/ qs[q].inFlight) => HasPins(q)
+
+NoPinAfterCleanup ==
+    \A q \in Clients : qs[q].phase = "done" => qs[q].held = {}
 
 (* OLAP-G07 / J03. Pair work counted even for a fused output. *)
 BoundedWork == Slots <= 1 /\ \A q \in Clients : qs[q].work <= 4
