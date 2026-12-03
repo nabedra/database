@@ -172,6 +172,15 @@ fn all(table: &TableDescriptor) -> QueryPayload {
         },
     }
 }
+fn nonempty_text(table: &TableDescriptor) -> QueryPayload {
+    let mut payload = all(table);
+    payload.query.filter = Some(Predicate::Comparison(Comparison {
+        op: ComparisonOp::Ne,
+        column: "text".into(),
+        value: Scalar::Utf8(String::new()),
+    }));
+    payload
+}
 fn key(table: &TableDescriptor, id: i64) -> KeyPayload {
     KeyPayload {
         table_id: table.id,
@@ -209,16 +218,19 @@ async fn constrained_scan_releases_index_scratch_and_resumes_at_the_next_key() {
     );
     let held = scheduler.charge_memory(0, budget - (64 << 10)).unwrap();
     assert_eq!(
-        engine.count(all(&table)).await.unwrap_err().code,
+        engine.count(nonempty_text(&table)).await.unwrap_err().code,
         ErrorCode::Overloaded
     );
     assert_eq!(scheduler.usage(), vec![(0, 0, held.bytes())]);
     drop(held);
 
-    let count = tokio::time::timeout(std::time::Duration::from_secs(5), engine.count(all(&table)))
-        .await
-        .expect("index scratch must release before the next stage")
-        .unwrap();
+    let count = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        engine.count(nonempty_text(&table)),
+    )
+    .await
+    .expect("index scratch must release before the next stage")
+    .unwrap();
     assert_eq!(count.as_u64(), Some(rows.len() as u64));
     assert_eq!(scheduler.usage(), vec![(0, 0, 0)]);
     workers.shutdown().await.unwrap();
@@ -359,8 +371,10 @@ async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
             ErrorCode::StorageUnavailable,
             "collect accepted corruption {corruption}"
         );
+        let mut filtered = nonempty_text(&table);
+        filtered.query.limit = limited.query.limit;
         assert_eq!(
-            engine.count(limited).await.unwrap_err().code,
+            engine.count(filtered).await.unwrap_err().code,
             ErrorCode::StorageUnavailable,
             "count accepted corruption {corruption}"
         );
@@ -429,9 +443,12 @@ async fn fresh_reads_validate_before_data_and_explain_needs_no_snapshot() {
         ErrorCode::StorageUnavailable
     );
     assert_eq!(
-        engine.count(all(&table)).await.unwrap_err().code,
+        engine.count(nonempty_text(&table)).await.unwrap_err().code,
         ErrorCode::StorageUnavailable
     );
+    take_keys(&engine);
+    assert_eq!(engine.count(all(&table)).await.unwrap().as_u64(), Some(1));
+    assert!(take_parquet_reads(&engine).is_empty());
     engine
         .storage()
         .backend()
