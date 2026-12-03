@@ -250,3 +250,10 @@ measurement used explicit independent writes to the same table. Each
 batch had its own commit. The whole load had no atomic commit. The
 laptop was shared with other development work. [Script](parallel_load.py)
 and [raw samples](parallel-loads.jsonl).
+
+On the integrated `da625b12` preview, ten acknowledged batches of up to
+10,000 rows loaded the same 99,000 suppliers in 11.60 and 11.63 s with one
+client. Four clients took 7.25 and 7.99 s. Both reversed-order sweeps verified
+the row count, grouped sums and last key of each batch. This changes batch
+size and concurrency relative to the paired benchmark. Spark's original
+2.36 s initial load remains faster. [Raw samples](native-bulk-10000-da625b12.jsonl)
