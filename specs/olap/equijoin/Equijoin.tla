@@ -32,8 +32,11 @@ Live(s) == heads[s] < 4
 Valid(q) == qs[q].fence = term
 SetPhase(q, p) == qs' = [qs EXCEPT ![q].phase = p]
 Drain(q, reason) ==
-    qs' = [qs EXCEPT ![q].phase = "drain", ![q].status = reason,
-                     ![q].out = {}, ![q].build = {}, ![q].count = 0, ![q].sum = 0]
+    qs' = [qs EXCEPT ![q] =
+          [Blank EXCEPT !.phase = "drain", !.status = reason,
+             !.compatible = qs[q].compatible, !.fence = qs[q].fence,
+             !.intent = qs[q].intent, !.held = qs[q].held,
+             !.self = qs[q].self, !.inFlight = qs[q].inFlight, !.late = qs[q].late]]
 
 (* Independent heads. 1 and 2 are live versions of the requested UUID.
    3 is its ABA attempt (a new publication with the logical content of 1).
@@ -47,6 +50,7 @@ Publish(s) ==
 
 Flip ==
     /\ rollout < 4
+    /\ rollout # 3 \/ Slots = 0 \/ Mutant = "rollback_live_owner"
     /\ rollout' = rollout + 1
     /\ UNCHANGED <<heads, cuts, term, qs>>
 
@@ -66,11 +70,11 @@ Admit(q) ==
     /\ qs[q].phase = "sent"
     /\ LET allowed == Supports(qs[q].owner)
            space == Slots < 1
-       IN qs' = [qs EXCEPT ![q].phase =
-            IF (allowed \/ Mutant = "legacy_accept") /\ space THEN "admitted" ELSE "done",
-            ![q].status = IF ~allowed /\ Mutant # "legacy_accept" THEN "unsupported"
-                          ELSE IF ~space THEN "busy" ELSE "none",
-            ![q].fence = term, ![q].compatible = allowed]
+       IN IF (allowed \/ Mutant = "legacy_accept") /\ space
+          THEN qs' = [qs EXCEPT ![q].phase = "admitted",
+                                  ![q].fence = term, ![q].compatible = allowed]
+          ELSE qs' = [qs EXCEPT ![q] = [Blank EXCEPT !.phase = "done",
+               !.status = IF allowed THEN "busy" ELSE "unsupported"]]
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
 RegisterIntent(q) ==
@@ -165,8 +169,10 @@ Cancel(q) ==
 
 Crash(q) ==
     /\ qs[q].phase \in {"admitted", "intent", "left", "witness", "both", "scan", "ready"}
-    /\ qs' = [qs EXCEPT ![q].phase = "dead", ![q].status = "lost", ![q].inFlight = FALSE,
-                         ![q].out = {}, ![q].build = {}, ![q].count = 0, ![q].sum = 0]
+    /\ qs' = [qs EXCEPT ![q] =
+          [Blank EXCEPT !.phase = "dead", !.status = "lost",
+             !.compatible = qs[q].compatible, !.intent = qs[q].intent,
+             !.held = qs[q].held]]
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
 Recover(q) ==
@@ -198,8 +204,11 @@ Settle(q) ==
 Release(q) ==
     /\ qs[q].phase = "drain"
     /\ ~qs[q].inFlight
-    /\ qs' = [qs EXCEPT ![q].phase = "done", ![q].held = {}, ![q].build = {},
-                         ![q].closed = qs[q].intent /\ Mutant # "omit_release_fence"]
+    /\ qs' = [qs EXCEPT ![q] =
+          [Blank EXCEPT !.phase = "done",
+             !.late = qs[q].late,
+             !.fence = IF qs[q].late THEN qs[q].fence ELSE 0,
+             !.closed = qs[q].late /\ qs[q].intent /\ Mutant # "omit_release_fence"]]
     /\ UNCHANGED <<heads, cuts, term, rollout>>
 
 RejectInvalid(q) ==
@@ -269,6 +278,8 @@ AtomicOutput ==
 (* OLAP-G08 / J04. Feature is checked on the actual executor at admission. *)
 CompatibleAdmission ==
     \A q \in Clients : Active(q) \/ qs[q].status = "ok" => qs[q].compatible
+
+SafeDowngrade == rollout = 4 => Slots = 0
 
 EventuallyDrained ==
     \A q \in Clients : (qs[q].phase = "sent") ~> (qs[q].phase = "done")
