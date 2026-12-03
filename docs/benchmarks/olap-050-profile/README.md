@@ -140,3 +140,32 @@ operations after their individual timed calls. Raw sweeps are available
 for the [released control](count-release-replay.jsonl), [first candidate](count-candidate-first.jsonl),
 [first parent](count-parent-first.jsonl), [second parent](count-parent-second.jsonl)
 and [second candidate](count-candidate-second.jsonl).
+
+## Paired candidate and PySpark on the same guests
+
+The original [three-VM runner](https://github.com/nabedra/database/pull/220)
+reran the supplier workload with both services resident. Three fresh tables
+per engine used the same 99,000-row load, 1,000-row append and five reads
+per operation and table. The runner alternated engine order by trial.
+The hostnames from the four-task Spark barrier showed two tasks on each
+worker. The candidate used server `2aba8785` and the candidate Python
+write path. PySpark used version 4.1.3. All 147 observations passed the
+same result checks as the original run.
+
+| Median client time | Nabedra candidate | PySpark | Faster engine and factor |
+| --- | ---: | ---: | --- |
+| Load 99,000 suppliers | 12.43 s | 2.36 s | Spark 5.27× |
+| Append 1,000 suppliers | 343 ms | 1,705 ms | Nabedra 4.97× |
+| Point lookup | 275 ms | 651 ms | Nabedra 2.37× |
+| Filter and project | 521 ms | 671 ms | Nabedra 1.29× |
+| Count all suppliers | 168 ms | 649 ms | Nabedra 3.87× |
+| Group by nation, count and sum | 519 ms | 770 ms | Nabedra 1.48× |
+| Native supplier–nation join and grouping | Unavailable on tested build | 1,127 ms | Open |
+
+These are paired client measurements for this workload. The controlled
+parent comparison above isolates the effect of the count patch. The
+separate paired SDK-write measurements found no attributable end-to-end
+improvement from Python preparation alone. A preliminary Spark startup
+attempt exited before recording any observation while the second worker
+was registering. The complete run began after both workers were ready.
+[All paired samples and topology](candidate-spark-paired.json)
