@@ -43,6 +43,10 @@ returned `[null, 1, 7, "L"]` on the left and `[20, 2, 7, "R"]` on the
 right. With the explicit left projection `["label", "id"]`, both returned
 `["L", 1]` and the same complete right side. Python also checked that the
 result order agreed across freshly created and reopened handles.
+The first attempt lost its HTTP response during fixture creation from WSL.
+Guest-local catalog discovery found zero fixtures from that attempt before
+the successful run used fresh table names. The successful run dropped both
+of its fixture tables.
 
 ## Million-row public SDK join
 
