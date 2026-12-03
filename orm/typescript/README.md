@@ -192,7 +192,7 @@ chart, store the day in its own column and group by it.
 
 ## Native inner join preview
 
-Use the SDK from this branch with an OLAP server built with
+Use the TypeScript SDK from the 0.5.0 source tree with an OLAP server built with
 `olap-join-preview`. Open both tables through the same database connection.
 For example, to group matching supplier sales by nation:
 

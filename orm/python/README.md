@@ -88,7 +88,7 @@ follow the
 
 ## Native inner join preview
 
-Use the SDK from this branch with an OLAP server built with
+Use the 0.5.0 Python SDK with an OLAP server built with
 `olap-join-preview`. Both tables must come from the same database connection.
 For example, given suppliers with a nation key and sales in cents, and a
 nation table with a key and name, group the matching sales by nation:
