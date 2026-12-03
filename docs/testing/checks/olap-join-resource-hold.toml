@@ -1,0 +1,12 @@
+id = "olap-join-resource-hold"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-G08"]
+scenarios = ["J07", "J08", "J09"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/join-resource-hold",
+           "JoinResourceHold", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"
