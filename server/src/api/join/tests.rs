@@ -502,6 +502,72 @@ async fn full_collect_spills_an_oversized_build_without_smuggling_in_a_page() {
             .is_empty()
     );
     drop(scratch);
-    std::fs::remove_dir(&parent).unwrap();
+    remove_fixture_scratch(&parent);
     workers.shutdown().await.unwrap();
+}
+
+fn remove_fixture_scratch(parent: &std::path::Path) {
+    let owned = parent.join(super::scratch::DIRECTORY);
+    std::fs::remove_file(owned.join(super::scratch::LOCK)).unwrap();
+    std::fs::remove_dir(&owned).unwrap();
+    std::fs::remove_dir(parent).unwrap();
+}
+
+#[test]
+fn local_scratch_recovery_requires_the_live_lock_and_preserves_unrelated_paths() {
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+    let parent = std::env::temp_dir().join(format!(
+        "join-spill-lock-fixture-{}",
+        nabedra_rt::ids::uuid_v4()
+    ));
+    fs::create_dir(&parent).unwrap();
+    let unrelated = parent.join("unrelated");
+    fs::write(&unrelated, b"preserve").unwrap();
+    let first = super::scratch::ProcessScratch::acquire(&parent, 4).unwrap();
+    let stale = first
+        .path()
+        .join(format!("nabedra-spool-{}", Uuid::from_u128(22)));
+    fs::DirBuilder::new().mode(0o700).create(&stale).unwrap();
+    let file = stale.join(Uuid::from_u128(23).to_string());
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        .unwrap()
+        .write_all(b"old run")
+        .unwrap();
+
+    let blocked = super::scratch::ProcessScratch::acquire(&parent, 4)
+        .err()
+        .unwrap();
+    assert_eq!(blocked.code, ErrorCode::Overloaded);
+    assert_eq!(fs::read(&file).unwrap(), b"old run");
+    let unexpected = stale.join("foreign");
+    fs::write(&unexpected, b"never delete").unwrap();
+    drop(first);
+    assert!(super::scratch::ProcessScratch::acquire(&parent, 4).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"old run");
+    assert_eq!(fs::read(&unexpected).unwrap(), b"never delete");
+
+    fs::remove_file(&unexpected).unwrap();
+    let recovered = super::scratch::ProcessScratch::acquire(&parent, 4).unwrap();
+    assert!(!stale.exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"preserve");
+    drop(recovered);
+    let manager = Scratch::new(&parent).unwrap();
+    let operation = manager.operation();
+    drop(manager);
+    assert!(matches!(
+        super::scratch::ProcessScratch::acquire(&parent, 4),
+        Err(error) if error.code == ErrorCode::Overloaded
+    ));
+    drop(operation);
+    drop(super::scratch::ProcessScratch::acquire(&parent, 4).unwrap());
+    fs::remove_file(unrelated).unwrap();
+    remove_fixture_scratch(&parent);
 }

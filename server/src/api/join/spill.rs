@@ -1,4 +1,5 @@
 //! Full-response fallback over operation-owned, quota-accounted local spill.
+use super::scratch::ProcessScratch;
 use super::{Aggregate, JoinRequest, Output, ProjectedJoin, storage_error};
 use crate::{
     api::response::{EncodedResponse, encode_success},
@@ -40,8 +41,10 @@ impl Scratch {
     pub(super) fn new(path: impl AsRef<std::path::Path>) -> Result<Self, ProtocolError> {
         let limits = SpoolLimits::new(POOL_BYTES, FILES).map_err(|_| invalid_scratch())?;
         let per_join = SpoolLimits::new(OPERATION_BYTES, FILES).map_err(|_| invalid_scratch())?;
+        let (directory, owner) =
+            ProcessScratch::acquire(path.as_ref(), FILES as usize)?.into_parts();
         Ok(Self {
-            spool: Spool::new(path, limits).map_err(|_| invalid_scratch())?,
+            spool: Spool::new_locked(&directory, limits, owner).map_err(|_| invalid_scratch())?,
             per_join,
         })
     }

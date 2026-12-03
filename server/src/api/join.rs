@@ -19,6 +19,7 @@ use crate::{
     storage::{CatalogFence, ObjectStore, Storage, StorageError, join_pins::JoinPinOwner},
 };
 use bytes::Bytes;
+mod scratch;
 mod spill;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 pub(super) use spill::Scratch;
