@@ -23,7 +23,8 @@ release_sha=$1
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 [[ $(git rev-parse HEAD) == "$release_sha" ]] || fail "HEAD differs from $release_sha."
-[[ -z $(git status --porcelain=v1 --untracked-files=all) ]] || fail "Worktree must be clean."
+worktree_status=$(git status --porcelain=v1 --untracked-files=all)
+[[ -z $worktree_status ]] || fail "Worktree must be clean."
 if [[ $mode != check-packages ]]; then
     git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
     git merge-base --is-ancestor "$release_sha" refs/remotes/origin/main ||
@@ -187,8 +188,10 @@ if [[ ! -d $dist ]]; then
     pending=
 fi
 
-if [[ $mode != check-packages ]]; then
-    missing=$(python3 scripts/release/python_release.py compare "$dist" "$version")
+if [[ $mode == check-packages ]]; then
+    python3 scripts/release/python_release.py verify "$dist" "$version"
+else
+    python3 scripts/release/python_release.py compare "$dist" "$version" >/dev/null
 fi
 
 # Exercise the installed SDK against Cargo's default OLAP server and a fresh,

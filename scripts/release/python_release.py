@@ -22,7 +22,8 @@ def credentials(path):
         key = key.strip()
         if not equals or key not in token_keys:
             continue
-        match = re.fullmatch(r"""\s*(?:"([\w.-]+)"|'([\w.-]+)'|([\w.-]+))(?:\s+#.*)?\s*""", value)
+        token = r"[A-Za-z0-9._~+/-]+={0,2}"
+        match = re.fullmatch(rf"""\s*(?:"({token})"|'({token})'|({token}))(?:\s+#.*)?\s*""", value)
         if not match or key in values:
             raise ValueError(f"Invalid or duplicate credential assignment for {key} in {path}.")
         values[key] = next(value for value in match.groups() if value is not None)
@@ -89,15 +90,15 @@ def compare(directory, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("credentials", "record", "compare", "require-fresh"))
+    parser.add_argument("action", choices=("credentials", "record", "verify", "compare", "require-fresh"))
     parser.add_argument("path", type=Path)
     parser.add_argument("version", nargs="?")
     args = parser.parse_args()
     try:
         if args.action == "credentials":
             credentials(args.path)
-        elif args.action == "record":
-            artifacts(args.path, args.version, record=True)
+        elif args.action in {"record", "verify"}:
+            artifacts(args.path, args.version, record=args.action == "record")
         elif args.action == "compare":
             compare(args.path, args.version)
         else:

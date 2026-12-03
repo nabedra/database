@@ -14,7 +14,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 FIRST, SECOND = "nabedra-check", "nabedra-rt"
 WHEEL, SDIST = "nabedra-0.3.0-py3-none-any.whl", "nabedra-0.3.0.tar.gz"
 CARGO_TOKEN = "fixture-crates-credential"
-PYPI_TOKEN = "fixture-pypi-credential"
+PYPI_TOKEN = "fixture-pypi-credential="
 
 
 STUB = r"""
@@ -69,6 +69,8 @@ elif name == "cargo-slot" and "--workspace" in args:
     assert args[0] == "publish" and "--dry-run" in args and "--locked" in args
     state["events"].append(["cargo", "dry-run"])
     save()
+    for crate in ("nabedra-check", "nabedra-rt"):
+        print(f"Verifying {crate} v0.3.0 (...)")
 elif name == "cargo-slot":
     action = args[0]
     crate = args[args.index("--package") + 1]
@@ -109,7 +111,7 @@ elif args[:3] == ["-m", "twine", "check"]:
     pass
 elif args[:3] == ["-m", "twine", "upload"]:
     assert os.environ["TWINE_USERNAME"] == "__token__"
-    assert pypi_token == "fixture-pypi-credential"
+    assert pypi_token == "fixture-pypi-credential="
     assert "--skip-existing" not in args
     archive = Path(args[-1])
     state["events"].append(["twine", archive.name])
@@ -358,6 +360,27 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), "")
         result = self.publish("--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_pypi_files_without_retained_archives_stop_before_build(self):
+        state = self.state()
+        state["pypi"][WHEEL] = {
+            "filename": WHEEL, "yanked": False, "digests": {"sha256": "0" * 64},
+        }
+        self.save(state)
+        result = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"PyPI already shows {WHEEL}", result.stderr)
+        self.assertEqual(self.state()["builds"], 0)
+
+    def test_check_packages_rehearses_an_off_main_sha(self):
+        self.git("fetch", "origin", "main")
+        self.git("switch", "--detach", "-q")
+        self.git("commit", "-qm", "off-main", "--allow-empty", "--no-gpg-sign")
+        # A nonpublishing package check accepts the branch SHA and exercises
+        # workspace package selection without querying public registries.
+        result = self.publish("--check-packages", sha=self.git("rev-parse", "HEAD"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state()["events"], [["cargo", "dry-run"]])
 
     def test_pypi_mismatch_stops_before_cargo_upload(self):
         rehearsal = self.publish("--dry-run")
