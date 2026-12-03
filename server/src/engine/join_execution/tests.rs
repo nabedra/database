@@ -11,6 +11,28 @@ use crate::{
 use std::num::NonZeroUsize;
 use uuid::Uuid;
 
+fn join_owner(fence: CatalogFence) -> JoinPinOwner {
+    JoinPinOwner {
+        request: Uuid::from_u128(2),
+        incarnation: Uuid::from_u128(3),
+        fence,
+    }
+}
+
+async fn authorize_owner(
+    store: &Storage<SimObjectStore>,
+    expected: JoinPinOwner,
+    actual: JoinPinOwner,
+) -> Result<(), StorageError> {
+    if actual != expected {
+        return Err(StorageError::Conflict);
+    }
+    let namespace = store.load_table_namespace().await?;
+    if namespace.is_frozen() || namespace.fence() != expected.fence {
+        return Err(StorageError::Conflict);
+    }
+    Ok(())
+}
 async fn join_driver(
     engine: &Engine<SimObjectStore>,
     left: Uuid,
@@ -18,21 +40,8 @@ async fn join_driver(
     fence: CatalogFence,
 ) -> Result<JoinedRows, JoinError> {
     let store = engine.storage();
-    let owner = JoinPinOwner {
-        request: Uuid::from_u128(2),
-        incarnation: Uuid::from_u128(3),
-        fence,
-    };
-    let authorize = |actual| async move {
-        if actual != owner {
-            return Err(StorageError::Conflict);
-        }
-        let namespace = store.load_table_namespace().await?;
-        if namespace.is_frozen() || namespace.fence() != owner.fence {
-            return Err(StorageError::Conflict);
-        }
-        Ok(())
-    };
+    let owner = join_owner(fence);
+    let authorize = |actual| authorize_owner(store, owner, actual);
     let pins = store
         .capture_join_pins(left, right, owner, authorize)
         .await
@@ -153,6 +162,51 @@ async fn committed_shards_preserve_duplicate_bags_and_release_both_pins_after_fa
     drop(result);
     assert_eq!(engine.worker_pool().scheduler().usage(), before);
 
+    let owner = join_owner(fence);
+    let authorize = |actual| authorize_owner(store, owner, actual);
+    let pins = store
+        .capture_join_pins(left, right, owner, authorize)
+        .await
+        .unwrap();
+    let mut batch_counts = Vec::new();
+    let mut seen = Vec::new();
+    let result = execute_batches(
+        store,
+        engine.worker_pool(),
+        &pins,
+        ProjectedJoin {
+            left_key: "k",
+            right_key: "k",
+            left_columns: &["id"],
+            right_columns: &["id"],
+        },
+        JoinBatchBudget {
+            rows: NonZeroUsize::new(1).unwrap(),
+            bytes: NonZeroUsize::new(1024).unwrap(),
+        },
+        || authorize(owner),
+        |rows| {
+            batch_counts.push(rows.len());
+            for row in rows {
+                if let (Scalar::Int64(left), Scalar::Int64(right)) = (&row.left[0], &row.right[0]) {
+                    seen.push((*left, *right));
+                } else {
+                    panic!("invalid projected scalar types");
+                }
+            }
+            Ok(())
+        },
+    )
+    .await;
+    store
+        .settle_join_pin_intent(pins.attempt(), authorize)
+        .await
+        .unwrap();
+    result.unwrap();
+    assert_eq!(batch_counts, [1, 1, 1, 1]);
+    seen.sort_unstable();
+    assert_eq!(seen, [(0, 0), (0, 2), (1, 0), (1, 2)]);
+    assert_eq!(engine.worker_pool().scheduler().usage(), before);
     // All three build shards and the first probe shard can be read before
     // faulting. A later shard failure cannot return the staged matching pairs.
     backend.inject(Rule::get(".parquet", Fault::Status(503)).after(4));
@@ -188,5 +242,163 @@ async fn committed_shards_preserve_duplicate_bags_and_release_both_pins_after_fa
             .is_none()
     );
     assert_eq!(engine.worker_pool().scheduler().usage(), before);
+    workers.shutdown().await.unwrap();
+}
+
+/// Hosted scale acceptance. The data generator uses ordinary committed batch
+/// writes and reports load, join and pin settlement timing separately.
+#[tokio::test]
+#[ignore = "hosted Parquet join scale fixture"]
+async fn grouped_join_reads_more_than_250k_committed_fact_rows() {
+    use crate::{
+        engine::equijoin::{GroupKeyValue, GroupValue},
+        protocol::MAX_BATCH_ROWS,
+    };
+    const FACT_ROWS: i64 = 260_001;
+    let backend = SimObjectStore::new();
+    let storage = Storage::new(backend, Namespace::new("join_execution_scale/").unwrap());
+    let (pool, workers) = WorkerPool::start(
+        NonZeroUsize::new(2).unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let engine = Engine::new(storage, pool, "256 KiB".parse().unwrap());
+    let fence = CatalogFence {
+        run_id: Uuid::from_u128(1),
+        scheduler_term: 1,
+    };
+    engine
+        .initialize_standalone_namespace(fence, false)
+        .await
+        .unwrap();
+    let load_start = std::time::Instant::now();
+    let dimension = insert_shards(&engine, "region", &[Some(7)]).await;
+    let fact = engine
+        .create(CreatePayload {
+            name: "fact".into(),
+            schema: [
+                ("id".into(), ColumnType::Int64),
+                ("k".into(), ColumnType::Int64),
+                ("amount".into(), ColumnType::Int64),
+            ]
+            .into(),
+            key: "id".into(),
+            format: TableFormat::Parquet,
+            nullable_columns: ["amount".into()].into(),
+        })
+        .await
+        .unwrap();
+    for start in (0..FACT_ROWS).step_by(MAX_BATCH_ROWS) {
+        let end = (start + MAX_BATCH_ROWS as i64).min(FACT_ROWS);
+        let rows = (start..end)
+            .map(|id| {
+                [
+                    ("id".into(), Scalar::Int64(id)),
+                    ("k".into(), Scalar::Int64(7)),
+                    (
+                        "amount".into(),
+                        if id % 2 == 0 {
+                            Scalar::Null
+                        } else {
+                            Scalar::Int64(2)
+                        },
+                    ),
+                ]
+                .into()
+            })
+            .collect();
+        engine
+            .execute(Operation::InsertMany(BatchPayload {
+                table_id: fact.id,
+                rows,
+            }))
+            .await
+            .unwrap();
+    }
+    let load_ms = load_start.elapsed().as_millis();
+    let store = engine.storage();
+    let head = store.load_table_head(fact.id).await.unwrap();
+    let totals = store
+        .range_index_totals(fact.id, &head.snapshot().index)
+        .await
+        .unwrap();
+    assert_eq!(totals.row_count.as_u64(), Some(FACT_ROWS as u64));
+    assert!(totals.shard_count.as_u64().unwrap() > 1);
+    let memory_before = engine.worker_pool().scheduler().usage();
+    let owner = join_owner(fence);
+    let authorize = |actual| authorize_owner(store, owner, actual);
+    let capture_start = std::time::Instant::now();
+    let pins = store
+        .capture_join_pins(fact.id, dimension, owner, authorize)
+        .await
+        .unwrap();
+    let capture_ms = capture_start.elapsed().as_millis();
+    let group_columns = [QualifiedColumn {
+        side: Side::Right,
+        name: "value",
+    }];
+    let aggregates = [
+        GroupAggregate::Count { label: "matched" },
+        GroupAggregate::Sum {
+            label: "amount",
+            column: QualifiedColumn {
+                side: Side::Left,
+                name: "amount",
+            },
+        },
+    ];
+    let run_start = std::time::Instant::now();
+    let result = execute_grouped(
+        store,
+        engine.worker_pool(),
+        &pins,
+        GroupedJoin {
+            left_key: "k",
+            right_key: "k",
+            columns: &group_columns,
+            aggregates: &aggregates,
+        },
+        || authorize(owner),
+    )
+    .await;
+    let run_ms = run_start.elapsed().as_millis();
+    let settle_start = std::time::Instant::now();
+    store
+        .settle_join_pin_intent(pins.attempt(), authorize)
+        .await
+        .unwrap();
+    let settle_ms = settle_start.elapsed().as_millis();
+
+    let result = result.unwrap();
+    {
+        let mut rows = result.result().rows();
+        let group = rows.next().unwrap();
+        assert!(matches!(
+            group.key().next(),
+            Some(GroupKeyValue::Text("region0"))
+        ));
+        let mut values = group.values();
+        assert!(
+            matches!(values.next(), Some(("matched", GroupValue::Count(count))) if count == FACT_ROWS as u128)
+        );
+        assert!(
+            matches!(values.next(), Some(("amount", GroupValue::Sum(Some(sum)))) if sum == FACT_ROWS - 1)
+        );
+        assert!(rows.next().is_none());
+    }
+    drop(result);
+    assert_eq!(engine.worker_pool().scheduler().usage(), memory_before);
+    assert!(
+        store
+            .list_join_pin_intents(None, 1)
+            .await
+            .unwrap()
+            .attempts
+            .is_empty()
+    );
+    println!(
+        "native_grouped_join fact_rows={FACT_ROWS} fact_shards={} payload_bytes={} load_ms={load_ms} capture_ms={capture_ms} join_ms={run_ms} settle_ms={settle_ms}",
+        totals.shard_count, totals.payload_bytes,
+    );
     workers.shutdown().await.unwrap();
 }
