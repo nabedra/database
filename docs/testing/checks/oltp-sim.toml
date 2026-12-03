@@ -11,18 +11,20 @@ tiers = ["T1"]
 # hold the largest Data apply budget (seed 22 never bound worker HTTP). Seed 66 is an
 # open finding: with fewer session slots than peers n102 never reaches the direct path.
 command = ["bash", "-euc", '''
-cargo test --locked --release -p nabedra-database --no-default-features \
-    --features oltp,sim --lib oltp_runtime::stage_timing::sim_tests:: -- --test-threads=1
-build=(cargo test --locked --release -p nabedra-sim-oltp --lib)
-"${build[@]}" --no-run
-report=../target/testing-logs/oltp-sim/sweep-report.json
+if [[ -n ${NABEDRA_SIM_BIN_DIR:-} ]]; then
+    "$NABEDRA_SIM_BIN_DIR/stage-timing-test" oltp_runtime::stage_timing::sim_tests:: --test-threads=1
+else
+    cargo test --locked --release -p nabedra-database --no-default-features --features oltp,sim --lib oltp_runtime::stage_timing::sim_tests:: -- --test-threads=1
+fi
+binary=$(bash ../scripts/testing/ci/sim_test_binary.sh)
+cd sim-oltp
+report=../../target/testing-logs/oltp-sim/sweep-report.json
 rm -f "$report"
-timeout 900s "${build[@]}" -- --exact --nocapture --test-threads=1 \
-    config::tests::sampled_reply_arena_fits_the_largest_apply_budget \
-    config::tests::session_slots_keep_the_sampled_value \
+timeout 900s "$binary" --exact --nocapture --test-threads=1 \
+    workload::tests::smoke_seed_22_bootstraps_workers_with_sampled_reply_arena \
     workload::tests::smoke_seed_66_reaches_the_direct_path_through_both_gateways \
     sweep::tests::sweep workload::tests::cold_start_reopens_mounted_workers
-# The unit tests above, or a filter that matches nothing, must not pass for the sweep.
+# Require a fresh report from every requested seed.
 python3 -c 'import json, sys
 seeds = json.load(open(sys.argv[1]))["seeds"]
 sys.exit(0 if len(seeds) == int(sys.argv[2]) else f"the sweep ran {len(seeds)} seeds")' "$report" "$NABEDRA_SEEDS"
