@@ -1015,7 +1015,9 @@ pub(crate) async fn capture_request<B: ObjectStore>(
                 .pin_table_reader(table, fence, pin)
                 .await
                 .map_err(|error| match error {
-                    StorageError::NotFound => http::failure(crate::protocol::ErrorCode::NotFound),
+                    StorageError::NotFound => {
+                        http::operation_error(crate::protocol::ErrorCode::NotFound, "table not found")
+                    }
                     StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
                     _ => unavailable(),
                 })?;

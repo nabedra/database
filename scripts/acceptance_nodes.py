@@ -331,11 +331,15 @@ def run(binary):
             assert (status, value["error"]) == (409, {
                 "code": "conflict", "message": "primary key already exists",
                 "outcome": "not_applied"}), value
-            status, value = call(api_door.url, "table.get", {
-                "table_id": str(uuid.uuid4()), "key": 17}, auth["data_token"])
-            assert (status, value["error"]) == (404, {
-                "code": "not_found", "message": "table not found",
-                "outcome": "not_applied"}), value
+            missing_table = str(uuid.uuid4())
+            for operation, payload in (
+                ("table.get", {"table_id": missing_table, "key": 17}),
+                ("query.count", dict(query, table_id=missing_table)),
+            ):
+                status, value = call(api_door.url, operation, payload, auth["data_token"])
+                assert (status, value["error"]) == (404, {
+                    "code": "not_found", "message": "table not found",
+                    "outcome": "not_applied"}), value
             # Two accepted mutations capture the same table. The fenced queue
             # owner runs both concurrently; their CAS loser must recompute
             # instead of dropping the winning rows.
