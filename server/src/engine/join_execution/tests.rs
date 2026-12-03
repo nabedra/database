@@ -271,7 +271,7 @@ async fn grouped_join_reads_over_one_million_committed_fact_rows() {
         .initialize_standalone_namespace(fence, false)
         .await
         .unwrap();
-    let load_start = std::time::Instant::now();
+    let load_start = nabedra_rt::time::now_std();
     let dimension = insert_shards(&engine, "region", &[Some(7)]).await;
     let fact = engine
         .create(CreatePayload {
@@ -315,7 +315,7 @@ async fn grouped_join_reads_over_one_million_committed_fact_rows() {
             .await
             .unwrap();
     }
-    let load_ms = load_start.elapsed().as_millis();
+    let load_ms = nabedra_rt::time::elapsed(load_start).as_millis();
     let store = engine.storage();
     let head = store.load_table_head(fact.id).await.unwrap();
     let totals = store
@@ -327,12 +327,12 @@ async fn grouped_join_reads_over_one_million_committed_fact_rows() {
     let memory_before = engine.worker_pool().scheduler().usage();
     let owner = join_owner(fence);
     let authorize = |actual| authorize_owner(store, owner, actual);
-    let capture_start = std::time::Instant::now();
+    let capture_start = nabedra_rt::time::now_std();
     let pins = store
         .capture_join_pins(fact.id, dimension, owner, authorize)
         .await
         .unwrap();
-    let capture_ms = capture_start.elapsed().as_millis();
+    let capture_ms = nabedra_rt::time::elapsed(capture_start).as_millis();
     let group_columns = [QualifiedColumn {
         side: Side::Right,
         name: "value",
@@ -347,7 +347,7 @@ async fn grouped_join_reads_over_one_million_committed_fact_rows() {
             },
         },
     ];
-    let run_start = std::time::Instant::now();
+    let run_start = nabedra_rt::time::now_std();
     let result = execute_grouped(
         store,
         engine.worker_pool(),
@@ -361,13 +361,13 @@ async fn grouped_join_reads_over_one_million_committed_fact_rows() {
         || authorize(owner),
     )
     .await;
-    let run_ms = run_start.elapsed().as_millis();
-    let settle_start = std::time::Instant::now();
+    let run_ms = nabedra_rt::time::elapsed(run_start).as_millis();
+    let settle_start = nabedra_rt::time::now_std();
     store
         .settle_join_pin_intent(pins.attempt(), authorize)
         .await
         .unwrap();
-    let settle_ms = settle_start.elapsed().as_millis();
+    let settle_ms = nabedra_rt::time::elapsed(settle_start).as_millis();
 
     let result = result.unwrap();
     {

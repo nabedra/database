@@ -1112,7 +1112,7 @@ async fn wide_comb_rewrite_reloads_evicted_parents_with_minimum_grant() {
     };
     tokio::select! {
         outcome = rewrite => panic!("rewrite finished ahead of the pause: {outcome:?}"),
-        result = tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified()) => result.unwrap(),
+        result = nabedra_rt::time::timeout(std::time::Duration::from_secs(5), paused.notified()) => result.unwrap(),
     }
     assert_eq!(scheduler.usage()[0].2, 0);
 

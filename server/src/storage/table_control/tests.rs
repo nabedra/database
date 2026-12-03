@@ -1195,7 +1195,8 @@ async fn delayed_pin_put_cannot_join_after_sealing() {
     backend.inject(Rule::put(&table_key, Fault::Hold(gate.clone())));
     let reader = storage(backend.clone());
     let pin = id(300);
-    let acquire = tokio::spawn(async move { reader.pin_table_reader(table, fence(1), pin).await });
+    let acquire =
+        nabedra_rt::task::spawn(async move { reader.pin_table_reader(table, fence(1), pin).await });
     nabedra_rt::time::timeout(Duration::from_secs(5), async {
         while backend.fired().is_empty() {
             tokio::task::yield_now().await;
@@ -1523,8 +1524,9 @@ async fn delayed_membership_pin_rechecks_the_root_before_admitting_a_cursor() {
         Fault::Hold(gate.clone()),
     ));
     let reader = storage(backend.clone());
-    let listing =
-        tokio::spawn(async move { reader.namespace_membership_page(&captured, None, 1).await });
+    let listing = nabedra_rt::task::spawn(async move {
+        reader.namespace_membership_page(&captured, None, 1).await
+    });
     wait_for_namespace_fault(&backend).await;
 
     drop_table(&store, store.load_table_head(id(11)).await.unwrap()).await;
@@ -1566,7 +1568,7 @@ async fn maintenance_seals_a_staged_writer_and_resweeps_delayed_name_pages() {
     ));
     let writer = storage(backend.clone());
     let retry = (binding.clone(), snapshot.clone(), decision.clone());
-    let publication = tokio::spawn(async move {
+    let publication = nabedra_rt::task::spawn(async move {
         writer
             .reserve_table(fence(1), &binding, "a", snapshot, decision)
             .await
@@ -1664,7 +1666,7 @@ async fn expiration_wins_against_a_delayed_membership_pin_renewal() {
     ));
     let reader = storage(backend.clone());
     let live = reader.load_table_namespace().await.unwrap();
-    let pending = tokio::spawn(async move {
+    let pending = nabedra_rt::task::spawn(async move {
         reader
             .namespace_membership_page_with_clock(&live, Some(continuation), 1, &|| {
                 task_clock.load(Ordering::Acquire)
@@ -1833,7 +1835,7 @@ async fn a_takeover_rechecks_authorization_after_adoption_and_cannot_thaw_a_succ
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let old_owner = storage(backend);
     let (reached, allow) = (adopted.clone(), release.clone());
-    let obsolete = tokio::spawn(async move {
+    let obsolete = nabedra_rt::task::spawn(async move {
         old_owner
             .recover_table_namespace_checked(
                 fence(2),
@@ -2085,8 +2087,9 @@ async fn ddl_seals_an_overdue_generation_when_a_sweep_loses_the_catalog_cas() {
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     backend.inject(Rule::put(&catalog, Fault::Hold(gate.clone())));
     let collector = storage(backend.clone());
-    let sweep =
-        tokio::spawn(async move { collector.sweep_namespace_metadata(fence(1), None, 16).await });
+    let sweep = nabedra_rt::task::spawn(async move {
+        collector.sweep_namespace_metadata(fence(1), None, 16).await
+    });
     wait_for_namespace_fault(&backend).await;
     reserve(&store, fence(1), id(10), "a", 100).await;
     store
