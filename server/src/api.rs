@@ -3,7 +3,7 @@
 mod control;
 pub mod health;
 #[cfg(any(test, feature = "olap-join-preview"))]
-mod join;
+pub(crate) mod join;
 mod queue;
 pub mod response;
 pub(crate) mod stream;

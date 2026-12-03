@@ -21,6 +21,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -29,13 +30,13 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
-pub(super) const PATH: &str = "/v1/joins";
+pub(crate) const PATH: &str = "/v1/joins";
 const OPERATION: Option<&str> = Some("table.join");
-const REQUEST_BYTES: usize = 32 * 1024;
+pub(crate) const REQUEST_BYTES: usize = 32 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JoinRequest {
+pub(crate) struct JoinRequest {
     version: u32,
     request_id: Uuid,
     left: Input,
@@ -155,26 +156,9 @@ async fn process<B: ObjectStore + 'static>(
             "join request exceeds 32 KiB",
         )
         .await?;
-        let request: JoinRequest = serde_json::from_slice(&bytes).map_err(|_| {
-            not_applied(ErrorCode::ValidationError, "invalid versioned join request")
-        })?;
+        let request = parse_request(&bytes)?;
         drop(bytes);
-        if request.request_id.is_nil()
-            || request.left.table_id.is_nil()
-            || request.right.table_id.is_nil()
-        {
-            return Err(not_applied(
-                ErrorCode::ValidationError,
-                "join requires non-nil request and table UUIDs",
-            ));
-        }
-        request_id = Some(request.request_id);
-        if request.version != 1 {
-            return Err(not_applied(
-                ErrorCode::UnsupportedOperation,
-                "join version is unsupported",
-            ));
-        }
+        request_id = Some(request.request_id());
         let fence = state.queue.initialize(&state.engine).await?;
         let _slot = state.queue.join_read_slot().await?;
         // Reserve bounded encoding independently of compute and retained result.
@@ -184,7 +168,20 @@ async fn process<B: ObjectStore + 'static>(
             incarnation: state.queue.join_incarnation(),
             fence,
         };
-        let encoded = run(&state.engine, owner, &request).await?;
+        let store = state.engine.storage();
+        let encoded = run_scoped(
+            store,
+            state.engine.worker_pool(),
+            owner,
+            &request,
+            |actual| async move {
+                if actual != owner {
+                    return Err(StorageError::Conflict);
+                }
+                standalone_fence(store, owner.fence).await
+            },
+        )
+        .await?;
         charge.shrink_to(encoded.body.capacity() as u64 + 128)?;
         Ok((
             encoded.status,
@@ -212,24 +209,62 @@ impl AsRef<[u8]> for Charged {
     }
 }
 
-async fn run<B: ObjectStore + 'static>(
-    engine: &Engine<B>,
+impl JoinRequest {
+    pub(crate) fn request_id(&self) -> Uuid {
+        self.request_id
+    }
+}
+
+pub(crate) fn parse_request(bytes: &[u8]) -> Result<JoinRequest, ProtocolError> {
+    if bytes.len() > REQUEST_BYTES {
+        return Err(not_applied(
+            ErrorCode::LimitExceeded,
+            "join request exceeds 32 KiB",
+        ));
+    }
+    let request: JoinRequest = serde_json::from_slice(bytes)
+        .map_err(|_| not_applied(ErrorCode::ValidationError, "invalid versioned join request"))?;
+    if request.request_id.is_nil()
+        || request.left.table_id.is_nil()
+        || request.right.table_id.is_nil()
+    {
+        return Err(not_applied(
+            ErrorCode::ValidationError,
+            "join requires non-nil request and table UUIDs",
+        ));
+    }
+    if request.version != 1 {
+        return Err(not_applied(
+            ErrorCode::UnsupportedOperation,
+            "join version is unsupported",
+        ));
+    }
+    Ok(request)
+}
+
+/// The caller retains the scoped storage grant and bounded response
+/// reservation, and independently owns and drains this operation.
+pub(crate) async fn run_scoped<B, F, Fut>(
+    store: &Storage<B>,
+    pool: &crate::worker_pool::WorkerPool,
     owner: JoinPinOwner,
     request: &JoinRequest,
-) -> Result<EncodedResponse, ProtocolError> {
-    let store = engine.storage();
-    let authorize = |actual| async move {
-        if actual != owner {
-            return Err(StorageError::Conflict);
-        }
-        standalone_fence(store, owner.fence).await
-    };
+    authorize: F,
+) -> Result<EncodedResponse, ProtocolError>
+where
+    B: ObjectStore,
+    F: Fn(JoinPinOwner) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<(), StorageError>> + Send,
+{
+    if owner.request != request.request_id() {
+        return Err(storage_error(StorageError::Conflict));
+    }
     let pins = store
         .capture_join_pins(
             request.left.table_id,
             request.right.table_id,
             owner,
-            authorize,
+            &authorize,
         )
         .await
         .map_err(storage_error)?;
@@ -238,7 +273,6 @@ async fn run<B: ObjectStore + 'static>(
         .as_ref()
         .and_then(QueryLimit::as_u64)
         .and_then(|limit| usize::try_from(limit).ok());
-    let pool = engine.worker_pool();
     let execute = async {
         let encoded = match &request.output {
             Output::Rows {
@@ -307,7 +341,7 @@ async fn run<B: ObjectStore + 'static>(
     // Storage and blocking decoder work have completed. Both releases settle
     // before any result is made visible, even when execution failed.
     store
-        .settle_join_pin_intent(pins.attempt(), authorize)
+        .settle_join_pin_intent(pins.attempt(), &authorize)
         .await
         .map_err(storage_error)?;
     authorize(owner).await.map_err(storage_error)?;
