@@ -9,6 +9,7 @@ use crate::{
 use serde_json::json;
 use std::time::Duration;
 
+mod join_pins;
 mod namespace_oracle;
 
 const NS: &str = "sharded/";

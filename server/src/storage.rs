@@ -20,6 +20,11 @@ pub use history::{FenceTransition, HistoryBudget, HistoryLookup, LoadedClusterCa
 pub use listing::*;
 pub use publication::{PreparedPublication, PublicationOutcome};
 pub use range_index::*;
+#[allow(
+    unused_imports,
+    reason = "Internal join storage API awaits its runtime caller"
+)]
+pub(crate) use table_control::join_pins;
 pub use table_control::*;
 pub mod http;
 mod manifest;
@@ -111,6 +116,12 @@ impl ObjectKey {
     }
     pub fn table_head(table: Uuid) -> Self {
         Self(format!("table-control/heads/{table}.json"))
+    }
+    pub(super) fn join_pin_intent(attempt: Uuid) -> Self {
+        Self(format!(
+            "{}{attempt}.json",
+            listing::JOIN_PIN_INTENTS_PREFIX
+        ))
     }
     pub fn table_request(request: Uuid) -> Self {
         Self(format!("table-control/requests/{request}.json"))
@@ -213,6 +224,7 @@ impl ObjectKey {
             ("table-control/requests/", Self::table_request),
             ("table-control/creates/", Self::table_create),
             (listing::NAMESPACE_PINS_PREFIX, Self::namespace_pin),
+            (listing::JOIN_PIN_INTENTS_PREFIX, Self::join_pin_intent),
             (listing::NAMESPACE_CURSORS_PREFIX, Self::namespace_cursor),
         ] {
             if let Some(id) = path

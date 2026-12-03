@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+#[allow(
+    dead_code,
+    reason = "Internal join storage API awaits its runtime caller"
+)]
+pub(crate) mod join_pins;
 mod namespace;
 mod namespace_index;
 mod namespace_snapshot;
