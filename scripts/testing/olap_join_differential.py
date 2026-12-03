@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from itertools import islice
 import json
 from pathlib import Path
@@ -117,7 +117,7 @@ def require_equal(actual, expected, label):
         raise AssertionError(f'{label}: expected {expected!r}, got {actual!r}')
 
 
-def compare(connection, tables):
+def compare(connection, tables, collect_only):
     checks = []
     for label, left, right, left_columns, right_columns, known_count in RAW_CASES:
         expected = list(sqlite_raw(connection, left, right, left_columns, right_columns))
@@ -138,12 +138,13 @@ def compare(connection, tables):
                               all(type(side) is tuple for side in row) for row in result),
                           True, f'{label} result shape')
             require_equal(typed_bag(result), typed_bag(expected), label)
-            with query.stream(batch_rows=2) as batches:
-                streamed = []
-                for batch in batches:
-                    require_equal(0 < len(batch) <= 2, True, f'{label} batch length')
-                    streamed.extend(batch)
-            require_equal(typed_bag(streamed), typed_bag(expected), f'{label} streamed')
+            if not collect_only:
+                with query.stream(batch_rows=2) as batches:
+                    streamed = []
+                    for batch in batches:
+                        require_equal(0 < len(batch) <= 2, True, f'{label} batch length')
+                        streamed.extend(batch)
+                require_equal(typed_bag(streamed), typed_bag(expected), f'{label} streamed')
             limited = typed_bag(query.limit(3).collect())
             require_equal(limited.total(), min(3, len(expected)), f'{label} logical limit')
             require_equal(limited <= typed_bag(expected), True, f'{label} limited bag')
@@ -168,13 +169,14 @@ def compare(connection, tables):
                           True, f'{label} aggregate scalar types')
             require_equal(Counter((tuple(row['key']), row['values']['matches'], row['values']['balance_cents'])
                                   for row in result), expected, label)
-            with query.stream(batch_rows=2) as batches:
-                streamed = Counter()
-                for batch in batches:
-                    require_equal(0 < len(batch) <= 2, True, f'{label} batch length')
-                    streamed.update((tuple(row['key']), row['values']['matches'], row['values']['balance_cents'])
-                                    for row in batch)
-            require_equal(streamed, expected, f'{label} streamed')
+            if not collect_only:
+                with query.stream(batch_rows=2) as batches:
+                    streamed = Counter()
+                    for batch in batches:
+                        require_equal(0 < len(batch) <= 2, True, f'{label} batch length')
+                        streamed.update((tuple(row['key']), row['values']['matches'], row['values']['balance_cents'])
+                                        for row in batch)
+                require_equal(streamed, expected, f'{label} streamed')
         checks.append(check)
     return checks
 
@@ -243,7 +245,7 @@ def load_scale(database, args, stack, sizes):
     return tables, perf_counter() - started
 
 
-def stream_scale(tables, sizes, expected, batch_rows):
+def check_scale(tables, sizes, expected, args):
     rows, left_rows, right_rows = sizes
     (bucket, grouped_count, cents), pair_count = expected
     grouped = tables['fact'].inner_join(
@@ -251,15 +253,19 @@ def stream_scale(tables, sizes, expected, batch_rows):
         group_by=[('right', 'bucket')], aggregates=SCALE_AGGREGATES.copy(),
     )
     started = perf_counter()
-    with grouped.stream(batch_rows=batch_rows) as batches:
-        result = []
+    if args.collect_only:
+        result = grouped.collect()
         first = None
-        for batch in batches:
-            if first is None:
-                first = perf_counter() - started
-            require_equal(len(batch), 1, 'scale grouped batch')
-            require_equal(not result, True, 'scale single group appears once')
-            result.extend(batch)
+    else:
+        with grouped.stream(batch_rows=args.page_rows) as batches:
+            result = []
+            first = None
+            for batch in batches:
+                if first is None:
+                    first = perf_counter() - started
+                require_equal(len(batch), 1, 'scale grouped batch')
+                require_equal(not result, True, 'scale single group appears once')
+                result.extend(batch)
     require_equal(len(result), 1, 'scale grouped rows')
     values = result[0]['values']
     require_equal(tuple(result[0]['key']), (bucket,), 'scale group key')
@@ -273,17 +279,30 @@ def stream_scale(tables, sizes, expected, batch_rows):
         tables['right'], left_on='join_key', right_on='match_key',
         left_columns=['id'], right_columns=['id'],
     )
+    if args.collect_only and args.scale == 'release':
+        from nabedra import LimitExceededError
+
+        started = perf_counter()
+        try:
+            raw.collect()
+        except LimitExceededError as error:
+            require_equal(error.status_code, 413, 'oversize join collect status')
+            return [group_check, {'case': 'scale-skew', 'expected_pairs': pair_count,
+                                  'outcome': 'limit_exceeded', 'request_seconds': perf_counter() - started}]
+        raise AssertionError('The release skew fixture exceeds the full-result byte budget')
     # Ordinal bitset verifies the exact bag without imposing row order or
     # retaining the output. The excluded nullable rows fall outside the domain.
     seen = bytearray((pair_count + 7) // 8)
     pages = count = 0
     first = None
     started = perf_counter()
-    with raw.stream(batch_rows=batch_rows) as batches:
+    batches_context = nullcontext([raw.collect()]) if args.collect_only else raw.stream(batch_rows=args.page_rows)
+    with batches_context as batches:
         for batch in batches:
-            if first is None:
+            if first is None and not args.collect_only:
                 first = perf_counter() - started
-            require_equal(0 < len(batch) <= batch_rows, True, 'scale raw batch bounds')
+            if not args.collect_only:
+                require_equal(0 < len(batch) <= args.page_rows, True, 'scale raw batch bounds')
             pages += 1
             for (left,), (right,) in batch:
                 if type(left) is not int or type(right) is not int or not (
@@ -297,12 +316,12 @@ def stream_scale(tables, sizes, expected, batch_rows):
                 count += 1
     elapsed = perf_counter() - started
     require_equal(count, pair_count, 'scale raw matched pairs')
-    require_equal(pages > 1, True, 'scale hot key spans multiple pages')
-
-    # Context exit must close a partially consumed stream. Opening a separate
-    # limited query verifies that its first page is still accessible.
-    with raw.stream(batch_rows=batch_rows) as batches:
-        require_equal(bool(next(iter(batches))), True, 'early-close first batch')
+    if not args.collect_only:
+        require_equal(pages > 1, True, 'scale hot key spans multiple pages')
+        # Context exit must close a partially consumed stream. Opening a
+        # separate limited query verifies that the fixture is still readable.
+        with raw.stream(batch_rows=args.page_rows) as batches:
+            require_equal(bool(next(iter(batches))), True, 'early-close first batch')
     require_equal(len(raw.limit(1).collect()), 1, 'read after early close')
     raw_check = {'case': 'scale-skew', 'input_rows': [left_rows + 1, right_rows + 1],
                  'rows': count, 'pages': pages, 'first_batch_seconds': first,
@@ -342,6 +361,7 @@ def main():
     parser.add_argument('--timeout', type=float, default=30)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--oracle-only', action='store_true')
+    parser.add_argument('--collect-only', action='store_true', help='exercise only the bounded native collect endpoint')
     parser.add_argument('--scale', choices=SCALE, help='add paged CI or large release fixtures')
     parser.add_argument('--insert-batch-rows', type=int, default=5_000)
     parser.add_argument('--page-rows', type=int, default=257)
@@ -363,7 +383,7 @@ def main():
         load_sqlite(connection)
         database = None if args.oracle_only else connect_nabedra(args, stack)
         tables = None if database is None else load_nabedra(database, stack)
-        checks = compare(connection, tables)
+        checks = compare(connection, tables, args.collect_only)
         setup_seconds = None
         if args.scale:
             sizes = SCALE[args.scale]
@@ -375,8 +395,9 @@ def main():
                                 'rows': pairs}])
             else:
                 tables, setup_seconds = load_scale(database, args, stack, sizes)
-                checks.extend(stream_scale(tables, sizes, (grouped, pairs), args.page_rows))
+                checks.extend(check_scale(tables, sizes, (grouped, pairs), args))
     report = json.dumps({'mode': 'oracle-only' if args.oracle_only else 'live',
+                         'collect_only': args.collect_only,
                          'sqlite': sqlite3.sqlite_version, 'scale': args.scale,
                          'scale_setup_seconds': setup_seconds, 'checks': checks}, indent=2) + '\n'
     if args.output:

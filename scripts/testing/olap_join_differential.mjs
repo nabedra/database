@@ -12,6 +12,7 @@ const { values: options } = parseArgs({ options: {
   "sqlite-oracle": { type: "string" },
   "page-rows": { type: "string", default: "257" },
   "insert-batch-rows": { type: "string", default: "5000" },
+  "collect-only": { type: "boolean", default: false },
   timeout: { type: "string", default: "30" },
   output: { type: "string" },
 } })
@@ -36,7 +37,7 @@ const insertLimit = Number(options["insert-batch-rows"])
 assert.ok(Number.isInteger(limit) && limit >= 1 && limit <= 1000 && limit < rawOracle.rows)
 assert.ok(Number.isInteger(insertLimit) && insertLimit >= 1 && insertLimit <= 10000)
 const credentials = JSON.parse(await readFile(options["nabedra-auth-file"], "utf8"))
-const { Database } = await import("../../orm/typescript/dist/index.js")
+const { Database, LimitExceededError } = await import("../../orm/typescript/dist/index.js")
 const db = new Database({ url: options["nabedra-url"], token: credentials.data_token, mode: "olap",
   timeout: Number(options.timeout), caFile: options["nabedra-ca-file"] })
 const prefix = "join_ts_" + randomUUID().replaceAll("-", "").slice(0, 12)
@@ -71,8 +72,9 @@ async function run() {
   const groupStart = performance.now()
   let groups = 0
   let firstGroup = null
-  for await (const batch of grouped.stream({ batchRows: limit })) {
-    firstGroup ??= (performance.now() - groupStart) / 1000
+  const groupedBatches = options["collect-only"] ? [await grouped.collect()] : grouped.stream({ batchRows: limit })
+  for await (const batch of groupedBatches) {
+    if (!options["collect-only"]) firstGroup ??= (performance.now() - groupStart) / 1000
     assert.equal(batch.length, 1)
     assert.equal(groups, 0)
     groups++
@@ -86,6 +88,15 @@ async function run() {
   const raw = left.innerJoin(right, {
     leftOn: "join_key", rightOn: "match_key", leftColumns: ["id"], rightColumns: ["id"],
   })
+  const groupCheck = { ...groupedOracle, first_batch_seconds: firstGroup, request_seconds: groupSeconds }
+  if (options["collect-only"] && oracle.scale === "release") {
+    const started = performance.now()
+    await assert.rejects(() => raw.collect(), error =>
+      error instanceof LimitExceededError && error.statusCode === 413)
+    return { mode: "live", scale: oracle.scale, collect_only: true, scale_setup_seconds: setupSeconds,
+      checks: [groupCheck, { case: "scale-skew", expected_pairs: rawOracle.rows,
+        outcome: "limit_exceeded", request_seconds: (performance.now() - started) / 1000 }] }
+  }
   const seen = new Uint8Array(Math.ceil(rawOracle.rows / 8))
   const rawStart = performance.now()
   let pages = 0
@@ -93,9 +104,12 @@ async function run() {
   let firstRaw = null
   const maxLeft = BigInt(leftRows)
   const maxRight = BigInt(rightRows)
-  for await (const batch of raw.stream({ batchRows: limit })) {
-    firstRaw ??= (performance.now() - rawStart) / 1000
-    assert.ok(batch.length > 0 && batch.length <= limit)
+  const rawBatches = options["collect-only"] ? [await raw.collect()] : raw.stream({ batchRows: limit })
+  for await (const batch of rawBatches) {
+    if (!options["collect-only"]) {
+      firstRaw ??= (performance.now() - rawStart) / 1000
+      assert.ok(batch.length > 0 && batch.length <= limit)
+    }
     pages++
     for (const [[leftId], [rightId]] of batch) {
       assert.equal(typeof leftId, "bigint")
@@ -112,17 +126,20 @@ async function run() {
   }
   const rawSeconds = (performance.now() - rawStart) / 1000
   assert.equal(pairs, rawOracle.rows)
-  assert.ok(pages > 1)
-  let startedEarly = false
-  for await (const batch of raw.stream({ batchRows: limit })) {
-    assert.ok(batch.length > 0)
-    startedEarly = true
-    break
+  if (!options["collect-only"]) {
+    assert.ok(pages > 1)
+    let startedEarly = false
+    for await (const batch of raw.stream({ batchRows: limit })) {
+      assert.ok(batch.length > 0)
+      startedEarly = true
+      break
+    }
+    assert.ok(startedEarly)
   }
-  assert.ok(startedEarly)
   assert.equal((await raw.limit(1n).collect()).length, 1)
-  return { mode: "live", scale: oracle.scale, scale_setup_seconds: setupSeconds, checks: [
-    { ...groupedOracle, first_batch_seconds: firstGroup, request_seconds: groupSeconds },
+  return { mode: "live", scale: oracle.scale, collect_only: options["collect-only"],
+    scale_setup_seconds: setupSeconds, checks: [
+    groupCheck,
     { ...rawOracle, pages, first_batch_seconds: firstRaw, request_seconds: rawSeconds },
   ] }
 }
