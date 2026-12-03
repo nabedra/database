@@ -195,6 +195,33 @@ adapter from the tested commit preserved the SQLite data and allowed every
 call to complete. Using the release adapter with this preview is unsupported.
 [Native timings](native-supplier-66e44b6cfa9e.json) · [Native driver](native_supplier.py) · [Shared fixture, oracle and Spark driver](https://github.com/nabedra/database/blob/059781e3761ead604469ed62561220468435c2e7/docs/benchmarks/three-vm-olap/benchmark_three_vm.py)
 
+### Bounded join scans
+
+The in-process join was sending small scan slices through the scheduler and
+revalidating protected input and authority on each slice. The optimized
+build uses up to 8,192 rows per local decoder job and up to 8,192 matched
+pairs per compute slice. The byte reservations, checks before protected
+object reads, final authorization and complete-result checks still apply.
+
+Each arm cold-started the supervisor and workers, waited for a public table
+lookup, and collected all 25 grouped counts and sums 15 times. We ran the
+baseline first, the candidate twice, then the baseline again. Each arm used
+the same three persisted tables and SDK revision as the first native run.
+
+| Server | First 15-call median | Second 15-call median | Median of all 30 |
+| --- | ---: | ---: | ---: |
+| Supervised baseline, `d73d4867` | 2,712 ms | 2,714 ms | 2,713 ms |
+| Larger bounded slices, `edc4f0c8` | 751 ms | 806 ms | 785 ms |
+
+Across 30 calls per build the median fell by 71% (a 3.45× speedup). The cross-order
+builds also differ in scratch recovery and diagnostics. In a separate join-only
+Spark 4.1.3 rerun on its existing Parquet tables, all 15 results matched the
+same oracle. Its median was 1,325 ms, or 1.69× the optimized native time. The
+earlier mixed-workload Spark median was 1,127 ms, or 1.44× the native time.
+Both comparisons include request execution and client materialization. None
+measures a distributed shuffle in Nabedra. The native join ran on one admitted
+owner in the two-worker deployment. [Baseline first](native-supplier-d73d486793b9-first.json) · [Baseline second](native-supplier-d73d486793b9-second.json) · [Candidate first](native-supplier-edc4f0c87910-first.json) · [Candidate second](native-supplier-edc4f0c87910-second.json) · [Spark samples](spark-supplier-join-only.json) · [Spark driver](spark_supplier.py)
+
 ## Concurrent supplier writes
 
 On the candidate server and SDK, each arm created a fresh table and wrote
