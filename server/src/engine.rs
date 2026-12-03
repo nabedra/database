@@ -3,6 +3,9 @@
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
 pub(crate) mod aggregate;
+// The admitted join caller will use this internal operator after cursor qualification.
+#[allow(dead_code)]
+pub(crate) mod equijoin;
 mod identified;
 mod job;
 pub(crate) use job::{
