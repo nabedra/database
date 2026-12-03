@@ -491,7 +491,7 @@ where
         while pairs.peek().is_some() {
             let _cpu = scheduler.reserve_on(scheduler_request, 1, 0, 0).await?;
             authorize().await.map_err(storage_failure)?;
-            if visit(&mut pairs.by_ref().take(1024))?.is_break() {
+            if visit(&mut pairs.by_ref().take(8192))?.is_break() {
                 break 'probe;
             }
         }

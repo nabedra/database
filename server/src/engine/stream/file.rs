@@ -11,9 +11,9 @@ use crate::{
 };
 use bytes::Bytes;
 
-const RAW_ROWS_PER_JOB: usize = 1024;
-
 pub(super) trait ScanOutput {
+    const RAW_ROWS_PER_JOB: u64;
+
     fn full(&self) -> bool;
 
     /// False leaves the current row at the cursor so the next batch can
@@ -217,7 +217,11 @@ impl OpenFile {
                 self.charge.shrink_to(retained)?;
             }
         }
-        let stop = (cursor.position.offset + RAW_ROWS_PER_JOB as u64).min(self.raw_end);
+        let stop = cursor
+            .position
+            .offset
+            .saturating_add(S::RAW_ROWS_PER_JOB)
+            .min(self.raw_end);
         while cursor.position.offset < stop && !cursor.exhausted() && !output.full() {
             let projected;
             let row = match &mut self.reader {

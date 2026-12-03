@@ -728,6 +728,8 @@ impl ScanReader {
 }
 
 impl ScanOutput for BatchEncoder {
+    const RAW_ROWS_PER_JOB: u64 = 1024;
+
     fn full(&self) -> bool {
         BatchEncoder::full(self)
     }
@@ -761,6 +763,10 @@ pub(crate) fn projected_row_charge<'a>(
         .ok_or_else(resource)
 }
 impl ScanOutput for ProjectedRows {
+    // A local join has its own byte reservation and consumes the entire batch.
+    // Amortize pin validation and scheduler admission across that scan slice.
+    const RAW_ROWS_PER_JOB: u64 = 8192;
+
     fn full(&self) -> bool {
         self.retained >= self.limit
     }
