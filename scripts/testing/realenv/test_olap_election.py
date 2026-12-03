@@ -13,6 +13,7 @@ import threading
 import unittest
 import uuid
 
+from nabedra import TransportError
 from olap_namespace_capacity import members, typescript_membership, verify_membership
 from rel_e2e_olap import Database, LocalCluster, QUERY, STORE_TOKEN, TOKEN, report, scheduler_state
 from acceptance_nodes import target
@@ -135,8 +136,8 @@ class ElectionCluster(LocalCluster):
             )]
 
     @contextmanager
-    def hold_first_holder_proof(self):
-        proof = HeldQueueProof()
+    def hold_first_holder_proof(self, *, candidate=None):
+        proof = HeldQueueProof(candidate)
         for door in self.worker_doors:
             door.snapshot_exchange = proof.exchange
         try:
@@ -147,9 +148,9 @@ class ElectionCluster(LocalCluster):
                 door.snapshot_exchange = None
 
     @contextmanager
-    def pending_collect(self, db, table, run):
+    def pending_collect(self, db, table, run, *, gate=None):
         identity = str(uuid.uuid4())
-        gate = JobGate()
+        gate = gate or JobGate()
         for door in self.worker_doors:
             door.gates[identity] = gate
         try:
@@ -197,7 +198,8 @@ class ElectionCluster(LocalCluster):
 class HeldQueueProof:
     """Hold only a real worker's run-identity Snapshot response before delivery."""
 
-    def __init__(self):
+    def __init__(self, candidate):
+        self.candidate = candidate
         self.entered, self.resume = threading.Event(), threading.Event()
         self.responses = []
         self.lock = threading.Lock()
@@ -220,6 +222,8 @@ class HeldQueueProof:
         signature = bytes.fromhex(fields[b"x-nabedra-queue-signature"].decode())
         with self.lock:
             self.responses.append((claims, signature, body))
+            if self.candidate is not None and claims["sender_node"] != self.candidate:
+                return False
             self.entered.set()
         return self.resume.wait(1.5)
 
@@ -243,13 +247,38 @@ class HeldQueueProof:
         return verified
 
 
+class TracedJobGate(JobGate):
+    def __init__(self):
+        super().__init__(on_job=self.record)
+        self.attempts = []
+
+    def record(self, auth):
+        attempt = {
+            "sender": auth["sender"]["node_id"], "sender_incarnation": auth["sender"]["incarnation"],
+            "target": auth["receiver"]["node_id"], "target_incarnation": auth["receiver"]["incarnation"],
+            "job_id": auth["job_id"], "attempt_id": auth["attempt_id"], "permit_id": auth["dependency_id"],
+            "request_digest": auth["request_digest"],
+        }
+        with self.lock:
+            self.attempts.append(attempt)
+
+    def attempt(self, sender, target, *, retry_of=None):
+        with self.lock:
+            return next((attempt for attempt in self.attempts
+                         if (attempt["sender"], attempt["target"]) == (sender, target)
+                         and (retry_of is None or (
+                             attempt["job_id"] == retry_of["job_id"]
+                             and attempt["attempt_id"] != retry_of["attempt_id"]
+                         ))), None)
+
+
 def require_pending(receipt):
     pending = receipt.poll()
     assert pending.request_id == receipt.request_id and pending.run_id == receipt.run_id
     assert pending.state in ("queued", "running", "reconciling"), pending.state
 
 
-def seed(db):
+def seed(db, *, sharded=False):
     table = db.create_table("alpha", {"id": int, "sample": str}, key="id")
     db.create_table("beta", {"id": int}, key="id")
     db.create_table("gamma", {"id": int}, key="id")
@@ -258,8 +287,12 @@ def seed(db):
     expected = [(entry.name, entry.table_id) for entry in db.table_memberships(page_size=1)]
     assert [name for name, _ in expected] == ["alpha", "beta", "gamma"]
     rows = [{"id": 0, "sample": "committed"}, {"id": 1, "sample": "visible"}]
+    if sharded:
+        # Fill several 4 KiB partitions so blocked jobs occupy both workers.
+        rows = [{"id": key, "sample": hashlib.shake_256(str(key).encode()).hexdigest(256)}
+                for key in range(256)]
     commit = db.submit("table.insert_many", {"table_id": table.id, "rows": rows}).wait(timeout=30)
-    assert commit.state == "succeeded" and commit.result == 2, commit
+    assert commit.state == "succeeded" and commit.result == len(rows), commit
     return table, deleted.id, expected, rows, commit
 
 
@@ -452,7 +485,7 @@ def cold_reachable_stale_holder(cluster, db):
 
 
 def warm_takeover(cluster, db):
-    table, retired, membership, rows, committed = seed(db)
+    table, retired, membership, rows, committed = seed(db, sharded=True)
     before = cluster.namespace_root()
     run, term = before["fence"]["run_id"], before["fence"]["scheduler_term"]
     original = cluster.control()
@@ -460,8 +493,28 @@ def warm_takeover(cluster, db):
     initial = {member["node_id"]: member["incarnation"] for member in original["nodes"]
                if qualification(member) == ("ready", "verified")}
     assert len(initial) == 2 and incumbent in initial
+    standby, = set(initial) - {incumbent}
+    standby_door = cluster.worker_doors[cluster.worker_ids.index(standby)]
+    original_process = cluster.workers[cluster.worker_ids.index(incumbent)]
 
-    with cluster.pending_collect(db, table, run) as (pending, gate):
+    with cluster.pending_collect(db, table, run, gate=TracedJobGate()) as (pending, gate):
+        # The coordinator sends the shard request after the standby
+        # acknowledges its authenticated dependency permit. The proxy holds
+        # the dispatch before the standby receives it.
+        original_attempt = wait_for(lambda: gate.attempt(incumbent, standby),
+                                    "pending read did not dispatch to the standby", 15)
+        assert original_attempt["sender_incarnation"] == initial[incumbent]
+        assert original_attempt["target_incarnation"] == initial[standby]
+        assert all(original_attempt[key] for key in ("job_id", "attempt_id", "permit_id"))
+        head_key = f"{HEADS}{table.id}.json"
+        captured = cluster.read_object(head_key)
+        pin_id, = captured["pins"]
+        pin_key = f"table-control/pins/{table.id}/{pin_id}.json"
+        pin = cluster.read_object(pin_key)
+        assert pin["pin_id"] == pin_id and pin["snapshot"] == captured["snapshot"]
+        assert pin["fence"] == before["fence"]
+        report("warm-election-read-gated", run_id=run, term=term, pending=pending.request_id,
+               attempt=original_attempt, pin_id=pin_id, snapshot=pin["snapshot"]["index"]["root"])
         assert committed.poll() == committed
         original_door = cluster.worker_doors[cluster.worker_ids.index(incumbent)]
         with original_door.lock:
@@ -469,6 +522,7 @@ def warm_takeover(cluster, db):
                        and trace["receiver_incarnation"] == initial[incumbent]
                        for trace in original_door.queue_requests), "old incumbent did not serve a signed receipt"
         cluster.begin_publication_log()
+
         def repaired():
             control = cluster.control()
             scheduler = scheduler_state(control)
@@ -477,16 +531,18 @@ def warm_takeover(cluster, db):
             assert scheduler["scheduler_term"] == term, scheduler
             return control
 
-        with cluster.hold_first_holder_proof() as proof:
+        # Deliver only the standby's signed proof. Killing it below must not
+        # strand the original coordinator's pending read dependency.
+        with cluster.hold_first_holder_proof(candidate=standby) as proof:
             vacancy = cluster.inject_warm_vacancy(original)
             assert "coordinator_node" not in scheduler_state(vacancy, term=term)
-            proof.verified_incarnations(cluster, run, term, initial)
+            assert (standby, initial[standby]) in proof.verified_incarnations(cluster, run, term, initial)
             assert scheduler_state(cluster.control(), term=term).get("coordinator_node") is None
             assert cluster.namespace_root()["fence"] == before["fence"]
             proof.resume.set()
             repaired_root = wait_for(repaired, "verified current-run worker did not repair vacancy", 30)
             restored = scheduler_state(repaired_root, term=term).get("coordinator_node")
-            assert restored in initial, restored
+            assert restored == standby, restored
             restored_member = node(repaired_root, restored)
             assert qualification(restored_member) == ("ready", "verified")
             assert (restored, restored_member["incarnation"]) in proof.verified_incarnations(
@@ -505,30 +561,54 @@ def warm_takeover(cluster, db):
         assert all(not root["frozen"] and root["fence"] == before["fence"]
                    for _, root in cluster.publications(CATALOG))
 
-        # Also lose an actually assigned coordinator with work still pending.
-        survivor, = set(initial) - {restored}
-        kill(cluster.workers[cluster.worker_ids.index(restored)])
+        report("warm-election-repaired", run_id=run, term=term, incumbent=incumbent,
+               holder=standby, incarnation=initial[standby], pending=pending.request_id)
+        kill(cluster.workers[cluster.worker_ids.index(standby)])
 
         def newer():
             control = cluster.control()
             scheduler = scheduler_state(control)
             root = cluster.namespace_root()
-            if scheduler.get("coordinator_node") != survivor or root["frozen"]:
+            if scheduler.get("coordinator_node") != incumbent or root["frozen"]:
                 return None
             actual = root["fence"]
             if actual["scheduler_term"] != scheduler["scheduler_term"]:
                 return None
             assert actual == {"run_id": run, "scheduler_term": term + 1}, actual
             assert root["epoch"] == before["epoch"] + 1
-            assert qualification(node(control, survivor)) == ("ready", "verified")
-            assert node(control, survivor)["incarnation"] == initial[survivor]
+            assert qualification(node(control, incumbent)) == ("ready", "verified")
+            assert node(control, incumbent)["incarnation"] == initial[incumbent]
+            assert node(control, standby)["state"] == "lost"
+            assert node(control, standby)["incarnation"] == initial[standby]
             return control
 
-        wait_for(newer, "live peer did not take over the original run", 50)
+        takeover = wait_for(newer, "live peer did not take over the original run", 50)
+        assert original_process.poll() is None
+        assert pin_id in cluster.read_object(head_key)["pins"]
+        assert cluster.read_object(pin_key) == pin
+        report("warm-election-takeover", run_id=run, term=term + 1, holder=incumbent,
+               lost=standby, control_revision=takeover["revision"], pending=pending.request_id, pin_id=pin_id)
         gate.release.set()
-        terminal = pending.wait(timeout=40)
+        try:
+            terminal = pending.wait(timeout=40)
+        except TransportError:
+            with standby_door.lock:
+                closes = sum(path == "/internal/v1/dependencies/close" and operation == pending.request_id
+                             and sender == incumbent
+                             for path, operation, sender, _ in standby_door.requests)
+            report("warm-election-receipt-timeout", pending=pending.request_id, closes_to_lost_worker=closes,
+                   replay=gate.attempt(incumbent, incumbent, retry_of=original_attempt))
+            raise
         assert (terminal.state, terminal.run_id, terminal.result) == ("succeeded", run, rows), terminal
-        assert terminal.request_id == pending.request_id
+        assert terminal.request_id == pending.request_id and terminal.poll() == terminal
+        assert pin_id in cluster.read_object(head_key)["pins"]
+        assert cluster.read_object(pin_key) == pin
+        replayed = gate.attempt(incumbent, incumbent, retry_of=original_attempt)
+        assert replayed and replayed["request_digest"] == original_attempt["request_digest"], replayed
+        assert replayed["permit_id"] != original_attempt["permit_id"] and replayed["permit_id"]
+        assert replayed["sender_incarnation"] == replayed["target_incarnation"] == initial[incumbent]
+        report("warm-election-read-replayed", run_id=run, term=term + 1, pending=pending.request_id,
+               state=terminal.state, rows=len(terminal.result), attempt=replayed)
         assert committed.poll() == committed
         assert table.query().order_by("id").collect() == rows
         check_sdk_lists(cluster, db, membership, retired, "warm-election")

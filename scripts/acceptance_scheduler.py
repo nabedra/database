@@ -25,9 +25,10 @@ from acceptance_nodes import FrontDoor, announcement, target, write, send, recei
 
 
 class JobGate:
-    def __init__(self):
+    def __init__(self, *, on_job=None):
         self.entered = threading.Event()
         self.release = threading.Event()
+        self.on_job = on_job
         self.permits = {}
         self.entered_nodes = set()
         self.lock = threading.Lock()
@@ -162,6 +163,8 @@ class GateForward:
                 self.server.requests.append((path, operation, sender, receiver))
                 gate = self.server.gates.get(operation) if path == '/internal/v1/jobs' else None
             if gate is not None:
+                if gate.on_job is not None:
+                    gate.on_job(auth)
                 gate.entered.set()
                 if not gate.wait(receiver):
                     return

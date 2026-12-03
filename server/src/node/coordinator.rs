@@ -152,20 +152,34 @@ impl Peers<'_> {
         permit: Uuid,
         drained: bool,
     ) -> settlement::Evidence {
-        if let Ok(root) = self.worker.root().await {
-            if root
+        use crate::cluster::member::NodeState;
+        if let Ok(root) = self.worker.root().await
+            && let Some(node) = root
                 .nodes
                 .iter()
                 .find(|node| node.node_id == target.node_id)
-                .is_some_and(|node| {
-                    use crate::cluster::member::NodeState;
-                    (node.incarnation == target.incarnation && node.state == NodeState::Stopped)
-                        || ((drained || self.mutation)
-                            && (node.incarnation != target.incarnation
-                                || matches!(node.state, NodeState::Lost | NodeState::Stopped)))
-                })
+        {
+            if (node.incarnation == target.incarnation && node.state == NodeState::Stopped)
+                || ((drained || self.mutation)
+                    && (node.incarnation != target.incarnation
+                        || matches!(node.state, NodeState::Lost | NodeState::Stopped)))
             {
                 return settlement::Evidence::Fenced;
+            }
+            if !drained
+                && !self.mutation
+                && root.scheduler.scheduler_term > self.fence.scheduler_term
+                && settlement::retired_read_target(node, target)
+                && self
+                    .data
+                    .storage()
+                    .load_table_namespace()
+                    .await
+                    .is_ok_and(|catalog| {
+                        settlement::superseding_read_fence(self.fence, &root, &catalog)
+                    })
+            {
+                return settlement::Evidence::RetiredReadAttempt;
             }
         }
         match self.control(target, permit, Route::DependencyClose).await {
@@ -434,7 +448,10 @@ impl Peers<'_> {
                 // The queue actor remains the single owner while uncertain
                 // children settle; stop dependent dispatch without inventing a
                 // terminal result or changing this attempt's captured identity.
-                let _ = self.worker.mark_reconciling(self.key.clone()).await;
+                let _ = self
+                    .worker
+                    .mark_reconciling(self.key.clone(), self.queue_binding)
+                    .await;
                 self.settle_dependency(&member, permit, grant, child, false)
                     .await
             }

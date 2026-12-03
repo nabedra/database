@@ -1078,6 +1078,23 @@ pub(crate) async fn release_capture<B: ObjectStore>(
         eprintln!("nabedra-db: OLAP reader pin release for {table} will need recovery ({error})");
     }
 }
+/// A replay at a later term cannot drain a read begun under the pin's
+/// original fence. Leave that durable pin available to old physical I/O.
+pub(crate) async fn release_settled_capture<B: ObjectStore>(
+    storage: &Storage<B>,
+    capture: Option<QueueCapture>,
+    attempt: CatalogFence,
+) {
+    if let Some(QueueCapture::Reader { table, pin, .. }) = &capture
+        && storage
+            .load_reader_pin(*table, *pin)
+            .await
+            .is_ok_and(|active| active.fence() == attempt)
+    {
+        release_capture(storage, capture).await;
+    }
+}
+
 /// Installs in flight to one joiner during a join copy.
 const JOIN_COPY_CONCURRENCY: usize = 3;
 
@@ -1104,6 +1121,71 @@ fn retry_backoff(attempts: u32) -> Duration {
 /// persistent fault still settles well inside the 25 s synchronous deadline
 /// (DR-3). Mutations never settle here: their failed attempts reconcile.
 const READ_SETTLE_ATTEMPTS: u32 = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AttemptScope {
+    fence: CatalogFence,
+    membership_revision: u64,
+    sequence: u64,
+}
+
+impl AttemptScope {
+    fn of(record: &RequestRecord) -> Self {
+        Self {
+            fence: CatalogFence {
+                run_id: record.run_id,
+                scheduler_term: record.scheduler_term,
+            },
+            membership_revision: record.membership_revision,
+            sequence: record.sequence,
+        }
+    }
+
+    fn from_binding(binding: super::job::QueueBinding) -> Self {
+        Self {
+            fence: CatalogFence {
+                run_id: binding.run_id,
+                scheduler_term: binding.scheduler_term,
+            },
+            membership_revision: binding.membership_revision,
+            sequence: binding.sequence,
+        }
+    }
+}
+
+fn record_attempt_failure(
+    queue: &mut RequestQueue,
+    retries: &mut BTreeMap<RequestKey, (u32, tokio::time::Instant)>,
+    id: &RequestKey,
+    attempt: AttemptScope,
+    error: crate::protocol::ProtocolError,
+) -> Result<Option<RequestRecord>> {
+    let Some(current) = queue
+        .record(id.clone())
+        .filter(|r| AttemptScope::of(r) == attempt)
+    else {
+        return Ok(None);
+    };
+    let terminal = current.state.terminal();
+    let count = retries
+        .get(id)
+        .map_or(1, |(count, _)| count.saturating_add(1));
+    retries.insert(
+        id.clone(),
+        (count, nabedra_rt::time::now() + retry_backoff(count)),
+    );
+    if terminal {
+        return Ok(None);
+    }
+    let record =
+        if error.outcome == crate::protocol::Outcome::NotApplied && count >= READ_SETTLE_ATTEMPTS {
+            let encoded = crate::api::response::encode_error(Some(id.request_id), error);
+            queue.finish_for_replication(id.clone(), encoded.status, encoded.body, now_ms())
+        } else {
+            queue.transition(id.clone(), RequestState::Reconciling)
+        };
+    record.map(Some).map_err(|error| error.protocol())
+}
 
 /// Records the pump may start now, in acceptance order. Records in backoff
 /// are filtered before the slot budget is applied, so neither a failing
@@ -1679,14 +1761,26 @@ impl Worker {
         }
         Ok(false)
     }
-    pub(super) async fn mark_reconciling(&self, id: impl Into<RequestKey>) -> Result<()> {
-        let id = id.into();
+    pub(super) async fn mark_reconciling(
+        &self,
+        id: RequestKey,
+        binding: super::job::QueueBinding,
+    ) -> Result<()> {
+        let attempt = AttemptScope::from_binding(binding);
         let _change = self.queue.lock_changes().await;
         let root = self.root().await?;
+        if root.scheduler.scheduler_term != attempt.fence.scheduler_term
+            || !self.owns_queue_scheduler(&root)
+        {
+            return Ok(());
+        }
         let record = {
             let mut lock = self.queue.queue.lock().unwrap();
             let q = lock.as_mut().ok_or_else(unavailable)?;
-            match q.record(id.clone()) {
+            match q
+                .record(id.clone())
+                .filter(|record| AttemptScope::of(record) == attempt)
+            {
                 Some(record) if record.state.terminal() => return Ok(()),
                 Some(record) if record.state == RequestState::Reconciling => record.clone(),
                 Some(_) => q
@@ -2924,6 +3018,7 @@ impl Worker {
                     let owner = self.clone();
                     let root = root.clone();
                     let id = record.identity();
+                    let attempt = AttemptScope::of(&record);
                     nabedra_rt::task::spawn_in(&mut tasks, async move {
                         let _active = ActiveRequest {
                             owner: owner.clone(),
@@ -2951,49 +3046,36 @@ impl Worker {
                                     error.code,
                                 );
                             }
+                            let fresh = owner.root().await?;
+                            if fresh.scheduler.scheduler_term != attempt.fence.scheduler_term
+                                || !owner.owns_queue_scheduler(&fresh)
+                            {
+                                return Ok(());
+                            }
                             error = reconcile_attempt_error(mutation, error);
-                            let attempts = {
-                                let mut retry = owner.queue.retries.lock().unwrap();
-                                let count = retry.get(&id).map_or(1, |(n, _)| n.saturating_add(1));
-                                retry.insert(
-                                    id.clone(),
-                                    (count, nabedra_rt::time::now() + retry_backoff(count)),
-                                );
-                                count
-                            };
                             let record = {
                                 let mut lock = owner.queue.queue.lock().unwrap();
                                 let q = lock.as_mut().ok_or_else(unavailable)?;
-                                if q.record(id.clone()).is_some_and(|r| r.state.terminal()) {
-                                    None
-                                } else if error.outcome == crate::protocol::Outcome::NotApplied
-                                    && attempts >= READ_SETTLE_ATTEMPTS
-                                {
-                                    let encoded = crate::api::response::encode_error(
-                                        Some(id.request_id),
-                                        error,
-                                    );
-                                    Some(
-                                        q.finish_for_replication(
-                                            id.clone(),
-                                            encoded.status,
-                                            encoded.body,
-                                            now_ms(),
-                                        )
-                                        .map_err(|e| e.protocol())?,
-                                    )
-                                } else {
-                                    Some(
-                                        q.transition(id.clone(), RequestState::Reconciling)
-                                            .map_err(|e| e.protocol())?,
-                                    )
-                                }
+                                record_attempt_failure(
+                                    q,
+                                    &mut owner.queue.retries.lock().unwrap(),
+                                    &id,
+                                    attempt,
+                                    error,
+                                )?
                             };
                             if let Some(record) = record {
-                                let _ = owner.replicate_record(&root, record).await;
+                                let _ = owner.replicate_record(&fresh, record).await;
                             }
                         } else {
-                            owner.queue.retries.lock().unwrap().remove(&id);
+                            let queue = owner.queue.queue.lock().unwrap();
+                            if queue
+                                .as_ref()
+                                .and_then(|q| q.record(id.clone()))
+                                .is_some_and(|record| AttemptScope::of(record) == attempt)
+                            {
+                                owner.queue.retries.lock().unwrap().remove(&id);
+                            }
                         }
                         Ok::<(), crate::protocol::ProtocolError>(())
                     });
@@ -3016,6 +3098,7 @@ impl Worker {
         record: RequestRecord,
     ) -> Result<()> {
         let id = record.identity();
+        let attempt = AttemptScope::of(&record);
         // A record every member already acknowledged at this version needs no
         // second copy before it starts: two install rounds fewer per request
         // (SCHED-7). Takeovers, joins and expiry clear the ACKs, so those
@@ -3048,6 +3131,11 @@ impl Worker {
         // new identities. No compute permit exists while this handshake waits.
         let starting = self.queue.lock_changes().await;
         let root = self.root().await?;
+        if root.scheduler.scheduler_term != attempt.fence.scheduler_term
+            || !self.owns_queue_scheduler(&root)
+        {
+            return Err(unavailable());
+        }
         self.refresh_queue(&root).await?;
         let record = self
             .queue
@@ -3059,6 +3147,9 @@ impl Worker {
             .record(id.clone())
             .ok_or_else(unavailable)?
             .clone();
+        if AttemptScope::of(&record) != attempt {
+            return Err(unavailable());
+        }
         let record = if matches!(
             record.state,
             RequestState::Queued | RequestState::Reconciling
@@ -3176,7 +3267,9 @@ impl Worker {
         let finished = {
             let mut queue = self.queue.queue.lock().unwrap();
             let q = queue.as_mut().ok_or_else(unavailable)?;
-            if read && q.record(id.clone()).is_none_or(|r| r.version != version) {
+            if q.record(id.clone()).is_none_or(|current| {
+                AttemptScope::of(current) != attempt || (read && current.version != version)
+            }) {
                 return Err(unavailable());
             }
             q.finish_for_replication(id.clone(), status, body, now_ms())
@@ -3185,14 +3278,7 @@ impl Worker {
         let capture = queue_capture(&finished)?;
         self.replicate_record(&root, finished).await?;
         // Settlement and all terminal copies succeeded before storage release.
-        if let Some(QueueCapture::Reader { table, pin, .. }) = &capture
-            && storage
-                .load_reader_pin(*table, *pin)
-                .await
-                .is_ok_and(|active| active.fence() == attempt_fence)
-        {
-            release_capture(&storage, capture).await;
-        }
+        release_settled_capture(&storage, capture, attempt_fence).await;
         Ok(())
     }
 }
@@ -3387,6 +3473,49 @@ mod join_tests {
         root.revision = revision;
         root.change_id = id(1000 + revision as u128);
         root
+    }
+
+    #[test]
+    fn old_read_error_cannot_settle_the_rebased_receipt_at_retry_limit() {
+        let local = id(2);
+        let run = id(50);
+        let mut queue = RequestQueue::new_olap(run, 1, 1, limits(), [local].into()).unwrap();
+        let queued = queue.propose(body(51), 0).unwrap();
+        let key = queued.identity();
+        queue.acknowledge(key.clone(), local).unwrap();
+        let pin = serde_json::to_vec(&QueueCapture::NoSnapshot).unwrap();
+        let running = queue.start(key.clone(), Some(pin.clone())).unwrap();
+        queue.takeover(2, 2, [local].into()).unwrap();
+        let successor = queue.record(key.clone()).unwrap().clone();
+        assert_eq!(successor.state, RequestState::Reconciling);
+        assert_eq!(successor.pinned_catalog.as_deref(), Some(pin.as_slice()));
+
+        let retry = (READ_SETTLE_ATTEMPTS - 1, nabedra_rt::time::now());
+        let mut retries = BTreeMap::from([(key.clone(), retry)]);
+        let no_stale_settlement = record_attempt_failure(
+            &mut queue,
+            &mut retries,
+            &key,
+            AttemptScope::of(&running),
+            unavailable(),
+        )
+        .unwrap();
+        assert!(no_stale_settlement.is_none());
+        assert_eq!(retries[&key], retry);
+        assert_eq!(queue.record(key.clone()), Some(&successor));
+
+        let current_settlement = record_attempt_failure(
+            &mut queue,
+            &mut retries,
+            &key,
+            AttemptScope::of(&successor),
+            unavailable(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(retries[&key].0, READ_SETTLE_ATTEMPTS);
+        assert_eq!(current_settlement.scheduler_term, 2);
+        assert_eq!(current_settlement.state, RequestState::Failed);
     }
 
     /// An owner and a replica of one run: `peer` holds what the owner lost.

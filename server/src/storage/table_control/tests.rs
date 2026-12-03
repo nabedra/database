@@ -14,6 +14,64 @@ mod namespace_oracle;
 const NS: &str = "sharded/";
 
 #[tokio::test]
+async fn warm_replayed_read_does_not_release_the_original_pin_during_drop() {
+    use crate::{
+        config::WorkerResources,
+        node::queue_runtime::{QueueCapture, release_settled_capture},
+        scheduling::ResourceScheduler,
+    };
+    let store = storage(SimObjectStore::new());
+    let old = fence(1);
+    let next = fence(2);
+    store.initialize_table_namespace(old, None).await.unwrap();
+    let table = id(10);
+    reserve(&store, old, table, "a", 100).await;
+    store.finish_table_create(old, table, "a").await.unwrap();
+    let pin = id(300);
+    let captured = store.pin_table_reader(table, old, pin).await.unwrap();
+    let file = ObjectKey::partition(table, id(400), 0);
+    store
+        .put(&file, vec![1], WriteCondition::Create)
+        .await
+        .unwrap();
+    let peer = ResourceScheduler::new(vec![(0, WorkerResources::default())]).unwrap();
+    let late_reader = peer.charge_memory(0, 1024).unwrap();
+
+    store
+        .freeze_table_namespace(old, next, FenceTransition::Takeover)
+        .await
+        .unwrap();
+    store.recover_table_namespace(next).await.unwrap();
+    drop_table(&store, store.load_table_head(table).await.unwrap()).await;
+    store.finish_table_drop(next, table).await.unwrap();
+
+    release_settled_capture(
+        &store,
+        Some(QueueCapture::Reader {
+            table,
+            pin,
+            index: captured.snapshot().index.clone(),
+        }),
+        next,
+    )
+    .await;
+    assert_eq!(store.load_reader_pin(table, pin).await.unwrap(), captured);
+    assert_eq!(
+        store.sweep_retired_table(table, 16).await.unwrap(),
+        SweepOutcome::Pinned
+    );
+    assert_eq!(
+        store.read(&file, 1).await.unwrap().bytes,
+        vec![1],
+        "the late old read can still fetch physical data"
+    );
+    assert!(!store.resume_reader_pin_release(table, pin).await.unwrap());
+    assert_eq!(peer.usage(), vec![(0, 0, 1024)]);
+    drop(late_reader);
+    assert_eq!(peer.usage(), vec![(0, 0, 0)]);
+}
+
+#[tokio::test]
 async fn retired_stream_pin_cutoff_fences_missing_activity_and_spares_query() {
     let backend = SimObjectStore::new();
     let store = storage(backend.clone());
