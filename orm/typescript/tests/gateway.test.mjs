@@ -224,6 +224,40 @@ test("the gateway forwards membership reads and rejects invalid page inputs", as
   assert.equal(received.length, 6)
 })
 
+test("the gateway forwards valid aggregate queries and rejects malformed ones", async t => {
+  const { gateway, received } = await fixture(t, response => send(response))
+  gateway.middleware(authorize)
+  const query = {
+    select: null, filter: null, group_by: ["country", "paid"],
+    aggregates: [{ name: "orders", fn: "count", column: null }, { name: "revenue", fn: "sum", column: "amount" }],
+    order_by: { column: "revenue", desc: true }, limit: 20,
+  }
+  const countColumn = { ...query, aggregates: [{ name: "n", fn: "count", column: "x" }] }
+  const { group_by: _, ...missingGroup } = query
+  const malformed = [
+    { group_by: [] }, { group_by: ["x", "x"] }, { group_by: Array.from({ length: 17 }, (_, i) => `k${i}`) },
+    { group_by: "x" }, { aggregates: [] },
+    { aggregates: Array.from({ length: 65 }, (_, i) => ({ name: `a${i}`, fn: "min", column: "x" })) },
+    { aggregates: [{ name: "n", fn: "count", column: "bad name" }] },
+    { aggregates: [{ name: "n", fn: "sum", column: null }] },
+    { aggregates: [{ name: "n", fn: "median", column: "x" }] },
+    { aggregates: [{ name: "bad name", fn: "count", column: null }] },
+    { aggregates: [{ name: "n", fn: "count" }] },
+    { aggregates: [{ name: "n", fn: "count", column: null, extra: 1 }] },
+  ]
+  const collect = value => gateway.handle({
+    ...operation, body: Buffer.from(JSON.stringify({ request_id: requestId, operation: "query.collect",
+      payload: { table_id: tableId, query: value } })),
+  })
+  for (const value of [query, countColumn]) {
+    assert.equal((await collect(value)).status, 200)
+  }
+  for (const value of [missingGroup, ...malformed.map(change => ({ ...query, ...change }))]) {
+    assert.equal((await collect(value)).status, 400, JSON.stringify(value))
+  }
+  assert.deepEqual(received.map(request => JSON.parse(request.body).payload.query), [query, countColumn])
+})
+
 test("GW03 bounds waiting middleware and retains capacity until its callback settles", async t => {
   const { gateway, received } = await fixture(t, response => send(response), { maxConcurrency: 1, middlewareTimeout: 0.05 })
   let entered

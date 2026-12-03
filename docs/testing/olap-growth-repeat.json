@@ -48,6 +48,7 @@
       "AggregateTests::test_single_row_without_group_by"
     ],
     "orm/python/tests/test_client_api.py": [
+      "ClientAPITests::test_environment_auth_and_explicit_override_reach_the_peer",
       "ClientAPITests::test_create_discover_list_and_fixed_handles",
       "ClientAPITests::test_malformed_discovery_and_mutation_ambiguity",
       "ClientAPITests::test_membership_is_lazy_and_keeps_captured_generation",
@@ -56,15 +57,16 @@
       "ClientAPITests::test_long_legal_count_does_not_change_interpreter_limit"
     ],
     "orm/python/tests/test_gateway.py": [
-      "GatewayTests::test_membership_payloads",
-      "GatewayTests::test_aggregate_query_shape",
-      "GatewayIntegrationTests::test_client_selector_on_operations_submit_and_poll"
+      "GatewayTests::test_membership_payloads"
+    ],
+    "orm/python/tests/test_gateway_host.py": [
+      "HostTests::test_gateway_forwards_valid_aggregate_queries_and_rejects_malformed_ones"
     ],
     "orm/python/tests/test_olap_schema.py": [
       "OlapSchemaTests::test_null_predicates_aggregates_and_descriptor_errors"
     ],
-    "orm/python/tests/test_public_package.py": [
-      "DatabaseInterfaceTests::test_environment_auth_and_explicit_override_reach_new_selector_header"
+    "orm/python/tests/test_receipts.py": [
+      "ReceiptsTests::test_client_selector_reaches_submission_and_poll"
     ],
     "orm/typescript/tests/aggregate.test.mjs": [
       "grouped rows decode with exact types in request order",
@@ -75,7 +77,7 @@
     ],
     "orm/typescript/tests/gateway.test.mjs": [
       "the gateway forwards membership reads and rejects invalid page inputs",
-      "the gateway checks the shape of aggregate queries"
+      "the gateway forwards valid aggregate queries and rejects malformed ones"
     ],
     "orm/typescript/tests/live.test.mjs": [
       "O01/T06 live ORM and Q04–Q06 receipt identity",
