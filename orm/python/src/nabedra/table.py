@@ -15,7 +15,7 @@ from .expr import Expr
 from .query import Query
 from .validation import (
     AggregateRow, Key, Row, Scalar, Schema, _decode_row, _validate_nullable_columns,
-    _validate_row, schema_from_wire, schema_to_wire, validate_format,
+    _validate_row_for_schema, schema_from_wire, schema_to_wire, validate_format,
     validate_identifier, validate_key, validate_schema,
 )
 
@@ -89,14 +89,15 @@ class Table:
         return dict(self._column_ids)
 
     def insert(self, row: Row) -> None:
-        checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
+        checked = _validate_row_for_schema(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
         return self._transport.request('table.insert', {'table_id': self.id, 'row': checked}, decode=_null_result)
 
     def insert_many(self, rows: Iterable[Row]) -> int:
         # Empty rows already account for both brackets and the entire envelope.
         envelope = {'request_id': '0' * 36, 'operation': 'table.insert_many',
                     'payload': {'table_id': self.id, 'rows': []}}
-        size = len(json.dumps(envelope, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8'))
+        encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode
+        size = len(encode(envelope).encode('utf-8'))
         batch = []
         try:
             iterator = iter(rows)
@@ -105,9 +106,9 @@ class Table:
         for row in iterator:
             if len(batch) == _MAX_ROWS:
                 raise LimitExceededError('Batch exceeds 10000 rows')
-            checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
+            checked = _validate_row_for_schema(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
             try:
-                encoded = json.dumps(checked, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+                encoded = encode(checked).encode('utf-8')
             except (ValueError, TypeError, UnicodeError, RecursionError):
                 raise ValidationError('Row must encode as finite UTF-8 JSON') from None
             size += len(encoded) + bool(batch)
@@ -134,12 +135,12 @@ class Table:
 
     def update(self, key: Key, values: Row) -> bool:
         checked_key = validate_key(key, self._schema, self.key)
-        checked_values = _validate_row(values, self._schema, key=self.key, partial=True,
-                                       nullable_columns=self.nullable_columns)
+        checked_values = _validate_row_for_schema(values, self._schema, key=self.key, partial=True,
+                                                  nullable_columns=self.nullable_columns)
         return self._transport.request('table.update', {'table_id': self.id, 'key': checked_key, 'values': checked_values}, decode=_bool_result)
 
     def upsert(self, row: Row) -> None:
-        checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
+        checked = _validate_row_for_schema(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
         return self._transport.request('table.upsert', {'table_id': self.id, 'row': checked}, decode=_null_result)
 
     def delete(self, key: Key) -> bool:
