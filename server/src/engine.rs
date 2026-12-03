@@ -8,6 +8,11 @@ pub(crate) mod aggregate;
 pub(crate) mod equijoin;
 mod identified;
 mod job;
+#[allow(
+    dead_code,
+    reason = "Internal join executor is gated on cursor qualification"
+)]
+pub(crate) mod join_execution;
 pub(crate) use job::{
     CapturedInput, job_memory_bytes, prepare_captured, prepared_control_memory, run_captured,
     run_prepared,

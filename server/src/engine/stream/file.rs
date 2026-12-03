@@ -1,6 +1,6 @@
 //! Read one capped immutable object under an accounted I/O reservation. A
 //! compute worker validates and projects it, then returns only the local cache.
-use super::{Cursor, FilePosition, PinnedScan, corrupt, encoding::BatchEncoder, error, resource};
+use super::{Cursor, FilePosition, PinnedScan, corrupt, error, resource};
 use crate::{
     engine::{compare_rows, matches_filter, partition::storage_failure},
     protocol::{ErrorCode, ProtocolError, Row},
@@ -12,6 +12,14 @@ use crate::{
 use bytes::Bytes;
 
 const RAW_ROWS_PER_JOB: usize = 1024;
+
+pub(super) trait ScanOutput {
+    fn full(&self) -> bool;
+
+    /// False leaves the current row at the cursor so the next batch can
+    /// reopen the file at that row.
+    fn push(&mut self, scan: &PinnedScan, row: &Row) -> Result<bool, ProtocolError>;
+}
 
 pub(super) struct OpenFile {
     catalog_commit: uuid::Uuid,
@@ -193,12 +201,12 @@ impl OpenFile {
             && self.raw_end == cursor.file_end(self.file_rows)
     }
 
-    pub(super) fn read(
+    pub(super) fn read<S: ScanOutput>(
         mut self,
         scan: &PinnedScan,
         mut cursor: Cursor,
-        mut encoder: BatchEncoder,
-    ) -> Result<(Option<Self>, Cursor, BatchEncoder), ProtocolError> {
+        mut output: S,
+    ) -> Result<(Option<Self>, Cursor, S), ProtocolError> {
         if let Reader::Unchecked(bytes) = &self.reader {
             self.reader = with_task_limit(self.charge.bytes(), || {
                 self.open_reader(scan, bytes.clone())
@@ -210,7 +218,7 @@ impl OpenFile {
             }
         }
         let stop = (cursor.position.offset + RAW_ROWS_PER_JOB as u64).min(self.raw_end);
-        while cursor.position.offset < stop && !cursor.exhausted() && !encoder.full() {
+        while cursor.position.offset < stop && !cursor.exhausted() && !output.full() {
             let projected;
             let row = match &mut self.reader {
                 Reader::Unchecked(_) => unreachable!("validated stream file"),
@@ -227,8 +235,10 @@ impl OpenFile {
                     .ok_or_else(corrupt)?,
             };
             let matched = matches_filter(&scan.query, row);
-            if matched {
-                encoder.push(scan, row)?;
+            if matched && !output.push(scan, row)? {
+                // The projected decoder already advanced, but the persistent
+                // cursor has not. Discard the decoder to revisit this row.
+                return Ok((None, cursor, output));
             }
             cursor.visit(matched);
         }
@@ -239,9 +249,9 @@ impl OpenFile {
                 cursor.position.file = self.next_file;
                 cursor.position.offset = 0;
             }
-            return Ok((None, cursor, encoder));
+            return Ok((None, cursor, output));
         }
-        Ok((Some(self), cursor, encoder))
+        Ok((Some(self), cursor, output))
     }
 
     fn open_reader(&self, scan: &PinnedScan, bytes: Bytes) -> Result<Reader, ProtocolError> {

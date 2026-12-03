@@ -10,7 +10,7 @@ use crate::{
     engine::partition::storage_failure,
     protocol::{
         ErrorCode, LogicalPredicate, MAX_BATCH_ROWS, MAX_BODY_BYTES, Outcome, Predicate,
-        ProtocolError, Query, QueryLimit, TableDescriptor,
+        ProtocolError, Query, QueryLimit, Row, Scalar, TableDescriptor,
     },
     scheduling::MemoryCharge,
     storage::{
@@ -34,7 +34,7 @@ use std::{
 use uuid::Uuid;
 
 use encoding::BatchEncoder;
-use file::OpenFile;
+use file::{OpenFile, ScanOutput};
 
 pub(crate) const MAX_PINNED_QUERY_BYTES: usize = 128 * 1024;
 const GET_AUTH_BYTES: u64 = 64 * 1024;
@@ -552,7 +552,7 @@ impl Cursor {
         }
     }
 
-    fn exhausted(&self) -> bool {
+    pub(crate) fn exhausted(&self) -> bool {
         self.position == self.end
             || self
                 .matches_remaining
@@ -727,6 +727,116 @@ impl ScanReader {
     }
 }
 
+impl ScanOutput for BatchEncoder {
+    fn full(&self) -> bool {
+        BatchEncoder::full(self)
+    }
+
+    fn push(&mut self, scan: &PinnedScan, row: &Row) -> Result<bool, ProtocolError> {
+        BatchEncoder::push(self, scan, row)?;
+        Ok(true)
+    }
+}
+
+/// A typed projection for local admitted operators. The charge covers the
+/// retained row maps and simultaneous vector growth, until ownership moves
+/// to the consuming operator.
+struct ProjectedRows {
+    rows: Vec<Row>,
+    retained: u64,
+    limit: u64,
+}
+
+pub(crate) fn projected_row_charge<'a>(
+    mut columns: impl Iterator<Item = (&'a str, &'a Scalar)>,
+) -> Result<u64, ProtocolError> {
+    columns
+        .try_fold(256u64, |sum, (name, value)| {
+            let text = match value {
+                Scalar::Utf8(text) => text.len() as u64,
+                _ => 0,
+            };
+            sum.checked_add(768 + 4 * (name.len() as u64 + text + 16))
+        })
+        .ok_or_else(resource)
+}
+impl ScanOutput for ProjectedRows {
+    fn full(&self) -> bool {
+        self.retained >= self.limit
+    }
+
+    fn push(&mut self, scan: &PinnedScan, row: &Row) -> Result<bool, ProtocolError> {
+        // Match snapshot::memory_shape's retained-row accounting. Only decoded
+        // output columns are copied. The primary key used solely for file
+        // validation is still owned and charged by the decoder.
+        let bytes = projected_row_charge(
+            scan.output_columns()
+                .iter()
+                .map(|name| (name.as_str(), &row[name])),
+        )?;
+        let retained = self.retained.checked_add(bytes).ok_or_else(resource)?;
+        if retained > self.limit {
+            return if self.rows.is_empty() {
+                Err(resource())
+            } else {
+                Ok(false)
+            };
+        }
+        self.rows.try_reserve(1).map_err(|_| resource())?;
+        let row = scan
+            .output_columns()
+            .iter()
+            .map(|name| (name.clone(), row[name].clone()))
+            .collect();
+        self.rows.push(row);
+        self.retained = retained;
+        Ok(true)
+    }
+}
+
+impl ScanReader {
+    /// Read one charged typed batch using the same checked decoder and cursor
+    /// validation as a regular stream, with an explicit decoder budget.
+    pub(crate) async fn next_projected_rows<B: ObjectStore>(
+        &mut self,
+        storage: &Storage<B>,
+        pool: &WorkerPool,
+        scan: Arc<PinnedScan>,
+        cursor: Cursor,
+        request: u64,
+        row_bytes: u64,
+        decoder_bytes: u64,
+    ) -> Result<(Cursor, Vec<Row>, MemoryCharge), ProtocolError> {
+        let output = ProjectedRows {
+            rows: Vec::new(),
+            retained: 0,
+            limit: row_bytes,
+        };
+        let charge = pool
+            .scheduler()
+            .reserve_dependent_memory(request, 0, row_bytes)
+            .await?;
+        scan.prove(storage).await?;
+        if cursor.exhausted() {
+            self.file = None;
+            return Ok((cursor, output.rows, charge));
+        }
+        let file = match self.file.take().filter(|file| file.at(&scan, &cursor)) {
+            Some(file) => file,
+            None => OpenFile::load(storage, pool, &scan, &cursor, decoder_bytes).await?,
+        };
+        let ((file, cursor, output), mut charge) = pool
+            .submit_buffered(request, 1, vec![charge], row_bytes, move |_, _| {
+                file.read(&scan, cursor, output)
+            })
+            .await?
+            .receive()
+            .await?;
+        charge.shrink_to(output.retained)?;
+        self.file = file;
+        Ok((cursor, output.rows, charge))
+    }
+}
 fn error(code: ErrorCode, message: &'static str) -> ProtocolError {
     ProtocolError::new(code, message, Outcome::NotApplied)
 }
