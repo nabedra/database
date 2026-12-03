@@ -36,6 +36,7 @@ S3 work. Keep those tests small.
   them on Actions (`-f jobs=docker`). Build and test each image in the same
   runner job. Use the run logs and acceptance artifacts for evidence. Export an
   image only when another environment needs to run it.
+- The four OLTP release-profile seed shards share a single simulator build when two or more are requested. Each runs in a separate runner and emits its own evidence record. The one-seed development smoke uses its own debug-profile build.
 - Keep independent OLTP and Events jobs separate. Put long crash campaigns and
   full Linux acceptance in opt-in jobs. Build once and share the result: the
   workflow's `build` job uploads the debug OLTP server and test executables,

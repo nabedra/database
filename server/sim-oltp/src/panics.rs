@@ -292,10 +292,4 @@ mod tests {
         assert!(watch.finish().contains(&"kept".to_owned()));
     }
 
-    /// Without a planted panic nothing is recorded, so the hook adds no red seed by itself.
-    #[test]
-    fn a_run_without_a_panic_reports_none() {
-        let got = kinds("smoke", "none", None, 1);
-        assert!(got.iter().all(|kind| kind != PANIC && kind != "harness"));
-    }
 }

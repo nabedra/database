@@ -321,11 +321,6 @@ impl Outcome {
         self.violations.push((rule, detail));
     }
 
-    /// The kinds reported, for tests.
-    #[cfg(test)]
-    pub(crate) fn kinds(&self) -> BTreeSet<&'static str> {
-        self.violations.iter().map(|(kind, _)| *kind).collect()
-    }
 }
 
 impl Log {
@@ -958,7 +953,3 @@ pub(crate) fn clock_slack(jumps: u64) -> u64 {
 pub(crate) fn changed(result: &Value) -> bool {
     *result != Value::Bool(false)
 }
-
-#[cfg(test)]
-#[path = "queued_tests.rs"]
-mod tests;

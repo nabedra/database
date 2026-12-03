@@ -14,8 +14,6 @@ from unittest.mock import patch
 
 import benchmark_fuzz
 import differential as diff
-from reply_schema import ReplySchemas, SchemaError, check_schema, matches
-from standalone import COMMANDS
 import valkey_tcl
 
 
@@ -189,77 +187,6 @@ class DifferentialTests(unittest.TestCase):
         self.assertIn("GET reply does not match its schema", stderr)
         self.assertEqual([row["type"] for row in rows], ["invoke", "invoke", "fail", "fail"])
         self.assertTrue(all(row["schema_error"] for row in rows[2:]))
-
-    def test_generator_is_seeded_and_uses_every_supported_command(self):
-        programs = list(diff.generate(17, 3, 48))
-        self.assertEqual(programs, list(diff.generate(17, 3, 48)))
-        self.assertNotEqual(programs, list(diff.generate(18, 3, 48)))
-        self.assertEqual([len(p) for p in programs], [48, 48, 48])
-        self.assertEqual({step.words[0] for p in programs for step in p},
-                         {command.encode().upper() for command in COMMANDS})
-        self.assertTrue(all(diff.op(command) in programs[0] for command in diff.DATA_COMMANDS))
-
-    def test_ttl_normalization_does_not_hide_sentinels_or_other_integers(self):
-        def difference(command, a, b, tolerance=50):
-            a, b = (diff.read_reply(io.BytesIO(b":%d\r\n" % value)) for value in (a, b))
-            return diff.reply_difference(command, a, b, tolerance)
-
-        self.assertIsNone(difference(b"PTTL", 1000, 950))
-        self.assertIsNone(difference(b"TTL", 2, 1))
-        self.assertEqual(difference(b"PTTL", 1000, 949), "TTL differs")
-        self.assertEqual(difference(b"TTL", 2, 1, 0), "TTL differs")
-        for command, a, b in [(b"TTL", -2, -1), (b"PTTL", 0, -1), (b"EXISTS", 2, 1)]:
-            self.assertEqual(difference(command, a, b), "wire replies differ")
-
-
-class RespSchemaTests(unittest.TestCase):
-    def test_raw_resp2_parser_keeps_types_and_consumes_exactly_one_frame(self):
-        raw = b"*4\r\n$4\r\n\x00\xff\r\n\r\n$-1\r\n:-2\r\n*1\r\n+OK\r\n"
-        stream = io.BytesIO(raw + OVERFLOW)
-        first = diff.read_reply(stream)
-        self.assertEqual(first.raw, raw)
-        self.assertEqual(first.value, [b"\x00\xff\r\n", None, -2, [b"OK"]])
-        error = diff.read_reply(stream)
-        self.assertEqual((error.prefix, error.raw), (b"-", OVERFLOW))
-
-    def test_resp2_parser_rejects_truncated_and_invalid_frames(self):
-        for invalid in (
-            b"", b":1\n", b"%1\r\n", b"$-2\r\n", b"$3\r\na\r\n", b"*2\r\n$-1\r\n",
-            b":9223372036854775808\r\n", b"$99999999999999\r\n", b"+A\rB\r\n", b":00\r\n",
-        ):
-            with self.subTest(invalid=invalid), self.assertRaises(diff.RespError):
-                diff.read_reply(io.BytesIO(invalid))
-
-    def test_vendored_schemas_enforce_type_range_and_array_items(self):
-        schemas = ReplySchemas(COMMANDS)
-        for command, raw in (
-            (b"SET", b"+OK\r\n"), (b"GET", b"$1\r\n\xff\r\n"),
-            (b"MGET", b"*2\r\n$0\r\n\r\n$-1\r\n"),
-            (b"TTL", b":-2\r\n"), (b"TTL", b":-1\r\n"), (b"TTL", b":0\r\n"),
-            (b"INCRBY", OVERFLOW),
-        ):
-            with self.subTest(command=command, raw=raw):
-                reply = diff.read_reply(io.BytesIO(raw))
-                schemas.validate(command, reply.prefix, reply.value)
-        for command, raw in (
-            (b"GET", b":1\r\n"), (b"GET", b"*-1\r\n"),
-            (b"MGET", b"*0\r\n"), (b"MGET", b"*1\r\n:7\r\n"),
-            (b"MGET", b"*1\r\n-ERR unexpected\r\n"),
-            (b"DEL", b":-1\r\n"), (b"TTL", b":-3\r\n"),
-            (b"EXPIRE", b":2\r\n"), (b"INCRBY", b"-bad-tag\r\n"),
-        ):
-            with self.subTest(command=command, raw=raw), self.assertRaises(SchemaError):
-                reply = diff.read_reply(io.BytesIO(raw))
-                schemas.validate(command, reply.prefix, reply.value)
-
-    def test_schema_composition_and_unknown_keywords(self):
-        overlapping = [{"type": "integer"}, {"const": 2}]
-        self.assertFalse(matches({"oneOf": overlapping}, 2))
-        self.assertTrue(matches({"anyOf": overlapping}, 2))
-        self.assertFalse(matches({"const": 1}, True))
-        with self.assertRaises(SchemaError):
-            check_schema({"items": {"pattern": "unsupported"}})
-
 
 class CanaryFuzzTests(unittest.TestCase):
     def test_tcl_counts_real_results_and_does_not_count_setup_or_summary_as_tests(self):

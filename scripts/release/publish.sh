@@ -2,36 +2,48 @@
 # Run from a clean checkout of the release commit on origin/main.
 set +x
 set -euo pipefail
+umask 077
+export PYTHONDONTWRITEBYTECODE=1
+unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN PYPI_API_TOKEN PYPIP_TOKEN
+unset TWINE_USERNAME TWINE_PASSWORD
 
 fail() {
     printf '%s\n' "$*" >&2
     exit 1
 }
 
-dry_run=false
-if [[ ${1:-} == --dry-run ]]; then
-    dry_run=true
+mode=publish
+if [[ ${1:-} == --dry-run || ${1:-} == --check-packages ]]; then
+    mode=${1#--}
     shift
 fi
 [[ $# == 1 && $1 =~ ^[0-9a-f]{40}$ ]] ||
-    fail "Usage: scripts/release/publish.sh [--dry-run] <full-release-sha>"
+    fail "Usage: scripts/release/publish.sh [--dry-run|--check-packages] <full-release-sha>"
 release_sha=$1
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 [[ $(git rev-parse HEAD) == "$release_sha" ]] || fail "HEAD differs from $release_sha."
 worktree_status=$(git status --porcelain=v1 --untracked-files=all)
 [[ -z $worktree_status ]] || fail "Worktree must be clean."
-git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
-git merge-base --is-ancestor "$release_sha" refs/remotes/origin/main ||
-    fail "$release_sha is not on origin/main."
+if [[ $mode != check-packages ]]; then
+    git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+    git merge-base --is-ancestor "$release_sha" refs/remotes/origin/main ||
+        fail "$release_sha is not on origin/main."
+fi
 version=$(python3 scripts/release/version.py check)
 printf 'Release %s at %s\n' "$version" "$release_sha"
-
 python3 -c 'import build, twine' ||
     fail "Install the Python build and twine packages before running this script."
-if ! "$dry_run"; then
-    [[ -n ${CARGO_REGISTRY_TOKEN:-} ]] || fail "Set CARGO_REGISTRY_TOKEN."
-    [[ -n ${PYPI_API_TOKEN:-} ]] || fail "Set PYPI_API_TOKEN."
+
+cargo_token=
+pypi_token=
+if [[ $mode == publish ]]; then
+    common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+    token_file=${NABEDRA_RELEASE_ENV:-"${common_dir%/.git}/.env"}
+    tokens=$(python3 scripts/release/python_release.py credentials "$token_file" 3>&1 >/dev/null)
+    cargo_token=${tokens%%$'\n'*}
+    pypi_token=${tokens#*$'\n'}
+    unset tokens
 fi
 
 cargo=(cargo)
@@ -39,14 +51,31 @@ if command -v cargo-slot >/dev/null; then
     cargo=(cargo-slot)
 fi
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+state_root=$(realpath -m "${NABEDRA_RELEASE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/nabedra-release}")
+dist="$state_root/$version-$release_sha"
+printf 'Retained Python archives: %s\n' "$dist"
+mkdir -p "$state_root"
+exec 4>"$state_root/$version.lock"
+flock -n 4 || fail "A release for $version at $release_sha is already in progress."
 scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
+pending=
+verified=()
+finish() {
+    local status=$?
+    rm -rf -- "$scratch"
+    if [[ -n $pending ]]; then rm -rf -- "$pending"; fi
+    if ((status != 0)); then
+        printf 'Crates verified on crates.io in this run: %s\n' "${verified[*]:-none}" >&2
+        printf 'Resume with SHA %s and retained archives at %s.\n' "$release_sha" "$dist" >&2
+    fi
+}
+trap finish EXIT
 
 # The sparse index carries the SHA-256 of the uploaded .crate archive.
 # A missing crate (404) is distinct from a failed registry lookup.
 indexed_checksum() {
     local crate=$1 status result
-    status=$(curl --silent --show-error --retry 3 --max-time 30 --output "$scratch/index" \
+    status=$(curl -q --silent --show-error --retry 3 --max-time 30 --output "$scratch/index" \
         --write-out '%{http_code}' "https://index.crates.io/${crate:0:2}/${crate:2:2}/$crate") ||
         fail "Could not query the index for $crate."
     case $status in
@@ -71,22 +100,16 @@ with open(sys.argv[1], encoding="utf-8") as index:
 }
 
 redact_output() {
-    python3 -c '
-import os
-import sys
-tokens = [os.environ[key].encode() for key in ("CARGO_REGISTRY_TOKEN", "PYPI_API_TOKEN")
-          if os.environ.get(key)]
-for line in sys.stdin.buffer:
-    for token in tokens:
-        line = line.replace(token, b"[redacted]")
-    sys.stdout.buffer.write(line)
-'
+    local token=$1 line
+    while IFS= read -r line || [[ -n $line ]]; do
+        printf '%s\n' "${line//"$token"/[redacted]}"
+    done
 }
 
 archive_checksum() {
     local crate=$1 archive
     (cd server && "${cargo[@]}" package --no-verify --locked --registry crates-io \
-        --package "$crate" --target-dir "$scratch/crates") 2>&1 | redact_output >&2 || return
+        --package "$crate" --target-dir "$scratch/crates" 4>&-) >&2 || return
     archive="$scratch/crates/package/$crate-$version.crate"
     python3 -c '
 import hashlib
@@ -125,9 +148,14 @@ PY
 
 cargo_publish() {
     local status delay
+    if [[ $mode != publish ]]; then
+        (cd server && "${cargo[@]}" publish --locked --registry crates-io "$@" 4>&-)
+        return
+    fi
     while true; do
-        if (cd server && "${cargo[@]}" publish --locked --registry crates-io "$@") \
-            2>&1 | redact_output > "$scratch/cargo.log"; then
+        if (cd server && CARGO_REGISTRY_TOKEN="$cargo_token" \
+            "${cargo[@]}" publish --locked --registry crates-io "$@" 4>&-) \
+            2>&1 | redact_output "$cargo_token" > "$scratch/cargo.log"; then
             cat "$scratch/cargo.log"
             return
         else
@@ -143,24 +171,58 @@ cargo_publish() {
     done
 }
 
-if "$dry_run"; then
-    # Workspace verification supplies a temporary index for unpublished dependencies.
-    cargo_publish --workspace --dry-run
+mkdir -p "$scratch/source"
+git archive "$release_sha" orm/python scripts/acceptance_nabedra.py scripts/acceptance_nodes.py \
+    scripts/local_store.py | tar -x -C "$scratch/source"
+
+if [[ ! -d $dist ]]; then
+    if [[ $mode == publish ]]; then
+        python3 scripts/release/python_release.py require-fresh "$dist" "$version"
+    fi
+    # Retain exact archives atomically before the first upload.
+    pending=$(mktemp -d "$state_root/.pending.XXXXXXXX")
+    python3 -m build --outdir "$pending" "$scratch/source/orm/python"
+    python3 -m twine check --strict "$pending"/*
+    python3 scripts/release/python_release.py record "$pending" "$version"
+    mv -T -- "$pending" "$dist"
+    pending=
 fi
 
-# Build only files from the release commit. Git ignores some directories
-# that setuptools can still discover as Python packages.
-mkdir -p "$scratch/source"
-git archive "$release_sha" orm/python | tar -x -C "$scratch/source"
-env -u CARGO_REGISTRY_TOKEN -u PYPI_API_TOKEN \
-    python3 -m build --outdir "$scratch/dist" "$scratch/source/orm/python"
-env -u CARGO_REGISTRY_TOKEN -u PYPI_API_TOKEN \
-    python3 -m twine check --strict "$scratch"/dist/*
+if [[ $mode == check-packages ]]; then
+    python3 scripts/release/python_release.py verify "$dist" "$version"
+else
+    python3 scripts/release/python_release.py compare "$dist" "$version" >/dev/null
+fi
+
+# Exercise the installed SDK against Cargo's default OLAP server and a fresh,
+# loopback-only local object store using the existing product smoke.
+python3 -m venv "$scratch/client"
+client="$scratch/client/bin/python"
+"$client" -m pip --isolated install --no-deps "$dist"/*.whl
+"$client" -I -c 'from importlib.metadata import version; import sys; assert version("nabedra") == sys.argv[1]' \
+    "${version/-rc./rc}"
+(cd server && "${cargo[@]}" build --locked --bin nabedra-db --target-dir "$state_root/cargo" 4>&-)
+python3 "$scratch/source/scripts/acceptance_nabedra.py" --binary "$state_root/cargo/debug/nabedra-db" \
+    --python "$client" --output "$scratch/installed.json"
+
+if [[ $mode != publish ]]; then
+    # Workspace verification supplies a temporary index for unpublished dependencies.
+    cargo_publish --workspace --dry-run --color never --target-dir "$state_root/cargo" 2>&1 |
+        tee "$scratch/workspace.log"
+    if [[ $mode == check-packages ]]; then
+        while read -r crate _; do
+            [[ -z $crate || $crate == \#* ]] && continue
+            grep -Fq -- "Verifying $crate v$version " "$scratch/workspace.log" ||
+                fail "Workspace package verification did not include $crate $version."
+        done < scripts/release/publish_order.txt
+        exit 0
+    fi
+fi
 
 while read -r -u 3 crate _; do
     [[ -z "$crate" || "$crate" == \#* ]] && continue
     remote_checksum=$(indexed_checksum "$crate")
-    if [[ -z $remote_checksum ]] && "$dry_run"; then
+    if [[ -z $remote_checksum && $mode == dry-run ]]; then
         printf 'Would publish %s %s to crates.io.\n' "$crate" "$version"
         continue
     fi
@@ -170,7 +232,11 @@ while read -r -u 3 crate _; do
         printf 'Skipping %s %s, matching archive on crates.io.\n' "$crate" "$version"
     else
         printf 'Publishing %s %s to crates.io.\n' "$crate" "$version"
-        cargo_publish --package "$crate"
+        if ! cargo_publish --package "$crate"; then
+            remote_checksum=$(indexed_checksum "$crate")
+            [[ -n $remote_checksum ]] || fail "Cargo did not complete upload of $crate $version."
+            verify_checksum "$crate" "$local_checksum" "$remote_checksum"
+        fi
         # Cargo normally waits for indexing, but may return after timing out.
         for ((attempt = 0; attempt < 24; attempt++)); do
             remote_checksum=$(indexed_checksum "$crate")
@@ -182,12 +248,37 @@ while read -r -u 3 crate _; do
         done
         ((attempt < 24)) || fail "$crate $version has not reached the index. Resume once it appears."
     fi
+    verified+=("$crate")
 done 3< scripts/release/publish_order.txt
 
-if "$dry_run"; then
-    printf 'Would upload the wheel and sdist to PyPI.\n'
-else
-    TWINE_USERNAME=__token__ TWINE_PASSWORD="$PYPI_API_TOKEN" \
-        python3 -m twine upload --non-interactive --skip-existing \
-        --repository-url https://upload.pypi.org/legacy/ "$scratch"/dist/* 2>&1 | redact_output
+if [[ $mode == dry-run ]]; then
+    printf 'Would upload missing Python archives to PyPI.\n'
+    exit 0
 fi
+
+missing=$(python3 scripts/release/python_release.py compare "$dist" "$version")
+while IFS= read -r archive; do
+    [[ -z $archive ]] && continue
+    printf 'Uploading %s to PyPI.\n' "$archive"
+    if ! TWINE_USERNAME=__token__ TWINE_PASSWORD="$pypi_token" \
+        python3 -m twine upload --non-interactive --disable-progress-bar \
+        --repository-url https://upload.pypi.org/legacy/ "$dist/$archive" 2>&1 |
+        redact_output "$pypi_token"; then
+        missing=$(python3 scripts/release/python_release.py compare "$dist" "$version")
+        if grep -Fxq -- "$archive" <<< "$missing"; then
+            fail "PyPI does not show $archive. Missing Python archives: $missing"
+        fi
+    fi
+done <<< "$missing"
+
+for ((attempt = 0; attempt < 12; attempt++)); do
+    missing=$(python3 scripts/release/python_release.py compare "$dist" "$version")
+    if [[ -z $missing ]]; then
+        printf 'Verified %s on crates.io and PyPI.\n' "$version"
+        printf 'https://crates.io/crates/nabedra-database/%s\n' "$version"
+        printf 'https://pypi.org/project/nabedra/%s/\n' "${version/-rc./rc}"
+        exit 0
+    fi
+    sleep 5
+done
+fail "PyPI indexing is pending. Missing Python archives: $missing"

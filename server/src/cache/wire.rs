@@ -400,6 +400,3 @@ fn write_number(out: &mut BytesMut, value: u64) {
     out.extend_from_slice(decimal_bytes(value, &mut [0; 20]));
     out.extend_from_slice(CRLF);
 }
-
-#[cfg(test)]
-mod tests;

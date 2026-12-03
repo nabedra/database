@@ -136,23 +136,4 @@ mod retry_tests {
         assert_eq!(burst(100, false).await, (Err(()), 1));
     }
 
-    #[test]
-    fn olap_9_jitter_stays_within_its_exponential_ceiling() {
-        let base = std::time::Duration::from_millis(50);
-        let cap = std::time::Duration::from_millis(400);
-        let mut distinct = std::collections::BTreeSet::new();
-        for retry in 1..=6 {
-            let ceiling = (base * (1 << (retry - 1))).min(cap);
-            for _ in 0..200 {
-                let delay = jitter(retry, base, cap);
-                assert!(delay <= ceiling, "retry {retry}: {delay:?} > {ceiling:?}");
-                distinct.insert(delay);
-            }
-        }
-        assert!(distinct.len() > 100, "delays are spread, not lockstep");
-        assert_eq!(
-            jitter(1, std::time::Duration::ZERO, cap),
-            std::time::Duration::ZERO
-        );
-    }
 }

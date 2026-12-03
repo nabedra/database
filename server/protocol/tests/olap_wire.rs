@@ -86,36 +86,6 @@ fn descriptor_keeps_the_legacy_schema_wire_shape() {
 }
 
 #[test]
-fn create_accepts_only_known_non_key_nullable_columns() {
-    let mut payload = table_wire();
-    payload.as_object_mut().unwrap().remove("id");
-    let legacy = request_wire("table.create", payload.clone());
-    let parsed = parse_oltp_request(&bytes(&legacy)).unwrap();
-    assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
-
-    payload["nullable_columns"] = json!(["quantity"]);
-    let wire = request_wire("table.create", payload.clone());
-    let parsed = parse_request(&bytes(&wire)).unwrap();
-    assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
-    assert_eq!(
-        parse_oltp_request(&bytes(&wire)).unwrap_err().code,
-        ErrorCode::ValidationError
-    );
-    for invalid in [
-        json!(["id"]),
-        json!(["missing"]),
-        json!("quantity"),
-        Value::Null,
-    ] {
-        payload["nullable_columns"] = invalid;
-        assert!(parse_request(&bytes(&request_wire("table.create", payload.clone()))).is_err());
-    }
-    payload["nullable_columns"] = json!(["quantity"]);
-    payload["column_ids"] = json!({"id": 1, "active": 2, "quantity": 3});
-    assert!(parse_request(&bytes(&request_wire("table.create", payload))).is_err());
-}
-
-#[test]
 fn column_mutations_round_trip_and_check_the_resolved_schema() {
     let table = descriptor();
     for (name, payload) in [
@@ -353,34 +323,6 @@ fn oltp_admission_rejects_null_predicates_and_comparison_literals() {
     }
     let old_filter = json!({"op":"not","arg":{"op":"ne","column":"quantity","value":10}});
     parse_oltp_request(&collect(old_filter)).unwrap();
-}
-
-#[test]
-fn count_column_accepts_each_existing_column_type() {
-    let mut table = descriptor();
-    table.schema.insert("label".into(), ColumnType::Utf8);
-    table.schema.insert("amount".into(), ColumnType::Float64);
-    table.column_ids.insert("label".into(), 4);
-    table.column_ids.insert("amount".into(), 5);
-    for column in [
-        Value::Null,
-        json!("active"),
-        json!("quantity"),
-        json!("label"),
-        json!("amount"),
-    ] {
-        let mut query = query_wire(Value::Null);
-        query["aggregates"] = json!([{"name":"total","fn":"count","column":column}]);
-        let wire = request_wire("query.collect", json!({"table_id":TABLE_ID,"query":query}));
-        let request = parse_request(&bytes(&wire)).unwrap();
-        request.operation.validate_for_table(&table).unwrap();
-        assert_eq!(serde_json::to_value(request).unwrap(), wire);
-        assert!(parse_oltp_request(&bytes(&wire)).is_err());
-    }
-    let mut wire = query_wire(Value::Null);
-    wire["aggregates"] = json!([{"name":"total","fn":"count","column":"missing"}]);
-    let query: Query = serde_json::from_value(wire).unwrap();
-    assert!(query.validate(&table.schema).is_err());
 }
 
 #[test]

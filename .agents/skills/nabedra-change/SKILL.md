@@ -32,10 +32,7 @@ per wave. See the hot-file rule in the
 # CI wait handoff
 
 Follow the asynchronous wait rule in [AGENTS.md](../../../AGENTS.md).
-The lead decides which checks to run, what failures mean, and whether the
-evidence supports merging. If the harness requires a watcher agent, prefer
-Codex Luna High for waiting alone, Codex Sol when collecting and summarizing
-evidence, and Haiku when Codex is unavailable.
+The lead decides which checks apply and interprets their results. Prefer a completion event for waits, Luna for research, and Sol for implementation and verification.
 
 Record the expected checks at dispatch. On completion or timeout, return the
 tested SHA, outcome, and relevant failure excerpts or artifact links. Resume
@@ -77,27 +74,20 @@ costly to undo. See [Decide fast](../harness-review/references/long-term-speed.m
 
 # Feedback tiers
 
-For changes that need runtime checks, use the tiers below and follow the
-[testing guide](../../../docs/testing/README.md) and
-[verification rules](../code-review/SKILL.md#verification-rules).
-`python3 scripts/testing/matrix.py select --base <sha> --head <sha>` picks
-the checks for a diff. `python3 scripts/testing/run_check.py --list --tier <tier>`
-lists a tier's checks.
+Use the [engine feedback table](../../../docs/testing/README.md#engine-feedback) and the [review rules](../code-review/SKILL.md#verification-rules). Run the affected behavior once. Add a fault seed, process check or paired benchmark when it answers a distinct acceptance question. Do not write isolated unit tests.
 
-| Tier | Where and when | Contents |
+| Tier | Where and when | Evidence |
 | --- | --- | --- |
-| T0 | Locally, before each commit | In-process checks of touched modules, each under 10 s. Aim for under 60 s including the incremental build. Simulation uses one thread and about 20 seeds. |
-| T1 | On Actions, dispatched on the final SHA before review | The set from `matrix.py select`, the repetition gate for new or changed tests, and paired A/B for hot paths listed in `docs/testing/modules.toml`. Run the Valkey differential when Cache changes. |
-| T2 | Manually dispatched on the SHA of `main` | Long seed runs, fuzzing, real S3 and kind suites |
-| Weekly | Manually dispatched on `main` | The upgrade and downgrade matrix |
-| T3 | Release SHA | Every in-scope matrix cell green on that SHA |
+| T0 | During the edit | A warm integration reproducer or a single seed. Aim for a minute. |
+| T1 | Focused Actions on the final revision | Use `matrix.py select --base <sha> --head <sha> --ids` and add a check for the specific change. Aim for five minutes median and ten minutes p90 including setup. |
+| T2 / weekly | On merged main | Broader seed exploration, compatibility, scale and infrastructure coverage, once per batch. |
+| T3 | On request | Extended qualification for a specific deployment or support claim. Development publication follows the manual Cargo and PyPI release guide. |
 
-Never start a T2 or T3 run from a task branch. Record what each tier ran as
-[evidence](../code-review/references/evidence.md).
+For shared and unmapped changes examine the conservative selection. Use `--broad` for full affected-module T1 coverage. Record skipped and failed checks as such. A performance or durability claim stays open until the evidence for that claim is available.
 
 # Fixing a bug
 
-Classify the bug, then write a regression at the lowest level that
+Classify the bug, then write a regression at the smallest integration boundary that
 reproduces it. Use a seed if possible. Confirm the regression fails before
 the fix and passes with it. Identify why no check caught the bug, add the
 missing invariant, and record it in `docs/testing/bugs/<date>-<slug>.toml`.
@@ -124,8 +114,6 @@ db = database("https://example.com/abc")
 table = db.table("table_example")
 table.select(...)
 ```
-If you don't have this, start to make a plan along the developer and seek his approval. The plan should focus on how the input and the output looks; primarily, the usage that the user of the SDK or of the functionality will hae or experience. In the case of an SDK it's the interface with a straight to the point definition of the modules, classes, methods, their arguments, etc. Then it also matters any diagram or functionality like reducing and mapping to take the output of X workers and unify into one, and follow the same procedure again and again until all the data is reduced until a single major worker (e.g.). For this case of tasks include a diagram of the functionality on the plan/during the planning. In general, include visual material when appropriate
-
-Again, this should only be done for big tasks/projects; for isolated, small or medium tasks (like "create a sign up page" or "create this simple module") this plan is not generally required unless asked by the developer
+For larger changes infer a representative use case from the request and repository. State the expected inputs, observable result and acceptance check, then start. Ask only when the user owns a decision or a missing detail would change the promised behavior.
 
 Do NOT file a PR if the only changes you have made in your thread is the creation of a plan. Rather, prompt the user to start the plan either in that thread or in another thread, in which case you shall remove the worktree and branch of the other thread, settle it, and continue in a new branch and worktree. If not, you just continue in the same thread, worktree and branch

@@ -1,8 +1,11 @@
 # Releases
 
-Build a manually dispatched workflow that publishes one verified version of Nabedra to GitHub Releases, crates.io, PyPI, npm and GHCR. The process for users of it is in [Releasing Nabedra](../.agents/skills/nabedra-change/references/releasing.md).
+The active [manual development release process](../.agents/skills/nabedra-change/references/releasing.md)
+covers crates.io and PyPI.
 
-Status: on hold. Measured on `621af635`. Nothing here is implemented, and no task starts until the simulator is finished and the user says to start. Until then, do not run the test and review pipeline for a release either.
+The roadmap below records the earlier multi-registry release proposal as of
+`621af635`. Its GitHub Releases, npm, images, platform archives, and full-matrix
+workflow remain historical scope.
 
 ## User decisions (2026-11-25)
 

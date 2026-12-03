@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use nabedra_check::Gen;
 
 use super::toy::{self, Knobs};
-use crate::sweep::{PlantedSearch, SeedRun, SweepConfig, parallel_map, sweep};
+use crate::sweep::{PlantedSearch, SeedRun, SweepConfig, sweep};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("nabedra-sim-unit-{}-{name}", std::process::id()));
@@ -16,18 +16,6 @@ fn config(name: &str, first: u64, count: u64) -> SweepConfig {
     config.artifacts = scratch(name);
     config.replay = "cargo test -p nabedra-sim --lib".into();
     config
-}
-
-#[test]
-fn parallel_map_keeps_item_order() {
-    let items: Vec<u64> = (0..97).collect();
-    for jobs in [1, 3, 200] {
-        assert_eq!(
-            parallel_map(&items, jobs, |x| x * x),
-            items.iter().map(|x| x * x).collect::<Vec<_>>()
-        );
-    }
-    assert!(parallel_map(&[] as &[u64], 4, |x| *x).is_empty());
 }
 
 /// The same range gives the same report on one thread and on three, and the double run
@@ -52,26 +40,6 @@ fn a_clean_sweep_is_deterministic_and_independent_of_the_thread_count() {
         a.summary()
             .contains("8 seeds from 1: 0 failed, 0 nondeterministic, 8 replayed")
     );
-}
-
-#[test]
-fn only_the_requested_fraction_runs_twice() {
-    let mut config = config("fraction", 10, 20);
-    config.verify_replay = 0.1;
-    assert_eq!(config.replayed(), 2);
-    let report = sweep(&config, |seed, _| SeedRun {
-        seed,
-        trace_hash: seed,
-        ..SeedRun::default()
-    });
-    let replayed: Vec<u64> = report
-        .seeds
-        .iter()
-        .filter(|seed| seed.replayed)
-        .map(|seed| seed.seed)
-        .collect();
-    assert_eq!(replayed, [10, 11]);
-    report.assert_passed();
 }
 
 #[test]

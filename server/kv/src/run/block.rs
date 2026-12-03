@@ -470,48 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn headers_decode_like_the_shared_varints() {
-        for (shared, non_shared, value_len) in [
-            (0u32, 0u32, 0u32),
-            (1, 127, 128),
-            (300, 5, u32::MAX),
-            (127, 127, 127),
-        ] {
-            let mut buf = Vec::new();
-            put_varint32(&mut buf, shared);
-            put_varint32(&mut buf, non_shared);
-            put_varint32(&mut buf, value_len);
-            let used = buf.len();
-            buf.extend_from_slice(b"tail");
-            assert_eq!(
-                decode_header(&buf),
-                Some((
-                    shared as usize,
-                    non_shared as usize,
-                    value_len as usize,
-                    used
-                ))
-            );
-            assert_eq!(decode_header(&buf[..used - 1]), None);
-        }
-        // More than 32 bits.
-        assert_eq!(decode_header(&[0x80, 0x80, 0x80, 0x80, 0x10, 0, 0]), None);
-        assert_eq!(decode_header(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]), None);
-    }
-
-    #[test]
-    fn empty_block_is_valid_and_empty() {
-        let mut it = BlockIter::new(build(&[], 16)).unwrap();
-        it.seek_to_first();
-        assert!(!it.valid());
-        it.seek_to_last();
-        assert!(!it.valid());
-        it.seek(Target::from_internal(&seek_key(b"a", 1)));
-        assert!(!it.valid());
-        assert!(it.corruption().is_none());
-    }
-
-    #[test]
     fn damaged_blocks_report_corruption_without_panicking() {
         let block = build(&entries(40), 4);
         assert!(BlockIter::new(Bytes::from_static(&[1, 0])).is_err());

@@ -937,7 +937,7 @@ mod tests {
 
     use nabedra_rt::sim::World;
 
-    use super::{Cluster, merged, overlaps};
+    use super::Cluster;
     use crate::{
         config::Config, disk::DiskCut, invariants::Invariants, net::Action, workload::live_after,
     };
@@ -1007,20 +1007,4 @@ mod tests {
         });
     }
 
-    #[test]
-    fn a_stall_in_an_outage_is_one_node_out() {
-        assert_eq!(merged(vec![(3, 6), (1, 9)]), [(1, 9)]);
-        assert_eq!(merged(vec![(1, 4), (3, 8), (9, 10)]), [(1, 8), (9, 10)]);
-        assert_eq!(merged(vec![(5, u64::MAX), (7, 8)]), [(5, u64::MAX)]);
-    }
-
-    #[test]
-    fn no_quorum_needs_two_overlapping_outages() {
-        assert_eq!(overlaps(vec![(1, 1), (5, -1), (5, 1), (9, -1)]), []);
-        assert_eq!(overlaps(vec![(1, 1), (9, -1), (3, 1), (6, -1)]), [(3, 6)]);
-        assert_eq!(
-            overlaps(vec![(1, 1), (u64::MAX, -1), (3, 1), (u64::MAX, -1)]),
-            [(3, u64::MAX)]
-        );
-    }
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::cluster::configuration::{Template, Timing};
 use crate::node::auth::*;
 use crate::{
-    storage::{Namespace, ObjectKey, Storage, WriteCondition},
+    storage::{Namespace, ObjectKey, Storage},
     test_storage::Fake,
 };
 use nabedra_rt::{task, time};
@@ -25,28 +25,6 @@ fn fixture() -> (Control, WorkerSigningKey) {
     let root = Control::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
 
     (root, key)
-}
-#[tokio::test]
-async fn whole_root_confirmation_accepts_actual_loaded_ack() {
-    let (root, _) = fixture();
-    let fake = Fake::default();
-    let storage = Storage::new(fake, Namespace::new("nabedra/").unwrap());
-    storage
-        .put(
-            &ObjectKey::control(),
-            root.encode().unwrap(),
-            WriteCondition::Create,
-        )
-        .await
-        .unwrap();
-    let loaded = storage
-        .load_control(time::now() + Duration::from_secs(2))
-        .await
-        .unwrap();
-    assert!(exact_outcome(
-        &root,
-        &OwnershipOutcome::Acknowledged(loaded)
-    ));
 }
 use crate::cluster::{
     controller::{

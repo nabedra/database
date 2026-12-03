@@ -54,9 +54,9 @@ on:
         required: true
         type: string
       base:
-        description: Base jobs (kv, features, clippy, Cache, OLAP, nabedra-check, OLTP, Events)
+        description: Run broad base jobs in addition to the selected checks
         type: boolean
-        default: true
+        default: false
       jobs:
         description: "Comma-separated opt-in jobs: direct, acceptance, o02, growth, rep1, rep4-mixed, o22, blackhole, migrate, live3, live3-fixture, campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1, ab, insn, engine-tests, check-tests, features, clippy, quarantine, fuzz, mutants"
         type: string
@@ -143,6 +143,7 @@ jobs:
       growth: ${{ steps.plan.outputs.growth }}
       has_growth: ${{ steps.plan.outputs.has_growth }}
       checks: ${{ steps.checks.outputs.matrix }}
+      sim_shards: ${{ steps.checks.outputs.sim_shards }}
       fuzz: ${{ steps.fuzz.outputs.matrix }}
       ab_base: ${{ steps.ab.outputs.base }}
       ab_matrix: ${{ steps.ab.outputs.matrix }}
@@ -159,6 +160,7 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           BASE: ${{ inputs.base || false }}
           JOBS: ${{ inputs.jobs }}
+          CHECK_IDS: ${{ inputs.checks }}
           SCENARIOS: ${{ inputs.scenarios }}
           TESTS: ${{ inputs.tests }}
           REPEAT: ${{ inputs.repeat }}
@@ -170,6 +172,7 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           head=$(git rev-parse HEAD)
           if [ "$EVENT" = workflow_dispatch ]; then
+            [[ "$BASE" == true || -n "$CHECK_IDS$JOBS$SCENARIOS$TESTS" ]] || fail "Select checks, jobs, scenarios, tests, or base=true"
             [[ "$SHA_INPUT" =~ ^[0-9a-f]{40}$ ]] || fail "sha must be a full 40-character commit, got '$SHA_INPUT'"
             [ "$head" = "$SHA_INPUT" ] || fail "checked out $head, expected $SHA_INPUT"
             [[ "$REQUEST_ID" =~ ^[A-Za-z0-9._-]{1,80}$ ]] || fail "request_id must be 1-80 of [A-Za-z0-9._-]"
@@ -304,7 +307,15 @@ jobs:
           CHECKS: ${{ inputs.checks }}
         run: |
           matrix=$(python3 scripts/testing/ci/plan_checks.py)
-          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+          # Parallel campaign shards use identical Cargo inputs. Build the two
+          # test executables once. Independent engine checks can start immediately.
+          sim=$(jq -c '[.[] | select(.id | test("^oltp-sim(-[234])?$"))]' <<< "$matrix")
+          if [ "$(jq length <<< "$sim")" -gt 1 ]; then
+            echo "sim_shards=$sim" >> "$GITHUB_OUTPUT"
+            echo "matrix=$(jq -c --argjson sim "$sim" '. - $sim' <<< "$matrix")" >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          fi
           printf '\nRegistered checks: %s\n' "$(jq -r 'map(.id) | join(", ")' <<< "$matrix")" >> "$GITHUB_STEP_SUMMARY"
       - name: Discover fuzz targets
         id: fuzz
@@ -474,7 +485,8 @@ jobs:
           aws-region: ${{ env.NABEDRA_TEST_S3_REGION }}
           role-session-name: nabedra-${{ github.run_id }}-${{ github.run_attempt }}
       # --strict fails the job on not-run (exit 2), so a green job always means an executed pass.
-      - name: Run the check
+      - &run-registered-check
+        name: Run the check
         run: |
           status=0
           python3 scripts/testing/run_check.py "$ID" --evidence-dir evidence/ --strict || status=$?
@@ -486,7 +498,8 @@ jobs:
           done
           if [ "$status" -eq 2 ]; then echo "::error::check $ID did not run (not-run never counts as a pass)"; fi
           exit "$status"
-      - name: Upload check evidence
+      - &upload-check-evidence
+        name: Upload check evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -496,11 +509,80 @@ jobs:
             target/testing-logs/
             target/tla/
           retention-days: 14
-      - name: Attest the evidence records
+      - &attest-check-evidence
+        name: Attest the evidence records
         if: ${{ !cancelled() && hashFiles('evidence/**/*.json') != '' }}
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: evidence/**/*.json
+
+  sim-build:
+    name: Build shared OLTP simulator
+    needs: revision
+    if: needs.revision.outputs.sim_shards != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          persist-credentials: false
+      - name: Build the release-profile simulator for the requested shards
+        working-directory: server
+        run: |
+          mkdir -p "$RUNNER_TEMP/sim-bin"
+          binary=$(bash ../scripts/testing/ci/sim_test_binary.sh)
+          cp "$binary" "$RUNNER_TEMP/sim-bin/oltp-sim-test"
+          if jq -e 'any(.id == "oltp-sim")' <<< "$SHARDS" >/dev/null; then
+            cargo test --locked --release -p nabedra-database --no-default-features --features oltp,sim --lib --no-run --message-format=json-render-diagnostics |
+              jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' |
+              xargs -I{} cp '{}' "$RUNNER_TEMP/sim-bin/stage-timing-test"
+            test -x "$RUNNER_TEMP/sim-bin/stage-timing-test"
+          fi
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+          CARGO_TARGET_DIR: target/sim
+          SHARDS: ${{ needs.revision.outputs.sim_shards }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: oltp-sim-binaries
+          path: ${{ runner.temp }}/sim-bin/
+          retention-days: 1
+
+  sim-shards:
+    name: Check ${{ matrix.id }}
+    needs: [revision, sim-build]
+    if: needs.revision.outputs.sim_shards != '' && needs.sim-build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.revision.outputs.sim_shards || '[]') }}
+    env:
+      ID: ${{ matrix.id }}
+      NABEDRA_REQUEST_ID: ${{ inputs.request_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: oltp-sim-binaries
+          path: ${{ runner.temp }}/sim-bin/
+      - name: Use the test binaries built on this revision
+        run: |
+          chmod +x "$RUNNER_TEMP/sim-bin/"*
+          echo "NABEDRA_SIM_BIN_DIR=$RUNNER_TEMP/sim-bin" >> "$GITHUB_ENV"
+      - *run-registered-check
+      - *upload-check-evidence
+      - *attest-check-evidence
 
   fuzz:
     name: Fuzz ${{ matrix.target }}
@@ -620,7 +702,7 @@ jobs:
           if [ "$LIB_ONLY" != true ]; then targets+=(--tests); fi
           cargo test --locked --no-default-features --features oltp "${targets[@]}" --no-run --timings \
             --message-format=json-render-diagnostics > ../build.json
-          # Every OLTP crate's unit tests (phase 8 split), so none silently stops running.
+          # Every OLTP crate's test targets (phase 8 split), so none silently stops running.
           cargo test --locked -p nabedra-protocol -p nabedra-resources -p nabedra-oltp-types -p nabedra-transport \
             -p nabedra-oltp-storage -p nabedra-oltp-replication --lib --no-run \
             --message-format=json-render-diagnostics >> ../build.json
@@ -1469,7 +1551,7 @@ jobs:
           echo "NABEDRA_DIRECT_OFF_BINARY=$GITHUB_WORKSPACE/server/target/debug/nabedra-db" >> "$GITHUB_ENV"
           echo "QUARANTINE_SKIPS=$(python3 scripts/ci_quarantine.py skips)" >> "$GITHUB_ENV"
           echo "KEEP_SCENARIOS=$(python3 scripts/ci_quarantine.py scenario-args)" >> "$GITHUB_ENV"
-      - name: Acceptance runner unit tests
+      - name: Acceptance runner process checks
         run: python -m unittest discover -s scripts -p test_acceptance_oltp.py
       - name: Acceptance (no AWS, no comparative benchmarks)
         if: ${{ !cancelled() }}
@@ -1490,7 +1572,7 @@ jobs:
           retention-days: 14
 
   # T9: direct point path scenarios D01-D12 on real processes, and the existing suites, one matrix leg
-  # per direct_oltp mode. D01-D12 and the Python unit tests run in the on leg, the library suite in the
+  # per direct_oltp mode. D01-D12 and the Python integration checks run in the on leg, the library suite in the
   # off leg (the oltp job runs it with direct_oltp on).
   direct:
     name: direct point path and suites, direct_oltp ${{ matrix.mode }} (T9)
@@ -1539,7 +1621,7 @@ jobs:
           (cd orm/typescript && npm ci --no-audit --no-fund && npm run build)
           python -m pip install --quiet "httpx>=0.27,<1"
           mkdir -p artifacts
-      - name: Acceptance runner unit tests
+      - name: Acceptance runner process checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.mode == 'on' }}
         run: python -m unittest discover -s scripts -p test_acceptance_oltp.py
       - name: D01-D12 and U01 on real processes
@@ -1554,7 +1636,7 @@ jobs:
           set -o pipefail
           status=0
           if [ "$MODE" = on ]; then
-            (cd orm/python && PYTHONPATH=src python -m unittest discover -s tests) 2>&1 | tee artifacts/orm-python-unit.log || status=1
+            (cd orm/python && PYTHONPATH=src python -m unittest discover -s tests) 2>&1 | tee artifacts/orm-python-integration.log || status=1
           fi
           binary="$NABEDRA_BIN"; [ "$MODE" = off ] && binary="$GITHUB_WORKSPACE/server/tests/direct_off_server.sh"
           (cd orm/typescript && NABEDRA_TEST_SERVER_BINARY="$binary" npm test) 2>&1 | tee "artifacts/orm-typescript-$MODE.log" || status=1

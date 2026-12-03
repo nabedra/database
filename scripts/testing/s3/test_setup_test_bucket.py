@@ -41,41 +41,6 @@ class SetupTests(unittest.TestCase):
         self.assertIn('NABEDRA_TEST_S3_REGION   = us-east-1', text)
         self.assertNotIn('LocationConstraint', text)
 
-    def test_trust_is_dispatch_and_schedule_on_main_only(self):
-        policy = setup.trust_policy('123456789012')
-        statement, = policy['Statement']
-        self.assertEqual(statement['Action'], 'sts:AssumeRoleWithWebIdentity')
-        self.assertEqual(statement['Principal']['Federated'],
-                         'arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com')
-        condition = statement['Condition']
-        self.assertEqual(list(condition), ['StringEquals'])  # no wildcard StringLike
-        self.assertEqual(condition['StringEquals']['token.actions.githubusercontent.com:aud'], 'sts.amazonaws.com')
-        self.assertEqual(condition['StringEquals']['token.actions.githubusercontent.com:sub'], [
-            'repo:nabedra@361663474/database@1459052341:ref:refs/heads/main:event_name:workflow_dispatch',
-            'repo:nabedra@361663474/database@1459052341:ref:refs/heads/main:event_name:schedule',
-        ])
-        for subject in condition['StringEquals']['token.actions.githubusercontent.com:sub']:
-            self.assertNotIn('*', subject)
-            self.assertNotIn('pull_request', subject)
-        self.assertEqual(setup.SUBJECT_KEYS, ['repo', 'context', 'event_name'])
-
-    def test_policy_is_limited_to_the_bucket_prefix(self):
-        policy = setup.bucket_policy('b-1')
-        resources = [s['Resource'] for s in policy['Statement']]
-        self.assertEqual(resources, ['arn:aws:s3:::b-1/runs/*', 'arn:aws:s3:::b-1', 'arn:aws:s3:::b-1'])
-        self.assertIn('s3:DeleteObjectVersion', policy['Statement'][0]['Action'])
-        versions = policy['Statement'][2]
-        self.assertEqual(versions['Action'], 's3:ListBucketVersions')
-        self.assertEqual(versions['Condition'], {'StringLike': {'s3:prefix': 'runs/*'}})
-        self.assertEqual(policy['Statement'][1]['Action'], ['s3:ListBucket', 's3:ListBucketMultipartUploads'])
-        for statement in policy['Statement']:
-            self.assertNotIn('s3:*', statement['Action'])
-
-    def test_lifecycle_expires_and_aborts_after_one_day(self):
-        rule, = setup.lifecycle()['Rules']
-        self.assertEqual((rule['Status'], rule['Expiration'], rule['AbortIncompleteMultipartUpload']),
-                         ('Enabled', {'Days': 1}, {'DaysAfterInitiation': 1}))
-
     def test_apply_runs_each_step_and_stops_on_failure(self):
         code, text, runner = self.plan('--apply', '--region', 'eu-west-1')
         self.assertEqual(code, 0)
@@ -91,6 +56,42 @@ class SetupTests(unittest.TestCase):
             'use_default': False,
             'use_immutable_subject': True,
         })
+        def document(operation, flag):
+            argv = next(argv for argv, _ in runner.calls if argv[:3] == operation)
+            return json.loads(argv[argv.index(flag) + 1])
+
+        policy = document(['aws', 'iam', 'create-role'], '--assume-role-policy-document')
+        statement, = policy['Statement']
+        self.assertEqual(statement['Action'], 'sts:AssumeRoleWithWebIdentity')
+        self.assertEqual(statement['Principal']['Federated'],
+                         'arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com')
+        condition = statement['Condition']
+        self.assertEqual(list(condition), ['StringEquals'])  # no wildcard StringLike
+        self.assertEqual(condition['StringEquals']['token.actions.githubusercontent.com:aud'], 'sts.amazonaws.com')
+        self.assertEqual(condition['StringEquals']['token.actions.githubusercontent.com:sub'], [
+            'repo:nabedra@361663474/database@1459052341:ref:refs/heads/main:event_name:workflow_dispatch',
+            'repo:nabedra@361663474/database@1459052341:ref:refs/heads/main:event_name:schedule',
+        ])
+        for subject in condition['StringEquals']['token.actions.githubusercontent.com:sub']:
+            self.assertNotIn('*', subject)
+            self.assertNotIn('pull_request', subject)
+
+        policy = document(['aws', 'iam', 'put-role-policy'], '--policy-document')
+        resources = [s['Resource'] for s in policy['Statement']]
+        self.assertEqual(resources, ['arn:aws:s3:::nabedra-test-bucket/runs/*', 'arn:aws:s3:::nabedra-test-bucket', 'arn:aws:s3:::nabedra-test-bucket'])
+        self.assertIn('s3:DeleteObjectVersion', policy['Statement'][0]['Action'])
+        versions = policy['Statement'][2]
+        self.assertEqual(versions['Action'], 's3:ListBucketVersions')
+        self.assertEqual(versions['Condition'], {'StringLike': {'s3:prefix': 'runs/*'}})
+        self.assertEqual(policy['Statement'][1]['Action'], ['s3:ListBucket', 's3:ListBucketMultipartUploads'])
+        for statement in policy['Statement']:
+            self.assertNotIn('s3:*', statement['Action'])
+
+        lifecycle = document(['aws', 's3api', 'put-bucket-lifecycle-configuration'], '--lifecycle-configuration')
+        rule, = lifecycle['Rules']
+        self.assertEqual((rule['Status'], rule['Expiration'], rule['AbortIncompleteMultipartUpload']),
+                         ('Enabled', {'Days': 1}, {'DaysAfterInitiation': 1}))
+
         code, text, runner = self.plan('--apply', runner=Recorder(fail=['aws', 's3api', 'create-bucket']))
         self.assertEqual(code, 1)
         self.assertFalse(any(argv[0] == 'gh' for argv, _ in runner.calls))

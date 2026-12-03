@@ -1,0 +1,17 @@
+id = "olap-demo-smoke"
+module = "olap"
+kinds = ["R"]
+guarantees = []
+scenarios = ["R04"]
+tiers = ["T1"]
+command = ["bash", "-euc", '''
+cargo build --manifest-path server/Cargo.toml --locked --no-default-features --features olap --bin nabedra-db
+export PYTHONPATH="$PWD/orm/python/src"
+trial=$(mktemp -d)
+trap 'rm -rf "$trial"' EXIT
+python3 -u scripts/testing/realenv/rel_e2e_olap.py replacement --binary "$PWD/server/target/debug/nabedra-db" --directory "$trial/cluster"
+''']
+cwd = "."
+timeout_s = 900
+needs = ["python-orm"]
+result_parser = "exit-code"

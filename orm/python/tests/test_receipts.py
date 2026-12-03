@@ -17,6 +17,7 @@ class ReceiptsTests(unittest.TestCase):
             def do_POST(self):
                 value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 cls.seen.append((self.path, self.headers['Authorization'], value))
+                cls.selectors.append(self.headers['X-Nabedra-Database'])
                 identity = value['request_id']
                 if identity in cls.requests and cls.requests[identity] != value:
                     return self.respond(409, {'request_id': identity, 'error': {
@@ -28,6 +29,7 @@ class ReceiptsTests(unittest.TestCase):
 
             def do_GET(self):
                 cls.seen.append((self.path, self.headers['Authorization'], None))
+                cls.selectors.append(self.headers['X-Nabedra-Database'])
                 run, identity = self.path.rsplit('/', 2)[-2:]
                 if self.headers['Authorization'] != 'Bearer scope-token':
                     return self.respond(401, {'request_id': identity, 'error': {
@@ -72,6 +74,7 @@ class ReceiptsTests(unittest.TestCase):
         type(self).run_id = str(uuid.uuid4())
         type(self).requests = {}
         type(self).seen = []
+        type(self).selectors = []
         type(self).state = 'queued'
         type(self).result = None
         type(self).expired = False
@@ -80,16 +83,17 @@ class ReceiptsTests(unittest.TestCase):
         type(self).unavailable_polls = 0
 
     def test_q04_reconnect_uses_receipt_without_resubmission(self):
-        receipt = Database(self.url, 'scope-token').submit('table.list', {})
+        receipt = Database(self.url, 'scope-token', database='tenant-a').submit('table.list', {})
         self.assertIsInstance(receipt, RequestReceipt)
         self.assertFalse(receipt.terminal)
         type(self).state, type(self).result = 'succeeded', [{'name': 'test'}]
-        another_api = Database(self.url, 'scope-token')
+        another_api = Database(self.url, 'scope-token', database='tenant-a')
         terminal = another_api.receipt(receipt.run_id, receipt.request_id)
         self.assertEqual(terminal.result, [{'name': 'test'}])
         self.assertTrue(terminal.terminal)
         self.assertEqual(sum(body is not None for _, _, body in self.seen), 1)
         self.assertTrue(all(auth == 'Bearer scope-token' for _, auth, _ in self.seen))
+        self.assertEqual(self.selectors, ['tenant-a', 'tenant-a'])
 
     def test_q05_same_identity_and_body_attach_conflicting_body_fails(self):
         client = Database(self.url, 'scope-token')

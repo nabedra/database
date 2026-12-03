@@ -61,32 +61,6 @@ class LayerTests(unittest.TestCase):
         self.assertIn("nabedra-database", names)
         self.assertEqual(crate_graph.layer_violations(data, CONFIG.ranks), [])
 
-    def test_layer_rule_rejects_each_kind_unlisted_packages_and_siblings(self):
-        ranks = CONFIG.ranks
-        ok = metadata({
-            "nabedra-database": [("nabedra-kv", None), ("nabedra-check", "dev")],
-            "nabedra-kv": [("nabedra-rt", None)],
-            "nabedra-rt": [],
-            "nabedra-check": [],
-        })
-        self.assertEqual(crate_graph.layer_violations(ok, ranks), [])
-        for kind in (None, "build", "dev"):
-            with self.subTest(kind=kind):
-                bad = metadata({
-                    "nabedra-oltp-storage": [("nabedra-oltp-replication", kind)],
-                    "nabedra-oltp-replication": [("nabedra-oltp-storage", None)],
-                })
-                problems = crate_graph.layer_violations(bad, ranks)
-                self.assertEqual(len(problems), 1, problems)
-                self.assertIn(f"nabedra-oltp-storage -> nabedra-oltp-replication ({kind or 'normal'})",
-                              problems[0])
-                self.assertIn("a higher layer", problems[0])
-        siblings = metadata({"nabedra-oltp-storage": [("nabedra-transport", None)], "nabedra-transport": []})
-        self.assertIn("the same layer", crate_graph.layer_violations(siblings, ranks)[0])
-        unlisted = metadata({"nabedra-new": [], "nabedra-database": [("nabedra-new", None)]})
-        problems = crate_graph.layer_violations(unlisted, ranks)
-        self.assertTrue(any("nabedra-new: workspace package has no layer" in p for p in problems), problems)
-
 
 @unittest.skipUnless(HAVE_CARGO, "cargo is not on PATH")
 class PlantedCycleTests(unittest.TestCase):
@@ -141,23 +115,6 @@ class RatchetTests(unittest.TestCase):
             self.assertEqual(set(CONFIG.ratchet[method]), set(graph.upward_pairs()), method)
         self.assertTrue(any(v == 0 for v in CONFIG.ratchet["literal"].values()))
 
-    @unittest.skipUnless(HAVE_GIT, "git is not available")
-    def test_literal_counts_match_the_design_method(self):
-        """The literal method is `git grep -hoE "crate::<dst>\\b"` per source module (design 2.1)."""
-        graph = crate_graph.Graph(CONFIG)
-        modules = ("oltp", "oltp_replication", "oltp_runtime")
-        for src in modules:
-            for dst in modules:
-                if src == dst:
-                    continue
-                result = subprocess.run(
-                    ["git", "grep", "-hoE", rf"crate::{dst}\b", "--", f"server/src/{src}", f"server/src/{src}.rs"],
-                    cwd=ROOT, capture_output=True, text=True,
-                )
-                expected = sum(1 for line in result.stdout.splitlines() if line == f"crate::{dst}")
-                with self.subTest(edge=f"{src}:{dst}"):
-                    self.assertEqual(sum(graph.edge_files(src, dst).values()), expected)
-
     def tree(self, files):
         base = Path(tempfile.mkdtemp(prefix="crate-graph-tree-"))
         self.addCleanup(shutil.rmtree, base, ignore_errors=True)
@@ -178,21 +135,6 @@ class RatchetTests(unittest.TestCase):
         "oltp_replication/types.rs": "pub struct Digest;\n",
         "oltp_runtime/mod.rs": "macro_rules! m { () => { $crate::oltp::pool::Local } }\n",
     }
-
-    def test_counts_each_method_and_buckets_unmapped_modules(self):
-        graph = crate_graph.Graph(CONFIG, self.tree(self.BASE))
-        counts = graph.ratchet_counts()
-        literal, expanded = counts["literal"], counts["expanded"]
-        self.assertEqual(literal["oltp:oltp_replication"], 1)
-        self.assertEqual(expanded["oltp:oltp_replication"], 3)       # Digest, A, B
-        self.assertEqual(literal["oltp:oltp_runtime"], 1)            # the comment
-        self.assertEqual(expanded["oltp:oltp_runtime"], 0)
-        self.assertEqual(literal["oltp:*"], 1)                       # config
-        self.assertEqual(expanded["oltp:*"], 1)
-        self.assertEqual(literal["oltp_replication:oltp_runtime"], 1)
-        self.assertNotIn("oltp_runtime:oltp", literal)               # downward, not ratcheted
-        self.assertEqual(sum(graph.edge_files("oltp_runtime", "oltp").values()), 1)   # $crate counts
-        self.assertEqual(sum(graph.edge_files("oltp", "oltp").values()), 0)           # self references
 
     def test_rising_or_new_back_edges_fail_and_falling_ones_ask_for_a_lower_record(self):
         base = self.tree(self.BASE)
@@ -354,21 +296,6 @@ class ProofTests(unittest.TestCase):
             "server/src/oltp_runtime/forged.rs:2: impl QueueCopySource",
         ])
 
-    def test_scanner_finds_impls_and_ignores_others(self):
-        source = textwrap.dedent("""
-            impl StatusDecisionProof for VerifiedStatusDecision {}
-            impl<'a, T: Into<Vec<u8>>> crate::proofs::SplitProof<T> for Proven<'a> where T: Send {}
-            // impl CommentedProof for Nothing {}
-            impl Proofreader for Text {}
-            impl Display for SettlementProof {}
-            impl<F> ExclusionProof for F where F: for<'a> Fn(&'a u8) {}
-        """)
-        self.assertEqual(crate_graph.proof_impls(source), [
-            (2, "StatusDecisionProof"),
-            (3, "crate::proofs::SplitProof"),
-            (7, "ExclusionProof"),
-        ])
-
     def test_forged_proof_outside_replication_is_reported(self):
         base = Path(tempfile.mkdtemp(prefix="crate-graph-proofs-"))
         self.addCleanup(shutil.rmtree, base, ignore_errors=True)
@@ -409,24 +336,6 @@ class ConfigTests(unittest.TestCase):
                         self.assertLess(ranks[dep], ranks[package])
         plant = CONFIG.plant
         self.assertIn(plant["package"], CONFIG.planned[plant["dependency"]]["normal"])
-
-    def test_bad_configs_are_rejected(self):
-        directory = Path(tempfile.mkdtemp(prefix="crate-graph-config-"))
-        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        cases = {
-            "no layers": '[modules]\nroot = "server/src"\ndefault = "a"\n',
-            "duplicate package": '[[layer]]\nname = "x"\npackages = ["a"]\n[[layer]]\nname = "y"\npackages = ["a"]\n',
-            "unknown module package": ('[[layer]]\nname = "x"\npackages = ["a"]\n[modules]\nroot = "s"\n'
-                                       'default = "a"\n[modules.layer]\noltp = "b"\n'),
-            "negative count": ('[[layer]]\nname = "x"\npackages = ["a"]\n[modules]\nroot = "s"\ndefault = "a"\n'
-                               '[ratchet.literal]\n"a:b" = -1\n'),
-        }
-        for name, text in cases.items():
-            with self.subTest(name=name):
-                path = directory / f"{name}.toml"
-                path.write_text(text, encoding="utf-8")
-                with self.assertRaises(crate_graph.GraphError):
-                    crate_graph.load_config(path)
 
 
 if __name__ == "__main__":

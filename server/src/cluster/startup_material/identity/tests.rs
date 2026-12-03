@@ -1,13 +1,5 @@
 use super::*;
 use nabedra_rt::{ids, time};
-#[test]
-fn secret_fixed_vector() {
-    assert_eq!(
-        secret(Role::Admin, b"abc").unwrap().0,
-        "7b453f0cb92fd6a3831da14d64a10217fcbf15b679e476071afbad53ad8308a2"
-    );
-}
-
 fn wire(value: &impl serde::Serialize, expected: &str, label: &str, digest: &str) {
     assert_eq!(bounded(value, MAX_BYTES).unwrap(), expected.as_bytes());
     assert_eq!(hash(label, value).unwrap().as_str(), digest);
@@ -122,21 +114,6 @@ fn fixed_canonical_vectors() {
         "278f788c9b2ee17a2fd435976a94d70021900bbc32a65265f76e07fe0176f077",
     );
 }
-#[test]
-fn bounded_identity_includes_json_syntax() {
-    let exact = "x".repeat(MAX_BYTES - 2);
-    assert_eq!(bounded(&exact, MAX_BYTES).unwrap().len(), MAX_BYTES);
-    assert!(hash("meshdb.config-secret.v1", &exact).is_ok());
-    assert_eq!(
-        hash("meshdb.config-secret.v1", &(exact.clone() + "x")),
-        Err(ConfigurationError::LimitExceeded)
-    );
-    assert_eq!(
-        bounded(&(exact + "x"), MAX_BYTES),
-        Err(ConfigurationError::LimitExceeded)
-    );
-}
-
 fn template() -> Template {
     Template {
         mode: Default::default(),

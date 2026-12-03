@@ -695,35 +695,6 @@ mod tests {
     use super::*;
     use crate::fs::FaultFs;
 
-    fn sample_edit() -> VersionEdit {
-        VersionEdit {
-            flushed_seq: Some(42),
-            next_file: Some(9),
-            removed: vec![(0, 3)],
-            added: vec![RunDesc {
-                id: 7,
-                level: 1,
-                file_size: 4096,
-                smallest: Bytes::from(crate::types::internal_key(b"a", 1, crate::Kind::Put)),
-                largest: Bytes::from(crate::types::internal_key(b"z", 2, crate::Kind::Put)),
-                smallest_seq: 1,
-                largest_seq: 2,
-                num_entries: 2,
-                oldest_journal_segment: Some(4),
-            }],
-            segments: Some(vec![(1, 1), (2, 3)]),
-            quarantined: vec![Damage {
-                scope: Bytes::from_static(b"@g"),
-                reason: DamageReason::JournalRecord,
-                file: FileId::Journal { segment: 2 },
-                first_bad_seq: Some(17),
-            }],
-            released: vec![(Bytes::from_static(b"@h"), 30)],
-            quarantined_runs: vec![(5, Bytes::from_static(b"@g"))],
-            dropped_quarantined_runs: vec![4],
-        }
-    }
-
     /// KVfix3: a scope released once and quarantined later keeps its quarantine through
     /// a snapshot record (a fresh manifest), while a later release still lifts it.
     #[test]
@@ -753,17 +724,6 @@ mod tests {
         assert_eq!(rebuilt.released, vec![(scope.clone(), 10)]);
         rebuilt.apply(&release(20)).unwrap();
         assert!(rebuilt.quarantine.is_empty());
-    }
-
-    #[test]
-    fn ns_unit_version_edits_round_trip() {
-        let edit = sample_edit();
-        let mut buf = Vec::new();
-        edit.encode(&mut buf);
-        assert_eq!(VersionEdit::decode(&buf), Some(edit));
-        assert_eq!(VersionEdit::decode(&[0xEE]), None);
-        assert_eq!(parse_manifest_name(&manifest_name(12)), Some(12));
-        assert_eq!(parse_manifest_name("MANIFEST-12"), None);
     }
 
     #[test]

@@ -330,6 +330,16 @@ fn count_partials_widen_and_sort_numerically() {
         );
         Groups::decode(wire.as_bytes(), &table, &query, rows, 1, BUDGET).unwrap()
     };
+    for count in [
+        "0", "1.5", "null", r#""""#, r#""01""#, r#""-1""#, r#""+1""#, r#"" 1""#, r#""1e0""#,
+        r#""１""#,
+    ] {
+        let wire = format!(r#"[ [{{"int64":1}}], {{"rows":1,"partials":[{{"count":{count}}}]}} ]"#);
+        assert!(
+            Groups::decode(wire.as_bytes(), &table, &query, 1, 1, BUDGET).is_err(),
+            "{count}"
+        );
+    }
     let boundary = u64::MAX;
     let parts = [part(3, boundary), part(2, 10), part(1, 9), part(3, 1)];
     let result = reduce_collect(&table, &query, parts, BUDGET).unwrap();

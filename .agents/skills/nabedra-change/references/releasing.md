@@ -1,200 +1,77 @@
 # Releasing Nabedra
 
-Use this page when the user asks to release, publish, tag or ship a version, or asks whether a
-release is due.
+A user request to publish Nabedra starts one manual development release of the eleven
+[ordered crates](../../../../scripts/release/publish_order.txt) to crates.io and the
+`nabedra` wheel and sdist to PyPI. Own version preparation, publication and verification
+through completion. GitHub Releases and tags, npm, images and platform archives are
+separate requests.
 
-> **Status: on hold.** `nabedra-release.yml` and `scripts/release/` do not exist. The user decided
-> on 2026-11-25 to build nothing, and to run no test or review pipeline for a release, until the
-> simulator is finished. Do not follow the steps below or start a task of
-> [the release plan](../../../../plans/releases.md) until the user says to. If the user asks for a
-> release, tell them it is on hold and why. Remove this note in the PR that completes REL7.
+## Prepare the version
 
-## Rules
+Use Linux or WSL with the repository's Rust toolchain, Bash, curl, Git, flock, and
+Python 3.11+ with `build`, `twine` and venv support. For WSL on Windows, use an LF
+checkout. Keep the release state on the Linux filesystem for artifact and build reuse.
 
-1. **The user starts every release.** An agent may propose one, but never starts one on its own.
-2. **Only the workflow publishes.** Nobody runs `cargo publish`, `twine upload`, `npm publish` or
-   `docker push` from a laptop.
-3. **The user approves the publish job.** It waits in the `release` environment. Agents use the
-   user's GitHub token, so GitHub would accept an approval from them. An agent never approves a
-   deployment, changes the environment, or calls the `pending_deployments` API.
-4. **A published version is final.** Registries never accept the same version twice. Fix a bad
-   release with a new version.
-5. **Release only a commit on `main`**, named by its full SHA. Evidence counts only for that SHA.
-
-## What a release contains
-
-Everything shares one version and one tag, `vX.Y.Z`.
-
-| Artifact | Where | Platforms |
-| --- | --- | --- |
-| `nabedra-db` binaries, one archive per engine, with `SHA256SUMS` and attestations | GitHub Release | Linux x86_64 and arm64 (glibc 2.36 or newer), macOS arm64 and x86_64 |
-| Server crates: `nabedra-database` and the crates it needs | crates.io | Source |
-| `nabedra` for Python | PyPI | One pure Python wheel and an sdist |
-| `nabedra` for TypeScript | npm | One package |
-| Images `nabedra-olap`, `nabedra-oltp`, `nabedra-cache`, `nabedra-events` | `ghcr.io/zpy52` | `linux/amd64`, `linux/arm64` |
-
-- The server has no native Windows build because it uses Unix-only APIs. Windows users run the
-  image or WSL.
-- Events ships only as an image.
-- The two ORMs need no build per OS.
-
-The GitHub Release is the changelog. The two tags made before this process,
-`nabedra-database-v0.1.0` and `nabedra-database-v0.1.1`, stay as they are.
-
-## Versions
-
-Every part carries the same version, so an ORM fix also releases the server. This extends the
-[ORM parity rule](../../../../docs/testing/orm-parity.md).
-
-| Change since the last release | Before 1.0 | From 1.0 |
-| --- | --- | --- |
-| Breaks an API, the CLI, configuration, or the on-disk or peer wire format | Minor | Major |
-| Adds a feature | Minor | Minor |
-| Only fixes | Patch | Patch |
-
-- A patch release never changes an on-disk or peer wire format. It must interoperate with every
-  release of the same minor, in both directions.
-- A release that changes a format ships an upgrade path tested from the last release, and its
-  notes say whether downgrading works.
-- The CLIs accept a `nabedra-db` with the same major and minor version.
-
-There are two channels:
-
-| Channel | Version | PyPI spelling | npm tag | Image tags | Release gate |
-| --- | --- | --- | --- | --- | --- |
-| Candidate | `0.3.0-rc.1` | `0.3.0rc1` | `next` | Exact version | May be red. The notes list every cell that is not green. |
-| Stable | `0.3.0` | `0.3.0` | `latest` | Exact version, `0.3`, `latest` | Must pass |
-
-By default, pip and Cargo skip candidates and npm installs `latest`. The GitHub Release for a
-candidate is marked as a prerelease.
-
-## When to release
-
-Propose a release when one of these holds:
-
-- **Now, as a patch:** a fix on `main` for data loss, a wrong result, a security problem or a
-  crash that the published version also has.
-- **As a candidate:** a user-visible feature is complete on `main`, or two weeks of user-visible
-  changes have built up.
-- **As stable:** the latest candidate has been out for a week with no new release blocker, and
-  the gate passes on the SHA to be released.
-
-Changes only to tests, docs, specs or tooling do not need a release. Anything pending on `main`
-that should not ship blocks the release. There are no release branches before 1.0.
-
-## What a change passes before it ships
-
-```text
-design review (TLA+) -> implementation -> code review with the simulator -> release gate
+```bash
+git -c core.autocrlf=false fetch origin main
+git -c core.autocrlf=false worktree add -b nabedra/release-prep ../nabedra-release origin/main
+cd ../nabedra-release
+python3 -m venv ~/.local/share/nabedra-release/venv
+source ~/.local/share/nabedra-release/venv/bin/activate
+python3 -m pip install build==1.3.0 twine==6.2.0
+python3 scripts/release/prepare.py
 ```
 
-1. New features and revisions of existing ones start with a
-   [design review](../../design-review/SKILL.md) where its rules require one.
-2. [Code review](../../code-review/SKILL.md) checks the code against that design, with
-   [simulation](../../code-review/references/simulation.md) where the module has it.
-3. The release gate reads the evidence from both on the release SHA.
+With no argument, preparation checks fetched main, all eleven crates and PyPI.
+When main carries a prepared version ahead of the published versions, use it at
+that SHA. Otherwise take the next patch above main and both registries. A partial
+release at the current version resumes from its unique retained SHA. If that SHA
+cannot be identified, recover it before proceeding.
 
-This pipeline runs for a release only once the simulator is finished. From then on, a candidate
-may still ship with red simulation cells, which its notes list. A stable release needs them green.
+Pass an explicit version as the sole argument to `prepare.py`. Shared versions
+accept `MAJOR.MINOR.PATCH` and `MAJOR.MINOR.PATCH-rc.N`. An explicit version already
+on a registry requires the resume procedure and the original SHA.
 
-## Steps
+Commit and merge the version-only change through the usual repository path. The
+request authorizes the development publication once that change is on main. Use the
+full SHA on main containing the selected version. Recheck the version and changes if
+main advanced during preparation.
 
-### 1. Propose
+## Verify and publish
 
-List the user-visible changes since the last release:
+Check out the release SHA with a clean worktree. The Git common directory locates
+the original checkout's ignored `.env`. Set `NABEDRA_RELEASE_ENV` to an absolute path
+if that file is elsewhere. The publisher reads `CARGO_REGISTRY_TOKEN` and
+`PYPI_API_TOKEN` (or `PYPIP_TOKEN`) as literal assignments and supplies each credential
+only to its upload command.
 
-```sh
-git fetch origin main --tags
-LAST=$(git describe --tags --abbrev=0 --match 'v*' origin/main 2>/dev/null || echo nabedra-database-v0.1.1)
-git log --first-parent --format='%h %s' "$LAST..origin/main" -- server orm Dockerfile
+```bash
+git -c core.autocrlf=false switch --detach "$SHA"
+bash scripts/release/publish.sh "$SHA"
 ```
 
-Send the user the proposed version, the channel, the changes in it, every open incident in
-`docs/testing/bugs/`, and the quarantined tests. Wait for their yes.
+The publisher builds the wheel and sdist from committed sources, validates both
+archives, and installs the wheel in a clean virtual environment. The installed client
+creates a table, inserts a row and reads its exact values from the candidate's default OLAP server backed
+by a fresh local object store. Cargo verifies packages as it uploads them in dependency order. The
+publisher checks crates.io checksums and PyPI filenames and SHA-256 digests.
 
-### 2. Merge the version PR
+For a nonpublishing run on a main SHA, pass `--dry-run` before the SHA. Use
+`--check-packages` for premerge package verification of a clean branch SHA. Both run
+the installed smoke and Cargo's workspace dry run.
 
-On a `nabedra/release-<version>` branch:
+## Resume and report
 
-```sh
-python3 scripts/release/version.py set 0.3.0-rc.1   # every manifest, lock file and constant
-python3 scripts/release/version.py check
-```
+Run the same command with the same SHA after a partial release. Keep the Python
+archives and digest record under `${XDG_STATE_HOME:-$HOME/.local/state}/nabedra-release`
+or the directory set by `NABEDRA_RELEASE_STATE`. Use the same state directory when
+moving a retry to another machine. The publisher verifies the old archives before
+skipping matching files and uploads only the missing files. If it reports a mismatch
+or yank, stop and identify the conflicting artifact. If an upload landed and the
+retained archives were lost, recover the original archives before attempting to
+complete that version.
 
-Write `docs/releases/v<version>.md` with these sections: highlights, breaking changes, upgrade
-steps, fixes, and known problems. Title the PR `[release] prepare <version>`. It changes only
-versions and notes. [Review](../../code-review/SKILL.md) and merge it like any non-docs change.
-Its merge commit on `main` is the release SHA. If anything else must go in, the SHA changes, and
-steps 3 and 4 start again.
-
-### 3. Verify the release SHA
-
-Run T3 on that SHA with
-[the usual dispatch](../../code-review/references/gh-actions.md#dispatch-pinned-to-your-commit).
-Dispatch the base and opt-in jobs, and every registered check, not just the ones tagged T3.
-Ingest each run with `nabedra-evidence.yml`. Then read the gate from current `main`, where the
-evidence is:
-
-```sh
-git switch --detach origin/main
-python3 scripts/testing/release_gate.py --sha "$SHA" --notes gate.md
-```
-
-If it fails, report the cells by name. Stop unless this is a candidate. Never use
-`--allow-unattested` for a release, and never report a cell as green because it is deferred or
-quarantined.
-
-### 4. Rehearse
-
-```sh
-RID="release-0.3.0-rc.1-$(date +%H%M%S)"
-gh workflow run nabedra-release.yml --ref main -f sha="$SHA" -f version=0.3.0-rc.1 \
-  -f request_id="$RID" -f publish=false
-```
-
-A rehearsal builds, smoke-tests and packs every artifact, then stops before it publishes. Read
-the run as [GitHub Actions for checks](../../code-review/references/gh-actions.md#read-the-results)
-describes. Every job must succeed.
-
-### 5. Publish
-
-Dispatch again with `-f publish=true` and a new request ID. Send the user the run URL, the gate
-result and the artifact list, and wait for them to approve the `release` environment. The
-workflow then does this, in order:
-
-1. Creates a draft GitHub Release with the archives, checksums and attested evidence.
-2. Publishes to crates.io, PyPI and npm, then pushes the images under their exact version.
-3. Installs each artifact from its registry on a clean runner and runs a smoke test. For crates,
-   it runs `cargo install --locked`.
-4. Attaches `release-record.json`: the SHA, run URL, gate result, and the digest of each artifact.
-5. Moves the `latest` and `X.Y` image tags if the release is stable, and publishes the GitHub
-   Release, which creates the tag. The release is immutable from here.
-
-### 6. Report
-
-Give the user the release URL and the registry links, and say what was not verified. If any
-install command in the docs names a version, the version PR already updated it.
-
-## If publishing fails partway
-
-A multi-crate publish is not atomic, and neither is a release across four registries. Rerun the
-failed jobs of the same run with `gh run rerun "$RUN" --failed`. Each step first checks whether
-the registry already has the version. It skips an identical artifact and fails on a different
-one. The user approves again if GitHub asks.
-
-If the cause needs a code change, the version is spent. Delete the draft release, yank what was
-published, and release the next patch or candidate number.
-
-## Withdrawing a release
-
-Get the user's decision first. Then have the user run these, because they need owner credentials:
-
-| Where | Action |
-| --- | --- |
-| crates.io | `cargo yank --version <v> <crate>` for each crate |
-| PyPI | Yank the release in the project settings, with the reason |
-| npm | `npm deprecate nabedra@<v> "<reason>"`, and move `latest` back with `npm dist-tag add` |
-| GHCR | Point `latest` and `X.Y` at the last good digest. Keep the exact version tag. |
-| GitHub | Add a warning to the top of the release notes. Keep the tag. |
-
-Record the bug in `docs/testing/bugs/` and release the fix as a patch.
+Report the SHA, version, Cargo and PyPI links, and the installed-client result. On a
+partial failure, report the visible and outstanding packages with the retained archive
+path. Record hands-on preparation and troubleshooting separately from index and
+rate-limit waits.

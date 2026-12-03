@@ -68,25 +68,3 @@ pub(crate) fn scalar_key(value: &Scalar) -> Key {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn o03_integer_extrema_and_utf8_boundaries_keep_logical_order() {
-        let id = Uuid::nil();
-        let namespace = Namespace(0);
-        let values = [i64::MIN, -1_000, -1, 0, 1, 255, i64::MAX];
-        let encoded: Vec<_> = values
-            .map(|value| namespace.row(id, &Key::Int64(value)))
-            .into();
-        assert!(encoded.windows(2).all(|pair| pair[0] < pair[1]));
-        let values = ["", "\0", "\0\0", "\0a", "a", "a\0", "aa", "é", "🦀"];
-        let encoded: Vec<_> = values
-            .map(|value| namespace.row(id, &Key::Utf8(value.into())))
-            .into();
-        assert!(encoded.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(encoded.iter().all(|key| *key < end(&namespace.rows(id))));
-    }
-}

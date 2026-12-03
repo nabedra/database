@@ -552,8 +552,7 @@ async fn complete_valid_prefix_requires_clean_eof() {
     ));
     assert_eq!(storage.backend().0.state.lock().unwrap().gets, 1);
 }
-#[test]
-fn receipts_and_writer_are_non_clone_and_readonly() {
+const _: fn() = || {
     trait AmbiguousIfClone<A> {
         fn marker() {}
     }
@@ -566,7 +565,7 @@ fn receipts_and_writer_are_non_clone_and_readonly() {
     let _: fn(&LoadedHeartbeat) -> &HeartbeatBinding = LoadedHeartbeat::binding;
     let _: fn(&AcknowledgedHeartbeat) -> &HeartbeatBinding = AcknowledgedHeartbeat::binding;
     let _: fn(&AcknowledgedHeartbeat) -> &HeartbeatSample = AcknowledgedHeartbeat::sample;
-}
+};
 
 #[tokio::test]
 async fn old_write_wins_after_fresh_condition_capture_and_late_ack_has_no_receipt() {

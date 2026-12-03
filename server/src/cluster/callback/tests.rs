@@ -263,8 +263,7 @@ fn replies_enforce_status_outcome_correlation_objects_and_limits() {
     assert!(decode_reply(200, deep.as_bytes(), &ctx).is_err());
 }
 
-#[test]
-fn commands_and_evidence_have_no_deserialization_or_clone_constructors() {
+const _: fn() = || {
     trait AmbiguousIfDeserialize<A> {
         fn marker() {}
     }
@@ -284,7 +283,7 @@ fn commands_and_evidence_have_no_deserialization_or_clone_constructors() {
     let _ = <InventoryCommand as AmbiguousIfClone<_>>::marker;
     let _ = <ReplyContext as AmbiguousIfClone<_>>::marker;
     let _ = <InventoryEvidence as AmbiguousIfClone<_>>::marker;
-}
+};
 
 #[tokio::test]
 async fn start_context_associates_serialized_digest_and_target_across_claim_successor() {
@@ -530,8 +529,7 @@ fn stop_context_matches_exact_node_intent_and_delivery_across_successor() {
     assert_eq!(format!("{ctx:?}"), "ReplyContext { .. }");
 }
 
-#[test]
-fn delivery_records_have_no_serialization_constructor() {
+const _: fn() = || {
     trait AmbiguousIfSerialize<A> {
         fn marker() {}
     }
@@ -552,7 +550,7 @@ fn delivery_records_have_no_serialization_constructor() {
     let _ = <StopCommand as AmbiguousIfSerialize<_>>::marker;
     let _ = <StartCommand as AmbiguousIfSerialize<_>>::marker;
     let _ = <ReplyContext as AmbiguousIfSerialize<_>>::marker;
-}
+};
 
 #[tokio::test]
 async fn a02_fresh_authorization_requires_exact_retained_claim_and_owner() {

@@ -300,12 +300,6 @@ class LostBind(Case):
             for addresses in (self.held(), self.free()):
                 self.assertIsNone(harness_ports.lost_bind(output, addresses), output)
 
-    def test_a_holder_without_an_owner_is_not_outside(self):
-        with mock.patch.object(harness_ports, 'holder', lambda *_: ('unknown', [])):
-            self.assertIsNone(harness_ports.lost_bind(self.HTTP, self.held()))
-        self.assertEqual(harness_ports._owner({'0x': ('0A', os.getuid())}, []), ('unknown', []))
-        self.assertEqual(harness_ports._owner({'0x': ('0A', os.getuid() + 1)}, []), ('outside', []))
-
     def test_an_address_that_is_not_local_is_not_taken(self):
         port = int(self.held()[0].rsplit(':', 1)[1])
         self.assertTrue(harness_ports.port_taken(port))

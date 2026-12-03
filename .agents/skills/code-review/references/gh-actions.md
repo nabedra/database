@@ -29,8 +29,7 @@ and schedules trigger no runs.
 | [`nabedra-evidence.yml`](../../../../.github/workflows/nabedra-evidence.yml) | Ingest evidence on `main` after a build run completes. Supply the build run ID as `run_id`. |
 
 For a code change, use `python3 scripts/testing/matrix.py select --base <sha> --head <sha>`
-to select checks from the diff. Dispatch relevant checks with `base=false` for focused
-feedback. Run `scripts/testing/pr_lint.py` locally as described in the
+to select checks from the diff. Focused dispatches default to `base=false`. Set `base=true` when requesting broad verification. Run `scripts/testing/pr_lint.py` locally as described in the
 [review protocol](../SKILL.md#pull-request-body). For a docs-only change, review the diff,
 examples, and links locally and skip tests and Actions under the
 [docs-only merge rule](../../nabedra-change/SKILL.md).

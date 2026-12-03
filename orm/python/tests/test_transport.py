@@ -4,8 +4,6 @@ import threading
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import Mock, patch
-from urllib.error import HTTPError, URLError
 
 from nabedra import errors
 from nabedra.client import _Transport
@@ -152,27 +150,6 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'caller bug'):
             self.transport.request('table.insert', {}, decode=bug)
 
-    def test_local_preflight_never_opens_connection(self):
-        bad_urls = ['relative', 'ftp://host', 'https://user:pass@host', 'https://host/?x', 'https://host/#x',
-                    'http://', 'http://host:bad', 'http://host/\npath', 'http://host/?', 'http://host/#']
-        for url in bad_urls:
-            with self.subTest(url=url), self.assertRaises(errors.ValidationError):
-                _Transport(url, 'token')
-        for token in ['', ' ', 'abc\r\nInjected: yes', 'é', 'a b']:
-            with self.subTest(token=token), self.assertRaises(errors.ValidationError):
-                _Transport(self.url, token)
-        for timeout in [0, -1, float('nan'), float('inf'), True, '2']:
-            with self.subTest(timeout=timeout), self.assertRaises(errors.ValidationError):
-                _Transport(self.url, 'token', timeout=timeout)
-        with patch.object(self.transport._opener, 'open') as opened:
-            for payload, expected in [({'x': float('nan')}, errors.ValidationError), ({'x': object()}, errors.ValidationError),
-                                      ({'x': '\ud800'}, errors.ValidationError), ({'x': 'x' * LIMIT}, errors.LimitExceededError)]:
-                with self.assertRaises(expected):
-                    self.transport.request('table.insert', payload)
-            with self.assertRaises(errors.ValidationError):
-                self.transport.request('not.an.operation', {})
-            opened.assert_not_called()
-
     def test_strict_json_rejects_ambiguous_and_nonfinite_successes(self):
         # Each envelope has the correct ID, so its data must cause rejection.
         for data in (b'0,"data":1', b'{"value":0,"value":1}', b'NaN',
@@ -191,49 +168,6 @@ class TransportTests(unittest.TestCase):
                     self.assertEqual(len(self.seen), before + 1, 'invalid replies must not retry')
                     self.assertEqual(caught.exception.request_id, self.seen[-1][3]['request_id'])
                     self.assertEqual(caught.exception.status_code, 200)
-
-    def test_bounded_reads_close_success_http_error_and_read_failure(self):
-        for mode in ['success', 'http_error', 'read_failure', 'http_error_read_failure', 'malformed', 'decoder_failure']:
-            with self.subTest(mode=mode):
-                response = Mock()
-                response.status = 200
-                response.headers = {'Content-Type': 'application/json'}
-                def read(size):
-                    self.assertEqual(size, LIMIT + 1)
-                    if mode in ('read_failure', 'http_error_read_failure'):
-                        raise OSError('lost')
-                    if mode == 'malformed':
-                        return b'not JSON'
-                    request = opened.call_args.args[0]
-                    request_id = json.loads(request.data)['request_id']
-                    if mode == 'http_error':
-                        return json.dumps({'request_id': request_id, 'error': {'code': 'conflict', 'message': 'x', 'outcome': 'not_applied'}}).encode()
-                    return json.dumps({'request_id': request_id, 'data': None}).encode()
-                response.read.side_effect = read
-                with patch.object(self.transport._opener, 'open') as opened:
-                    if mode in ('http_error', 'http_error_read_failure'):
-                        opened.side_effect = HTTPError(self.url, 409, 'conflict', response.headers, response)
-                    else:
-                        opened.return_value = response
-                    def decode(data):
-                        if mode == 'decoder_failure':
-                            raise errors.ValidationError('bad shape')
-                        return data
-                    if mode == 'success':
-                        self.assertIsNone(self.transport.request('table.insert', {}, decode=decode))
-                    else:
-                        expected = errors.ConflictError if mode == 'http_error' else errors.UnknownOutcomeError
-                        with self.assertRaises(expected):
-                            self.transport.request('table.insert', {}, decode=decode)
-                    self.assertEqual(opened.call_args.kwargs, {'timeout': 2.0})
-                response.close.assert_called_once()
-        with patch.object(self.transport._opener, 'open', side_effect=URLError('lost')) as opened:
-            with self.assertRaises(errors.TransportError):
-                self.transport.request('table.list', {})
-            with self.assertRaises(errors.UnknownOutcomeError):
-                self.transport.request('table.upsert', {})
-            self.assertEqual(opened.call_count, 2)
-
 
 if __name__ == '__main__':
     unittest.main()

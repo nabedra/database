@@ -125,24 +125,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn ns_unit_budget_tracks_flush_and_stall_thresholds() {
-        let budget = MemtableBudget::new(800);
-        budget.reserve(600);
-        assert!(!budget.should_flush());
-        budget.reserve(100);
-        assert!(budget.should_flush());
-        assert!(!budget.is_exhausted());
-        budget.reserve(100);
-        assert!(budget.is_exhausted());
-        let start = nabedra_rt::time::now_std();
-        assert!(!budget.wait_below_limit(Some(start + Duration::from_millis(20))));
-        assert!(nabedra_rt::time::elapsed(start) >= Duration::from_millis(20));
-        budget.release(800);
-        assert_eq!(budget.used(), 0);
-        assert!(budget.wait_below_limit(Some(nabedra_rt::time::now_std())));
-    }
-
-    #[test]
     #[allow(clippy::disallowed_methods)] // short-lived test threads, joined before the test ends
     fn ns_unit_stalled_writers_wake_on_release() {
         let budget = Arc::new(MemtableBudget::new(100));

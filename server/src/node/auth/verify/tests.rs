@@ -291,8 +291,7 @@ fn input_and_fixed_domain_allocation_bounds() {
         ));
     }
 }
-#[test]
-fn opaque_proofs_have_no_serialization_or_clone() {
+const _: fn() = || {
     trait AmbiguousIfClone<M> {
         fn marker() {}
     }
@@ -314,4 +313,4 @@ fn opaque_proofs_have_no_serialization_or_clone() {
     let _ = <SignedRequest as AmbiguousIfSerialize<_>>::marker;
     let _ = <EnrollmentProof as AmbiguousIfDeserialize<_>>::marker;
     let _ = <SignedRequest as AmbiguousIfDeserialize<_>>::marker;
-}
+};

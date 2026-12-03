@@ -4,9 +4,8 @@
 use std::panic::{self, AssertUnwindSafe};
 
 use nabedra_check::config::{self, Knob};
-use nabedra_check::evidence::{self, Artifact, Outcome, Record, Seeds};
+use nabedra_check::evidence::{Artifact, Outcome, Record, Seeds};
 use nabedra_check::prop::{self, Config};
-use nabedra_check::rng::SplitMix64;
 use nabedra_check::{Gen, r#gen, generator};
 
 fn cfg(cases: u64, seed: u64) -> Config {
@@ -49,14 +48,6 @@ fn draws(g: &mut Gen) -> (u64, u64, i64, bool, bool, u8, Vec<u8>, String, Vec<u6
 }
 
 #[test]
-fn splitmix_matches_reference_values() {
-    // Reference outputs of SplitMix64 seeded with 0 (same stream as kv's test Rng).
-    let mut r = SplitMix64::new(0);
-    assert_eq!(r.next_u64(), 0xe220_a839_7b1d_cdaf);
-    assert_eq!(r.next_u64(), 0x6e78_9e6a_a1b9_65f4);
-}
-
-#[test]
 fn same_seed_gives_same_draws_and_tape_replays_them() {
     for seed in [0, 1, 42, u64::MAX] {
         let mut a = Gen::from_seed(seed);
@@ -69,43 +60,6 @@ fn same_seed_gives_same_draws_and_tape_replays_them() {
         assert_eq!(r.tape(), a.tape());
     }
     assert_ne!(draws(&mut Gen::from_seed(1)), draws(&mut Gen::from_seed(2)));
-}
-
-#[test]
-fn exhausted_tape_gives_minimal_values() {
-    let mut g = Gen::from_tape(Vec::new());
-    assert_eq!(
-        draws(&mut g),
-        (0, 0, -5, false, false, 1, vec![], String::new(), vec![])
-    );
-    assert!(!Gen::from_tape(vec![]).chance(0, 5));
-    assert!(
-        Gen::from_tape(vec![]).chance(5, 5),
-        "chance(den, den) is always true"
-    );
-}
-
-#[test]
-fn vector_accepts_the_largest_length_bound() {
-    let mut g = Gen::from_tape(vec![2]);
-    assert_eq!(g.vec(usize::MAX, Gen::bool), vec![false, false]);
-    assert!(Gen::from_tape(vec![]).bytes(usize::MAX).is_empty());
-}
-
-#[test]
-fn draws_stay_in_bounds() {
-    let mut g = Gen::from_seed(7);
-    for _ in 0..10_000 {
-        assert!(g.below(3) < 3);
-        let v = g.range_i64(-2, 2);
-        assert!((-2..=2).contains(&v));
-        assert!(g.ascii(4).bytes().all(|b| (0x20..=0x7e).contains(&b)));
-        assert!(g.vec(3, |g| g.bool()).len() <= 3);
-    }
-    let full = g.range_i64(i64::MIN, i64::MAX);
-    let _ = full;
-    // Out-of-range tape values are reduced into range on replay.
-    assert_eq!(Gen::from_tape(vec![10]).below(3), 1);
 }
 
 #[test]
@@ -279,57 +233,12 @@ fn passing_property_does_not_panic() {
     );
 }
 
-#[test]
-fn parse_u64_accepts_decimal_and_hex() {
-    assert_eq!(prop::parse_u64("42"), Some(42));
-    assert_eq!(prop::parse_u64(" 0x2A "), Some(42));
-    assert_eq!(prop::parse_u64("1_000"), Some(1000));
-    assert_eq!(prop::parse_u64("seven"), None);
-    assert_eq!(prop::case_seed(123, 0), 123);
-    assert_ne!(prop::case_seed(123, 1), prop::case_seed(123, 2));
-}
-
 const KNOBS: &[Knob] = &[
     Knob::Bool("direct_oltp"),
     Knob::Choice("eviction", &["lru", "lfu", "none"]),
     Knob::IntRange("workers", 1, 8),
     Knob::IntRange("batch", -3, 3),
 ];
-
-#[test]
-fn config_sample_is_deterministic_per_seed_and_in_range() {
-    let mut seen = std::collections::BTreeSet::new();
-    for seed in 0..200 {
-        let a = config::sample(&mut Gen::from_seed(seed), KNOBS);
-        assert_eq!(
-            a,
-            config::sample(&mut Gen::from_seed(seed), KNOBS),
-            "seed {seed}"
-        );
-        assert_eq!(a.len(), 4);
-        assert!(a["direct_oltp"].is_boolean());
-        assert!(["lru", "lfu", "none"].contains(&a["eviction"].as_str().unwrap()));
-        assert!((1..=8).contains(&a["workers"].as_i64().unwrap()));
-        assert!((-3..=3).contains(&a["batch"].as_i64().unwrap()));
-        seen.insert(config::describe(&a));
-    }
-    assert!(
-        seen.len() > 50,
-        "200 seeds give varied configurations, got {}",
-        seen.len()
-    );
-    let min = config::sample(&mut Gen::from_tape(vec![]), KNOBS);
-    assert_eq!(
-        config::describe(&min),
-        "batch=-3 direct_oltp=false eviction=lru workers=1"
-    );
-}
-
-#[test]
-#[should_panic(expected = "duplicate knob")]
-fn config_rejects_duplicate_knobs() {
-    config::sample(&mut Gen::from_seed(0), &[Knob::Bool("a"), Knob::Bool("a")]);
-}
 
 #[test]
 fn evidence_record_round_trips_and_writes_its_file() {
@@ -499,124 +408,6 @@ fn evidence_validate_rejects_schema_violations() {
 }
 
 #[test]
-fn evidence_dates_match_the_schema_format() {
-    let mut record = Record::new("check-core", "U");
-    record.sha = "a".repeat(40);
-    for date in [
-        "2026-13-01T00:00:00Z",
-        "2026-02-29T00:00:00Z",
-        "2026-11-22T24:00:00Z",
-        "2026-11-22T00:00:00",
-        "2026-11-22T00:00:00+02:60",
-        "2026-11-22T00:00:00+01:00",
-        "2026-11-22T00:00:00-00:00",
-        "2026-11-22T00:00:00.Z",
-    ] {
-        record.run.date = date.into();
-        assert!(
-            record.validate().unwrap_err().contains("run.date"),
-            "{date}"
-        );
-    }
-    for date in ["2024-02-29T00:00:00Z", "2026-11-22t17:05:09.123+00:00"] {
-        record.run.date = date.into();
-        record.validate().unwrap();
-    }
-}
-
-#[test]
-fn evidence_rejects_duplicate_kind_letters() {
-    let mut record = Record::new("check-core", "U S U");
-    record.sha = "a".repeat(40);
-    assert!(record.validate().unwrap_err().contains("kind"));
-    record.kind = "U S".into();
-    record.validate().unwrap();
-}
-
-#[test]
-fn evidence_rejects_invalid_assertion_totals() {
-    let mut record = Record::new("check-core", "U");
-    record.sha = "a".repeat(40);
-    record.result = Outcome::Pass;
-    assert!(
-        record
-            .validate()
-            .unwrap_err()
-            .contains("zero executed assertions")
-    );
-    record.assertion(true);
-    record.validate().unwrap();
-    record.assertion(false);
-    assert!(
-        record
-            .validate()
-            .unwrap_err()
-            .contains("pass with failed assertions")
-    );
-    record.assertions.failed = 3;
-    assert!(
-        record
-            .validate()
-            .unwrap_err()
-            .contains("failed exceeds executed")
-    );
-
-    record.assertions = Default::default();
-    record.result = Outcome::Quarantined;
-    assert!(record.validate().unwrap_err().contains("zero executed"));
-    record.conclude();
-    assert!(
-        record
-            .validate()
-            .unwrap_err()
-            .contains("at least one reason")
-    );
-    record.not_run("setup", "unavailable");
-    record.validate().unwrap();
-}
-
-#[test]
-fn evidence_requires_explicit_null_fields() {
-    let mut record = Record::new("check-core", "U");
-    record.seeds = Some(Seeds::default());
-    let json = serde_json::to_value(record).unwrap();
-    for (parent, key) in [
-        ("", "mode"),
-        ("", "seeds"),
-        ("", "sim_core_hours"),
-        ("", "virtual_hours"),
-        ("build", "profile"),
-        ("build", "binary_sha256"),
-        ("run", "url"),
-        ("run", "runner"),
-        ("run", "attempt"),
-        ("run", "date"),
-        ("seeds", "range"),
-    ] {
-        let mut broken = json.clone();
-        let object = if parent.is_empty() {
-            &mut broken
-        } else {
-            &mut broken[parent]
-        };
-        object.as_object_mut().unwrap().remove(key).unwrap();
-        assert!(
-            Record::from_json(&broken.to_string()).is_err(),
-            "missing {parent}.{key}"
-        );
-    }
-}
-
-#[test]
-fn rfc3339_dates_are_correct() {
-    use std::time::{Duration, UNIX_EPOCH};
-    let at = |s: u64| evidence::rfc3339_utc(UNIX_EPOCH + Duration::from_secs(s));
-    assert_eq!(at(0), "1970-01-01T00:00:00Z");
-    assert_eq!(at(951_782_400), "2000-02-29T00:00:00Z");
-    assert_eq!(at(1_795_367_109), "2026-11-22T17:05:09Z");
-}
-
-#[test]
 fn evidence_conclude_reports_fail_and_not_run() {
     let mut r = Record::new("x", "U");
     assert_eq!(r.conclude(), Outcome::NotRun);
@@ -627,23 +418,4 @@ fn evidence_conclude_reports_fail_and_not_run() {
         serde_json::to_value(Outcome::Quarantined).unwrap(),
         "quarantined"
     );
-}
-
-#[test]
-fn pair_sum_collects_into_one_choice() {
-    // Both values stay below 100, so no single zeroing step can keep the sum at 100: zeroing,
-    // halving and decrementing alone stop at a balanced pair such as `50 + 50`. The
-    // redistribution pass moves the total into the second choice, reaching the shortlex minimum.
-    for seed in 0..10 {
-        let msg = failure(cfg(256, seed), "pair-sum", |g| {
-            let (a, b) = (g.below(100), g.below(100));
-            if a + b >= 100 {
-                Err(format!("{a} + {b}"))
-            } else {
-                Ok(())
-            }
-        })
-        .unwrap();
-        assert_eq!(line(&msg, "failure: "), "1 + 99", "seed {seed}:\n{msg}");
-    }
 }

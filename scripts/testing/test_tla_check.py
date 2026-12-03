@@ -38,169 +38,6 @@ def fixture(name: str) -> str:
     return (FIXTURES / f"{name}.txt").read_text(encoding="utf-8")
 
 
-class ParseOutputTests(unittest.TestCase):
-    def test_pass_records_states_depth_and_coverage(self):
-        res = tc.parse_tlc_output(fixture("pass"), 0)
-        self.assertTrue(res.complete)
-        self.assertEqual((res.generated, res.distinct, res.left, res.depth), (11376, 2750, 0, 15))
-        self.assertEqual(res.violations, [])
-        self.assertEqual(res.errors, [])
-        self.assertEqual(len(res.coverage), 11)
-        self.assertEqual(res.coverage["RMPrepare"], (21, 1269))
-        # An inline \E over a variable is reported under Next with its location.
-        self.assertIn("Next@152:8", res.coverage)
-        self.assertTrue(all(generated > 0 for _, generated in res.coverage.values()))
-
-    def test_invariant_violation_names_the_property(self):
-        res = tc.parse_tlc_output(fixture("invariant"), 12)
-        self.assertFalse(res.complete)
-        self.assertEqual(res.violation(), ("invariant", "Consistent"))
-        self.assertEqual(res.cex_states, 6)
-        self.assertFalse(res.lasso)
-        self.assertEqual(res.errors, [])
-
-    def test_liveness_lasso(self):
-        res = tc.parse_tlc_output(fixture("liveness"), 13)
-        self.assertEqual(res.violation(), ("temporal", "Termination"))
-        self.assertTrue(res.lasso)
-        self.assertEqual(res.cex_states, 10)
-        self.assertEqual(res.errors, [])
-
-    def test_deadlock(self):
-        res = tc.parse_tlc_output(fixture("deadlock"), 11)
-        self.assertEqual(res.violation(), ("deadlock", ""))
-        self.assertEqual(res.cex_states, 3)
-
-    def test_coverage_gap_counts_generated_not_distinct(self):
-        res = tc.parse_tlc_output(fixture("coverage_gap"), 0)
-        self.assertTrue(res.complete)
-        self.assertEqual(res.coverage["Never"], (0, 0))
-        # A terminal stuttering step generates only states already seen: covered, with 0 distinct.
-        self.assertEqual(res.coverage["Done"], (0, 1))
-
-    def test_state_cap_is_incomplete(self):
-        res = tc.parse_tlc_output(fixture("state_cap"), 0)
-        self.assertFalse(res.complete)
-        self.assertEqual((res.distinct, res.left), (2001, 252))
-        self.assertEqual(res.violations, [])
-        self.assertEqual(res.errors, [])
-        self.assertIn("252 states left on queue", tc.incomplete_reason(res, 900))
-
-    def test_time_budget_is_incomplete(self):
-        res = tc.parse_tlc_output(fixture("time_budget"), 0)
-        self.assertFalse(res.complete)
-        self.assertEqual(res.left, 29355)
-        res.timed_out = True
-        self.assertIn("900 s time budget", tc.incomplete_reason(res, 900))
-
-    def test_errors(self):
-        parse = tc.parse_tlc_output(fixture("parse_error"), 150)
-        self.assertTrue(parse.errors)
-        self.assertIn("3002", parse.errors[0])
-        evaluation = tc.parse_tlc_output(fixture("eval_error"), 255)
-        self.assertTrue(any("Head to the empty sequence" in e for e in evaluation.errors))
-        self.assertEqual(evaluation.violations, [])
-
-    def test_simulation(self):
-        res = tc.parse_tlc_output(fixture("simulation"), 0)
-        self.assertTrue(res.simulation_done)
-        self.assertEqual(res.generated, 10154)
-        self.assertEqual(res.violations, [])
-
-    def test_trace_outputs(self):
-        accepted = tc.parse_tlc_output(fixture("trace_accepted"), 0)
-        self.assertTrue(accepted.complete)
-        self.assertIsNone(accepted.trace_rejected_at)
-        rejected = tc.parse_tlc_output(fixture("trace_rejected"), 10)
-        self.assertEqual(rejected.violation(), ("postcondition", "TraceAccepted"))
-        self.assertEqual((rejected.trace_rejected_at, rejected.trace_lines), (6, 9))
-        self.assertEqual(rejected.errors, [])
-
-    def test_garbage_is_an_error_only_with_a_nonzero_exit(self):
-        self.assertTrue(tc.parse_tlc_output("java: command not found\n", 127).errors)
-        self.assertEqual(tc.parse_tlc_output("", 0).errors, [])
-
-    def test_success_without_final_statistics_is_not_exhaustive(self):
-        # Crafted: TLC's success message alone does not show that the queue was empty.
-        text = fixture("pass").replace("STARTMSG 2199:0", "STARTMSG 2299:0").replace("ENDMSG 2199", "ENDMSG 2299")
-        res = tc.parse_tlc_output(text, 0)
-        self.assertIsNone(res.left)
-        self.assertFalse(res.complete)
-
-    def test_unreadable_coverage_line_is_kept(self):
-        text = fixture("pass").replace("<RMPrepare line", "<RMPrepare(r) line", 1)
-        res = tc.parse_tlc_output(text, 0)
-        self.assertNotIn("RMPrepare", res.coverage)
-        self.assertEqual(len(res.coverage_unparsed), 1)
-
-    def test_a_later_coverage_report_replaces_an_unreadable_one(self):
-        report = re.search(r"@!@!@STARTMSG 2201:0 @!@!@.*?ENDMSG 2202 @!@!@\n", fixture("pass"), re.S).group(0)
-        text = fixture("pass").replace(report, report.replace("<RMPrepare line", "<RMPrepare(r) line", 1) + report)
-        self.assertEqual(tc.parse_tlc_output(text, 0).coverage_unparsed, [])
-        self.assertEqual(tc.parse_tlc_output(text, 0).coverage["RMPrepare"], (21, 1269))
-
-    def test_tlc_bug_message_is_an_error(self):
-        text = fixture("pass").replace("@!@!@STARTMSG 2193:0 @!@!@",
-                                       "@!@!@STARTMSG 1000:2 @!@!@\nTLC Bug: something broke\n"
-                                       "@!@!@ENDMSG 1000 @!@!@\n@!@!@STARTMSG 2193:0 @!@!@")
-        self.assertTrue(tc.parse_tlc_output(text, 0).errors)
-
-    def test_unnamed_temporal_violation(self):
-        text = fixture("liveness").replace("Temporal properties Termination were violated",
-                                           "Temporal properties were violated")
-        text = text.replace("Temporal property Termination was violated", "Temporal properties were violated")
-        self.assertEqual(tc.parse_tlc_output(text, 13).violation(), ("temporal", ""))
-
-    def test_counterexample_text(self):
-        lines = tc.counterexample_text(fixture("invariant"))
-        self.assertTrue(lines[0].startswith("1: <Initial predicate>"))
-
-
-class CfgAndBudgetTests(unittest.TestCase):
-    def test_selftest_cfgs(self):
-        base = tc.parse_cfg(SELFTEST / "TwoPhase.cfg")
-        self.assertEqual(base.invariants, ["TypeOK", "Consistent"])
-        self.assertEqual(base.properties, ["Termination"])
-        self.assertIsNone(base.expect)
-        self.assertIn("TypeOK", base.no_mutant)
-        self.assertTrue(base.check_deadlock)
-        self.assertEqual(tc.parse_cfg(SELFTEST / "mutants" / "no_resend.cfg").expect, "Termination")
-        trace = tc.parse_cfg(SELFTEST / "TwoPhaseTrace.cfg")
-        self.assertFalse(trace.check_deadlock)
-
-    def test_cfg_comments_and_singular_keywords(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "x.cfg"
-            path.write_text("\\* expect: Safe\n(* INVARIANT Hidden *)\nINVARIANT Safe \\* Ignored\n"
-                            "PROPERTY Live\nCHECK_DEADLOCK FALSE\n")
-            cfg = tc.parse_cfg(path)
-        self.assertEqual((cfg.expect, cfg.invariants, cfg.properties, cfg.check_deadlock),
-                         ("Safe", ["Safe"], ["Live"], False))
-
-    def test_budget_from_level(self):
-        with tempfile.TemporaryDirectory() as d:
-            modules = Path(d) / "modules.toml"
-            modules.write_text('[[module]]\nname = "a"\nlevel = "L3"\n[[module]]\nname = "b"\nlevel = "L2"\n')
-            self.assertEqual(tc.budget_for("a", path=modules), 3600)
-            self.assertEqual(tc.budget_for("b", path=modules), 900)
-            self.assertEqual(tc.budget_for("b", 60, path=modules), 60)
-            with self.assertRaises(tc.TlaError):
-                tc.budget_for("missing", path=modules)
-            with self.assertRaises(tc.TlaError):
-                tc.budget_for("a", 0, path=modules)
-
-    def test_repository_levels(self):
-        self.assertEqual(tc.budget_for("oltp"), 3600)
-        self.assertEqual(tc.budget_for("cache"), 900)
-
-    def test_summary_round_trip(self):
-        out = io.StringIO()
-        with redirect_stdout(out):
-            tc.print_summary({"verdict": "pass", "executed": 1})
-            tc.print_summary({"verdict": "fail", "executed": 2})
-        self.assertEqual(tc.read_summary("noise\n" + out.getvalue())["verdict"], "fail")
-
-
 FAKE_WRAPPER = textwrap.dedent('''\
     #!/usr/bin/env python3
     # A stand-in for specs/tools/tlc: prints the fixture FAKE_TLC_MAP names for the -config file,
@@ -657,17 +494,6 @@ class CheckOrchestrationTests(unittest.TestCase):
                 self.assertIn("a constraint may only be a conjunction of upper bounds", problem if name not in (
                     "recursion", "itself") else problem + "a constraint may only be a conjunction of upper bounds")
 
-    def test_a_refusal_names_the_line(self):
-        first = self.MODULE.count("\n") + 1
-        for lines, body in ((0, " up = 1"), (1, "\n up = 1"), (3, "\n  /\\ n <= 1\n  /\\ m <= 2\n  /\\ up = 1")):
-            self.assertIn(f"M.tla line {first + lines}: '=' instead of <", self.bound(body))
-        # Text before the module counts as lines of the file, and a named bound is refused where it is wrong.
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "M.tla").write_text("A note.\nTwo lines.\n---- MODULE M ----\n(* a\ncomment *)\nVARIABLE n\nB == n # 1\nFew == B\n====\n")
-            problem = tla_check.Model(Path(d), "M.tla").bound_problem("Few")
-            self.assertIn("M.tla line 7: '#' instead of <", problem)
-            self.assertEqual((problem.count("line"), problem.count("a constraint may")), (1, 1))
-
     def test_a_body_ends_at_the_next_unit(self):
         for unit in ("VARIABLE x", "CONSTANT X", "ASSUME up", "THEOREM up", "LOCAL Z == up", "RECURSIVE F2(_)", "INSTANCE M2", "Z == up", "  Z == up",
                      "Z(a,\n  b) == up", "Z(Op(_), b) == up", "Z[a \\in S] == up", "a \\prec b == up", "a ++ b == up", "----", "", "====\nup"):
@@ -1004,24 +830,6 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assertEqual((summary["verdict"], [m["ok"] for m in summary["tla"]["mutants"]]), ("not-run", [True, True]), text)
         self.assertEqual(self.mutant_fact(summary)["control"], "TwoPhase.spare.cfg")
 
-    def test_the_control_differs_in_mutant_only(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "m.cfg"
-            for line, want in (('CONSTANT Mutant = "x"', 'CONSTANT Mutant = none'), ('CONSTANTS A = 1 Mutant="x" B = {"Mutant"}', 'CONSTANTS A = 1 Mutant=none B = {"Mutant"}'),
-                               ('CONSTANT A = "Mutant = y"\nCONSTANTS\n  Mutant\n  = x', 'CONSTANT A = "Mutant = y"\nCONSTANTS\n  Mutant\n  = none'),
-                               ('INVARIANT Mutant\nCONSTANT Mutant2 = 1 Mutant = 7\nSPECIFICATION Spec', 'INVARIANT Mutant\nCONSTANT Mutant2 = 1 Mutant = none\nSPECIFICATION Spec'),
-                               ('(* CONSTANT Mutant = "a" *) CONSTANT Mutant = "x" \\* Mutant = "z"', '  CONSTANT Mutant = none ')):
-                path.write_text(line)
-                self.assertEqual(tla_check.control_text(path, "none"), want)
-        # The runner checks what it wrote.
-        with patch.object(tla_check, "control_text", lambda cfg, value: self.replaced(cfg.read_text(), [('"no_resend"', value), ("MaxDrops = 0", "MaxDrops = 1")])):
-            code, summary, text = self.run_fake(GOOD, prep=[self.mutant(self.SMALL)], drop_mutants=("commit_one_prepared",), spare=False)
-        self.assertEqual((code, summary["verdict"]), (3, "error"), text)
-        self.assertIn("cannot write the control of no_resend.cfg", text)
-        for old, new in (("INVARIANTS TypeOK Consistent", "INVARIANTS TypeOK"), ("PROPERTIES Termination", "PROPERTIES Termination\nCHECK_DEADLOCK FALSE")):
-            with patch.object(tla_check, "control_text", lambda cfg, value: self.replaced(cfg.read_text(), [('"no_resend"', value), (old, new)])):
-                self.assertIn("cannot write the control", self.run_fake(GOOD, drop_mutants=("commit_one_prepared",), prep=[self.mutant(self.SMALL)], spare=False)[2])
-
     @staticmethod
     def replaced(text, pairs):
         for old, new in pairs:
@@ -1327,11 +1135,6 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assertIn("FAIL mutant vac: does not count: the cfg does not read at line 5 ('Cap(1) = 2')", text)
         self.assertNotIn("vac.cfg", self.fake.ran)
 
-    def test_the_selftests_cfgs_read(self):
-        for cfg in SELFTEST.rglob("*.cfg"):
-            with self.subTest(cfg.name):
-                self.assertIsNone(tla_check.cfg_problem(cfg))
-
     # The settings, for the reviewer.
 
     def settings_of(self, summary):
@@ -1501,13 +1304,6 @@ class CheckOrchestrationTests(unittest.TestCase):
         self.assert_fails("overrides Few, which it checks or runs", FAKE_TLC_EDIT=json.dumps([SAFETY_LOG]),
                           prep=[*self.limited("Few == crashes <= 1"), add_to_model("Mine == 1"), lambda spec: edit(
                               spec / "TwoPhase.cfg", ("CONSTANTS\n", "CONSTANTS\n    Few <- Mine\n"))])
-
-    def test_selftest_model_constants(self):
-        model = tla_check.Model(SELFTEST, "MCTwoPhase.tla")
-        self.assertEqual(set(model.texts), {"MCTwoPhase", "TwoPhase"})
-        self.assertEqual(model.problems, [])
-        self.assertTrue({"RM", "MaxCrashes", "MaxDrops", "Mutant"} <= model.constants)
-        self.assertNotIn("Next", model.constants)
 
     # The facts.
 

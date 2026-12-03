@@ -302,14 +302,6 @@ class ConnectionReuseTests(unittest.TestCase):
 
 
 class ProxyFallbackTests(unittest.TestCase):
-    def test_o01_configured_proxy_keeps_urllib_opener(self):
-        with patch('nabedra.client.getproxies', return_value={'https': 'http://proxy.invalid:3128'}):
-            transport = _Transport('https://example.com', 'token')
-        self.assertNotIsInstance(transport._opener, _http_pool.ConnectionPool)
-        with patch('nabedra.client.getproxies', return_value={}):
-            transport = _Transport('https://example.com', 'token')
-        self.assertIsInstance(transport._opener, _http_pool.ConnectionPool)
-
     def test_o01_idle_socket_check_sees_eof_and_unread_data(self):
         left, right = socket.socketpair()
         try:

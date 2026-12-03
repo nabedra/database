@@ -10,8 +10,7 @@
 - Python: each `test_*` function or method in a `test_*.py` file, as `<path>::<Class>::<name>`;
 - Node: each `test(...)` or `it(...)` name in a `*.test.{mjs,js,ts,cjs}` file, as `<path>::<name>`.
 
-`new` lists tests that are new or whose source changed between two commits, which T1 repeats
-(50 runs for unit tests) before they count.
+`new` lists tests that are new or whose source changed between two commits for use in focused verification.
 """
 
 from __future__ import annotations

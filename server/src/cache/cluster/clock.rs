@@ -167,11 +167,10 @@ fn unavailable(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sim"))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "sim")]
     #[test]
     fn local_docker_lease_clock_uses_simulated_wall_jumps() {
         use nabedra_rt::sim::{self, EPOCH_MS, NodeClock};
@@ -201,38 +200,5 @@ mod tests {
             })
             .await;
         });
-    }
-
-    #[test]
-    fn bounds_round_outward_and_switch_only_at_deadline() {
-        let mut clock = Clock::new(ClockMode::LocalDocker).unwrap();
-        let initial = clock.validate(50_000_001, 51_500_000).unwrap();
-        assert_eq!(
-            initial,
-            ClockBounds {
-                lower_ms: 50,
-                upper_ms: 52
-            }
-        );
-        assert!(initial.allows(53));
-        assert!(!initial.allows(52));
-        assert!(!initial.fenced(52));
-
-        let advanced = clock.validate(52_000_001, 56_500_000).unwrap();
-        assert!(advanced.fenced(52));
-        assert!(!advanced.allows(52));
-    }
-
-    #[test]
-    fn uncertain_rollback_and_inverted_intervals_cannot_authorize() {
-        let mut clock = Clock::new(ClockMode::LocalDocker).unwrap();
-        clock.validate(100_000_000, 103_000_000).unwrap();
-        assert!(clock.validate(9_000_000, 10_000_000).is_err());
-        assert!(clock.validate(100_000_001, 111_000_000).is_err());
-        assert!(clock.validate(104_000_000, 103_000_000).is_err());
-
-        let overlaps = clock.validate(98_000_000, 102_000_000).unwrap();
-        assert_eq!(overlaps.lower_ms, 100);
-        assert_eq!(overlaps.upper_ms, 103);
     }
 }

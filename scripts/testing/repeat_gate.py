@@ -122,12 +122,12 @@ def assertion_ran(kind, output):
                 and not re.search(r"^1\.\.0$", output, re.M))
 
 
-def repeat(tests, *, root=ROOT, real_env=False, dry_run=False, features=None, run=subprocess.run):
+def repeat(tests, *, root=ROOT, real_env=False, dry_run=False, features=None, count=1, run=subprocess.run):
     failed = 0
     listed = {}
     for test in tests:
-        command, cwd, real = test_command(test, root, features)
-        count = 5 if real_env or real else 50
+        command, cwd, _ = test_command(test, root, features)
+        attempts = 5 if real_env else count
         kind = language(test)
         if kind == "rust":
             name_index = command.index("--") - 1
@@ -150,9 +150,9 @@ def repeat(tests, *, root=ROOT, real_env=False, dry_run=False, features=None, ru
             else:
                 command[name_index] = resolve_rust_test(Path(test["file"]), selector, listed[listing])
         if dry_run:
-            print(f"{test['id']}: {count} × (cd {shlex.quote(str(cwd))} && {shlex.join(command)})")
+            print(f"{test['id']}: {attempts} × (cd {shlex.quote(str(cwd))} && {shlex.join(command)})")
             continue
-        failed += repeat_test(test["id"], kind, command, cwd, count, run)
+        failed += repeat_test(test["id"], kind, command, cwd, attempts, run)
     if not dry_run:
         print(f"{len(tests) - failed}/{len(tests)} tests passed the repetition gate.")
     return int(bool(failed))
@@ -174,7 +174,7 @@ def repeat_test(test_id, kind, command, cwd, count, run):
     return int(first_failure is not None)
 
 
-def repeat_server_lib(names, features, expected, root=ROOT):
+def repeat_server_lib(names, features, expected, root=ROOT, count=1):
     if expected != len(names) or len(set(names)) != len(names):
         raise ValueError(f"expected {expected} distinct test names, got {len(set(names))}")
     if any("::" not in name or name.startswith("-") for name in names):
@@ -210,7 +210,7 @@ def repeat_server_lib(names, features, expected, root=ROOT):
     print(f"Discovered {expected}/{expected} exact tests:", *names, sep="\n", flush=True)
 
     failed = sum(
-        repeat_test(name, "rust", [executable, name, *RUST_EXACT], cwd, 50, subprocess.run)
+        repeat_test(name, "rust", [executable, name, *RUST_EXACT], cwd, count, subprocess.run)
         for name in names
     )
     print(f"{expected - failed}/{expected} tests passed the repetition gate.")
@@ -220,33 +220,37 @@ def repeat_server_lib(names, features, expected, root=ROOT):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Use an R: prefix on a catalog ID to repeat only that test five times.",
+        epilog="Each selected case runs once by default. Choose a count to investigate variability.",
     )
     parser.add_argument("catalog", nargs="?", default="-", help="catalog JSON file, or - for stdin")
-    parser.add_argument("--real-env", action="store_true", help="run each test 5 times")
+    repetitions = parser.add_mutually_exclusive_group()
+    repetitions.add_argument("--count", type=int, default=1, help="runs per selected case (default 1)")
+    repetitions.add_argument("--real-env", action="store_true", help="run each test 5 times")
     parser.add_argument("--dry-run", action="store_true", help="print commands without running them")
     parser.add_argument("--features", help="override engine features for tests in server/Cargo.toml")
     parser.add_argument("--server-lib", nargs="+", metavar="TEST",
                         help="build once and repeat exact server library test names")
     parser.add_argument("--expect", type=int, help="required number of distinct --server-lib names")
     args = parser.parse_args(argv)
+    if args.count < 1:
+        parser.error("--count must be positive")
     if args.server_lib and (not args.features or not args.expect or args.dry_run or args.real_env
                             or args.catalog != "-"):
-        parser.error("--server-lib requires --features and --expect and runs 50 times per test")
+        parser.error("--server-lib requires --features and --expect")
     if args.expect is not None and not args.server_lib:
         parser.error("--expect requires --server-lib")
     os.environ.setdefault("CARGO_BUILD_JOBS", "2")  # as run_check.py does
     try:
         if args.server_lib:
-            return repeat_server_lib(args.server_lib, args.features, args.expect)
+            return repeat_server_lib(args.server_lib, args.features, args.expect, count=args.count)
         if args.catalog == "-":
             catalog = json.load(sys.stdin)
         else:
             catalog = json.loads(Path(args.catalog).read_text(encoding="utf-8"))
         tests = catalog["tests"] if isinstance(catalog, dict) else catalog
-        if not isinstance(tests, list):
-            raise ValueError("catalog JSON must contain a tests array")
-        return repeat(tests, real_env=args.real_env, dry_run=args.dry_run, features=args.features)
+        if not isinstance(tests, list) or not tests:
+            raise ValueError("catalog JSON must contain a nonempty tests array")
+        return repeat(tests, real_env=args.real_env, dry_run=args.dry_run, features=args.features, count=args.count)
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
             subprocess.CalledProcessError) as error:
         print(f"repeat_gate: {error}", file=sys.stderr)

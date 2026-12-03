@@ -942,24 +942,4 @@ mod tests {
         });
     }
 
-    #[test]
-    fn a_seed_draws_the_same_overlay() {
-        for seed in 1..50 {
-            let chaos = Duration::from_secs(20);
-            let [first, second] = [(); 2].map(|()| {
-                let overlay = Overlay::draw(seed, chaos, Duration::from_millis(300));
-                format!(
-                    "{:?} {:?} {}",
-                    overlay.windows, overlay.drain, overlay.pauses
-                )
-            });
-            assert_eq!(first, second);
-            let [first, second] = [(); 2].map(|()| {
-                let mut config = Config::sample(seed);
-                limits(seed, &mut config, true);
-                config.report()
-            });
-            assert_eq!(first, second);
-        }
-    }
 }

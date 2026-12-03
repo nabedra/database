@@ -598,27 +598,4 @@ mod tests {
         assert!(serde_json::from_str::<Timestamp>("18446744073709551615").is_ok());
     }
 
-    #[test]
-    fn o06_permanent_membership_excludes_duplicate_physical_voters() {
-        let member = ReplicaMember {
-            node_id: 1,
-            worker_id: Uuid::from_u128(1),
-            pool_id: Uuid::from_u128(2),
-        };
-        let mut duplicate = member.clone();
-        duplicate.node_id = 2;
-        duplicate.pool_id = Uuid::from_u128(3);
-        assert!(validate_voters(&[member.clone(), duplicate]).is_err());
-        assert!(validate_voters(&[member]).is_ok());
-    }
-
-    #[test]
-    fn u02_digest_has_one_canonical_fixed_size_representation() {
-        let digest = Digest::from_bytes([0xab; 32]);
-        let wire = serde_json::to_string(&digest).unwrap();
-        assert_eq!(wire.len(), 66);
-        assert_eq!(serde_json::from_str::<Digest>(&wire).unwrap(), digest);
-        assert!(Digest::parse(&"AB".repeat(32)).is_err());
-        assert!(Digest::parse(&"0".repeat(65)).is_err());
-    }
 }

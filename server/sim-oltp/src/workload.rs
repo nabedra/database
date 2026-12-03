@@ -854,7 +854,20 @@ async fn settle(cluster: &Cluster) -> Result<Vec<(u64, Value)>, String> {
 mod tests {
     use super::*;
 
-    use nabedra_sim::sweep::{SweepConfig, sweep};
+    use nabedra_sim::sweep::{SweepConfig, sweep, workload_gen};
+
+    /// The sampled Data apply reply arena used to prevent these workers from binding HTTP.
+    #[test]
+    fn smoke_seed_22_bootstraps_workers_with_sampled_reply_arena() {
+        let seed = 22;
+        let result = run_seed(seed, &mut workload_gen(seed), Defect::None, &Setup::smoke());
+        assert_eq!(
+            result.assertions.get("cluster readiness"),
+            Some(&true),
+            "{:?}",
+            result.run.violations
+        );
+    }
 
     /// Seed 66: with fewer session slots than peers the second gateway never activates the
     /// direct path, and its retry of a committed insert is answered `outcome_unknown` for ever.
@@ -877,7 +890,9 @@ mod tests {
         }
         let setup = Setup::smoke();
         let report = sweep(&config, |seed, generator| {
-            run(seed, generator, Defect::None, None, &setup).run
+            let run = run_seed(seed, generator, Defect::None, &setup).run;
+            assert_eq!(run.config["transport.session_slots"], json!(4));
+            run
         });
         report.assert_passed();
     }

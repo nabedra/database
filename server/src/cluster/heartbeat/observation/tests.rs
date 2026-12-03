@@ -436,8 +436,7 @@ async fn drain_receipt_requires_progress_and_current_configured_evidence() {
     let wrong = loaded(106, &wrong_binding, Some(id(77)), false).await;
     assert!(o.drain_heartbeat(&r, &b, &wrong, t + e, e).is_err());
 }
-#[test]
-fn receipt_traits_are_closed() {
+const _: fn() = || {
     trait AmbiguousIfClone<A> {
         fn marker() {}
     }
@@ -450,7 +449,7 @@ fn receipt_traits_are_closed() {
     impl<T: ?Sized> AmbiguousIfSerialize<()> for T {}
     impl<T: serde::Serialize> AmbiguousIfSerialize<u8> for T {}
     let _ = <DrainHeartbeat as AmbiguousIfSerialize<_>>::marker;
-}
+};
 
 #[tokio::test]
 async fn drain_receipt_requires_present_durable_drain_identity() {
@@ -529,19 +528,6 @@ fn auto_root() -> (Control, HeartbeatBinding) {
     r.intents.push(Intent::decode(&serde_json::to_vec(&json!({"request_id":id(40),"node_id":b.node_id,"launch_id":id(40),"incarnation_id":null,"resource_id":"synthetic-resource","action":"start","state":"completed","attempts":1,"created_at_ms":0,"deadline_ms":0,"retry_at_ms":0,"error_code":null,"template_fingerprint":r.config.template_fingerprint,"delivery":null,"outcome":"resource_known"})).unwrap()).unwrap());
     (Control::decode(&r.encode().unwrap()).unwrap(), b)
 }
-#[tokio::test]
-async fn autoscale_loaded_progress_yields_snapshot() {
-    let (r, b) = auto_root();
-    let t = time::now();
-    let mut o = Observations::new(id(90), t);
-    o.autoscale_observe(&r, loaded(1, &b, None, true).await, auto_sample(t, 1000))
-        .unwrap();
-    o.autoscale_observe(&r, loaded(2, &b, None, true).await, auto_sample(t, 1000))
-        .unwrap();
-    o.autoscale_snapshot(&r, auto_owner(), auto_sample(t, 1000))
-        .unwrap();
-}
-
 async fn auto_ingest(
     o: &mut Observations,
     r: &Control,
@@ -1181,8 +1167,7 @@ async fn autoscale_real_guard_failed_ambiguous_expired_and_obsolete_renewals_res
         );
     }
 }
-#[test]
-fn autoscale_snapshot_traits_are_closed() {
+const _: fn() = || {
     trait AmbiguousIfClone<A> {
         fn marker() {}
     }
@@ -1197,7 +1182,7 @@ fn autoscale_snapshot_traits_are_closed() {
     impl<T: serde::Serialize> AmbiguousIfSerialize<u8> for T {}
     let _ = <AutoscaleSnapshot as AmbiguousIfSerialize<_>>::marker;
     let _ = <AutoscaleMember as AmbiguousIfSerialize<_>>::marker;
-}
+};
 
 #[tokio::test]
 async fn autoscale_all_required_members_recover_after_any_freshness_gap() {

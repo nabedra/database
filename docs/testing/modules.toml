@@ -43,6 +43,7 @@ modules = ["olap", "olap-stream", "scheduler"]
 
 [[module]]
 name = "oltp"
+smoke_checks = ["oltp-sim-smoke"]
 level = "L3"
 register = "docs/testing/guarantees/oltp.md"
 paths = [
@@ -86,7 +87,6 @@ paths = [
   "server/tests/kv_crash.rs",
   "server/tests/protocol.rs",
   "server/tests/rename_compatibility.rs",
-  "server/tests/response.rs",
   "server/tests/runtime.rs",
   "server/tests/startup.rs",
   "server/tests/support/**",
@@ -96,21 +96,17 @@ paths = [
   "server/examples/**",
   "scripts/*oltp*",
   "scripts/acceptance_support.py",
-  "scripts/test_acceptance_support.py",
   "scripts/acceptance_cancellation.py",
-  "scripts/test_acceptance_cancellation.py",
   "scripts/acceptance_concurrency.py",
   "scripts/acceptance_http.py",
   "scripts/acceptance_latency.py",
   "scripts/acceptance_lifecycle.py",
-  "scripts/test_lifecycle_cleanup.py",
   "scripts/acceptance_nabedra.py",
   "scripts/acceptance_nodes.py",
   "scripts/acceptance_partitions.py",
   "scripts/acceptance_providers.py",
   "scripts/acceptance_cli_serverless.py",
   "scripts/acceptance_serverless_s3.py",
-  "scripts/test_acceptance_serverless_s3.py",
   "scripts/server_process.py",
   "scripts/test_server_process.py",
   "scripts/test_tls_material.py",
@@ -136,9 +132,11 @@ hot_paths = [
 
 [[module]]
 name = "olap"
+smoke_checks = ["olap-demo-smoke"]
 level = "L2"
 register = "docs/testing/guarantees/olap.md"
 paths = [
+  "server/tests/shard_memory.rs",
   "server/src/engine.rs",
   "server/src/engine/**",
   "server/src/storage.rs",
@@ -182,7 +180,6 @@ paths = [
   "server/tests/cli.rs",
   "server/tests/config.rs",
   "server/tests/protocol.rs",
-  "server/tests/response.rs",
   "server/tests/runtime.rs",
   "server/tests/startup.rs",
   "server/tests/support/**",
@@ -203,7 +200,6 @@ paths = [
   "scripts/acceptance_http.py",
   "scripts/acceptance_providers.py",
   "scripts/acceptance_serverless_s3.py",
-  "scripts/test_acceptance_serverless_s3.py",
   "scripts/check_engine_features.py",
 ]
 hot_paths = [
@@ -218,6 +214,7 @@ hot_paths = [
 
 [[module]]
 name = "olap-stream"
+smoke_checks = ["olap-stream-sim"]
 level = "L2"
 register = "docs/testing/guarantees/olap-stream.md"
 paths = [
@@ -247,6 +244,7 @@ hot_paths = [
 
 [[module]]
 name = "scheduler"
+smoke_checks = ["olap-demo-smoke"]
 level = "L1"
 register = "docs/testing/guarantees/scheduler.md"
 paths = [
@@ -282,6 +280,7 @@ hot_paths = [
 
 [[module]]
 name = "cache"
+smoke_checks = ["cache-resp-smoke"]
 level = "L2"
 register = "docs/testing/guarantees/cache.md"
 paths = [
@@ -316,6 +315,7 @@ hot_paths = [
 
 [[module]]
 name = "events"
+smoke_checks = ["events-delivery-smoke"]
 level = "L2"
 register = "docs/testing/guarantees/events.md"
 paths = [
@@ -335,6 +335,7 @@ hot_paths = [
 
 [[module]]
 name = "orm-python"
+smoke_checks = ["orm-contract-vectors-python"]
 level = "L1"
 register = "docs/testing/guarantees/orm.md"
 paths = [
@@ -351,6 +352,7 @@ hot_paths = [
 
 [[module]]
 name = "orm-typescript"
+smoke_checks = ["orm-contract-vectors-typescript"]
 level = "L1"
 register = "docs/testing/guarantees/orm.md"
 paths = [
@@ -367,6 +369,7 @@ hot_paths = [
 
 [[module]]
 name = "lsm"
+smoke_checks = ["lsm-campaign-sim-smoke"]
 level = "L3"
 register = "docs/testing/guarantees/lsm.md"
 paths = [
@@ -382,6 +385,7 @@ hot_paths = [
 
 [[module]]
 name = "check"
+smoke_checks = ["check-history"]
 level = "L1"
 paths = [
   "server/check/**",
@@ -390,6 +394,7 @@ hot_paths = []
 
 [[module]]
 name = "sim"
+smoke_checks = ["lsm-campaign-sim-smoke"]
 level = "L1"
 paths = [
   "server/sim/**",
@@ -407,10 +412,17 @@ paths = [
 hot_paths = []
 
 [[module]]
+name = "release"
+level = "L1"
+paths = ["scripts/release/**"]
+smoke_checks = ["release-tooling"]
+hot_paths = []
+
+[[module]]
 name = "testing"
+smoke_checks = ["testing-matrix"]
 level = "L1"
 paths = [
-  "scripts/release/**",
   "scripts/testing/**",
   "docs/testing/**",
 ]
@@ -421,6 +433,7 @@ hot_paths = []
 
 [[module]]
 name = "ci"
+smoke_checks = ["testing-matrix"]
 level = "L1"
 paths = [
   ".github/**",

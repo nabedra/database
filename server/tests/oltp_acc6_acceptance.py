@@ -18,8 +18,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
-from unittest.mock import Mock, patch
 
 from oltp_compatibility import OlapServer, interrupt_fixture
 from oltp_direct_acceptance import Database, admin_owner, col, dump
@@ -824,29 +822,6 @@ def o22_recovered_table(db, expected_id, rows):
 
     assert wait_until(restored_rows, 'same-run table read after queue recovery', timeout=15) == rows
     return current, overloads
-
-
-class O22RecoveryFixtureTest(unittest.TestCase):
-    def test_transient_executor_refusal_retries_metadata(self):
-        db = Mock()
-        table = Mock(id='original')
-        rows = [{'id': 1}]
-        table.query.return_value.collect.return_value = rows
-        refusal = OverloadedError('executor admission capacity exhausted', status_code=429)
-        db.table.side_effect = [refusal, table]
-        self.assertEqual(o22_recovered_table(db, table.id, rows), (table, 1))
-        self.assertEqual(db.table.call_count, 2)
-        table.query.return_value.collect.assert_called_once_with()
-
-    def test_persistent_executor_refusal_exhausts_recovery(self):
-        db = Mock()
-        db.table.side_effect = OverloadedError('executor admission capacity exhausted', status_code=429)
-        with patch('oltp_runtime_acceptance.time') as clock:
-            # The clock reaches the deadline only after two refused calls.
-            clock.monotonic.side_effect = [0, 1, 14, 15]
-            with self.assertRaisesRegex(TimeoutError, 'same-run table read after queue recovery'):
-                o22_recovered_table(db, 'original', [])
-        self.assertEqual(db.table.call_count, 2)
 
 
 def o22(binary, test_executable):

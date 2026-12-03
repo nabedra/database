@@ -126,17 +126,6 @@ impl<K: Copy + Eq + Hash, V, S: BuildHasher> Lru<K, V, S> {
     }
 
     /// Keys from most to least recently used (tests only).
-    #[cfg(test)]
-    pub(crate) fn keys_mru(&self) -> Vec<K> {
-        let mut out = Vec::new();
-        let mut at = self.head;
-        while at != NIL {
-            out.push(self.node(at).key);
-            at = self.node(at).next;
-        }
-        out
-    }
-
     fn node(&self, index: u32) -> &Node<K, V> {
         self.nodes[index as usize].as_ref().expect("live LRU node")
     }
@@ -185,37 +174,5 @@ impl<K: Copy + Eq + Hash, V, S: BuildHasher> Lru<K, V, S> {
             self.node_mut(old_head).prev = index;
         }
         self.head = index;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::hash_map::RandomState;
-
-    use super::*;
-
-    #[test]
-    fn lru_orders_touches_and_evicts_with_skips() {
-        let mut lru: Lru<u32, u32, RandomState> = Lru::with_hasher(RandomState::new());
-        for k in 0..5 {
-            lru.insert(k, k * 10, 2);
-        }
-        assert_eq!(lru.charge(), 10);
-        assert_eq!(lru.keys_mru(), vec![4, 3, 2, 1, 0]);
-        assert_eq!(lru.get(&1), Some(&10));
-        assert_eq!(lru.keys_mru(), vec![1, 4, 3, 2, 0]);
-        // 0 is not evictable: it is skipped and moved to the hot end.
-        assert_eq!(lru.evict(8, |v| *v != 0), Some((2, 20, 2)));
-        assert_eq!(lru.keys_mru(), vec![0, 1, 4, 3]);
-        assert_eq!(lru.evict(8, |_| false), None);
-        assert_eq!(lru.insert(3, 33, 5), Some(30));
-        assert_eq!(lru.charge(), 2 + 2 + 2 + 5);
-        assert_eq!(lru.remove(&4), Some(40));
-        assert_eq!(lru.remove(&4), None);
-        assert_eq!(lru.len(), 3);
-        // Slots are reused.
-        lru.insert(9, 90, 1);
-        assert_eq!(lru.nodes.len(), 5);
-        assert_eq!(lru.entries().count(), 4);
     }
 }

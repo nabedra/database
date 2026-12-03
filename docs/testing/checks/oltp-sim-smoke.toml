@@ -1,0 +1,21 @@
+id = "oltp-sim-smoke"
+module = "oltp"
+kinds = ["S", "H"]
+guarantees = []
+scenarios = []
+tiers = ["T1"]
+# Keep both the seed history and the seed-22 startup regression in the warm build.
+command = ["bash", "-euc", '''
+set -o pipefail
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+for scenario in sweep::tests::sweep workload::tests::smoke_seed_22_bootstraps_workers_with_sampled_reply_arena; do
+    cargo test --locked -p nabedra-sim-oltp --lib "$scenario" -- --exact --nocapture --test-threads=1 | tee "$log"
+    grep -Fq 'test result: ok. 1 passed; 0 failed;' "$log"
+done
+''']
+cwd = "server"
+timeout_s = 900
+needs = []
+result_parser = "cargo-test"
+env = { RUSTFLAGS = "--cfg tokio_unstable", RUST_MIN_STACK = "16777216", NABEDRA_SIM_WORKLOAD = "smoke", NABEDRA_SEED = "1", NABEDRA_SEEDS = "1", NABEDRA_SIM_JOBS = "1", NABEDRA_SIM_VERIFY_REPLAY = "1", NABEDRA_SIM_CHECK_ID = "oltp-sim-smoke", NABEDRA_SIM_ARTIFACTS = "../../target/testing-logs/oltp-sim-smoke" }

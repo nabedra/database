@@ -9,13 +9,13 @@ scenarios = []
 tiers = ["T1"]
 # Shard 2 of 4. Build once, then allow the measured sweep at most 15 minutes.
 command = ["bash", "-euc", '''
-build=(cargo test --locked --release -p nabedra-sim-oltp --lib)
-"${build[@]}" --no-run
-"${build[@]}" -- --test-threads=2 workloads:: nemesis:: node::tests:: panics:: operator:: net::leader:: sweep::tests::a_
-report=../target/testing-logs/oltp-sim-2/sweep-report.json
+binary=$(bash ../scripts/testing/ci/sim_test_binary.sh)
+cd sim-oltp
+"$binary" --test-threads=2 workloads:: nemesis:: node::tests:: panics:: operator:: net::leader:: sweep::tests::a_
+report=../../target/testing-logs/oltp-sim-2/sweep-report.json
 rm -f "$report"
-timeout 900s "${build[@]}" sweep::tests::sweep -- --exact --nocapture --test-threads=1
-# The unit tests above, or a filter that matches nothing, must not pass for the sweep.
+timeout 900s "$binary" sweep::tests::sweep --exact --nocapture --test-threads=1
+# Require a fresh report from every requested seed.
 python3 -c 'import json, sys
 seeds = json.load(open(sys.argv[1]))["seeds"]
 sys.exit(0 if len(seeds) == int(sys.argv[2]) else f"the sweep ran {len(seeds)} seeds")' "$report" "$NABEDRA_SEEDS"

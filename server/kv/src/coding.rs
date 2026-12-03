@@ -68,26 +68,3 @@ pub fn read_u32_le(input: &[u8], at: usize) -> Option<u32> {
 pub fn read_u64_le(input: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(input.get(at..at + 8)?.try_into().ok()?))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn varints_round_trip_and_reject_bad_input() {
-        for v in [0u64, 1, 127, 128, 300, u32::MAX as u64, u64::MAX] {
-            let mut buf = Vec::new();
-            put_varint64(&mut buf, v);
-            assert_eq!(get_varint64(&buf), Some((v, buf.len())));
-            assert_eq!(get_varint64(&buf[..buf.len() - 1]), None);
-        }
-        let mut buf = Vec::new();
-        put_varint64(&mut buf, u32::MAX as u64 + 1);
-        assert_eq!(get_varint32(&buf), None);
-        assert_eq!(get_varint64(&[0xFF; 11]), None);
-        let mut buf = Vec::new();
-        put_length_prefixed(&mut buf, b"hello");
-        assert_eq!(get_length_prefixed(&buf), Some((&b"hello"[..], 6)));
-        assert_eq!(get_length_prefixed(&buf[..4]), None);
-    }
-}

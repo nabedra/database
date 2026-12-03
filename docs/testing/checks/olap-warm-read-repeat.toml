@@ -6,7 +6,7 @@ scenarios = ["C02", "F03", "M02", "U01", "U02"]
 tiers = ["T1"]
 # The cancellation test has an inline comment after an attribute that catalog.py skips.
 command = [
-    "python3", "scripts/testing/repeat_gate.py", "--features", "olap", "--expect", "17", "--server-lib",
+    "python3", "scripts/testing/repeat_gate.py", "--count", "50", "--features", "olap", "--expect", "17", "--server-lib",
     "engine::partition_cache::tests::c02_m02_startup_budget_and_permanent_charge",
     "engine::partition_cache::tests::u01_exact_identity_and_sparse_key_index",
     "engine::partition_cache::tests::u01_utf8_index_handles_batch_boundaries",

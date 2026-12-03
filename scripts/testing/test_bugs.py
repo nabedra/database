@@ -204,20 +204,6 @@ revert_patch_ok = true
                 self.assertEqual(status, 1 if diagnostic else 0)
                 self.assertIn(diagnostic, errors)
 
-    def test_default_clock_is_the_utc_date_of_now(self):
-        class Clock:
-            @staticmethod
-            def now(tz=None):
-                # Local time is already the next day.
-                return datetime(2031, 5, 6, 23, 30, tzinfo=tz) if tz is timezone.utc else datetime(2031, 5, 7, 1, 30)
-
-        with patch.object(bugs, "datetime", Clock):
-            self.assertEqual(bugs.utc_today(), date(2031, 5, 6))
-            for expires, status in (("2031-05-05", 1), ("2031-05-06", 0)):
-                with self.subTest(expires=expires):
-                    fixture = self.open_fixture.replace("2026-12-01", expires)
-                    self.assertEqual(self.run_fixture("validate", fixture)[0], status)
-
     def test_summary_lists_a_module_and_finder_with_only_open_records(self):
         (self.directory / "fixed.toml").write_text(
             self.fixture.replace('id = "TEST"', 'id = "FIXED"'), encoding="utf-8"

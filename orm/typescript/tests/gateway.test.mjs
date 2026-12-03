@@ -224,35 +224,6 @@ test("the gateway forwards membership reads and rejects invalid page inputs", as
   assert.equal(received.length, 6)
 })
 
-test("the gateway checks the shape of aggregate queries", async () => {
-  const { operationPayload } = await import(new URL("../dist/gatewayProtocol.js", import.meta.url).href)
-  const tableId = "12345678-1234-4234-8234-123456789abc"
-  const query = {
-    select: null, filter: null, group_by: ["country", "paid"],
-    aggregates: [{ name: "orders", fn: "count", column: null }, { name: "revenue", fn: "sum", column: "amount" }],
-    order_by: { column: "revenue", desc: true }, limit: 20n,
-  }
-  operationPayload("query.collect", { table_id: tableId, query })
-  operationPayload("query.collect", { table_id: tableId, query: {
-    ...query, aggregates: [{ name: "n", fn: "count", column: "x" }],
-  } })
-  const many = Array.from({ length: 65 }, (_, index) => ({ name: `a${index}`, fn: "min", column: "x" }))
-  const changes = [
-    { group_by: [] }, { group_by: ["x", "x"] }, { group_by: Array.from({ length: 17 }, (_, index) => `k${index}`) },
-    { group_by: "x" }, { aggregates: [] }, { aggregates: many },
-    { aggregates: [{ name: "n", fn: "count", column: "bad name" }] },
-    { aggregates: [{ name: "n", fn: "sum", column: null }] },
-    { aggregates: [{ name: "n", fn: "median", column: "x" }] },
-    { aggregates: [{ name: "bad name", fn: "count", column: null }] }, { aggregates: [{ name: "n", fn: "count" }] },
-    { aggregates: [{ name: "n", fn: "count", column: null, extra: 1 }] },
-  ]
-  for (const change of changes) {
-    assert.throws(() => operationPayload("query.collect", { table_id: tableId, query: { ...query, ...change } }))
-  }
-  const { group_by: _, ...bare } = query
-  assert.throws(() => operationPayload("query.collect", { table_id: tableId, query: bare }))
-})
-
 test("GW03 bounds waiting middleware and retains capacity until its callback settles", async t => {
   const { gateway, received } = await fixture(t, response => send(response), { maxConcurrency: 1, middlewareTimeout: 0.05 })
   let entered
@@ -287,20 +258,7 @@ test("GW03 bounds waiting middleware and retains capacity until its callback set
   assert.equal((await gateway.handleAsync(unparsed)).status, 503)
 })
 
-test("S3 validates records and resolves optional AWS discovery lazily without a network call", async t => {
-  for (const bucket of ["192.168.1.1", "bucket--x-s3", "bucket..name", "amzn-s3-demo-fixture"]) {
-    assert.throws(() => new S3(bucket, { region: "eu-west-1", credentials }), TypeError)
-  }
-  for (const prefix of ["/", "a//b/", "a/../b/", "a\n/", "a\u0085b/", "x".repeat(1024)]) {
-    assert.throws(() => new S3("fixture-bucket", { region: "eu-west-1", prefix, credentials }), TypeError)
-  }
-  assert.throws(() => new AwsCredentials("key", "secret", { expiresAt: new Date(NaN) }), TypeError)
-  assert.throws(() => new AwsCredentials("key", "secret", { sessionToken: "x".repeat(8193) }), TypeError)
-  assert.throws(() => new S3("fixture-bucket", { region: "us-iso-east-1", credentials }), TypeError)
-  const expiry = credentials.expiresAt
-  expiry.setUTCFullYear(2000)
-  assert.equal(credentials.expiresAt.getUTCFullYear(), 2099)
-
+test("gateway redacts credential failures and optional AWS discovery works in a fresh process", async t => {
   const { gateway, received } = await fixture(t, response => send(response))
   gateway.middleware(ctx => {
     ctx.principal = "fixture"

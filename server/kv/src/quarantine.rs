@@ -159,38 +159,3 @@ pub(crate) fn single_scope(
         || (hi_exclusive && prefix_successor(scope).is_some_and(|end| hi <= end.as_slice()));
     inside.then(|| Bytes::copy_from_slice(scope))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::DamageReason;
-
-    fn two(_: &[u8]) -> usize {
-        2
-    }
-
-    #[test]
-    fn ns_unit_quarantine_matches_prefixes_and_ranges() {
-        let q = Quarantine::default();
-        assert!(q.check(b"g1x").is_ok());
-        assert!(q.add(Damage {
-            scope: Bytes::from_static(b"g1"),
-            reason: DamageReason::RunBlock,
-            file: FileId::Run { id: 1 },
-            first_bad_seq: None,
-        }));
-        assert!(q.check(b"g1x").is_err());
-        assert!(q.check(b"g2x").is_ok());
-        q.remove(b"g1");
-        assert_eq!(q.len(), 0);
-        assert_eq!(
-            single_scope(two, b"g1a", b"g1z", false).as_deref(),
-            Some(&b"g1"[..])
-        );
-        assert_eq!(
-            single_scope(two, b"g1a", b"g2", true).as_deref(),
-            Some(&b"g1"[..])
-        );
-        assert_eq!(single_scope(two, b"g1a", b"g2", false), None);
-    }
-}

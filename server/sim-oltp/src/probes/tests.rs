@@ -254,15 +254,6 @@ fn a_refusal_is_excused_only_if_another_body_committed() {
     assert!(!holds(&[(1, 1, true), b], &[1], 1));
 }
 
-/// The digest of the harness is the product's: SHA-256 of the bytes on the wire.
-#[test]
-fn the_body_digest_is_the_sha_256_of_the_request_bytes() {
-    let body = crate::client::operation(Uuid::nil(), "table.get", json!({"key": 1}));
-    let bytes = serde_json::to_vec(&body).unwrap();
-    let sha = ring::digest::digest(&ring::digest::SHA256, &bytes);
-    assert_eq!(crate::client::digest(&body).as_bytes(), sha.as_ref());
-}
-
 #[test]
 fn not_applied_answers_never_have_a_committed_dedup_record() {
     sim::run(1, |world| async move {

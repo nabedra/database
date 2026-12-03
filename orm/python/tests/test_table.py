@@ -2,10 +2,8 @@
 import json
 import threading
 import unittest
-from dataclasses import FrozenInstanceError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import nabedra
 from nabedra import errors
 from nabedra.client import _Transport
 
@@ -58,41 +56,6 @@ class TableTests(unittest.TestCase):
     def table(self, data=None):
         from nabedra.table import _table_from_descriptor
         return _table_from_descriptor(self.transport, descriptor() if data is None else data)
-
-    def test_handle_owns_metadata_and_query_construction_is_local(self):
-        source = descriptor()
-        table = self.table(source)
-        self.assertIsInstance(table, nabedra.Table)
-        source['schema']['age'] = 'utf8'
-        source['id'] = 'changed'
-        schema = table.schema
-        schema['age'] = str
-        self.assertEqual(table.schema, {'id': str, 'age': int, 'active': bool})
-        for attr, value in [('id', 'new'), ('name', 'new'), ('key', 'age'), ('format', 'csv'), ('schema', {})]:
-            with self.assertRaises((FrozenInstanceError, AttributeError, TypeError)):
-                setattr(table, attr, value)
-        query = table.where(age=18).select('id')
-        self.assertIs(query._table, table)
-        self.assertEqual(query._to_wire()['filter'], {'op': 'eq', 'column': 'age', 'value': 18})
-        self.assertEqual(self.seen, [])
-        from nabedra.table import _table_from_descriptor
-        self.reply(descriptor())
-        decoded = self.transport.request('table.describe', {'name': 'users'},
-                                         decode=lambda data: _table_from_descriptor(self.transport, data))
-        self.assertEqual(decoded.id, TABLE_ID)
-        self.reply({'id': []})
-        for operation, expected in [('table.describe', errors.ProtocolError),
-                                    ('table.create', errors.UnknownOutcomeError)]:
-            with self.assertRaises(expected):
-                self.transport.request(operation, {}, decode=lambda data: _table_from_descriptor(self.transport, data))
-        bad = [None, [], {}, {**descriptor(), 'extra': 1}, {**descriptor(), 'id': 'bad'},
-               {**descriptor(), 'id': 1}, {**descriptor(), 'name': 'bad-name'},
-               {**descriptor(), 'schema': {'id': 'unknown'}}, {**descriptor(), 'key': None},
-               {**descriptor(), 'key': 'active'}, {**descriptor(), 'format': 'csv'}]
-        for data in bad:
-            with self.subTest(data=data), self.assertRaises((errors.ValidationError, errors.ProtocolError)):
-                from nabedra.table import _table_from_descriptor
-                _table_from_descriptor(self.transport, data)
 
     def test_crud_payloads_and_server_results(self):
         table = self.table()

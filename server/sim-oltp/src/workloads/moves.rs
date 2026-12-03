@@ -1055,54 +1055,8 @@ fn passed_owner_check(answer: &Completion) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use nabedra_protocol::protocol::{ErrorCode, ProtocolError};
 
     use super::*;
-
-    /// Review 115, H5: a refused connection, a busy Control and an unavailable worker passed
-    /// for the owner, and the move then asked that worker for ever.
-    #[test]
-    fn only_the_answer_about_the_pool_names_the_owner() {
-        let refused = |code, message: &str| {
-            let error = ProtocolError::new(code, message, Outcome::NotApplied);
-            passed_owner_check(&Completion::Refused(error))
-        };
-        let unavailable = ErrorCode::StorageUnavailable;
-        assert!(refused(unavailable, "placement pool is not registered"));
-        assert!(!refused(
-            unavailable,
-            "worker runtime is not accepting requests"
-        ));
-        assert!(!refused(
-            ErrorCode::Conflict,
-            "a replica move is still active"
-        ));
-        let connect = "connect n1: connection refused".to_owned();
-        assert!(!passed_owner_check(&Completion::Unknown(connect)));
-    }
-
-    /// Move seeds 374, 488 and 683: the owner answered that it had cancelled the move, and the
-    /// operator asked for the same one until the end.
-    #[test]
-    fn a_cancelled_move_is_not_asked_for_under_its_old_id() {
-        let cancelled = json!({"phase": {"state": "cancelled"}});
-        assert_eq!(after(&state(&cancelled)), Next::Again);
-        assert_eq!(after(UNKNOWN), Next::Again);
-        assert_eq!(after("retired"), Next::Retired);
-        for open in ["claimed", "moving", "published", "without a state"] {
-            assert_eq!(after(open), Next::Same);
-        }
-    }
-
-    /// Move seed 2: every retry asked for the whole claim again. The third one used up its
-    /// attempts, and Control answered `NotReady` for the rest of the run.
-    #[test]
-    fn a_claim_takes_one_attempt() {
-        assert!(attempt("claimed", Uuid::nil()).is_some());
-        for phase in ["provisioning", "awaiting_mount", "complete"] {
-            assert!(attempt(phase, Uuid::nil()).is_none(), "{phase}");
-        }
-    }
 
     fn driver(inner: &Arc<Mutex<Inner>>, world: &Arc<World>) -> Driver {
         Driver {

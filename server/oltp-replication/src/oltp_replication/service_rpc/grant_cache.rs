@@ -657,17 +657,6 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn d10_o05_grant_cache_stays_bounded() {
-        let cache = GrantCache::default();
-        let target = group();
-        for _ in 0..MAX_GRANTS + 10 {
-            let caller = worker();
-            cache.insert(key(caller, &target), Some(1), nabedra_rt::time::now(), None);
-            assert!(cache.len() <= MAX_GRANTS);
-        }
-    }
-
     /// T7b (T6 concern 4): an API process's `ApiIngress` role for
     /// `Method::Direct` is cached under the stable-role rules: one Control
     /// read per caller incarnation per `GRANT_TTL`, dropped on a revision

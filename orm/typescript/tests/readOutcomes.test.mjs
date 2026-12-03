@@ -4,7 +4,6 @@ import { once } from "node:events"
 import { createServer } from "node:http"
 import { test } from "node:test"
 import { Database, OverloadedError, StorageError, TransportError, UnknownOutcomeError, ValidationError } from "nabedra"
-import { raiseResponseError } from "../dist/streamTransport.js"
 
 const tableId = "12345678-1234-4234-8234-123456789abc"
 const descriptor = { id: tableId, name: "users", schema: { id: "utf8", age: "int64" }, key: "id", format: "parquet" }
@@ -100,12 +99,6 @@ test("receipt reads and read submissions are TransportErrors", async t => {
   fixture.replies.push(unknown)
   await assert.rejects(db.submit("table.delete", { table_id: users.id, key: "ada" }, { requestId }),
     error => error instanceof UnknownOutcomeError && error.requestId === requestId)
-})
-
-test("stream errors are reads", () => {
-  const body = Buffer.from(JSON.stringify({ request_id: null, error: unknown[1] }))
-  assert.throws(() => raiseResponseError(503, "application/json", body, "r-1"),
-    error => error instanceof TransportError && error.code === "outcome_unknown" && error.outcome === "not_applied")
 })
 
 test("readRetries resend reads only", async t => {

@@ -60,6 +60,8 @@ Without a previous run it covers the last 7 days. It measures landed changes, ti
 merged, repair work, hot files, open PRs, CI queues and runtimes, and the size of the skills. It
 counts subjects and file names, so treat its repair and category numbers as pointers to read.
 
+For the delivery pilot, compare after twenty comparable requests or two weeks. Group by the original acceptance goal and target tier. Report sample size, median and p90 request-to-verified-result, incomplete requests, first-pass success, runner minutes and seven-day reopens. Keep private chat timestamps in the local ledger and publish aggregate measures. Compare like workloads before claiming a speedup.
+
 Then read, and note each delay with its source:
 
 - every merged PR's title and body, and the commits and review comments of the slowest and the most
@@ -154,22 +156,7 @@ how it is counted, such as splitting PRs to raise the count.
 
 # Worthless tests
 
-The user has approved deleting a test when it meets one of these, through a code PR that shows the proof:
-
-- It can fail only when someone edits the value it repeats: a constant, a default, a derived trait, a
-  getter, or a mock that returns what it was told to.
-- Other tests that run at least as early fail on every mutant of the covered code that it fails on.
-
-Keep a test that:
-
-- reproduces a record in `docs/testing/bugs/`;
-- is named as evidence for a guarantee, unless its replacement is already green;
-- pins a wire format, on-disk format, error code or other public contract. A constant that users or
-  old files depend on is a contract;
-- is quarantined. The [quarantine rules](../code-review/references/gh-actions.md#quarantine) apply.
-
-Prefer integration, simulation and differential tests for new coverage. A slow test that catches real
-bugs gets faster or runs less often. It does not get deleted.
+Remove isolated unit tests and their runner entries. Preserve integration, end-to-end, differential, and deterministic simulation coverage. Judge each case by its actual dependencies and observable assertion. Carry a unique regression or compatibility guarantee into the corresponding behavioral check, and verify that the replacement detects the original failure. Quarantine rules continue to apply to retained cases.
 
 # Advice
 

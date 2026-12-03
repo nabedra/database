@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -10,7 +10,6 @@ import { ProviderError } from "../dist/providers.js"
 import { CloudLifecycleControl } from "../dist/deployment/cloudControl.js"
 import { GrowthController } from "../dist/deployment/controller.js"
 import { EksProvider } from "../dist/deployment/eks.js"
-import { EksReplacementVerifier } from "../dist/deployment/eksReplacement.js"
 import { EksGrowthAdapter, EksWorkerTemplate } from "../dist/deployment/liveEks.js"
 
 const zone = "us-east-1a"
@@ -114,34 +113,6 @@ async function loopback(t, authorize) {
   return "http://127.0.0.1:" + server.address().port
 }
 
-test("A02 EKS expands only the exact retained same-zone bound claim", async () => {
-  const provider = new KubeFixture(randomUUID())
-  const claimId = randomUUID()
-  const poolId = randomUUID()
-  const worker = enrollment()
-  provider.retention = "Delete"
-  await assert.rejects(provider.ensurePool({ claimId, poolId, workerId: worker.worker_id, zone, bytes: gib }), ProviderError)
-  assert.equal(provider.writes.length, 0)
-  provider.retention = "Retain"
-  const [pool, pvc, pv] = await storage(provider, claimId, worker, poolId)
-  assert.deepEqual(pvc.spec.accessModes, ["ReadWriteOncePod"])
-  assert.match(pvc.metadata.labels["nabedra.io/content"], /^[a-z2-7]{52}$/)
-  assert.equal((await provider.ensurePool({ claimId, poolId, workerId: worker.worker_id, zone, bytes: gib })).state, "Bound")
-  assert.equal(provider.writes.length, 1)
-  const options = { resourceId: pool.resource_id, targetBytes: 2 * gib, poolId, worker, zone, volumeId }
-  await assert.rejects(provider.expandPool({ ...options, volumeId: "vol-00000002" }), /exact retained same-zone EBS volume/)
-  await assert.rejects(provider.expandPool({ ...options, resourceId: pool.resource_id.replace(pvc.metadata.uid, randomUUID()) }), /UID or cluster changed/)
-  pv.spec.nodeAffinity.required.nodeSelectorTerms.push({ matchExpressions: [] })
-  await assert.rejects(provider.expandPool(options), /exact retained same-zone EBS volume/)
-  pv.spec.nodeAffinity.required.nodeSelectorTerms.pop()
-  assert.equal(provider.writes.length, 1)
-  assert.deepEqual(await provider.expandPool(options), { resource_id: volumeId, state: "awaiting_filesystem" })
-  assert.equal(provider.writes.at(-1).value.metadata.resourceVersion, "7")
-  assert.equal(provider.writes.at(-1).value.spec.resources.requests.storage, String(2 * gib))
-  await provider.expandPool(options)
-  assert.equal(provider.writes.length, 2)
-})
-
 test("A02 EKS stops only with a closed permit and orphans the exact Pod before deleting it", async t => {
   const clusterId = randomUUID()
   const drain = randomUUID()
@@ -157,7 +128,15 @@ test("A02 EKS stops only with a closed permit and orphans the exact Pod before d
     return permit
   }), adminToken: "fixture-admin" })
   const provider = new KubeFixture(clusterId, { lifecycleAuthority: control })
+  provider.retention = "Delete"
+  await assert.rejects(storage(provider, claimId, worker, poolId), ProviderError)
+  assert.equal(provider.writes.length, 0)
+  provider.retention = "Retain"
   const [pool, pvc, pv] = await storage(provider, claimId, worker, poolId)
+  assert.deepEqual(pvc.spec.accessModes, ["ReadWriteOncePod"])
+  assert.match(pvc.metadata.labels["nabedra.io/content"], /^[a-z2-7]{52}$/)
+  assert.equal((await provider.ensurePool({ claimId, poolId, workerId: worker.worker_id, zone, bytes: gib })).state, "Bound")
+  assert.equal(provider.writes.length, 1)
   const create = { claimId, workerId: worker.worker_id, incarnation: worker.incarnation, zone,
     bootstrapSecret: "bootstrap-workers", cpuMillicores: 1500, memoryBytes: gib, enrollment: worker,
     pools: [{ resource_id: pool.resource_id, mount_path: expected.mount_path, filesystem_uuid: expected.filesystem_uuid }] }
@@ -174,6 +153,28 @@ test("A02 EKS stops only with a closed permit and orphans the exact Pod before d
   provider.resources.set("/pods/" + pod.metadata.name, pod)
   const target = { kind: "eks", namespace, statefulset_uid: stateful.metadata.uid, pod_uid: podUid,
     pvc_uid: pvc.metadata.uid, pv_uid: pv.metadata.uid }
+  const expandWith = (pvcBinding = pool.resource_id) => {
+    const adapter = new EksGrowthAdapter({ provider, adapterId: randomUUID(), maxVolumeGib: 2,
+      workers: { [worker.worker_id]: [launched.resource_id, podUid] }, pvcs: { [volumeId]: pvcBinding } })
+    return adapter.provision({ action: { kind: "expand", target_bytes: 2 * gib } },
+      { worker, poolId, poolGeneration: 1, resourceId: volumeId }, { deadline: now() + timeout })
+  }
+  pv.spec.csi.volumeHandle = "vol-00000002"
+  await assert.rejects(expandWith(), /exact retained same-zone EBS volume/)
+  pv.spec.csi.volumeHandle = volumeId
+  await assert.rejects(expandWith(pool.resource_id.replace(pvc.metadata.uid, randomUUID())), /UID or cluster changed/)
+  pv.spec.nodeAffinity.required.nodeSelectorTerms.push({ matchExpressions: [] })
+  await assert.rejects(expandWith(), /exact retained same-zone EBS volume/)
+  pv.spec.nodeAffinity.required.nodeSelectorTerms.pop()
+  assert.equal(provider.writes.filter(({ method }) => method === "PUT").length, 0)
+  const pending = { resource_id: volumeId, state: "awaiting_filesystem" }
+  assert.deepEqual(await expandWith(), pending)
+  assert.deepEqual(await expandWith(), pending)
+  const [expansion] = provider.writes.filter(({ method }) => method === "PUT")
+  assert.equal(provider.writes.filter(({ method }) => method === "PUT").length, 1)
+  assert.equal(expansion.value.metadata.resourceVersion, "7")
+  assert.equal(expansion.value.spec.resources.requests.storage, String(2 * gib))
+
   permit = { native_zone: zone, record: { id: drain, growth_claim: claimId, intent: { worker, native_target: target, run_id: run },
     phase: { closed: { ready: { view: { run_id: run }, ready_count: 3 },
       mount: { expected, mount_id: 7, root_inode: 8, device_major: 1, device_minor: 2 } } } } }
@@ -261,20 +262,4 @@ test("A02 EKS staging accepts only one exact protected endpoint for its worker s
   assert.deepEqual(provider.writes.map(({ method, path }) => [method, path]), [["POST", "/persistentvolumeclaims"]])
   await writeFile(tokenFile, "z".repeat(43))
   assert.throws(() => bound.target(claim, action, {}), /Protected EKS launch inputs changed/)
-})
-
-test("EKS verifier derives the exact Ed25519 public key from a protected seed", async t => {
-  const root = await mkdtemp(join(tmpdir(), "nabedra-eks-key-"))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const file = join(root, "seed")
-  const seed = Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex")
-  await writeFile(file, seed, { mode: 0o600 })
-  const clusterId = randomUUID()
-  const options = { apiUrl: kubeUrl, clusterId, namespace, token: "fixture-verifier", ec2Client, signingSeedFile: file }
-  assert.equal(new EksReplacementVerifier(options).publicKey,
-    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-  const link = join(root, "linked")
-  await symlink(file, link)
-  assert.throws(() => new EksReplacementVerifier({ ...options, signingSeedFile: link }), /private 32-byte regular file/)
-  assert.throws(() => new EksReplacementVerifier({ ...options, ec2Client: { ...ec2Client, meta: {} } }), /pinned EC2 region/)
 })

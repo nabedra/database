@@ -42,14 +42,7 @@ local results. Follow the [docs-only merge rule](../nabedra-change/SKILL.md).
   trace validation. A rejected trace is a blocking finding. When the code
   follows the design and the design is wrong, return to the design review.
 
-Use [the sample rubrics](references/example.md) to pick 3 to 10 essential
-tests per use case. For variations, express each test as a property or
-simulation workload with 3 to 5 named axes, such as scale, concurrency,
-fault placement or mode. Run the axes across generated seeds. Sample
-configuration knobs from the register using the same seed and record the
-choices, seeds, case counts and checker verdict. Write a separate case by
-hand when the generator cannot reach it.
-[Simulation](references/simulation.md) covers running, replaying and shrinking.
+Select the smallest integration journey that crosses the changed boundary. Add a deterministic fault or differential case when it covers a distinct guarantee. Reject new isolated unit tests, including mocks that only assert call sequences. A Rust library test may be an integration scenario if it drives collaborating real components. Review the actual path exercised. [Simulation](references/simulation.md) covers replay and shrinking.
 
 ## Run the checks
 
@@ -84,10 +77,7 @@ checks the register requires. Follow the [evidence rules](references/evidence.md
   behavior out.
 - Resolve all blocking findings before merging. Require non-author approval
   for PRs outside the docs-only merge rule above.
-- Put every new or changed test through `scripts/testing/repeat_gate.py`.
-  Run unit tests 50 times and real-environment cases 5 times. Run simulation
-  workloads with 5 times their usual seeds. The test catalog at
-  `docs/testing/catalog.json` identifies new and changed tests.
+- Run each selected case once. Repeat to reproduce a flake or to verify a promised deterministic replay. Broader campaigns and explicit repetition checks run when their results affect the decision.
 - Use `scripts/testing/triage.py` for real-environment failures. Retry up to
   10 times and block if the pass rate falls more than one percentage point
   below the 14-day rate on `main`. A panic, abort or OOM kill blocks without

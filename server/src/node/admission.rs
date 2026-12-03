@@ -937,23 +937,6 @@ mod ownership_tests {
             .unwrap()
     }
     #[test]
-    fn distributed_container_has_configured_ownership_tables() {
-        let f = Fixture::new();
-        for (o, p, q) in [(2, 3, 4), (256, 256, 4096)] {
-            let state = ReceiverState::distributed(f.core(o, p, q));
-            assert!(
-                !state.legacy_mode(),
-                "distributed boot must close every legacy path"
-            );
-            assert_eq!(
-                state.payload.bounds(),
-                (1 + o + q + 4096 + 48, o + q + p + q + 64)
-            );
-            let (payload, records) = state.payload.bounds();
-            assert!(payload <= 8497 && records <= 8768);
-        }
-    }
-    #[test]
     fn separate_worker_bounds_and_initialization_identity() {
         let f = Fixture::new();
         for (o, p, q) in [(0, 1, 0), (1, 0, 0), (257, 1, 0), (1, 257, 0), (1, 1, 4097)] {

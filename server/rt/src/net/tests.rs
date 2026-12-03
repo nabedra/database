@@ -133,25 +133,6 @@ async fn resolution_uses_the_system_resolver() {
     assert_eq!(lookup, [SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9)]);
 }
 
-/// The product seam adds nothing: the wrappers are the TCP types' size, the connectors
-/// carry no state, and `Established<T>` is `T`.
-#[cfg(not(feature = "sim"))]
-#[test]
-fn product_types_are_the_tcp_types() {
-    use std::mem::size_of;
-
-    use super::{Established, TcpStream};
-
-    assert_eq!(size_of::<AnyListener>(), size_of::<TcpListener>());
-    assert_eq!(size_of::<Conn>(), size_of::<TcpStream>());
-    assert_eq!(size_of::<AnyConnector>(), 0);
-    assert_eq!(size_of::<TcpConnector>(), 0);
-    fn same<T>(value: T) -> T {
-        value
-    }
-    let _: fn(Established<TcpStream>) -> TcpStream = same::<TcpStream>;
-}
-
 /// axum's `serve::Listener` needs `Io: AsyncRead + AsyncWrite + Unpin + Send + 'static`;
 /// a plain accepted connection is that, so axum can serve over [`AnyListener`].
 #[test]

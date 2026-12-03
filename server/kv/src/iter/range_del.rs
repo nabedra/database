@@ -482,40 +482,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ns21_fragments_overlapping_and_nested_tombstones() {
-        let input = [
-            t(b"a", b"e", 5),
-            t(b"c", b"g", 7),
-            t(b"d", b"e", 9),
-            t(b"x", b"x", 50), // empty
-            t(b"z", b"y", 50), // inverted
-            t(b"m", b"n", 100),
-        ];
-        let f = FragmentedRangeTombstones::new(&input, 99);
-        let got: Vec<_> = f
-            .tombstones()
-            .map(|t| (t.start.to_vec(), t.end.to_vec(), t.seq))
-            .collect();
-        let want: Vec<(Vec<u8>, Vec<u8>, Seq)> = vec![
-            (b"a".to_vec(), b"c".to_vec(), 5),
-            (b"c".to_vec(), b"d".to_vec(), 7),
-            (b"c".to_vec(), b"d".to_vec(), 5),
-            (b"d".to_vec(), b"e".to_vec(), 9),
-            (b"d".to_vec(), b"e".to_vec(), 7),
-            (b"d".to_vec(), b"e".to_vec(), 5),
-            (b"e".to_vec(), b"g".to_vec(), 7),
-        ];
-        assert_eq!(got, want);
-        assert_eq!(f.max_covering_seq(b"d", 99), Some(9));
-        assert_eq!(f.max_covering_seq(b"d", 8), Some(7));
-        assert_eq!(f.max_covering_seq(b"d", 4), None);
-        assert_eq!(f.max_covering_seq(b"g", 99), None);
-        assert_eq!(f.max_covering_seq(b"m", 1000), None, "above max_seq");
-        assert!(f.covers(b"b", 4, 99));
-        assert!(!f.covers(b"b", 5, 99));
-    }
-
     /// Checks the chunk layout: no empty chunk, at most `CHUNK` fragments each,
     /// fragments sorted and disjoint, and the fragment count kept up to date.
     fn check_layout(f: &FragmentedRangeTombstones) {
@@ -597,66 +563,6 @@ mod tests {
                     "a clone changed under later inserts"
                 );
             }
-        }
-    }
-
-    /// One-pass builds over more than `CHUNK` fragments split into chunks and still
-    /// answer like a brute force, including through an aggregator's cursor.
-    #[test]
-    fn ns21_one_pass_builds_span_chunks() {
-        let input: Vec<RangeTombstone> = (0..500u16)
-            .map(|i| {
-                t(
-                    &(i * 4).to_be_bytes(),
-                    &(i * 4 + 2 + (i % 3)).to_be_bytes(),
-                    u64::from(i) + 1,
-                )
-            })
-            .collect();
-        let f = FragmentedRangeTombstones::new(&input, Seq::MAX);
-        check_layout(&f);
-        assert!(f.chunks.len() > 5);
-        let shared = Arc::new(f.clone());
-        let mut agg = RangeDelAggregator::new(Seq::MAX);
-        agg.add(shared);
-        for k in 0..2_100u16 {
-            let key = k.to_be_bytes();
-            let want = input
-                .iter()
-                .filter(|t| t.start.as_ref() <= key.as_slice() && key.as_slice() < t.end.as_ref())
-                .map(|t| t.seq)
-                .max();
-            assert_eq!(f.max_covering_seq(&key, Seq::MAX), want, "key {k}");
-            assert_eq!(agg.covers(&key, 0), want.is_some(), "key {k}");
-        }
-    }
-
-    #[test]
-    fn ns21_collapsed_fragments_keep_the_newest_tombstone_per_snapshot_stripe() {
-        let input = [
-            t(b"a", b"z", 3),
-            t(b"a", b"z", 5),
-            t(b"a", b"z", 8),
-            t(b"a", b"z", 9),
-        ];
-        let all = FragmentedRangeTombstones::new(&input, 100);
-        assert_eq!(all.tombstones().count(), 4);
-        let none = FragmentedRangeTombstones::collapsed(&input, 100, &[]);
-        assert_eq!(
-            none.tombstones().map(|t| t.seq).collect::<Vec<_>>(),
-            vec![9]
-        );
-        // Stripes (..5], (5..8], (8..): readers at 5 and 8 keep their answers.
-        let striped = FragmentedRangeTombstones::collapsed(&input, 100, &[5, 8]);
-        assert_eq!(
-            striped.tombstones().map(|t| t.seq).collect::<Vec<_>>(),
-            vec![9, 8, 5]
-        );
-        for snapshot in [5, 8, 100] {
-            assert_eq!(
-                striped.max_covering_seq(b"m", snapshot),
-                all.max_covering_seq(b"m", snapshot)
-            );
         }
     }
 

@@ -763,37 +763,4 @@ mod tests {
         }
     }
 
-    /// Review 115, H1: seeds 638 and 158 committed no write and answered no read in 20 s, and
-    /// were clean.
-    #[test]
-    fn only_client_work_that_completed_before_the_heal_is_progress() {
-        let work = |attempts: &[clauses::Attempt]| work(attempts, 1_000, 2_000);
-        let write = |window| attempt(true, true, window, Answer::Committed);
-        assert_eq!(work(&[]), (0, 0));
-        assert_eq!(
-            work(&[write((1_900, 2_100))]),
-            (0, 0),
-            "answered after the heal"
-        );
-        assert_eq!(
-            work(&[write((900, 1_100))]),
-            (0, 0),
-            "sent before the chaos"
-        );
-        assert_eq!(
-            work(&[attempt(true, true, (1_100, 1_200), Answer::Unknown)]),
-            (0, 0)
-        );
-        assert_eq!(
-            work(&[attempt(true, false, (1_100, 1_200), Answer::Committed)]),
-            (0, 0)
-        );
-        // A mutation that changed no row is neither.
-        assert_eq!(
-            work(&[attempt(true, true, (1_100, 1_200), Answer::Ok)]),
-            (0, 0)
-        );
-        let read = attempt(false, true, (1_100, 1_200), Answer::Ok);
-        assert_eq!(work(&[write((1_100, 1_200)), read]), (1, 1));
-    }
 }

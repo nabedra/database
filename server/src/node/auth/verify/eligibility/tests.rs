@@ -706,8 +706,7 @@ fn accepted_authority_rechecks_target_and_coordinator_independently() {
     );
 }
 
-#[test]
-fn checked_capability_is_opaque() {
+const _: fn() = || {
     trait NoClone<M> {
         fn marker() {}
     }
@@ -726,4 +725,4 @@ fn checked_capability_is_opaque() {
     let _ = <AcceptedRequestAuthority as NoClone<_>>::marker;
     let _ = <AcceptedRequestAuthority as NoSerialize<_>>::marker;
     let _ = <AcceptedRequestAuthority as NoDeserialize<_>>::marker;
-}
+};

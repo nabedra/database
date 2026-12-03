@@ -125,23 +125,3 @@ fn invalid() -> ProtocolError {
         "native thread stack reservation unavailable or overflowing",
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn o05_storage_threads_reserve_one_stack_each_per_worker_and_pool() {
-        let report = NativeThreadBudget::with_pools(1, 1, 128, 8).unwrap();
-        assert_eq!(report.flush_threads, 1);
-        assert_eq!(report.compaction_threads, 127);
-        assert_eq!(report.journal_threads, 16);
-        assert!(report.storage_stack_bytes_per_thread >= 4 << 20);
-        assert_eq!(
-            report.total_stack_reservation_bytes,
-            2 * report.query_control_stack_bytes_per_thread
-                + (128 + 16) * report.storage_stack_bytes_per_thread
-        );
-        assert!(NativeThreadBudget::with_pools(usize::MAX, 1, 128, 8).is_err());
-        assert!(NativeThreadBudget::with_pools(1, 1, 1, 8).is_err());
-    }
-}

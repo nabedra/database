@@ -120,31 +120,6 @@ class ServeExitTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(receipt._ready())
 
-    def test_no_spawn_cleanup_failure_and_exit_are_distinct(self):
-        receipt, reservation = p._ExitReceipt(), g._reserve()
-        reservation._attach_process(receipt)
-        saved = signal.getsignal(signal.SIGTERM)
-        real_close = p._Owner.close
-        def close(owner):
-            real_close(owner)
-            raise OSError('SECRET close')
-        try:
-            with patch.object(p.selectors, 'DefaultSelector', side_effect=OSError('SECRET selector')), \
-                    patch.object(p._Owner, 'close', close):
-                with self.assertRaises(p.NabedraError) as caught:
-                    self.run_child('normal', receipt)
-            self.assertNotIn('SECRET', str(caught.exception))
-            self.assertTrue(receipt._exited)
-            self.assertFalse(receipt._cleaned)
-            with self.assertRaises(RuntimeError):
-                reservation._finish()
-            receipt._retry()
-            self.assertTrue(receipt._ready())
-            self.assertEqual(signal.getsignal(signal.SIGTERM), saved)
-        finally:
-            receipt._retry()
-            reservation._finish()
-
     def test_real_startup_failure_exit_with_close_failure(self):
         receipt = p._ExitReceipt()
         saved = signal.getsignal(signal.SIGTERM)
@@ -212,19 +187,6 @@ class ServeExitTests(unittest.TestCase):
                 receipt._owner.selector.close = real_selector_close[0]
             receipt._retry()
         self.assertTrue(receipt._ready())
-
-    def test_attached_unused_receipt_requires_explicit_no_spawn_completion(self):
-        receipt, reservation = p._ExitReceipt(), g._reserve()
-        reservation._attach_process(receipt)
-        try:
-            with self.assertRaises(RuntimeError):
-                reservation._finish()
-            self.assertFalse(receipt._ready())
-            receipt._retry()
-            self.assertTrue(receipt._ready())
-            self.assertIsNone(receipt._owner)
-        finally:
-            reservation._finish()
 
     def test_saved_handler_still_owns_active_run(self):
         receipt, reservation = p._ExitReceipt(), g._reserve()

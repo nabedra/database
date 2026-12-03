@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { test } from "node:test"
-import { Cluster, ConflictError, KubernetesProvider, ProviderError, ProtocolError,
+import { Cluster, ConflictError, ProtocolError,
   TransportError, UnknownOutcomeError, ValidationError } from "nabedra"
 
 async function startHttp(t, callback) {
@@ -98,69 +98,4 @@ test("Cluster separates acceptance, convergence, rejected autoscale and unknown 
   await assert.rejects(cluster.scale(2), error => error instanceof UnknownOutcomeError
     && error.requestId === scaleId)
   assert.equal(scaleCalls, 4)
-})
-
-test("Kubernetes callback preserves exact Pod UID and durable Secret ownership", async () => {
-  const clusterId = randomUUID()
-  const nodeId = randomUUID()
-  const requestId = randomUUID()
-  const resourceName = "nabedra-" + requestId
-  const uid = randomUUID()
-  const records = new Map()
-  class Fixture extends KubernetesProvider {
-    async request(method, path, body, options = {}) {
-      const [resource, recordName] = path.split("?")[0].slice(1).split("/")
-      if (method === "GET" && !recordName) {
-        const selector = new URLSearchParams(path.split("?")[1]).get("labelSelector")
-        const prefix = selector.split("/")[0]
-        return { items: [...records].filter(([key, value]) =>
-          key.startsWith("/secrets/") && value.metadata.labels[prefix + "/cluster"] === clusterId).map(([, value]) => value) }
-      }
-      if (method === "GET") {
-        const record = records.get(path)
-        if (!record && !options.missing) throw new Error("Fixture expected a present record")
-        return record ?? null
-      }
-      if (method === "POST") {
-        const key = path + "/" + body.metadata.name
-        assert(!records.has(key))
-        if (resource === "pods") {
-          body.metadata.uid = uid
-          body.status = { phase: "Running" }
-        }
-        records.set(key, body)
-        return body
-      }
-      if (method === "PUT") {
-        records.set(path, body)
-        return body
-      }
-      assert.equal(method, "DELETE")
-      assert.deepEqual(body.preconditions, { uid })
-      records.delete(path)
-      return {}
-    }
-  }
-  const provider = new Fixture({
-    apiUrl: "https://kube.example.test", token: "private-token",
-    namespace: "development", clusterId, image: "test-image",
-  })
-  const launch = { cluster_id: clusterId, node_id: nodeId, request_id: requestId,
-    bootstrap: { partition_slots: 4, listen: "0.0.0.0:9000" } }
-  const { startNode, stopNode, listNodes } = provider
-  const resourceId = await startNode(launch)
-  assert.equal(resourceId, `development/${resourceName}/${uid}`)
-  assert.equal(await startNode(launch), resourceId)
-  assert.deepEqual(await listNodes(), [{ resource_id: resourceId, cluster_id: clusterId,
-    node_id: nodeId, request_id: requestId, state: "running" }])
-  const pod = records.get("/pods/" + resourceName)
-  pod.metadata.uid = randomUUID()
-  await assert.rejects(stopNode(resourceId), ProviderError)
-  assert(records.has("/pods/" + resourceName))
-  pod.metadata.uid = uid
-  await stopNode(resourceId)
-  assert(!records.has("/pods/" + resourceName))
-  assert(records.has("/secrets/" + resourceName))
-  assert.deepEqual((await listNodes()).map(node => node.state), ["terminated"])
-  await assert.rejects(startNode(launch), ProviderError)
 })

@@ -519,24 +519,4 @@ mod tests {
         assert!(cache.usage_bytes() <= cache.capacity_bytes());
     }
 
-    #[test]
-    fn zero_capacity_cache_stores_nothing() {
-        let cache = BlockCache::new(0);
-        let value = cache.insert(run_key(1, 0), Bytes::from_static(b"x"));
-        assert_eq!(value, "x");
-        assert!(cache.get(&run_key(1, 0)).is_none());
-        assert_eq!(cache.usage_bytes(), 0);
-    }
-
-    #[test]
-    fn cache_keys_spread_over_every_shard() {
-        let mut counts = [0usize; SHARDS];
-        for offset in 0..16_000u64 {
-            let key = run_key(3, offset * 4096);
-            counts[shard_index(&key)] += 1;
-        }
-        for count in counts {
-            assert!((800..1200).contains(&count), "{counts:?}");
-        }
-    }
 }

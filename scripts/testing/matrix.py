@@ -106,6 +106,7 @@ class Module:
     paths: list[str]
     exclude: list[str]
     hot_paths: list[str]
+    smoke_checks: list[str] | None = None
 
     def owns(self, path: str) -> bool:
         return glob_match(path, self.paths) and not glob_match(path, self.exclude)
@@ -156,7 +157,7 @@ def load_modules(path: Path) -> Modules:
         Module(
             name=m["name"], level=m.get("level", ""), register=m.get("register"),
             paths=list(m.get("paths", [])), exclude=list(m.get("exclude", [])),
-            hot_paths=list(m.get("hot_paths", [])),
+            hot_paths=list(m.get("hot_paths", [])), smoke_checks=m.get("smoke_checks"),
         )
         for m in data.get("module", [])
     ]
@@ -625,7 +626,8 @@ def spec_module(path: str, modules: Modules) -> str | None:
     return None
 
 
-def select(paths: Paths, base: str, head: str, changed: list[str] | None = None) -> dict:
+def select(paths: Paths, base: str, head: str, changed: list[str] | None = None,
+           *, broad: bool = False) -> dict:
     git = Git(paths.repo)
     files = changed if changed is not None else git.changed(git.rev(base), git.rev(head))
     modules = load_modules(paths.modules)
@@ -650,8 +652,19 @@ def select(paths: Paths, base: str, head: str, changed: list[str] | None = None)
                 hot.setdefault(name, []).append(f)
     full = modules.fallback in touched
     every_t = any(f.startswith(SPEC_TOOLING) for f in files)
+    # A changed manifest is itself under review. Spec changes still select the
+    # module's design checks. Unmapped paths retain the conservative fallback.
+    requested = {match[1] for path in files if (match := CHECK_FILE.fullmatch(path))}
+    spec_owners = {spec_module(path, modules) for path in files if path.startswith("specs/")}
+    for name in touched:
+        module = modules.get(name)
+        if module and module.smoke_checks is not None:
+            requested.update(module.smoke_checks)
+        else:
+            requested.update(c.id for c in checks if c.module == name)
     t1 = [c for c in checks if "T1" in c.tiers
-          and (full or c.module in touched or (every_t and "T" in c.kinds))]
+          and (full or c.id in requested or (broad and c.module in touched)
+               or ("T" in c.kinds and (every_t or c.module in spec_owners)))]
     guarantees: list[str] = []
     for name in sorted(touched):
         for gid in guarantees_for_module(name, modules, registers):
@@ -687,7 +700,7 @@ def render_select(sel: dict) -> str:
     out += ["", "## Guarantees the review must cover", ""]
     out.append(", ".join(sel["guarantees"]) if sel["guarantees"] else "none")
     if sel["paired_ab"]:
-        out += ["", "## Paired A/B required (hot paths touched)", ""]
+        out += ["", "## Hot paths for a performance claim or regression investigation", ""]
         out += [f"- {name}: {', '.join(fs)}" for name, fs in sel["paired_ab"].items()]
     return "\n".join(out) + "\n"
 
@@ -728,6 +741,10 @@ def lint(paths: Paths, files: list[str] | None = None) -> tuple[list[str], list[
             checks.append(run_check.load_check(p, modules.names()))
         except run_check.CheckError as exc:
             errors.append(str(exc))
+    available = {check.id for check in checks if "T1" in check.tiers}
+    for module in modules.modules:
+        for missing in sorted(set(module.smoke_checks or ()) - available):
+            errors.append(f"{module.name}: smoke check {missing} is missing or is outside T1")
     provided: set[tuple[str, str]] = set()
     for c in checks:
         for gid in c.guarantees:
@@ -830,7 +847,10 @@ def main(argv: list[str] | None = None) -> int:
     add_path_args(s)
     s.add_argument("--base", required=True)
     s.add_argument("--head", required=True)
-    s.add_argument("--json", action="store_true")
+    output = s.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true")
+    output.add_argument("--ids", action="store_true", help="comma-separated check IDs for Actions")
+    s.add_argument("--broad", action="store_true", help="include all T1 checks for the touched modules")
     li = sub.add_parser("lint")
     add_path_args(li)
     g = sub.add_parser("gate")
@@ -853,8 +873,13 @@ def main(argv: list[str] | None = None) -> int:
                   f"({len(m.rows())} guarantees, {len(m.ignored)} records not counted)")
             return 0
         if args.cmd == "select":
-            sel = select(paths, args.base, args.head)
-            print(json.dumps(sel, indent=2) if args.json else render_select(sel), end="" if not args.json else "\n")
+            sel = select(paths, args.base, args.head, broad=args.broad)
+            if args.ids:
+                print(",".join(check["id"] for check in sel["t1_checks"]))
+            elif args.json:
+                print(json.dumps(sel, indent=2))
+            else:
+                print(render_select(sel), end="")
             return 0
         if args.cmd == "lint":
             errors, warnings = lint(paths)

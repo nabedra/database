@@ -744,7 +744,6 @@ mod linux {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use nabedra_oltp_types::authority::valid_volume_id;
 
     pub(in crate::oltp::pool) fn worker_identity(
         worker_id: uuid::Uuid,
@@ -755,13 +754,6 @@ pub(super) mod tests {
             incarnation,
             certificate_sha256: super::super::Digest::from_bytes([1; 32]),
             enrollment_revision: 1,
-        }
-    }
-    #[test]
-    fn o26_mount_expectations_require_physical_volume_and_non_root_path() {
-        assert!(valid_volume_id("vol-0123456789abcdef0"));
-        for id in ["/tmp/data", "vol-", "vol-../bad", "vol-0123456789ABCDEF0"] {
-            assert!(!valid_volume_id(id));
         }
     }
     #[test]

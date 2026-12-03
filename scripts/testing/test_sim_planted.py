@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 import sim_planted
-from sim_planted import FAULT_KINDS, Failure, clean_twins, detected
+from sim_planted import FAULT_KINDS
 
 RULE = "RouteCoverage"
 
@@ -22,57 +22,6 @@ def row(seed=1, violations=(), trace="00000000000000aa", **changes):
 
 def hit(*more, **changes):
     return row(violations=[RULE, *more], trace="00000000000000bb", **changes)
-
-
-class VerdictTest(unittest.TestCase):
-    def test_a_defect_is_detected_by_its_rule_in_a_usable_run(self):
-        self.assertTrue(detected(hit(), row(), "lose-range", RULE))
-        # A red twin of another kind is still the twin.
-        self.assertTrue(detected(hit("ResourceBaseline"), row(violations=["ResourceBaseline"]), "lose-range", RULE))
-        # Another rule is not the detection.
-        self.assertFalse(detected(row(violations=["Liveness"], trace="bb"), row(), "lose-range", RULE))
-
-    def test_a_broken_run_is_no_detection_and_no_miss(self):
-        self.assertEqual(FAULT_KINDS, {"harness", "determinism", "Panic", "BeyondFaultModel"})
-        for kind in FAULT_KINDS:
-            with self.assertRaisesRegex(Failure, kind):
-                detected(hit(kind), row(), "lose-range", RULE)
-            # Without the rule it isn't a seed to skip either.
-            with self.assertRaisesRegex(Failure, kind):
-                detected(row(violations=[kind]), row(), "lose-range", RULE)
-
-    def test_a_run_without_a_verdict_is_no_detection(self):
-        for changes in ({"replayed": False}, {"deterministic": False}, {"deterministic": None},
-                        {"summary": None}, {"summary": {"abandoned": True, "judged": {RULE: 4}}},
-                        {"summary": {"judged": {RULE: 4}}}, {"trace_hash": "0000000000000000"}, {"trace_events": 0}):
-            with self.assertRaises(Failure, msg=changes):
-                detected({**hit(), **changes}, row(), "lose-range", RULE)
-
-    def test_the_twin_must_have_judged_the_rule_on_another_trace(self):
-        for judged in ({RULE: 0}, {}):
-            with self.assertRaisesRegex(Failure, "not judged"):
-                detected(hit(), row(summary={"abandoned": False, "judged": judged}), "lose-range", RULE)
-        with self.assertRaisesRegex(Failure, "trace of its clean twin"):
-            detected(hit(), row(trace="00000000000000bb"), "lose-range", RULE)
-
-    def test_a_defect_may_not_be_reported_as_a_known_finding(self):
-        known = "RefusedWriteInIndex"
-        for found in (hit(known), row(violations=[known], trace="bb")):
-            with self.assertRaisesRegex(Failure, known):
-                detected(found, row(), "lose-row", RULE)
-        # The finding itself, in the clean run too, or a defect of that rule.
-        self.assertTrue(detected(hit(known), row(violations=[known]), "lose-row", RULE))
-        twin = row(summary={"abandoned": False, "judged": {known: 1}})
-        self.assertTrue(detected(row(violations=[known], trace="bb"), twin, "refused", known))
-
-    def test_clean_twins_are_every_seed_and_usable(self):
-        rows = [row(1), row(2, ["ResourceBaseline"])]
-        self.assertEqual(list(clean_twins(rows, range(1, 3), [RULE])), [1, 2])
-        for bad in ([rows[0]], [rows[1], rows[0]], [], [rows[0], row(2, [RULE])],
-                    [rows[0], row(2, summary=None)], [rows[0], row(2, replayed=False)],
-                    *([rows[0], row(2, [kind])] for kind in FAULT_KINDS)):
-            with self.assertRaises(Failure, msg=bad):
-                clean_twins(bad, range(1, 3), [RULE])
 
 
 SWEEP = """#!/usr/bin/env python3

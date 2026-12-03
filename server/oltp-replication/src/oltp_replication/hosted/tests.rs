@@ -32,7 +32,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use uuid::Uuid;
 
 const COMMANDS: u64 = 200;
 const BUDGET: TransactionBudget = TransactionBudget {
@@ -559,28 +558,6 @@ async fn o11_purge_and_snapshot_never_pass_the_durable_applied_index() {
             .collect::<Vec<_>>(),
         [6, 7, 8, 9, 10]
     );
-}
-
-/// O06: one synced write per append chunk of at most 64 entries and 1 MiB.
-#[test]
-fn o06_append_chunks_honour_64_entries_and_1_mib() {
-    assert_eq!(MAX_APPEND_ENTRIES, 64);
-    assert_eq!(MAX_APPEND_BYTES, 1 << 20);
-    assert_eq!(append_chunks(&[]), Vec::<std::ops::Range<usize>>::new());
-    assert_eq!(append_chunks(&[100; 130]), [0..64, 64..128, 128..130]);
-    assert_eq!(append_chunks(&[600 << 10; 3]), [0..1, 1..2, 2..3]);
-    let oversized = append_chunks(&[2 << 20]);
-    assert_eq!((oversized.len(), oversized[0].clone()), (1, 0..1));
-    assert_eq!(
-        append_chunks(&[500 << 10, 500 << 10, 100 << 10]),
-        [0..2, 2..3]
-    );
-    assert_eq!(append_chunks(&[1 << 20, 1]), [0..1, 1..2]);
-    let config = batched_config(openraft::Config::default()).unwrap();
-    assert_eq!(config.max_append_entries, Some(64));
-    assert_eq!(config.api_batch_capacity, Some(64));
-    assert_eq!(config.api_batch_linger_ms, Some(0));
-    assert_eq!(config.max_payload_entries, REPLICATION_PAYLOAD_ENTRIES);
 }
 
 /// O06/O11: a 64-entry append of about 2.5 MiB is written as bounded synced

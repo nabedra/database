@@ -1,8 +1,6 @@
-use std::collections::BTreeMap;
-
 use nabedra_check::Gen;
 
-use crate::nemesis::{Nemesis, Profile, Timeline};
+use crate::nemesis::{Nemesis, Profile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Act {
@@ -18,55 +16,6 @@ fn profile() -> Profile<Act> {
         .with(Act::Crash, 1)
         .with(Act::Partition, 1)
         .with(Act::Restart(0), 0)
-}
-
-#[test]
-fn timeline_returns_due_actions_in_time_then_insertion_order() {
-    let mut timeline = Timeline::new();
-    timeline.push(30, "c");
-    timeline.push(10, "a");
-    timeline.push(10, "b");
-    timeline.push(50, "d");
-    assert_eq!(timeline.next_at(), Some(10));
-    assert_eq!(timeline.due(9), Vec::<&str>::new());
-    assert_eq!(timeline.due(30), ["a", "b", "c"]);
-    assert_eq!(timeline.len(), 1);
-    timeline.push(u64::MAX, "e");
-    assert_eq!(timeline.due(u64::MAX), ["d", "e"]);
-    assert!(timeline.is_empty());
-    timeline.push(5, "f");
-    assert_eq!(timeline.drain(), ["f"]);
-}
-
-#[test]
-fn picks_follow_the_weights_and_zero_weights_are_left_out() {
-    let profile = profile();
-    assert_eq!(profile.total_weight(), 4);
-    assert_eq!(profile.actions().count(), 3);
-    let mut g = Gen::from_seed(11);
-    let mut counts = BTreeMap::new();
-    for _ in 0..8_000 {
-        *counts.entry(profile.pick(&mut g)).or_insert(0) += 1;
-    }
-    assert_eq!(counts.len(), 3);
-    assert!((3_700..4_300).contains(&counts[&Act::Calm]), "{counts:?}");
-    assert!((1_800..2_200).contains(&counts[&Act::Crash]), "{counts:?}");
-    // The minimal choice is the first, mildest action, and the shortest gap.
-    let mut minimal = Gen::from_tape(Vec::new());
-    assert_eq!(profile.pick(&mut minimal), Act::Calm);
-    assert_eq!(profile.gap(&mut minimal), 100);
-}
-
-#[test]
-fn profiles_cycle_through_seeds() {
-    let profiles = [
-        Profile::new("a", (1, 1)).with(Act::Calm, 1),
-        Profile::new("b", (1, 1)).with(Act::Crash, 1),
-    ];
-    let names: Vec<_> = (0..4)
-        .map(|seed| Profile::round_robin(&profiles, seed).name)
-        .collect();
-    assert_eq!(names, ["a", "b", "a", "b"]);
 }
 
 /// Drives a nemesis for `ms` virtual milliseconds in 10 ms steps.

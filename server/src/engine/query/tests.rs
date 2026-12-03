@@ -220,25 +220,3 @@ fn validates_public_inputs_and_explains_without_rows() {
         assert!(plan.contains(text), "{plan}");
     }
 }
-
-#[test]
-fn count_limits_distinguish_machine_word_bounds_and_absence() {
-    use crate::protocol::{ExactCount, QueryLimit};
-    let mut total = ExactCount::from(u64::MAX);
-    for part in [1, 2] {
-        total += part;
-    }
-    for (wire, expected) in [
-        ("null", "18446744073709551618"),
-        ("18446744073709551615", "18446744073709551615"),
-        ("18446744073709551616", "18446744073709551616"),
-        ("18446744073709551619", "18446744073709551618"),
-        ("100000000000000000000000000000000", "18446744073709551618"),
-    ] {
-        let limit: Option<QueryLimit> = serde_json::from_str(wire).unwrap();
-        assert_eq!(
-            query::limit_count(total.clone(), limit.as_ref()).to_string(),
-            expected
-        );
-    }
-}

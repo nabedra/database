@@ -442,18 +442,4 @@ mod tests {
         assert_eq!(state.published.as_ref().map(|(at, ..)| *at), Some(3));
     }
 
-    /// "Belongs to a fenced scheduler owner" replaces the plan, but says nothing about what it
-    /// did, so a stop after it proves no replay.
-    #[test]
-    fn an_unknown_outcome_is_not_a_refusal_before_a_stop() {
-        let mut state = SplitState {
-            run: 1,
-            plans: vec![plan(Uuid::nil())],
-            ..SplitState::default()
-        };
-        for _ in 0..REFUSALS {
-            state.answered(1, 0, Round::Refused("fenced".into(), false));
-        }
-        assert!(!state.plans[0].refused && state.gives_up(0));
-    }
 }

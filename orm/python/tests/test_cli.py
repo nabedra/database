@@ -50,8 +50,9 @@ class CliTests(unittest.TestCase):
         path.chmod(0o700)
         return path
 
-    def start(self, *args, code=None):
-        command = [sys.executable, "-m", "nabedra.cli", "database", *args]
+    def start(self, *args, code=None, database=True):
+        prefix = ["database"] if database else []
+        command = [sys.executable, "-m", "nabedra.cli", *prefix, *args]
         if code is not None:
             command = [sys.executable, "-c", code]
         process = subprocess.Popen(command, cwd=self.root, env=self.env,
@@ -146,6 +147,19 @@ class CliTests(unittest.TestCase):
             self.assertIn("error:", err)
             self.assertLess(len(err), 1000)
         self.assertFalse(self.state.exists())
+
+    def test_grouped_commands_and_version_output(self):
+        for command in ("init", "serve", "doctor", "worker", "cluster"):
+            status, out, err = self.finish(self.start(command, "--help"))
+            self.assertEqual((status, err), (0, ""))
+            self.assertIn(f"database {command}", out)
+        for database, command in ((False, "init"), (True, "database"), (True, "migrate")):
+            status, _, _ = self.finish(self.start(command, database=database))
+            self.assertEqual(status, 2)
+        for database in (True, False):
+            status, out, err = self.finish(self.start("--version", "--json", database=database))
+            self.assertEqual((status, err), (0, ""))
+            self.assertEqual(json.loads(out)["cli"], CLI_VERSION)
 
 
 if __name__ == "__main__":

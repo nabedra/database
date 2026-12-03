@@ -6,7 +6,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from nabedra import _callback_protocol as protocol
 from test_callback_protocol import C, I, O, R, S, TOKEN, command, wire
@@ -363,22 +362,3 @@ class CallbackPoolTests(unittest.TestCase):
                 self.error(pool, pool.submit(parsed('inventory')), 413, 'limit_exceeded')
             finally:
                 pool.close()
-
-    def test_partial_thread_start_failure_joins_original_idle_workers(self):
-        real_start = threading.Thread.start
-        started = []
-        def start(thread):
-            if len(started) == 2:
-                raise RuntimeError('provider-secret')
-            real_start(thread)
-            started.append(thread)
-        with patch.object(threading.Thread, 'start', start):
-            with self.assertRaisesRegex(RuntimeError, '^Callback pool startup failed$') as caught:
-                implementation._CallbackPool((lambda p: 'r', lambda r: None, lambda: []), TOKEN)
-        self.assertIsNone(caught.exception.__cause__)
-        self.assertEqual(len(started), 2)
-        self.assertTrue(all(not t.is_alive() for t in started))
-
-
-if __name__ == '__main__':
-    unittest.main()

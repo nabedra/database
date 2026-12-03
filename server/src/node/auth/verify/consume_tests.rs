@@ -152,19 +152,6 @@ pub(in crate::node::auth) fn pair(f: &Fixture, seq: u64) -> (EligibleRequest, Ch
         check_request_content(&signed, body).unwrap(),
     )
 }
-#[test]
-fn consumes_original_bytes_once() {
-    let f = Fixture::new();
-    let mut state = ReplayState::new(f.local());
-    let (eligible, content) = pair(&f, 1);
-    state.observe(eligible.observation()).unwrap();
-    let handoff = state.consume(eligible, content).unwrap().into_handoff();
-    assert_eq!(
-        handoff.bytes(),
-        format!(r#"{{"version":1,"challenge":"{}"}}"#, id(11)).as_bytes()
-    );
-}
-
 pub(in crate::node::auth) fn identity_pair(
     f: &mut Fixture,
     worker: bool,

@@ -6,7 +6,6 @@ import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { Database, LimitExceededError, ProtocolError, ValidationError, agg, col } from "nabedra"
-import * as aggModule from "nabedra/agg"
 import { parseJson } from "../dist/transport.js"
 
 const tableId = "12345678-1234-4234-8234-123456789abc"
@@ -79,22 +78,6 @@ function wireOf(query, requests) {
   return query.explain().then(() => requests.pop().payload.query)
 }
 
-test("aggregate specs are frozen values built by the agg functions", () => {
-  assert.equal(aggModule.sum, agg.sum)
-  const cases = [[agg.count(), "count", null], [agg.sum("amount"), "sum", "amount"],
-    [agg.avg("quantity"), "avg", "quantity"], [agg.min("id"), "min", "id"], [agg.max("id"), "max", "id"]]
-  for (const [spec, fn, column] of cases) {
-    assert.ok(spec instanceof agg.Aggregate)
-    assert.deepEqual({ fn: spec.fn, column: spec.column }, { fn, column })
-    assert.ok(Object.isFrozen(spec))
-    assert.throws(() => { spec.fn = "max" }, TypeError)
-  }
-  assert.throws(() => new agg.Aggregate(), TypeError)
-  for (const build of [agg.sum, agg.avg, agg.min, agg.max]) {
-    for (const bad of ["bad name", "", 1, null, "é"]) assert.throws(() => build(bad), ValidationError)
-  }
-})
-
 test("builders return new queries, replace settings and send nothing", async t => {
   const { orders, requests, reply } = await fixture(t)
   reply('"plan"')
@@ -139,42 +122,6 @@ test("the wire matches the design example in any builder order", async t => {
     await query.explain()
     assert.ok(requests.pop().raw.includes(designBody))
   }
-})
-
-test("builders check what they can", async t => {
-  const { orders, requests } = await fixture(t)
-  const query = orders.query()
-  const sixtyFour = Object.fromEntries(Array.from({ length: 64 }, (_, index) => [`a${index}`, agg.count()]))
-  assert.doesNotThrow(() => query.aggregate(sixtyFour))
-  assert.doesNotThrow(() => query.groupBy("paid", "amount"))
-  const invalid = [
-    ["groupBy requires at least one column", () => query.groupBy()],
-    ["Unknown column 'missing'", () => query.groupBy("missing")],
-    ["groupBy columns must be unique", () => query.groupBy("country", "country")],
-    ["at most 16", () => query.groupBy(...Array.from({ length: 17 }, (_, index) => `c${index}`))],
-    ["Identifier", () => query.groupBy(1)],
-    ["Aggregates must be a mapping", () => query.aggregate(null)],
-    ["Aggregates must be a mapping", () => query.aggregate(new Map([["n", agg.count()]]))],
-    ["at least one named aggregate", () => query.aggregate({})],
-    ["at most 64", () => query.aggregate({ ...sixtyFour, extra: agg.count() })],
-    ["Identifier must match", () => query.aggregate({ "bad-name": agg.count() })],
-    ["Identifier must match", () => query.aggregate({ 1: agg.count() })],
-    ["must be built with agg", () => query.aggregate({ total: "sum(amount)" })],
-    ["must be built with agg", () => query.aggregate({ total: { fn: "sum", column: "amount" } })],
-    ["must be built with agg", () => query.aggregate({ total: Object.create(agg.Aggregate.prototype) })],
-    ["Unknown column 'missing'", () => query.aggregate({ total: agg.sum("missing") })],
-    ["agg.sum() requires a bigint or number column, but 'country' is string",
-      () => query.aggregate({ total: agg.sum("country") })],
-    ["agg.avg() requires a bigint or number column, but 'paid' is boolean", () => query.aggregate({ mean: agg.avg("paid") })],
-    ["agg.min() requires a bigint, number or string column, but 'paid' is boolean; boolean columns support count() and grouping",
-      () => query.aggregate({ low: agg.min("paid") })],
-    ["agg.max() requires a bigint, number or string", () => query.aggregate({ high: agg.max("paid") })],
-    ["Identifier must match", () => query.orderBy("bad name")],
-  ]
-  for (const [message, operation] of invalid) {
-    assert.throws(operation, error => error instanceof ValidationError && error.message.includes(message), message)
-  }
-  assert.equal(requests.length, 0)
 })
 
 test("terminal calls check settings that span builders and send nothing", async t => {

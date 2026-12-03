@@ -359,6 +359,38 @@ fn ns_unit_submit_replay_round_trip_with_scopes_and_locators() {
     );
     drop(journal);
 
+    // Check the persisted bytes with a bitwise CRC-32C independent of the journal's
+    // checksum implementation, so matching encoder and decoder errors cannot pass.
+    let masked_crc = |bytes: &[u8]| {
+        let mut crc = !0u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0x82f6_3b78 };
+            }
+        }
+        (!crc).rotate_right(15).wrapping_add(0xa282_ead8)
+    };
+    let (segment, record_at) = records[0].record_at.unwrap();
+    let bytes = std::fs::read(seg_path(dir.path(), segment)).unwrap();
+    let copy_a = &bytes[..44];
+    let copy_b = &bytes[format::BLOCK as usize..format::BLOCK as usize + 44];
+    assert_eq!(copy_a, copy_b);
+    assert_eq!(&copy_a[..8], b"NBKVJNL1");
+    assert_eq!(&copy_a[40..], &masked_crc(&copy_a[..40]).to_le_bytes());
+    let record_at = record_at as usize;
+    let payload_at = record_at + format::RECORD_HEADER_LEN + records[0].scope.len();
+    let payload = &bytes[payload_at..payload_at + records[0].data.len()];
+    assert_eq!(payload, records[0].data);
+    assert_eq!(
+        &bytes[record_at..record_at + 4],
+        &masked_crc(&bytes[record_at + 4..payload_at]).to_le_bytes()
+    );
+    assert_eq!(
+        &bytes[record_at + 4..record_at + 8],
+        &masked_crc(payload).to_le_bytes()
+    );
+
     let (journal, report, sink2) = open(real(), dir.path(), small(), 0).unwrap();
     assert_eq!(report.tail, TailOutcome::Clean);
     assert_eq!(report.replayed_records, 2);
