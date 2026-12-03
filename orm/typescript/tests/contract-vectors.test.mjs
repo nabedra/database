@@ -24,7 +24,7 @@ async function runOlap(url, action, input) {
       return (await db.tables()).map(table => ({ name: table.name, table_id: table.id }))
     }
     if (action === "create" || action === "insert_many" || action === "drop") {
-      const table = await db.createTable(input.monitor_table, { active: "bool", age: "int64", id: "utf8" }, "id")
+      const table = await db.createTable(input.monitor_table, { active: Boolean, age: BigInt, id: String }, "id")
       if (action === "create") return { name: table.name, table_id: table.id }
       if (action === "insert_many") {
         return await table.insertMany([
