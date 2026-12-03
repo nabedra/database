@@ -15,6 +15,7 @@ use crate::oltp_replication::{
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use std::sync::atomic::AtomicU64;
 use tokio::{net::TcpListener, sync::oneshot};
+use uuid::Uuid;
 
 struct Peers(BTreeMap<Uuid, WorkerEnrollment>);
 impl PeerDirectory for Peers {
