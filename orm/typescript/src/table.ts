@@ -1,7 +1,9 @@
 import { LimitExceededError, ProtocolError, ValidationError } from "./errors.js"
 import type { AggregatesOf } from "./agg.js"
 import type { Expr } from "./expr.js"
-import { buildJoin, type JoinOptions, type JoinQuery } from "./join.js"
+import {
+  buildJoin, type GroupedJoinOptions, type JoinGroup, type JoinOptions, type JoinPair, type JoinQuery, type RawJoinOptions,
+} from "./join.js"
 import { Query } from "./query.js"
 import { encodeJson, type JsonObject, type Transport } from "./transport.js"
 import {
@@ -149,6 +151,15 @@ export class Table<
   }
 
   /** Build a bounded native inner join. Omitted raw sides use sorted schema columns. */
+  innerJoin<R extends Schema, RK extends Column<R>, RN extends string>(
+    right: Table<R, RK, RN>, options: RawJoinOptions,
+  ): JoinQuery<JoinPair[]>
+  innerJoin<R extends Schema, RK extends Column<R>, RN extends string>(
+    right: Table<R, RK, RN>, options: GroupedJoinOptions,
+  ): JoinQuery<JoinGroup[]>
+  innerJoin<R extends Schema, RK extends Column<R>, RN extends string>(
+    right: Table<R, RK, RN>, options: JoinOptions,
+  ): JoinQuery
   innerJoin<R extends Schema, RK extends Column<R>, RN extends string>(
     right: Table<R, RK, RN>, options: JoinOptions,
   ): JoinQuery {

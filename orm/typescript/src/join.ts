@@ -6,20 +6,26 @@ type Side = "left" | "right"
 type QualifiedColumn = readonly [Side, string]
 type Aggregate = readonly ["count"] | readonly ["sum", Side, string]
 
-export type JoinOptions = {
+type JoinKeys = {
   leftOn: string
   rightOn: string
-} & ({
+}
+
+export type RawJoinOptions = JoinKeys & {
   leftColumns?: readonly string[]
   rightColumns?: readonly string[]
   groupBy?: never
   aggregates?: never
-} | {
+}
+
+export type GroupedJoinOptions = JoinKeys & {
   groupBy: readonly QualifiedColumn[]
   aggregates: Readonly<Record<string, Aggregate>>
   leftColumns?: never
   rightColumns?: never
-})
+}
+
+export type JoinOptions = RawJoinOptions | GroupedJoinOptions
 
 export type JoinPair = [left: (Scalar | null)[], right: (Scalar | null)[]]
 export interface JoinGroup {
@@ -42,6 +48,8 @@ interface CheckedColumn {
 type Output =
   | { kind: "rows"; left: CheckedColumn[]; right: CheckedColumn[] }
   | { kind: "grouped"; columns: [Side, CheckedColumn][]; aggregates: [label: string, sum: QualifiedColumn | null][] }
+
+type JoinResult = JoinPair[] | JoinGroup[]
 
 function column(table: JoinTable, columnName: unknown): CheckedColumn {
   const name = validateIdentifier(columnName)
@@ -70,7 +78,7 @@ function values(data: unknown, columns: CheckedColumn[]): (Scalar | null)[] {
 type Input = { table_id: string; key: string }
 
 /** An immutable native join request. Collect returns one complete bounded result. */
-export class JoinQuery {
+export class JoinQuery<Result extends JoinResult = JoinResult> {
   readonly #transport: Transport
   readonly #left: Input
   readonly #right: Input
@@ -86,14 +94,14 @@ export class JoinQuery {
     Object.freeze(this)
   }
 
-  limit(n: number | bigint): JoinQuery {
+  limit(n: number | bigint): JoinQuery<Result> {
     if (!(typeof n === "bigint" ? n >= 0n : Number.isSafeInteger(n) && n >= 0)) {
       throw new ValidationError("Join limit must be a nonnegative integer")
     }
-    return new JoinQuery(this.#transport, this.#left, this.#right, this.#output, n)
+    return new JoinQuery<Result>(this.#transport, this.#left, this.#right, this.#output, n)
   }
 
-  collect(): Promise<JoinPair[] | JoinGroup[]> {
+  collect(): Promise<Result> {
     const output = this.#output
     const encode: JsonObject = output.kind === "rows"
       ? { kind: "rows", left_columns: output.left.map(col => col.name), right_columns: output.right.map(col => col.name) }
@@ -102,7 +110,7 @@ export class JoinQuery {
             ? { fn: "count", label } : { fn: "sum", label, column: { side: sum[0], column: sum[1] } }) }
     return this.#transport.join(
       { left: this.#left, right: this.#right, limit: this.#limit, output: encode },
-      data => output.kind === "rows" ? this.#rows(data, output) : this.#groups(data, output),
+      data => (output.kind === "rows" ? this.#rows(data, output) : this.#groups(data, output)) as Result,
     )
   }
 

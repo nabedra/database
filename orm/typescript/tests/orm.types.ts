@@ -19,8 +19,21 @@ const sameMode: "oltp" | "olap" = new Database("https://example.test", "token", 
 void sameMode
 const users = await db.createTable("users", { id: String, age: BigInt, active: Boolean, score: Number }, "id")
 const table: Table<{ id: StringConstructor; age: BigIntConstructor; active: BooleanConstructor; score: NumberConstructor }, "id"> = users
-await table.innerJoin(users, { leftOn: "id", rightOn: "id" }).collect()
-await table.innerJoin(users, { leftOn: "id", rightOn: "id", rightColumns: ["age"] }).collect()
+const rawJoin = table.innerJoin(users, { leftOn: "id", rightOn: "id" }).limit(1)
+for (const [left, right] of await rawJoin.collect()) {
+  const pair: Scalar | null = left[0] ?? right[0] ?? null
+  void pair
+}
+const explicitJoin = table.innerJoin(users, { leftOn: "id", rightOn: "id", rightColumns: ["age"] })
+for (const [, right] of await explicitJoin.collect()) void right[0]
+const groupedJoin = table.innerJoin(users, {
+  leftOn: "id", rightOn: "id", groupBy: [["left", "active"]], aggregates: { count: ["count"] },
+}).limit(1)
+for (const { key, values } of await groupedJoin.collect()) {
+  const count: bigint | null = values.count
+  void key
+  void count
+}
 // @ts-expect-error Raw projections and grouped aggregation cannot be combined.
 table.innerJoin(users, { leftOn: "id", rightOn: "id", rightColumns: ["age"], groupBy: [["left", "active"]], aggregates: { count: ["count"] } })
 await table.insert({ id: "ada", age: 25n, active: true, score: 100 })

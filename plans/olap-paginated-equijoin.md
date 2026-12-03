@@ -6,6 +6,11 @@ This is the public join design for large tables. The [bounded prototype](olap-na
 
 ## SDK contract
 
+The bounded `collect()` return type follows the selected output in both SDKs:
+raw joins return positional pairs and grouped joins return group records.
+Applying a logical limit preserves that result type. A full result that
+exceeds its response reservation raises `LimitExceededError`.
+
 Expose the same table-handle join builder in Python and TypeScript. The builder mirrors Query's `collect()`, logical `limit(n)` and batched `stream()`. For example, Python can use `with supplies.inner_join(nations, left_on="nation_id", right_on="id", left_columns=["id"], right_columns=["name"]).stream(batch_rows=500) as batches:` and TypeScript can use `for await (const batch of supplies.innerJoin(nations, options).stream({ batchRows: 500 }))`. Both yield batches of joined rows, and context exit or iterator return closes the cursor. A low-level explicit cursor interface supports resumable exports and API pagination. Names are illustrative pending approval. Each page carries rows and an opaque next cursor or EOF. Reuse an open operation ID for a lost open reply. Bind the open request to immutable table generation UUIDs, both selected key columns and qualified projections, namespace, caller, expected cluster run, and the page envelope. A page request carries no mutable query parameters. Page size has a row target and hard byte ceiling, so join batches can be short before EOF. A single projected row wider than the byte ceiling produces a typed error before publishing that page. The caller's optional logical limit applies to output rows or finished groups independently of the transport batch size. Collect assembles all pages in caller memory. Existing single-table streams retain their own batch and aggregate rules.
 
 Two-role tuples preserve left/right column positions and all duplicate matches. The key is one equal-type int64, bool or UTF-8 column, with NULL excluded and no coercion. No SQL order is promised. For a live cursor, each snapshot and physical execution plan fix the order from the first page through EOF. Continuation tokens are bound to that cursor and normalized query. Resuming the same cursor never silently opens a new snapshot.
