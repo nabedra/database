@@ -258,7 +258,8 @@ impl<B: ObjectStore + 'static> Engine<B> {
         {
             return Ok(ExactCount::ZERO);
         }
-        if let Some(total) = index_count(self.storage(), self.worker_pool(), snapshot, &query).await?
+        if let Some(total) =
+            index_count(self.storage(), self.worker_pool(), snapshot, &query).await?
         {
             return Ok(query::limit_count(total, limit.as_ref()));
         }
@@ -469,8 +470,14 @@ pub(crate) async fn index_count<B: ObjectStore>(
     if query.filter.is_some() || query.is_aggregate() {
         return Ok(None);
     }
-    let index =
-        open_accounted_index(storage, pool, snapshot.descriptor.id, &snapshot.index, false).await?;
+    let index = open_accounted_index(
+        storage,
+        pool,
+        snapshot.descriptor.id,
+        &snapshot.index,
+        false,
+    )
+    .await?;
     let totals = index.totals().await.map_err(storage_failure)?;
     Ok(Some(totals.row_count))
 }

@@ -1,6 +1,7 @@
 """Local API/two-worker acceptance with contention, replay and owned shutdown."""
 import argparse
 import concurrent.futures
+import contextlib
 import http.client
 import json
 import os
@@ -9,6 +10,7 @@ import select
 import signal
 import socket
 import socketserver
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -26,6 +28,7 @@ class FrontDoor(socketserver.ThreadingTCPServer):
         super().__init__(("127.0.0.1", 0), Forward)
         self.target = None
         self.requests = []
+        self.shard_gets = 0
         self.lock = threading.Lock()
         self.drop_response = None
         self.catalog_gate = None
@@ -90,6 +93,8 @@ class Forward(socketserver.BaseRequestHandler):
                                         receiver = auth["receiver"]["node_id"]
                                 with self.server.lock:
                                     self.server.requests.append((path, sender, receiver))
+                                    if method == b"GET" and path.endswith(".parquet"):
+                                        self.server.shard_gets += 1
                                     gate = self.server.catalog_gate
                                     if gate is not None and method == b"GET" and path.endswith("/catalog.json"):
                                         rendezvous = gate["barrier"]
@@ -181,6 +186,26 @@ def call(base, operation, payload, token, request_id=None, *, timeout=30):
         conn.close()
 
 
+def check_count_root_faults(database, table, api_url, query, token):
+    with contextlib.closing(sqlite3.connect(database)) as store:
+        head_key = f"acceptance/table-control/heads/{table}.json"
+        head = json.loads(store.execute("SELECT body FROM objects WHERE key = ?", (head_key,)).fetchone()[0])
+        root = f"acceptance/tables/{table}/index/{head['snapshot']['index']['root']}"
+        body, generation = store.execute("SELECT body, generation FROM objects WHERE key = ?", (root,)).fetchone()
+        try:
+            with store:
+                store.execute("DELETE FROM objects WHERE key = ?", (root,))
+            status, value = call(api_url, "query.count", query, token)
+            assert status == 503 and value["error"]["code"] == "storage_unavailable", value
+            with store:
+                store.execute("INSERT INTO objects VALUES (?, ?, ?)", (root, b"damaged", generation))
+            status, value = call(api_url, "query.count", query, token)
+            assert status == 503 and value["error"]["code"] == "storage_unavailable", value
+        finally:
+            with store:
+                store.execute("INSERT OR REPLACE INTO objects VALUES (?, ?, ?)", (root, body, generation))
+
+
 def run(binary):
     children, doors, stalled, channels = [], [], [], []
     channel = None
@@ -266,6 +291,15 @@ def run(binary):
                 "key": "id", "format": "parquet"}, auth["data_token"])
             assert status == 200, value
             table = value["data"]["id"]
+            query = {"table_id": table, "query": {"select": None, "filter": None,
+                                                  "group_by": None, "aggregates": None,
+                                                  "order_by": None, "limit": None}}
+            def check_count(expected, **changes):
+                payload = dict(query, query=dict(query["query"], **changes))
+                status, value = call(api_door.url, "query.count", payload, auth["data_token"])
+                assert status == 200 and value["data"] == str(expected), value
+
+            check_count(0)
             rows = [{"id": n, "text": "row-%04d" % n + "x" * 90} for n in range(120)]
             request_id = str(uuid.uuid4())
             payload = {"table_id": table, "rows": rows}
@@ -275,12 +309,20 @@ def run(binary):
                         auth["data_token"], request_id) == result
             status, value = call(api_door.url, "table.get", {"table_id": table, "key": 17}, auth["data_token"])
             assert status == 200 and value["data"] == rows[17], value
-            query = {"table_id": table, "query": {"select": None, "filter": None,
-                                                  "group_by": None, "aggregates": None, "order_by": None, "limit": None}}
             status, value = call(api_door.url, "query.collect", query, auth["data_token"])
             assert status == 200 and value["data"] == rows, value
-            status, value = call(api_door.url, "query.count", query, auth["data_token"])
-            assert status == 200 and value["data"] == str(len(rows)), value
+            with store_door.lock:
+                before = store_door.shard_gets
+            check_count(len(rows))
+            check_count(1, limit=1)
+            check_count(0, limit=0)
+            check_count(len(rows), limit=18446744073709551616)
+            check_count_root_faults(root / "objects.sqlite", table, api_door.url, query, auth["data_token"])
+            with store_door.lock:
+                assert store_door.shard_gets == before, "plain count downloaded a shard"
+            check_count(10, filter={"op": "ge", "column": "id", "value": 110})
+            with store_door.lock:
+                assert store_door.shard_gets > before, "filtered count did not scan"
             # A partition worker detects an existing primary key. A stale
             # table ID is detected by the coordinator. Both must preserve
             # their own diagnostics through queued settlement and public HTTP.
@@ -312,6 +354,7 @@ def run(binary):
             assert gate["reads"] == 2, "both coordinators must capture the catalog before either publishes"
             rows.extend([{"id": n, "text": "competing"} for n in [120, 121]])
             assert call(api_door.url, "query.collect", query, auth["data_token"])[1]["data"] == rows
+            check_count(len(rows))
 
             # Suppress a complete committed response at the actual API TCP door.
             # The caller sees EOF, while the fixture retains the exact lost result.
@@ -371,7 +414,7 @@ def run(binary):
                 child.send_signal(signal.SIGTERM)
             for child in workers:
                 assert child.wait(timeout=30) == 0
-            passed = "PASS: public data/peer jobs, competing mutations, lost-response exact replay across API restart and process shutdown"
+            passed = "PASS: public data/peer jobs, pinned counts, competing mutations, lost-response exact replay across API restart and process shutdown"
         finally:
             for owned_channel in channels:
                 owned_channel.close()
