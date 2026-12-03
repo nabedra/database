@@ -15,7 +15,7 @@ credentials supplied by server middleware.
 Install from PyPI with Python 3.11+:
 
 ```sh
-python3.11 -m pip install 'nabedra[database]==0.4.0'
+python3.11 -m pip install 'nabedra[database]==0.5.0'
 export NABEDRA_TOKEN='<same-token-configured-on-your-server>'
 ```
 
@@ -29,7 +29,7 @@ The Python package does not bundle the Rust server. To run a server locally,
 install the published crate separately with Cargo:
 
 ```sh
-cargo install nabedra-database --version 0.4.0 --locked
+cargo install nabedra-database --version 0.5.0 --locked
 nabedra-db --version
 ```
 
