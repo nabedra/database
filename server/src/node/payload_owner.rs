@@ -1595,12 +1595,15 @@ async fn run(pool: &WorkerPool, slot: &Arc<Slot>, work: Work) -> Result<Reply> {
         Work::Command(Command::ReadNext | Command::ReadAggregate) => MAX_DATA_BYTES as u64,
         Work::Command(Command::NextPart) => {
             let disk = slot.disk.lock().map_err(|_| OwnerError::Invalid)?;
-            let Processor::Sending(sending) =
-                &disk.as_ref().ok_or(OwnerError::Invalid)?.processor
+            let Processor::Sending(sending) = &disk.as_ref().ok_or(OwnerError::Invalid)?.processor
             else {
                 return Err(OwnerError::Invalid);
             };
-            let part = sending.parts.as_slice().first().ok_or(OwnerError::Invalid)?;
+            let part = sending
+                .parts
+                .as_slice()
+                .first()
+                .ok_or(OwnerError::Invalid)?;
             // JSON can escape each byte of a range key into six bytes.
             2 * crate::engine::staged_part_memory(&part.metadata().range)
         }
@@ -1800,48 +1803,42 @@ async fn upload_staged(
                 .await
                 .map_err(|_| OwnerError::Refused)?;
             let ((meta, bytes), _charge) = pool
-                .submit_buffered(
-                    request,
-                    1,
-                    vec![charge],
-                    budget,
-                    move |_, _| {
-                        let (meta, mut reader) = part.into_reader().map_err(|_| {
+                .submit_buffered(request, 1, vec![charge], budget, move |_, _| {
+                    let (meta, mut reader) = part.into_reader().map_err(|_| {
+                        crate::protocol::ProtocolError::new(
+                            crate::protocol::ErrorCode::StorageUnavailable,
+                            "staged partition unavailable",
+                            crate::protocol::Outcome::NotApplied,
+                        )
+                    })?;
+                    crate::scheduling::check_task_memory(
+                        meta.byte_size.checked_mul(3).ok_or_else(|| {
                             crate::protocol::ProtocolError::new(
-                                crate::protocol::ErrorCode::StorageUnavailable,
-                                "staged partition unavailable",
+                                crate::protocol::ErrorCode::LimitExceeded,
+                                "staged bytes exceed limit",
+                                crate::protocol::Outcome::NotApplied,
+                            )
+                        })?,
+                    )?;
+                    let mut bytes = Vec::new();
+                    bytes
+                        .try_reserve_exact(meta.byte_size as usize)
+                        .map_err(|_| {
+                            crate::protocol::ProtocolError::new(
+                                crate::protocol::ErrorCode::LimitExceeded,
+                                "staged allocation limit",
                                 crate::protocol::Outcome::NotApplied,
                             )
                         })?;
-                        crate::scheduling::check_task_memory(
-                            meta.byte_size.checked_mul(3).ok_or_else(|| {
-                                crate::protocol::ProtocolError::new(
-                                    crate::protocol::ErrorCode::LimitExceeded,
-                                    "staged bytes exceed limit",
-                                    crate::protocol::Outcome::NotApplied,
-                                )
-                            })?,
-                        )?;
-                        let mut bytes = Vec::new();
-                        bytes
-                            .try_reserve_exact(meta.byte_size as usize)
-                            .map_err(|_| {
-                                crate::protocol::ProtocolError::new(
-                                    crate::protocol::ErrorCode::LimitExceeded,
-                                    "staged allocation limit",
-                                    crate::protocol::Outcome::NotApplied,
-                                )
-                            })?;
-                        reader.read_to_end(&mut bytes).map_err(|_| {
-                            crate::protocol::ProtocolError::new(
-                                crate::protocol::ErrorCode::StorageUnavailable,
-                                "staged partition unavailable",
-                                crate::protocol::Outcome::NotApplied,
-                            )
-                        })?;
-                        Ok((meta, bytes))
-                    },
-                )
+                    reader.read_to_end(&mut bytes).map_err(|_| {
+                        crate::protocol::ProtocolError::new(
+                            crate::protocol::ErrorCode::StorageUnavailable,
+                            "staged partition unavailable",
+                            crate::protocol::Outcome::NotApplied,
+                        )
+                    })?;
+                    Ok((meta, bytes))
+                })
                 .await
                 .map_err(|_| OwnerError::Invalid)?
                 .receive()
@@ -3030,6 +3027,19 @@ impl PayloadOwners {
     }
 }
 impl PayloadLease {
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) fn join_spool_operation(&self, limits: SpoolLimits) -> Result<Arc<SpoolOperation>> {
+        if self.slot.kind != Kind::Process || self.slot.cancelled() {
+            return Err(OwnerError::Refused);
+        }
+        let disk = self.slot.disk.lock().map_err(|_| OwnerError::Invalid)?;
+        let spool = disk
+            .as_ref()
+            .and_then(|current| current.spool.as_ref())
+            .ok_or(OwnerError::Refused)?;
+        Ok(Arc::new(spool.operation(limits)))
+    }
+
     #[allow(dead_code)] // R07 consumes this along with configured storage/catalog completion.
     pub(super) async fn process_ready(&mut self) -> Result<ProcessReady> {
         if !matches!(self.ready().await?, Reply::Ready) {

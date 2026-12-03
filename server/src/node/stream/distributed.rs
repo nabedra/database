@@ -1260,11 +1260,13 @@ async fn collect_join(
             Ok(())
         }
     };
-    let encoded = join::run_scoped(store, pool, owner, &request, authorize)
-        .await
-        .unwrap_or_else(|error| {
-            crate::api::response::encode_error(Some(request.request_id()), error)
-        });
+    let scratch = worker.join_spool_operation()?;
+    let encoded =
+        join::run_scoped_with_spill(store, pool, owner, &request, Some(scratch), authorize)
+            .await
+            .unwrap_or_else(|error| {
+                crate::api::response::encode_error(Some(request.request_id()), error)
+            });
     charge.shrink_to(encoded.body.capacity() as u64 + 128)?;
     Ok(WorkerReply::Join {
         status: encoded.status,
@@ -1302,17 +1304,19 @@ async fn accept(
             )?;
             #[cfg(any(test, feature = "olap-join-preview"))]
             if let Request::CollectJoin { request } = request {
+                let admission = worker.admit_join_execution()?;
                 let worker = worker.clone();
                 let root = root.clone();
                 let transport = _transport.take().ok_or_else(wire::unavailable)?;
                 let ingress = _ingress.take().ok_or_else(wire::unavailable)?;
-                let (reply, transport) = nabedra_rt::task::spawn(async move {
-                    let _ingress = ingress;
-                    let result = collect_join(&worker, &root, request, context).await;
-                    (result, transport)
-                })
-                .await
-                .map_err(|_| wire::unavailable())?;
+                let (reply, transport) = admission
+                    .spawn(move || async move {
+                        let _ingress = ingress;
+                        let result = collect_join(&worker, &root, request, context).await;
+                        Ok((result, transport))
+                    })?
+                    .receive()
+                    .await?;
                 *_transport = Some(transport);
                 return Ok((reply?, None));
             }
