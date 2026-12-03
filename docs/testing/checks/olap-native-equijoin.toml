@@ -1,0 +1,12 @@
+id = "olap-native-equijoin"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-G08"]
+scenarios = ["U01", "U02", "U03", "C02", "M02", "F01", "J01", "J02", "J03", "J04"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/equijoin",
+           "Equijoin", "--module", "olap", "--final-liveness"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"

@@ -673,6 +673,35 @@ mod tests {
             execute(&engine, fence, &get, Some(&old_pin)).await,
             json!({"id":2, "value":"old"})
         );
+        let count = |table, filter, limit| {
+            request(
+                "query.count",
+                json!({
+                    "table_id":table, "query":{
+                        "select":null, "filter":filter, "order_by":null, "limit":limit,
+                        "group_by":null, "aggregates":null,
+                    },
+                }),
+            )
+        };
+        let old_count = count(table_id, Value::Null, Value::Null);
+        let count_op = protocol::parse_request(&old_count).unwrap().operation;
+        let old_count_pin = engine
+            .pin_operation(&count_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        let shard_gets = || {
+            storage
+                .backend()
+                .state
+                .lock()
+                .unwrap()
+                .get_keys
+                .iter()
+                .filter(|key| key.ends_with(".parquet"))
+                .count()
+        };
         let stale_update = request(
             "table.update",
             json!({"table_id":table_id, "key":2, "values":{"value":"stale"}}),
@@ -728,6 +757,77 @@ mod tests {
 
         let delete = request("table.delete", json!({"table_id":table_id, "key":3}));
         assert_eq!(execute(&engine, fence, &delete, None).await, true);
+        let present_count_pin = engine
+            .pin_operation(&count_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        let before = shard_gets();
+        for (limit, expected) in [(Value::Null, "2"), (json!(1), "1"), (json!(0), "0")] {
+            let request = count(table_id, Value::Null, limit);
+            assert_eq!(
+                execute(&engine, fence, &request, Some(&present_count_pin)).await,
+                expected
+            );
+        }
+        assert_eq!(shard_gets(), before, "plain count downloaded a shard");
+        let captured = present_count_pin.snapshot();
+        let root_key = format!(
+            "sharded/{}",
+            ObjectKey::range_index_page(table_id, captured.index.root.as_bytes()).as_str()
+        );
+        let root = storage
+            .backend()
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .remove(&root_key)
+            .unwrap();
+        for damaged in [None, Some((vec![0], root.1.clone()))] {
+            if let Some(damaged) = damaged {
+                storage
+                    .backend()
+                    .state
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .insert(root_key.clone(), damaged);
+            }
+            let response = engine
+                .execute_table_request(&old_count, fence, Some(&present_count_pin))
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(response.status, 503, "{body}");
+            assert_eq!(body["error"]["code"], "storage_unavailable");
+        }
+        storage
+            .backend()
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .insert(root_key, root);
+        assert_eq!(
+            shard_gets(),
+            before,
+            "root faults still must avoid shard reads"
+        );
+        let filtered = count(
+            table_id,
+            json!({"op":"eq","column":"id","value":2}),
+            Value::Null,
+        );
+        assert_eq!(
+            execute(&engine, fence, &filtered, Some(&present_count_pin)).await,
+            "1"
+        );
+        assert!(shard_gets() > before, "filtered count did not scan");
+        engine
+            .release_operation_pin(Some(&present_count_pin))
+            .await
+            .unwrap();
         let collect = request(
             "query.collect",
             json!({
@@ -768,6 +868,31 @@ mod tests {
         engine.release_operation_pin(Some(&old_pin)).await.unwrap();
 
         let replacement_id: Uuid = serde_json::from_value(replacement["id"].clone()).unwrap();
+        let empty_count = count(replacement_id, Value::Null, Value::Null);
+        let empty_op = protocol::parse_request(&empty_count).unwrap().operation;
+        let empty_pin = engine
+            .pin_operation(&empty_op, fence, nabedra_rt::ids::uuid_v4())
+            .await
+            .unwrap()
+            .unwrap();
+        let before = shard_gets();
+        assert_eq!(
+            execute(&engine, fence, &old_count, Some(&old_count_pin)).await,
+            "3"
+        );
+        assert_eq!(
+            execute(&engine, fence, &empty_count, Some(&empty_pin)).await,
+            "0"
+        );
+        assert_eq!(shard_gets(), before);
+        engine
+            .release_operation_pin(Some(&empty_pin))
+            .await
+            .unwrap();
+        engine
+            .release_operation_pin(Some(&old_count_pin))
+            .await
+            .unwrap();
         let abandoned = request(
             "table.insert",
             json!({

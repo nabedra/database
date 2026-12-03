@@ -2,6 +2,8 @@
 //! completion diagnostics all run inside the executor's owned operation.
 mod control;
 pub mod health;
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(crate) mod join;
 mod queue;
 pub mod response;
 pub(crate) mod stream;
@@ -33,6 +35,8 @@ struct ApiState<B: ObjectStore> {
     queue: Arc<queue::LocalQueue>,
     streams: crate::node::stream::Local,
     stream_frontend: Arc<stream::Frontend>,
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    join_scratch: Option<join::Scratch>,
 }
 
 impl<B: ObjectStore + 'static> stream::Backend for ApiState<B> {
@@ -118,8 +122,13 @@ pub(crate) fn router_with_queue_startup<B: ObjectStore + 'static>(
 ) -> Result<(Router, Executor, Arc<queue::LocalQueue>), ProtocolError> {
     let queue = queue::LocalQueue::new(&engine, execution, cold_start)?;
     let tasks = queue.executor();
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    let join_scratch = join::Scratch::configured()?;
+    let router = Router::new();
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    let router = router.route(join::PATH, post(join::collect::<B>));
     Ok((
-        Router::new()
+        router
             .route("/v1/operations", post(operations::<B>))
             .route("/v1/cluster/operations", post(control::unsupported::<B>))
             .route("/v1/requests", post(submit_request::<B>))
@@ -135,6 +144,8 @@ pub(crate) fn router_with_queue_startup<B: ObjectStore + 'static>(
                 queue: queue.clone(),
                 streams: crate::node::stream::Local::new(),
                 stream_frontend,
+                #[cfg(any(test, feature = "olap-join-preview"))]
+                join_scratch,
             })),
         tasks,
         queue,
@@ -363,7 +374,15 @@ async fn receipt_request<B: ObjectStore + 'static>(
     }
 }
 
-async fn read_body(mut body: Body) -> Result<Vec<u8>, ProtocolError> {
+async fn read_body(body: Body) -> Result<Vec<u8>, ProtocolError> {
+    read_bounded_body(body, MAX_BODY_BYTES, "request body exceeds 8 MiB").await
+}
+
+async fn read_bounded_body(
+    mut body: Body,
+    limit: usize,
+    message: &'static str,
+) -> Result<Vec<u8>, ProtocolError> {
     let mut bytes = Vec::new();
     let deadline = nabedra_rt::time::now() + std::time::Duration::from_secs(30);
     while let Some(frame) = nabedra_rt::time::timeout_at(deadline, body.frame())
@@ -379,11 +398,8 @@ async fn read_body(mut body: Body) -> Result<Vec<u8>, ProtocolError> {
             not_applied(ErrorCode::ValidationError, "request body could not be read")
         })?;
         if let Ok(data) = frame.into_data() {
-            if data.len() > MAX_BODY_BYTES - bytes.len() {
-                return Err(not_applied(
-                    ErrorCode::LimitExceeded,
-                    "request body exceeds 8 MiB",
-                ));
+            if data.len() > limit - bytes.len() {
+                return Err(not_applied(ErrorCode::LimitExceeded, message));
             }
             bytes.extend_from_slice(&data);
         }
@@ -445,7 +461,25 @@ fn complete(
     started: Instant,
     code: Option<ErrorCode>,
 ) -> Response {
-    let code = match encoded.status {
+    complete_body(
+        encoded.status,
+        Body::from(encoded.body),
+        id,
+        operation,
+        started,
+        code,
+    )
+}
+
+fn complete_body(
+    status: u16,
+    body: Body,
+    id: Option<Uuid>,
+    operation: Option<&'static str>,
+    started: Instant,
+    code: Option<ErrorCode>,
+) -> Response {
+    let code = match status {
         413 => Some(ErrorCode::LimitExceeded),
         500 => Some(ErrorCode::InternalError),
         _ => code,
@@ -457,11 +491,11 @@ fn complete(
         operation,
         elapsed_ms = nabedra_rt::time::now_std().duration_since(started).as_millis() as u64,
         error_code = ?code,
-        status = encoded.status,
+        status,
         "operation completed"
     );
-    let mut response = Response::new(Body::from(encoded.body));
-    *response.status_mut() = StatusCode::from_u16(encoded.status).expect("protocol HTTP status");
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::from_u16(status).expect("protocol HTTP status");
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),

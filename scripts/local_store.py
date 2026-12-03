@@ -58,7 +58,8 @@ ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"')
 COMPONENT = re.compile(r'[A-Za-z0-9_.~-]+')
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
 PAGE_FILE = re.compile(r'[0-9a-f]{64}\.bin')
-NAMESPACE_METADATA = {'namespace-pages', 'namespace-pins', 'namespace-cursors'}
+KEY_LISTED_METADATA = {'namespace-pins', 'join-pin-intents'}
+NAMESPACE_METADATA = {'namespace-pages', 'namespace-cursors'} | KEY_LISTED_METADATA
 # A stale ID is a no-op, even if a conditional PUT replaced this key.
 DELETE_EXACT_VERSION = "DELETE FROM objects WHERE key=? AND ? = 'g' || generation"
 FAULT = re.compile(r'lost-response|delay-apply=[0-9]{1,6}|status=[1-5][0-9][0-9]')
@@ -124,9 +125,9 @@ def validate_scope(namespace, path, *, heads=False, prefix=False):
     category, table, suffix = relative.split('/', 2)
     if category == 'table-control' and table in NAMESPACE_METADATA:
         if prefix:
-            if not suffix and (not heads or table == 'namespace-pins'):
+            if not suffix and (table in KEY_LISTED_METADATA if heads else table != 'join-pin-intents'):
                 return
-            if heads or table != 'namespace-pins':
+            if heads or table not in KEY_LISTED_METADATA:
                 raise ValueError('invalid namespace metadata prefix')
         if table == 'namespace-pages':
             generation, first, filename = suffix.split('/')

@@ -500,6 +500,22 @@ impl ObjectStore for HttpStore {
         Ok(page)
     }
 
+    async fn preflight_join_cleanup(
+        &self,
+        prefix: &str,
+        fresh_key: &str,
+    ) -> Result<(), StorageError> {
+        // Maintenance listing and exact-version access use separate allowlist
+        // branches in the HTTP origin. Reuse those authenticated read-only
+        // requests and do not cache support across operations or routed origins.
+        self.list_keys(prefix, None, 1).await?;
+        let fresh = self.list_versions(fresh_key, None, 1).await?;
+        if !fresh.versions.is_empty() || fresh.next.is_some() {
+            return Err(StorageError::Conflict);
+        }
+        Ok(())
+    }
+
     async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {
         check_delete_version(&self.namespace, key, version_id)?;
         self.maintenance(Maintenance::DeleteVersion { key, version_id }, 204)
@@ -682,6 +698,77 @@ mod maintenance_tests {
     const PROBE_REQUEST: &str = "POST /v1/maintenance/delete_versions/capability HTTP/1.1\r\n";
     const SINGLE_REQUEST: &str = "POST /v1/maintenance HTTP/1.1\r\n";
     const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn join_cleanup_preflights_both_read_scopes_on_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let store =
+            HttpStore::new(&base, Namespace::new("db").unwrap(), "test-token", None).unwrap();
+        let prefix = "db/table-control/join-pin-intents/";
+        let key = "db/table-control/join-pin-intents/00000000-0000-0000-0000-000000000001.json";
+        let prefix_request =
+            json!({"operation":"list_keys","prefix":prefix,"after":null,"limit":1});
+        let version_request =
+            json!({"operation":"list_versions","prefix":key,"cursor":null,"limit":1});
+
+        let origin = tokio::spawn(async move {
+            for (expected, status, reply) in [
+                (prefix_request.clone(), "400 Bad Request", json!({})),
+                (
+                    prefix_request.clone(),
+                    "200 OK",
+                    json!({"keys":[],"more":false}),
+                ),
+                (
+                    version_request.clone(),
+                    "503 Service Unavailable",
+                    json!({}),
+                ),
+                (
+                    prefix_request.clone(),
+                    "200 OK",
+                    json!({"keys":[],"more":false}),
+                ),
+                (
+                    version_request.clone(),
+                    "200 OK",
+                    json!({"versions":[{"key":key,"version_id":"stale"}],"next":null}),
+                ),
+                (prefix_request, "200 OK", json!({"keys":[],"more":false})),
+                (
+                    version_request,
+                    "200 OK",
+                    json!({"versions":[],"next":null}),
+                ),
+            ] {
+                let (mut stream, request, body) = read_maintenance(&listener).await;
+                assert_eq!(request, SINGLE_REQUEST);
+                assert_eq!(body, expected);
+                let reply = reply.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        assert_eq!(
+            store.preflight_join_cleanup(prefix, key).await,
+            Err(StorageError::Unavailable)
+        );
+        assert_eq!(
+            store.preflight_join_cleanup(prefix, key).await,
+            Err(StorageError::Unavailable)
+        );
+        assert_eq!(
+            store.preflight_join_cleanup(prefix, key).await,
+            Err(StorageError::Conflict)
+        );
+        assert_eq!(store.preflight_join_cleanup(prefix, key).await, Ok(()));
+        origin.await.unwrap();
+    }
 
     #[tokio::test]
     async fn batch_probes_once_then_sends_one_authenticated_delete_post() {

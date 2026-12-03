@@ -86,6 +86,37 @@ write loses its response, keep its request identity and
 follow the
 [guidance on uncertain writes](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#errors-and-uncertain-writes).
 
+## Native inner join preview
+
+Use the 0.5.0 Python SDK with an OLAP server built with
+`olap-join-preview`. Both tables must come from the same database connection.
+For example, given suppliers with a nation key and sales in cents, and a
+nation table with a key and name, group the matching sales by nation:
+
+```python
+sales = suppliers.inner_join(
+    nations,
+    left_on="nation", right_on="nation",
+    group_by=[("right", "name")],
+    aggregates={"orders": ("count",), "total": ("sum", "left", "cents")},
+).collect()
+```
+
+Each group has a `key` list and a `values` dictionary. Supply just the keys
+to collect individual matches:
+
+```python
+matches = suppliers.inner_join(nations, left_on="nation", right_on="nation").collect()
+```
+
+Each match contains a left tuple and a right tuple, with all columns on each
+side sorted by identifier. Set `left_columns` or `right_columns` to select
+columns on that side in the order you provide.
+Duplicate keys produce every matching pair. A null join key matches no row.
+The server returns the complete collection, or raises `LimitExceededError` when
+the result exceeds its collection budget. Use `.limit(n)` to request at most
+`n` pairs or finished groups. Join streaming is under development.
+
 ## Cache
 
 `Cache` connects to a Nabedra Cache server. Use it as a context manager: it

@@ -2,6 +2,7 @@
 from .errors import (
     AuthenticationError,
     ConflictError,
+    JoinUnsupportedError,
     LimitExceededError,
     NabedraError,
     NotFoundError,
@@ -29,6 +30,7 @@ __all__ = [
     "Scalar", "Key", "Row", "AggregateRow", "Schema",
     "Cache", "Database", "DB", "RequestReceipt", "Cluster", "Expr", "col", "agg", "Query", "Table",
     "TableMembership",
+    "JoinUnsupportedError",
     "NabedraError", "ValidationError", "AuthenticationError", "NotFoundError",
     "ConflictError", "LimitExceededError", "OverloadedError", "StorageError",
     "TransportError", "ProtocolError", "UnknownOutcomeError",

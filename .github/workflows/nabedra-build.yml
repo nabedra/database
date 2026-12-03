@@ -57,6 +57,10 @@ on:
         description: Run broad base jobs in addition to the selected checks
         type: boolean
         default: false
+      live3_join_preview:
+        description: With jobs=live3, build only the opt-in OLAP join preview for three-node qualification
+        type: boolean
+        default: false
       jobs:
         description: "Comma-separated opt-in jobs: direct, acceptance, o02, growth, rep1, rep4-mixed, o22, blackhole, migrate, live3, live3-fixture, campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1, ab, insn, engine-tests, check-tests, features, clippy, quarantine, fuzz, mutants"
         type: string
@@ -2699,7 +2703,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: [oltp, olap, cache]
+        engine: ${{ fromJSON(inputs.live3_join_preview && '["olap"]' || '["oltp","olap","cache"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -2707,22 +2711,26 @@ jobs:
       - name: Build and identify the release binary
         env:
           ENGINE: ${{ matrix.engine }}
+          JOIN_PREVIEW: ${{ inputs.live3_join_preview || false }}
         run: |
           test "$(rustc --version | cut -d' ' -f2)" = "$RUST_TOOLCHAIN"
-          cargo build --locked --manifest-path server/Cargo.toml --release --no-default-features --features "$ENGINE" --bin nabedra-db
+          features="$ENGINE"
+          if [ "$JOIN_PREVIEW" = true ]; then features="olap,olap-join-preview"; fi
+          cargo build --locked --manifest-path server/Cargo.toml --release --no-default-features --features "$features" --bin nabedra-db
           mkdir live3-bin
           cp server/target/release/nabedra-db live3-bin/
           cd live3-bin
           sha256sum nabedra-db > SHA256SUMS
           {
             printf 'source=%s\nengine=%s\n' "$TESTED_SHA" "$ENGINE"
+            printf 'features=%s\n' "$features"
             rustc --version
             ./nabedra-db --version
             ldd nabedra-db
           } | tee build.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: live3-${{ matrix.engine }}
+          name: live3-${{ matrix.engine }}${{ inputs.live3_join_preview && '-join-preview' || '' }}
           path: live3-bin
           retention-days: 7
 

@@ -1,0 +1,14 @@
+id = "olap-join-pin-runtime"
+module = "olap"
+kinds = ["D", "U"]
+guarantees = ["OLAP-G06", "OLAP-G07"]
+scenarios = ["J02", "J03"]
+tiers = ["T1"]
+command = ["bash", "-ec", '''
+python3 scripts/test_local_store.py
+cargo test --locked --manifest-path server/Cargo.toml --lib storage::table_control::tests::join_pins -- --nocapture
+''']
+cwd = "."
+timeout_s = 1800
+needs = []
+result_parser = "exit-code"

@@ -1,0 +1,14 @@
+id = "IMPL-olap-join-cleanup-admission-exhaustion"
+title = "Ambiguous unapplied intent writes exhaust join admission"
+class = "resource-release-order"
+module = "olap"
+guarantees = ["OLAP-G06", "OLAP-G07"]
+scenarios = ["J02", "J03"]
+found_by = "review"
+found_date = "2026-12-03"
+lowest_regression = "server/src/api/join/tests.rs::bearer_collect_returns_complete_raw_and_grouped_joins_through_http"
+seed = "unknown"
+why_not_caught = "The original fault journey made each ambiguous write eventually visible, so it did not exhaust the recovery slots with writes that never apply."
+invariant_added = "An ambiguous Create that never admitted pins returns its admission slot after the operation drains. After 40 unapplied writes, the same service returns a complete join, and authorized periodic sweeps still find delayed writes."
+fix_commits = ["b16fb915e81330057b5c06ca6983f215d6767f86"]
+revert_patch_ok = false

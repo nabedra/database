@@ -20,6 +20,11 @@ pub use history::{FenceTransition, HistoryBudget, HistoryLookup, LoadedClusterCa
 pub use listing::*;
 pub use publication::{PreparedPublication, PublicationOutcome};
 pub use range_index::*;
+#[allow(
+    unused_imports,
+    reason = "Internal join storage API awaits its runtime caller"
+)]
+pub(crate) use table_control::join_pins;
 pub use table_control::*;
 pub mod http;
 mod manifest;
@@ -111,6 +116,12 @@ impl ObjectKey {
     }
     pub fn table_head(table: Uuid) -> Self {
         Self(format!("table-control/heads/{table}.json"))
+    }
+    pub(super) fn join_pin_intent(attempt: Uuid) -> Self {
+        Self(format!(
+            "{}{attempt}.json",
+            listing::JOIN_PIN_INTENTS_PREFIX
+        ))
     }
     pub fn table_request(request: Uuid) -> Self {
         Self(format!("table-control/requests/{request}.json"))
@@ -213,6 +224,7 @@ impl ObjectKey {
             ("table-control/requests/", Self::table_request),
             ("table-control/creates/", Self::table_create),
             (listing::NAMESPACE_PINS_PREFIX, Self::namespace_pin),
+            (listing::JOIN_PIN_INTENTS_PREFIX, Self::join_pin_intent),
             (listing::NAMESPACE_CURSORS_PREFIX, Self::namespace_cursor),
         ] {
             if let Some(id) = path
@@ -408,6 +420,17 @@ pub trait ObjectStore: Send + Sync {
     ) -> impl Future<Output = Result<VersionPage, StorageError>> + Send {
         async { Err(StorageError::Unavailable) }
     }
+
+    /// Adapters with separately deployed maintenance allowlists can check
+    /// join-intent discovery and exact-version lookup before admission.
+    fn preflight_join_cleanup(
+        &self,
+        _prefix: &str,
+        _fresh_key: &str,
+    ) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Idempotent removal of the exact key/version, without making a delete marker.
     fn delete_version(
         &self,
@@ -459,6 +482,15 @@ where
     async fn authorize_get(&self, key: &str) -> Result<(), ObjectAccessError> {
         (self.check)().await.map_err(ObjectAccessError::Storage)?;
         self.backend.authorize_get(key).await
+    }
+
+    async fn preflight_join_cleanup(
+        &self,
+        prefix: &str,
+        fresh_key: &str,
+    ) -> Result<(), StorageError> {
+        (self.check)().await?;
+        self.backend.preflight_join_cleanup(prefix, fresh_key).await
     }
 
     async fn put(

@@ -1,0 +1,12 @@
+id = "olap-pinned-count"
+module = "olap"
+kinds = ["T"]
+guarantees = ["OLAP-G06"]
+scenarios = ["U01", "U02", "J06"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/olap/pinned-count",
+           "PinnedCount", "--module", "olap"]
+cwd = "."
+timeout_s = 900
+needs = ["tlc"]
+result_parser = "tlc"

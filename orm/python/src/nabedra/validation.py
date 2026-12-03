@@ -124,22 +124,29 @@ def _validate_row(
     row: object, schema: Mapping[str, type], *, key: str, nullable_columns: frozenset[str],
     partial: bool = False,
 ) -> Row:
-    """Copy a full insert/upsert row or partial update, rejecting key fields in updates."""
     validate_identifier(key)
-    checked = validate_schema(schema, key=key)
+    return _validate_row_for_schema(row, validate_schema(schema, key=key), key=key,
+                                    nullable_columns=nullable_columns, partial=partial)
+
+
+def _validate_row_for_schema(
+    row: object, schema: Mapping[str, type], *, key: str, nullable_columns: frozenset[str],
+    partial: bool = False,
+) -> Row:
+    """Validate and copy a write row against an already checked schema and key."""
     result = _mapping_copy(row, "Row")
     for column in result:
         validate_identifier(column)
-        if column not in checked:
+        if column not in schema:
             raise ValidationError(f"Unknown column {column!r}")
     if partial:
         if key in result:
             raise ValidationError("Updates cannot include the primary key")
-    elif checked.keys() - result.keys() - nullable_columns:
+    elif schema.keys() - result.keys() - nullable_columns:
         raise ValidationError("Full rows must include every required schema column")
     for column, value in result.items():
         if value is not None or column not in nullable_columns:
-            validate_value(value, checked[column], column=column)
+            validate_value(value, schema[column], column=column)
     return result
 
 

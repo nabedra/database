@@ -1,0 +1,90 @@
+{
+  "spark_version": "4.1.3",
+  "workers": [
+    "nbbench2",
+    "nbbench2",
+    "nbbench3",
+    "nbbench3"
+  ],
+  "paired_run": "bench_83fd3e877763",
+  "input_digest": "cb5cd755fb4ec1af140466fd9a8a4dd190ce725d2268c4ee3f235c9c5fb9f4d4",
+  "oracle_groups": 25,
+  "samples": [
+    {
+      "trial": 1,
+      "repeat": 0,
+      "elapsed_ns": 8892497438
+    },
+    {
+      "trial": 1,
+      "repeat": 1,
+      "elapsed_ns": 1523365151
+    },
+    {
+      "trial": 1,
+      "repeat": 2,
+      "elapsed_ns": 1448610162
+    },
+    {
+      "trial": 1,
+      "repeat": 3,
+      "elapsed_ns": 1450644882
+    },
+    {
+      "trial": 1,
+      "repeat": 4,
+      "elapsed_ns": 1386775495
+    },
+    {
+      "trial": 2,
+      "repeat": 0,
+      "elapsed_ns": 1296065466
+    },
+    {
+      "trial": 2,
+      "repeat": 1,
+      "elapsed_ns": 1134173332
+    },
+    {
+      "trial": 2,
+      "repeat": 2,
+      "elapsed_ns": 1336585738
+    },
+    {
+      "trial": 2,
+      "repeat": 3,
+      "elapsed_ns": 1200610027
+    },
+    {
+      "trial": 2,
+      "repeat": 4,
+      "elapsed_ns": 1249831589
+    },
+    {
+      "trial": 3,
+      "repeat": 0,
+      "elapsed_ns": 1093365639
+    },
+    {
+      "trial": 3,
+      "repeat": 1,
+      "elapsed_ns": 1324944135
+    },
+    {
+      "trial": 3,
+      "repeat": 2,
+      "elapsed_ns": 1350460349
+    },
+    {
+      "trial": 3,
+      "repeat": 3,
+      "elapsed_ns": 1169817281
+    },
+    {
+      "trial": 3,
+      "repeat": 4,
+      "elapsed_ns": 1204180648
+    }
+  ],
+  "median_ms": 1324.944135
+}

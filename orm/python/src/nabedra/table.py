@@ -1,21 +1,22 @@
 """Immutable server table handles and single-request row operations."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, overload
 from uuid import UUID
 
 from .agg import Aggregate
 from .client import _Transport
 from .errors import LimitExceededError, ProtocolError, ValidationError
 from .expr import Expr
+from .join import JoinAggregate, JoinGroup, JoinPair, JoinQuery, QualifiedColumn, _build_join
 from .query import Query
 from .validation import (
     AggregateRow, Key, Row, Scalar, Schema, _decode_row, _validate_nullable_columns,
-    _validate_row, schema_from_wire, schema_to_wire, validate_format,
+    _validate_row_for_schema, schema_from_wire, schema_to_wire, validate_format,
     validate_identifier, validate_key, validate_schema,
 )
 
@@ -89,14 +90,15 @@ class Table:
         return dict(self._column_ids)
 
     def insert(self, row: Row) -> None:
-        checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
+        checked = _validate_row_for_schema(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
         return self._transport.request('table.insert', {'table_id': self.id, 'row': checked}, decode=_null_result)
 
     def insert_many(self, rows: Iterable[Row]) -> int:
         # Empty rows already account for both brackets and the entire envelope.
         envelope = {'request_id': '0' * 36, 'operation': 'table.insert_many',
                     'payload': {'table_id': self.id, 'rows': []}}
-        size = len(json.dumps(envelope, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8'))
+        encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode
+        size = len(encode(envelope).encode('utf-8'))
         batch = []
         try:
             iterator = iter(rows)
@@ -105,9 +107,9 @@ class Table:
         for row in iterator:
             if len(batch) == _MAX_ROWS:
                 raise LimitExceededError('Batch exceeds 10000 rows')
-            checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
+            checked = _validate_row_for_schema(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
             try:
-                encoded = json.dumps(checked, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+                encoded = encode(checked).encode('utf-8')
             except (ValueError, TypeError, UnicodeError, RecursionError):
                 raise ValidationError('Row must encode as finite UTF-8 JSON') from None
             size += len(encoded) + bool(batch)
@@ -134,12 +136,12 @@ class Table:
 
     def update(self, key: Key, values: Row) -> bool:
         checked_key = validate_key(key, self._schema, self.key)
-        checked_values = _validate_row(values, self._schema, key=self.key, partial=True,
-                                       nullable_columns=self.nullable_columns)
+        checked_values = _validate_row_for_schema(values, self._schema, key=self.key, partial=True,
+                                                  nullable_columns=self.nullable_columns)
         return self._transport.request('table.update', {'table_id': self.id, 'key': checked_key, 'values': checked_values}, decode=_bool_result)
 
     def upsert(self, row: Row) -> None:
-        checked = _validate_row(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
+        checked = _validate_row_for_schema(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
         return self._transport.request('table.upsert', {'table_id': self.id, 'row': checked}, decode=_null_result)
 
     def delete(self, key: Key) -> bool:
@@ -148,6 +150,37 @@ class Table:
 
     def query(self) -> Query[Row]:
         return Query(self)
+
+    @overload
+    def inner_join(
+        self, right: Table, *, left_on: str, right_on: str,
+        left_columns: Sequence[str] | None = None, right_columns: Sequence[str] | None = None,
+        group_by: None = None, aggregates: None = None,
+    ) -> JoinQuery[list[JoinPair]]: ...
+
+    @overload
+    def inner_join(
+        self, right: Table, *, left_on: str, right_on: str,
+        left_columns: None = None, right_columns: None = None,
+        group_by: Sequence[QualifiedColumn], aggregates: Mapping[str, JoinAggregate],
+    ) -> JoinQuery[list[JoinGroup]]: ...
+
+    @overload
+    def inner_join(
+        self, right: Table, *, left_on: str, right_on: str,
+        left_columns: Sequence[str] | None = None, right_columns: Sequence[str] | None = None,
+        group_by: Sequence[QualifiedColumn] | None = None,
+        aggregates: Mapping[str, JoinAggregate] | None = None,
+    ) -> JoinQuery[list[JoinPair] | list[JoinGroup]]: ...
+
+    def inner_join(
+        self, right: Table, *, left_on: str, right_on: str,
+        left_columns: Sequence[str] | None = None, right_columns: Sequence[str] | None = None,
+        group_by: Sequence[QualifiedColumn] | None = None,
+        aggregates: Mapping[str, JoinAggregate] | None = None,
+    ) -> JoinQuery[list[JoinPair] | list[JoinGroup]]:
+        """Build a bounded native inner join. Omitted raw sides use sorted schema columns."""
+        return _build_join(self, right, left_on, right_on, left_columns, right_columns, group_by, aggregates)
 
     def where(self, expr: Expr | None = None, **filters: Scalar) -> Query[Row]:
         return self.query().where(expr, **filters)

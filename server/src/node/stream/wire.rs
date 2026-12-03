@@ -67,6 +67,10 @@ pub(crate) struct OpenSnapshot {
 )]
 pub(crate) enum Request {
     Capabilities,
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    CollectJoin {
+        request: String,
+    },
     Open(Open),
     OpenSnapshot(OpenSnapshot),
     Batch {

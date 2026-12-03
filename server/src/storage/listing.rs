@@ -8,6 +8,7 @@ pub(super) const TABLE_HEAD_PREFIX: &str = "table-control/heads/";
 pub(super) const NAMESPACE_PAGES_PREFIX: &str = "table-control/namespace-pages/";
 pub(super) const NAMESPACE_PINS_PREFIX: &str = "table-control/namespace-pins/";
 pub(super) const NAMESPACE_CURSORS_PREFIX: &str = "table-control/namespace-cursors/";
+pub(super) const JOIN_PIN_INTENTS_PREFIX: &str = "table-control/join-pin-intents/";
 pub const MAX_LIST_PAGE: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,13 +69,16 @@ pub(super) fn check_list_prefix(
     let relative = prefix
         .strip_prefix(namespace.as_str())
         .ok_or(StorageError::InvalidPath)?;
-    if (!versions && relative == TABLE_HEAD_PREFIX)
+    if (!versions && matches!(relative, TABLE_HEAD_PREFIX | JOIN_PIN_INTENTS_PREFIX))
         || relative == NAMESPACE_PINS_PREFIX
         || versions && matches!(relative, NAMESPACE_PAGES_PREFIX | NAMESPACE_CURSORS_PREFIX)
     {
         return Ok(());
     }
-    if versions && relative.starts_with(NAMESPACE_PINS_PREFIX) {
+    if versions
+        && (relative.starts_with(NAMESPACE_PINS_PREFIX)
+            || relative.starts_with(JOIN_PIN_INTENTS_PREFIX))
+    {
         return ObjectKey::parse_relative(relative).map(drop);
     }
     check_data_prefix(relative)
@@ -104,6 +108,7 @@ pub(super) fn check_delete_version(
         NAMESPACE_PAGES_PREFIX,
         NAMESPACE_PINS_PREFIX,
         NAMESPACE_CURSORS_PREFIX,
+        JOIN_PIN_INTENTS_PREFIX,
     ]
     .into_iter()
     .any(|prefix| relative.starts_with(prefix))

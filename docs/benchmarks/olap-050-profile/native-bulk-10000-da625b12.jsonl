@@ -1,0 +1,4 @@
+{"clients": 1, "repeat": 1, "batch_rows": 10000, "elapsed_ns": 11601450643, "ack": 99000, "visible": 99000, "batches": 10, "errors": [], "verified": true}
+{"clients": 4, "repeat": 1, "batch_rows": 10000, "elapsed_ns": 7246513089, "ack": 99000, "visible": 99000, "batches": 10, "errors": [], "verified": true}
+{"clients": 4, "repeat": 2, "batch_rows": 10000, "elapsed_ns": 7991877918, "ack": 99000, "visible": 99000, "batches": 10, "errors": [], "verified": true}
+{"clients": 1, "repeat": 2, "batch_rows": 10000, "elapsed_ns": 11631302306, "ack": 99000, "visible": 99000, "batches": 10, "errors": [], "verified": true}

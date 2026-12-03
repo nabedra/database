@@ -67,6 +67,7 @@ struct Root {
     path: PathBuf,
     limits: SpoolLimits,
     usage: Mutex<Usage>,
+    _locked_owner: Option<File>,
 }
 impl Drop for Root {
     fn drop(&mut self) {
@@ -82,9 +83,21 @@ pub struct Spool {
 }
 impl Spool {
     pub fn new(parent: impl AsRef<Path>, limits: SpoolLimits) -> Result<Self, SpoolError> {
-        let path = parent
-            .as_ref()
-            .join(format!("nabedra-spool-{}", nabedra_rt::ids::uuid_v4()));
+        Self::create(parent.as_ref(), limits, None)
+    }
+
+    /// Keep a local process lock alive through every operation and owned file.
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(crate) fn new_locked(
+        parent: &Path,
+        limits: SpoolLimits,
+        owner: File,
+    ) -> Result<Self, SpoolError> {
+        Self::create(parent, limits, Some(owner))
+    }
+
+    fn create(parent: &Path, limits: SpoolLimits, owner: Option<File>) -> Result<Self, SpoolError> {
+        let path = parent.join(format!("nabedra-spool-{}", nabedra_rt::ids::uuid_v4()));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -102,6 +115,7 @@ impl Spool {
                 path: canonical,
                 limits,
                 usage: Mutex::default(),
+                _locked_owner: owner,
             }),
         })
     }

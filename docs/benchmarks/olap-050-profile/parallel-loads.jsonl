@@ -1,0 +1,6 @@
+{"clients": 1, "repeat": 1, "elapsed_ns": 12172812592, "ack": 99000, "visible": 99000, "batches": 20, "errors": [], "verified": true}
+{"clients": 2, "repeat": 1, "elapsed_ns": 11118658698, "ack": 99000, "visible": 99000, "batches": 20, "errors": [], "verified": true}
+{"clients": 4, "repeat": 1, "elapsed_ns": 9184798846, "ack": 99000, "visible": 99000, "batches": 20, "errors": [], "verified": true}
+{"clients": 4, "repeat": 2, "elapsed_ns": 10707297791, "ack": 99000, "visible": 99000, "batches": 20, "errors": [], "verified": true}
+{"clients": 2, "repeat": 2, "elapsed_ns": 11868625405, "ack": 99000, "visible": 99000, "batches": 20, "errors": [], "verified": true}
+{"clients": 1, "repeat": 2, "elapsed_ns": 14190382665, "ack": 99000, "visible": 99000, "batches": 20, "errors": [], "verified": true}

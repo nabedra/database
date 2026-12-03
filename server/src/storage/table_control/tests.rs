@@ -9,7 +9,9 @@ use crate::{
 use serde_json::json;
 use std::time::Duration;
 
+mod join_pins;
 mod namespace_oracle;
+mod renewable_stream;
 
 const NS: &str = "sharded/";
 

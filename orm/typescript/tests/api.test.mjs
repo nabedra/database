@@ -12,7 +12,7 @@ import * as cli from "nabedra/cli"
 import * as sink from "nabedra/events/sink"
 
 const root = ["AuthenticationError", "AwsCredentials", "BatchStream", "Cache", "Cluster", "ConflictError", "DB", "Database",
-  "Expr", "Gateway", "GatewayContext", "HTTPResponse", "KubernetesProvider", "LimitExceededError",
+  "Expr", "Gateway", "GatewayContext", "HTTPResponse", "JoinUnsupportedError", "KubernetesProvider", "LimitExceededError",
   "NabedraError", "NotFoundError", "OverloadedError", "ProtocolError", "ProviderError", "Query",
   "RequestReceipt", "S3", "StorageError", "StreamAbandonedError", "StreamExpiredError", "StreamSnapshot",
   "StreamUnsupportedError", "Table", "TableMembership", "TransportError", "UnknownOutcomeError", "ValidationError", "agg", "col", "serve"]
@@ -44,7 +44,7 @@ test("package has the Python ORM and Events exports with camelCase public member
   assert.deepEqual(classMembers(orm.Database.prototype),
     ["close", "createTable", "mode", "receipt", "submit", "table", "tableById", "tableMemberships", "tables"])
   assert.deepEqual(classMembers(orm.Table.prototype),
-    ["addColumn", "aggregate", "columnIds", "delete", "drop", "dropColumn", "get", "groupBy", "insert", "insertMany",
+    ["addColumn", "aggregate", "columnIds", "delete", "drop", "dropColumn", "get", "groupBy", "innerJoin", "insert", "insertMany",
       "nullableColumns", "query", "schema", "update", "upsert", "where"])
   assert.deepEqual(classMembers(orm.Query.prototype),
     ["aggregate", "collect", "count", "explain", "groupBy", "limit", "orderBy", "select", "stream", "streamSnapshot",

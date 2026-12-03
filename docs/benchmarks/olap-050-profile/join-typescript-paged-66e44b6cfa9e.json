@@ -1,0 +1,31 @@
+{
+  "mode": "live",
+  "scale": "paged",
+  "collect_only": true,
+  "scale_setup_seconds": 2.3348388750000004,
+  "checks": [
+    {
+      "case": "scale-grouped",
+      "input_rows": [
+        2049,
+        2049
+      ],
+      "rows": 1,
+      "matched_pairs": 2049,
+      "balance_cents": 4934,
+      "first_batch_seconds": null,
+      "request_seconds": 0.34697244700000013
+    },
+    {
+      "case": "scale-skew",
+      "input_rows": [
+        38,
+        42
+      ],
+      "rows": 1517,
+      "pages": 1,
+      "first_batch_seconds": null,
+      "request_seconds": 0.2898166900000001
+    }
+  ]
+}

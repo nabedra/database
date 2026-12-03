@@ -1,0 +1,85 @@
+{
+  "server_revision": "d73d486793b914fb8cdfc627b617589eee8a68e0",
+  "paired_run": "bench_83fd3e877763",
+  "input_digest": "cb5cd755fb4ec1af140466fd9a8a4dd190ce725d2268c4ee3f235c9c5fb9f4d4",
+  "oracle_groups": 25,
+  "status": "verified",
+  "samples": [
+    {
+      "trial": 1,
+      "repeat": 0,
+      "elapsed_ns": 3338274739
+    },
+    {
+      "trial": 1,
+      "repeat": 1,
+      "elapsed_ns": 3352217239
+    },
+    {
+      "trial": 1,
+      "repeat": 2,
+      "elapsed_ns": 3147765412
+    },
+    {
+      "trial": 1,
+      "repeat": 3,
+      "elapsed_ns": 3072505670
+    },
+    {
+      "trial": 1,
+      "repeat": 4,
+      "elapsed_ns": 2800390380
+    },
+    {
+      "trial": 2,
+      "repeat": 0,
+      "elapsed_ns": 3024909121
+    },
+    {
+      "trial": 2,
+      "repeat": 1,
+      "elapsed_ns": 3006629505
+    },
+    {
+      "trial": 2,
+      "repeat": 2,
+      "elapsed_ns": 2597105935
+    },
+    {
+      "trial": 2,
+      "repeat": 3,
+      "elapsed_ns": 2561618170
+    },
+    {
+      "trial": 2,
+      "repeat": 4,
+      "elapsed_ns": 2590287922
+    },
+    {
+      "trial": 3,
+      "repeat": 0,
+      "elapsed_ns": 2688819162
+    },
+    {
+      "trial": 3,
+      "repeat": 1,
+      "elapsed_ns": 2652249607
+    },
+    {
+      "trial": 3,
+      "repeat": 2,
+      "elapsed_ns": 2443286628
+    },
+    {
+      "trial": 3,
+      "repeat": 3,
+      "elapsed_ns": 2523197585
+    },
+    {
+      "trial": 3,
+      "repeat": 4,
+      "elapsed_ns": 2713998686
+    }
+  ],
+  "median_ms": 2713.998686
+}

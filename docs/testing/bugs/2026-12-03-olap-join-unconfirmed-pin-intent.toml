@@ -1,0 +1,14 @@
+id = "IMPL-olap-join-unconfirmed-pin-intent"
+title = "An unconfirmed join intent can escape live cleanup"
+class = "resource-release-order"
+module = "olap"
+guarantees = ["OLAP-G06", "OLAP-G07"]
+scenarios = ["J02", "J03"]
+found_by = "review"
+found_date = "2026-12-03"
+lowest_regression = "server/src/api/join/tests.rs::live_recovery_reaps_unconfirmed_join_intents"
+seed = "unknown"
+why_not_caught = "Live retry covered a failed release after confirmed registration. The late-intent storage journey found the late object by discovery and did not verify same-process cleanup ownership."
+invariant_added = "Periodic same-incarnation discovery wraps past empty pages so a late Create stays discoverable. An exact active registration prevents cleanup from releasing a sibling live attempt."
+fix_commits = ["b16fb915e81330057b5c06ca6983f215d6767f86", "438bfda2848362fd9059a64caeb99418eb153489"]
+revert_patch_ok = false

@@ -1158,22 +1158,121 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
     }
     assert_eq!(pool.scheduler().usage()[0].1, 2);
     let mut accepted = Vec::new();
-    let admission=AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60),async{
-        let mut first_body=None;
-        for n in 0..1000u128{
-            let request=id(100+n);let operation=if n%2==0{"query.count"}else{"query.collect"};let body=json!({"request_id":request,"operation":operation,"payload":{"table_id":table,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});
-            let(status,receipt)=router_exchange(app.clone(),"/v1/requests",Some(body.clone()),true).await;assert_eq!(status,202);assert_eq!(receipt["request_id"],request.to_string());assert_eq!(pool.scheduler().usage()[0].1,2,"actual compute gates remain occupied throughout admission");
-            let run=receipt["run_id"].as_str().unwrap().to_owned();accepted.push((request,run,n%2==0));if n==0{first_body=Some(body);}
+    let partition_query = |request, count| {
+        // A metadata-only count can finish with the compute gates held.
+        // Match a proper subset on a non-key column to require shard work.
+        let (operation, filter) = if count {
+            (
+                "query.count",
+                json!({"op":"eq","column":"text","value":"b"}),
+            )
+        } else {
+            ("query.collect", Value::Null)
+        };
+        json!({
+            "request_id":request,
+            "operation":operation,
+            "payload":{"table_id":table,"query":{
+                "select":null,"filter":filter,"group_by":null,"aggregates":null,"order_by":null,"limit":null,
+            }},
+        })
+    };
+    let admission = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        let mut first_body = None;
+        for n in 0..1000u128 {
+            let request = id(100 + n);
+            let count = n % 2 == 0;
+            let body = partition_query(request, count);
+            let (status, receipt) =
+                router_exchange(app.clone(), "/v1/requests", Some(body.clone()), true).await;
+            assert_eq!(status, 202);
+            assert_eq!(receipt["request_id"], request.to_string());
+            assert_eq!(
+                pool.scheduler().usage()[0].1,
+                2,
+                "actual compute gates remain occupied throughout admission"
+            );
+            let run = receipt["run_id"].as_str().unwrap().to_owned();
+            accepted.push((request, run, count));
+            if n == 0 {
+                first_body = Some(body);
+            }
         }
-        let(first,run,_)=&accepted[0];let path=format!("/v1/requests/{run}/{first}");let(status,pending)=router_exchange(app.clone(),&path,None,true).await;assert_eq!(status,200);assert!(matches!(pending["state"].as_str(),Some("queued"|"running")),"a real partition query cannot finish while every compute slot is gated");
-        assert_eq!(router_exchange(app.clone(),"/v1/requests",first_body.clone(),true).await.0,202,"same identity attaches even at capacity");
-        let mut conflict=first_body.unwrap();conflict["operation"]=json!("query.collect");assert_eq!(router_exchange(app.clone(),"/v1/requests",Some(conflict),true).await.0,409);
-        let overflow=id(199999);let body=json!({"request_id":overflow,"operation":"query.count","payload":{"table_id":table,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});let(status,error)=router_exchange(app.clone(),"/v1/requests",Some(body.clone()),true).await;assert_eq!(status,429);assert_eq!(error["error"]["code"],"overloaded");assert_eq!(router_exchange(app.clone(),&format!("/v1/requests/{run}/{overflow}"),None,true).await.0,404);
-        assert_eq!(router_exchange(app.clone(),"/v1/requests",Some(body),false).await.0,401);
-        assert_eq!(router_exchange(app.clone(),"/v1/requests",Some(json!({"request_id":id(199998),"operation":"invalid.operation","payload":{}})),true).await.0,400);
-        malformed_ingress_while_cpu_saturated(&app,run,&table,&pool).await;
-        for(request,run,_)in &accepted{let(status,receipt)=router_exchange(app.clone(),&format!("/v1/requests/{run}/{request}"),None,true).await;assert_eq!(status,200);assert!(matches!(receipt["state"].as_str(),Some("queued"|"running")));}
-    })).catch_unwind().await;
+        let (first, run, _) = &accepted[0];
+        let path = format!("/v1/requests/{run}/{first}");
+        let (status, pending) = router_exchange(app.clone(), &path, None, true).await;
+        assert_eq!(status, 200);
+        assert!(
+            matches!(pending["state"].as_str(), Some("queued" | "running")),
+            "a real partition query cannot finish while every compute slot is gated"
+        );
+        assert_eq!(
+            router_exchange(app.clone(), "/v1/requests", first_body.clone(), true)
+                .await
+                .0,
+            202,
+            "same identity attaches even at capacity"
+        );
+        let mut conflict = first_body.unwrap();
+        conflict["operation"] = json!("query.collect");
+        assert_eq!(
+            router_exchange(app.clone(), "/v1/requests", Some(conflict), true)
+                .await
+                .0,
+            409
+        );
+        let overflow = id(199999);
+        let body = partition_query(overflow, true);
+        let (status, error) =
+            router_exchange(app.clone(), "/v1/requests", Some(body.clone()), true).await;
+        assert_eq!(status, 429);
+        assert_eq!(error["error"]["code"], "overloaded");
+        assert_eq!(
+            router_exchange(
+                app.clone(),
+                &format!("/v1/requests/{run}/{overflow}"),
+                None,
+                true
+            )
+            .await
+            .0,
+            404
+        );
+        assert_eq!(
+            router_exchange(app.clone(), "/v1/requests", Some(body), false)
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            router_exchange(
+                app.clone(),
+                "/v1/requests",
+                Some(json!({"request_id":id(199998),"operation":"invalid.operation","payload":{}})),
+                true
+            )
+            .await
+            .0,
+            400
+        );
+        malformed_ingress_while_cpu_saturated(&app, run, &table, &pool).await;
+        for (request, run, _) in &accepted {
+            let (status, receipt) = router_exchange(
+                app.clone(),
+                &format!("/v1/requests/{run}/{request}"),
+                None,
+                true,
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert!(matches!(
+                receipt["state"].as_str(),
+                Some("queued" | "running")
+            ));
+        }
+    }))
+    .catch_unwind()
+    .await;
     // Releasing through Drop also covers assertion or watchdog failure; retain
     // and join every actual compute job before stopping the worker threads.
     drop(gates);
@@ -1203,7 +1302,7 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
             assert_eq!(receipt["request_id"], request.to_string());
             assert_eq!(receipt["state"], "succeeded");
             if count {
-                assert_eq!(receipt["result"], "3");
+                assert_eq!(receipt["result"], "1");
             } else {
                 assert_eq!(
                     receipt["result"],

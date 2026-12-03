@@ -28,6 +28,8 @@ pub(crate) struct LocalQueue {
     active: Mutex<std::collections::BTreeSet<Uuid>>,
     tasks: Executor,
     read_slots: Semaphore,
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    join_cleanup: Arc<super::join::JoinCleanup>,
     config: crate::config::ExecutionConfig,
     cold_start: bool,
     execution_headroom: u64,
@@ -69,6 +71,8 @@ impl LocalQueue {
             active: Mutex::new(std::collections::BTreeSet::new()),
             tasks: Executor::new(config.max_pending_requests as usize, 0)?,
             read_slots: Semaphore::new(read_slots),
+            #[cfg(any(test, feature = "olap-join-preview"))]
+            join_cleanup: super::join::JoinCleanup::new(),
             config,
             cold_start,
             execution_headroom: budget.execution_headroom,
@@ -128,7 +132,31 @@ impl LocalQueue {
                 }
             });
         }
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        super::join::spawn_recovery(
+            engine.clone(),
+            self.maintenance_stop.subscribe(),
+            fence,
+            cold_start,
+            self.member,
+            self.join_cleanup.clone(),
+        );
         Ok(fence)
+    }
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) fn join_cleanup(&self) -> &super::join::JoinCleanup {
+        &self.join_cleanup
+    }
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) fn join_incarnation(&self) -> Uuid {
+        self.member
+    }
+
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) async fn join_read_slot(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, ProtocolError> {
+        self.read_slots.acquire().await.map_err(|_| unavailable())
     }
     pub(super) async fn submit<B: ObjectStore + 'static>(
         self: &Arc<Self>,
@@ -527,9 +555,7 @@ impl LocalQueue {
                 self.settle_receipt(engine, receipt).await
             }
             Ok(receipt) => Ok(receipt),
-            Err(error)
-                if run != current.run_id || error == QueueError::NotFound =>
-            {
+            Err(error) if run != current.run_id || error == QueueError::NotFound => {
                 let observed = self
                     .state
                     .lock()

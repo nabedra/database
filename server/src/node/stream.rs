@@ -1,6 +1,10 @@
 //! OLAP stream leases and deterministic batch replay. Only workers own lookahead.
 mod distributed;
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(in crate::node) use distributed::recover_join_intents;
 pub(in crate::node) use distributed::start_pin_reaper;
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(in crate::node) mod join_retry;
 #[cfg(test)]
 mod sim_tests;
 mod state;
@@ -8,6 +12,8 @@ mod state;
 mod tests;
 pub(crate) mod wire;
 
+#[cfg(any(test, feature = "olap-join-preview"))]
+pub(crate) use distributed::remote_join;
 pub(super) use distributed::{PATH, handler};
 pub(crate) use distributed::{release, remote, renew};
 pub(super) use state::Registry;
@@ -111,6 +117,23 @@ trait Driver: Clone + Send + Sync + 'static {
     fn pool(&self) -> &WorkerPool;
     fn now(&self) -> u64 {
         now_ms()
+    }
+    fn configured_idle_ms(&self, _now: u64) -> Result<Option<std::num::NonZeroU64>, ProtocolError> {
+        // An older replica cannot decode a newly configured checkpoint.
+        // Supervised admission keeps legacy bytes until cohort negotiation.
+        Ok(None)
+    }
+    fn protection_owner(
+        &self,
+        authority: Authority,
+    ) -> Result<crate::storage::StreamProtectionOwner, ProtocolError> {
+        // Standalone authority is a single serving process for each run.
+        Ok(crate::storage::StreamProtectionOwner {
+            run: authority.run,
+            term: authority.term,
+            incarnation: authority.run,
+            session: authority.run,
+        })
     }
     fn authority(&self) -> impl Future<Output = Result<Authority, ProtocolError>> + Send;
     fn source(
@@ -233,6 +256,21 @@ impl<B: ObjectStore + 'static> Driver for LocalDriver<B> {
         self.engine.worker_pool()
     }
 
+    fn configured_idle_ms(&self, now: u64) -> Result<Option<std::num::NonZeroU64>, ProtocolError> {
+        if std::env::var_os("NABEDRA_OLAP_STREAM_IDLE_MS").is_none() {
+            return Ok(None);
+        }
+        let duration = crate::config::OlapStreamIdle::from_env().map_err(|_| {
+            wire::fail(
+                ErrorCode::ValidationError,
+                "NABEDRA_OLAP_STREAM_IDLE_MS must be a positive millisecond duration",
+            )
+        })?;
+        now.checked_add(duration.as_millis())
+            .ok_or_else(wire::unavailable)?;
+        Ok(std::num::NonZeroU64::new(duration.as_millis()))
+    }
+
     async fn authority(&self) -> Result<Authority, ProtocolError> {
         if self.registry.stopped.load(Ordering::Acquire) {
             return Err(wire::unavailable());
@@ -326,6 +364,8 @@ async fn call_fenced<D: Driver>(
             }),
             None,
         )),
+        #[cfg(any(test, feature = "olap-join-preview"))]
+        Request::CollectJoin { .. } => Err(wire::invalid().into()),
         Request::Open(open) => open_stream(driver, authority, scope, context, open, now).await,
         Request::OpenSnapshot(open) => open_snapshot(driver, authority, scope, context, open).await,
         Request::Batch {
@@ -439,6 +479,7 @@ fn check_commit(
 struct ReadFence {
     expires_at: u64,
     dependency: Option<Dependency>,
+    renewable: Option<(Uuid, Uuid)>,
 }
 
 impl ReadFence {
@@ -449,6 +490,11 @@ impl ReadFence {
                 key: entry.key.clone(),
                 version: entry.version,
                 handle: entry.handle_id(),
+            }),
+            renewable: entry.scan.as_ref().and_then(|scan| {
+                let pin = scan.durable_pin()?;
+                pin.renewable()
+                    .then_some((pin.snapshot().descriptor.id, pin.pin_id()))
             }),
         }
     }
@@ -466,6 +512,22 @@ impl ReadFence {
         self.check(driver.registry(), driver.now())
     }
 
+    async fn verify_protection<D: Driver>(
+        &self,
+        driver: &D,
+        source: &Source<D::Store>,
+        authority: Authority,
+    ) -> Result<(), Error> {
+        if let Some((table, pin)) = self.renewable {
+            source
+                .storage()
+                .current_renewable_stream_pin(table, pin, driver.protection_owner(authority)?)
+                .await
+                .map_err(pin_read_error)?;
+        }
+        Ok(())
+    }
+
     fn checked_storage<'a, D: Driver>(
         &'a self,
         driver: &'a D,
@@ -475,6 +537,9 @@ impl ReadFence {
         // A single scan step can open several index pages and shards.
         source.storage().checked_reads(move || async move {
             self.verify(driver, authority)
+                .await
+                .map_err(|_| StorageError::Unavailable)?;
+            self.verify_protection(driver, source, authority)
                 .await
                 .map_err(|_| StorageError::Unavailable)
         })
@@ -589,6 +654,7 @@ async fn capture<D: Driver>(
         ReadFence {
             expires_at,
             dependency: None,
+            renewable: None,
         },
         source,
         charge,
@@ -606,8 +672,8 @@ async fn initial_cursor<D: Driver>(
 ) -> Result<Cursor, Error> {
     fence.verify(driver, authority).await?;
     // A fresh pin has no registered handle that could initiate early release.
-    let mut borrow = if fence.dependency.is_some() {
-        StreamPinRead::begin(source, scan, authority).await?
+    let mut borrow = if fence.dependency.is_some() || fence.renewable.is_some() {
+        StreamPinRead::begin(driver, source, scan, authority).await?
     } else {
         None
     };
@@ -728,6 +794,7 @@ async fn open_stream<D: Driver>(
     if let Some(previous) = driver.registry().get(&key) {
         return reopen(&driver, authority, previous, digest, false).await;
     }
+    let configured_idle_ms = driver.configured_idle_ms(now)?;
 
     let (scan, first, expires_at, dependency, _working, _pin_gate) = match &open.snapshot_id {
         Some(snapshot_id) => {
@@ -791,7 +858,17 @@ async fn open_stream<D: Driver>(
                 expires_at: fence.expires_at,
             };
             let entry = stream_entry(
-                authority, context, digest, body, key, &open, opened, scan, first, now,
+                authority,
+                context,
+                digest,
+                body,
+                key,
+                &open,
+                opened,
+                scan,
+                first,
+                driver.now(),
+                configured_idle_ms,
             )?;
             let reply = commit_open(driver, authority, entry, None).await;
             drop(working);
@@ -805,7 +882,17 @@ async fn open_stream<D: Driver>(
         expires_at,
     };
     let entry = stream_entry(
-        authority, context, digest, body, key, &open, opened, scan, first, now,
+        authority,
+        context,
+        digest,
+        body,
+        key,
+        &open,
+        opened,
+        scan,
+        first,
+        driver.now(),
+        configured_idle_ms,
     )?;
     commit_open(driver, authority, entry, dependency).await
 }
@@ -837,6 +924,10 @@ async fn opened_reply<D: Driver>(
 ) -> Result<Served, Error> {
     let fence = ReadFence::for_entry(&record.entry);
     fence.verify(driver, authority).await?;
+    if fence.renewable.is_some() {
+        let source = driver.source(record.entry.context.clone()).await?;
+        fence.verify_protection(driver, &source, authority).await?;
+    }
     let reply = match &record.entry.kind {
         Kind::Snapshot(snapshot) => Reply::SnapshotOpened(snapshot.opened.clone()),
         Kind::Stream(stream) => {
@@ -860,7 +951,18 @@ fn stream_entry(
     scan: Arc<PinnedScan>,
     first: Cursor,
     now: u64,
+    configured_idle_ms: Option<std::num::NonZeroU64>,
 ) -> Result<Entry, ProtocolError> {
+    let stream = Stream {
+        opened,
+        batch_rows: open.batch_rows,
+        format: open.format,
+        drop_last: open.drop_last,
+        first,
+        checkpoint: None,
+        configured_idle_ms,
+    };
+    let idle_at = stream.idle_deadline(now)?;
     Ok(Entry {
         key,
         run: authority.run,
@@ -869,15 +971,8 @@ fn stream_entry(
         accepted_request: Some(accepted_request),
         context,
         scan: Some(scan),
-        kind: Kind::Stream(Stream {
-            opened,
-            batch_rows: open.batch_rows,
-            format: open.format,
-            drop_last: open.drop_last,
-            first,
-            checkpoint: None,
-        }),
-        idle_at: now.saturating_add(state::IDLE_MS),
+        kind: Kind::Stream(stream),
+        idle_at,
         closed_at: None,
     })
 }
@@ -901,7 +996,7 @@ async fn reopen<D: Driver>(
     let source = driver.source(stored.entry.context.clone()).await?;
     check_namespace(driver, &source, authority).await?;
     fence.verify(driver, authority).await?;
-    let mut borrow = StreamPinRead::begin(&source, scan, authority).await?;
+    let mut borrow = StreamPinRead::begin(driver, &source, scan, authority).await?;
     let proof = scan
         .prove(&fence.checked_storage(driver, &source, authority))
         .await;
@@ -1085,11 +1180,31 @@ async fn release_stream_pin<D: Driver>(
     if awaiting_stream_sweep_cutoff(&record.entry, driver.now()) {
         return Ok(false);
     }
-    source
-        .storage()
-        .seal_stream_pin(pin.snapshot().descriptor.id, pin.pin_id(), authority.term)
-        .await
-        .map_err(|_| close_outcome_unknown())?;
+    let store = source.storage();
+    let table = pin.snapshot().descriptor.id;
+    if pin.renewable() {
+        match store
+            .current_renewable_stream_pin(table, pin.pin_id(), driver.protection_owner(authority)?)
+            .await
+        {
+            Ok(epoch) => store
+                .seal_renewable_stream_pin(table, pin.pin_id(), epoch)
+                .await
+                .map_err(|_| close_outcome_unknown())?,
+            Err(StorageError::Conflict | StorageError::NotFound) => {
+                return store
+                    .resume_reader_pin_release(table, pin.pin_id())
+                    .await
+                    .map_err(|_| close_outcome_unknown().into());
+            }
+            Err(_) => return Err(close_outcome_unknown().into()),
+        }
+    } else {
+        store
+            .seal_stream_pin(table, pin.pin_id(), authority.term)
+            .await
+            .map_err(|_| close_outcome_unknown())?;
+    }
     Ok(true)
 }
 
@@ -1109,7 +1224,8 @@ struct StreamPinRead<B: ObjectStore + 'static> {
 }
 
 impl<B: ObjectStore + 'static> StreamPinRead<B> {
-    async fn begin(
+    async fn begin<D: Driver<Store = B>>(
+        driver: &D,
         source: &Source<B>,
         scan: &PinnedScan,
         authority: Authority,
@@ -1127,14 +1243,26 @@ impl<B: ObjectStore + 'static> StreamPinRead<B> {
             pin: pin.pin_id(),
             reader: Some(reader),
         };
-        hold.source
-            .storage()
-            .begin_stream_pin_read(hold.table, hold.pin, authority.term, reader)
-            .await
-            .map_err(|error| match error {
-                StorageError::NotFound => Error::expired(),
-                _ => wire::unavailable().into(),
-            })?;
+        let store = hold.source.storage();
+        if pin.renewable() {
+            let epoch = store
+                .current_renewable_stream_pin(
+                    hold.table,
+                    hold.pin,
+                    driver.protection_owner(authority)?,
+                )
+                .await
+                .map_err(pin_read_error)?;
+            store
+                .begin_renewable_stream_pin_read(hold.table, hold.pin, epoch, reader)
+                .await
+                .map_err(pin_read_error)?;
+        } else {
+            store
+                .begin_stream_pin_read(hold.table, hold.pin, authority.term, reader)
+                .await
+                .map_err(pin_read_error)?;
+        }
         Ok(Some(hold))
     }
 
@@ -1150,6 +1278,12 @@ impl<B: ObjectStore + 'static> StreamPinRead<B> {
     }
 }
 
+fn pin_read_error(error: StorageError) -> Error {
+    match error {
+        StorageError::NotFound => Error::expired(),
+        _ => wire::unavailable().into(),
+    }
+}
 impl<B: ObjectStore + 'static> Drop for StreamPinRead<B> {
     fn drop(&mut self) {
         let Some(reader) = self.reader.take() else {
@@ -1232,7 +1366,7 @@ async fn demand<D: Driver>(
     check_namespace(&driver, &source, authority).await?;
     let scan = record.entry.scan.as_ref().ok_or_else(Error::expired)?;
     fence.verify(&driver, authority).await?;
-    let mut borrow = StreamPinRead::begin(&source, scan, authority).await?;
+    let mut borrow = StreamPinRead::begin(&driver, &source, scan, authority).await?;
     let storage = fence.checked_storage(&driver, &source, authority);
     let result = async {
         scan.prove(&storage).await?;
@@ -1293,7 +1427,7 @@ async fn demand<D: Driver>(
         };
         stream.checkpoint = Some(output.checkpoint.clone());
         entry.version = Version::advance(Some(entry.version), authority.term)?;
-        entry.idle_at = driver.now().saturating_add(state::IDLE_MS);
+        entry.idle_at = stream.idle_deadline(driver.now())?;
         entry.context = context;
         driver
             .commit(authority, entry, Some(record.entry.version), None)
@@ -1301,6 +1435,9 @@ async fn demand<D: Driver>(
     };
     let published = ReadFence::for_entry(&updated.entry);
     published.verify(&driver, authority).await?;
+    published
+        .verify_protection(&driver, &source, authority)
+        .await?;
     let reply = match &output.checkpoint.outcome {
         Frame::Bytes(_) => {
             let expires_at = updated.entry.hard_expires_at();
@@ -1568,7 +1705,7 @@ async fn prefetch<D: Driver>(
         let scan = current.entry.scan.as_ref().ok_or_else(Error::expired)?;
         let fence = ReadFence::for_entry(&current.entry);
         fence.verify(driver, authority).await?;
-        let mut borrow = StreamPinRead::begin(&source, scan, authority).await?;
+        let mut borrow = StreamPinRead::begin(driver, &source, scan, authority).await?;
         let storage = fence.checked_storage(driver, &source, authority);
         let output = scan_one(
             driver,

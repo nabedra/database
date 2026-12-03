@@ -1287,6 +1287,12 @@ async fn query(
     let snapshot = pin.snapshot();
     let table = &snapshot.descriptor;
     op.validate_for_table(table)?;
+    if let Operation::Count(payload) = &op
+        && let Some(count) =
+            engine::index_count(storage, &peers.worker.cpu, snapshot, &payload.query).await?
+    {
+        return Ok(count_response(id, count, &payload.query));
+    }
     let point = matches!(&op, Operation::Get(_));
     let index = engine::open_accounted_index(
         storage,

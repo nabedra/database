@@ -1,0 +1,72 @@
+{
+  "mode": "oracle-only",
+  "collect_only": true,
+  "sqlite": "3.46.1",
+  "scale": "large",
+  "scale_setup_seconds": null,
+  "checks": [
+    {
+      "case": "duplicates",
+      "rows": 10
+    },
+    {
+      "case": "reversed",
+      "rows": 10
+    },
+    {
+      "case": "self",
+      "rows": 11
+    },
+    {
+      "case": "empty-left",
+      "rows": 0
+    },
+    {
+      "case": "empty-right",
+      "rows": 0
+    },
+    {
+      "case": "text-keys",
+      "rows": 3
+    },
+    {
+      "case": "boolean-keys",
+      "rows": 2
+    },
+    {
+      "case": "grouped-right",
+      "rows": 5
+    },
+    {
+      "case": "grouped-empty",
+      "rows": 0
+    },
+    {
+      "case": "scale-grouped",
+      "input_rows": [
+        250003,
+        7
+      ],
+      "rows": 1,
+      "matched_pairs": 250003,
+      "balance_cents": 705109
+    },
+    {
+      "case": "scale-skew",
+      "input_rows": [
+        1002,
+        1004
+      ],
+      "rows": 1004003
+    },
+    {
+      "case": "grouped-output-budget",
+      "input_rows": [
+        4300,
+        1
+      ],
+      "sqlite_groups": 4300,
+      "key_payload_bytes_lower_bound": 9460000
+    }
+  ]
+}

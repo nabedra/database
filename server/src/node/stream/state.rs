@@ -148,6 +148,13 @@ pub(super) struct Entry {
     pub kind: Kind,
 }
 impl Entry {
+    fn configured_idle_ms(&self) -> Option<u64> {
+        match &self.kind {
+            Kind::Stream(stream) => stream.configured_idle_ms.map(std::num::NonZeroU64::get),
+            Kind::Snapshot(_) => None,
+        }
+    }
+
     pub(super) fn handle_id(&self) -> Uuid {
         match &self.kind {
             Kind::Stream(stream) => stream.opened.stream_id,
@@ -243,8 +250,17 @@ pub(super) struct Stream {
     pub drop_last: bool,
     pub first: Cursor,
     pub checkpoint: Option<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_idle_ms: Option<std::num::NonZeroU64>,
 }
 impl Stream {
+    pub(super) fn idle_deadline(&self, now: u64) -> Result<u64, ProtocolError> {
+        let duration = self
+            .configured_idle_ms
+            .map_or(IDLE_MS, std::num::NonZeroU64::get);
+        now.checked_add(duration).ok_or_else(wire::unavailable)
+    }
+
     pub(super) fn options(&self) -> crate::engine::stream::BatchOptions {
         crate::engine::stream::BatchOptions {
             batch_rows: self.batch_rows,
@@ -796,6 +812,7 @@ impl State {
             if entry.identity != previous.entry.identity
                 || entry.handle_id() != previous.entry.handle_id()
                 || entry.hard_expires_at() != previous.entry.hard_expires_at()
+                || entry.configured_idle_ms() != previous.entry.configured_idle_ms()
             {
                 return Err(wire::conflict());
             }
@@ -1079,12 +1096,14 @@ mod tests {
                     next: cursor,
                     outcome: Frame::Bytes([8; 32]),
                 }),
+                configured_idle_ms: None,
             }),
         };
         let encoded = serde_json::to_vec(&entry).unwrap();
         let restored: Entry = serde_json::from_slice(&encoded).unwrap();
         assert!(restored == entry);
         let wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert!(wire["kind"].get("configured_idle_ms").is_none());
         assert_eq!(
             wire["kind"]["checkpoint"]["next"]["matches_remaining"].to_string(),
             "18446744073709551616",
@@ -1152,6 +1171,7 @@ mod tests {
                 drop_last: false,
                 first: first.clone(),
                 checkpoint: None,
+                configured_idle_ms: std::num::NonZeroU64::new(1_200_000),
             }),
         };
         let mut latest = initial.clone();
@@ -1213,6 +1233,14 @@ mod tests {
         };
         assert_eq!(stream.opened, opened);
         assert!(stream.checkpoint.as_ref() == Some(&checkpoint));
+        assert_eq!(stream.idle_deadline(700).unwrap(), 1_200_700);
+
+        let mut changed_policy = latest.clone();
+        let Kind::Stream(changed) = &mut changed_policy.kind else {
+            unreachable!()
+        };
+        changed.configured_idle_ms = std::num::NonZeroU64::new(3_600_000);
+        assert!(install(&new_owner, changed_policy).is_err());
 
         let mut conflicting_checkpoint = latest.clone();
         conflicting_checkpoint.idle_at += 1;

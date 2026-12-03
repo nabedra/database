@@ -1,0 +1,13 @@
+id = "olap-equijoin-scale"
+module = "olap"
+kinds = ["D", "U"]
+guarantees = ["OLAP-G06", "OLAP-G07"]
+scenarios = ["J01", "J02", "J05"]
+tiers = ["T1"]
+command = ["cargo", "test", "--locked", "--lib",
+           "engine::join_execution::tests::grouped_join_reads_over_one_million_committed_fact_rows",
+           "--", "--ignored", "--exact", "--nocapture"]
+cwd = "server"
+timeout_s = 1800
+needs = []
+result_parser = "cargo-test"

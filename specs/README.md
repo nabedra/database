@@ -211,6 +211,11 @@ prove the pipeline end to end.
 | Module | Spec | Guarantees | T checks | Plan |
 | --- | --- | --- | --- | --- |
 | testing | `selftest/TwoPhase.tla` | none: the tooling self-test | `specs-selftest`, `specs-selftest-trace`, `specs-selftest-large` | none |
+| olap | `olap/equijoin/Equijoin.tla` | OLAP-G06, OLAP-G07, OLAP-G08 | `olap-native-equijoin` | [Native OLAP equijoin](../plans/olap-native-equijoin.md) |
+| olap | `olap/join-cursor/JoinCursor.tla` | OLAP-G06, OLAP-G07, OLAP-G08 | `olap-join-cursor` | [Paginated OLAP equijoins](../plans/olap-paginated-equijoin.md) |
+| olap | `olap/join-resource-hold/JoinResourceHold.tla` | OLAP-G06, OLAP-G07, OLAP-G08 | `olap-join-resource-hold` | [Paginated OLAP equijoins](../plans/olap-paginated-equijoin.md) |
+| olap-stream | `olap-stream/renewable/RenewableStream.tla` | OLAP-STR-G01, OLAP-STR-G03 to G05 | `olap-stream-renewable` | [Renewable OLAP stream lifecycle](../plans/olap-renewable-stream.md) |
+| olap | `olap/pinned-count/PinnedCount.tla` | OLAP-G06 | `olap-pinned-count` | [Unfiltered count from the pinned index](../plans/olap-native-equijoin.md#unfiltered-count-from-the-pinned-index) |
 | olap | `olap/partition-cache/PartitionCache.tla` | OLAP-G01, OLAP-G06, OLAP-G07, OLAP-G08, SCHED-G01 | `olap-partition-cache` | [Worker-local partition cache](../plans/olap-warm-read-latency.md) |
 | olap | `olap/partition-cache-budget/PartitionCacheBudget.tla` | OLAP-G07, SCHED-G01 | `olap-partition-cache-budget` | [Standalone cache budget](olap/partition-cache-budget/README.md) |
 | olap | `olap/shard-fence/ShardFence.tla` | OLAP-G02 through OLAP-G05, SCHED-G04 | `olap-shard-fence` | [Per-table term takeover](olap/shard-fence/README.md) |

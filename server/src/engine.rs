@@ -3,8 +3,19 @@
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
 pub(crate) mod aggregate;
+// The admitted join caller will use this internal operator after cursor qualification.
+#[allow(dead_code)]
+pub(crate) mod equijoin;
+// This internal spill operator is separate from durable cursor admission.
+#[allow(dead_code)]
+pub(crate) mod external_join;
 mod identified;
 mod job;
+#[allow(
+    dead_code,
+    reason = "Internal join executor is gated on cursor qualification"
+)]
+pub(crate) mod join_execution;
 pub(crate) use job::{
     CapturedInput, job_memory_bytes, prepare_captured, prepared_control_memory, run_captured,
     run_prepared,
@@ -33,6 +44,7 @@ pub(crate) use query::{
     reduce_collect, retained_collect_table,
 };
 pub(crate) use query::{compare_rows, matches_filter};
+pub(crate) use read::index_count;
 use serde::Serialize;
 use std::sync::Arc;
 

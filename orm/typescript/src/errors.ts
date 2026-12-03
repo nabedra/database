@@ -77,6 +77,11 @@ export class StreamUnsupportedError extends NabedraError {
   protected static override readonly defaultOutcome = "not_applied"
 }
 
+export class JoinUnsupportedError extends NabedraError {
+  static override readonly code = "unsupported_operation"
+  protected static override readonly defaultOutcome = "not_applied"
+}
+
 export class StreamExpiredError extends NabedraError {
   static override readonly code = "stream_expired"
   protected static override readonly defaultOutcome = "not_applied"

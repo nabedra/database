@@ -114,6 +114,22 @@ impl hyper::body::Body for ResponseRetention {
     }
 }
 impl Worker {
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) fn admit_join_execution(&self) -> Result<crate::executor::Admission> {
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(http::failure(ErrorCode::Overloaded));
+        }
+        self.operations.try_admit()
+    }
+
+    #[cfg(any(test, feature = "olap-join-preview"))]
+    pub(super) fn join_spool_operation(&self) -> Result<Arc<super::spool::SpoolOperation>> {
+        let limits = SpoolLimits::new(1 << 30, 65_536).map_err(|_| invalid())?;
+        self.process
+            .join_spool_operation(limits)
+            .map_err(|_| unavailable())
+    }
+
     pub(super) async fn open_database(
         &self,
         context: crate::storage::context::RequestContext,

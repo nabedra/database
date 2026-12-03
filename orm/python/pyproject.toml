@@ -38,3 +38,6 @@ nabedra = "nabedra.cli:main"
 where = ["src"]
 include = ["nabedra", "nabedra.*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+nabedra = ["py.typed"]

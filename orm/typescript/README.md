@@ -186,9 +186,38 @@ When you call `collect`, `count` or `explain`, the client checks that grouping
 has aggregates, `select` is absent, output names are unique, and `orderBy`
 names a group column or an aggregate. The
 [Python reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
-describes the same rules in full. Joins, `HAVING`, expressions inside
+describes the same rules in full. `HAVING`, expressions inside
 aggregates, distinct counts and time bucketing are not available; for a per-day
 chart, store the day in its own column and group by it.
+
+## Native inner join preview
+
+Use the TypeScript SDK from the 0.5.0 source tree with an OLAP server built with
+`olap-join-preview`. Open both tables through the same database connection.
+For example, to group matching supplier sales by nation:
+
+```ts
+const sales = await suppliers.innerJoin(nations, {
+  leftOn: "nation", rightOn: "nation",
+  groupBy: [["right", "name"]],
+  aggregates: { orders: ["count"], total: ["sum", "left", "cents"] },
+}).collect()
+```
+
+Groups contain a `key` array and labeled aggregate `values`. Supply just the
+keys to collect individual matches:
+
+```ts
+const matches = await suppliers.innerJoin(nations, { leftOn: "nation", rightOn: "nation" }).collect()
+```
+
+Each match contains a left array and a right array, with all columns on each
+side sorted by identifier. Set `leftColumns` or `rightColumns` to select
+columns on that side in the order you provide. Duplicate keys produce every
+matching pair. Null join keys match no row. A collection
+that exceeds the server's result budget raises `LimitExceededError`. Use
+`.limit(n)` to request at most `n` pairs or finished groups. Join streaming
+is under development.
 
 ## Streaming
 
