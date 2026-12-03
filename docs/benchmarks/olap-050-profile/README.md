@@ -174,8 +174,26 @@ The supplemental SDK-assisted join on the same three candidate tables
 returned the expected 25 groups on all 15 executions. Its median was
 796 ms. Each timed request included server aggregation, a fresh dimension
 read and the join by nation name in Python. Spark's native join median
-was 1,127 ms. The candidate's native join remains unmeasured on these
-tables. [SDK-assisted samples](candidate-sdk-assisted-join.json)
+was 1,127 ms. [SDK-assisted samples](candidate-sdk-assisted-join.json)
+
+## Public native supplier–nation join
+
+The supervisor and both workers ran the release-profile OLAP binary from
+`66e44b6c` with `olap-join-preview` enabled. The client ran the branch SDK
+from `00f29600`. It called `suppliers.inner_join(nations, ...).collect()`
+on the three existing 100,000-row supplier tables and their shared 25-row
+dimension. Each of the 15 calls returned all 25 expected counts and sums.
+The timer includes the public HTTPS round trip, Python materialization and
+normalization. Inputs remained resident in the same store between builds.
+
+The native join took **2,987 ms** at the median. PySpark's earlier median on
+the same fixture and guests was **1,127 ms**, making Spark **2.65× faster**.
+The runs took place at different times on a shared host. The released HTTP
+store adapter rejected the new join-intent cleanup path on the first attempt.
+That failure produced no timed sample. Switching the benchmark store to the
+adapter from the tested commit preserved the SQLite data and allowed every
+call to complete. Using the release adapter with this preview is unsupported.
+[Native timings](native-supplier-66e44b6cfa9e.json) · [Native driver](native_supplier.py) · [Shared fixture, oracle and Spark driver](https://github.com/nabedra/database/blob/059781e3761ead604469ed62561220468435c2e7/docs/benchmarks/three-vm-olap/benchmark_three_vm.py)
 
 ## Concurrent supplier writes
 
