@@ -42,7 +42,9 @@ def adapter(base: str, selected_request: str, report_path: str) -> int:
         if not isinstance(call, dict) or call.get('operation') != 'delete_version':
             return original(connection, namespace, call)
         key = call.get('key')
-        if not isinstance(namespace, str) or not isinstance(key, str) or not key.startswith(namespace + INTENTS):
+        if (not isinstance(namespace, str)
+                or not isinstance(key, str)
+                or not key.startswith(namespace + INTENTS)):
             return original(connection, namespace, call)
         suffix = key.removeprefix(namespace + INTENTS)
         try:
@@ -149,12 +151,17 @@ def exercise(args):
                 raise RuntimeError('the deliberately interrupted settlement replied with success')
         except HTTPError as error:
             envelope = json.loads(error.read(4096))
-            if error.code != 503 or envelope.get('request_id') != request_id                     or envelope.get('error', {}).get('code') != 'storage_unavailable':
+            if (error.code != 503
+                    or envelope.get('request_id') != request_id
+                    or envelope.get('error', {}).get('code') != 'storage_unavailable'):
                 raise RuntimeError(f'unexpected fault response status={error.code}') from None
 
         report = json.loads(args.report.read_text(encoding='utf-8'))
         observed_tables = {target['table'] for target in report['pin_targets']}
-        if report['request_id'] != request_id or observed_tables != {table.id for table in tables}                 or report['intent_key'] in before or not report['intent_key'].startswith(prefix):
+        if (report['request_id'] != request_id
+                or observed_tables != {table.id for table in tables}
+                or report['intent_key'] in before
+                or not report['intent_key'].startswith(prefix)):
             raise RuntimeError('adapter did not fault exactly the fixture intent')
         settle_ms = wait_for_cleanup(observer, namespace, report, args.timeout)
         after = {
