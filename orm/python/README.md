@@ -102,9 +102,16 @@ sales = suppliers.inner_join(
 ).collect()
 ```
 
-Each result has a `key` list and a `values` dictionary. To retrieve individual
-matches, supply `left_columns` and `right_columns` in place of the grouping
-and aggregates. Each match then contains the two projected tuples in that order.
+Each group has a `key` list and a `values` dictionary. Supply just the keys
+to collect individual matches:
+
+```python
+matches = suppliers.inner_join(nations, left_on="nation", right_on="nation").collect()
+```
+
+Each match contains a left tuple and a right tuple, with all columns on each
+side sorted by identifier. Set `left_columns` or `right_columns` to select
+columns on that side in the order you provide.
 Duplicate keys produce every matching pair. A null join key matches no row.
 The server returns the complete collection, or raises `LimitExceededError` when
 the result exceeds its collection budget. Use `.limit(n)` to request at most

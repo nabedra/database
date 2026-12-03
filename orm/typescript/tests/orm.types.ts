@@ -19,6 +19,10 @@ const sameMode: "oltp" | "olap" = new Database("https://example.test", "token", 
 void sameMode
 const users = await db.createTable("users", { id: String, age: BigInt, active: Boolean, score: Number }, "id")
 const table: Table<{ id: StringConstructor; age: BigIntConstructor; active: BooleanConstructor; score: NumberConstructor }, "id"> = users
+await table.innerJoin(users, { leftOn: "id", rightOn: "id" }).collect()
+await table.innerJoin(users, { leftOn: "id", rightOn: "id", rightColumns: ["age"] }).collect()
+// @ts-expect-error Raw projections and grouped aggregation cannot be combined.
+table.innerJoin(users, { leftOn: "id", rightOn: "id", rightColumns: ["age"], groupBy: [["left", "active"]], aggregates: { count: ["count"] } })
 await table.insert({ id: "ada", age: 25n, active: true, score: 100 })
 await table.update("ada", { age: 26n })
 await table.upsert({ id: "ada", age: 25n, active: true, score: 100 })

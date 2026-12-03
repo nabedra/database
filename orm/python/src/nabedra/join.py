@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 
 from .errors import ProtocolError, ValidationError
 from .query import _decode_count
-from .validation import Scalar, validate_identifier, validate_value
+from .validation import MAX_COLUMNS, Scalar, validate_identifier, validate_value
 
 if TYPE_CHECKING:
     from .table import Table
@@ -40,6 +40,11 @@ def _sequence(values, limit: int, label: str):
     if not isinstance(values, Sequence) or isinstance(values, (str, bytes)) or not 1 <= len(values) <= limit:
         raise ValidationError(f'{label} requires an ordered list of 1 to {limit} entries')
     return tuple(values)
+
+
+def _projection(table: Table, names: Sequence[str] | None, label: str) -> tuple[_Column, ...]:
+    selected = sorted(table._schema) if names is None else _sequence(names, MAX_COLUMNS, label)
+    return tuple(_column(table, name) for name in selected)
 
 
 def _tuple_result(value: object, columns: tuple[_Column, ...]) -> tuple[Scalar | None, ...]:
@@ -135,8 +140,8 @@ def _build_join(left, right, left_on, right_on, left_columns, right_columns, gro
 
     if group_by is None and aggregates is None:
         return JoinQuery(left, right, left_on, right_on,
-                         tuple(_column(left, name) for name in _sequence(left_columns, 128, 'Left projection')),
-                         tuple(_column(right, name) for name in _sequence(right_columns, 128, 'Right projection')),
+                         _projection(left, left_columns, 'Left projection'),
+                         _projection(right, right_columns, 'Right projection'),
                          (), ())
     if left_columns is not None or right_columns is not None:
         raise ValidationError('Grouped joins replace raw projections')

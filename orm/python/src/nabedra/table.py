@@ -157,7 +157,7 @@ class Table:
         group_by: Sequence[QualifiedColumn] | None = None,
         aggregates: Mapping[str, JoinAggregate] | None = None,
     ) -> JoinQuery:
-        """Build a bounded native inner join within this database connection."""
+        """Build a bounded native inner join. Omitted raw sides use sorted schema columns."""
         return _build_join(self, right, left_on, right_on, left_columns, right_columns, group_by, aggregates)
 
     def where(self, expr: Expr | None = None, **filters: Scalar) -> Query[Row]:

@@ -148,7 +148,7 @@ export class Table<
     return new Query(this)
   }
 
-  /** Build a bounded native inner join within this database connection. */
+  /** Build a bounded native inner join. Omitted raw sides use sorted schema columns. */
   innerJoin<R extends Schema, RK extends Column<R>, RN extends string>(
     right: Table<R, RK, RN>, options: JoinOptions,
   ): JoinQuery {

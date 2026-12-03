@@ -1,6 +1,6 @@
 import { ProtocolError, ValidationError } from "./errors.js"
 import { hasFields, isJsonObject, type JsonObject, type Transport } from "./transport.js"
-import { validateIdentifier, validateValue, type Scalar, type ScalarType, type Schema } from "./validation.js"
+import { maxColumns, validateIdentifier, validateValue, type Scalar, type ScalarType, type Schema } from "./validation.js"
 
 type Side = "left" | "right"
 type QualifiedColumn = readonly [Side, string]
@@ -10,8 +10,8 @@ export type JoinOptions = {
   leftOn: string
   rightOn: string
 } & ({
-  leftColumns: readonly string[]
-  rightColumns: readonly string[]
+  leftColumns?: readonly string[]
+  rightColumns?: readonly string[]
   groupBy?: never
   aggregates?: never
 } | {
@@ -55,6 +55,11 @@ function list(data: unknown, maximum: number, label: string): unknown[] {
     throw new ValidationError(label + " requires an ordered list of 1 to " + maximum + " entries")
   }
   return data
+}
+
+function projection(table: JoinTable, names: readonly string[] | undefined, label: string): CheckedColumn[] {
+  const selected = names === undefined ? Object.keys(table.schema).sort() : list(names, maxColumns, label)
+  return selected.map(name => column(table, name))
 }
 
 function values(data: unknown, columns: CheckedColumn[]): (Scalar | null)[] {
@@ -150,8 +155,8 @@ export function buildJoin(transport: Transport, left: JoinTable, right: JoinTabl
   const r = { table_id: right.id, key: rightKey.name }
   if (options.groupBy === undefined && options.aggregates === undefined) {
     return new JoinQuery(transport, l, r, { kind: "rows",
-      left: list(options.leftColumns, 128, "Left projection").map(name => column(left, name)),
-      right: list(options.rightColumns, 128, "Right projection").map(name => column(right, name)),
+      left: projection(left, options.leftColumns, "Left projection"),
+      right: projection(right, options.rightColumns, "Right projection"),
     })
   }
   if (options.leftColumns !== undefined || options.rightColumns !== undefined) {

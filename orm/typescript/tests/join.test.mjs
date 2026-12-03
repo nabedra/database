@@ -49,10 +49,15 @@ test("native join collect uses one versioned request and fails closed on older e
         code, message: mode, outcome: "not_applied",
       } }))
     }
+    const fixtures = {
+      left: { id: "9007199254740993", k: "7", label: '"left"', amount: "12" },
+      right: { id: "9007199254740994", k: "7", label: '"x"', amount: "null" },
+    }
+    const row = (side, columns) => "[" + columns.map(name => fixtures[side][name]).join(",") + "]"
     const data = mode === "malformed" ? '{"rows":[[["invalid-id"],["x"]]]}'
       : request.output.kind === "grouped"
         ? '{"groups":[{"key":["x"],"values":{"n":"18446744073709551617","sum":-9007199254740993}}]}'
-        : '{"rows":[[[9007199254740993],["x",null]]]}'
+        : '{"rows":[[' + row("left", request.output.left_columns) + ',' + row("right", request.output.right_columns) + ']]}'
     res.end('{"request_id":' + JSON.stringify(request.request_id) + ',"data":' + data + '}')
   }).listen(0, "127.0.0.1")
   await once(server, "listening")
@@ -71,6 +76,26 @@ test("native join collect uses one versioned request and fails closed on older e
     version: 1, left: { table_id: ids.left, key: "k" }, right: { table_id: ids.right, key: "k" },
     limit: 1, output: { kind: "rows", left_columns: ["id"], right_columns: ["label", "amount"] },
   })
+
+  const keys = { leftOn: "k", rightOn: "k" }
+  const allColumns = ["amount", "id", "k", "label"]
+  const fullLeft = [12n, 9007199254740993n, 7n, "left"]
+  const fullRight = [null, 9007199254740994n, 7n, "x"]
+  const defaultCases = [
+    [keys, [fullLeft, fullRight], allColumns, allColumns],
+    [{ ...keys, leftColumns: ["label", "id"] }, [["left", 9007199254740993n], fullRight], ["label", "id"], allColumns],
+    [{ ...keys, rightColumns: ["label", "amount"] }, [fullLeft, ["x", null]], allColumns, ["label", "amount"]],
+  ]
+  const expectedDefaultRequests = []
+  for (const [options, pair, left_columns, right_columns] of defaultCases) {
+    const before = joins.length
+    assert.deepEqual(await left.innerJoin(right, options).collect(), [pair])
+    assert.equal(joins.length, before + 1)
+    const { request_id, ...call } = joins.at(-1)
+    assert.deepEqual(call, { ...submitted, limit: null, output: { kind: "rows", left_columns, right_columns } })
+    expectedDefaultRequests.push(call)
+  }
+  assert.throws(() => left.innerJoin(right, { ...keys, leftColumns: [] }), ValidationError)
 
   const grouped = left.innerJoin(right, { leftOn: "k", rightOn: "k", groupBy: [["right", "label"]],
     aggregates: { n: ["count"], sum: ["sum", "left", "amount"] } })
@@ -92,13 +117,21 @@ test("native join collect uses one versioned request and fails closed on older e
       "    left, right = db.table('left'), db.table('right')",
       "    join = left.inner_join(right, left_on='k', right_on='k', left_columns=['id'], right_columns=['label','amount'])",
       "    assert join.limit(1).collect() == [((9007199254740993,), ('x', None))]",
+      "    keys = dict(left_on='k', right_on='k')",
+      "    full_left = (12, 9007199254740993, 7, 'left')",
+      "    full_right = (None, 9007199254740994, 7, 'x')",
+      "    assert left.inner_join(right, **keys).collect() == [(full_left, full_right)]",
+      "    assert left.inner_join(right, **keys, left_columns=['label', 'id']).collect() == [(('left', 9007199254740993), full_right)]",
+      "    assert left.inner_join(right, **keys, right_columns=['label', 'amount']).collect() == [(full_left, ('x', None))]",
     ].join("\n")
     const python = fileURLToPath(new URL("../../python/src/", import.meta.url))
     await promisify(execFile)(process.env.NABEDRA_TEST_PYTHON, ["-c", fixture, url], {
       env: { ...process.env, PYTHONPATH: python }, timeout: 15_000,
     })
-    const { request_id, ...pythonSubmitted } = joins.at(-1)
-    assert.match(request_id, /^[0-9a-f-]{36}$/)
-    assert.deepEqual(pythonSubmitted, submitted)
+    const pythonSubmitted = joins.slice(-4).map(({ request_id, ...body }) => {
+      assert.match(request_id, /^[0-9a-f-]{36}$/)
+      return body
+    })
+    assert.deepEqual(pythonSubmitted, [submitted, ...expectedDefaultRequests])
   })
 })
