@@ -144,13 +144,19 @@ impl<B: ObjectStore> Storage<B> {
         Fut: Future<Output = Result<(), StorageError>> + Send,
     {
         for retry in 0..=1 {
-            authorize(owner).await?;
+            authorize(owner)
+                .await
+                .inspect_err(|error| join_storage_trace("capture_authority", *error))?;
             // Only admit extant generations. Even when a table is retired
             // during admission its permanent head remains available to settle
             // an absent or ambiguous pin attempt.
-            self.require_live_join_head(left, owner.fence).await?;
+            self.require_live_join_head(left, owner.fence)
+                .await
+                .inspect_err(|error| join_storage_trace("left_preflight", *error))?;
             if left != right {
-                self.require_live_join_head(right, owner.fence).await?;
+                self.require_live_join_head(right, owner.fence)
+                    .await
+                    .inspect_err(|error| join_storage_trace("right_preflight", *error))?;
             }
             let attempt = nabedra_rt::ids::uuid_v4();
             let intent = JoinPinIntent {
@@ -167,13 +173,21 @@ impl<B: ObjectStore> Storage<B> {
                 bounded(&intent, SMALL_CONTROL_BYTES)?,
                 SMALL_CONTROL_BYTES,
             )
-            .await?;
+            .await
+            .inspect_err(|error| join_storage_trace("confirm_intent", *error))?;
 
             on_intent(attempt);
             let result = async {
-                authorize(owner).await?;
-                let pair = self.admit_join_pins(&intent).await?;
-                authorize(owner).await?;
+                authorize(owner)
+                    .await
+                    .inspect_err(|error| join_storage_trace("capture_authority", *error))?;
+                let pair = self
+                    .admit_join_pins(&intent)
+                    .await
+                    .inspect_err(|error| join_storage_trace("admit_pair", *error))?;
+                authorize(owner)
+                    .await
+                    .inspect_err(|error| join_storage_trace("capture_authority", *error))?;
                 Ok(pair)
             }
             .await;
@@ -319,7 +333,10 @@ impl<B: ObjectStore> Storage<B> {
         {
             Ok(record) => record,
             Err(StorageError::NotFound) => return Ok(()),
-            Err(error) => return Err(error),
+            Err(error) => {
+                join_storage_trace("read_intent_for_settlement", error);
+                return Err(error);
+            }
         };
         let intent: JoinPinIntent = object(&record.bytes, SMALL_CONTROL_BYTES)?;
         intent.validate(self.namespace.as_str(), attempt)?;
@@ -332,9 +349,12 @@ impl<B: ObjectStore> Storage<B> {
     async fn release_join_pin_targets(&self, intent: &JoinPinIntent) -> Result<(), StorageError> {
         let left = self
             .release_reader_pin(intent.left.table, intent.left.pin)
-            .await;
+            .await
+            .inspect_err(|error| join_storage_trace("release_left_pin", *error));
         let right = if let Some(target) = intent.right {
-            self.release_reader_pin(target.table, target.pin).await
+            self.release_reader_pin(target.table, target.pin)
+                .await
+                .inspect_err(|error| join_storage_trace("release_right_pin", *error))
         } else {
             Ok(())
         };
@@ -349,7 +369,11 @@ impl<B: ObjectStore> Storage<B> {
         );
         // Exactly one immutable Create can succeed for this fresh attempt.
         // Never delete an unexpected version chain or a sibling object.
-        let page = self.backend.list_versions(&key, None, 1).await?;
+        let page = self
+            .backend
+            .list_versions(&key, None, 1)
+            .await
+            .inspect_err(|error| join_storage_trace("list_intent_version", *error))?;
         validate_version_page(&key, None, 1, &page)?;
         if page.next.is_some() {
             return Err(StorageError::InvalidCatalog);
@@ -360,8 +384,15 @@ impl<B: ObjectStore> Storage<B> {
             }
             self.backend
                 .delete_version(&key, &version.version_id)
-                .await?;
+                .await
+                .inspect_err(|error| join_storage_trace("delete_intent_version", *error))?;
         }
         Ok(())
+    }
+}
+
+fn join_storage_trace(stage: &'static str, error: StorageError) {
+    if !matches!(error, StorageError::Conflict | StorageError::NotFound) {
+        tracing::warn!(stage, ?error, "join pin storage step failed");
     }
 }
