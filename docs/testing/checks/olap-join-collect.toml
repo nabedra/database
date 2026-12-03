@@ -5,7 +5,7 @@ guarantees = ["OLAP-G06", "OLAP-G07", "OLAP-G08"]
 scenarios = ["J01", "J02", "J03", "J04"]
 tiers = ["T1"]
 command = ["bash", "-ec", '''
-cargo test --locked --features olap-join-preview --lib api::join::tests -- --nocapture
+NABEDRA_JOIN_SDK_PYTHON=python3 cargo test --locked --features olap-join-preview --lib api::join::tests -- --nocapture
 cargo test --locked --features olap-join-preview --lib engine::join_execution::tests -- --nocapture
 cargo test --locked --features olap-join-preview --lib external_join_merges_over_250k_pinned_rows_and_pages_all_skew_pairs -- --ignored --nocapture
 ''']
