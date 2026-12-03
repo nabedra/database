@@ -118,6 +118,11 @@ trait Driver: Clone + Send + Sync + 'static {
     fn now(&self) -> u64 {
         now_ms()
     }
+    fn configured_idle_ms(&self, _now: u64) -> Result<Option<std::num::NonZeroU64>, ProtocolError> {
+        // An older replica cannot decode a newly configured checkpoint.
+        // Supervised admission keeps legacy bytes until cohort negotiation.
+        Ok(None)
+    }
     fn protection_owner(
         &self,
         authority: Authority,
@@ -249,6 +254,21 @@ impl<B: ObjectStore + 'static> Driver for LocalDriver<B> {
     }
     fn pool(&self) -> &WorkerPool {
         self.engine.worker_pool()
+    }
+
+    fn configured_idle_ms(&self, now: u64) -> Result<Option<std::num::NonZeroU64>, ProtocolError> {
+        if std::env::var_os("NABEDRA_OLAP_STREAM_IDLE_MS").is_none() {
+            return Ok(None);
+        }
+        let duration = crate::config::OlapStreamIdle::from_env().map_err(|_| {
+            wire::fail(
+                ErrorCode::ValidationError,
+                "NABEDRA_OLAP_STREAM_IDLE_MS must be a positive millisecond duration",
+            )
+        })?;
+        now.checked_add(duration.as_millis())
+            .ok_or_else(wire::unavailable)?;
+        Ok(std::num::NonZeroU64::new(duration.as_millis()))
     }
 
     async fn authority(&self) -> Result<Authority, ProtocolError> {
@@ -774,21 +794,7 @@ async fn open_stream<D: Driver>(
     if let Some(previous) = driver.registry().get(&key) {
         return reopen(&driver, authority, previous, digest, false).await;
     }
-    // Keep legacy replicated bytes when unset. A configured cohort persists
-    // the effective policy so a successor never substitutes its own value.
-    let configured_idle_ms = if std::env::var_os("NABEDRA_OLAP_STREAM_IDLE_MS").is_some() {
-        let duration = crate::config::OlapStreamIdle::from_env().map_err(|_| {
-            wire::fail(
-                ErrorCode::ValidationError,
-                "NABEDRA_OLAP_STREAM_IDLE_MS must be a positive millisecond duration",
-            )
-        })?;
-        now.checked_add(duration.as_millis())
-            .ok_or_else(wire::unavailable)?;
-        std::num::NonZeroU64::new(duration.as_millis())
-    } else {
-        None
-    };
+    let configured_idle_ms = driver.configured_idle_ms(now)?;
 
     let (scan, first, expires_at, dependency, _working, _pin_gate) = match &open.snapshot_id {
         Some(snapshot_id) => {

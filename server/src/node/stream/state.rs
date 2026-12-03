@@ -1103,6 +1103,7 @@ mod tests {
         let restored: Entry = serde_json::from_slice(&encoded).unwrap();
         assert!(restored == entry);
         let wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert!(wire["kind"].get("configured_idle_ms").is_none());
         assert_eq!(
             wire["kind"]["checkpoint"]["next"]["matches_remaining"].to_string(),
             "18446744073709551616",
