@@ -194,6 +194,24 @@ with Database(sys.argv[1], token="join-test", mode="olap") as db:
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // Uncertain Create refusals that never reach storage must leave enough
+    // admission capacity for the next healthy request in this process.
+    body["right"]["table_id"] = json!(right);
+    for _ in 0..40 {
+        backend.inject(Rule::put(
+            "table-control/join-pin-intents/",
+            Fault::EmbeddedError,
+        ));
+        let (status, _) = request(&mut client, "join-test", &body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let (status, result) = request(&mut client, "join-test", &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result["data"]["groups"],
+        json!([{"key":[7],"values":{"count":"4","total":6}}])
+    );
+
     // Fail the first release marker after the result owner has drained.
     // The healthy service must retry it without inferring an old owner died.
     body["right"]["table_id"] = json!(right);
