@@ -213,6 +213,8 @@ the same three persisted tables and SDK revision as the first native run.
 | Supervised baseline, `d73d4867` | 2,712 ms | 2,714 ms | 2,713 ms |
 | Larger bounded slices, `edc4f0c8` | 751 ms | 806 ms | 785 ms |
 
+![Join durations on a log scale. Nabedra baseline median 2.713 s, optimized median 0.785 s, Spark median 1.325 s.](native-join-timings.svg)
+
 Across 30 calls per build the median fell by 71% (a 3.45× speedup). The cross-order
 builds also differ in scratch recovery and diagnostics. In a separate join-only
 Spark 4.1.3 rerun on its existing Parquet tables, all 15 results matched the
@@ -221,6 +223,10 @@ earlier mixed-workload Spark median was 1,127 ms, or 1.44× the native time.
 Both comparisons include request execution and client materialization. None
 measures a distributed shuffle in Nabedra. The native join ran on one admitted
 owner in the two-worker deployment. [Baseline first](native-supplier-d73d486793b9-first.json) · [Baseline second](native-supplier-d73d486793b9-second.json) · [Candidate first](native-supplier-edc4f0c87910-first.json) · [Candidate second](native-supplier-edc4f0c87910-second.json) · [Spark samples](spark-supplier-join-only.json) · [Spark driver](spark_supplier.py)
+
+The integrated preview `da625b12`, which also checks HTTP store compatibility
+before taking pins, returned all 25 expected groups on each of 15 more calls.
+Its median was 792 ms. [Integrated preview samples](native-supplier-da625b12d685-first.json)
 
 ## Concurrent supplier writes
 
