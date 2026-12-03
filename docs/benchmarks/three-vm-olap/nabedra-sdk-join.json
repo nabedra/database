@@ -1,0 +1,297 @@
+{
+  "paired_run": "bench_a45f7158e5db",
+  "started_at": "2026-12-03T16:50:30.755002+00:00",
+  "fixture": {
+    "source": "TPC-H OpenHouse SF10 supplier and nation",
+    "seed": 20261203,
+    "sha256": "cb5cd755fb4ec1af140466fd9a8a4dd190ce725d2268c4ee3f235c9c5fb9f4d4",
+    "initial_rows": 99000,
+    "append_rows": 1000,
+    "dimension_rows": 25,
+    "filter_nation": 17,
+    "filter_limit": 128
+  },
+  "workload": "SDK-assisted supplier\u2013nation join",
+  "timing": "Python wall time for Nabedra fact GROUP BY and dimension scan via the SDK, then client hash lookup, aggregation by nation name and result normalization",
+  "setup_excluded": "SDK connection, table resolution, dimension creation and insertion, and oracle comparison",
+  "dimension_table": "bench_a45f7158e5db_dimension_0c1e3e6d",
+  "concurrent_requests": 1,
+  "repetitions_per_table": 5,
+  "oracle_groups": 25,
+  "samples": [
+    {
+      "trial": 1,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 0,
+      "started_at": "2026-12-03T16:50:33.487294+00:00",
+      "wall_ns": 1601789043,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6243019356201203
+    },
+    {
+      "trial": 1,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 1,
+      "started_at": "2026-12-03T16:50:35.089154+00:00",
+      "wall_ns": 1614840281,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6192562891611446
+    },
+    {
+      "trial": 1,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 2,
+      "started_at": "2026-12-03T16:50:36.704059+00:00",
+      "wall_ns": 1414855971,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.7067857227143864
+    },
+    {
+      "trial": 1,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 3,
+      "started_at": "2026-12-03T16:50:38.118963+00:00",
+      "wall_ns": 1644939496,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6079250953799215
+    },
+    {
+      "trial": 1,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 4,
+      "started_at": "2026-12-03T16:50:39.763938+00:00",
+      "wall_ns": 1669158144,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.5991044069698407
+    },
+    {
+      "trial": 2,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 0,
+      "started_at": "2026-12-03T16:50:41.617611+00:00",
+      "wall_ns": 1616116625,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6187672254160494
+    },
+    {
+      "trial": 2,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 1,
+      "started_at": "2026-12-03T16:50:43.233779+00:00",
+      "wall_ns": 1642978047,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6086508592284313
+    },
+    {
+      "trial": 2,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 2,
+      "started_at": "2026-12-03T16:50:44.876792+00:00",
+      "wall_ns": 1625601610,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6151568710614158
+    },
+    {
+      "trial": 2,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 3,
+      "started_at": "2026-12-03T16:50:46.502426+00:00",
+      "wall_ns": 1431509661,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6985632212229967
+    },
+    {
+      "trial": 2,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 4,
+      "started_at": "2026-12-03T16:50:47.933969+00:00",
+      "wall_ns": 1640460266,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.609585017525807
+    },
+    {
+      "trial": 3,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 0,
+      "started_at": "2026-12-03T16:50:49.766323+00:00",
+      "wall_ns": 1629025225,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6138640363902284
+    },
+    {
+      "trial": 3,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 1,
+      "started_at": "2026-12-03T16:50:51.395392+00:00",
+      "wall_ns": 1638462777,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6103281771411277
+    },
+    {
+      "trial": 3,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 2,
+      "started_at": "2026-12-03T16:50:53.033916+00:00",
+      "wall_ns": 1625073782,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6153566755407787
+    },
+    {
+      "trial": 3,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 3,
+      "started_at": "2026-12-03T16:50:54.659037+00:00",
+      "wall_ns": 1629962589,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.6135110135340659
+    },
+    {
+      "trial": 3,
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "repetition": 4,
+      "started_at": "2026-12-03T16:50:56.289028+00:00",
+      "wall_ns": 1674917405,
+      "status": "verified",
+      "units": 1,
+      "units_per_second": 0.59704436589815
+    }
+  ],
+  "topology": {
+    "sdk_version": "0.4.0",
+    "status": {
+      "capabilities": {
+        "autoscale": false,
+        "provision": false,
+        "terminate": false
+      },
+      "cluster_id": "68b9b405-82ea-44b4-845d-52eeb51604b5",
+      "controller": {
+        "active": true,
+        "degraded": false,
+        "epoch": 1
+      },
+      "counts": {
+        "draining": 0,
+        "lost": 0,
+        "ready": 2,
+        "starting": 0
+      },
+      "desired": 2,
+      "intents": [],
+      "max_nodes": 2,
+      "metrics_fresh": true,
+      "min_nodes": 2,
+      "mode": "fixed",
+      "name": "Benchmark",
+      "nodes": [
+        {
+          "available_memory_bytes": 7516192768,
+          "available_threads": 2,
+          "heartbeat_age_seconds": 3.1442e-05,
+          "incarnation": "fcfa3522-d192-4d7e-8bb7-2fac6f1e78d0",
+          "node_id": "1b194321-8135-4346-a394-69a7e35298d0",
+          "operation_slots": 256,
+          "ownership": "external",
+          "partition_slots": 256,
+          "queued_operations": 0,
+          "queued_partitions": 0,
+          "resource_id": "external:1b194321-8135-4346-a394-69a7e35298d0",
+          "resources": {
+            "control_memory_reserve_bytes": 268435456,
+            "max_threads": 2,
+            "memory_limit_bytes": 8589934592,
+            "task_memory_limit_bytes": 536870912
+          },
+          "running_operations": 0,
+          "running_partitions": 0,
+          "state": "ready"
+        },
+        {
+          "available_memory_bytes": 7516192768,
+          "available_threads": 2,
+          "heartbeat_age_seconds": 2.9157e-05,
+          "incarnation": "78f533cc-a0f1-44a3-b7b8-6bf41c55b8ec",
+          "node_id": "4c2f383a-da51-4ba3-ac21-0285eb7ea44f",
+          "operation_slots": 256,
+          "ownership": "external",
+          "partition_slots": 256,
+          "queued_operations": 0,
+          "queued_partitions": 0,
+          "resource_id": "external:4c2f383a-da51-4ba3-ac21-0285eb7ea44f",
+          "resources": {
+            "control_memory_reserve_bytes": 268435456,
+            "max_threads": 2,
+            "memory_limit_bytes": 8589934592,
+            "task_memory_limit_bytes": 536870912
+          },
+          "running_operations": 0,
+          "running_partitions": 0,
+          "state": "ready"
+        }
+      ],
+      "revision": 1,
+      "version": 1
+    }
+  },
+  "status": "verified",
+  "untimed_worker_probe": {
+    "polls": 54,
+    "node_peak_activity": {
+      "1b194321-8135-4346-a394-69a7e35298d0": {
+        "running_operations": 1,
+        "running_partitions": 4
+      },
+      "4c2f383a-da51-4ba3-ac21-0285eb7ea44f": {
+        "running_operations": 0,
+        "running_partitions": 4
+      }
+    },
+    "observed_active_node_ids": [
+      "1b194321-8135-4346-a394-69a7e35298d0",
+      "4c2f383a-da51-4ba3-ac21-0285eb7ea44f"
+    ]
+  },
+  "finished_at": "2026-12-03T16:51:03.376223+00:00",
+  "summary": [
+    {
+      "engine": "nabedra_sdk_assisted",
+      "operation": "keyed_join",
+      "verified_samples": 15,
+      "independent_trials": 3,
+      "median_ms": 1629.025225,
+      "min_ms": 1414.855971,
+      "max_ms": 1674.917405,
+      "units_per_second": 0.6224146213554498,
+      "unit": "queries"
+    }
+  ]
+}
