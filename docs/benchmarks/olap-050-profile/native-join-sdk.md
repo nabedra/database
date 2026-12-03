@@ -35,3 +35,15 @@ An earlier run against the same candidate binary and the older HTTP adapter
 returned `storage_unavailable` for all attempted joins. The previous
 maintenance allowlist rejected the join-intent namespace, so the two
 versions must be deployed together for these receipts.
+
+## Million-row public SDK join
+
+The integrated preview at `da625b12` ran the release-size fixture through the
+same production-facing HTTPS SDK route on all three guests. The harness
+created tables and submitted the input in acknowledged 5,000-row batches.
+Fixture setup took 167.17 s. A grouped join of **1,050,001 fact rows and seven
+dimension rows** returned one group in **6.747 s**, with count 1,050,001 and
+sum 2,964,657 cents. SQLite returned the same values. A separate raw join
+with 1,004,003 expected pairs returned a typed size error in 0.487 s, and
+its one-row control succeeded. All 11 checks passed. This run measures
+Nabedra only. [Full live report](native-sdk-million-da625b12.json)

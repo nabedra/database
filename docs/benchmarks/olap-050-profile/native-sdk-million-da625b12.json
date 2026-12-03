@@ -1,0 +1,72 @@
+{
+  "mode": "live",
+  "collect_only": true,
+  "sqlite": "3.54.1",
+  "scale": "release",
+  "scale_setup_seconds": 167.1663668729998,
+  "checks": [
+    {
+      "case": "duplicates",
+      "rows": 10,
+      "request_seconds": 0.28948640699945827
+    },
+    {
+      "case": "reversed",
+      "rows": 10,
+      "request_seconds": 0.32046082699980616
+    },
+    {
+      "case": "self",
+      "rows": 11,
+      "request_seconds": 0.2530216900004234
+    },
+    {
+      "case": "empty-left",
+      "rows": 0,
+      "request_seconds": 0.21770133999962127
+    },
+    {
+      "case": "empty-right",
+      "rows": 0,
+      "request_seconds": 0.24524748499970883
+    },
+    {
+      "case": "text-keys",
+      "rows": 3,
+      "request_seconds": 0.25761308900018776
+    },
+    {
+      "case": "boolean-keys",
+      "rows": 2,
+      "request_seconds": 0.26566621500023757
+    },
+    {
+      "case": "grouped-right",
+      "rows": 5,
+      "request_seconds": 0.2865726749996611
+    },
+    {
+      "case": "grouped-empty",
+      "rows": 0,
+      "request_seconds": 0.25750317399979394
+    },
+    {
+      "case": "scale-grouped",
+      "input_rows": [
+        1050001,
+        7
+      ],
+      "rows": 1,
+      "matched_pairs": 1050001,
+      "balance_cents": 2964657,
+      "first_batch_seconds": null,
+      "request_seconds": 6.747160504000021
+    },
+    {
+      "case": "scale-skew",
+      "expected_pairs": 1004003,
+      "outcome": "limit_exceeded",
+      "request_seconds": 0.487209604999407
+    }
+  ]
+}
