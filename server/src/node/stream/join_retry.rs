@@ -7,7 +7,7 @@ use crate::{
     storage::{
         StorageError,
         context::{MAX_CONTEXT_BYTES, RequestContext, StorageKey},
-        join_pins::JoinPinOwner,
+        join_pins::{JoinPinAttempt, JoinPinOwner},
     },
 };
 use std::{
@@ -34,7 +34,7 @@ pub(super) struct Lease {
 struct Drained {
     lease: Lease,
     owner: JoinPinOwner,
-    attempts: Vec<Uuid>,
+    attempts: Vec<JoinPinAttempt>,
 }
 
 enum Scope {
@@ -99,7 +99,7 @@ impl JoinRetry {
         })
     }
 
-    pub(super) fn defer(&self, lease: Lease, owner: JoinPinOwner, attempts: Vec<Uuid>) {
+    pub(super) fn defer(&self, lease: Lease, owner: JoinPinOwner, attempts: Vec<JoinPinAttempt>) {
         if !attempts.is_empty() {
             self.pending.lock().unwrap().push_back(Drained {
                 lease,
@@ -117,12 +117,13 @@ impl JoinRetry {
                 record.lease.scope.clone(),
             )
         });
-        let Some((owner, attempts, scope)) = next else {
+        let Some((owner, mut attempts, scope)) = next else {
             return Ok(());
         };
-        let result = settle(worker, owner, attempts, &scope).await;
+        let result = settle(worker, owner, &mut attempts, &scope).await;
         let mut pending = self.pending.lock().unwrap();
         if result.is_err() {
+            pending.front_mut().expect("reaper owns the front").attempts = attempts;
             pending.rotate_left(1);
         } else {
             pending.pop_front();
@@ -134,7 +135,7 @@ impl JoinRetry {
 async fn settle(
     worker: &Worker,
     owner: JoinPinOwner,
-    attempts: Vec<Uuid>,
+    attempts: &mut Vec<JoinPinAttempt>,
     scope: &Mutex<Scope>,
 ) -> std::result::Result<(), StorageError> {
     let context = match &mut *scope.lock().unwrap() {
@@ -164,9 +165,9 @@ async fn settle(
     let store = grant
         .as_ref()
         .map_or_else(|| worker.storage.clone(), |grant| grant.storage());
-    for attempt in attempts {
+    while let Some(attempt) = attempts.last_mut() {
         store
-            .settle_join_pin_intent(attempt, |actual| {
+            .settle_join_pin_attempt(attempt, |actual| {
                 let store = &store;
                 let context = context.as_ref();
                 async move {
@@ -186,6 +187,7 @@ async fn settle(
                 }
             })
             .await?;
+        attempts.pop();
     }
     Ok(())
 }

@@ -16,7 +16,10 @@ use crate::{
     },
     protocol::{ErrorCode, MAX_BODY_BYTES, ProtocolError, QueryLimit},
     scheduling::MemoryCharge,
-    storage::{CatalogFence, ObjectStore, Storage, StorageError, join_pins::JoinPinOwner},
+    storage::{
+        CatalogFence, ObjectStore, Storage, StorageError,
+        join_pins::{JoinPinAttempt, JoinPinOwner},
+    },
 };
 use bytes::Bytes;
 mod scratch;
@@ -297,7 +300,7 @@ pub(crate) async fn run_scoped_recorded<B, F, Fut>(
     request: &JoinRequest,
     scratch: Option<Arc<SpoolOperation>>,
     authorize: F,
-    on_intent: impl Fn(Uuid) + Send + Sync,
+    on_intent: impl Fn(JoinPinAttempt) + Send + Sync,
 ) -> Result<EncodedResponse, ProtocolError>
 where
     B: ObjectStore,
@@ -445,7 +448,7 @@ pub(super) struct JoinCleanup {
 struct Drained {
     _slot: tokio::sync::OwnedSemaphorePermit,
     owner: JoinPinOwner,
-    attempts: Vec<Uuid>,
+    attempts: Vec<JoinPinAttempt>,
 }
 
 impl JoinCleanup {
@@ -467,7 +470,7 @@ impl JoinCleanup {
         &self,
         slot: tokio::sync::OwnedSemaphorePermit,
         owner: JoinPinOwner,
-        attempts: Vec<Uuid>,
+        attempts: Vec<JoinPinAttempt>,
     ) {
         if !attempts.is_empty() {
             self.pending.lock().unwrap().push_back(Drained {
@@ -487,10 +490,10 @@ impl JoinCleanup {
         let Some(mut entry) = entry else {
             return Ok(());
         };
-        while let Some(&attempt) = entry.attempts.last() {
+        while let Some(attempt) = entry.attempts.last_mut() {
             let expected = entry.owner;
             let result = store
-                .settle_join_pin_intent(attempt, |actual| async move {
+                .settle_join_pin_attempt(attempt, |actual| async move {
                     if actual != expected || actual.fence != fence {
                         return Err(StorageError::Conflict);
                     }

@@ -297,7 +297,10 @@ async fn live_recovery_reaps_unconfirmed_join_intents() {
         run_id: Uuid::from_u128(17),
         scheduler_term: 1,
     };
-    engine.initialize_standalone_namespace(fence, false).await.unwrap();
+    engine
+        .initialize_standalone_namespace(fence, false)
+        .await
+        .unwrap();
     let left = table(&engine, "a").await;
     let right = table(&engine, "b").await;
     let store = engine.storage();
@@ -348,6 +351,14 @@ async fn live_recovery_reaps_unconfirmed_join_intents() {
             .is_err()
         );
         cleanup.defer(lease, owner, attempts.into_inner().unwrap());
+        assert_eq!(
+            cleanup.slots.available_permits(),
+            if lost || delayed {
+                RECOVERY_SLOTS - 1
+            } else {
+                RECOVERY_SLOTS
+            }
+        );
 
         if delayed {
             for _ in 0..3 {
@@ -355,7 +366,10 @@ async fn live_recovery_reaps_unconfirmed_join_intents() {
                     store.list_join_pin_intents(None, 4).await.unwrap().attempts,
                     [live_pair.attempt()]
                 );
-                let _ = cleanup.reap(store, fence).await;
+                assert_eq!(
+                    cleanup.reap(store, fence).await,
+                    Err(StorageError::Ambiguous)
+                );
             }
             assert_eq!(backend.delayed_len(), 1);
             backend.apply_delayed();
