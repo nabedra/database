@@ -58,7 +58,7 @@ In that table:
 | Kind | Meaning |
 | --- | --- |
 | M | Model check of the protocol (`nabedra_check::model::explore`) |
-| U | Unit or property test (`nabedra_check::prop`) |
+| U | Historical unit and property evidence. New generated properties exercise an integration boundary. |
 | S | Simulation workload with a nemesis |
 | H | History check of recorded client operations (`nabedra_check::checker`) |
 | F | Fuzzing of a decoder or parser (`server/fuzz`) |

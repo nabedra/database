@@ -20,7 +20,7 @@ tests = [
 if not tests:
     sys.exit("no simulation core tests discovered")
 json.dump(tests, sys.stdout)
-' | python3 scripts/testing/repeat_gate.py
+' | python3 scripts/testing/repeat_gate.py --count 50
 }
 echo "Unseeded simulation core repetition"
 repeat_sim_tests

@@ -21,7 +21,7 @@ labelled as a fault model and does not replace the real-environment checks the r
 | `docs/testing/checks/<id>.toml` | One runnable check: command, kinds, guarantees, scenarios, tiers and needs |
 | `docs/testing/evidence/records/` | Evidence records, one JSON file per run and check, with the schema in `docs/testing/evidence/schema.json` |
 | `docs/testing/coverage-matrix.md` and `.json` | The matrix, regenerated after each merge |
-| `docs/testing/catalog.json` | The test catalog, which tells the repetition gate which tests are new |
+| `docs/testing/catalog.json` | The test catalog, an inventory of discoverable tests |
 | `docs/testing/bugs/<date>-<slug>.toml` | One record per bug, with the invariant it added |
 | `docs/testing/perf/` | Paired A/B specs and results |
 | `server/check` | The `nabedra-check` crate: seeded generators, shrinking, the model checker, history checkers and the evidence writer |
@@ -33,7 +33,7 @@ labelled as a fault model and does not replace the real-environment checks the r
 | `run_check.py` | Run one check, or list a tier's checks, and write the evidence record |
 | `matrix.py` | Select the checks for a diff, build the matrix, and gate a release SHA |
 | `catalog.py` | Regenerate the test catalog |
-| `repeat_gate.py` | Repeat new and changed tests before they count |
+| `repeat_gate.py` | Run exact named cases once, or repeat with an explicit count for a flakiness investigation |
 | `triage.py` | Rerun a real-environment failure under the statistical rule. A T check is never retried or unblocked |
 | `ab.py` | Paired A/B performance runs of base against head on one runner |
 | `pr_lint.py` | Check the four required lines of a pull request body, and the `Design:` line when the diff needs one. Run it by hand; no Actions job does |
@@ -45,7 +45,7 @@ labelled as a fault model and does not replace the real-environment checks the r
 | Kind | Meaning |
 | --- | --- |
 | M | Model check of a protocol |
-| U | Unit or property test |
+| U | Historical unit and property evidence. New property cases exercise an integration boundary. |
 | S | Simulation workload with a nemesis |
 | H | History check of recorded client operations |
 | F | Fuzzing |
@@ -64,11 +64,25 @@ the required kinds and the seed budgets
 
 | Tier | Where | When |
 | --- | --- | --- |
-| T0 | Your machine | Before each commit: in-process model, property and logic tests of the touched modules |
-| T1 | GitHub Actions | On the final SHA before review: the checks `matrix.py select` picks, the repetition gate, and paired A/B for hot paths |
-| T2 | GitHub Actions | Nightly, pinned to the SHA of `main` when it starts |
-| Weekly | GitHub Actions | The upgrade and downgrade matrix |
-| T3 | GitHub Actions | On a release SHA: every in-scope cell green. The release gate lists deferred cloud and hardware checks. |
+| T0 | Developer machine | Run the smallest warm integration case or the specific reproducing seed. |
+| T1 | Focused Actions | Check the touched journey on the final revision. Dispatch a paired run for a performance claim. |
+| T2 / weekly | Merged main | Run compatibility, varied fault seeds, recovery, infrastructure and soak campaigns once per batch. |
+| T3 | On request | Extended qualification for a specific deployment. Publishing development packages follows the [manual release guide](../../.agents/skills/nabedra-change/references/releasing.md). |
+
+## Engine feedback
+
+New isolated unit tests are prohibited. Use a public journey or collaborating real components, a differential against a reference, or a deterministic fault model. Rust library test modules can drive real multi-node or disk scenarios. Keep those scenarios. When removing a sole regression check, carry its assertion into the relevant integration journey and demonstrate that it catches the original defect.
+
+| Changed behavior | First check | When to go deeper |
+| --- | --- | --- |
+| OLAP and distributed scheduling | `olap-demo-smoke` writes 2,048 rows through the Python SDK, verifies both workers participated, and compares ordered row digests after replacing the worker and scheduler. | Use `olap-stream-sim` for stream/checkpoint faults, `olap-store-contract-sim` for storage semantics and `olap-sharded-process` for the million-row demo. Use the actual target object store when making a deployment claim. |
+| OLTP | `oltp-sim-smoke` runs one fixed seed through the transaction simulator and replays its history. | Add the named fault seed for retries, crash, leadership or move. Use `oltp-integration` or the matching real process scenario for wire, restart or deployment behavior. |
+| Cache | `cache-resp-smoke` compares a fixed RESP workload against a pinned Valkey over real sockets. | Use `cache-sim` or `cache-sim-loss` for partition and promotion, and `cache-cluster-real` for actual processes. |
+| Events | `events-delivery-smoke` drives the real broker and store with a fixed fault seed, verifies the history and replays it. | Use `events-sim` for more crash and redelivery schedules and `kind-events` for Kubernetes and HTTP deployment behavior. |
+| LSM storage | `lsm-campaign-sim-smoke` exercises crash points and recovery boundaries with replay. | Add the real kill/cold-start campaign for a physical durability claim. |
+| SDKs | Run the relevant Python or TypeScript contract vectors. | Add an installed SDK and server journey when changing transport, packaging or a public API. |
+
+The five-minute median and ten-minute p90 targets include setup, queue and compile time. Record actuals and the first actionable failure. A larger run is warranted when the requested scale, compatibility or reliability property depends on it. Run a small setup check before spending hours on a comparison. The simulator covers each engine's implemented fault model. Real installations and processes check the boundaries the model omits.
 
 Real-environment compute runs in Docker and kind. Checks that need cloud
 compute show as `not-run: cloud-deferred`. Real S3 checks use the dedicated
@@ -125,17 +139,17 @@ T1 check set.
 
 ### 4. Dispatch T1 on GitHub Actions
 
-A push alone starts no checks. Push your branch, then dispatch the checks
-that `matrix.py select` returned. Use their IDs in the `checks` field. The
-example dispatches one ID.
+Push the branch and dispatch the focused IDs. Include the regression case that proves the request when the engine smoke alone cannot demonstrate it. Use `--broad` for all T1 checks of the touched modules. Unknown paths retain broad selection.
 
 ```sh
 SHA=$(git rev-parse HEAD)
 BRANCH=$(git branch --show-current)
 git push origin "$BRANCH"
 RID="testing-$(git rev-parse --short=7 HEAD)-$(date +%H%M%S)"
-gh workflow run nabedra-build.yml --ref "$BRANCH" -f sha="$SHA" -f request_id="$RID" \
-  -f base=false -f checks=cache-store-model
+CHECKS=$(python3 scripts/testing/matrix.py select --base "$(git merge-base origin/main HEAD)" --head "$SHA" --ids)
+if [ -n "$CHECKS" ]; then
+  gh workflow run nabedra-build.yml --ref "$BRANCH" -f sha="$SHA" -f request_id="$RID" -f checks="$CHECKS"
+fi
 ```
 
 [GitHub Actions for checks](../../.agents/skills/code-review/references/gh-actions.md) explains how
@@ -143,11 +157,10 @@ to find the run by its request ID, wait without blocking, read the raw results a
 
 ### 5. Read the nightly run
 
-The nightly run is scheduled. It resolves `main` to a SHA when it starts and runs the nightly set
-on that SHA. List recent runs with:
+The nightly preset runs on demand. It resolves `main` to a SHA when it starts. List recent dispatches with:
 
 ```sh
-gh run list -e schedule -L 5
+gh run list --workflow nabedra-nightly.yml -L 5
 ```
 
 The evidence workflow imports attested records and opens an evidence-only PR. Once on `main`,
@@ -226,8 +239,7 @@ local worktrees are removed.
 
 - The implementer never records its own work as verified. Tests come from an adversarial tester on
   a different model, and a non-author reviewer approves.
-- A new test counts only after it fails on a mutant or a reverted fix, and after it passes the
-  repetition gate.
+- A new test counts when it fails on the original defect or mutant and passes on the fixed revision.
 - A crash never reruns. Other real-environment failures rerun only under the statistical rule.
 - Every bug goes through the [bug loop](../../.agents/skills/code-review/references/bug-loop.md)
   and leaves a bug record and a new invariant.

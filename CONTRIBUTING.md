@@ -129,36 +129,7 @@ and the [TypeScript ORM guide](orm/typescript/README.md) cover setup. Run the
 commands below from the repository root. Don't commit build outputs,
 credentials, local installs or generated acceptance reports.
 
-For Python changes:
-
-```sh
-python3.11 -m venv orm/python/.venv
-orm/python/.venv/bin/python -m pip install -e './orm/python[gateway]'
-orm/python/.venv/bin/python -m unittest discover -s orm/python/tests -v
-orm/python/.venv/bin/python -m unittest discover -s scripts -p 'test_*.py' -v
-```
-
-For TypeScript changes:
-
-```sh
-npm --prefix orm/typescript ci
-npm --prefix orm/typescript test
-```
-
-For Rust changes, run these one at a time. Builds are memory hungry, so the
-first line caps parallel jobs and drops debug info:
-
-```sh
-export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-cargo fmt --manifest-path server/Cargo.toml --all -- --check
-cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
-cargo test --locked --manifest-path server/Cargo.toml
-```
-
-On every PR to `main`, GitHub Actions builds and tests `nabedra-kv`, each
-engine feature set, OLTP and Events. The Docker images, the crash campaign,
-Linux acceptance and the direct-path suites are opt-in jobs that maintainers
-start. [The workflow](.github/workflows/nabedra-build.yml) lists them.
+Use an integration scenario, an end-to-end check, or a deterministic simulator case for behavioral changes. Isolated unit tests are outside the project's testing policy. Select the affected checks from the diff and run the matching [engine feedback](docs/testing/README.md#engine-feedback). Maintainers can explicitly dispatch full suites, crash campaigns, images and benchmarks on a pinned revision.
 
 Shared test contracts and past evidence live in `docs/testing/`. Setup and API
 docs live next to the component they describe.

@@ -16,12 +16,10 @@ fix includes a check that catches the bug.
    | Resources released in the wrong order | every acquire has exactly one release, after the work it guards, and counters return to baseline |
    | Other | name the invariant in the record |
 
-2. **Reproduce at the lowest level.** Write a regression at the lowest level
-   that reproduces the bug. Use a seed if possible so others can reproduce
+2. **Reproduce through the affected boundary.** Use the smallest integration journey or fault model that reproduces the bug. Use a seed if possible so others can reproduce
    the same failure. See [simulation](simulation.md).
 3. **Confirm it fails.** Run the regression on the unfixed code and keep the failing output.
-4. **Fix it.** Then run the regression and the checks `matrix.py select` picks for the diff. A new
-   test also passes the repetition gate.
+4. **Fix it.** Then run the regression and the checks `matrix.py select` picks for the diff.
 5. **Identify the coverage gap.** Check whether the invariant was missing,
    the generator could reach the case, or the required check was skipped,
    quarantined or marked `n/a` in the register.

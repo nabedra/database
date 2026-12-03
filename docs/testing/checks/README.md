@@ -30,7 +30,7 @@ env = { NABEDRA_CASES = "1000" } # optional
 | `kinds` | yes | A non-empty list of distinct kind letters (plan revision 1, "check kinds"). A kind T check needs `needs = ["tlc"]` and `result_parser = "tlc"`. |
 | `guarantees` | yes | Guarantee IDs from `docs/testing/guarantees/*.md`. May be empty for tooling checks. `matrix.py lint` fails on an unknown ID. |
 | `scenarios` | no | Scenario IDs, copied into the record. |
-| `tiers` | yes | Where the check runs. `matrix.py select` picks the T1 checks of the touched modules, including modules declared by changed check files. A removed check file selects all T1 checks. |
+| `tiers` | yes | Where the check runs. `matrix.py select` picks the configured smoke checks of the touched modules and directly changed T1 manifests. Use `--broad` to select every applicable T1 check. A removed check file selects all T1 checks. |
 | `command` | yes | Argument list, run without a shell. A bare `python3` or `python` as the first argument uses the runner's interpreter (Python 3.11 or later). To choose a different interpreter, use a versioned name such as `python3.12` or an explicit path. |
 | `cwd` | yes | Relative to the repository root, without `..`. |
 | `timeout_s` | yes | Positive. On timeout the process group is killed and the result is `error`. |
