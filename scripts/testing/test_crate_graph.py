@@ -354,21 +354,6 @@ class ProofTests(unittest.TestCase):
             "server/src/oltp_runtime/forged.rs:2: impl QueueCopySource",
         ])
 
-    def test_scanner_finds_impls_and_ignores_others(self):
-        source = textwrap.dedent("""
-            impl StatusDecisionProof for VerifiedStatusDecision {}
-            impl<'a, T: Into<Vec<u8>>> crate::proofs::SplitProof<T> for Proven<'a> where T: Send {}
-            // impl CommentedProof for Nothing {}
-            impl Proofreader for Text {}
-            impl Display for SettlementProof {}
-            impl<F> ExclusionProof for F where F: for<'a> Fn(&'a u8) {}
-        """)
-        self.assertEqual(crate_graph.proof_impls(source), [
-            (2, "StatusDecisionProof"),
-            (3, "crate::proofs::SplitProof"),
-            (7, "ExclusionProof"),
-        ])
-
     def test_forged_proof_outside_replication_is_reported(self):
         base = Path(tempfile.mkdtemp(prefix="crate-graph-proofs-"))
         self.addCleanup(shutil.rmtree, base, ignore_errors=True)

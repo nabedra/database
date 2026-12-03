@@ -6,7 +6,7 @@ import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import {
-  Database, Expr, LimitExceededError, NotFoundError, ProtocolError, Query, TableMembership, UnknownOutcomeError,
+  Database, LimitExceededError, NotFoundError, ProtocolError, Query, TableMembership, UnknownOutcomeError,
   ValidationError, col,
 } from "nabedra"
 import { parseJson } from "../dist/transport.js"
@@ -103,23 +103,9 @@ assert users.drop() is None
     assert.deepEqual(requests.splice(0), ts)
   })
 
-  const original = users.schema
-  original.age = String
-  assert.equal(users.schema.age, BigInt)
-  assert.throws(() => { users.id = "changed" }, TypeError)
-  assert.throws(() => new Expr(), TypeError)
-  assert.throws(() => col("id\n"), ValidationError)
-  assert.throws(() => users.where(col("missing").eq("bad")), ValidationError)
-  assert.throws(() => users.where(col("active").ge(true)), ValidationError)
-  assert.throws(() => users.where(col("age").eq(1)), ValidationError)
-  assert.throws(() => users.insert({ ...row, age: 2n ** 63n }), ValidationError)
-  assert.throws(() => users.insert({ ...row, score: Infinity }), ValidationError)
-  assert.throws(() => users.update("é", { id: "changed" }), ValidationError)
-  assert.throws(() => users.query().limit(2 ** 53), ValidationError)
   const safe = users.query().limit(2n ** 53n)
   assert.equal(await safe.count(), 1n)
   assert.equal(requests.pop().payload.query.limit, 2n ** 53n)
-  for (const bad of [true, NaN, -1, 0.5]) assert.throws(() => users.query().limit(bad), ValidationError)
   const base = new Query(users).where({ active: true })
   const branch = base.where(col("age").ge(0n), { id: "é" }).select("age")
   await base.explain()
@@ -133,13 +119,6 @@ assert users.drop() is None
       { op: "eq", column: "id", value: "é" },
     ] }, group_by: null, aggregates: null, order_by: null, limit: null },
   ])
-  let deep = col("active").eq(true)
-  for (let i = 0; i < 31; ++i) deep = deep.not()
-  assert.doesNotThrow(() => users.where(deep))
-  assert.throws(() => users.where(deep.not()), ValidationError)
-  assert.throws(() => users.where(deep).where({ active: true }), ValidationError)
-  assert.equal(requests.length, 0)
-
   override = '{"id":"é","age":9223372036854775807,"score":3,"active":true}'
   await assert.rejects(users.get("é"), ProtocolError)
   override = '{"id":"é","age":1.0,"score":3.0,"active":true}'

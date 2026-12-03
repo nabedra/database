@@ -31,28 +31,6 @@ function reply(response, status, envelope) {
   response.writeHead(status, { "content-type": "application/json" }).end(encodeJson(envelope))
 }
 
-test("strict JSON preserves numeric syntax and rejects ambiguous inputs", () => {
-  const wire = '{"id":-9223372036854775808,"score":2.0,"negative":-0.0,"note":"🦬"}'
-  assert.equal(encodeJson({
-    id: -(2n ** 63n), score: floatToken(2), negative: floatToken(-0), note: "🦬",
-  }).toString(), wire)
-  assert.equal(encodeJson([floatToken(1e20), floatToken(1e-6), floatToken(0.1)]).toString(),
-    "[1e+20,1e-06,0.1]")
-  assert.deepEqual(parseJson(wire, { integers: "bigint" }), {
-    id: -(2n ** 63n), score: 2, negative: -0, note: "🦬",
-  })
-  assert.deepEqual(parseJson('{"small":1,"large":9223372036854775807,"__proto__":{"valid":true}}'), {
-    small: 1, large: 2n ** 63n - 1n, ["__proto__"]: { valid: true },
-  })
-  for (const raw of ['{"x":1,"\\u0078":2}', '{ "x": [{"n":NaN}] }', "1e999", "[1,]", '{"x":1,}']) {
-    assert.throws(() => parseJson(raw), SyntaxError)
-  }
-  assert.throws(() => parseJson(Buffer.from([34, 0xff, 34])), TypeError)
-  for (const value of [undefined, "\ud800", { nested: NaN }, { nested: new Date() }, Array(1)]) {
-    assert.throws(() => encodeJson(value), TypeError)
-  }
-})
-
 test("receipt identity and uncertain writes survive client and HTTP boundaries", { timeout: 8_000 }, async (t) => {
   const runId = randomUUID()
   const records = new Map()

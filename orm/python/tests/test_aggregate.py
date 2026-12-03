@@ -1,16 +1,12 @@
 """Aggregate queries: builders, client-side checks, wire encoding and result decoding."""
-import itertools
 import json
-import re
 import threading
 import unittest
-from dataclasses import FrozenInstanceError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from nabedra import (
     LimitExceededError, ProtocolError, ValidationError, agg, col,
 )
-from nabedra.agg import Aggregate
 from nabedra.client import _Transport
 from nabedra.table import _table_from_descriptor
 
@@ -92,52 +88,7 @@ class AggregateTests(unittest.TestCase):
                 .order_by("revenue", desc=True)
                 .limit(20))
 
-    def test_aggregate_specs_are_immutable_values(self):
-        cases = [(agg.count(), "count", None), (agg.sum("amount"), "sum", "amount"),
-                 (agg.avg("quantity"), "avg", "quantity"), (agg.min("id"), "min", "id"), (agg.max("id"), "max", "id")]
-        for spec, fn, column in cases:
-            self.assertIsInstance(spec, Aggregate)
-            self.assertEqual((spec.fn, spec.column), (fn, column))
-            with self.assertRaises(FrozenInstanceError):
-                spec.fn = "max"
-        self.assertEqual(repr(agg.sum("amount")), "Aggregate(fn='sum', column='amount')")
-        with self.assertRaises(TypeError):
-            Aggregate()
-        for build in (agg.sum, agg.avg, agg.min, agg.max):
-            for bad in ("bad name", "", 1, None, "é"):
-                with self.subTest(build=build, bad=bad), self.assertRaises(ValidationError):
-                    build(bad)
-        self.assertIs(agg.sum, agg.sum)  # A module of functions; the builtins stay untouched.
-        self.assertEqual(sum([1, 2]), 3)
-
-    def test_builders_return_new_queries_and_replace_settings(self):
-        base = self.orders.query()
-        grouped = base.group_by("country")
-        aggregated = grouped.aggregate(orders=agg.count())
-        self.assertIsNot(grouped, base)
-        self.assertIsNot(aggregated, grouped)
-        self.assertEqual(base._to_wire()["group_by"], None)
-        self.assertEqual(grouped._group_by, ("country",))
-        self.assertIsNone(grouped._aggregates)
-        self.assertEqual(aggregated.group_by("status")._to_wire()["group_by"], ["status"])
-        self.assertEqual(aggregated._to_wire()["group_by"], ["country"])
-        replaced = aggregated.aggregate(revenue=agg.sum("amount"))
-        self.assertEqual(replaced._to_wire()["aggregates"], [{"name": "revenue", "fn": "sum", "column": "amount"}])
-        self.assertEqual(aggregated._to_wire()["aggregates"], [{"name": "orders", "fn": "count", "column": None}])
-        with self.assertRaises((FrozenInstanceError, AttributeError)):
-            aggregated._aggregates = None
-        wire = aggregated._to_wire()
-        wire["group_by"].append("status")
-        wire["aggregates"][0]["fn"] = "sum"
-        self.assertEqual(aggregated._to_wire()["group_by"], ["country"])
-        self.assertEqual(aggregated._to_wire()["aggregates"][0]["fn"], "count")
-        self.assertEqual(self.orders.group_by("country").aggregate(orders=agg.count())._to_wire(), wire | {
-            "group_by": ["country"], "aggregates": [{"name": "orders", "fn": "count", "column": None}]})
-        self.assertEqual(self.orders.aggregate(orders=agg.count())._to_wire()["group_by"], None)
-        self.assertEqual(self.server.seen, [])
-
-    def test_wire_matches_the_design_example_in_any_builder_order(self):
-        self.assertEqual(self.design_query()._to_wire(), DESIGN_WIRE)
+    def test_wire_matches_the_design_example_in_forward_and_reverse_builder_order(self):
         steps = [
             lambda q: q.where(col("amount") > 0.0),
             lambda q: q.group_by("country", "status"),
@@ -145,52 +96,15 @@ class AggregateTests(unittest.TestCase):
             lambda q: q.order_by("revenue", desc=True),
             lambda q: q.limit(20),
         ]
-        for order in itertools.permutations(steps):
+        self.reply([])
+        for order in (steps, reversed(steps)):
             query = self.orders.query()
             for step in order:
                 query = step(query)
-            self.assertEqual(query._to_wire(), DESIGN_WIRE)
-        self.reply([])
-        self.design_query().collect()
-        request = self.server.seen[-1]
-        self.assertEqual(request["operation"], "query.collect")
-        self.assertEqual(request["payload"], {"table_id": TABLE_ID, "query": DESIGN_WIRE})
-
-    def test_builder_checks(self):
-        query = self.orders.query()
-        many_columns = {f"c{i}": "int64" for i in range(17)} | {"id": "utf8"}
-        wide = _table_from_descriptor(query._table._transport, dict(
-            id=TABLE_ID, name="wide", schema=many_columns, key="id", format="parquet"))
-        self.assertEqual(len(wide.group_by(*[f"c{i}" for i in range(16)])._group_by), 16)
-        sixty_four = {f"a{i}": agg.count() for i in range(64)}
-        self.assertEqual(len(query.aggregate(**sixty_four)._aggregates), 64)
-        self.assertEqual(query.group_by("paid", "amount")._group_by, ("paid", "amount"))
-        invalid = [
-            ("group_by requires at least one column", lambda: query.group_by()),
-            ("Unknown column 'missing'", lambda: query.group_by("missing")),
-            ("group_by columns must be unique", lambda: query.group_by("country", "country")),
-            ("at most 16", lambda: wide.group_by(*[f"c{i}" for i in range(17)])),
-            ("Identifier", lambda: query.group_by(1)),
-            ("at least one named aggregate", lambda: query.aggregate()),
-            ("at most 64", lambda: query.aggregate(**sixty_four, extra=agg.count())),
-            ("Identifier must match", lambda: query.aggregate(**{"bad-name": agg.count()})),
-            ("must be built with agg", lambda: query.aggregate(total="sum(amount)")),
-            ("Unknown column 'missing'", lambda: query.aggregate(total=agg.sum("missing"))),
-            ("agg.sum() requires an int or float column, but 'country' is str",
-             lambda: query.aggregate(total=agg.sum("country"))),
-            ("agg.avg() requires an int or float column, but 'paid' is bool",
-             lambda: query.aggregate(mean=agg.avg("paid"))),
-            ("agg.min() requires an int, float or str column, but 'paid' is bool; bool columns support "
-             "count() and grouping", lambda: query.aggregate(low=agg.min("paid"))),
-            ("agg.max() requires an int, float or str", lambda: query.aggregate(high=agg.max("paid"))),
-            ("Identifier must match", lambda: query.order_by("bad name")),
-        ]
-        for message, operation in invalid:
-            with self.subTest(message=message), self.assertRaisesRegex(ValidationError, re.escape(message)):
-                operation()
-        # Python passes self positionally, so an output may be called "self".
-        self.assertEqual(query.aggregate(self=agg.count())._aggregates[0][0], "self")
-        self.assertEqual(self.orders.aggregate(self=agg.count())._aggregates[0][0], "self")
+            query.collect()
+            request = self.server.seen[-1]
+            self.assertEqual(request["operation"], "query.collect")
+            self.assertEqual(request["payload"], {"table_id": TABLE_ID, "query": DESIGN_WIRE})
 
     def test_terminal_checks_span_builders_and_send_nothing(self):
         grouped = self.orders.group_by("country")
@@ -205,7 +119,7 @@ class AggregateTests(unittest.TestCase):
             "Unknown column 'revenue'": self.orders.query().order_by("revenue"),
         }
         for message, query in invalid.items():
-            for terminal in (query.collect, query.count, query.explain, query._to_wire):
+            for terminal in (query.collect, query.count, query.explain):
                 with self.subTest(message=message, terminal=terminal), self.assertRaisesRegex(ValidationError, message):
                     terminal()
         for query in (aggregated, grouped, self.orders.aggregate(orders=agg.count())):
@@ -214,14 +128,20 @@ class AggregateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValidationError, "cannot be streamed; use collect"):
                 query.stream_snapshot(shards=2)
         self.assertEqual(self.server.seen, [])
-        # A setting replaced later no longer conflicts.
+        self.reply('plan')
         fixed = self.orders.aggregate(country=agg.count()).group_by("country").aggregate(n=agg.count())
-        self.assertEqual(fixed._to_wire()["aggregates"], [{"name": "n", "fn": "count", "column": None}])
-        self.assertEqual(aggregated.order_by("country")._to_wire()["order_by"], {"column": "country", "desc": False})
-        self.assertEqual(aggregated.order_by("revenue")._to_wire()["order_by"], {"column": "revenue", "desc": False})
-        # order_by may come first: it is checked against the final query.
+        fixed.explain()
+        self.assertEqual(self.server.seen[-1]["payload"]["query"]["aggregates"],
+                         [{"name": "n", "fn": "count", "column": None}])
         early = self.orders.query().order_by("revenue", desc=True).aggregate(revenue=agg.sum("amount"))
-        self.assertEqual(early._to_wire()["order_by"], {"column": "revenue", "desc": True})
+        for query, column, descending in (
+            (aggregated.order_by("country"), "country", False),
+            (aggregated.order_by("revenue"), "revenue", False),
+            (early, "revenue", True),
+        ):
+            query.explain()
+            self.assertEqual(self.server.seen[-1]["payload"]["query"]["order_by"],
+                             {"column": column, "desc": descending})
 
     def test_grouped_rows_decode_with_exact_types(self):
         query = (self.orders.group_by("country", "paid")

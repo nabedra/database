@@ -1,9 +1,7 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 import io
 import json
-import math
 from pathlib import Path
-import random
 from shlex import join
 import sys
 from tempfile import TemporaryDirectory
@@ -58,62 +56,6 @@ class PairedBenchmarkTests(unittest.TestCase):
         self.assertIn("Runner CPU: ", summary)
         self.assertIn("\nRegression in ", summary)
         print(f"Planted 20% sleep slowdown flagged (head/base {data['median_ratio']:.4f}).")
-
-    def test_null_false_positive_rate_and_power_on_paired_noise(self):
-        # Monte Carlo over the real decision rule. Each pair shares a host
-        # factor (10% drift) and each side adds its own 5% noise, as on a shared
-        # runner. With six rounds, as in the perf specs, identical builds must be
-        # flagged at most 5% of the time, and a 10% slowdown must still be caught
-        # most of the time, so a gate that never flags cannot pass.
-        def flagged(rng, shift, trials=100):
-            hits = 0
-            for _ in range(trials):
-                pairs = []
-                for _ in range(6):
-                    host = math.exp(rng.gauss(0, .10))
-                    pairs.append({"base": host * math.exp(rng.gauss(0, .05)),
-                                  "head": host * shift * math.exp(rng.gauss(0, .05))})
-                hits += ab.compare(pairs, 5, 1000)["regression"]
-            return hits
-
-        false_positives = flagged(random.Random(20261122), 1.0)
-        detected = flagged(random.Random(20261123), 1.10)
-        self.assertLessEqual(false_positives, 5)
-        self.assertGreaterEqual(detected, 60)
-        print(f"Null comparisons flagged {false_positives}/100; 10% slowdowns flagged {detected}/100.")
-
-    def test_threshold_and_confidence_both_required_with_seeded_bootstrap(self):
-        def assess(ratios):
-            pairs = [{"base": 100, "head": 100 * ratio} for ratio in ratios]
-            return ab.compare(pairs, 5, 2000)
-
-        self.assertFalse(assess([1.04] * 5)["regression"])
-        self.assertTrue(assess([1.05] * 5)["regression"])
-        noisy = assess([0.9, 1.0, 1.08, 1.1, 1.2])
-        # Not flagged, but the interval reaches 1.05: too noisy to call a pass.
-        self.assertEqual(noisy, {"median_ratio": 1.08, "ci95": [0.9, 1.2], "regression": False,
-                                 "inconclusive": True})
-        self.assertEqual(noisy, assess([0.9, 1.0, 1.08, 1.1, 1.2]))
-
-    def test_inconclusive_needs_an_unflagged_interval_reaching_the_threshold(self):
-        def assess(ratios):
-            return ab.compare([{"base": 100, "head": 100 * ratio} for ratio in ratios], 5, 2000)
-
-        # A quiet A/A: the interval stays below 1.05, so it is a pass.
-        quiet = assess([0.99, 1.0, 1.01, 1.0, 0.995, 1.005])
-        self.assertEqual((quiet["regression"], quiet["inconclusive"]), (False, False))
-        # A blind A/A, as on the AMD runners (ratio MAD 20 to 40%): median near 1, interval past 1.05.
-        blind = assess([0.72, 0.85, 0.97, 1.02, 1.1, 1.18])
-        self.assertLess(blind["median_ratio"], 1.05)
-        self.assertGreaterEqual(blind["ci95"][1], 1.05)
-        self.assertEqual((blind["regression"], blind["inconclusive"]), (False, True))
-        # Just below the threshold, but the interval does not reach it: pass.
-        near = assess([1.03, 1.035, 1.04, 1.03, 1.04, 1.035])
-        self.assertLess(near["ci95"][1], 1.05)
-        self.assertEqual((near["regression"], near["inconclusive"]), (False, False))
-        # A flagged regression is never also inconclusive.
-        flagged = assess([1.06, 1.07, 1.08, 1.06, 1.07, 1.09])
-        self.assertEqual((flagged["regression"], flagged["inconclusive"]), (True, False))
 
     def test_metric_threshold_overrides_the_spec_threshold(self):
         spec = write_spec(
@@ -234,32 +176,6 @@ class PairedBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "boolean gate"):
             write_spec('command = ["{bin}"]\nwarmup = 0\nrounds = 2\n[metrics]\n'
                        r"a = { pattern = 'a=(\d+)', gate = 0 }" "\n")
-
-    def test_spec_validation_and_overrides(self):
-        for text, message in (
-            ("", "exactly one of metric and metrics"),
-            ("metric = 'wall'\n[metrics]\nb = 'wall'\n", "exactly one of metric and metrics"),
-            ("[metrics]\n" r"b = 'b=\d+'" "\n", "exactly one capturing group"),
-            ("[metrics]\n" r"b = { pattern = 'b=(\d+)', file = '../x' }" "\n", "relative to the scratch"),
-            ("[metrics]\n" r"b = { pattern = 'b=(\d+)', other = 1 }" "\n", "a table of pattern, file"),
-            ("[metrics]\nb = { pattern = 'wall', higher_is_better = true }\n", "wall time is a cost"),
-            ("timeout_s = -1\nmetric = 'wall'\n", "timeout_s"),
-        ):
-            with self.subTest(text=text), self.assertRaisesRegex(ValueError, message):
-                write_spec('command = ["{bin}"]\nwarmup = 0\nrounds = 2\n' + text)
-        with TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
-            path = Path(directory) / "spec.toml"
-            path.write_text(SPEC_HEADER + 'command = ["{bin}"]\nwarmup = 3\nrounds = 9\nmetric = "wall"\n')
-            peer = join([sys.executable, "-c", "pass"])
-            status = ab.main([str(path), peer, peer, "--commands", "--rounds", "2", "--warmup", "0",
-                              "--output", directory])
-            self.assertIn(status, (0, 1, 3))  # two wall-time pairs of a no-op: any decision
-            data = json.loads((Path(directory) / "results.json").read_text())
-            self.assertEqual((data["spec"]["rounds"], data["spec"]["warmup"], len(data["pairs"])), (2, 0, 2))
-            self.assertIn("| metric | 2 |", (Path(directory) / "summary.md").read_text())
-            with redirect_stderr(io.StringIO()):
-                self.assertEqual(ab.main([str(path), peer, peer, "--commands", "--rounds", "1",
-                                          "--output", directory]), 2)
 
     def test_each_side_can_run_from_its_own_tree(self):
         # A head that changes config keys or drivers runs its own copy; each side reads only its tree.

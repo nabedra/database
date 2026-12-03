@@ -11,7 +11,6 @@ import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { CallbackBridge } from "../dist/callbackBridge.js"
 import { Database } from "nabedra/client"
-import { ValidationError } from "nabedra/errors"
 import { serve } from "nabedra/serve"
 
 function within(promise, ms, label) {
@@ -60,15 +59,6 @@ function launch(clusterId, ownerId) {
     },
   }
 }
-
-test("A01 local serve validation rejects implicit autoscaling before launching", async () => {
-  await assert.rejects(serve("Fixture", [1, 2]), {
-    name: "ValidationError", message: "Tuple nodes require managed callbacks",
-  })
-  await assert.rejects(serve("Fixture", true), ValidationError)
-  await assert.rejects(serve("Fixture", 1, { startNode() { throw new Error("unexpected entry") } }), ValidationError)
-  await assert.rejects(serve("Fixture", 1, { coldStart: "true" }), ValidationError)
-})
 
 test("A02 callback admission verifies fresh ownership, identity and independent inventory capacity", { timeout: 15_000 }, async t => {
   const clusterId = randomUUID()

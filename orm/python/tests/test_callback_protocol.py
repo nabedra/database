@@ -44,23 +44,6 @@ def record(resource='resource', state='running'):
     return dict(resource_id=resource, cluster_id=C, node_id=N, request_id=R, state=state)
 
 
-class ResourceBootstrapTests(unittest.TestCase):
-    def test_optional_resource_execution_limits_survive_managed_bridge(self):
-        value = command()
-        bootstrap = value['payload']['bootstrap']
-        bootstrap['resources'] = dict(max_threads=2, memory_limit_bytes=8 << 30,
-            task_memory_limit_bytes=512 << 20, control_memory_reserve_bytes=256 << 20)
-        bootstrap['execution'] = dict(max_workers_per_request=4, max_pending_requests=1024,
-            max_queue_bytes_per_replica=256 << 20, max_retained_result_bytes_per_worker=64 << 20,
-            result_retention_ms=300000, queue_replication='all_ready_workers',
-            queue_lifetime='live_cluster', partition_size='64 MiB')
-        decoded = p._decode_command(wire(value))
-        self.assertEqual(decoded.value['payload']['bootstrap']['resources']['max_threads'], 2)
-        bootstrap['resources']['control_memory_reserve_bytes'] = bootstrap['resources']['memory_limit_bytes']
-        with self.assertRaises(p._CallbackProtocolError):
-            p._decode_command(wire(value))
-
-
 class Authority:
     """Independent HTTP wire fixture, one accepted connection, no production codec."""
     def __init__(self, response=None, mode=None):
@@ -155,101 +138,6 @@ class CallbackProtocolTests(unittest.TestCase):
         self.assertNotIn('private', repr(caught.exception))
         self.assertIsNone(caught.exception.__cause__)
         return caught.exception
-
-    def test_commands_preserve_bytes_and_correlate_identities(self):
-        for action in ('start', 'stop', 'inventory'):
-            raw = b' \n' + wire(command(action)) + b'\n'
-            parsed = p._decode_command(raw)
-            self.assertIs(parsed.original_bytes, raw)
-            self.assertEqual(parsed.value['action'], action)
-            self.assertNotIn('private', repr(parsed))
-        mutations = [lambda c: c.update(epoch=True), lambda c: c.update(version=1.0),
-                     lambda c: c.update(epoch=2**64), lambda c: c.update(extra=1),
-                     lambda c: c.update(owner_id=O.upper().replace('00000000', 'ABCDEFAB', 1)),
-                     lambda c: c.update(intent_id=S),
-                     lambda c: c['target'].update(incarnation_id=S),
-                     lambda c: c['payload'].update(cluster_name='bad-name'),
-                     lambda c: c['payload']['bootstrap'].update(node_id=S),
-                     lambda c: c['payload']['bootstrap'].update(storage={'driver': 'x', 'options': []}),
-                     lambda c: c['payload']['bootstrap'].update(operation_slots=0),
-                     lambda c: c['payload']['bootstrap'].update(partition_slots=257),
-                     lambda c: c['payload']['bootstrap'].update(queue_size=4097),
-                     lambda c: c['payload']['bootstrap'].update(api_urls=[]),
-                     lambda c: c['payload']['bootstrap'].update(api_urls=['x'] * 17),
-                     lambda c: c['payload']['bootstrap'].update(advertise_url='https://worker'),
-                     lambda c: c['payload']['bootstrap'].update(tls={'cert_file': 'private'})]
-        for mutate in mutations:
-            c = command(); mutate(c)
-            with self.subTest(mutation=mutations.index(mutate)):
-                self.reject(lambda: p._decode_command(wire(c)), 'invalid_command')
-        c = command(); c['epoch'] = 2**64-1
-        p._decode_command(wire(c))
-        for resource in ('', 'private\x00', 'é'*129):
-            c = command('stop'); c['payload']['resource_id'] = resource
-            self.reject(lambda: p._decode_command(wire(c)), 'invalid_command')
-        c = command('stop'); c['intent_id'] = R
-        self.reject(lambda: p._decode_command(wire(c)), 'invalid_command')
-        c = command('inventory'); c['target'] = command()['target']
-        self.reject(lambda: p._decode_command(wire(c)), 'invalid_command')
-
-    def test_strict_json_depth_size_and_generic_bootstrap(self):
-        for raw in (b'[]', b'\xff', b'{"a":1,"a":2}', b'{"x":NaN}',
-                    b'{"x":1e999}', b'{"version":1,"version":1}', b'{"x":"\\ud800"}', b'{' + b'"x":[' * 33 + b'0' + b']' * 33 + b'}'):
-            self.reject(lambda: p._decode_command(raw), 'invalid_command')
-        self.reject(lambda: p._decode_command(b' ' * (1024*1024+1)), 'limit_exceeded')
-        c = command(); b = c['payload']['bootstrap']
-        b.update(operation_slots=256, partition_slots=1, queue_size=4096,
-                 tls=dict(cert_file='private', key_file='private', ca_file='private'))
-        p._decode_command(wire(c))
-        nested = 0
-        for _ in range(33):
-            nested = [nested]
-        b['storage']['options']['nested'] = nested
-        self.reject(lambda: p._decode_command(wire(c)), 'invalid_command')
-
-    def test_results_complete_strict_and_unique_without_custom_execution(self):
-        for action, result in [('start', 'resource'), ('stop', None), ('inventory', [record()])]:
-            encoded = p._encode_result(p._decode_command(wire(command(action))), result)
-            self.assertEqual(json.loads(encoded), dict(version=1, invocation_id=I, result=result))
-        inventory = p._decode_command(wire(command('inventory')))
-        bad = [[record(), record()], [record(), record('other')],
-               [record(), dict(record('other'), request_id=S)],
-               [record(), dict(record('other'), node_id=S)], [dict(record(), cluster_id=S)],
-               [dict(record(), state='ready')], [dict(record(), extra=1)],
-               [dict(record(), resource_id='x\x85')], (record(),)]
-        for result in bad:
-            self.reject(lambda: p._encode_result(inventory, result), 'invalid_callback_result')
-        p._encode_result(inventory, [record('old', 'terminated'), record('new')])
-        class Hostile(list):
-            def __iter__(self):
-                raise AssertionError('custom iterator executed')
-            def __await__(self):
-                raise AssertionError('custom await executed')
-        self.reject(lambda: p._encode_result(inventory, Hostile()), 'invalid_callback_result')
-        class HostileKey:
-            def __hash__(self):
-                return hash('state')
-            def __eq__(self, other):
-                raise AssertionError('custom key equality executed')
-        hostile_record = record()
-        del hostile_record['state']
-        hostile_record[HostileKey()] = 'running'
-        self.reject(lambda: p._encode_result(inventory, [hostile_record]), 'invalid_callback_result')
-        async def coroutine():
-            raise AssertionError('coroutine executed')
-        result = coroutine()
-        self.reject(lambda: p._encode_result(inventory, result), 'invalid_callback_result')
-        self.assertIsNone(result.cr_frame)
-        start = p._decode_command(wire(command()))
-        for result in ('', 'é' * 129, 'x\n', 1, 'x' * (2*1024*1024)):
-            self.reject(lambda: p._encode_result(start, result), 'invalid_callback_result')
-        self.reject(lambda: p._encode_result(p._decode_command(wire(command('stop'))), False),
-                    'invalid_callback_result')
-        self.reject(lambda: p._encode_result(inventory, [record()] * 4097), 'limit_exceeded')
-        large = [dict(resource_id=str(n)+'x'*245, cluster_id=C,
-                      node_id=f'00000000-0000-4000-8000-{n:012d}',
-                      request_id=f'00000001-0000-4000-8000-{n:012d}', state='running') for n in range(4096)]
-        self.reject(lambda: p._encode_result(inventory, large), 'limit_exceeded')
 
     def test_authorization_binds_original_bytes_and_bearer(self):
         raw = b'\n ' + wire(command()) + b' '

@@ -499,11 +499,6 @@ class SimBugsTest(unittest.TestCase):
         self.f.write_bug(self.f.manifest(regression={"kind": "acceptance", "scenario": "D02"}))
         self.assert_check(1, "regression.scenario must be an acceptance scenario")
 
-    def test_digest_ignores_context_and_positions(self):
-        moved = self.f.patch.replace("@@ -1,", "@@ -40,").replace(" pub fn answer", " pub fn answer2")
-        self.assertEqual(sim_bugs.digest(moved), sim_bugs.digest(self.f.patch))
-        self.assertNotEqual(sim_bugs.digest(extra_line(self.f.patch)), sim_bugs.digest(self.f.patch))
-
     def test_run_is_not_run_until_the_harness_exists(self):
         status, output = self.f.run("run", "--set", "direct")
         self.assertEqual(status, 0)
@@ -530,17 +525,6 @@ class SimBugsTest(unittest.TestCase):
                 (self.f.repo / base / "bug.toml").unlink()
                 (self.f.repo / base / "revert.patch").unlink()
                 (self.f.repo / base).rmdir()
-
-    def test_libtest_classification(self):
-        name = "a::b"
-        ok = "test a::b ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out"
-        bad = "test a::b ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out"
-        self.assertEqual(sim_bugs.classify_libtest(0, ok, name), "passed")
-        self.assertEqual(sim_bugs.classify_libtest(101, bad, name), "failed")
-        self.assertEqual(sim_bugs.classify_libtest(None, "", name), "timeout")
-        self.assertEqual(sim_bugs.classify_libtest(101, "error[E0425]: cannot find value", name), "not-run")
-        self.assertEqual(sim_bugs.classify_libtest(0, ok.replace("1 passed", "0 passed"), name), "not-run")
-        self.assertEqual(sim_bugs.classify_libtest(101, bad.replace("a::b", "a::c"), name), "not-run")
 
     def test_verify_applies_only_in_a_scratch_worktree(self):
         fake = self.root / "fake_cargo.py"

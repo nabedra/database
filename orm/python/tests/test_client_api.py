@@ -1,9 +1,11 @@
 """Public Database and terminal queries through a local HTTP fixture."""
 import json
+import os
 import threading
 import unittest
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 import nabedra
 from nabedra import errors
@@ -29,6 +31,7 @@ class ClientAPITests(unittest.TestCase):
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 cls.seen.append(request)
+                cls.auth_and_selectors.append((self.headers['Authorization'], self.headers['X-Nabedra-Database']))
                 status, result = cls.replies.popleft() if cls.replies else (cls.status, cls.result)
                 body = json.dumps({'request_id': request['request_id'],
                                    'data' if status == 200 else 'error': result}).encode()
@@ -52,27 +55,25 @@ class ClientAPITests(unittest.TestCase):
 
     def setUp(self):
         type(self).seen = []
+        type(self).auth_and_selectors = []
         type(self).replies = deque()
         self.reply(descriptor())
-        self.db = nabedra.Database(f'http://127.0.0.1:{self.server.server_port}/', 'test', timeout=5)
+        self.url = f'http://127.0.0.1:{self.server.server_port}/'
+        self.db = nabedra.Database(self.url, 'test', timeout=5)
 
     def reply(self, result, status=200):
         type(self).result, type(self).status = result, status
 
-    def test_config_and_invalid_inputs_are_local(self):
-        self.assertEqual(self.seen, [])
-        for kwargs in [dict(api_url='relative', token='test'), dict(api_url='http://localhost', token=''),
-                       dict(api_url='http://localhost', token='test', timeout=0)]:
-            with self.assertRaises(errors.ValidationError):
-                nabedra.Database(**kwargs)
-        for args, kwargs in [(('bad-name', SCHEMA, 'id'), {}), (('users', {'id': bytes}, 'id'), {}),
-                             (('users', SCHEMA, None), {}), (('users', SCHEMA, 'active'), {}),
-                             (('users', SCHEMA, 'id'), {'format': 'csv'})]:
-            with self.assertRaises(errors.ValidationError):
-                self.db.create_table(*args, **kwargs)
-        with self.assertRaises(errors.ValidationError):
-            self.db.table('bad-name')
-        self.assertEqual(self.seen, [])
+    def test_environment_auth_and_explicit_override_reach_the_peer(self):
+        self.reply({'entries': [], 'next': None})
+        with patch.dict(os.environ, {'NABEDRA_TOKEN': 'environment-token'}):
+            for token in (None, 'explicit-token'):
+                with nabedra.Database(self.url, token=token, database='tenant-a') as database:
+                    self.assertEqual(database.tables(), [])
+        self.assertEqual(self.auth_and_selectors, [
+            ('Bearer environment-token', 'tenant-a'),
+            ('Bearer explicit-token', 'tenant-a'),
+        ])
 
     def test_create_discover_list_and_fixed_handles(self):
         created = self.db.create_table('users', SCHEMA, 'id')
@@ -98,7 +99,9 @@ class ClientAPITests(unittest.TestCase):
         self.assertEqual(self.db.tables(), [])
 
     def test_malformed_discovery_and_mutation_ambiguity(self):
-        bad = [None, [], {}, descriptor(name='other'), descriptor(schema={'id': 'unknown'})]
+        bad = [None, [], {}, descriptor(name='other'), descriptor(schema={'id': 'unknown'}),
+               descriptor(id='bad'), descriptor(id=1), descriptor(key=None), descriptor(key='active'),
+               descriptor(format='csv'), descriptor(extra=1)]
         for result in bad:
             self.reply(result)
             for call, expected in [(lambda: self.db.table('users'), errors.ProtocolError),

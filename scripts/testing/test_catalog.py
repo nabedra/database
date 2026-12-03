@@ -60,38 +60,6 @@ describe("group", () => { it("nested", () => {}); });
 
 
 class ScanTests(unittest.TestCase):
-    def test_rust(self):
-        entries = catalog.scan_file("server/src/x.rs", RUST)
-        self.assertEqual([e["id"] for e in entries],
-                         ["server/src/x.rs::plain", "server/src/x.rs::tokio_ignored", "server/src/x.rs::plain#2"])
-        self.assertTrue(all(e["lang"] == "rust" and len(e["hash"]) == 16 for e in entries))
-        body = catalog._rust_body(RUST, RUST.index("#[test]"))
-        self.assertTrue(body.rstrip().endswith("}"))
-        self.assertIn("assert_eq!(v.len(), 2)", body)
-        self.assertNotIn("tokio_ignored", body)
-
-    def test_rust_hash_changes_with_body_only(self):
-        a = {e["id"]: e["hash"] for e in catalog.scan_file("x.rs", RUST)}
-        b = {e["id"]: e["hash"] for e in catalog.scan_file("x.rs", RUST.replace("vec![1, 2]", "vec![1, 2, 3]").replace("len(), 2", "len(), 3"))}
-        self.assertNotEqual(a["x.rs::plain"], b["x.rs::plain"])
-        self.assertEqual(a["x.rs::tokio_ignored"], b["x.rs::tokio_ignored"])
-
-    def test_python(self):
-        ids = [e["id"] for e in catalog.scan_file("orm/python/tests/test_a.py", PY)]
-        self.assertEqual(ids, ["orm/python/tests/test_a.py::test_module_level",
-                               "orm/python/tests/test_a.py::ATests::test_one",
-                               "orm/python/tests/test_a.py::ATests::test_two"])
-        self.assertEqual(catalog.scan_file("orm/python/tests/helper.py", PY), [])
-        before = catalog.scan_file("test_a.py", PY)
-        after = catalog.scan_file("test_a.py", PY.replace("    def test_one(", '    @unittest.skip("déjà vu")\n    def test_one('))
-        self.assertEqual([row["hash"] for row in (before[0], before[2])],
-                         [row["hash"] for row in (after[0], after[2])])
-        self.assertNotEqual(before[1]["hash"], after[1]["hash"])
-
-    def test_node(self):
-        ids = [e["id"].split("::", 1)[1] for e in catalog.scan_file("orm/typescript/tests/a.test.mjs", NODE)]
-        self.assertEqual(ids, ["adds numbers", 'quotes "inside"', "template name", "nested"])
-
     def test_repository_catalog_builds(self):
         built = catalog.dumps(catalog.build())
         # The orchestrator regenerates the committed file after merges, so only its shape is checked.

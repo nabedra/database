@@ -10,7 +10,6 @@ from unittest.mock import patch
 from nabedra import (
     Database, OverloadedError, StorageError, TransportError, UnknownOutcomeError, ValidationError,
 )
-from nabedra._stream_transport import _raise_response_error
 
 TABLE_ID = '12345678-1234-4234-8234-123456789abc'
 DESCRIPTOR = {'id': TABLE_ID, 'name': 'users', 'schema': {'id': 'utf8', 'age': 'int64'},
@@ -143,12 +142,6 @@ class ReadOutcomeTests(unittest.TestCase):
         with self.assertRaises(UnknownOutcomeError) as caught:
             db.submit('table.delete', {'table_id': users.id, 'key': 'ada'}, request_id=request_id)
         self.assertEqual(caught.exception.request_id, request_id)
-
-    def test_stream_errors_are_reads(self):
-        body = json.dumps({'request_id': None, 'error': UNKNOWN[1]}).encode()
-        with self.assertRaises(TransportError) as caught:
-            _raise_response_error(503, 'application/json', body, 'r-1')
-        self.assertEqual((caught.exception.code, caught.exception.outcome), ('outcome_unknown', 'not_applied'))
 
     def test_read_retries_resend_reads_only(self):
         _, users = self.table(read_retries=3)

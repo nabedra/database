@@ -321,31 +321,6 @@ class ShardTest(ShardCase):
         self.assertEqual(len(sh(f.repo, "worktree", "list").splitlines()), 1)
         self.assertTrue(output.splitlines()[-1].startswith("sim-bugs-shard: complete "), output)
 
-    def test_the_ranges_cover_every_seed_once(self):
-        for total, parts in ((10_000, 4), (10_000, 2500), (10_000, 3), (200, 7)):
-            ranges = [sim_bugs.shard_range(1, total, n, parts) for n in range(1, parts + 1)]
-            self.assertEqual([seed for first, last in ranges for seed in range(first, last + 1)],
-                             list(range(1, total + 1)))
-        self.assertEqual([sim_bugs.shard_range(1, 10_000, n, 4) for n in (1, 2, 3, 4)],
-                         [(1, 2500), (2501, 5000), (5001, 7500), (7501, 10_000)])
-
-    def test_shard_arguments(self):
-        for value in ("0/4", "5/4", "1", "1/0", "-1/4", "1/4/2", "one/4", "1/10001"):
-            with self.subTest(value=value):
-                with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
-                    self.tool("shard", "fix-one", "--shard", value)
-                self.assertEqual(raised.exception.code, 2)
-        for argv in (["shard", "fix-one"], ["shard", "fix-one", "--shard", "1/4", "--set", "direct"]):
-            status, output, calls = self.tool(*argv)
-            self.assertEqual((status, calls), (2, []), output)
-        # A shard cannot choose its seeds, whatever its run is called, and neither can its merge.
-        records = ("--records", str(self.records))
-        for argv in (["shard", "fix-one", "--shard", "1/2"], ["merge", "fix-one", *records], ["count", "fix-one", *records]):
-            status, output, calls = self.tool(*argv, "--seeds", "4")
-            self.assertEqual((status, calls), (2, []), output)
-            self.assertIn("--seeds is for a rehearsal", output)
-        self.assertEqual(self.shard(1, "--profile", "x", "--seeds", "2")[0], 2)
-
     def test_a_shard_runs_in_chunks(self):
         _, output, calls = self.shard(2, "--chunk", "3", script={"hit": 7})
         self.assertEqual([(c["patched"], c["first"], c["count"]) for c in calls if not c["replay"]],

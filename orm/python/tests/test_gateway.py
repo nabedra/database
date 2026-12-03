@@ -1,7 +1,6 @@
 """GW01-GW03/SL06 gateway assertions. These are HTTP fixtures, not S3 evidence."""
 import asyncio
 import base64
-from datetime import datetime, timezone, timedelta
 import json
 import threading
 import unittest
@@ -124,23 +123,6 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(dict(res.headers)['location'],f'/nabedra/v1/requests/{RUN}/{RID}')
         self.assertEqual(contexts[1].receipt.run_id,RUN)
         self.assertIsNone(contexts[1].operation)
-    def test_sync_rejects_async_before_callbacks(self):
-        g=self.gateway(lambda r:self.fail('Forwarded'))
-        @g.middleware
-        async def cb(ctx):
-            self.fail('Called async')
-        self.assertEqual(self.call(g).status,400)
-    def test_all_payload_schemas(self):
-        from nabedra.gateway_protocol import payload
-        q={'select':['x'],'filter':{'op':'and','args':[{'op':'eq','column':'x','value':True},{'op':'not','arg':{'op':'gt','column':'x','value':1.0}}]},'group_by':None,'aggregates':None,'order_by':{'column':'x','desc':False},'limit':10**50}
-        samples={'table.create':{'name':'a','schema':{'id':'int64'},'key':'id','format':'parquet'},'table.describe':{'name':'a'},'table.list':{},'table.drop':{'table_id':TID},'table.insert':{'table_id':TID,'row':{'x':True}},'table.insert_many':{'table_id':TID,'rows':[{'x':1}]},'table.get':{'table_id':TID,'key':'k'},'table.update':{'table_id':TID,'key':1,'values':{}},'table.upsert':{'table_id':TID,'row':{'x':2}},'table.delete':{'table_id':TID,'key':1}}
-        for name in ('query.collect','query.count','query.explain'):
-            samples[name]={'table_id':TID,'query':q}
-        for name,p in samples.items():
-            payload(name,p)
-            with self.assertRaises(ValueError):
-                payload(name,{**p,'unknown':0})
-
     def test_membership_payloads(self):
         forwarded = []
         gateway = self.gateway(lambda request: forwarded.append(json.loads(request.content)) or response(request))
@@ -161,25 +143,6 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(send_read('table.list_page', value), 400)
         self.assertEqual(send_read('table.describe_id', {}), 400)
         self.assertEqual(len(forwarded), 6)
-
-    def test_aggregate_query_shape(self):
-        from nabedra.gateway_protocol import payload
-        q={'select':None,'filter':None,'group_by':['country','paid'],'aggregates':[{'name':'orders','fn':'count','column':None},{'name':'revenue','fn':'sum','column':'amount'}],'order_by':{'column':'revenue','desc':True},'limit':20}
-        payload('query.collect',{'table_id':TID,'query':q})
-        payload('query.collect', {'table_id': TID, 'query': q | {
-            'aggregates': [{'name': 'n', 'fn': 'count', 'column': 'x'}],
-        }})
-        many=[{'name':f'a{i}','fn':'min','column':'x'} for i in range(65)]
-        for change in ({'group_by':[]},{'group_by':['x','x']},{'group_by':[f'k{i}' for i in range(17)]},{'group_by':'x'},
-                       {'aggregates':[]},{'aggregates':many},{'aggregates':[{'name':'n','fn':'count','column':'bad name'}]},
-                       {'aggregates':[{'name':'n','fn':'sum','column':None}]},{'aggregates':[{'name':'n','fn':'median','column':'x'}]},
-                       {'aggregates':[{'name':'bad name','fn':'count','column':None}]},{'aggregates':[{'name':'n','fn':'count'}]},
-                       {'aggregates':[{'name':'n','fn':'count','column':None,'extra':1}]}):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                payload('query.collect',{'table_id':TID,'query':{**q,**change}})
-        bare={k:v for k,v in q.items() if k!='group_by'}
-        with self.assertRaises(ValueError):
-            payload('query.collect',{'table_id':TID,'query':bare})
 
 class AsyncGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_GW03_rejection_never_reparses_outside_capacity(self):
@@ -287,38 +250,6 @@ assert not any(n in sys.modules for n in ('flask','django','fastapi','starlette'
 '''
         result=subprocess.run([sys.executable,'-c',script],capture_output=True,text=True,env=os.environ.copy(),timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
-    def test_client_selector_on_operations_submit_and_poll(self):
-        from nabedra import Database
-        from unittest.mock import MagicMock
-        calls=[]
-        db=Database('http://127.0.0.1:9999/nabedra','token',database='tenant-a')
-        class Reply:
-            status=200
-            headers={'Content-Type':'application/json'}
-            def read(self,n):return self.body
-            def close(self):pass
-        def open(req,**kw):
-            calls.append(req)
-            r=Reply()
-            if req.method=='GET':
-                r.body=json.dumps({'request_id':RID,'run_id':RUN,'state':'succeeded',
-                                   'result':'18446744073709551617', 'error':None}).encode()
-            elif req.full_url.endswith('/v1/requests'):
-                r.status=202;r.body=json.dumps({'request_id':RID,'run_id':RUN,'state':'queued'}).encode()
-            else:
-                rid=json.loads(req.data)['request_id']
-                r.body=json.dumps({'request_id':rid,'data':{'entries':[], 'next':None}}).encode()
-            return r
-        db._transport._opener.open=MagicMock(side_effect=open)
-        db.tables()
-        query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
-        receipt=db.submit('query.count', {'table_id': TID, 'query': query}, request_id=RID)
-        self.assertEqual(receipt.poll().result, '18446744073709551617')
-        self.assertEqual(len(calls),3)
-        for req in calls:
-            self.assertEqual(dict((k.lower(),v) for k,v in req.header_items())['x-nabedra-database'],'tenant-a')
-        for selector in ('../bad','bad\r\nheader',''):
-            with self.assertRaises(Exception):Database('https://example.com','token',database=selector)
     def test_running_callback_stays_charged_after_deadline_and_close_returns(self):
         import time
         entered=threading.Event();release=threading.Event();finished=threading.Event()

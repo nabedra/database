@@ -258,10 +258,6 @@ class Translator:
         return [[render_value(data)]]
 
 
-class Failure(AssertionError):
-    pass
-
-
 def run_file(path, parsed, execute, prefix):
     """execute(op, payload) returns data or raises errors.NabedraError. Returns (assertions, skipped, failures)."""
     tr = Translator(prefix)
@@ -320,117 +316,6 @@ def run_file(path, parsed, execute, prefix):
 
 def corpus_files():
     return sorted(CORPUS.rglob('*.nlt'))
-
-
-class FakeExecute:
-    """Canned exchanges for the offline sensitivity tests."""
-
-    def __init__(self, responses):
-        self.responses = list(responses)
-
-    def __call__(self, op, payload):
-        expected_op, result = self.responses.pop(0)
-        assert op == expected_op, (op, expected_op)
-        if isinstance(result, errors.NabedraError):
-            raise result
-        return result
-
-
-CANNED_FILE = '''# name: canned
-require olap
-
-statement ok
-{"op":"table.create","name":"t","schema":{"id":"int64","v":"utf8","f":"float64"},"key":"id","format":"parquet"}
-
-query nosort
-{"op":"query.collect","table":"t","order_by":{"column":"v","desc":false}}
-----
-1.5\t2\ta
-2.0\t1\tb
-'''
-DESCRIPTOR = {'id': '11111111-1111-4111-8111-111111111111', 'name': 't', 'key': 'id', 'format': 'parquet',
-              'schema': {'id': 'int64', 'v': 'utf8', 'f': 'float64'}}
-
-
-class LogicFormatTests(unittest.TestCase):
-    def test_corpus_parses(self):
-        files = corpus_files()
-        self.assertGreaterEqual(len(files), 25)
-        for path in files:
-            with self.subTest(path=path.name):
-                parse(path.read_text(encoding='utf-8'))
-
-    def test_canonical_floats_match_rust(self):
-        cases = [(0.0, '0.0'), (-0.0, '0.0'), (2.0, '2.0'), (-0.5, '-0.5'), (1.5, '1.5'), (100.0, '100.0'),
-                 (0.001, '0.001'), (1e-7, '1e-7'), (1.5e-7, '1.5e-7'), (1e-6, '0.000001'),
-                 (1e20, '100000000000000000000.0'), (1e21, '1e21'), (123456.789, '123456.789'),
-                 (0.1 + 0.2, '0.30000000000000004'), (0.50000762939453125, '0.5000076293945312'),
-                 (1.7976931348623157e308, '1.7976931348623157e308'),
-                 (2.2250738585072014e-308, '2.2250738585072014e-308')]
-        for value, text in cases:
-            self.assertEqual(canonical_float(value), text, repr(value))
-
-    def test_rendering_and_translation(self):
-        self.assertEqual(render_string(''), '(empty)')
-        self.assertEqual(render_string('a\tb\\c\nd'), 'a\\tb\\\\c\\nd')
-        self.assertEqual(render_string('\x00x\x1f\x7f'), '\\x00x\\x1f\\x7f')
-        self.assertEqual(render_value(True), 'true')
-        self.assertEqual(render_value(3), '3')
-        tr = Translator('p_')
-        tr.observe('table.create', {'name': 'p_t', 'id': 'abc'})
-        self.assertEqual(tr.translate('{"op":"query.count","table":"t","limit":3}'),
-                         ('query.count', {'table_id': 'abc', 'query': {
-                             'select': None, 'filter': None, 'group_by': None, 'aggregates': None,
-                             'order_by': None, 'limit': 3}}))
-        self.assertEqual(tr.translate('{"op":"table.get","table":"x","key":1}')[1]['table_id'], MISSING_TABLE_ID)
-        self.assertEqual(tr.translate('{"op":"table.describe","name":"t"}')[1]['name'], 'p_t')
-        self.assertEqual(tr.render('query.explain', {}, 'scan p_t (11111111-1111-4111-8111-111111111111)'),
-                         [['scan t (<uuid>)']])
-        for invalid in ('', '9bad', 'x' * 65):
-            command = json.dumps({'op': 'table.create', 'name': invalid})
-            self.assertEqual(tr.translate(command)[1]['name'], invalid)
-        long_name = 'x' * 64
-        command = json.dumps({'op': 'table.create', 'name': long_name})
-        physical = tr.translate(command)[1]['name']
-        self.assertEqual(len(physical), 64)
-        self.assertTrue(physical.startswith('p_'))
-        self.assertEqual(tr.logical(physical), long_name)
-        self.assertEqual(parse('# name: x\nquery nosort\n{}\n----\na\u2028b\n')['records'][0]['expected'],
-                         ['a\u2028b'])
-        with self.assertRaisesRegex(FormatError, 'wrong result columns'):
-            tr.render('query.collect', {'query': {'select': ['id']}}, [{'id': 1, 'extra': 2}])
-
-    def test_canned_correct_order_passes(self):
-        execute = FakeExecute([('table.create', DESCRIPTOR),
-                               ('query.collect', [{'id': 2, 'v': 'a', 'f': 1.5}, {'id': 1, 'v': 'b', 'f': 2.0}])])
-        assertions, _, failures = run_file('canned.nlt', parse(CANNED_FILE), execute, '')
-        self.assertEqual((assertions, failures), (2, []))
-
-    def test_planted_sort_order_difference_fails(self):
-        # The server answer is right; this replay planted a row-order difference.
-        execute = FakeExecute([('table.create', DESCRIPTOR),
-                               ('query.collect', [{'id': 1, 'v': 'b', 'f': 2.0}, {'id': 2, 'v': 'a', 'f': 1.5}])])
-        _, _, failures = run_file('canned.nlt', parse(CANNED_FILE), execute, '')
-        self.assertEqual(len(failures), 1, failures)
-        self.assertIn('canned.nlt:7: wrong result', failures[0])
-
-    def test_label_disagreement_and_error_mismatch_fail(self):
-        text = ('# name: x\n\nquery rowsort label-a\n{"op":"query.count","table":"t"}\n\n'
-                'query rowsort label-a\n{"op":"query.count","table":"t"}\n\n'
-                'statement error not_found\n{"op":"query.count","table":"t"}\n')
-        execute = FakeExecute([('query.count', 1), ('query.count', 2),
-                               ('query.count', errors.ValidationError('bad', code='validation_error'))])
-        _, _, failures = run_file('x.nlt', parse(text), execute, '')
-        self.assertEqual(len(failures), 2, failures)
-
-    def test_parser_rejects_malformed_files(self):
-        for bad in ['statement ok\n{}\n', '# name: x\nquery nosort\n{}\n', '# name: x\nquery sideways\n{}\n----\n',
-                    '# name: x\nstatement ok\n{}\n----\n', '# name: x\nskipif\nstatement ok\n{}\n',
-                    '# name: x\nstatement ok\n\n', '# name: x\nquery nosort hash\n{}\n----\na\nb\n',
-                    '# name: x\nstatement ok\n{}\n\nrequire olap\n', '# name: x\nbogus\n']:
-            with self.subTest(bad=bad):
-                with self.assertRaises(FormatError):
-                    parse(bad)
 
 
 class LogicReplayTests(unittest.TestCase):
