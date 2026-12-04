@@ -44,7 +44,7 @@ test("package has the Python ORM and Events exports with camelCase public member
   assert.deepEqual(classMembers(orm.Database.prototype),
     ["close", "createTable", "mode", "receipt", "submit", "table", "tableById", "tableMemberships", "tables"])
   assert.deepEqual(classMembers(orm.Table.prototype),
-    ["addColumn", "aggregate", "columnIds", "delete", "drop", "dropColumn", "get", "groupBy", "innerJoin", "insert", "insertMany",
+    ["addColumn", "aggregate", "columnIds", "columns", "delete", "drop", "dropColumn", "get", "groupBy", "innerJoin", "insert", "insertMany",
       "nullableColumns", "query", "schema", "update", "upsert", "where"])
   assert.deepEqual(classMembers(orm.Query.prototype),
     ["aggregate", "collect", "count", "explain", "groupBy", "limit", "orderBy", "select", "stream", "streamSnapshot",

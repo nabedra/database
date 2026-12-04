@@ -6,10 +6,11 @@ from dataclasses import dataclass
 from decimal import Decimal
 import re
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 from collections.abc import Mapping
 
 from .agg import Aggregate
+from .columns import Column
 from .errors import ProtocolError, ValidationError
 from .expr import Expr, col
 from .stream import BatchStream, StreamSnapshot, _batch_stream, _stream_snapshot
@@ -57,16 +58,17 @@ class Query(Generic[_R]):
     without aggregate, run when a terminal method is called.
     """
 
-    _table: Table
+    _table: Table[Any]
     _schema: Mapping[str, type]
     _selection: tuple[str, ...] | None
     _predicate: Expr | None
     _group_by: tuple[str, ...] | None
     _aggregates: tuple[tuple[str, Aggregate], ...] | None
     _order: tuple[str, bool] | None
+    _bound_order: bool
     _limit: int | None
 
-    def __init__(self, table: Table) -> None:
+    def __init__(self, table: Table[Any]) -> None:
         object.__setattr__(self, "_table", table)
         object.__setattr__(self, "_schema", MappingProxyType(validate_schema(table.schema, key=table.key)))
         object.__setattr__(self, "_selection", None)
@@ -74,21 +76,29 @@ class Query(Generic[_R]):
         object.__setattr__(self, "_group_by", None)
         object.__setattr__(self, "_aggregates", None)
         object.__setattr__(self, "_order", None)
+        object.__setattr__(self, "_bound_order", False)
         object.__setattr__(self, "_limit", None)
 
-    def _replace(self, **changes: object) -> Query:
+    def _replace(self, **changes: object) -> Query[_R]:
         query = copy(self)
         for field, value in changes.items():
             object.__setattr__(query, field, value)
         return query
 
-    def _column(self, column: str) -> str:
+    def _check_scope(self, scope: object | None) -> None:
+        if scope is not None and scope is not self._table._scope:
+            raise ValidationError("Column belongs to another table handle")
+
+    def _column(self, column: str | Column[Any]) -> str:
+        if isinstance(column, Column):
+            self._check_scope(column._scope)
+            column = column._name
         validate_identifier(column)
         if column not in self._schema:
             raise ValidationError(f"Unknown column {column!r}")
         return column
 
-    def select(self, *columns: str) -> Query[_R]:
+    def select(self, *columns: str | Column[Any]) -> Query[_R]:
         """Return only these columns. Not available together with aggregate()."""
         if not columns:
             raise ValidationError("Select requires at least one column")
@@ -101,6 +111,9 @@ class Query(Generic[_R]):
         """Keep rows matching expr and every column=value filter. Filters run before grouping."""
         if expr is not None and not isinstance(expr, Expr):
             raise ValidationError("Filter must be an Expr")
+        if expr is not None:
+            for scope in expr._scopes:
+                self._check_scope(scope)
         predicates = []
         if self._predicate is not None:
             predicates.append(self._predicate)
@@ -111,12 +124,15 @@ class Query(Generic[_R]):
         if len(predicates) == 1:
             predicate = predicates[0]
         elif predicates:
-            predicate = Expr._from_node(("and", *(item._node for item in predicates)))
+            predicate = Expr._from_node(
+                ("and", *(item._node for item in predicates)),
+                frozenset().union(*(item._scopes for item in predicates)),
+            )
         if predicate is not None:
             predicate._to_wire(self._schema)
         return self._replace(_predicate=predicate)
 
-    def group_by(self, *columns: str) -> Query[_R]:
+    def group_by(self, *columns: str | Column[Any]) -> Query[_R]:
         """Group rows by 1 to 16 columns of any type. OLAP only; requires aggregate().
 
         Each result row holds the group's column values, then the aggregates.
@@ -146,6 +162,7 @@ class Query(Generic[_R]):
             if type(aggregate) is not Aggregate:
                 raise ValidationError(
                     f"Aggregate {name!r} must be built with agg.count(), agg.sum(), agg.avg(), agg.min() or agg.max()")
+            self._check_scope(aggregate._scope)
             if aggregate.column is not None:
                 column = self._column(aggregate.column)
                 typ = self._schema[column]
@@ -159,15 +176,16 @@ class Query(Generic[_R]):
             checked.append((name, aggregate))
         return self._replace(_aggregates=tuple(checked))
 
-    def order_by(self, column: str, desc: bool = False) -> Query[_R]:
+    def order_by(self, column: str | Column[Any], desc: bool = False) -> Query[_R]:
         """Sort by a column. With aggregate(), name a group_by column or an aggregate name.
 
         The name is checked against the query when a terminal method is called.
         """
-        validate_identifier(column)
+        bound = isinstance(column, Column)
+        name = self._column(column) if bound else validate_identifier(column)
         if type(desc) is not bool:
             raise ValidationError("Order desc must be an exact bool")
-        return self._replace(_order=(column, desc))
+        return self._replace(_order=(name, desc), _bound_order=bound)
 
     def limit(self, n: int) -> Query[_R]:
         """Return at most n rows, or n groups with aggregate()."""
@@ -193,6 +211,8 @@ class Query(Generic[_R]):
                 raise ValidationError(f"Aggregate name {name!r} is also a group_by column; choose another name")
         if self._order is not None:
             column = self._order[0]
+            if self._bound_order and column not in keys:
+                raise ValidationError(f"Bound order_by column {column!r} must be a group_by column")
             if column not in keys and all(name != column for name, _ in self._aggregates):
                 raise ValidationError(
                     f"order_by column {column!r} must be a group_by column or an aggregate name")

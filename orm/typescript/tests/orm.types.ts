@@ -98,8 +98,39 @@ const untyped = await (await db.table("orders")).groupBy("country").aggregate({ 
   .collect()
 const untypedRow: { country: Scalar | null; n: bigint; top: Scalar | null } = untyped[0]
 void untypedRow
+const discovered = await db.table("orders")
+const untypedBound = await discovered.where(discovered.columns.amount.gt(0))
+  .groupBy(discovered.columns.country)
+  .aggregate({ n: discovered.columns.amount.count(), top: discovered.columns.amount.max() }).collect()
+const discoveredRow: { n: bigint; top: Scalar | null } & Record<string, Scalar | null> = untypedBound[0]
+void discoveredRow
 const spec: agg.Aggregate<"sum", "amount"> = agg.sum("amount")
 void spec
+
+const bound = orders.columns
+const boundProjection = await orders.where(bound.paid.eq(true).and(bound.amount.gt(10)))
+  .select(bound.id, "amount").orderBy(bound.amount, true).collect()
+const boundRows: { id: string; amount: number }[] = boundProjection
+void boundRows
+const boundGrouped = await orders.groupBy(bound.country, "paid").aggregate({
+  values: bound.paid.count(), revenue: bound.amount.sum(), average: bound.quantity.avg(),
+  first: bound.id.min(), top: bound.quantity.max(),
+}).orderBy(bound.country).collect()
+const boundStats: { country: string; paid: boolean; values: bigint; revenue: number;
+  average: number; first: string; top: bigint }[] = boundGrouped
+void boundStats
+// @ts-expect-error Bound columns are drawn from the schema.
+void bound.missing
+// @ts-expect-error Predicates require the scalar type of the referenced column.
+bound.quantity.eq(1)
+// @ts-expect-error Boolean columns only support equality comparisons and null predicates.
+bound.paid.gt(true)
+// @ts-expect-error String columns do not support sum.
+bound.country.sum()
+// @ts-expect-error Boolean columns do not support max.
+bound.paid.max()
+// @ts-expect-error Bound projection still contains only its selected columns.
+void boundProjection[0].paid
 
 // @ts-expect-error The global row has a null avg when no rows match.
 const strictTotal: { avgAmount: number }[] = totals

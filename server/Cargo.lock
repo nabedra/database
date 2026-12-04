@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-check"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1880,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-database"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-kv"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "libc",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-oltp-replication"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-oltp-storage"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1995,7 +1995,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-oltp-types"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "nabedra-protocol",
  "nabedra-resources",
@@ -2008,7 +2008,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-protocol"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "num-bigint",
  "serde",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-resources"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "nabedra-check",
  "nabedra-protocol",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-rt"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libc",
  "openraft-rt",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-sim"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "nabedra-check",
  "nabedra-rt",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-sim-oltp"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "nabedra-transport"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "nabedra-oltp-types",
  "nabedra-protocol",

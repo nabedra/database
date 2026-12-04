@@ -17,24 +17,26 @@ class Expr:
     """Build predicates with col(), comparisons, and the &, | and ~ operators."""
 
     _node: tuple
+    _scopes: frozenset[object]
     __hash__ = None
 
     def __init__(self) -> None:
         raise TypeError("Construct expressions with col() and comparison operators")
 
     @classmethod
-    def _from_node(cls, node: tuple) -> Expr:
+    def _from_node(cls, node: tuple, scopes: frozenset[object] = frozenset()) -> Expr:
         expression = object.__new__(cls)
         object.__setattr__(expression, "_node", node)
+        object.__setattr__(expression, "_scopes", scopes)
         return expression
 
-    def _compare(self, op: str, value: Scalar) -> Expr:
+    def _compare(self, op: str, value: object) -> Expr:
         if isinstance(value, Expr) or callable(value):
             raise TypeError("Compare columns to scalar values, not expressions or callables")
         if self._node[0] != "column":
             raise TypeError("Only a col() reference can be compared to a scalar")
         checked = validate_value(value, type(value), column=self._node[1])
-        return Expr._from_node((op, self._node[1], checked))
+        return Expr._from_node((op, self._node[1], checked), self._scopes)
 
     def __eq__(self, value: Scalar) -> Expr:
         return self._compare("eq", value)
@@ -65,12 +67,12 @@ class Expr:
     def _null_predicate(self, op: str) -> Expr:
         if self._node[0] != "column":
             raise TypeError("Null predicates require a col() reference")
-        return Expr._from_node((op, self._node[1]))
+        return Expr._from_node((op, self._node[1]), self._scopes)
 
     def _logical(self, op: str, other: Expr) -> Expr:
         if not isinstance(other, Expr):
             raise TypeError("Logical operators require another Expr")
-        return Expr._from_node((op, self._node, other._node))
+        return Expr._from_node((op, self._node, other._node), self._scopes | other._scopes)
 
     def __and__(self, other: Expr) -> Expr:
         return self._logical("and", other)
@@ -79,7 +81,7 @@ class Expr:
         return self._logical("or", other)
 
     def __invert__(self) -> Expr:
-        return Expr._from_node(("not", self._node))
+        return Expr._from_node(("not", self._node), self._scopes)
 
     def __bool__(self) -> bool:
         raise TypeError(

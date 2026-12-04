@@ -15,7 +15,7 @@ gave the server:
 
 ```sh
 python3.11 -m venv .venv
-.venv/bin/python -m pip install 'nabedra[database]==0.5.0'
+.venv/bin/python -m pip install 'nabedra[database]==0.5.1'
 export NABEDRA_TOKEN='<same-token-configured-on-your-server>'
 ```
 
@@ -71,6 +71,58 @@ assert revenue_by_country == [
 
 The [aggregates reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
 lists the functions, result types and limits.
+
+## Dataclass rows and table columns
+
+Python can derive the schema from a standard dataclass. Nullable annotations
+such as `float | None` declare nullable columns. Reads still return dictionaries.
+An explicit `nullable_columns=` may repeat these optional fields; marking a
+non-optional field nullable is rejected, including when binding an existing table.
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class Order:
+    id: str
+    country: str
+    amount: float | None
+    paid: bool
+
+orders = db.create_table('orders_' + uuid.uuid4().hex, Order, key='id')
+orders.insert_many([
+    Order('a', 'ES', 25.0, True),
+    {'id': 'b', 'country': 'ES', 'amount': None, 'paid': True},
+])
+c = orders.columns
+totals = (orders.where(c.paid == True).group_by(c.country)
+          .aggregate(revenue=c.amount.sum(), valued=c.amount.count(), rows=c.id.count())
+          .order_by('revenue', desc=True).collect())
+assert totals == [{'country': 'ES', 'revenue': 25.0, 'valued': 1, 'rows': 2}]
+```
+
+The declared model is the accepted dataclass row type; dictionary rows remain
+supported and receive the same schema validation. Columns also support `avg()`,
+`min()`, `max()`, `is_null()` and `is_not_null()`. Use `columns['amount']` when
+the name is held in a variable. `column.count()` counts non-null values;
+terminal `query.count()` executes the query and counts its result rows or groups.
+Columns belong to their table handle, so use columns from the handle that builds
+the query. The existing `col()` and `agg` functions remain available.
+
+Reconnect with `db.table(name, model=Order)` or
+`db.table_by_id(table_id, model=Order)` to bind the model after checking it against
+the server descriptor. Without `model=`, discovered tables accept dictionary rows;
+their columns are still available at runtime.
+
+For static checking, install mypy and enable the packaged plugin:
+
+```ini
+[mypy]
+plugins = nabedra.mypy
+```
+
+The plugin checks model rows and known column names when the table schema is
+available to mypy. Server descriptors remain authoritative at runtime.
 
 The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`.
 Use letters, digits and `._~+/-`, with optional `=` padding at the end.

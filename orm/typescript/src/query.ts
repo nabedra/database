@@ -1,9 +1,11 @@
 import type { RecordBatch } from "apache-arrow"
 import {
-  isAggregate, type Aggregate, type AggregateFunction, type AggregateMap, type AggregatesOf,
+  aggregateOwner, isAggregate, type Aggregate, type AggregateFunction, type AggregateMap, type AggregatesOf,
 } from "./agg.js"
 import { ProtocolError, ValidationError } from "./errors.js"
-import { Expr, andExpressions, col, expressionToWire } from "./expr.js"
+import {
+  Expr, andExpressions, boundColumnName, checkColumnOwner, col, expressionToWire, type BoundColumn,
+} from "./expr.js"
 import {
   batchStream, streamSnapshot, type BatchStream, type StreamOptions, type StreamSnapshot,
 } from "./stream.js"
@@ -41,7 +43,7 @@ interface QueryState {
   readonly predicate: Expr | null
   readonly groupBy: readonly string[] | null
   readonly aggregates: readonly (readonly [string, Aggregate])[] | null
-  readonly order: { column: string; desc: boolean } | null
+  readonly order: { column: string; desc: boolean; bound: boolean } | null
   readonly limit: QueryLimit | null
 }
 
@@ -91,6 +93,10 @@ function checkColumn(schema: Schema, column: string): void {
   if (!Object.hasOwn(schema, column)) throw new ValidationError(`Unknown column '${column}'`)
 }
 
+function queryColumnName(column: string | BoundColumn, state: QueryState): string {
+  return typeof column === "string" ? column : boundColumnName(column, state.table)
+}
+
 /** Run the checks that span several builders. */
 function checkQuery(state: QueryState): void {
   const { aggregates, groupBy, order } = state
@@ -114,8 +120,13 @@ function checkQuery(state: QueryState): void {
       throw new ValidationError(`Aggregate name '${name}' is also a groupBy column; choose another name`)
     }
   }
-  if (order !== null && !keys.includes(order.column) && !aggregates.some(([name]) => name === order.column)) {
-    throw new ValidationError(`orderBy column '${order.column}' must be a groupBy column or an aggregate name`)
+  if (order !== null && !keys.includes(order.column)) {
+    if (order.bound) {
+      throw new ValidationError(`Bound orderBy column '${order.column}' must be a groupBy column`)
+    }
+    if (!aggregates.some(([name]) => name === order.column)) {
+      throw new ValidationError(`orderBy column '${order.column}' must be a groupBy column or an aggregate name`)
+    }
   }
 }
 
@@ -123,12 +134,12 @@ function toWire(state: QueryState): JsonObject {
   checkQuery(state)
   return {
     select: state.selection === null ? null : [...state.selection],
-    filter: state.predicate === null ? null : expressionToWire(state.predicate, state.schema),
+    filter: state.predicate === null ? null : expressionToWire(state.predicate, state.schema, state.table),
     group_by: state.groupBy === null ? null : [...state.groupBy],
     aggregates: state.aggregates === null
       ? null
       : state.aggregates.map(([name, aggregate]) => ({ name, fn: aggregate.fn, column: aggregate.column })),
-    order_by: state.order === null ? null : { ...state.order },
+    order_by: state.order === null ? null : { column: state.order.column, desc: state.order.desc },
     limit: state.limit,
   }
 }
@@ -199,14 +210,15 @@ export class Query<
   }
 
   /** Return only these columns. Not available together with aggregate(). */
-  select<P extends Column<S>>(...columns: P[]): Query<S, P, K, A, N> {
+  select<P extends Column<S>>(...columns: (P | BoundColumn<P>)[]): Query<S, P, K, A, N> {
     if (columns.length === 0) throw new ValidationError("Select requires at least one column")
     const state = stateOf(this)
-    for (const column of columns) checkColumn(state.schema, column)
-    if (new Set(columns).size !== columns.length) {
+    const names = columns.map(column => queryColumnName(column, state))
+    for (const name of names) checkColumn(state.schema, name)
+    if (new Set(names).size !== names.length) {
       throw new ValidationError("Selected columns must be unique")
     }
-    return replace(state, { selection: columns })
+    return replace(state, { selection: names })
   }
 
   /** Keep rows matching expr and every column-value filter. Filters run before grouping. */
@@ -224,7 +236,7 @@ export class Query<
     }
     for (const [column, value] of Object.entries(filters)) predicates.push(col(column).eq(value as Scalar))
     const predicate = predicates.length > 1 ? andExpressions(predicates) : predicates[0] ?? null
-    if (predicate !== null) expressionToWire(predicate, state.schema)
+    if (predicate !== null) expressionToWire(predicate, state.schema, state.table)
     return replace(state, { predicate })
   }
 
@@ -232,13 +244,14 @@ export class Query<
    * Group rows by 1 to 16 columns of any type. OLAP only; requires aggregate(). Each result row holds the
    * group's column values, then the aggregates.
    */
-  groupBy<G extends Column<S>>(...columns: G[]): Query<S, C, G, A, N> {
+  groupBy<G extends Column<S>>(...columns: (G | BoundColumn<G>)[]): Query<S, C, G, A, N> {
     if (columns.length === 0) throw new ValidationError("groupBy requires at least one column")
     if (columns.length > maxGroupBy) throw new ValidationError(`groupBy accepts at most ${maxGroupBy} columns`)
     const state = stateOf(this)
-    for (const column of columns) checkColumn(state.schema, column)
-    if (new Set(columns).size !== columns.length) throw new ValidationError("groupBy columns must be unique")
-    return replace(state, { groupBy: [...columns] })
+    const names = columns.map(column => queryColumnName(column, state))
+    for (const name of names) checkColumn(state.schema, name)
+    if (new Set(names).size !== names.length) throw new ValidationError("groupBy columns must be unique")
+    return replace(state, { groupBy: names })
   }
 
   /**
@@ -266,6 +279,7 @@ export class Query<
           `Aggregate '${name}' must be built with agg.count(), agg.sum(), agg.avg(), agg.min() or agg.max()`,
         )
       }
+      checkColumnOwner(aggregateOwner(aggregate), state.table)
       const { fn, column } = aggregate
       if (column !== null) {
         checkColumn(state.schema, column)
@@ -289,11 +303,11 @@ export class Query<
    * Sort by a column. With aggregate(), name a groupBy column or an aggregate name. The name is checked
    * against the query when a terminal method is called.
    */
-  orderBy(column: OrderColumn<S, A>, desc = false): Query<S, C, K, A, N> {
+  orderBy(column: OrderColumn<S, A> | BoundColumn<Column<S>>, desc = false): Query<S, C, K, A, N> {
     const state = stateOf(this)
-    validateIdentifier(column)
+    const name = validateIdentifier(queryColumnName(column, state))
     if (typeof desc !== "boolean") throw new ValidationError("Order desc must be an exact bool")
-    return replace(state, { order: { column, desc } })
+    return replace(state, { order: { column: name, desc, bound: typeof column !== "string" } })
   }
 
   /** Return at most n rows, or n groups with aggregate(). */

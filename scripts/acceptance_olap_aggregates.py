@@ -14,9 +14,11 @@ Requires Python 3.11 and a supplied nabedra-db binary built with the olap
 feature. No AWS or provider claim.
 """
 import argparse
+from dataclasses import dataclass, asdict
 from collections import Counter
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sys
@@ -24,9 +26,10 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'orm' / 'python' / 'src'))
+if not os.environ.get('NABEDRA_TEST_INSTALLED_PACKAGE'):
+    sys.path.insert(0, str(ROOT / 'orm' / 'python' / 'src'))
 
-from nabedra import Database, LimitExceededError, ValidationError, agg, col  # noqa: E402
+from nabedra import Database, LimitExceededError, Table, ValidationError, agg, col  # noqa: E402
 
 from acceptance_scheduler import Cluster, Evidence  # noqa: E402
 
@@ -44,6 +47,125 @@ KEYS = ['k_str', 'k_int', 'k_float', 'k_bool', 'v_str']
 
 def connect(cluster):
     return Database(cluster.api_door.url, token=cluster.auth['data_token'], mode='olap', timeout=60)
+
+
+def dataclass_journey(db, evidence):
+    """ORM51: the same paid-orders report through both native row forms."""
+    @dataclass
+    class Order:
+        id: str
+        country: str
+        amount: float | None
+        paid: bool
+
+    @dataclass
+    class ExtendedOrder(Order):
+        source: str
+
+    rows = [Order('a', 'ES', 25.0, True), Order('b', 'ES', None, True),
+            Order('c', 'PT', 20.0, True), Order('d', 'ES', 90.0, False)]
+    typed = db.create_table('orm51_models', Order, key='id')
+    plain = db.create_table('orm51_dicts', {'id': str, 'country': str, 'amount': float, 'paid': bool},
+                            key='id', nullable_columns=['amount'])
+    assert typed.insert_many([ExtendedOrder(**asdict(rows[0]), source='import'), asdict(rows[1]), *rows[2:]]) == 4
+    assert plain.insert_many(map(asdict, rows)) == 4
+    rebound = db.table(typed.name, model=Order)
+    assert rebound.get('a') == asdict(rows[0])
+    assert db.table_by_id(typed.id, model=Order).get('a') == asdict(rows[0])
+    expected = [{'country': 'ES', 'total': 25.0, 'present': 1, 'rows': 2,
+                 'mean': 25.0, 'low': 25.0, 'high': 25.0},
+                {'country': 'PT', 'total': 20.0, 'present': 1, 'rows': 1,
+                 'mean': 20.0, 'low': 20.0, 'high': 20.0}]
+    for table in (typed, plain):
+        c = table.columns
+        query = (table.where(c.paid == True).group_by(c.country)
+                 .aggregate(total=c.amount.sum(), present=c.amount.count(), rows=agg.count(),
+                            mean=c.amount.avg(), low=c.amount.min(), high=c.amount.max())
+                 .order_by('total', desc=True))
+        assert query.collect() == expected
+        assert query.count() == 2
+        replaced = query.aggregate(first=c.amount.sum(), second=c.amount.sum()).order_by(c.country)
+        assert replaced.collect() == [{'country': 'ES', 'first': 25.0, 'second': 25.0},
+                                      {'country': 'PT', 'first': 20.0, 'second': 20.0}]
+        assert query.collect() == expected
+        projected = table.where(c.id == 'a').select(c.id)
+        assert projected.select(c.country).collect() == [{'country': 'ES'}]
+        assert projected.collect() == [{'id': 'a'}]
+        assert table.where(c.amount.is_null()).select(c.id).collect() == [{'id': 'b'}]
+        assert table.where(c.amount.is_not_null()).order_by(c.id).select(c.id).count() == 3
+        legacy = (table.where(col('paid') == True).group_by('country')
+                  .aggregate(total=agg.sum('amount'), present=agg.count('amount'), rows=agg.count(),
+                             mean=agg.avg('amount'), low=agg.min('amount'), high=agg.max('amount'))
+                  .order_by('total', desc=True))
+        assert legacy.collect() == expected
+    before = typed.query().count()
+    @dataclass
+    class WrongOrder:
+        id: str
+        country: str
+        amount: float | None
+        paid: bool
+    @dataclass
+    class WrongSchema:
+        id: str
+        country: str
+        amount: str
+        paid: bool
+
+    @dataclass
+    class UnsupportedSchema:
+        id: str
+        labels: list[str]
+
+    descriptor = typed._transport.request('table.describe', {'name': typed.name})
+    assert Table(typed._transport, descriptor).schema == typed.schema
+    try:
+        Table(typed._transport, descriptor, model=WrongSchema)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('the descriptor constructor accepted an unchecked model binding')
+
+    bad_cases = [lambda: typed.insert_many([Order('new', 'ES', 1.0, True), {'id': 'bad'}]),
+                 lambda: db.table(typed.name, model=WrongSchema),
+                 lambda: db.table_by_id(typed.id, model=WrongSchema),
+                 lambda: db.create_table('orm51_unsupported', UnsupportedSchema, key='id'),
+                 lambda: db.create_table('orm51_nullable_mismatch', Order, key='id', nullable_columns=['paid']),
+                 lambda: typed.insert(WrongOrder('wrong', 'ES', 1.0, True)),
+                 lambda: typed.insert(Order('badbool', 'ES', 1.0, 1)),
+                 lambda: typed.columns['missing'],
+                 lambda: typed.where(plain.columns.paid == True),
+                 lambda: typed.aggregate(bad=typed.columns.country.sum()),
+                 lambda: typed.where(typed.columns.amount > 'invalid'),
+                 lambda: typed.query().select(typed.columns.id, 'id'),
+                 lambda: typed.group_by(typed.columns.country).aggregate(country=agg.count()).collect(),
+                 lambda: typed.query().select(typed.columns.id).aggregate(total=agg.count()).collect()]
+    mismatch = db.create_table('orm51_descriptor_mismatch', {'id': str, 'country': str, 'amount': float, 'paid': bool},
+                               key='id', nullable_columns=['amount', 'paid'])
+    bad_cases.append(lambda: db.table(mismatch.name, model=Order))
+    for index, action in enumerate(bad_cases):
+        try:
+            action()
+        except ValidationError:
+            pass
+        else:
+            raise AssertionError(f'invalid model, row or column case {index} was accepted')
+    assert typed.query().count() == before and typed.get('new') is None
+    # Bypass SDK checks: descriptors and server validation remain authoritative.
+    for operation, payload in [('table.insert', {'table_id': typed.id, 'row': {
+                                   'id': 'wire', 'country': 'ES', 'amount': 1.0, 'paid': 1}}),
+                               ('query.collect', {'table_id': typed.id, 'query': {
+                                   'select': ['missing'], 'filter': None, 'group_by': None,
+                                   'aggregates': None, 'order_by': None, 'limit': None}})]:
+        try:
+            typed._transport.request(operation, payload)
+        except ValidationError:
+            pass
+        else:
+            raise AssertionError('server accepted invalid wire input')
+    evidence.append('ORM51: dataclass/dict/free-function reports agree; null count differs from row count; '
+                    'bound aggregates and projections can be replaced; model subclasses write declared fields; '
+                    'invalid bindings and query shapes are rejected; invalid batch is atomic; SDK and server reject invalid inputs')
 
 
 def end_to_end(db, evidence):
@@ -91,10 +213,11 @@ def end_to_end(db, evidence):
                                  'mean': sum(r['quantity'] for r in rows) / 240, 'first': 'o-000',
                                  'top': max(r['amount'] for r in rows)}]
     empty = totals.where(col('amount') > 1e9).collect()
-    assert empty == [{'orders': 0, 'units': 0, 'revenue': 0.0, 'mean': None, 'first': None, 'top': None}], empty
-    assert type(empty[0]['units']) is int and type(empty[0]['revenue']) is float
+    assert empty == [{'orders': 0, 'units': None, 'revenue': None, 'mean': None, 'first': None, 'top': None}], empty
+    nonempty = totals.collect()[0]
+    assert type(nonempty['units']) is int and type(nonempty['revenue']) is float
     assert totals.where(col('amount') > 1e9).count() == 1 and totals.limit(0).collect() == []
-    evidence.append('AGG-E2E-2: without group_by the result is one row; empty input gives count 0, sum 0 or 0.0, null avg/min/max')
+    evidence.append('AGG-E2E-2: without group_by the result is one row; empty input gives count 0 and null sum/avg/min/max')
 
     # Bool keys group; -0.0 and 0.0 are one key returned as 0.0; strings order by code point.
     signs = db.create_table('signs', {'id': str, 'x': float, 'label': str, 'flag': bool}, 'id')
@@ -253,7 +376,7 @@ def reference(rows, spec):
             if fn == 'count':
                 out[name] = len(members)
             elif fn == 'sum':
-                total = sum(values, 0.0 if FACTS_SCHEMA[column] is float else 0)
+                total = sum(values, 0.0 if FACTS_SCHEMA[column] is float else 0) if values else None
                 if type(total) is int and not INT64_MIN <= total <= INT64_MAX:
                     return LimitExceededError
                 out[name] = total
@@ -343,6 +466,7 @@ def main():
     parser.add_argument('--seed', type=int, default=20261201)
     parser.add_argument('--queries', type=int, default=300)
     parser.add_argument('--rows', type=int, default=400)
+    parser.add_argument('--orm51-only', action='store_true', help='run only the dataclass and bound-column journey')
     args = parser.parse_args()
     binary = args.binary.resolve()
     evidence = Evidence(binary)
@@ -356,8 +480,10 @@ def main():
                 cluster.start_worker(10, 1)
                 cluster.start_worker(20, 2)
                 with connect(cluster) as db:
-                    end_to_end(db, evidence)
-                    differential(db, evidence, args.seed, args.queries, args.rows)
+                    dataclass_journey(db, evidence)
+                    if not args.orm51_only:
+                        end_to_end(db, evidence)
+                        differential(db, evidence, args.seed, args.queries, args.rows)
                 result['status'] = 'passed'
             except BaseException:
                 result['status'] = 'failed'

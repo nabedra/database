@@ -13,6 +13,7 @@ export type AggregatesOf<S extends Schema> = Record<string,
   | Aggregate<"min" | "max", ColumnsOfType<S, BigIntConstructor | NumberConstructor | StringConstructor>>>
 
 const built = new WeakSet<object>()
+const owners = new WeakMap<Aggregate, object>()
 
 /**
  * One immutable aggregate: a function and the column it reads. Build it with agg.count(), agg.sum(),
@@ -27,7 +28,9 @@ export class Aggregate<F extends AggregateFunction = AggregateFunction, C extend
   }
 }
 
-function build<F extends AggregateFunction, C extends string | null>(fn: F, column: C): Aggregate<F, C> {
+function build<F extends AggregateFunction, C extends string | null>(
+  fn: F, column: C, owner?: object,
+): Aggregate<F, C> {
   const aggregate: Aggregate<F, C> = Object.create(Aggregate.prototype)
   Object.defineProperties(aggregate, {
     fn: { value: fn, enumerable: true },
@@ -35,7 +38,18 @@ function build<F extends AggregateFunction, C extends string | null>(fn: F, colu
   })
   Object.freeze(aggregate)
   built.add(aggregate)
+  if (owner !== undefined) owners.set(aggregate, owner)
   return aggregate
+}
+
+export function boundAggregate<F extends AggregateFunction, C extends string>(
+  fn: F, column: C, owner: object,
+): Aggregate<F, C> {
+  return build(fn, column, owner)
+}
+
+export function aggregateOwner(aggregate: Aggregate): object | undefined {
+  return owners.get(aggregate)
 }
 
 /** Whether value was built by one of the agg functions. */

@@ -15,7 +15,7 @@ credentials supplied by server middleware.
 Install from PyPI with Python 3.11+:
 
 ```sh
-python3.11 -m pip install 'nabedra[database]==0.5.0'
+python3.11 -m pip install 'nabedra[database]==0.5.1'
 export NABEDRA_TOKEN='<same-token-configured-on-your-server>'
 ```
 
@@ -29,7 +29,7 @@ The Python package does not bundle the Rust server. To run a server locally,
 install the published crate separately with Cargo:
 
 ```sh
-cargo install nabedra-database --version 0.5.0 --locked
+cargo install nabedra-database --version 0.5.1 --locked
 nabedra-db --version
 ```
 
@@ -202,12 +202,19 @@ immutable set. `table.column_ids` returns a copy of the server's stable
 column IDs, or an empty dictionary for a legacy descriptor. Row and query
 operations use the table ID.
 
+A dataclass schema derives its columns and nullability from field annotations.
+A table bound to a model accepts model instances and dictionary rows in
+`insert`, `insert_many`, and `upsert`. Reads return dictionaries. The
+`table.columns` namespace supplies bound columns for filters, projections,
+grouping, ordering, and aggregates. For a full example and optional mypy setup,
+see [Dataclass rows and table columns](../README.md#dataclass-rows-and-table-columns).
+
 | Method | Result and behavior |
 | --- | --- |
-| `db.create_table(name, schema, key, *, format="parquet", nullable_columns=())` | New `Table`; an existing name raises `ConflictError`. |
-| `db.table(name)` | One discovered `Table`; a missing name raises `NotFoundError`. |
+| `db.create_table(name, schema, key, *, format="parquet", nullable_columns=())` | Create a `Table` from a mapping or a dataclass type. An existing name raises `ConflictError`. |
+| `db.table(name, *, model=None)` | Discover a `Table` by name and optionally bind a matching dataclass type. A missing name raises `NotFoundError`. |
 | `db.table_memberships(*, page_size=100)` | Incremental OLAP iterator of `TableMembership` values with `name` and `table_id`. |
-| `db.table_by_id(table_id)` | Current OLAP descriptor for this exact table ID; a dropped generation raises `NotFoundError`. |
+| `db.table_by_id(table_id, *, model=None)` | Discover the exact OLAP table generation and optionally bind a matching dataclass type. A dropped generation raises `NotFoundError`. |
 | `db.tables()` | `list[Table]` sorted by name; `[]` if none exist. |
 | `table.insert(row)` | `None`; an existing key raises `ConflictError`. |
 | `table.insert_many(rows)` | Inserted `int` count from one atomic request. |

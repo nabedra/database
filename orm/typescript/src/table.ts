@@ -1,6 +1,6 @@
 import { LimitExceededError, ProtocolError, ValidationError } from "./errors.js"
 import type { AggregatesOf } from "./agg.js"
-import type { Expr } from "./expr.js"
+import { tableColumns, type BoundColumn, type Expr, type TableColumns } from "./expr.js"
 import {
   buildJoin, type GroupedJoinOptions, type JoinGroup, type JoinOptions, type JoinPair, type JoinQuery, type RawJoinOptions,
 } from "./join.js"
@@ -40,6 +40,7 @@ export class Table<
   readonly #schema: S
   readonly #nullableColumns: ReadonlySet<string>
   readonly #columnIds: Readonly<Record<string, bigint>>
+  readonly #columns: TableColumns<S>
 
   constructor(transport: Transport, descriptor: unknown) {
     if (!isRecord(descriptor) || descriptorKeys.some((key) => !Object.hasOwn(descriptor, key))
@@ -69,12 +70,18 @@ export class Table<
       throw new ProtocolError("Invalid table column IDs")
     }
     this.#columnIds = Object.freeze({ ...ids }) as Readonly<Record<string, bigint>>
+    this.#columns = tableColumns(this.#schema, this)
     transports.set(this, transport)
     Object.freeze(this)
   }
 
   get schema(): S {
     return { ...this.#schema }
+  }
+
+  /** References to the columns on this table handle. */
+  get columns(): TableColumns<S> {
+    return this.#columns
   }
 
   get nullableColumns(): readonly N[] {
@@ -175,7 +182,7 @@ export class Table<
   }
 
   /** Start an OLAP aggregate query; see Query.groupBy. */
-  groupBy<G extends Column<S>>(...columns: G[]): Query<S, Column<S>, G, null, N> {
+  groupBy<G extends Column<S>>(...columns: (G | BoundColumn<G>)[]): Query<S, Column<S>, G, null, N> {
     return this.query().groupBy(...columns)
   }
 
