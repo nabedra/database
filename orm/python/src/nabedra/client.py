@@ -1,7 +1,7 @@
 """Private synchronous HTTP transport and public Database creation/discovery."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from http.client import HTTPException, IncompleteRead
 import json
 import math
@@ -9,7 +9,7 @@ import os
 import random
 import re
 import ssl
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Never, TypeVar, overload
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies
@@ -18,17 +18,20 @@ import time
 from dataclasses import dataclass, field
 
 from ._http_pool import ConnectionPool
+from ._models import _dataclass_schema
 from .errors import (
     AuthenticationError, ConflictError, JoinUnsupportedError, LimitExceededError, NabedraError,
     NotFoundError, OverloadedError, ProtocolError, StorageError, TransportError,
     UnknownOutcomeError, ValidationError,
 )
 from .validation import (
-    Schema, _validate_nullable_columns, schema_to_wire, validate_format,
+    _validate_nullable_columns, schema_to_wire, validate_format,
     validate_identifier, validate_schema,
 )
 
 if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
     from .table import Table
 
 _MAX_BODY = 8 * 1024 * 1024
@@ -54,6 +57,7 @@ _ERROR_TYPES = {
     'storage_unavailable': StorageError,
 }
 _T = TypeVar('_T')
+_Model = TypeVar('_Model', bound='DataclassInstance')
 _MAX_READ_RETRIES = 10
 _RETRY_BASE = 0.1
 _RETRY_CAP = 2.0
@@ -554,55 +558,88 @@ class Database:
         """Reconnect to an accepted request using the same database credentials."""
         return self._transport.receipt(run_id, request_id)
 
-    def create_table(self, name: str, schema: Schema, key: str, *,
+    @overload
+    def create_table(self, name: str, schema: Mapping[str, type], key: str, *,
                      format: Literal['parquet'] = 'parquet',
-                     nullable_columns: Iterable[str] = ()) -> Table:
+                     nullable_columns: Iterable[str] = ()) -> Table[Never]: ...
+
+    @overload
+    def create_table(self, name: str, schema: type[_Model], key: str, *,
+                     format: Literal['parquet'] = 'parquet',
+                     nullable_columns: Iterable[str] = ()) -> Table[_Model]: ...
+
+    def create_table(self, name: str, schema: Mapping[str, type] | type, key: str, *,
+                     format: Literal['parquet'] = 'parquet',
+                     nullable_columns: Iterable[str] = ()) -> Table[Any]:
         from .table import _table_from_descriptor
 
         name = validate_identifier(name)
         key = validate_identifier(key)
+        model = schema if isinstance(schema, type) else None
+        if isinstance(schema, type):
+            schema, inferred_nullable = _dataclass_schema(schema)
+        else:
+            inferred_nullable = frozenset()
         schema = validate_schema(schema, key=key)
         format = validate_format(format)
         nullable = _validate_nullable_columns(nullable_columns, schema, key)
+        if model is not None and nullable - inferred_nullable:
+            names = ", ".join(sorted(nullable - inferred_nullable))
+            raise ValidationError(f"Nullable dataclass columns require a type annotation including None: {names}")
+        nullable |= _validate_nullable_columns(inferred_nullable, schema, key)
         payload = {'name': name, 'schema': schema_to_wire(schema), 'key': key, 'format': format}
         if nullable:
             payload['nullable_columns'] = sorted(nullable)
 
-        def descriptor_result(data: object) -> Table:
+        def descriptor_result(data: object) -> Table[Any]:
             table = _table_from_descriptor(self._transport, data)
             if (table.name != name or table.schema != schema
                     or table.key != key or table.format != format or table.nullable_columns != nullable):
                 raise ProtocolError('Created descriptor does not match submitted metadata')
-            return table
+            return table if model is None else table._with_model(model)
 
         return self._transport.request('table.create', payload, decode=descriptor_result)
 
-    def table(self, name: str) -> Table:
+    @overload
+    def table(self, name: str, *, model: None = None) -> Table[Never]: ...
+
+    @overload
+    def table(self, name: str, *, model: type[_Model]) -> Table[_Model]: ...
+
+    def table(self, name: str, *, model: type[Any] | None = None) -> Table[Any]:
         from .table import _table_from_descriptor
 
         name = validate_identifier(name)
 
-        def descriptor_result(data: object) -> Table:
+        def descriptor_result(data: object) -> Table[Never]:
             table = _table_from_descriptor(self._transport, data)
             if table.name != name:
                 raise ProtocolError('Described table name does not match requested name')
             return table
 
-        return self._transport.request('table.describe', {'name': name}, decode=descriptor_result)
+        table = self._transport.request('table.describe', {'name': name}, decode=descriptor_result)
+        return table if model is None else table._with_model(model)
 
-    def table_by_id(self, table_id: str) -> Table:
+    @overload
+    def table_by_id(self, table_id: str, *, model: None = None) -> Table[Never]: ...
+
+    @overload
+    def table_by_id(self, table_id: str, *, model: type[_Model]) -> Table[_Model]: ...
+
+    def table_by_id(self, table_id: str, *, model: type[Any] | None = None) -> Table[Any]:
         """Read the current descriptor of an exact OLAP table generation."""
         from .table import _table_from_descriptor
 
         table_id = _table_uuid(table_id)
 
-        def descriptor_result(data: object) -> Table:
+        def descriptor_result(data: object) -> Table[Never]:
             table = _table_from_descriptor(self._transport, data)
             if table.id != table_id:
                 raise ProtocolError('Described table ID does not match requested ID')
             return table
 
-        return self._transport.request('table.describe_id', {'table_id': table_id}, decode=descriptor_result)
+        table = self._transport.request('table.describe_id', {'table_id': table_id}, decode=descriptor_result)
+        return table if model is None else table._with_model(model)
 
     def table_memberships(self, *, page_size: int = _TABLE_PAGE_SIZE) -> Iterator[TableMembership]:
         """Yield sorted OLAP names and IDs from one snapshot, a page at a time."""
@@ -651,7 +688,7 @@ class Database:
 
         return self._transport.request('table.list_page', payload, decode=decode)
 
-    def tables(self) -> list[Table]:
+    def tables(self) -> list[Table[Never]]:
         """Load live descriptors for captured memberships, sorted by name."""
         try:
             page = self._membership_page(_TABLE_PAGE_SIZE)
@@ -671,10 +708,10 @@ class Database:
             tables.append(table)
         return tables
 
-    def _legacy_tables(self) -> list[Table]:
+    def _legacy_tables(self) -> list[Table[Never]]:
         from .table import _table_from_descriptor
 
-        def list_result(data: object) -> list[Table]:
+        def list_result(data: object) -> list[Table[Never]]:
             if type(data) is not list:
                 raise ProtocolError('Expected a table descriptor list')
             tables = [_table_from_descriptor(self._transport, item) for item in data]

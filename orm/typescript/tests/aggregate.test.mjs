@@ -62,8 +62,54 @@ async function fixture(t) {
     state.reply = data
     state.status = status
   }
-  return { orders, requests, reply, url }
+  return { orders, requests, reply, url, db }
 }
+
+test("bound column queries send the same requests and decode the same results as string queries", async t => {
+  const { orders, requests, reply, db } = await fixture(t)
+  const { country, paid, amount, quantity, id } = orders.columns
+  const filter = paid.eq(true).and(amount.isNotNull())
+  const freeFilter = col("paid").eq(true).and(col("amount").isNotNull())
+  reply('[{"id":"o-1","amount":7.0}]')
+  const projected = await orders.where(filter).select(id, "amount").orderBy(amount, true).collect()
+  assert.deepEqual(projected, [{ id: "o-1", amount: 7 }])
+  assert.deepEqual(projected, await orders.where(freeFilter).select("id", "amount").orderBy("amount", true).collect())
+  assert.deepEqual(requests[0].payload, requests[1].payload)
+
+  const bound = orders.groupBy(country, "paid").where(filter).aggregate({
+    values: quantity.count(), rows: agg.count(), revenue: amount.sum(), mean: quantity.avg(),
+    first: id.min(), top: amount.max(),
+  }).orderBy(country)
+  const free = orders.groupBy("country", "paid").where(freeFilter).aggregate({
+    values: agg.count("quantity"), rows: agg.count(), revenue: agg.sum("amount"), mean: agg.avg("quantity"),
+    first: agg.min("id"), top: agg.max("amount"),
+  }).orderBy("country")
+  reply('[{"country":"ES","paid":true,"values":"2","rows":"3","revenue":10.5,"mean":4.5,"first":"o-1","top":7.0}]')
+  assert.deepEqual(await bound.collect(), await free.collect())
+  assert.deepEqual(requests[2].payload, requests[3].payload)
+  reply('"1"')
+  assert.equal(await bound.count(), 1n)
+  assert.equal(requests[4].operation, "query.count")
+  assert.deepEqual(requests[4].payload, requests[3].payload)
+
+  const sameName = orders.groupBy(country).aggregate({ amount: amount.sum() })
+  assert.throws(() => sameName.orderBy(amount).collect(), /must be a groupBy column/)
+  assert.equal(await sameName.orderBy("amount").count(), 1n)
+
+  const foreign = (await db.table("orders")).columns
+  const before = requests.length
+  for (const build of [
+    () => orders.where(filter.or(foreign.paid.eq(false).not())),
+    () => orders.query().select(foreign.id),
+    () => orders.groupBy(foreign.country),
+    () => orders.query().orderBy(foreign.amount),
+    () => orders.aggregate({ total: foreign.amount.sum() }),
+  ]) assert.throws(build, /different table handle/)
+  assert.throws(() => orders.aggregate({ bad: paid.min() }), ValidationError)
+  assert.throws(() => orders.query().select(id, "id"), ValidationError)
+  assert.throws(() => orders.groupBy(country, "country"), ValidationError)
+  assert.equal(requests.length, before)
+})
 
 function designQuery(orders) {
   return orders.where(col("amount").gt(0))
@@ -231,10 +277,14 @@ test("server errors keep their meaning", async t => {
 test("Python sends the same aggregate requests", { skip: !process.env.NABEDRA_TEST_PYTHON }, async t => {
   const { orders, requests, reply, url } = await fixture(t)
   reply('"plan"')
+  const { paid, country, amount } = orders.columns
   const typescript = [
     designQuery(orders),
     orders.aggregate({ orders: agg.count(), low: agg.min("id"), high: agg.max("quantity") }),
     orders.where({ paid: true }).aggregate({ n: agg.count() }).groupBy("paid", "country").orderBy("country").limit(0),
+    orders.where(paid.eq(true)).groupBy(country)
+      .aggregate({ n: amount.count(), total: amount.sum(), mean: amount.avg(), low: amount.min(), high: amount.max() })
+      .orderBy(country),
   ]
   for (const query of typescript) await query.explain()
   const expected = requests.splice(0).map(({ payload }) => payload)
@@ -242,12 +292,16 @@ test("Python sends the same aggregate requests", { skip: !process.env.NABEDRA_TE
 import sys
 from nabedra import Database, agg, col
 orders = Database(url=sys.argv[1], token="test", mode="olap").table("orders")
+c = orders.columns
 queries = [
     orders.where(col("amount") > 0.0).group_by("country", "status")
     .aggregate(revenue=agg.sum("amount"), orders=agg.count(), avg_amount=agg.avg("amount"))
     .order_by("revenue", desc=True).limit(20),
     orders.aggregate(orders=agg.count(), low=agg.min("id"), high=agg.max("quantity")),
     orders.where(paid=True).aggregate(n=agg.count()).group_by("paid", "country").order_by("country").limit(0),
+    orders.where(c.paid == True).group_by(c.country)
+    .aggregate(n=c.amount.count(), total=c.amount.sum(), mean=c.amount.avg(), low=c.amount.min(), high=c.amount.max())
+    .order_by(c.country),
 ]
 for query in queries:
     assert query.explain() == "plan"

@@ -119,7 +119,7 @@ rows. They run on the OLAP engine only; an OLTP server rejects them with
 `ValidationError`.
 
 ```typescript
-import { agg, col } from "nabedra"
+import { agg } from "nabedra"
 
 const orders = await db.createTable(`orders_${suffix}`,
   { id: String, country: String, status: String, amount: Number, quantity: BigInt }, "id")
@@ -127,16 +127,17 @@ await orders.insertMany([
   { id: "a", country: "ES", status: "paid", amount: 25, quantity: 2n },
   { id: "b", country: "ES", status: "paid", amount: 15, quantity: 1n },
 ])
+const { country, status, amount, quantity } = orders.columns
 const topMarkets = await orders
-  .where(col("amount").gt(0))
-  .groupBy("country", "status")
-  .aggregate({ revenue: agg.sum("amount"), orders: agg.count(), avgAmount: agg.avg("amount") })
+  .where(amount.gt(0))
+  .groupBy(country, status)
+  .aggregate({ revenue: amount.sum(), orders: agg.count(), avgAmount: amount.avg() })
   .orderBy("revenue", true)
   .limit(20)
   .collect()
 // [{ country: "ES", status: "paid", revenue: 40, orders: 2n, avgAmount: 20 }]
 
-const [totals] = await orders.aggregate({ orders: agg.count(), units: agg.sum("quantity") }).collect()
+const [totals] = await orders.aggregate({ orders: agg.count(), units: quantity.sum() }).collect()
 ```
 
 Each key of the object you pass to `aggregate` names one output column. The
@@ -150,6 +151,13 @@ Each key of the object you pass to `aggregate` names one output column. The
 | `agg.avg(column)` | `BigInt`, `Number` | `number` | `null` |
 | `agg.min(column)` | `BigInt`, `Number`, `String` | the column's type | `null` |
 | `agg.max(column)` | `BigInt`, `Number`, `String` | the column's type | `null` |
+
+Use `table.columns` for column-name completion and scalar type checking in
+predicates. You can pass a column reference to `select`, `groupBy`, and
+`orderBy`, and call `count()`, `sum()`, `avg()`, `min()`, or `max()` on it.
+Column references, their predicates, and their aggregates belong to the handle
+that created them. String arguments, `col("amount")`, and `agg.sum("amount")`
+remain available. `amount.count()` counts non-null values in that column.
 
 A `bigint` sum is exact. If a group's sum leaves the signed 64-bit range, the
 query fails with `LimitExceededError` ("sum exceeds int64"). A float sum or

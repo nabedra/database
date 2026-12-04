@@ -8,6 +8,11 @@ command = ["bash", "-ec", '''
 if [ ! -f orm/typescript/node_modules/typescript/bin/tsc ]; then
   npm ci --prefix orm/typescript --no-audit --no-fund
 fi
+type_env=$(mktemp -d)
+trap 'rm -rf "$type_env"' EXIT
+python3 -m venv "$type_env"
+"$type_env/bin/python" -m pip install --quiet ./orm/python 'mypy==2.4.1'
+"$type_env/bin/python" orm/python/tests/check_installed_types.py
 python3 -m unittest scripts.testing.test_api_manifest
 ''']
 cwd = "."
