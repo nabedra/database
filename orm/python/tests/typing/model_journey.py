@@ -1,7 +1,8 @@
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from nabedra import Database
-from typing import Any, Literal, assert_type
+from nabedra import Database, Table, agg
+from nabedra.client import _Transport
+from typing import Any, Literal, Never, assert_type
 
 @dataclass
 class Order:
@@ -50,7 +51,24 @@ def write_rows(row: Mapping[str, str | float | bool | None],
 def create_with_dynamic_key(key: str) -> None:
     db.create_table('orders', Order, key=key)
 
+def direct_table(transport: _Transport, descriptor: object) -> None:
+    table = Table(transport, descriptor)
+    assert_type(table, Table[Never])
+    table.insert({'id': 'existing API'})
+
+def repeat_dynamic_group(name: str) -> None:
+    query = orders.group_by(name).aggregate(first=orders.columns.amount.sum())
+    query = query.aggregate(second=orders.columns.amount.avg())
+    assert_type(query.collect()[0][name], str | int | float | bool | None)
+
+def repeat_named_group(aggregates: dict[str, agg.Aggregate[int]]) -> None:
+    query = orders.group_by(orders.columns.paid).aggregate(**aggregates)
+    result = query.aggregate(total=orders.columns.amount.sum()).collect()
+    assert_type(result[0]['paid'], bool)
+    assert_type(result[0]['total'], float | None)
+
 orders.where(orders.columns.amount > 0.0).select(orders.columns.id)
+orders.update('a', orders.query().select(orders.columns.paid).collect()[0])
 orders.aggregate(total=orders.columns.amount.sum())
 grouped = orders.group_by(orders.columns.paid).aggregate(total=orders.columns.amount.sum(), rows=orders.columns.id.count()).collect()
 assert_type(grouped[0]['paid'], bool)

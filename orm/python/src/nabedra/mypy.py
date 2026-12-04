@@ -5,7 +5,7 @@ from mypy.nodes import DictExpr, Expression, ListExpr, StrExpr, TupleExpr
 from mypy.plugin import (
     AttributeContext, CheckerPluginInterface, MethodContext, MethodSigContext, Plugin,
 )
-from mypy.subtypes import find_member
+from mypy.subtypes import find_member, is_subtype
 from mypy.types import (
     AnyType, CallableType, ExtraAttrs, Instance, LiteralType, NoneType, Type, TypedDictType,
     TypeOfAny, TypeVarType, UnionType, UninhabitedType, get_proper_type,
@@ -208,6 +208,18 @@ def _write_signature(ctx: MethodSigContext, *, batch: bool) -> CallableType:
     return signature.copy_modified(arg_types=[argument])
 
 
+def _update_signature(ctx: MethodSigContext) -> CallableType:
+    signature = ctx.default_signature
+    if not ctx.args[1] or isinstance(ctx.args[1][0], DictExpr):
+        return signature
+    values = get_proper_type(signature.arg_types[1])
+    row = get_proper_type(ctx.api.get_expression_type(ctx.args[1][0]))
+    if (isinstance(row, TypedDictType) and isinstance(values, Instance)
+            and all(is_subtype(field, values.args[1]) for field in row.items.values())):
+        return signature.copy_modified(arg_types=[signature.arg_types[0], UnionType.make_union([values, row])])
+    return signature
+
+
 def _known_mismatch(value: Type, scalar: str, *, nullable: bool) -> bool:
     value = get_proper_type(value)
     if isinstance(value, UnionType):
@@ -300,23 +312,24 @@ def _shape_query(ctx: MethodContext, *, grouped: bool) -> Type:
 
 def _aggregate_query(ctx: MethodContext) -> Type:
     owner = get_proper_type(ctx.type)
-    fields = {}
+    result = get_proper_type(ctx.default_return_type)
+    if not isinstance(result, Instance):
+        return result
     groups = owner.extra_attrs if isinstance(owner, Instance) else None
+    fallback = _query_result(result, result.args[0], groups)
+    fields = {}
     if groups is not None:
         row = get_proper_type(groups.attrs.get(_GROUP_FIELDS))
         if isinstance(row, Instance):
-            return ctx.default_return_type  # A dynamic group name can add any scalar dictionary key.
+            return fallback  # A dynamic group name can add any scalar dictionary key.
         if isinstance(row, TypedDictType):
             fields.update(row.items)
     for name, candidate in zip(ctx.arg_names[0], ctx.arg_types[0]):
         aggregate = get_proper_type(candidate)
         if name is None or not isinstance(aggregate, Instance) or aggregate.type.fullname != _AGGREGATE:
-            return ctx.default_return_type
+            return fallback
         fields[name] = aggregate.args[0]
-    result = get_proper_type(ctx.default_return_type)
-    if fields and isinstance(result, Instance):
-        return _query_result(result, _row(ctx.api, fields), groups)
-    return result
+    return _query_result(result, _row(ctx.api, fields), groups) if fields else fallback
 
 
 def _carry_groups(ctx: MethodContext) -> Type:
@@ -338,6 +351,8 @@ class _NabedraPlugin(Plugin):
         owner, _, name = fullname.rpartition('.')
         if owner == _TABLE and name in _ROW_WRITES:
             return lambda ctx: _write_signature(ctx, batch=name == 'insert_many')
+        if fullname == f'{_TABLE}.update':
+            return _update_signature
         return None
 
     def get_method_hook(self, fullname: str):
