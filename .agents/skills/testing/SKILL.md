@@ -61,6 +61,7 @@ As rules:
 - Each record must represent exactly one independently verifiable guarantee.
 - Avoid subjective terms such as correctly, efficiently, properly or robustly without defining them.
 - Specifications must describe behaviour, not implementation.
+- Rubrics should have a good amount of required guarantees, and each record of each rubric should represent a very valuable test/claim/guarantee for the system for it to work and be used in production settings.
 - `PASS` criteria must be demanding but finite.
 - Missing evidence for any mandatory criterion results in `UNVERIFIED`, not `PASS`.
 
@@ -81,131 +82,25 @@ When you are asked by the user to fix a bug or review or test an implementation,
 4. Usually you shall not rerun all tests; only those that might be of relevance for a given implementation or fix. E.g., if the user asks to fix a bug on some encryption setting or asks to add JWT, tests should be those applicable from `security.md` and those of `performance.csv` or `recovery.csv` should be ignored.
 5. Only when explicitly asked by the user or by another skill should you run all tests for all records in all rubrics, and update the guarantees.
 
+When you get to fix an issue make sure that all pass criteria and what counts as "done" is decided and fixed upfront. Otherwise you might fall into an infinite loop in which you keep fixing other unrelated stuff that you were not asked for or that are not related to the task at hand.
 
+## Levels of testing
+There are three phases or levels of testing:
+1. Design review. Here you use TLA+ to model the behaviour of the system and find safety and liveness checks upfront, in the design itself, prior to doing code or performance review. This might help us not implement a method that is buggy or incorrectly designed in the first place.
+2. Code review. Here we make end-to-end tests of the implementation or fix made. The goal is to claim the guarantees specified in the rubrics, by making any change necessary to the code. 
+3. Performance review. We measure the speed and latency of the system to make sure it falls under the desired thresholds, usually X times faster than an alternative similar project or software on Y features.
 
+It is important to have guarantees at each of these three levels of review.
 
+## DOs
+- Try to batch tests in manual CI (Github Actions) runs for parallelism and discharge load from the local laptop.
+- Make these CI runs relatively quick. There are checks that of course might take hours to run, but most of them should be able to run in less than 10-30 minutes, depending on the task.
+- Tasks that require multiple machines, run them locally through Docker VMs.
+- Avoid overloading this laptop's disk with huge, heavy evidences in the evidence folders.
+- You can have a shared/ folder on the helpers/ or evidence/ folders if the material on it is used by more than one rubric record.
+- Only make tests that power uses might find interesting and might want guarantees for.
+- **Important:** tests and evidence must be replicable. For complex setups like a database, this means that we would need to use a simulator to produce and fix the bugs. We might also have to make use of test/sandbox environments/APIs and digital twins if we work with external APIs like Stripe's or AWS's.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-Test what callers rely on, one guarantee at a time. A guarantee is a promise such as "an acknowledged write survives a restart". A case exercises that promise through the public path, so it also covers every module on the path and the interactions between them.
-
-A review verifies a fixed list of guarantees and stops when they pass. "Find every bug" and "improve the code" have no stopping point, so an agent working toward them keeps adding fixes and checks. Passing checks are evidence for the listed guarantees. They do not show that the code has no other bugs.
-
-## Guarantees and cases
-
-A guarantee is one of three kinds.
-
-| Kind | It states | Example |
-| --- | --- | --- |
-| Use case | What must work | `CACHE-G01`. Supported commands reply byte for byte as Valkey 8.1 does. |
-| Invariant | What must never happen, whatever the operations or faults | `SCHED-G01`. Admitted resources never exceed capacity. |
-| Liveness | What must eventually happen | `SCHED-G03`. An eligible request is granted within the allowed number of rounds. |
-
-Give each guarantee a failure model, which lists the faults and conditions under which the promise must hold. A simulator can check an invariant without a hand-written case for each bug. It generates seeded sequences of operations and faults and checks the invariant after each step.
-
-A case is one concrete scenario for a guarantee. It gives the setup, the actions or fault, and assertions an outside observer can check.
-
-```text
-docs/testing/
-  guarantees/<capability>.md          Stable guarantee IDs, promises, failure models, case IDs, required evidence
-  cases/<capability>/<case-id>.md     Setup, actions or fault, observable assertions, check IDs
-  checks/<check-id>.toml              Runnable command, covered IDs, evidence kind, tier, environment
-  evidence/records/                   Results tied to a revision and run
-  bugs/<date>-<slug>.toml             Reproducer, missing invariant, and resolution or owner
-  perf/                               Paired benchmark specs
-specs/<module>/                       TLA+ properties linked to guarantee IDs
-```
-
-Write a new case at the case path above. When a register or contract already specifies the scenario under a name, reuse that scenario there. A case may cover several guarantees, and a guarantee may need evidence from several cases.
-
-For example, `OLAP-G07` promises that the scheduler enforces its failure and recovery rules. Its case `R04` stops every worker and restarts against the same object store. The case passes when the old pending receipt reports abandonment and committed data survives. The check `olap-election-process` runs it with real processes.
-
-## Review loop
-
-### 1. Set the scope
-
-List the guarantees the change adds, changes or can break. For a diff, start with `scripts/testing/matrix.py select`, then follow the affected callers, shared formats and defaults.
-
-Before implementation, agree on the cases for each guarantee and on the observable result that counts as a pass. Cover the relevant happy paths, edges and faults.
-
-The scope then stays fixed. If evidence shows it is wrong, revise it and record the revision with that evidence.
-
-### 2. Verify behavior
-
-For each case, pick the smallest check that could fail for it.
-
-| Question | Evidence |
-| --- | --- |
-| Does the case work for a caller? | A public journey, a real integration or a differential check |
-| Does a complex invariant hold across inputs? | Generated inputs and an independent oracle at the affected boundary |
-| Does it hold across interleavings, and can a failure be replayed? | Seeded simulation |
-| Does it hold where the simulation has no model? | Real processes |
-| Does it work against an external API? | The provider's sandbox, or a scoped emulator with documented limits when there is no sandbox |
-
-### 3. Fix violations that have evidence
-
-A finding is a failing assertion, seed or trace. Keep it. Fix only what a finding shows, and record unrelated defects separately.
-
-- Show that the regression fails on the original revision or on a mutant, and passes with the fix.
-- Record why no check caught the bug, and add the missing assertion.
-- Allow three fix-and-verify attempts per finding. Count reruns of a flaky check separately.
-- After the third attempt, escalate the finding with its reproducer and the next decision to make.
-
-The [bug loop](../code-review/references/bug-loop.md) has the full procedure.
-
-### 4. Accept independently
-
-The author of a fix does not decide that it passes.
-
-- For code review, use an adversarial tester on a different model from the implementer, and a reviewer who is not the author.
-- A change to the acceptance criteria needs independent approval, so a fix cannot pass by weakening its own test.
-- A passing check counts for a guarantee only when it maps to that guarantee and exercises the agreed assertion.
-- Record the verdict for each case, the tested SHA, the run link and any skipped checks.
-
-Stop when the scoped checks pass. Otherwise report the gate that remains blocked.
-
-## Review modes
-
-The loop is the same in every mode. The modes differ in the evidence they require.
-
-### Design
-
-Use [design review](../design-review/SKILL.md) for a change to a topology or a protocol, or to an L2 or L3 module.
-
-- Map each guarantee to a TLA+ property and get an independent read of the cases.
-- State the faults, bounds and fairness assumptions.
-- Check reachability, safety and any applicable liveness property in TLC.
-- Show that mutants violate the properties meant to catch them.
-- Before implementation, require attested results on the plan SHA and the user's approval.
-- Carry the properties and trace checks into code review.
-
-### Code
-
-Use [code review](../code-review/SKILL.md).
-
-- Inspect each case's path through the implementation, and check compatibility at the affected boundary.
-- Run a focused local integration check or a replay.
-- For the registered checks that apply, use attested Actions results on the final SHA.
-
-### Performance
-
-Use [performance review](../performance-review/SKILL.md).
-
-- Before measuring, define the workload, client path, metric, threshold and resource budget.
-- Use `scripts/testing/ab.py` for paired base and head runs that do equivalent work under the same correctness guarantees.
-- Report goodput, tail latency, errors and uncertainty.
-- Use dedicated hardware for absolute claims and for comparisons with other systems.
-
-Run broader campaigns on merged `main`, or earlier when a claim needs them. Mark a claim open when its required evidence is skipped, stale or inconclusive.
+## DON'Ts
+- Never write a unit test. We have seen they are completely unnecessary.
+- Do not enter into an indefinite loop for a given fix. If you get stuck report back to the user after a maximum of 3 attempts (unless the user gives you budget for more attempts) and say what's still wrong, what you tried and why you couldn't succeed.
