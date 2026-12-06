@@ -86,11 +86,11 @@ When you get to fix an issue make sure that all pass criteria and what counts as
 
 ## Levels of testing
 There are three phases or levels of testing:
-1. Design review. Here you use TLA+ to model the behaviour of the system and find safety and liveness checks upfront, in the design itself, prior to doing code or performance review. This might help us not implement a method that is buggy or incorrectly designed in the first place.
-2. Code review. Here we make end-to-end tests of the implementation or fix made. The goal is to claim the guarantees specified in the rubrics, by making any change necessary to the code. 
-3. Performance review. We measure the speed and latency of the system to make sure it falls under the desired thresholds, usually X times faster than an alternative similar project or software on Y features.
+1. [Design review](references/design-review.md). Here you use TLA+ to model the behaviour of the system and find safety and liveness checks upfront, in the design itself, prior to doing code or performance review. This might help us not implement a method that is buggy or incorrectly designed in the first place.
+2. [Code review](references/code-review.md). Here we make end-to-end tests of the implementation or fix made. The goal is to claim the guarantees specified in the rubrics, by making any change necessary to the code. 
+3. [Performance review](references/performance-review.md). We measure the speed and latency of the system to make sure it falls under the desired thresholds, usually X times faster than an alternative similar project or software on Y features.
 
-It is important to have guarantees at each of these three levels of review.
+It is important to have guarantees at each of these three levels of review. Read the linked reference of a level before running it. Take a look at the references to know more details on how to do each review level/phase.
 
 ## DOs
 - Try to batch tests in manual CI (Github Actions) runs for parallelism and discharge load from the local laptop.
