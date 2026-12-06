@@ -1,6 +1,6 @@
 ---
 name: testing
-description: Use when deciding what to test or what evidence a change needs, when writing a guarantee or a case, and before a design, code or performance review. Explains how Nabedra states guarantees, picks the evidence for each, and bounds the fix loop.
+description: Use when finding or having to fix a bug, improve or benchmark performance, do a code review or testing or design review
 ---
 
 # Testing
