@@ -166,6 +166,13 @@ fn parse_int(text: &str) -> Option<i64> {
     trimmed(text).parse().ok()
 }
 
+/// Reads a float, `inf`, `infinity` and `nan` in any case. A sign goes only before `NaN`.
+fn parse_float(text: &str) -> Option<f64> {
+    let value: f64 = text.parse().ok()?;
+    let is_plain = !value.is_nan() || !text.starts_with(['+', '-']) || text.ends_with("NaN");
+    is_plain.then_some(value)
+}
+
 fn to_float(mut args: Args) -> Result<Bound> {
     args.count(1, 2)?;
     let or_empty = args.errors_option(1)?;
@@ -189,7 +196,7 @@ fn to_float(mut args: Args) -> Result<Bound> {
                 let array = array.as_string::<i32>();
                 convert_each(rows, nulls, or_empty, |row| {
                     let text = array.value(row);
-                    trimmed(text).parse().map_err(|_| invalid(text, "number"))
+                    parse_float(trimmed(text)).ok_or_else(|| invalid(text, "number"))
                 })?
             }
             _ => return converted(array, &DataType::Float64),

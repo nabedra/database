@@ -252,9 +252,9 @@ fn title_char(char: char, out: &mut Writer) {
         // Georgian has upper case, but not at the start of a word.
         'ა'..='ჿ' => char,
         'ᾀ'..='ᾯ' => char::from_u32(char as u32 | 8).unwrap_or(char),
-        'ᾳ' => 'ᾼ',
-        'ῃ' => 'ῌ',
-        'ῳ' => 'ῼ',
+        'ᾳ' | 'ᾼ' => 'ᾼ',
+        'ῃ' | 'ῌ' => 'ῌ',
+        'ῳ' | 'ῼ' => 'ῼ',
         _ => {
             let mut upper = char.to_uppercase();
             out.push_char(upper.next().unwrap_or(char));

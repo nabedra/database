@@ -117,11 +117,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     Function {
         name: "days_until",
         takes: "two dates or timestamps",
-        bind: |args| {
-            between(args, |from, to| {
-                to.div_euclid(MICROS_OF_DAY) - from.div_euclid(MICROS_OF_DAY)
-            })
-        },
+        bind: |args| between(args, |from, to| to.0 - from.0),
     },
     Function {
         name: "months_until",
@@ -135,9 +131,11 @@ pub(super) const FUNCTIONS: &[Function] = &[
             args.count(2, 2)?;
             args.check(0, is_timestamp)?;
             args.check(1, is_timestamp)?;
-            // The difference of two timestamps can need more than 64 bits, its seconds can't.
             between(args, |from, to| {
-                ((to as i128 - from as i128) / MICROS_OF_SECOND as i128) as i64
+                // The difference of two timestamps can need more than 64 bits, its seconds can't.
+                let days = (to.0 - from.0) as i128 * MICROS_OF_DAY as i128;
+                let micros = days + (to.1 - from.1) as i128;
+                (micros / MICROS_OF_SECOND as i128) as i64
             })
         },
     },
@@ -235,10 +233,9 @@ fn add_months(day: i64, count: i64) -> Option<i64> {
 }
 
 /// Whole months between two moments. Two last days of a month are whole months apart.
-fn months_until(from: i64, to: i64) -> i64 {
-    let split = |micros: i64| {
-        let day = micros.div_euclid(MICROS_OF_DAY);
-        let second = micros.rem_euclid(MICROS_OF_DAY) / MICROS_OF_SECOND;
+fn months_until(from: (i64, i64), to: (i64, i64)) -> i64 {
+    let split = |(day, micros): (i64, i64)| {
+        let second = micros / MICROS_OF_SECOND;
         let (year, month, date) = civil(day);
         (
             year * 12 + month,
@@ -283,6 +280,21 @@ impl<'a> Days<'a> {
         match self {
             Self::Dates(days) => days.at(row) as i64,
             Self::Moments(moments) => moments.at(row).div_euclid(MICROS_OF_DAY),
+        }
+    }
+
+    /// The day and the microseconds since its midnight.
+    #[inline(always)]
+    fn moment(&self, row: usize) -> (i64, i64) {
+        match self {
+            Self::Dates(days) => (days.at(row) as i64, 0),
+            Self::Moments(moments) => {
+                let micros = moments.at(row);
+                (
+                    micros.div_euclid(MICROS_OF_DAY),
+                    micros.rem_euclid(MICROS_OF_DAY),
+                )
+            }
         }
     }
 
@@ -389,27 +401,15 @@ fn move_day(mut args: Args, change: fn(i64, i64, i64) -> Option<i64>) -> Result<
     })
 }
 
-/// A count from one moment until another. A date is its midnight.
-fn between(args: Args, count: fn(i64, i64) -> i64) -> Result<Bound> {
+/// A count from one moment until another. A moment is a day and the microseconds since its
+/// midnight, because a date can be too far away for a timestamp.
+fn between(args: Args, count: fn((i64, i64), (i64, i64)) -> i64) -> Result<Bound> {
     args.count(2, 2)?;
     args.check(0, is_time)?;
     args.check(1, is_time)?;
     args.strict(DataType::Int64, false, move |values, rows, nulls| {
-        let moment = |value: &Value| -> Result<Vec<i64>> {
-            Ok(match value.array().data_type() {
-                DataType::Date32 => {
-                    // Midnight of a date outside the range of timestamps saturates.
-                    map(value.side::<Date32Type>(), rows, |day| {
-                        (day as i64).saturating_mul(MICROS_OF_DAY)
-                    })
-                }
-                _ => map(value.side::<TimestampMicrosecondType>(), rows, |micros| {
-                    micros
-                }),
-            })
-        };
-        let (from, to) = (moment(&values[0])?, moment(&values[1])?);
-        let out = from.iter().zip(&to).map(|(from, to)| count(*from, *to));
+        let (from, to) = (Days::of(&values[0]), Days::of(&values[1]));
+        let out = (0..rows).map(|row| count(from.moment(row), to.moment(row)));
         Ok(primitive::<Int64Type>(
             out.collect(),
             nulls,

@@ -51,7 +51,7 @@ def rows() -> pa.Table:
 def projection(node: dict) -> float:
     """The seconds of the projection that multiplies, inside a profile."""
     own = node["timing"] if node["type"] == "PROJECTION" else 0
-    return own + sum(projection(child) for child in node["children"])
+    return own + sum(projection(child) for child in node.get("children", []))
 
 
 def main() -> int:
