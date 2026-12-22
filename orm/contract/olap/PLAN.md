@@ -93,7 +93,7 @@ ones that can be left out go last, together in one object, which is only there w
 | Functions | Object |
 | --- | --- |
 | `round` | `{"digits": 1}`. Without it, 0 |
-| `extract` | `{"group": 2}`. Without it, the whole match |
+| `extract` | `{"group": 2}`, and 0 is the whole match. Without it, the first group, or the whole match when the pattern has none |
 | `count_distinct`, `percentile` | `{"error": 0.01}` |
 | `previous`, `next` | `{"offset": 2, "default": expression}`. Without them, 1 and empty |
 | `to_date`, `to_timestamp` | `{"pattern": "dd/MM/yyyy", "errors": "null"}` |
@@ -146,7 +146,8 @@ bits.
 | Other totals | Also when the `select` has no group, because there can be no rows |
 
 After a join, the columns of the side that can be missing can be empty: the right ones for `left`, the left ones
-for `right` and all for `full`.
+for `right` and all for `full`. The column that a full join on a name keeps, `["fill_null", left, right]` of the two
+keys, can be empty only when one of them could be before the join.
 
 ## Tables and rows
 

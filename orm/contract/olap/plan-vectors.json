@@ -1111,6 +1111,7 @@
     },
     {
       "name": "two columns with one name",
+      "only": "python",
       "python": "db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id).select(Order.id, Customer.id)",
       "message": "select() has two columns called \"id\". Give one another name: {0}.",
       "names": [["select(other_id=...)", "select({ other_id: ... })"]]

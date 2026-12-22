@@ -165,8 +165,3 @@ export const mistakes: Record<string, (db: Database) => unknown> = {
   "oltp text function": db => db.table(Customer).where(Customer.name.contains("a")),
   "oltp limit per": db => db.table(Customer).limit(3, { per: Customer.country }),
 }
-
-/** Cases of the vectors that can't be written in TypeScript, and why. */
-export const cannotHappen: Record<string, string> = {
-  "two columns with one name": "an object has each name once",
-}

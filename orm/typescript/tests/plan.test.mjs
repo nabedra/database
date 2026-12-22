@@ -7,7 +7,7 @@ import { test } from "node:test"
 import { functionNames } from "../dist/expression.js"
 import { QueryError } from "../dist/index.js"
 import { Refuse, localServer, result, samples } from "./localServer.mjs"
-import { cannotHappen, mistakes } from "../build/planMistakes.js"
+import { mistakes } from "../build/planMistakes.js"
 import { queries } from "../build/planQueries.js"
 import { tpch } from "../build/planTpch.js"
 
@@ -86,7 +86,6 @@ test("each mistake is found before anything is sent, on the line that has it", a
       assert.ok(line >= starts.get(name) && line < next, `${name}: ${first}`)
     })
   }
-  for (const name of Object.keys(cannotHappen)) assert.ok(left.delete(name), `${name} is not in the vectors`)
   assert.deepEqual([...left], [])
   assert.deepEqual(seen, [])
 })

@@ -63,7 +63,7 @@ def a_name_that_two_tables_have(db):
 
 
 @wrong('select() has two columns called "id". Give one another name: {0}.',
-       ("select(other_id=...)", "select({ other_id: ... })"))
+       ("select(other_id=...)", "select({ other_id: ... })"), only=True)
 def two_columns_with_one_name(db):
     db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id).select(Order.id, Customer.id)
 

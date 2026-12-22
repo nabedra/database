@@ -633,9 +633,9 @@ const methods: Record<string, (this: Expression, ...args: never[]) => unknown> =
     return make("round", [this], [], places === 0 ? null : { digits: places })
   },
   matches(pattern: unknown) { return make("matches", [this], [patternText(pattern, "matches")]) },
-  extract(pattern: unknown, group: unknown = 0) {
-    const number = wholeOption(group, "extract", 0)
-    return make("extract", [this], [patternText(pattern, "extract")], number === 0 ? null : { group: number })
+  extract(pattern: unknown, group?: unknown) {
+    const options = group === undefined ? null : { group: wholeOption(group, "extract", 0) }
+    return make("extract", [this], [patternText(pattern, "extract")], options)
   },
   replace_matches(pattern: unknown, by: unknown) {
     return make("replace_matches", [this], [patternText(pattern, "replaceMatches"), textOption(by, "replaceMatches")])

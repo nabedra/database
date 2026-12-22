@@ -776,10 +776,14 @@ class Column(Expression[T], Generic[T]):
         """Does a regular expression match some part of it?"""
         return _make("matches", (self,), (_text("matches", pattern),))
 
-    def extract(self: Expression[str | None], pattern: str, group: int = 0) -> Column[str | None]:
-        """The first match of a regular expression, or one group of it. Empty when nothing matches."""
-        _whole("extract", group, 0)
-        return _make("extract", (self,), (_text("extract", pattern),), {"group": group} if group else None)
+    def extract(self: Expression[str | None], pattern: str, group: int | None = None) -> Column[str | None]:
+        """What a regular expression finds first: its first group, or all of it when it has none.
+
+        group=2 gives the second group, and group=0 always all of it. Empty when nothing matches.
+        """
+        if group is not None:
+            _whole("extract", group, 0)
+        return _make("extract", (self,), (_text("extract", pattern),), None if group is None else {"group": group})
 
     # Dates and timestamps
     @overload

@@ -59,7 +59,7 @@ def _several(names: str, *args: object, **options: object) -> dict[str, Function
 
 FUNCTIONS: dict[str, Function] = {
     **_several("add sub mul div mod", "mix mix", "arithmetic"),
-    "floordiv": Function("int int", "same"),
+    "floordiv": Function("int int", lambda types: arithmetic("floordiv", types[0], types[1])),
     **_several("neg abs round", "number"),
     **_several("floor ceil sign", "number", INT),
     **_several("sqrt exp ln log10 log2 sin cos tan", "number", FLOAT),

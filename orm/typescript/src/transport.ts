@@ -771,34 +771,6 @@ export class Transport {
     validateServerError(value, requestId, status, failure, true)
   }
 
-  async join<T>(payload: JsonObject, decode: (data: unknown) => T): Promise<T> {
-    const requestId = randomUUID()
-    let body: Buffer
-    try {
-      body = encodeJson({ ...payload, version: 1, request_id: requestId })
-    } catch {
-      throw new ValidationError("Join request must encode as finite UTF-8 JSON")
-    }
-    if (body.byteLength > 32 * 1024) throw new LimitExceededError("Encoded join request exceeds 32 KiB")
-    const { status, value } = await this.#envelope("POST", "/v1/joins", {
-      body, requestId, mutation: false, integers: "bigint",
-    })
-    const diagnostics = { requestId, statusCode: status }
-    const failure = (message: string): ProtocolError => new ProtocolError(message, diagnostics)
-    if (status !== 200) validateServerError(value, requestId, status, failure, true)
-    if (!hasFields(value, "request_id", "data") || value.request_id !== requestId) {
-      throw failure("Invalid join success envelope")
-    }
-    try {
-      return decode(value.data)
-    } catch (error) {
-      if (error instanceof ValidationError || error instanceof LimitExceededError || error instanceof ProtocolError) {
-        throw failure("Invalid join result")
-      }
-      throw error
-    }
-  }
-
   async submit(operation: string, payload: JsonObject, requestId?: string | null): Promise<ReceiptData> {
     const mutation = mutations.has(operation)
     if (!mutation && !reads.has(operation)) throw new ValidationError("Unsupported operation")
