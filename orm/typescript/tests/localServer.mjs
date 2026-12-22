@@ -55,7 +55,7 @@ export const table = (name, columns, key = "id", id = TABLE) => ({ id, name, col
 export const result = (columns, values, next = null) => ({ columns, values, next })
 
 const some = {
-  text: ["ES", "Añó\n\"\\"], int: [9007199254740993n, -1n], float: [1.5, "NaN"], bool: [true, false], decimal: ["10.00", "-0.05"],
+  text: ["ES", "Añó\n\"\\"], int: [9007199254740993n, -1n], small: [100, -1], float: [1.5, "NaN"], bool: [true, false], decimal: ["10.00", "-0.05"],
   date: ["2026-12-22", "0001-01-01"], bytes: ["AP8=", ""], timestamp: ["2026-12-22T10:00:00.000001Z", "1969-12-31T23:59:59.000000Z"],
 }
 /** Two values of a type as the server writes it. The second one is empty when the type can be. */
@@ -74,6 +74,6 @@ export function samples(kind) {
     }
     const parts = fields.map(([name, each]) => [name, samples(each)])
     found = [0, 1].map(at => Object.fromEntries(parts.map(([name, values]) => [name, values[at]])))
-  } else found = some[type.replace(/\(.*/, "").replace(/\d+$/, "")]
+  } else found = some[/^int\d+$/.test(type) ? "small" : type.replace(/\(.*/, "").replace(/\d+$/, "")]
   return empty ? [found[0], null] : [...found]
 }

@@ -1,7 +1,7 @@
 /** Columns and calculations while the program runs. Each is immutable, knows its type, and refuses a mistake at once. */
-import type { Column, Extreme, KindOfValue, Order, Ordered, Total, Typed, WhenFunction } from "./column.js"
+import type { Column, Extreme, KindOfValue, OrderOptions, Ordered, Ordering, Total, Typed, WhenFunction } from "./column.js"
 import {
-  arithmetic, averageType, decimalType, familyOf, inWords, isNumeric, literal, scalar, shown, sumType, widest, withEmpty,
+  arithmetic, averageType, decimalType, familyOf, inWords, isInteger, isNumeric, literal, scalar, shown, sumType, widest, withEmpty,
   type Family, type Kind, type Type, type ValueLiteral,
 } from "./kinds.js"
 import { closest, explainMissing, quoted, refuse, suggest } from "./mistakes.js"
@@ -50,8 +50,8 @@ export class Expression {
   get isTotal(): boolean { return (this.parts & hasTotal) !== 0 }
   get isWindow(): boolean { return (this.parts & hasWindow) !== 0 }
 
-  asc(options?: { nulls?: "first" | "last" }): SortKey { return new SortKey("asc", this, options) }
-  desc(options?: { nulls?: "first" | "last" }): SortKey { return new SortKey("desc", this, options) }
+  asc(options?: OrderOptions): SortKey { return new SortKey("asc", this, options) }
+  desc(options?: OrderOptions): SortKey { return new SortKey("desc", this, options) }
 
   optional(): Expression {
     return new Expression({ is: "optional", of: this }, withEmpty(this.type, true), this.parts)
@@ -83,14 +83,15 @@ export class Expression {
 }
 
 /** `column.desc()`, for orderBy() and over(). */
-export class SortKey implements Order {
+export class SortKey implements Ordering {
   readonly nullsFirst: boolean
 
-  constructor(readonly order: "asc" | "desc", readonly by: Expression, options: { nulls?: "first" | "last" } = {}) {
-    if (options.nulls !== undefined && options.nulls !== "first" && options.nulls !== "last") {
-      refuse(`${order}() puts empty values "first" or "last", not ${shown(options.nulls)}. Write ${order}({ nulls: "first" }).`)
+  constructor(readonly order: "asc" | "desc", readonly by: Expression, options: OrderOptions = {}) {
+    const { nullsFirst = false, ...others } = options
+    if (typeof nullsFirst !== "boolean" || Object.keys(others).length > 0) {
+      refuse(`${order}() takes { nullsFirst: true }, and nothing else. Write ${order}({ nullsFirst: true }).`)
     }
-    this.nullsFirst = options.nulls === "first"
+    this.nullsFirst = nullsFirst
   }
 }
 
@@ -309,8 +310,9 @@ function needed(fn: string, spec: Spec, given: readonly unknown[]): Expression[]
     if (need === "item") return itemOf(given[0] as Expression, value)
     if (isColumn(value)) return accepts[need].families.includes(familyOf(value.type)) ? value : wrongKind(fn, need, value)
     if (value === null) refuse(`${called(fn)} needs ${accepts[need].words}, not null. Leave it out, or use isNull() to look for empty values.`)
-    const found = need === "date" ? asDay(value) : asValue(value, need === "int" || need === "number" ? null : wantedBy[need] ?? null)
-    if (found !== null && accepts[need].families.includes(familyOf(found.type))) return found
+    const near = fn === "floordiv" ? given.find((each): each is Expression => isColumn(each) && isInteger(each.type))?.type ?? null : wantedBy[need] ?? null
+    const found = need === "date" ? asDay(value) : asValue(value, near)
+    if (found !== null && accepts[need].families.includes(familyOf(found.type))) return fitting(fn, found, near)
     return refuse(`${called(fn)} needs ${accepts[need].words}, not ${label(value)}. Write ${accepts[need].example}.`)
   })
 }
@@ -322,6 +324,16 @@ function itemOf(list: Expression, value: unknown): Expression {
   const item = list.type.item!, name = `An item of ${label(list)}`
   if (isColumn(value)) return widest(item, value.type) === null ? apart("list_contains", name, item, value) : value
   return asValue(value, item) ?? refuse(`${name} is ${inWords(item)}, so it can't be compared with ${label(value)}. ${instead(value, item)}`)
+}
+
+// Where a value becomes part of the answer. Elsewhere it is only compared, and a large one does no harm.
+const keeps = new Set(["add", "sub", "mul", "mod", "floordiv", "greatest", "least", "when", "fill_null"])
+/** The answer has the type of the column, so a value must fit in it. */
+function fitting(fn: string, value: Expression, near: Type | null): Expression {
+  if (near !== null && isInteger(near) && near.name !== "int" && value.type.name === "int" && keeps.has(fn)) {
+    refuse(`${label(value)} doesn't fit in an int of ${near.name.slice(3)} bits. Convert the column with .toInt().`)
+  }
+  return value
 }
 
 /** Arguments that go together. A value takes the type of the columns it meets, and alone the values decide together. */
@@ -352,7 +364,7 @@ function alike(fn: string, given: readonly unknown[]): Expression[] {
   const args = given.map((value, index) => {
     if (isColumn(value)) return value
     if (value === null) refuse("Nothing equals an empty value. Write column.isNull().")
-    return asValue(value, near) ?? oddValue(fn, first ?? given[0], near!, value)
+    return fitting(fn, asValue(value, near) ?? oddValue(fn, first ?? given[0], near!, value), near)
   })
   if (functions[fn].result === "arithmetic") for (const arg of args) if (!isNumeric(arg.type)) wrongKind(fn, "number", arg)
   return args
@@ -732,8 +744,8 @@ const foreign: Record<string, string> = {
   date_add: ".addDays(1)", date_sub: ".addDays(-1)", datediff: "start.daysUntil(end)", date_format: '.format("yyyy-MM-dd")',
   strftime: '.format("yyyy-MM-dd")', date_trunc: '.trunc("month")', dayofweek: ".weekday()", weekofyear: ".week()", dayofyear: ".dayOfYear()",
   signum: ".sign()", negative: ".neg()", log: ".ln()", plus: ".add(other)", minus: ".sub(other)", multiply: ".mul(other)", divide: ".div(other)",
-  equals: ".eq(other)", neq: ".ne(other)", gte: ".ge(other)", lte: ".le(other)", asc_nulls_first: '.asc({ nulls: "first" })',
-  desc_nulls_first: '.desc({ nulls: "first" })', asc_nulls_last: ".asc()", desc_nulls_last: ".desc()",
+  equals: ".eq(other)", neq: ".ne(other)", gte: ".ge(other)", lte: ".le(other)", asc_nulls_first: '.asc({ nullsFirst: true })',
+  desc_nulls_first: '.desc({ nullsFirst: true })', asc_nulls_last: ".asc()", desc_nulls_last: ".desc()",
 }
 Object.setPrototypeOf(Expression.prototype, explainMissing(Object.prototype, (_, name) => {
   if (Object.hasOwn(foreign, name)) refuse(`${name}() is ${foreign[name]} here.`)

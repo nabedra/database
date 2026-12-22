@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from decimal import Decimal
 import sys
-from typing import TYPE_CHECKING, ClassVar, Self, TypeVar, cast, dataclass_transform, overload
+from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypeVar, cast, dataclass_transform, overload
 
 from ._functions import suggest
-from ._types import Type, decimal_type, from_python
+from ._types import PHRASES, Type, decimal_type, from_python, shown
 from ._where import on_user_line, unknown_name
 from .columns import Column, Expression, Value, _digits, reference
 from .errors import QueryError, ValidationError
@@ -18,33 +18,39 @@ __all__ = ["Model", "Row", "column"]
 
 T = TypeVar("T")
 _D = TypeVar("_D", Decimal, Decimal | None)
+_N = TypeVar("_N", int, float, int | None, float | None)
 _MISSING = object()
 
 
 class _Options(Column[object]):
     """What column() was told, until its model takes it over."""
 
-    __slots__ = ("default", "digits", "scale")
+    __slots__ = ("bits", "default", "digits", "scale")
 
+    bits: int | None
     default: object
     digits: int | None
     scale: int | None
 
 
 @overload
-def column(*, default: T, digits: int = ..., scale: int = ...) -> Column[T]: ...  # pyright: ignore[reportInvalidTypeVarUse]
+def column(*, default: T, digits: int = ..., scale: int = ..., bits: int = ...) -> Column[T]: ...  # pyright: ignore[reportInvalidTypeVarUse]
 @overload
 def column(*, digits: int, scale: int) -> Column[_D]: ...
-def column(*, default: object = _MISSING, digits: int | None = None, scale: int | None = None) -> object:
-    """Options of a model's column: a default for new rows, and the digits of a decimal.
+@overload
+def column(*, bits: Literal[8, 16, 32, 64]) -> Column[_N]: ...
+def column(*, default: object = _MISSING, digits: int | None = None, scale: int | None = None,
+           bits: int | None = None) -> object:
+    """Options of a model's column: a default for new rows, the digits of a decimal and the size of a number.
 
     price: Column[Decimal] = column(digits=12, scale=2) has 12 digits, 2 of them after the point.
+    year: Column[int] = column(bits=16) takes less room. An int has 64, 32, 16 or 8 bits, and a float 64 or 32.
     """
     made = _Options.__new__(_Options)
     made._fn, made._args, made._type, made._name, made._owner = "ref", (), None, None, None
     if digits is not None or scale is not None:
         _digits(digits, scale, "column")
-    made.default, made.digits, made.scale = default, digits, scale
+    made.default, made.digits, made.scale, made.bits = default, digits, scale, bits
     return made
 
 
@@ -100,6 +106,14 @@ class Model(metaclass=_ModelType):
                         raise QueryError(f'digits= and scale= are for decimals, and "{name}" is {kind[0].wire}. '
                                          f"Write {name}: Column[Decimal].")
                     kind = decimal_type(value.digits, value.scale), kind[1]
+                if value.bits is not None:
+                    sized = kind[0].sized(value.bits)
+                    if sized is None:
+                        sizes = {"int": "64, 32, 16 or 8", "float": "64 or 32"}.get(kind[0].kind)
+                        raise QueryError(f'"{name}" can have {sizes} bits, not {shown(value.bits)}. '
+                                         f"Write {name}: Column[{kind[0].kind}] = column(bits=32)." if sizes else
+                                         f'bits= is for int and float, and "{name}" is {PHRASES[kind[0].kind]}. Leave it out.')
+                    kind = sized, kind[1]
                 if value.default is not _MISSING:
                     defaults[name] = value.default
             elif value is not _MISSING and not isinstance(value, Expression):

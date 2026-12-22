@@ -45,6 +45,13 @@ class Visit(Model, table="visits", key="id"):
     body: Column[bytes]
 
 
+class Reading(Model, table="readings", key="id"):
+    id: Column[int]
+    place: Column[int] = column(bits=16)
+    level: Column[int] = column(bits=32)
+    heat: Column[float] = column(bits=32)
+
+
 class Sales(Model):
     country = Order.country
     month = Order.at.trunc("month")
@@ -283,6 +290,15 @@ def math_on_decimals_and_ints(db: Database) -> Query[Row]:
         negative=-Order.price, size=abs(Order.price), whole=Order.price.round(), tenths=Order.price.round(1),
         floor=Order.price.floor(), ceil=Order.price.ceil(), sign=Order.price.sign(),
     )
+
+
+def math_on_small_numbers(db: Database) -> Query[Row]:
+    place, heat = Reading.place, Reading.heat
+    return db.table(Reading).select(
+        half=place // 2, more=place + 1, less=1000 - place, times=place * 3, rest=place % 10, ratio=place / 2,
+        both=Reading.level // place, part=place * 0.5, exact=place * Decimal("0.05"), total=place.sum().over(),
+        most=greatest(place, 5), filled=place.null_if(100000).fill_null(0), kind=when(place > 100000, 1).otherwise(place),
+        warm=heat * 0.5, warmer=heat + 1, cold=heat / 2)
 
 
 def math_on_floats(db: Database) -> Query[Row]:

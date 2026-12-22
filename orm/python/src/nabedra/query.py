@@ -20,13 +20,14 @@ if TYPE_CHECKING:
     from .client import Database
     from .stream import BatchStream, StreamSnapshot
 
-__all__ = ["Query"]
+__all__ = ["JoinKind", "Query", "SaveMode"]
 
 R = TypeVar("R", covariant=True)
 S = TypeVar("S")
 O_ = TypeVar("O_")
 Many: TypeAlias = Literal["inner", "left", "right", "full"]
 Few: TypeAlias = Literal["semi", "anti"]
+JoinKind: TypeAlias = Literal["inner", "left", "right", "full", "semi", "anti"]
 SaveMode: TypeAlias = Literal["create", "append", "replace", "merge"]
 
 _JOINS = ("inner", "left", "right", "full", "semi", "anti")

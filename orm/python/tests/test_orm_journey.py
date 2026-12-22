@@ -128,7 +128,8 @@ class Journey(unittest.TestCase):
     def test_tables_and_files_without_a_model(self):
         self.answers["query.collect"] = result(COLUMNS[:3], ["a"], ["ES"], ["10.50"])
         orders = self.db.table("orders")
-        self.assertEqual((orders.id, orders.key, orders.types["price"]), (TABLE, "id", "decimal(12,2)"))
+        found = orders.describe()
+        self.assertEqual((found.id, found.key, found.columns["price"]), (TABLE, "id", "decimal(12,2)"))
         row = orders.select(col.id, col.country, col.price).collect()[0]
         self.assertIsInstance(row, Row)
         self.assertEqual((row.price, row["country"]), (Decimal("10.50"), "ES"))

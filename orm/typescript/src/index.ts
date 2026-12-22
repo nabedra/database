@@ -1,9 +1,10 @@
 export { Database, DB, RequestReceipt, TableMembership, type AnyColumn, type AnyShape, type DatabaseOptions, type ReadOptions, type WithBadRows } from "./client.js"
 export { alias, bool, bytes, date, decimal, float, int, list, model, record, shape, text, timestamp, type Key } from "./model.js"
 export { buckets, concat, count, denseRank, greatest, least, rank, rowNumber, value, when } from "./expression.js"
-export type { Column, Condition, NewRow, Order, Ordered, OverOptions, RowOf, Shape, Total, When } from "./column.js"
+export type { Column, Condition, NewRow, Ordered, Ordering, OverOptions, RowOf, Shape, Total, When } from "./column.js"
 export { Query, type JoinKind, type LimitOptions, type SaveMode, type SaveOptions } from "./query.js"
-export { Table, type BadRows, type Changes, type FileFormat, type LoadOptions, type Loaded } from "./table.js"
+export { Table, type BadRows, type Changes, type FileFormat, type LoadOptions, type Loaded, type TableInfo } from "./table.js"
+export type { Value } from "./kinds.js"
 export { BatchStream, StreamSnapshot, type StreamOptions } from "./stream.js"
 export { Cache, type CacheOptions, type CacheSetCondition, type CacheSetOptions } from "./cache.js"
 export { Cluster, type ClusterOptions, type ClusterPolicy, type ClusterStatus, type ClusterNode,

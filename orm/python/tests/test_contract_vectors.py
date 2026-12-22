@@ -67,13 +67,13 @@ def run_olap(url, action, inputs):
             return [{"name": entry.name, "table_id": entry.table_id} for entry in db.table_memberships()]
         if action == "describe_id":
             table = db.table_by_id(inputs["table_id"])
-            return {"name": table.name, "table_id": table.id}
+            return {"name": table.name, "table_id": table.describe().id}
         if action == "list":
-            return [{"name": table.name, "table_id": table.id} for table in db.tables()]
+            return [{"name": table.name, "table_id": table.describe().id} for table in db.tables()]
         if action in ("create", "insert_many", "drop"):
             table = db.create_table(Monitor)
             if action == "create":
-                return {"name": table.name, "table_id": table.id}
+                return {"name": table.name, "table_id": table.describe().id}
             if action == "insert_many":
                 return table.insert_many([Monitor(active=True, age=int(inputs["insert_age"]), id=inputs["insert_id"]),
                                           Monitor(active=False, age=least, id="second")])

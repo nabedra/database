@@ -258,18 +258,18 @@ test('ST02 gives the bytes of Arrow batches and rejects malformed ones', async t
   const good = Buffer.from(first, 'base64')
   const query = table.select({ n: samples.id })
   batches.push(response(200, good, arrowType))
-  const [batch] = await collect(query.stream({ format: 'arrow', batchRows: 2 }))
+  const [batch] = await collect(query.streamArrow({ batchRows: 2 }))
   assert.ok(batch instanceof Uint8Array)
   assert.deepEqual(Buffer.from(batch), good)
 
   for (const malformed of [good.subarray(0, -8), Buffer.concat([good, good]), good.subarray(8), Buffer.from('arrow')]) {
     const before = streamCalls().length
     batches.push(response(200, malformed, arrowType))
-    await assert.rejects(collect(query.stream({ format: 'arrow', batchRows: 2 })), ProtocolError)
+    await assert.rejects(collect(query.streamArrow({ batchRows: 2 })), ProtocolError)
     const calls = streamCalls().slice(before)
     assert.equal(calls.filter(call => call.path.includes('/batches/')).length, 1)
     assert.equal(calls.at(-1).method, 'DELETE')
   }
   batches.push(response(200, good, arrowType))
-  await assert.rejects(collect(query.stream({ format: 'arrow', batchRows: 1 })), ProtocolError)
+  await assert.rejects(collect(query.streamArrow({ batchRows: 1 })), ProtocolError)
 })

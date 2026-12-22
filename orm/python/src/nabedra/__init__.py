@@ -17,13 +17,13 @@ from .errors import (
     ValidationError,
 )
 from .columns import (
-    Column, Expression, Ordering, Untyped, Value, When, buckets, col, concat, count, dense_rank, greatest, least, rank,
-    row_number, when,
+    Column, Condition, Expression, Ordering, Untyped, Value, When, buckets, col, concat, count, dense_rank, greatest,
+    least, rank, row_number, when,
 )
 from .models import Model, Row, column
-from .query import Query
+from .query import JoinKind, Query, SaveMode
 from .stream import BatchStream, StreamSnapshot
-from .table import Loaded, Table
+from .table import BadRows, FileFormat, Loaded, Table, TableInfo
 from .client import Database, DB, RequestReceipt, TableMembership
 from .cache import Cache
 from .cluster import Cluster
@@ -31,7 +31,8 @@ from .cluster import Cluster
 __all__ = [
     "Model", "Column", "column", "col", "Database", "Table", "Query", "Row", "Value",
     "count", "when", "rank", "dense_rank", "row_number", "buckets", "concat", "greatest", "least",
-    "Expression", "Ordering", "Untyped", "When", "Loaded", "QueryError",
+    "Condition", "Expression", "Ordering", "Untyped", "When", "Loaded", "TableInfo", "QueryError",
+    "BadRows", "FileFormat", "JoinKind", "SaveMode",
     "Cache", "DB", "RequestReceipt", "Cluster", "TableMembership",
     "NabedraError", "ValidationError", "AuthenticationError", "NotFoundError",
     "ConflictError", "LimitExceededError", "OverloadedError", "StorageError",

@@ -69,7 +69,7 @@ test("ST03/ST05 live OLAP row and Arrow streams over a shared sharded snapshot",
     const Item = model("typescript_stream", { id: int(), text: text() }, { key: "id" })
     const table = await db.createTable(Item)
     const expected = Array.from({ length: 23 }, (_, index) => ({ id: BigInt(index), text: `value-${index}-é` }))
-    await table.insert(...expected)
+    await table.insertMany(expected)
     const query = table.select({ id: Item.id, text: Item.text })
     const snapshot = await query.streamSnapshot({ shards: 2 }).open()
     try {
@@ -92,7 +92,7 @@ test("ST03/ST05 live OLAP row and Arrow streams over a shared sharded snapshot",
     } finally {
       await snapshot[Symbol.asyncDispose]()
     }
-    const arrow = query.orderBy(Item.id).stream({ batchRows: 6, format: "arrow", dropLast: true })
+    const arrow = query.orderBy(Item.id).streamArrow({ batchRows: 6, dropLast: true })
     try {
       let batches = 0
       for await (const batch of arrow) {

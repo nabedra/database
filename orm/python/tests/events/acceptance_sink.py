@@ -359,7 +359,7 @@ def start_sink(stack, directory, *, events_url, db_url, db_token, sub=SUBSCRIPTI
         },
         "olap": {
             "url": db_url, "token_env": "SINK_DESTINATION",
-            "table": table.name, "table_id": table.id, "allow_insecure": True, "timeout": 22,
+            "table": table.name, "table_id": table.describe().id, "allow_insecure": True, "timeout": 22,
         },
         "partitions": {"start": start, "stop": stop},
         "workers": stop - start, "max_in_flight": in_flight, "batch_size": 8,
@@ -578,7 +578,7 @@ def run(olap, events, directory, record):
         })
         table.drop()
         replaced = database.create_table(OrderEvent)
-        assert replaced.id != table.id
+        assert replaced.describe().id != table.describe().id
         publish_expected(producer, 1, {"after": "replacement"}, expected)
         stale_sink, log = sink(sub="stale", grant=stale_grant, events_url=broker.url, start=1, stop=2, in_flight=1)
         assert stale_sink.wait(20) == 1 and "Destination table UUID changed" in log.read_text()

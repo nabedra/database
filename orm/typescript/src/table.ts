@@ -26,6 +26,14 @@ export interface LoadOptions {
 }
 /** What load() did: the new files, the rows they had and the bad rows it left out. */
 export interface Loaded { files: bigint; rows: bigint; badRows: bigint }
+/** What the server says about a table. A table made again with the same name has another ID. */
+export interface TableInfo {
+  id: string
+  name: string
+  key: string | null
+  /** Each column with its type as the server writes it, such as { price: "decimal(12,2)" }. */
+  columns: Record<string, string>
+}
 export type FileFormat = "parquet" | "csv" | "json"
 export type BadRows = "stop" | "skip" | "keep"
 
@@ -95,16 +103,31 @@ export class Table<S extends Shape> extends Query<S> {
   get name(): string { return this.#owner.table! }
 
   /** What the server says about the table: its ID, its key and the type of each column. A Database asks once and remembers it. */
-  async describe(): Promise<{ id: string; name: string; key: string | null; columns: Record<string, string> }> {
+  async describe(): Promise<TableInfo> {
     const { id, name, key, columns } = await this.#connection.describe(this.#owner)
     return { id, name, key, columns: Object.fromEntries(columns.map(({ name, type }) => [name, typeText(type)])) }
   }
 
-  /** Add rows. All of them are there afterwards, or none. */
+  /** Add these rows. All of them are saved, or none. */
   async insert(...rows: Flat<NewRow<S>>[]): Promise<void> {
-    if (rows.length === 0) return
-    if (rows.length > maxRows) throw new LimitExceededError(`insert() takes up to 10,000 rows, not ${rows.length}, and each call is saved by itself. Divide them into several calls.`)
-    if (rows.length === 1 && Array.isArray(rows[0])) refuse("insert() takes rows, not a list. Write insert(...rows).")
+    if (rows.length === 0) refuse("insert() needs a row. Write insert({ ... }).")
+    if (rows.length === 1 && Array.isArray(rows[0])) refuse("insert() takes rows, not a list. Write insertMany(rows).")
+    await this.insertMany(rows)
+  }
+
+  /** Add up to 10,000 rows in one step, and return how many. All of them are saved, or none. */
+  async insertMany(given: Iterable<Flat<NewRow<S>>>): Promise<number> {
+    if (typeof (given as Iterable<unknown> | null | undefined)?.[Symbol.iterator] !== "function" || typeof given === "string") {
+      refuse("insertMany() takes a list of rows. Write insert(row) for one.")
+    }
+    const rows: Flat<NewRow<S>>[] = []
+    for (const row of given) {
+      if (rows.length === maxRows) {
+        throw new LimitExceededError("insertMany() takes up to 10,000 rows, and each call is saved by itself. Divide them into several calls.")
+      }
+      rows.push(row)
+    }
+    if (rows.length === 0) return 0
     const { columns } = this.#owner
     rows.forEach((row, index) => this.#checkNames(row, index))
     const values = columns.map(([name, type]) =>
@@ -112,6 +135,7 @@ export class Table<S extends Shape> extends Query<S> {
     await this.#send("table.insert_many", { columns: columns.map(([name]) => name), values }, data => {
       if (data !== BigInt(rows.length)) throw new ProtocolError("Inserted count must match the rows")
     })
+    return rows.length
   }
 
   /** The row with this key, or null. */

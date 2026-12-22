@@ -32,6 +32,8 @@ export const Visit = model("visits", {
   body: bytes(),
 }, { key: "id" })
 
+export const Reading = model("readings", { id: int(), place: int(16), level: int(32), heat: float(32) }, { key: "id" })
+
 const Sales = shape({
   country: Order.country,
   month: Order.at.trunc("month"),
@@ -100,7 +102,7 @@ export const queries = {
       .select({ id: Order.id, dearer: Other.id })
   },
   "order by several": (db: Database) => db.table(Order).orderBy(
-    Order.country, Order.price.desc(), Order.coupon.asc({ nulls: "first" }), Order.at.desc({ nulls: "first" })),
+    Order.country, Order.price.desc(), Order.coupon.asc({ nullsFirst: true }), Order.at.desc({ nullsFirst: true })),
   "limit and skip": (db: Database) => db.table(Order).orderBy(Order.id).limit(20, { skip: 40 }),
   "limit per several": (db: Database) =>
     db.table(Order).orderBy(Order.price.desc()).limit(3, { per: [Order.country, Order.at.year()] }),
@@ -173,6 +175,15 @@ export const queries = {
     negative: Order.price.neg(), size: Order.price.abs(), whole: Order.price.round(), tenths: Order.price.round(1),
     floor: Order.price.floor(), ceil: Order.price.ceil(), sign: Order.price.sign(),
   }),
+  "math on small numbers": (db: Database) => {
+    const { place, level, heat } = Reading
+    return db.table(Reading).select({
+      half: place.floordiv(2), more: place.add(1), less: value(1000).sub(place), times: place.mul(3), rest: place.mod(10), ratio: place.div(2),
+      both: level.floordiv(place), part: place.mul(0.5), exact: place.mul("0.05"), total: place.sum().over(),
+      most: greatest(place, 5), filled: place.nullIf(100000).fillNull(0), kind: when(place.gt(100000), 1).otherwise(place),
+      warm: heat.mul(0.5), warmer: heat.add(1), cold: heat.div(2),
+    })
+  },
   "math on floats": (db: Database) => {
     const x = Visit.seconds
     return db.table(Visit).select({

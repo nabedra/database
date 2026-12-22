@@ -4,7 +4,7 @@
  * @ts-expect-error says so, and tsc fails if they stop doing it.
  */
 import { bool, concat, count, greatest, rank, shape, when, type Database } from "../dist/index.js"
-import { Customer, Order, Visit } from "./planQueries.js"
+import { Customer, Order, Reading, Visit } from "./planQueries.js"
 
 export const mistakes: Record<string, (db: Database) => unknown> = {
   // Columns
@@ -158,6 +158,8 @@ export const mistakes: Record<string, (db: Database) => unknown> = {
   lag: db => db.table(Order).select({ before: Order.price.lag(1) }),
   // @ts-expect-error
   "left semi": db => db.table(Order).join(db.table(Customer), Order.customer_id.eq(Customer.id), "left_semi"),
+
+  "a value too large for the column": db => db.table(Reading).select({ more: Reading.place.add(100000) }),
 
   // OLTP
   "oltp join": db => db.table(Customer).join(db.table(Order), Order.customer_id.eq(Customer.id)),

@@ -1,5 +1,5 @@
 /** A question to the database, one step after another. */
-import type { Column, Columns, Condition, Flat, KindOf, Order, RowOf, RowShape, Shape, Typed } from "./column.js"
+import type { Column, Columns, Condition, Flat, KindOf, Ordering, RowOf, RowShape, Shape, Typed } from "./column.js"
 import { ProtocolError } from "./errors.js"
 import {
   Expression, beyondOltp, bind, checkColumn, checkCondition, checkOrder, checkRow, declaredType, isPlainColumn, isUnfinished, label, orderWire, ownerOf,
@@ -9,7 +9,7 @@ import { checkName, familyOf, inWords, shown, widest, type Family, type Kind, ty
 import { closest, explainMissing, quoted, refuse, suggest } from "./mistakes.js"
 import { Plan, Step, baseStep, movedRefs, stepColumn, type Connection, type StepColumn, type TableDescription } from "./plan.js"
 import { decodePage, readResult, rowsAsText, type Page, type ResultRow } from "./results.js"
-import { arrowOf, batchStream, streamSnapshot, type BatchStream, type StreamOptions, type StreamSnapshot } from "./stream.js"
+import { arrowBatchStream, arrowOf, batchStream, streamSnapshot, type BatchStream, type StreamOptions, type StreamSnapshot } from "./stream.js"
 import type { JsonObject } from "./transport.js"
 
 export type JoinKind = "inner" | "left" | "right" | "full" | "semi" | "anti"
@@ -226,7 +226,7 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>> {
   }
 
   /** Put the rows in order, by the first of these first. `column.desc()` starts with the largest. Empty values go last. */
-  orderBy(...keys: (Typed<Kind | null> | Order | ((step: S) => Typed<Kind | null> | Order))[]): Query<S> {
+  orderBy(...keys: (Typed<Kind | null> | Ordering | ((step: S) => Typed<Kind | null> | Ordering))[]): Query<S> {
     const state = states.get(this)!
     if (keys.length === 0) refuse("orderBy() needs a column. Write orderBy(s => s.price.desc()).")
     const by = keys.map(key => {
@@ -381,12 +381,17 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>> {
   }
 
   /** Batches of one size, for training. For plain rows write `for await (const row of query)`. */
-  stream(options?: StreamOptions & { format?: "rows" }): BatchStream<Flat<RowOf<S>>[]>
-  stream(options: StreamOptions & { format: "arrow" }): BatchStream<Uint8Array>
-  stream(options: StreamOptions = {}): BatchStream<Flat<RowOf<S>>[] | Uint8Array> {
+  stream(options: StreamOptions = {}): BatchStream<Flat<RowOf<S>>[]> {
     const state = checked(states.get(this)!)
     needsOlap(state, "stream()")
     return batchStream<Flat<RowOf<S>>>(state.connection.transport, () => planOf(state), state.step.columns, options)
+  }
+
+  /** The same batches, each one as an Arrow IPC stream. */
+  streamArrow(options: StreamOptions = {}): BatchStream<Uint8Array> {
+    const state = checked(states.get(this)!)
+    needsOlap(state, "streamArrow()")
+    return arrowBatchStream(state.connection.transport, () => planOf(state), options)
   }
 
   /** One moment of this query, for several streams that each read a part of it. */
@@ -516,7 +521,7 @@ const other: Record<string, string> = {
   isEmpty: "first() === null",
 }
 const own = ["where", "select", "withColumns", "join", "orderBy", "limit", "distinct", "union", "explode", "collect", "first", "count", "show",
-  "explain", "toArrow", "save", "stream", "streamSnapshot"]
+  "explain", "toArrow", "save", "stream", "streamArrow", "streamSnapshot"]
 Object.setPrototypeOf(Query.prototype, explainMissing(Object.prototype, (query, name) => {
   if (Object.hasOwn(other, name)) refuse(`${name}() is ${other[name]} here.`)
   if (stateOf(query)?.step.has(name)) refuse(`A query has no ${quoted(name)} of its own. Write s => s.${name} for the column.`)

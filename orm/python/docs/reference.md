@@ -265,7 +265,7 @@ for member in db.table_memberships(page_size=200):
         found = db.table_by_id(member.table_id)
     except NotFoundError:
         continue  # It was dropped meanwhile.
-    print(member.name, found.types)
+    print(member.name, found.describe().columns)
 ```
 
 ## Queries
@@ -420,7 +420,7 @@ from nabedra import Database
 client = Database("http://127.0.0.1:8000", mode="olap")
 table = client.table("guide_users")
 receipt = client.submit("query.count", {
-    "plan": {"version": 2, "from": {"table": table.id}, "steps": []},
+    "plan": {"version": 2, "from": {"table": table.describe().id}, "steps": []},
 })
 print(receipt.run_id, receipt.request_id, receipt.state)
 terminal = receipt.wait(timeout=30)

@@ -18,9 +18,11 @@ const root = ["AuthenticationError", "AwsCredentials", "BatchStream", "Cache", "
   "StreamUnsupportedError", "Table", "TableMembership", "TransportError", "UnknownOutcomeError", "ValidationError",
   "alias", "bool", "buckets", "bytes", "concat", "count", "date", "decimal", "denseRank", "float", "greatest", "int", "least", "list", "model",
   "rank", "record", "rowNumber", "serve", "shape", "text", "timestamp", "value", "when"]
-/** What each language needs of its own: how it makes models, columns and values, and what Python has as types. */
+/** What each language needs of its own to make models, columns and values. */
 const onlyTypeScript = ["alias", "bool", "bytes", "date", "decimal", "float", "int", "list", "model", "record", "shape", "text", "timestamp", "value"]
-const onlyPython = ["Column", "Expression", "Loaded", "Model", "Ordering", "Row", "Untyped", "Value", "When", "col", "column"]
+const onlyPython = ["Expression", "Model", "Row", "Untyped", "col", "column"]
+/** Types in both. They exist in a program of Python, and only in the declarations of TypeScript. */
+const types = ["BadRows", "Column", "Condition", "FileFormat", "JoinKind", "Loaded", "Ordering", "SaveMode", "TableInfo", "Value", "When"]
 const camelCase = name => name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase())
 
 const eventValues = ["Batch", "Decimal", "Event", "Events", "EventsError", "EventsProtocolError", "EventsTransportError",
@@ -49,10 +51,10 @@ test("package has the Python ORM and Events exports with camelCase public member
   assert.deepEqual(classMembers(orm.Database.prototype),
     ["close", "createTable", "mode", "read", "receipt", "submit", "table", "tableById", "tableMemberships", "tables"])
   assert.deepEqual(classMembers(orm.Table.prototype),
-    ["addColumn", "delete", "describe", "drop", "dropColumn", "get", "insert", "load", "name", "update", "upsert"])
+    ["addColumn", "delete", "describe", "drop", "dropColumn", "get", "insert", "insertMany", "load", "name", "update", "upsert"])
   assert.deepEqual(classMembers(orm.Query.prototype),
     ["collect", "count", "distinct", "explain", "explode", "first", "join", "limit", "orderBy", "save", "select", "show", "stream",
-      "streamSnapshot", "toArrow", "union", "where", "withColumns"])
+      "streamArrow", "streamSnapshot", "toArrow", "union", "where", "withColumns"])
   assert.deepEqual(classMembers(orm.Cluster.prototype), ["autoscale", "scale", "status"])
   assert.deepEqual(classMembers(orm.RequestReceipt.prototype), ["poll", "terminal", "wait"])
   assert.deepEqual(classMembers(orm.Gateway.prototype), ["aclose", "close", "handle", "handleAsync", "middleware"])
@@ -68,7 +70,7 @@ test("compares exports with the Python package", { skip: !process.env.NABEDRA_TE
   ].join("\n")
   const [rootNames, eventNames, deploymentNames] = JSON.parse(execFileSync(process.env.NABEDRA_TEST_PYTHON,
     ["-c", script, source], { encoding: "utf8", timeout: 10_000 }))
-  assert.deepEqual(rootNames.filter(name => !onlyPython.includes(name)).map(camelCase).sort(),
+  assert.deepEqual(rootNames.filter(name => !onlyPython.includes(name) && !types.includes(name)).map(camelCase).sort(),
     Object.keys(orm).filter(name => !onlyTypeScript.includes(name)).sort())
   assert.deepEqual(eventNames.sort(), Object.keys(events).filter(name => name !== "Decimal").sort())
   assert.deepEqual(deploymentNames.filter(name => name !== "StatefulGrowthAdapter").sort(), Object.keys(deployment).sort())

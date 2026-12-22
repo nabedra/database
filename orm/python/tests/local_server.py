@@ -101,5 +101,5 @@ def samples(kind: str) -> list[Any]:
         parts = {name: samples(each.wire + ("?" if can else "")) for name, each, can in made.fields}
         found = [{name: values[at] for name, values in parts.items()} for at in (0, 1)]
     else:
-        found = SAMPLES[made.kind]
+        found = [100, -1] if made.kind == "int" and made.bits < 64 else SAMPLES[made.kind]
     return [found[0], None] if empty else list(found)
