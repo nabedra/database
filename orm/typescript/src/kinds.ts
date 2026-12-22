@@ -27,7 +27,7 @@ interface Literals {
 export type ValueOf<K> = K extends null ? null
   : K extends keyof Values ? Values[K]
   : K extends { readonly list: infer I } ? ValueOf<I>[]
-  : K extends { readonly record: infer R } ? { [F in keyof R]: ValueOf<R[F]> }
+  : K extends { readonly record: infer R } ? { -readonly [F in keyof R]: ValueOf<R[F]> }
   : never
 /** A value on its own, as in `value(1)` and `when(condition, "big")`. */
 export type ValueLiteral = string | number | bigint | boolean | Date | Uint8Array

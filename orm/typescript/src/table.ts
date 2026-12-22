@@ -94,9 +94,9 @@ export class Table<S extends Shape> extends Query<S> {
   /** The name of the table. */
   get name(): string { return this.#owner.table! }
 
-  /** What the server says about the table: its ID, its key and the type of each column. */
+  /** What the server says about the table: its ID, its key and the type of each column. A Database asks once and remembers it. */
   async describe(): Promise<{ id: string; name: string; key: string | null; columns: Record<string, string> }> {
-    const { id, name, key, columns } = await this.#connection.describe(this.#owner, true)
+    const { id, name, key, columns } = await this.#connection.describe(this.#owner)
     return { id, name, key, columns: Object.fromEntries(columns.map(({ name, type }) => [name, typeText(type)])) }
   }
 
@@ -160,7 +160,9 @@ export class Table<S extends Shape> extends Query<S> {
 
   /** Delete the table and all its rows. */
   async drop(): Promise<void> {
-    await this.#send("table.drop", {}, done)
+    // Not #send: a table made again since then is not the one this program knows.
+    const { id } = await this.#connection.describe(this.#owner)
+    await this.#connection.transport.request("table.drop", { table_id: id }, done)
   }
 
   /** Add a column that the model already has: addColumn(orders.note). It is empty in the rows that are there. */

@@ -11,7 +11,6 @@ export { Cluster, type ClusterOptions, type ClusterPolicy, type ClusterStatus, t
 export {
   NabedraError, ValidationError, QueryError, AuthenticationError, NotFoundError, ConflictError, LimitExceededError,
   OverloadedError, StorageError, TransportError, ProtocolError, UnknownOutcomeError, StreamUnsupportedError,
-  JoinUnsupportedError,
   StreamExpiredError, StreamAbandonedError,
 } from "./errors.js"
 export { KubernetesProvider, ProviderError, type KubernetesProviderOptions, type ProviderLaunch, type ProviderNode } from "./providers.js"

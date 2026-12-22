@@ -127,17 +127,11 @@ function project<S extends Shape>(state: State, items: readonly (readonly [strin
   return next(state, { do: "select", columns }, new Step(made, refs, [step], replaces))
 }
 
-declare const columns: unique symbol
-/** A query with these columns, as join() takes it. */
-export interface Rows<out S> { readonly [columns]: S }
-
 /**
  * A question. Each step returns a new one, and nothing runs until you ask for rows with collect(), first(), count(),
  * show(), save() or `for await`.
  */
-export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>>, Rows<S> {
-  declare readonly [columns]: S
-
+export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>> {
   /** @internal */
   constructor(state: State) {
     states.set(this, state)
@@ -155,7 +149,7 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>>, Ro
    * Say what each row of the answer has: columns, calculations and totals. With a total such as sum() or count(),
    * the other columns are its groups.
    */
-  select<T extends Shape>(shape: T | ((step: S) => T)): Query<Columns<T>> {
+  select<T extends Shape>(shape: T | ((step: NoInfer<S>) => T)): Query<Columns<T>> {
     const state = states.get(this)!
     const value = given<unknown>(shape, state.step)
     const items = calculations(value, state.step, "select()", "select({ total: column.sum() })")
@@ -164,7 +158,7 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>>, Ro
   }
 
   /** Keep every column and add these. One with the name of another takes its place. */
-  withColumns<T extends RowShape>(added: T | ((step: S) => T)): Query<Flat<Omit<S, keyof T> & Columns<T>>> {
+  withColumns<T extends RowShape>(added: T | ((step: NoInfer<S>) => T)): Query<Flat<Omit<NoInfer<S>, keyof T> & Columns<T>>> {
     const state = states.get(this)!
     const { step } = state
     needsOlap(state, "withColumns()")
@@ -187,12 +181,12 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>>, Ro
    * rows of this side that have a match, and anti those that don't.
    */
   join<O extends Shape, H extends JoinKind = "inner">(
-    other: Rows<O>, on: Condition | ((left: S, right: O) => Condition), how?: H,
-  ): Query<H extends "semi" | "anti" ? S : Joined<S, O, H, never>>
+    other: Query<O>, on: Condition | ((left: NoInfer<S>, right: O) => Condition), how?: H,
+  ): Query<H extends "semi" | "anti" ? NoInfer<S> : Joined<NoInfer<S>, O, H, never>>
   join<O extends Shape, N extends keyof S & keyof O & string, H extends JoinKind = "inner">(
-    other: Rows<O>, on: N, how?: H,
-  ): Query<H extends "semi" | "anti" ? S : Joined<S, O, H, N>>
-  join(other: Rows<Shape>, on: Condition | string | ((left: never, right: never) => Condition), how?: JoinKind): Query<any> {
+    other: Query<O>, on: N, how?: H,
+  ): Query<H extends "semi" | "anti" ? NoInfer<S> : Joined<NoInfer<S>, O, H, N>>
+  join(other: Query<Shape>, on: Condition | string | ((left: never, right: never) => Condition), how?: JoinKind): Query<any> {
     const state = states.get(this)!
     needsOlap(state, "join()")
     const right = stateOf(other)
@@ -471,7 +465,7 @@ async function planOf(state: State, again = false): Promise<JsonObject> {
 }
 
 export function wholeCount(data: unknown): bigint {
-  if (typeof data === "bigint" && data >= 0n) return data
+  if (typeof data === "bigint" && data >= 0n && data < 1n << 64n) return data
   if (typeof data === "string" && /^(?:0|[1-9]\d*)$/.test(data)) return BigInt(data)
   throw new ProtocolError("Expected a number of rows")
 }

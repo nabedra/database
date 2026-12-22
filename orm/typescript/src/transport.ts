@@ -7,7 +7,6 @@ import * as tls from "node:tls"
 import {
   AuthenticationError,
   ConflictError,
-  JoinUnsupportedError,
   LimitExceededError,
   NabedraError,
   NotFoundError,
@@ -632,11 +631,10 @@ export class Transport {
       timeout?: number
       integers?: "bigint"
       deadline?: number
-      join?: boolean
       parse?: (body: Buffer) => unknown
     },
   ): Promise<{ status: number; value: JsonObject }> {
-    const { body, requestId, mutation, timeout, integers, deadline, join, parse } = options
+    const { body, requestId, mutation, timeout, integers, deadline, parse } = options
     const failure = (message: string, statusCode: number | null, network = false): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : (network ? TransportError : ProtocolError)
       return new kind(message, { requestId, statusCode })
@@ -655,9 +653,6 @@ export class Transport {
 
     const { status, headers } = response
     if (headers["content-type"]?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
-      if (join && status === 404) {
-        throw new JoinUnsupportedError("The endpoint does not support native joins", { requestId, statusCode: status })
-      }
       throw failure("Response is not application/json", status)
     }
     let value: unknown
@@ -786,21 +781,11 @@ export class Transport {
     }
     if (body.byteLength > 32 * 1024) throw new LimitExceededError("Encoded join request exceeds 32 KiB")
     const { status, value } = await this.#envelope("POST", "/v1/joins", {
-      body, requestId, mutation: false, integers: "bigint", join: true,
+      body, requestId, mutation: false, integers: "bigint",
     })
     const diagnostics = { requestId, statusCode: status }
     const failure = (message: string): ProtocolError => new ProtocolError(message, diagnostics)
-    if (status !== 200) {
-      try {
-        validateServerError(value, requestId, status, failure, true)
-      } catch (error) {
-        if (error instanceof NabedraError && error.code === "unsupported_operation"
-            && error.outcome === "not_applied") {
-          throw new JoinUnsupportedError(error.message, diagnostics)
-        }
-        throw error
-      }
-    }
+    if (status !== 200) validateServerError(value, requestId, status, failure, true)
     if (!hasFields(value, "request_id", "data") || value.request_id !== requestId) {
       throw failure("Invalid join success envelope")
     }

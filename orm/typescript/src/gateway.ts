@@ -250,6 +250,12 @@ function storageHeader(storage: S3, credentials: unknown): string {
   return header
 }
 
+const arrowType = "application/vnd.apache.arrow.stream"
+/** The next part of an Arrow result is asked for with its "next" alone. */
+function wantsArrow({ operation }: GatewayContext): boolean {
+  return operation?.name === "query.collect" && (Object.hasOwn(operation.payload, "format") || Object.hasOwn(operation.payload, "next"))
+}
+
 function contentType(value: string): string {
   return value.split(";", 1)[0].trim().toLowerCase()
 }
@@ -401,10 +407,17 @@ export class Gateway {
 
   #response(context: GatewayContext, { status, headers, body }: HttpResponse): HTTPResponse {
     const type = headers["content-type"]
-    requireProtocol(typeof type === "string" && contentType(type) === "application/json")
+    requireProtocol(typeof type === "string")
     requireProtocol((headers["content-encoding"] ?? "identity") === "identity")
     const length = headers["content-length"]
     requireProtocol(length === undefined || (/^[0-9]+(?![\s\S])/.test(length) && Number(length) === body.length))
+    if (status === 200 && contentType(type) === arrowType && wantsArrow(context)) {
+      const next = headers["x-nabedra-next"]
+      return new HTTPResponse(200, [
+        ["content-type", arrowType], ["cache-control", "no-store"], ...(typeof next === "string" ? [["x-nabedra-next", next] as const] : []),
+      ], body)
+    }
+    requireProtocol(contentType(type) === "application/json")
     const value = load(body)
     const id = (context.operation ?? context.receipt)!.requestId
     const failed = status >= 400 && status <= 599
@@ -510,7 +523,7 @@ export class Gateway {
         headers: {
           "X-Nabedra-Storage": header,
           "Content-Type": "application/json",
-          Accept: "application/json",
+          Accept: wantsArrow(context) ? `application/json, ${arrowType}` : "application/json",
           "Accept-Encoding": "identity",
         },
         timeout: this.#timeout,

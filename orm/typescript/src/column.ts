@@ -122,9 +122,9 @@ interface EveryKind<K extends Kind | null> extends Typed<K> {
   min(): Total<K>
   max(): Total<K>
   /** The value in the row where the other column is smallest. */
-  minBy<N extends null = never>(other: Typed<Kind | N>): Total<K | N>
+  minBy<B extends Kind | null>(other: Typed<B>): Total<K | Null<B>>
   /** The value in the row where the other column is largest. */
-  maxBy<N extends null = never>(other: Typed<Kind | N>): Total<K | N>
+  maxBy<B extends Kind | null>(other: Typed<B>): Total<K | Null<B>>
   /** All values that aren't empty, in one list. */
   toList(): Total<{ readonly list: AsKind<Full<K>> }>
 

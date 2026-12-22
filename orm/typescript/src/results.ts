@@ -41,7 +41,7 @@ function integers(text: string): (bigint | null)[] {
     return parsed as (bigint | null)[]
   }
   const tokens = text.slice(1, -1).split(",")
-  for (let i = 0; i < tokens.length; i++) parsed[i] = parsed[i] === null ? null : BigInt(tokens[i])
+  for (let i = 0; i < tokens.length; i++) if (parsed[i] !== null) parsed[i] = BigInt(tokens[i])
   return parsed as (bigint | null)[]
 }
 
@@ -87,8 +87,11 @@ const specialFloats: Record<string, number> = { NaN, Infinity, "-Infinity": -Inf
 /** How to turn a value of the wire into the one the type promises. Null when it already is. */
 function decoder(type: Type): ((value: unknown) => unknown) | null {
   const wrong = (): never => { throw new ProtocolError(`Expected ${typeText(type)} values`) }
-  if (type.name === "int") return value => typeof value === "bigint" ? value : wrong()
-  if (isInteger(type)) return value => typeof value === "bigint" ? Number(value) : wrong()
+  if (isInteger(type)) {
+    const limit = 2n ** BigInt(type.name === "int" ? 63 : Number(type.name.slice(3)) - 1)
+    const fits = (value: unknown): value is bigint => typeof value === "bigint" && value < limit && value >= -limit
+    return type.name === "int" ? value => fits(value) ? value : wrong() : value => fits(value) ? Number(value) : wrong()
+  }
   if (isFloat(type)) {
     return value => typeof value === "number" ? value
       : typeof value === "bigint" ? Number(value)
