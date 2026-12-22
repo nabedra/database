@@ -12,6 +12,9 @@ use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use bytes::Bytes;
 use std::cmp::Ordering;
 
+/// The most rows held before their files are closed.
+const SEGMENT_BYTES: u64 = 32 << 20;
+
 /// Replace a shard by its rows and those of `new`, which are sorted by key.
 pub(super) fn rewrite_columns<P>(
     table: &TableDescriptor,
@@ -53,8 +56,10 @@ pub(crate) struct Merge<'a, F> {
     table: &'a TableDescriptor,
     range: KeyRange,
     target: PartitionSize,
-    /// The new rows, and then the old batches that still have rows to write.
+    /// The new rows, and then the old batches that `picks` points into.
     sources: Vec<RecordBatch>,
+    /// The old batch whose rows are still coming. It stays the last source when a file is closed.
+    current: Option<RecordBatch>,
     picks: Vec<(usize, usize)>,
     payload: usize,
     next: usize,
@@ -80,6 +85,7 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> Merge<'a, F> {
             range,
             target,
             sources: vec![new],
+            current: None,
             picks: Vec::new(),
             payload: 0,
             next: 0,
@@ -96,6 +102,7 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> Merge<'a, F> {
 
     pub(crate) fn old(&mut self, batch: &RecordBatch) -> Result<(), ProtocolError> {
         self.sources.push(batch.clone());
+        self.current = Some(batch.clone());
         for index in 0..batch.num_rows() {
             while self.next < self.sources[0].num_rows() {
                 match compare(&self.sources[0], self.next, batch, index, self.key) {
@@ -108,6 +115,7 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> Merge<'a, F> {
             }
             self.push(batch, index, false)?;
         }
+        self.current = None;
         Ok(())
     }
 
@@ -127,16 +135,13 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> Merge<'a, F> {
 
     fn push(&mut self, batch: &RecordBatch, index: usize, new: bool) -> Result<(), ProtocolError> {
         let payload = snapshot::batch_payload(self.table, batch, index, index + 1)?;
-        let combined =
-            snapshot::memory_shape(self.table, self.picks.len() + 1, self.payload + payload, 0)?;
-        if !self.picks.is_empty() && combined > (self.budget / 8).min(super::rewrite::SEGMENT_BYTES)
-        {
+        let held = snapshot::batch_memory(self.table, self.picks.len() + 1, self.payload + payload);
+        // Rows take far less here than what a file may need when it is decoded, so this is a few
+        // files' worth and doesn't leave small ones behind.
+        if !self.picks.is_empty() && held > (self.budget / 4).min(SEGMENT_BYTES) {
             self.flush(Some(snapshot::batch_key(self.table, batch, index)))?;
-            // Of the old batches only this one has rows left.
             self.sources.truncate(1);
-            if !new {
-                self.sources.push(batch.clone());
-            }
+            self.sources.extend(self.current.clone());
         }
         let source = if new { 0 } else { self.sources.len() - 1 };
         self.picks.push((source, index));
@@ -150,7 +155,7 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> Merge<'a, F> {
         }
         let picks = std::mem::take(&mut self.picks);
         let payload = std::mem::take(&mut self.payload);
-        let retained = ChangeSize::of_columns(self.table, picks.len(), payload).memory;
+        let retained = snapshot::batch_memory(self.table, picks.len(), payload);
         let range = KeyRange {
             lower: std::mem::replace(&mut self.range.lower, upper.clone()),
             upper,
@@ -184,16 +189,12 @@ fn compare(a: &RecordBatch, i: usize, b: &RecordBatch, j: usize, key: usize) -> 
         b.downcast_ref::<Int64Array>(),
     ) {
         (Some(a), Some(b)) => a.value(i).cmp(&b.value(j)),
-        _ => {
-            let text = |array: &'_ dyn std::any::Any| -> StringArray {
-                array
-                    .downcast_ref::<StringArray>()
-                    .expect("a text or int key")
-                    .clone()
-            };
-            text(a).value(i).cmp(text(b).value(j))
-        }
+        _ => text(a).value(i).cmp(text(b).value(j)),
     }
+}
+
+fn text(array: &dyn std::any::Any) -> &StringArray {
+    array.downcast_ref().expect("a text or int key")
 }
 
 /// Rows of a table that isn't partitioned yet, as the batch to merge into.

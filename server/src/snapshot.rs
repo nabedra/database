@@ -177,6 +177,12 @@ pub(crate) fn memory_shape(
     Ok(bytes as u64)
 }
 
+/// The same for rows of a batch: their values with offsets and validity, as they came and in the order
+/// they are written.
+pub(crate) fn batch_memory(table: &TableDescriptor, count: usize, payload: usize) -> u64 {
+    2 * (payload as u64 + 16 * count as u64 * leaves(table) as u64)
+}
+
 pub(crate) fn check_memory_shape(
     table: &TableDescriptor,
     count: usize,

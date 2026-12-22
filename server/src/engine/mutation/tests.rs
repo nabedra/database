@@ -173,13 +173,10 @@ fn validates_public_operations_before_lookup_or_changes() {
     let t = table();
     let mut wrong_type = row(2);
     wrong_type.insert("score".into(), Scalar::Int64(1));
-    let mut nonfinite = row(2);
-    nonfinite.insert("score".into(), Scalar::Float64(f64::NAN));
     let mut wrong_id = t.clone();
     wrong_id.id = uuid::Uuid::nil();
     for op in [
         insert(&t, wrong_type),
-        insert(&t, nonfinite),
         insert(&wrong_id, row(2)),
         delete(&t, Key::Utf8("1".into())),
         update(

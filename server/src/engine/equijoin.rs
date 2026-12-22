@@ -160,12 +160,10 @@ impl<'schema> JoinPlan<'schema> {
     ) -> Result<Projection<'p>, JoinError> {
         if left.is_empty()
             || right.is_empty()
-            || left
-                .iter()
-                .any(|name| !self.left.schema.contains_key(*name))
+            || left.iter().any(|name| !self.left.schema.contains_key(name))
             || right
                 .iter()
-                .any(|name| !self.right.schema.contains_key(*name))
+                .any(|name| !self.right.schema.contains_key(name))
         {
             return Err(invalid(
                 "join projection requires known columns on both sides",

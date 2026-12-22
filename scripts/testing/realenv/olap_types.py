@@ -24,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import sqlite3
 import struct
 import sys
@@ -118,6 +119,13 @@ KINDS = {
               lambda r: [{"price": decimals(9, 2)[3](r), "tags": [text(r, 4) for _ in range(r.randint(0, 2))]}
                          for _ in range(r.randint(0, 2))]),
 }
+# Longer than what a file keeps of a minimum or a maximum, so it has to cut them.
+CUT = {
+    "cut_words": ("text", pa.string(), [LONG], lambda r: r.choice("añ漢") * r.randint(20, 70) + "\U0010ffff" * r.randint(0, 3)
+                  + text(r, 4)),
+    "cut_raw": ("bytes", pa.binary(), [b"\0" * 100], lambda r: bytes([r.choice((1, 127, 254))]) * r.randint(60, 70)
+                + b"\xff" * r.randint(0, 9)),
+}
 # The ones above can be empty in the table. These can't.
 FULL = {"full_real": "real", "full_words": "words", "full_exact": "exact", "full_at": "at"}
 
@@ -126,7 +134,7 @@ def fields(kinds=tuple(KINDS), full=tuple(FULL)):
     """(name, contract type, Arrow field, kind)"""
     found = [("id", "int", pa.field("id", pa.int64(), nullable=False), None)]
     for name in kinds:
-        ty, arrow, *_ = KINDS[name]
+        ty, arrow, *_ = (KINDS | CUT)[name]
         found.append((name, ty.removesuffix("?") + "?", pa.field(name, arrow), name))
     for name in full:
         ty, arrow, *_ = KINDS[FULL[name]]
@@ -137,13 +145,14 @@ def fields(kinds=tuple(KINDS), full=tuple(FULL)):
 def rows(count, columns, seed=20261222):
     """Python values by column. The edges come first, then random ones, a tenth of them empty."""
     random_ = random.Random(seed)
-    edges = max(len(KINDS[kind][2]) for *_, kind in columns if kind)
+    kinds = KINDS | CUT
+    edges = max(len(kinds[kind][2]) for *_, kind in columns if kind)
     values = {}
     for name, ty, _, kind in columns:
         if kind is None:
             values[name] = list(range(-edges, count))
             continue
-        _, _, limits, one = KINDS[kind]
+        _, _, limits, one = kinds[kind]
         empty = ty.endswith("?")
         first = [limits[index] if index < len(limits) else None if empty else limits[0] for index in range(edges)]
         values[name] = first + [None if empty and random_.random() < 0.1 else one(random_) for _ in range(count)]
@@ -198,10 +207,19 @@ def bits(column):
     return column
 
 
+def loose(ty):
+    """The type with empty values allowed at every level: DuckDB doesn't say where there are none."""
+    if pa.types.is_list(ty):
+        return pa.list_(pa.field("element", loose(ty.value_type)))
+    if pa.types.is_struct(ty):
+        return pa.struct([pa.field(field.name, loose(field.type)) for field in ty])
+    return ty
+
+
 def compare(who, got, expected):
     assert got.num_rows == expected.num_rows, (who, got.num_rows, expected.num_rows)
     for field in expected.schema:
-        ours, theirs = bits(expected[field.name]), bits(got[field.name].cast(field.type))
+        ours, theirs = (bits(table[field.name].cast(loose(field.type))) for table in (expected, got))
         if not ours.equals(theirs):
             at = next(index for index in range(len(ours)) if ours[index] != theirs[index])
             raise AssertionError(f"{who}: {field.name} at {expected['id'][at]}: {theirs[at]!r}, not {ours[at]!r}")
@@ -217,11 +235,18 @@ class Client:
                           ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
         request = Request(self.url, data=body, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
-        try:
-            with urlopen(request, timeout=120) as response:
-                return json.load(response)["data"]
-        except HTTPError as error:
-            raise ValueError(json.load(error)["error"]["message"]) from None
+        for attempt in range(3):
+            started = time.monotonic()
+            try:
+                with urlopen(request, timeout=120) as response:
+                    return json.load(response)["data"]
+            except HTTPError as error:
+                refusal = json.load(error)["error"]
+                if refusal["code"] != "outcome_unknown":
+                    break
+                # The same request again gives its outcome and isn't applied twice.
+                print(f"{operation}: {refusal['message']} after {time.monotonic() - started:.1f} s", flush=True)
+        raise ValueError(refusal["message"])
 
     def refused(self, *words, operation, payload):
         try:
@@ -234,16 +259,27 @@ class Client:
 
 
 def data_files(cluster, table, directory):
-    """The Parquet objects of the table, as the store has them."""
+    """The Parquet files of the table as it is now, by following its index from the head."""
     directory.mkdir()
-    prefix = f"{cluster.namespace}tables/{table}/"
+    space = cluster.namespace
     with closing(sqlite3.connect((cluster.root / "objects.sqlite").as_uri() + "?mode=ro", uri=True)) as store:
-        found = store.execute("SELECT key, body FROM objects WHERE substr(key, 1, ?) = ?", (len(prefix), prefix))
+        def body(key):
+            return store.execute("SELECT body FROM objects WHERE key = ?", (space + key,)).fetchone()[0]
+        index = f"tables/{table}/index/"
+        first = len(space + index) + 1
+        pages = {bytes.fromhex(name) for name, in store.execute(
+            "SELECT substr(key, ?) FROM objects WHERE key LIKE ?", (first, space + index + "%"))}
+        head = json.loads(body(f"table-control/heads/{table}.json"))["snapshot"]["index"]
+        waiting, found = [bytes.fromhex(head["root"])], set()
+        while waiting:
+            page = body(index + waiting.pop().hex())
+            found.update(re.findall(rb"tables/[0-9a-f-]{36}/[0-9a-f-]{36}/\d+\.parquet", page))
+            waiting += [name for name in pages if name in page]
         paths = []
-        for index, (_, body) in enumerate(row for row in found if row[1][:4] == b"PAR1"):
-            paths.append(directory / f"{index}.parquet")
-            paths[-1].write_bytes(body)
-    assert paths, "the table has no files"
+        for number_, key in enumerate(sorted(found)):
+            paths.append(directory / f"{number_}.parquet")
+            paths[-1].write_bytes(body(key.decode()))
+    assert len(paths) == head["totals"]["shard_count"] > 0, (len(paths), head)
     return paths
 
 
@@ -258,11 +294,73 @@ def leaves(array, path=()):
         yield ".".join(path), array
 
 
+def footer(path):
+    """The footer's Thrift as {field: value}, for what pyarrow and DuckDB don't show."""
+    data = path.read_bytes()
+    at = len(data) - 8 - struct.unpack("<I", data[-8:-4])[0]
+
+    def varint():
+        nonlocal at
+        value = shift = 0
+        while True:
+            byte = data[at]
+            at += 1
+            value |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                return value
+
+    def read(kind, item=False):
+        nonlocal at
+        if kind in (1, 2):
+            if item:
+                at += 1
+                return data[at - 1] == 1
+            return kind == 1
+        if kind in (4, 5, 6):
+            value = varint()
+            return value >> 1 ^ -(value & 1)
+        if kind in (3, 7, 8):
+            size = {3: 1, 7: 8}.get(kind) or varint()
+            at += size
+            return data[at - size:at]
+        if kind in (9, 10):
+            head = data[at]
+            at += 1
+            size = head >> 4 if head >> 4 < 15 else varint()
+            return [read(head & 15, True) for _ in range(size)]
+        assert kind == 12, kind
+        fields, number_ = {}, 0
+        while head := data[at]:
+            at += 1
+            number_ = number_ + (head >> 4) if head >> 4 else read(6)
+            fields[number_] = read(head & 15)
+        at += 1
+        return fields
+    return read(12)
+
+
+def float_limits(path):
+    """{(group, column): (min, max)} of floats. Readers that don't know the order of floats that has
+    -0.0 before 0.0, with NaN apart, must ignore these two, and pyarrow and DuckDB do."""
+    found = {}
+    for group, chunks in enumerate(footer(path)[4]):
+        for chunk in chunks[1]:
+            column = chunk[3]
+            if column[1] in (4, 5) and 12 in column:
+                form = "<f" if column[1] == 4 else "<d"
+                limits = [column[12].get(field) for field in (6, 5)]
+                if None not in limits:
+                    found[group, b".".join(column[3]).decode()] = [struct.unpack(form, value)[0] for value in limits]
+    return found
+
+
 def check_statistics(paths):
     """The minimum and the maximum of every column are there and leave no value out."""
     checked = exact = 0
     for path in paths:
         file = pq.ParquetFile(path)
+        floats = float_limits(path)
         for group in range(file.num_row_groups):
             metadata = file.metadata.row_group(group)
             chunks = {metadata.column(index).path_in_schema: metadata.column(index)
@@ -274,11 +372,18 @@ def check_statistics(paths):
                     floating = pa.types.is_floating(values.type)
                     if floating:
                         values = values.filter(pc.invert(pc.is_nan(values)))
-                    statistics = chunks[column].statistics
-                    if not len(values):
-                        assert statistics is None or not statistics.has_min_max or floating, (path, column)
-                        continue
-                    assert statistics is not None and statistics.has_min_max, (path, column, "no statistics")
+                    if floating:
+                        if not len(values):
+                            continue
+                        assert (group, column) in floats, (path, column, "no statistics")
+                        least, most = floats[group, column]
+                    else:
+                        statistics = chunks[column].statistics
+                        if not len(values):
+                            assert statistics is None or not statistics.has_min_max, (path, column)
+                            continue
+                        assert statistics is not None and statistics.has_min_max, (path, column, "no statistics")
+                        least, most = statistics.min, statistics.max
                     if pa.types.is_boolean(values.type):
                         low, high = min(values.to_pylist()), max(values.to_pylist())
                     elif pa.types.is_string(values.type):
@@ -290,7 +395,6 @@ def check_statistics(paths):
                     else:
                         found = pc.min_max(values)
                         low, high = found["min"].as_py(), found["max"].as_py()
-                    least, most = statistics.min, statistics.max
                     if isinstance(low, bytes):
                         least, most = (value.encode() if isinstance(value, str) else value for value in (least, most))
                         assert len(least) <= 64 and len(most) <= 64 or len(most) == len(high), (path, column)
@@ -304,22 +408,30 @@ def check_statistics(paths):
                     assert least <= low and high <= most, (path, column, least, low, high, most)
                     checked += 1
                     exact += (least, most) == (low, high)
+    assert exact < checked, "no limit was cut"
     print(f"statistics: {checked:,} columns of {len(paths)} files leave no value out, {exact:,} are exact", flush=True)
 
 
 def journey(args):
     os.environ["TZ"] = "Asia/Tokyo"
     time.tzset()
-    import duckdb
-    import pandas
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "orm/python/src"))
-    from rel_e2e_olap import TOKEN, LocalCluster
+    from rel_e2e_olap import TOKEN, LocalCluster, wait_for
 
     class Elsewhere(LocalCluster):
         def spawn(self, *command, env=None, **options):
             return super().spawn(*command, env={**(env or self.env), "TZ": "America/New_York"}, **options)
 
-    columns = fields()
+        def wait_ready(self):
+            """The ORM can't list tables in the new form yet, so ask without it."""
+            def ready():
+                try:
+                    return Client(self.url, TOKEN)("table.list", {}) is not None
+                except (OSError, ValueError):
+                    return False
+            wait_for(ready, "workers did not accept table.list", 45)
+
+    columns = fields((*KINDS, *CUT))
     values = rows(args.rows, columns)
     count = len(values["id"])
     expected = pa.table([pa.array(values[field.name], field.type) for _, _, field, _ in columns],
@@ -365,7 +477,8 @@ def journey(args):
         cluster.restart()
         assert client("table.describe", {"name": "everything"}) == table
         query = {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None}
-        assert client("query.count", {"table_id": table["id"], "query": query}) == count
+        counted = client("query.count", {"table_id": table["id"], "query": query})
+        assert int(counted) == count, (counted, count)
         read = 0
         for start in [-len(values["id"]) + args.rows, *random.Random(2).sample(range(0, args.rows, 1000), args.pages)]:
             page = client("query.collect", {"table_id": table["id"], "query": query | {
@@ -383,7 +496,12 @@ def journey(args):
         paths = data_files(cluster, table["id"], args.directory / "files")
     finally:
         cluster.close()
+    compare_files(paths, args.directory / "files", expected)
 
+
+def compare_files(paths, directory, expected):
+    import duckdb
+    import pandas
     check_statistics(paths)
     plain = [column.split(":", 1)[1] for column in pq.read_schema(paths[0]).names]
     compare("pyarrow", pa.concat_tables([pq.read_table(path) for path in paths])
@@ -393,11 +511,11 @@ def journey(args):
         .rename_columns(plain).sort_by("id"), expected)
     with duckdb.connect() as duck:
         duck.execute("SET TimeZone = 'Europe/Madrid'")
-        source = f"read_parquet('{args.directory}/files/*.parquet')"
+        source = f"read_parquet('{directory}/*.parquet')"
         quoted = ", ".join(f'"{physical}" AS {name}'
                            for physical, name in zip(pq.read_schema(paths[0]).names, plain))
         view = f"(SELECT {quoted} FROM {source})"
-        compare("duckdb", duck.execute(f"SELECT * FROM {view} ORDER BY id").to_arrow_table(), expected)
+        compare("duckdb", duck.sql(f"SELECT * FROM {view} ORDER BY id").to_arrow_table(), expected)
         # DuckDB skips files and groups by their statistics, so a wrong one loses rows here.
         memory = "expected"
         duck.register(memory, expected)
@@ -405,9 +523,9 @@ def journey(args):
             "\"real\" = 'NaN'", "\"real\" > 1e300", "\"real\" = 0", "\"real\" < -1e300", "real32 = 'NaN'", "real32 = 0",
             "full_real >= 'Infinity'", "words = $long", "words >= $long", "full_words > 'é'", "words = ''",
             "price = 9999999.99", "price < -9999999", "exact > 1e27", "exact = 0.0000000001", "full_exact < 0",
-            "\"at\" < '1600-01-01Z'", "\"at\" = '1970-01-01Z'", "full_at > '9000-01-01Z'", "\"day\" = '1582-10-10'",
+            "\"at\" < '1600-01-01 00:00:00+00'", "\"at\" = '1970-01-01 00:00:00+00'", "full_at > '9000-01-01 00:00:00+00'", "\"day\" = '1582-10-10'",
             "\"day\" < '1970-01-01'", "whole = 9223372036854775807", "whole8 = -128", "raw = '\\xFF'::BLOB", "yes",
-            "place.city = $long", "len(ints) = 300",
+            "place.city = $long", "len(ints) = 300", "cut_words > '漢漢'", "cut_words < 'b'", "cut_raw > '\\xFE'::BLOB",
         ]
         for condition in conditions:
             ids = [duck.execute(f"SELECT id FROM {place} WHERE {condition} ORDER BY id",

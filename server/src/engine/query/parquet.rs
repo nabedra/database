@@ -441,7 +441,7 @@ impl<'a, B: Borrow<RecordBatch> + Clone> Collector<'a, B> {
             .schema
             .iter()
             .enumerate()
-            .filter(|(_, (name, _))| retained.schema.contains_key(*name))
+            .filter(|(_, (name, _))| retained.schema.contains_key(name))
             .collect();
         let payload = self
             .candidates

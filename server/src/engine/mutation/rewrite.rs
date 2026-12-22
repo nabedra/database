@@ -16,7 +16,7 @@ use bytes::Bytes;
 
 const IO_BYTES: u64 = 64 * 1024;
 const PART_BYTES: u64 = 1024;
-pub(super) const SEGMENT_BYTES: u64 = 16 << 20;
+const SEGMENT_BYTES: u64 = 16 << 20;
 
 pub(super) fn limit() -> ProtocolError {
     error(

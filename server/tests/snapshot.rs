@@ -68,7 +68,7 @@ fn invalid_rows_and_stored_data_are_sanitized() {
         ErrorCode::Conflict
     );
     let mut r = row(1);
-    r.insert("f".into(), Scalar::Float64(f64::NAN));
+    r.insert("f".into(), Scalar::Int64(1));
     assert_eq!(
         encode(&t, &[r]).unwrap_err().code,
         ErrorCode::ValidationError

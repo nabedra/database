@@ -59,13 +59,13 @@ pub(crate) fn retained_collect_table<'a>(
         nullable_columns: table
             .nullable_columns
             .iter()
-            .filter(|column| schema.contains_key(*column))
+            .filter(|column| schema.contains_key(column))
             .cloned()
             .collect(),
         column_ids: table
             .column_ids
             .iter()
-            .filter(|(column, _)| schema.contains_key(*column))
+            .filter(|(column, _)| schema.contains_key(column))
             .map(|(column, id)| (column.clone(), *id))
             .collect(),
         schema,

@@ -263,13 +263,13 @@ impl<'de> DeserializeSeed<'de> for ScalarSeed<'_> {
         if self.nullable && matches!(value, Scalar::Null) {
             return Ok(value);
         }
-        protocol::validate_scalar(&value, self.ty).map_err(|_| de::Error::custom("scalar type"))?;
         // JSON has no number for these, and a row has.
         if let (ColumnType::Float64 | ColumnType::Float32, Scalar::Utf8(word)) = (self.ty, &value)
             && let Some(float) = nabedra_protocol::values::parse_float_word(word)
         {
             return Ok(Scalar::Float64(float));
         }
+        protocol::validate_scalar(&value, self.ty).map_err(|_| de::Error::custom("scalar type"))?;
         Ok(value)
     }
 }

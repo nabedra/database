@@ -246,6 +246,43 @@ def benchmark(users, condition):
             "scope": "sequential loopback latency sample after warm-up; cache-hit rates not measured; not B01/B02, throughput scaling, cold-read or PostgreSQL evidence"}
 
 
+def call(url, operation, payload):
+    return raw(url, "/v1/operations", {"request_id": str(uuid.uuid4()), "operation": operation, "payload": payload})
+
+
+ORDERED = {"name": "ordered", "columns": [["score", "float"], ["id", "text"], ["active", "bool"], ["age", "int"]],
+           "key": "id", "format": "parquet"}
+
+
+def by_column(url):
+    """A table in the form with ordered columns, which has the four types of OLTP. Gives its id."""
+    status, value = call(url, "table.create", ORDERED)
+    assert status == 200 and {name: value["data"][name] for name in ORDERED} == ORDERED, value
+    table = value["data"]["id"]
+    for column in (["price", "decimal(9,2)"], ["note", "text?"], ["tags", "list(text)"]):
+        refused = {**ORDERED, "name": "refused", "columns": ORDERED["columns"] + [column]}
+        status, value = call(url, "table.create", refused)
+        assert status == 400 and f'"{column[0]}"' in value["error"]["message"], value
+
+    def insert(*values):
+        return call(url, "table.insert_many", {
+            "table_id": table, "columns": ["id", "age", "score", "active"], "values": values})
+    assert insert(["b", "a"], [2, 2**63 - 1], [0.5, -0.0], [True, False])[1].get("data") == 2
+    status, value = insert(["c"], [3], ["NaN"], [True])
+    assert status == 400 and '"score"' in value["error"]["message"], value
+    status, value = insert(["d", "a"], [1, 1], [1.0, 1.0], [True, True])
+    assert status == 409 and value["error"]["outcome"] == "not_applied", value
+    check_by_column(url, table)
+    return table
+
+
+def check_by_column(url, table):
+    assert call(url, "table.describe", {"name": "ordered"})[1]["data"]["columns"] == ORDERED["columns"]
+    for key, row in (("a", {"id": "a", "age": 2**63 - 1, "score": -0.0, "active": False}), ("c", None), ("d", None)):
+        status, value = call(url, "table.get", {"table_id": table, "key": key})
+        assert status == 200 and value["data"] == row, value
+
+
 def main(binary, evidence_dir, condition, build_profile):
     tested_source = source_digest()
     fixture_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -283,6 +320,7 @@ def main(binary, evidence_dir, condition, build_profile):
             status, value = raw(server.url, "/v1/operations", op)
             assert status == 409 and value["error"]["outcome"] == "not_applied", value
             assert users.get("new") is None and users.get("alice")["age"] == 25
+            ordered = by_column(server.url)
             direct = direct_mode(server.url)
             identity = str(uuid.uuid4())
             insert = {"request_id": identity, "operation": "table.insert", "payload": {"table_id": users.id, "row": {"id": "durable", "age": 42}}}
@@ -329,6 +367,8 @@ def main(binary, evidence_dir, condition, build_profile):
             server.stop(abrupt=True)
             new_run = server.start()
             assert new_run != run
+            check_by_column(server.url, ordered)
+            assert call(server.url, "table.drop", {"table_id": ordered})[0] == 200
             db = Database(url=server.url, token="test-token", database="test")
             users = db.table("users")
             assert users.id == original_id and users.get("durable") == {"id": "durable", "age": 42}

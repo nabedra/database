@@ -237,7 +237,8 @@ fn schema_rows_and_exact_scalars() {
         serde_json::to_string(&Scalar::Float64(f64::INFINITY)).unwrap(),
         "\"Infinity\""
     );
-    assert!(validate_scalar(&Scalar::Float64(f64::NAN), &ColumnType::Float64).is_err());
+    assert!(validate_scalar(&Scalar::Float64(f64::NAN), &ColumnType::Float64).is_ok());
+    assert!(validate_scalar(&Scalar::Int64(1), &ColumnType::Float64).is_err());
 }
 #[test]
 fn query_depth_and_limits_are_enforced() {

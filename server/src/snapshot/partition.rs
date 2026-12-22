@@ -166,6 +166,8 @@ trait SortedRows {
     fn len(&self) -> usize;
     fn key(&self, index: usize) -> Key;
     fn payload(&self, start: usize, end: usize) -> Result<usize, ProtocolError>;
+    /// What `count` of them take in memory as they are held here.
+    fn memory(&self, count: usize, payload: usize) -> Result<u64, ProtocolError>;
     fn decoded(&self, start: usize, end: usize) -> Result<budget::Decoded, ProtocolError>;
     fn batch(&self, start: usize, end: usize) -> Result<RecordBatch, ProtocolError>;
 }
@@ -187,6 +189,9 @@ impl SortedRows for MapRows<'_> {
         self.rows[start..end]
             .iter()
             .try_fold(initial, |sum, row| row_values_bytes(self.table, sum, row))
+    }
+    fn memory(&self, count: usize, payload: usize) -> Result<u64, ProtocolError> {
+        super::memory_shape(self.table, count, payload, 0)
     }
     fn decoded(&self, start: usize, end: usize) -> Result<budget::Decoded, ProtocolError> {
         budget::for_write(self.table, &self.rows[start..end])
@@ -210,6 +215,9 @@ impl SortedRows for BatchRows<'_> {
     }
     fn payload(&self, start: usize, end: usize) -> Result<usize, ProtocolError> {
         batch_payload(self.table, &self.batch, start, end)
+    }
+    fn memory(&self, count: usize, payload: usize) -> Result<u64, ProtocolError> {
+        Ok(super::batch_memory(self.table, count, payload))
     }
     fn decoded(&self, start: usize, end: usize) -> Result<budget::Decoded, ProtocolError> {
         budget::for_batch(self.table, &self.batch, start, end)
@@ -243,7 +251,7 @@ fn split(
     retain: bool,
     mut emit: impl FnMut(EncodedPartition) -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
-    let working = super::memory_shape(table, rows.len(), payload, 0)?;
+    let working = rows.memory(rows.len(), payload)?;
     crate::scheduling::check_task_memory(working)?;
     let memory_target =
         crate::scheduling::task_memory_limit().map_or(u64::MAX, |budget| budget / 8 * 3);
@@ -261,7 +269,7 @@ fn split(
             let encoded_target = if count == 1 {
                 MAX_ENCODED_PARTITION_BYTES
             } else {
-                let row_shape = super::memory_shape(table, count, payload, 0)?;
+                let row_shape = rows.memory(count, payload)?;
                 let available = memory_target.saturating_sub(row_shape.max(decoded)) / 4;
                 target
                     .bytes()

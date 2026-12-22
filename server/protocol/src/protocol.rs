@@ -744,10 +744,11 @@ impl Operation {
     pub fn validate_for_oltp_table(&self, table: &TableDescriptor) -> Result<(), ProtocolError> {
         self.validate_for_table(table)?;
         let finite = |row: &Row| match row.iter().find(|(name, value)| {
-            matches!(
-                (value, table.schema.get(name)),
-                (Scalar::Utf8(_), Some(ColumnType::Float64))
-            )
+            match (value, table.schema.get(name)) {
+                (Scalar::Utf8(_), Some(ColumnType::Float64)) => true,
+                (Scalar::Float64(value), _) => !value.is_finite(),
+                _ => false,
+            }
         }) {
             Some((name, _)) => Err(invalid(format!(
                 "column \"{name}\": a float of an OLTP table is a finite number"
@@ -821,13 +822,13 @@ pub fn validate_scalar(value: &Scalar, ty: &ColumnType) -> Result<(), ProtocolEr
     match (value, ty) {
         (Scalar::Utf8(_), ColumnType::Utf8)
         | (Scalar::Int64(_), ColumnType::Int64)
-        | (Scalar::Bool(_), ColumnType::Bool) => Ok(()),
-        (Scalar::Float64(v), ColumnType::Float64) if v.is_finite() => Ok(()),
+        | (Scalar::Bool(_), ColumnType::Bool)
+        | (Scalar::Float64(_), ColumnType::Float64) => Ok(()),
         _ => Err(not_exact()),
     }
 }
 fn not_exact() -> ProtocolError {
-    invalid("scalar must match exact column type and be finite")
+    invalid("scalar must match exact column type")
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowMode {

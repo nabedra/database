@@ -53,12 +53,10 @@ impl ChangeSize {
     }
 
     pub(crate) fn of_columns(table: &TableDescriptor, rows: usize, payload: usize) -> Self {
-        let cells = rows as u64 * crate::snapshot::leaves(table) as u64;
         Self {
             rows: rows as u64,
             payload: payload as u64,
-            // Values with their offsets and validity, as they came and in the order of their keys.
-            memory: 2 * (payload as u64 + 16 * cells),
+            memory: crate::snapshot::batch_memory(table, rows, payload),
         }
     }
 
