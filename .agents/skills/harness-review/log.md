@@ -1,6 +1,14 @@
-# Speed review log
+# Harness review log
 
 One entry per run, newest first. [The skill](SKILL.md#log) gives the format.
+
+## 2026-12-22, not a review
+The owner replaced the harness with the one from `nabedra-container-apps`: `AGENTS.md`, a `CLAUDE.md` that
+includes it, and the skills `harness-review` and `testing`. Rule and skill text went from 162,790 bytes to
+about 32,000. Nothing was measured, so this entry has no `Head:` and the next run starts from the one below.
+
+What happened to the open changes: the text of S1 is now in `docs/testing/simulation.md`. The files of S2
+were deleted, and only its rule about stacked PRs stays, in `AGENTS.md`. S3 is unchanged.
 
 ## 2026-11-25
 Head: 7ebfe814987afd21318d5fb919dbf96812515d67
@@ -11,7 +19,7 @@ Not read: PR diffs; inline comments outside the slowest PRs; most of 173 wave re
 | ID | Change | Driver | Predicts | Must not hurt | Verdict |
 | --- | --- | --- | --- | --- | --- |
 | S1 | Order for bringing up a simulation workload, in `simulation.md` | 3 Truth | Failed share of simulator check jobs falls from 48% to under 25%, and each open workload has a clean fault-free seed, by the next run | Reliability: a real finding dismissed as a wrong rule. Notice: a rule fix without a cited text or with a planted bug no longer caught | open |
-| S2 | A hunk that others wait for lands alone, waiting PRs are finished first, stacked PRs are retargeted before the branch goes (`subagent-driven-development.md`, `nabedra-change`) | 5 Focus | No PR closed by a deleted base (4 this time). p90 opened to merged falls from 10.5 h to under 6 h. No hunk waits over 4 h (20 h for the probe hook) | none | open |
+| S2 | A hunk that others wait for lands alone, waiting PRs are finished first, stacked PRs are retargeted before the branch goes (`subagent-driven-development.md`, `nabedra-change`) | 5 Focus | No PR closed by a deleted base (4 this time). p90 opened to merged falls from 10.5 h to under 6 h. No hunk waits over 4 h (20 h for the probe hook) | none | removed 2026-12-22, not judged |
 | S3 | Checks no longer hard-code `cargo -j 2`; Actions builds with 4 jobs and local runs keep 2 (#155) | 9 Limits | Measured: the three builds timed take 25% less (one run per side). Median of simulator jobs over 15 min falls from 26.6 to 22 min | Reliability: an out-of-memory build read as a red check. Notice: lost runners or killed builds in `checks` jobs | open |
 
 Seen and left for a later run, by rough cost: one shared build for all simulator checks of a dispatch (the workflow file is owned by a running wave); the catalog stayed stale for 23 h because regeneration waits for the lead; batches cut by two agents' `pkill -f` patterns; a quarantine row whose selector matches no case; about six review rounds on checker code (#124) that a generated corpus of legal and illegal inputs could shorten.

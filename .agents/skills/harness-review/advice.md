@@ -4,13 +4,13 @@ What only the user can do. [The skill](SKILL.md#advice) gives the format. This f
 
 # Open
 
-## A2. Check which GitHub plan covers the account that owns this repository
+## A2. Check which GitHub plan the `nabedra` organization has
 Status: open
 Opened: 2026-11-25
 Kind: purchase
-Drag: The repository never ran more than 20 jobs at once on 2026-11-25 and sat at exactly 20 for 114 minutes. Jobs queued 67 hours in total that day (p90 13.5 minutes). 20 is the limit of the Free plan. A personal account owns the repository, so a plan held by an organization may not reach it (inferred).
-Cost: Pro gives 40 jobs, Team 60 and Enterprise 500 (docs.github.com/en/actions/reference/limits). Team is $4 per user per month (github.com/pricing); the price of Pro was not confirmed. All checked 2026-11-25.
-Gives: Two to three times the jobs. S3 (#155) is the free part. Buy only if the p90 queue stays above 5 minutes with it.
+Drag: The repository never ran more than 20 jobs at once on 2026-11-25 and sat at exactly 20 for 114 minutes. Jobs queued 67 hours in total that day (p90 13.5 minutes). 20 is the limit of the Free plan. The `nabedra` organization has owned the repository since 2026-11-26, so its plan is the one that counts.
+Cost: Team gives 60 jobs and Enterprise 500 (docs.github.com/en/actions/reference/limits). Team is $4 per user per month (github.com/pricing). All checked 2026-11-25.
+Gives: Three times the jobs with Team. S3 (#155) is the free part. Buy only if the p90 queue stays above 5 minutes with it.
 
 # Closed
 

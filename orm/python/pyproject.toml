@@ -7,7 +7,7 @@ name = "nabedra"
 version = "0.5.1"
 description = "Synchronous Python client for Nabedra Database and Cache"
 readme = "README.md"
-license = "MIT"
+license = "FSL-1.1-ALv2"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []

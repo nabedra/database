@@ -14,6 +14,8 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# Our own packages carry this license. ALLOWED is for dependencies.
+OWN_LICENSE = "FSL-1.1-ALv2"
 ALLOWED = {
     "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause",
     "BSD-3-Clause", "ISC", "Unicode-3.0", "Unicode-DFS-2016", "Zlib",
@@ -48,6 +50,7 @@ class Dependency:
     version: str
     license: str | None
     registry: bool = False
+    own: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,7 +148,7 @@ def cargo_dependencies(metadata):
             expression = expression.replace("/", " OR ")
         yield Dependency(
             "cargo", package["name"], package["version"], expression,
-            source.startswith(("registry+", "sparse+")),
+            source.startswith(("registry+", "sparse+")), own=not source,
         )
 
 
@@ -154,7 +157,7 @@ def npm_dependencies(lockfile):
         if package.get("link"):
             continue
         name = package.get("name") or path.rsplit("node_modules/", 1)[-1]
-        yield Dependency("npm", name, package["version"], package.get("license"))
+        yield Dependency("npm", name, package["version"], package.get("license"), own=not path)
 
 
 def python_project(pyproject):
@@ -164,7 +167,7 @@ def python_project(pyproject):
     notices = []
     if pyproject.get("build-system", {}).get("requires") or project.get("optional-dependencies"):
         notices.append("orm/python has no lockfile. Build and optional dependencies are unaudited.")
-    return Dependency("python", project["name"], project["version"], project.get("license")), notices
+    return Dependency("python", project["name"], project["version"], project.get("license"), own=True), notices
 
 
 def load_exceptions(path):
@@ -193,11 +196,12 @@ def audit(dependencies, registry_src, exceptions, today):
     )):
         report["checked"] += 1
         findings = []
-        if not license_allowed(dep.license):
-            findings.append(Finding(
-                dep.ecosystem, dep.name, dep.version, "license",
-                dep.license or "missing license expression",
-            ))
+        if dep.own:
+            allowed, detail = dep.license == OWN_LICENSE, f"expected {OWN_LICENSE}, found {dep.license}"
+        else:
+            allowed, detail = license_allowed(dep.license), dep.license or "missing license expression"
+        if not allowed:
+            findings.append(Finding(dep.ecosystem, dep.name, dep.version, "license", detail))
         if dep.registry and not any(registry_src.glob(f"*/{dep.name}-{dep.version}")):
             # Fail closed: a missing source means its license files were never scanned.
             findings.append(Finding(

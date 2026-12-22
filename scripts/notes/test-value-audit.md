@@ -1,6 +1,6 @@
 # Test value audit
 
-This audit applies `.agents/skills/code-review/SKILL.md` to the Rust server,
+This audit applies the [code-review skill of that time](https://github.com/nabedra/database/blob/66c07a7e137a5c74506461b841adc399668e7e95/.agents/skills/code-review/SKILL.md) to the Rust server,
 Python ORM and local acceptance guards. Verification ran on 2026-11-15. The user
 authorized up to four CPU cores and 4 GB RAM for test processes. Cargo uses two
 build jobs and at most two test threads. Live samples use the existing small

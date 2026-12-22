@@ -5,7 +5,7 @@
   tla_trace.py check <spec dir> <Name> <trace files or dirs>... [--expect-rejected DIR]...
                      [--module M] [--tier T] [--budget-s S] [--out DIR]
 
-`lint` checks the format (.agents/skills/design-review/references/trace-validation.md): line 1 is the
+`lint` checks the format (specs/trace-validation.md): line 1 is the
 header {"trace":"nabedra.trace/1","spec","seed","sha","workload","params"}, and every later line is a
 step {"seq","t","node","action","vars"[,"msg"]} with seq counting from 0 and t never decreasing. A
 trace has at least one step. Values are JSON objects, arrays, strings, booleans and integers: no floats

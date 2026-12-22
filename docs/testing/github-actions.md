@@ -1,9 +1,7 @@
 # GitHub Actions for checks
 
-Every agent, review and workflow in this repository runs heavy tests and checks on GitHub Actions
-this way. [Nabedra builds](../../nabedra-builds/SKILL.md) says what stays local and what goes to
-Actions. This page says how to run, find, read and record a run when many agents share the
-repository.
+Heavy tests and checks run on GitHub Actions this way. This page says how to run, find, read and
+record a run when many agents share the repository.
 
 The repository is public, so standard GitHub-hosted runners cost nothing
 ([billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)). The limits
@@ -24,15 +22,13 @@ and schedules trigger no runs.
 
 | Workflow | When to dispatch it |
 | --- | --- |
-| [`nabedra-build.yml`](../../../../.github/workflows/nabedra-build.yml) | Run focused checks during development or broad verification on the resulting `main` SHA after a batch of PRs merges. Each dispatch tests a pinned commit and has its own concurrency group. |
-| [`nabedra-nightly.yml`](../../../../.github/workflows/nabedra-nightly.yml) | Run the long preset on demand. It reads the current `main` SHA and dispatches `nabedra-build.yml` with selected T2 checks, `base=false`, `jobs=fuzz,features,quarantine`, and `fuzz_seconds=3600`. |
-| [`nabedra-evidence.yml`](../../../../.github/workflows/nabedra-evidence.yml) | Ingest evidence on `main` after a build run completes. Supply the build run ID as `run_id`. |
+| [`nabedra-build.yml`](../../.github/workflows/nabedra-build.yml) | Run focused checks during development or broad verification on the resulting `main` SHA after a batch of PRs merges. Each dispatch tests a pinned commit and has its own concurrency group. |
+| [`nabedra-nightly.yml`](../../.github/workflows/nabedra-nightly.yml) | Run the long preset on demand. It reads the current `main` SHA and dispatches `nabedra-build.yml` with selected T2 checks, `base=false`, `jobs=fuzz,features,quarantine`, and `fuzz_seconds=3600`. |
+| [`nabedra-evidence.yml`](../../.github/workflows/nabedra-evidence.yml) | Ingest evidence on `main` after a build run completes. Supply the build run ID as `run_id`. |
 
 For a code change, use `python3 scripts/testing/matrix.py select --base <sha> --head <sha>`
-to select checks from the diff. Focused dispatches default to `base=false`. Set `base=true` when requesting broad verification. Run `scripts/testing/pr_lint.py` locally as described in the
-[review protocol](../SKILL.md#pull-request-body). For a docs-only change, review the diff,
-examples, and links locally and skip tests and Actions under the
-[docs-only merge rule](../../nabedra-change/SKILL.md).
+to select checks from the diff. Pass `-f base=false` for a focused run, because the input defaults to
+true. A change of words only needs no run.
 
 ## Rules when many agents share Actions
 
@@ -42,8 +38,6 @@ examples, and links locally and skip tests and Actions under the
 - Keep at most one full run per branch in flight. Dispatch only the jobs you need while iterating
   (`base=false` with `scenarios` or `tests`), and the full set once when the change needs it.
 - A new workflow cannot be dispatched until it reaches `main`.
-  Coordinate new jobs and inputs with the workflow file's owner (see
-  [hot files](../../nabedra-change/references/subagent-driven-development.md#prepare-the-work)).
 - Keep working while a run is queued or running. A queued job waits for a free runner; it is never
   cancelled for being queued.
 
@@ -92,7 +86,7 @@ variables, with `NABEDRA_TEST_S3_REGION` if the bucket is outside `us-east-1`. E
 under `runs/<request_id>/`. If either required variable is missing, an explicitly selected
 S3 check reports `not-run: s3-unconfigured` and fails its job. The on-demand nightly preset omits
 S3 checks when either variable is missing or the budget check fails. See the
-[S3 test bucket setup](../../../../scripts/testing/s3/README.md#one-time-setup) for the role and
+[S3 test bucket setup](../../scripts/testing/s3/README.md#one-time-setup) for the role and
 repository OIDC configuration.
 
 With `jobs=docker`, the Events image job also runs the kind Events suite after NS27 when
@@ -148,9 +142,6 @@ time, which can differ from `sha`. Trust the `Tested revision` line in the run s
 
 ## Wait without blocking
 
-Follow [CI wait handoff](../../nabedra-change/SKILL.md#ci-wait-handoff)
-for model choice and the handoff back to the decision-maker.
-
 Start the watch as a background command and keep working on something else. When it exits, read the
 results:
 
@@ -202,13 +193,18 @@ Quarantined (not counted): <ids and their counts from the quarantine job>
 ```
 
 A scenario or test counts as passing only when its assertions executed on the recorded revision
-(see [the scheduler test contract](../../../../docs/testing/scheduler-contract.md)). Keep `not-run`
+(see [the scheduler test contract](../../docs/testing/scheduler-contract.md)). Keep `not-run`
 and quarantined items in their own lines. If a job went green on a rerun, record both attempts.
 
 To ingest attested records from a completed build, dispatch
 `gh workflow run nabedra-evidence.yml --ref main -f run_id="$RUN"`. The workflow verifies the
 records against the tested revision and build run. If there are new records, it opens an
-evidence PR with the regenerated coverage matrix. See [Attestation](evidence.md#attestation).
+evidence PR with the regenerated coverage matrix.
+
+The matrix accepts only records that the build workflow signed, so a local or hand-written record never
+counts there. To check one, run `gh attestation verify <record> --repo nabedra/database`. To look at a
+run's records without a PR, run
+`python3 scripts/testing/ingest_evidence.py --run <id> --dest <scratch directory>`.
 
 ## Quarantine
 
@@ -217,17 +213,11 @@ them. The manually dispatched `quarantine` job is non-blocking and reports the c
 from 5 runs per test and both modes per scenario. Each row has `id` (a full test path or a scenario ID), `kind`, `owner`, `added`,
 `expires` and `exit_criteria`. `python3 scripts/ci_quarantine.py check` validates the file.
 
-- **Who quarantines.** The orchestrator owns the file: the lead of the current wave, or the single
-  agent doing the work when there is no lead. Others propose a row to the orchestrator, with run
-  URLs and failure counts.
 - **What qualifies.** Only a failure that reproduces without the change under test, or fails
   intermittently on the same commit. Never quarantine a test your own change broke.
-- **Owners.** The orchestrator gives every row an owner (a task, agent or thread that will fix it)
-  and an expiry no more than 14 days out. When it adds a row it starts or assigns that fix task. At
-  the start of each wave it reviews the file:
-  - it assigns owners to `unassigned` rows;
-  - it fixes, extends (with the reason in `exit_criteria`) or retires expired rows;
-  - it asks the user before deleting a test.
+- **Owners.** Every row has an owner (a task, agent or thread that will fix it) and expires at most 14 days
+  out. Fix, extend (with the reason in `exit_criteria`) or retire an expired row. Ask the owner of the
+  repository before you delete a test.
 - **Leaving quarantine.** The owner fixes the root cause, with a regression test that failed before
   the fix, and shows 20 of 20 passes (`-f tests=<path> -f repeat=20`, or the quarantine job). The
   fix removes the row in the same change.
@@ -235,7 +225,6 @@ from 5 runs per test and both modes per scenario. Each row has `id` (a full test
 
 ## Changing the workflow
 
-- **It is a hot file.** The workflow file and `quarantine.tsv` each have one owner per wave.
 - **Testing a change.** To test a workflow change, push it and dispatch on that branch. Job
   definitions and inputs come from the branch's copy. Dispatch itself only needs the workflow on
   `main`, which it is.

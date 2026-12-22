@@ -133,7 +133,8 @@ whose baselines check none fails. Only a type invariant, an invariant with
 `\* no-mutant: TypeOK -- every run checks it`.
 
 When a design bug is fixed, the reverted fix becomes a mutant named
-`prefix_<slug>`. See the [design bug loop](design-bug-loop.md).
+`prefix_<slug>`. The [bug records](../docs/testing/bugs/README.md) keep
+the fix.
 
 ## Limits on the search
 
@@ -231,7 +232,7 @@ its `\* expect:` line names. Each run gets the level's wall-clock
 budget. It reports a violation, a deadlock, a liveness violation and a TLC
 error separately, and a stop at the budget or a state cap as `not-run`.
 Logs, `-dumpTrace json` counterexamples and a summary go to
-`target/tla/specs/<module>/<Name>/`. [Specs](../../../../specs/README.md)
+`target/tla/specs/<module>/<Name>/`. [Specs](README.md)
 describes the layout rules, the options and how results map to evidence.
 
 To run TLC by hand, call the wrapper from the spec folder. It mounts
@@ -273,5 +274,5 @@ length in the plan, next to the TLC bounds.
 TLC searches breadth first, so a safety counterexample is a shortest one.
 A liveness counterexample is a lasso: a prefix and a loop that repeats
 forever. Write the trace in the plan as numbered steps, naming the node,
-the action and the messages in flight. Then follow the
-[design bug loop](design-bug-loop.md).
+the action and the messages in flight. Then fix the design, check it again
+and keep the reverted fix as a mutant.

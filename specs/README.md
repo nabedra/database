@@ -1,9 +1,8 @@
 # Design specs
 
-TLA+ specs of Nabedra's designs, one folder per module. The
-[design review skill](../.agents/skills/design-review/SKILL.md) says when a
-plan needs a spec and how to check it. [Writing specs](../.agents/skills/design-review/references/tla.md)
-covers the layout and conventions.
+TLA+ specs of Nabedra's designs, one folder per module. Write a new one only
+when the owner asks. [Writing specs](writing-specs.md) covers the layout and
+conventions.
 
 ## Tools
 
@@ -66,7 +65,7 @@ the search, such as an `ACTION_CONSTRAINT`, a depth limit or a `VIEW`, in
 baselines and mutants, and a cfg that sets a name twice. A mutant sets the constant `Mutant` to another value
 than the baseline that checks its property. Its control, the same cfg with
 the baseline's value, has to pass before the mutant counts. See
-[limits on the search](../.agents/skills/design-review/references/tla.md#limits-on-the-search).
+[limits on the search](writing-specs.md#limits-on-the-search).
 
 ## Run
 
@@ -111,7 +110,7 @@ without traces next to other traces, and traces in a subfolder that no
 argument covers are errors.
 
 A trace spec takes its steps through `TraceStep`, which requires the line's
-variables. See [trace validation](../.agents/skills/design-review/references/trace-validation.md).
+variables. See [trace validation](trace-validation.md).
 Before any trace, the check reads the text of `<Name>Trace.cfg`,
 `<Name>Trace.tla` and the modules of the spec folder that it extends or
 instantiates, and refuses:
