@@ -29,6 +29,9 @@ export class ValidationError extends NabedraError {
   protected static override readonly defaultOutcome = "not_applied"
 }
 
+/** The query is wrong. Thrown while it is built, on the line that has the mistake, before anything is sent. */
+export class QueryError extends ValidationError {}
+
 export class AuthenticationError extends NabedraError {
   static override readonly code = "unauthorized"
   protected static override readonly defaultOutcome = "not_applied"

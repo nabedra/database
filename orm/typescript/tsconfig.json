@@ -10,6 +10,7 @@
     "strict": true,
     "verbatimModuleSyntax": true,
     "declaration": true,
+    "stripInternal": true,
     "sourceMap": true,
     "noEmitOnError": true
   },
