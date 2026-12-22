@@ -2,6 +2,7 @@
 nabedra-check                 # None.
 nabedra-rt                    # None.
 nabedra-kv                    # nabedra-rt.
+nabedra-columnar              # None.
 nabedra-protocol              # None.
 nabedra-resources             # nabedra-protocol, nabedra-rt, and nabedra-check for tests.
 nabedra-oltp-types            # nabedra-protocol, nabedra-resources, and optional nabedra-rt.
