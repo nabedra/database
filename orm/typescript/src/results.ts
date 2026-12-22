@@ -34,12 +34,17 @@ function valueEnd(text: string, start: number): number {
 
 /** The integers of a JSON list. JSON.parse alone would lose digits above 2^53. */
 function integers(text: string): (bigint | null)[] {
-  if (/[^\d,\-nul[\]\s]/.test(text)) throw new SyntaxError("Expected integers")
+  // 1.0, 1e3, true, "1" and [1] would all pass for integers below.
+  if ([".", "e", "E", '"', "{"].some(other => text.includes(other)) || text.lastIndexOf("[") > 0) throw new SyntaxError("Expected integers")
   const parsed = JSON.parse(text) as unknown[]
-  if (!/\d{16}/.test(text)) {
-    for (let i = 0; i < parsed.length; i++) if (parsed[i] !== null) parsed[i] = BigInt(parsed[i] as number)
-    return parsed as (bigint | null)[]
+  let exact = true
+  for (let i = 0; i < parsed.length && exact; i++) {
+    const value = parsed[i] as number | null
+    if (value === null) continue
+    if (Number.isSafeInteger(value)) parsed[i] = BigInt(value)
+    else exact = false
   }
+  if (exact) return parsed as (bigint | null)[]
   const tokens = text.slice(1, -1).split(",")
   for (let i = 0; i < tokens.length; i++) if (parsed[i] !== null) parsed[i] = BigInt(tokens[i])
   return parsed as (bigint | null)[]
