@@ -21,7 +21,7 @@ packages = ["nabedra-sim"]
 
 [[layer]]
 name = "protocol"
-packages = ["nabedra-protocol", "nabedra-kv", "nabedra-swim"]
+packages = ["nabedra-protocol", "nabedra-kv", "nabedra-columnar", "nabedra-swim"]
 
 [[layer]]
 name = "resources"

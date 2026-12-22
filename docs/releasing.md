@@ -1,6 +1,6 @@
 # Releasing Nabedra
 
-A user request to publish Nabedra starts one manual development release of the twelve
+A user request to publish Nabedra starts one manual development release of the thirteen
 [ordered crates](../scripts/release/publish_order.txt) to crates.io and the
 `nabedra` wheel and sdist to PyPI. Own version preparation, publication and verification
 through completion. GitHub Releases and tags, npm, images and platform archives are
@@ -22,7 +22,7 @@ python3 -m pip install build==1.3.0 twine==6.2.0
 python3 scripts/release/prepare.py
 ```
 
-With no argument, preparation checks fetched main, all twelve crates and PyPI.
+With no argument, preparation checks fetched main, all thirteen crates and PyPI.
 When main carries a prepared version ahead of the published versions, use it at
 that SHA. Otherwise take the next patch above main and both registries. A partial
 release at the current version resumes from its unique retained SHA. If that SHA
