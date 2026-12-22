@@ -61,10 +61,14 @@ fn shape(
                 nullable_columns,
             })
         }
-        _ => Err(invalid(
-            "a table is described by its columns, as in [[\"id\", \"text\"], [\"price\", \"decimal(10,2)?\"]]",
-        )),
+        _ => Err(columns_form()),
     }
+}
+
+fn columns_form() -> ProtocolError {
+    invalid(
+        "a table is described by its columns, as in [[\"id\", \"text\"], [\"price\", \"decimal(10,2)?\"]]",
+    )
 }
 
 fn column_type(name: &str, ty: &str) -> Result<Typed, ProtocolError> {
@@ -96,6 +100,15 @@ pub(crate) struct CreateWire {
     format: TableFormat,
     #[serde(default)]
     nullable_columns: BTreeSet<String>,
+}
+impl CreateWire {
+    /// An OLTP table is described by its columns.
+    pub(crate) fn refuse_older(&self) -> Result<(), ProtocolError> {
+        match self.schema {
+            None => Ok(()),
+            Some(_) => Err(columns_form()),
+        }
+    }
 }
 impl TryFrom<CreateWire> for CreatePayload {
     type Error = ProtocolError;
@@ -217,6 +230,17 @@ enum NamedColumn {
     Typed((String, String)),
     Name(String),
 }
+impl AddColumnWire {
+    pub(crate) fn refuse_older(&self) -> Result<(), ProtocolError> {
+        match self.ty {
+            None => Ok(()),
+            Some(_) => Err(add_column_form()),
+        }
+    }
+}
+fn add_column_form() -> ProtocolError {
+    invalid("\"column\" is the name and the type, as in [\"price\", \"decimal(10,2)?\"]")
+}
 impl TryFrom<AddColumnWire> for AddColumnPayload {
     type Error = ProtocolError;
     fn try_from(wire: AddColumnWire) -> Result<Self, ProtocolError> {
@@ -237,11 +261,7 @@ impl TryFrom<AddColumnWire> for AddColumnPayload {
                     .ok_or_else(|| invalid("malformed operation payload"))?;
                 (name, ty)
             }
-            _ => {
-                return Err(invalid(
-                    "\"column\" is the name and the type, as in [\"price\", \"decimal(10,2)?\"]",
-                ));
-            }
+            _ => return Err(add_column_form()),
         };
         Ok(Self {
             table_id: wire.table_id,

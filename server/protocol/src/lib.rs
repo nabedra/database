@@ -5,6 +5,7 @@ mod exact_count;
 pub mod functions;
 pub mod migration_interchange;
 pub mod plan;
+pub mod plan_query;
 pub mod protocol;
 pub mod query_semantics;
 mod queue_error;

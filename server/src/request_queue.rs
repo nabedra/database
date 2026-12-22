@@ -336,7 +336,23 @@ fn initial_read_reservation(
     estimate_unlimited_collects: bool,
 ) -> Option<usize> {
     match operation {
-        protocol::Operation::Count(_) | protocol::Operation::Explain(_) => Some(SMALL_RESULT_BYTES),
+        protocol::Operation::Count(_)
+        | protocol::Operation::Explain(_)
+        | protocol::Operation::CountPlan(_)
+        | protocol::Operation::ExplainPlan(_) => Some(SMALL_RESULT_BYTES),
+        // The same estimate for a plan. The next part of a result has no size of its own.
+        protocol::Operation::CollectPlan(payload) => {
+            let unlimited =
+                estimate_unlimited_collects.then_some(ESTIMATED_UNLIMITED_COLLECT_ROWS);
+            let (rows, columns) = match payload {
+                protocol::PlanPayload::Plan(query) => planned_size(&query.plan),
+                protocol::PlanPayload::Next(_) => (None, None),
+            };
+            Some(result_reservation(
+                rows.or(unlimited),
+                columns.unwrap_or(UNPROJECTED_COLUMNS),
+            ))
+        }
         protocol::Operation::Collect(payload) => {
             // Column count and row limit estimate the typical size. Variable
             // values can exceed this estimate and must obtain more capacity.
@@ -353,28 +369,48 @@ fn initial_read_reservation(
                     .map(|limit| limit.as_u64().unwrap_or(u64::MAX))
                     .or(estimate_unlimited_collects.then_some(ESTIMATED_UNLIMITED_COLLECT_ROWS)),
             };
-            Some(rows.map_or(protocol::MAX_BODY_BYTES, |rows| {
-                let columns = match &query.aggregates {
-                    Some(aggregates) => {
-                        (aggregates.len() + query.group_by.as_ref().map_or(0, Vec::len)) as u64
-                    }
-                    None => query
-                        .select
-                        .as_ref()
-                        .map_or(UNPROJECTED_COLUMNS, |fields| fields.len() as u64),
-                };
-                (rows
-                    .saturating_mul(columns)
-                    .saturating_mul(ESTIMATED_CELL_BYTES)
-                    .clamp(
-                        MIN_VARIABLE_RESULT_BYTES as u64,
-                        protocol::MAX_BODY_BYTES as u64,
-                    )) as usize
-            }))
+            let columns = match &query.aggregates {
+                Some(aggregates) => {
+                    (aggregates.len() + query.group_by.as_ref().map_or(0, Vec::len)) as u64
+                }
+                None => query
+                    .select
+                    .as_ref()
+                    .map_or(UNPROJECTED_COLUMNS, |fields| fields.len() as u64),
+            };
+            Some(result_reservation(rows, columns))
         }
         operation if !operation.is_mutation() => Some(MIN_VARIABLE_RESULT_BYTES),
         _ => None,
     }
+}
+
+fn result_reservation(rows: Option<u64>, columns: u64) -> usize {
+    rows.map_or(protocol::MAX_BODY_BYTES, |rows| {
+        rows.saturating_mul(columns)
+            .saturating_mul(ESTIMATED_CELL_BYTES)
+            .clamp(
+                MIN_VARIABLE_RESULT_BYTES as u64,
+                protocol::MAX_BODY_BYTES as u64,
+            ) as usize
+    })
+}
+
+/// The rows a plan's limits allow, and the columns its last `select` leaves.
+fn planned_size(plan: &nabedra_protocol::plan::Plan) -> (Option<u64>, Option<u64>) {
+    use nabedra_protocol::plan::Step;
+    let (mut rows, mut columns) = (None, None);
+    for step in &plan.steps {
+        match step {
+            Step::Limit { rows: most, per, .. } if per.is_empty() => {
+                rows = Some(rows.map_or(*most, |rows: u64| rows.min(*most)));
+            }
+            Step::Select(selected) => columns = Some(selected.len() as u64),
+            Step::Join { .. } | Step::Union(_) | Step::Explode(_) => (rows, columns) = (None, None),
+            _ => {}
+        }
+    }
+    (rows, columns)
 }
 
 #[derive(Default)]

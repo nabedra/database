@@ -26,7 +26,10 @@ pub(crate) fn operation_table_id(operation: &Operation) -> Option<Uuid> {
         | Operation::Describe(_)
         | Operation::DescribeId(_)
         | Operation::List(_)
-        | Operation::ListPage(_) => return None,
+        | Operation::ListPage(_)
+        | Operation::CollectPlan(_)
+        | Operation::CountPlan(_)
+        | Operation::ExplainPlan(_) => return None,
     })
 }
 
