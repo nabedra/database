@@ -1879,6 +1879,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nabedra-columnar"
+version = "0.5.1"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-ipc",
+ "arrow-schema",
+ "arrow-select",
+ "chrono",
+ "chrono-tz",
+ "hashbrown",
+ "num-bigint",
+ "parquet",
+ "regex",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "nabedra-database"
 version = "0.5.1"
 dependencies = [

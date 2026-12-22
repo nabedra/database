@@ -14,7 +14,7 @@ include = ["/src/", "/tests/", "/examples/", "/Cargo.lock", "/README.md", "/LICE
 
 [workspace]
 # `nabedra-kv` builds and tests alone: `cargo test -p nabedra-kv`.
-members = [".", "kv", "check", "rt", "protocol", "resources", "oltp-types", "transport", "oltp-storage", "oltp-replication", "sim", "sim-oltp"]
+members = [".", "kv", "columnar", "check", "rt", "protocol", "resources", "oltp-types", "transport", "oltp-storage", "oltp-replication", "sim", "sim-oltp"]
 # Plain `cargo build` and `cargo test` here build only the server, as before `sim` joined.
 # The simulation crates are members but never default members: they enable
 # `nabedra-rt/sim`, which `src/main.rs` refuses to compile. Name them with `-p`.
@@ -27,6 +27,7 @@ readme = "README.md"
 
 [workspace.dependencies]
 nabedra-check = { path = "check", version = "=0.5.1" }
+nabedra-columnar = { path = "columnar", version = "=0.5.1" }
 nabedra-database = { path = ".", version = "=0.5.1", default-features = false }
 nabedra-kv = { path = "kv", version = "=0.5.1" }
 nabedra-oltp-replication = { path = "oltp-replication", version = "=0.5.1" }
