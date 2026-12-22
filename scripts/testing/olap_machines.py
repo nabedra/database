@@ -128,7 +128,7 @@ def address_of(container, network):
 
 
 class Machine:
-    def __init__(self, name, binary, *, access=True, trusts=False):
+    def __init__(self, name, binary, *, access=True, tells=()):
         self.name = PREFIX + name
         secret = STORE_SECRET if access else 'x' * 40
         run('docker', 'run', '-d', '--init', '--name', self.name, '--network', NETWORK, '--memory', '3g', '--cpus', '2',
@@ -137,7 +137,7 @@ class Machine:
             '-w', '/root', '-e', 'PYTHONPATH=/opt/nabedra', '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', f'AWS_ENDPOINT_URL=http://{PREFIX}store:9000', '-e', 'AWS_REGION=us-east-1',
             '-e', f'AWS_ACCESS_KEY_ID={STORE_KEY}', '-e', f'AWS_SECRET_ACCESS_KEY={secret}',
-            *(['-e', 'NABEDRA_TEST_TRUST_ANY_MACHINE=1'] if trusts else []),
+            *(part for name, value in dict(tells).items() for part in ('-e', f'{name}={value}')),
             '-e', 'AWS_EC2_METADATA_DISABLED=true', '-e', 'NABEDRA_S3_FORCE_PATH_STYLE=true', IMAGE, 'sleep', 'infinity')
         run('docker', 'network', 'connect', BUCKET_NETWORK, self.name)
         self.shell('printf \'#!/bin/sh\\nexec python3 -m nabedra.cli "$@"\\n\' > /usr/local/bin/nabedra; '
@@ -281,7 +281,8 @@ class Journey:
         lines, token, _ = self.invite()
         lines[0] = lines[0].replace(token, changed(token, 34, 37))
         for trusts in (False, True):
-            machine = self.machine(f'i{int(trusts)}', self.options.trusting.resolve(), trusts=trusts)
+            machine = self.machine(f'i{int(trusts)}', self.options.trusting.resolve(),
+                                   tells={'NABEDRA_TEST_TRUST_ANY_MACHINE': 1} if trusts else {})
             joined, _ = self.enter(machine, lines)
             name = 'a build that trusts any machine is caught' if trusts else 'the same build that checks is refused'
             self.record(name, (joined.returncode == 0) == trusts, said=(joined.stdout + joined.stderr).strip()[:300])
@@ -296,7 +297,6 @@ class Journey:
         revoked, _, name = self.invite()
         self.first.shell(f'nabedra database invite --revoke {name}')
         typed = token[:40] + ('0' if token[40] != '0' else '1') + token[41:]
-        other = self.options.other_version
         cases = {
             'a used token': (self.used, 'used', {}),
             'an expired token': (ended, 'ended|expired', {}),
@@ -308,9 +308,9 @@ class Journey:
             'an address where nobody is': (line(token, self.first.address.rpartition('.')[0] + '.250:8000'), 'answers', {}),
             'a machine without access to the bucket': (fresh, 'may not|access', {'access': False}),
         }
-        if other:
-            cases['another version'] = ([fresh[0].replace('nabedra database', 'nabedra-db machine'), ''], 'Install',
-                                        {'binary': other.resolve()})
+        if self.options.trusting:
+            cases['another version'] = (fresh, 'has 0.0.1. Install', {
+                'binary': self.options.trusting.resolve(), 'tells': {'NABEDRA_TEST_VERSION': '0.0.1'}})
         time.sleep(4)
         before = set(self.members())
 
@@ -472,8 +472,7 @@ def clean():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=ROOT / 'server/target/release/nabedra-db')
-    parser.add_argument('--other-version', type=Path, help='a nabedra-db of another version')
-    parser.add_argument('--trusting', type=Path, help='a nabedra-db with the feature test-hooks, for the negative control')
+    parser.add_argument('--trusting', type=Path, help='a nabedra-db with the feature test-hooks, for the negative control and another version')
     parser.add_argument('--steps', default='grow,refuse,restart,leave,many,secrets_stay,first_leaves')
     parser.add_argument('--many', type=int, default=20)
     parser.add_argument('--logs', type=Path, default=ROOT / 'target/testing-logs/olap-machines')

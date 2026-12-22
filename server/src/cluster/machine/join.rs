@@ -38,6 +38,16 @@ use tokio::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn version() -> String {
+    // The join journey needs a machine of another version.
+    #[cfg(feature = "test-hooks")]
+    if let Ok(version) = std::env::var("NABEDRA_TEST_VERSION") {
+        return version;
+    }
+    VERSION.into()
+}
+
 /// Joining works or says why not within this time.
 const JOIN: Duration = Duration::from_secs(9);
 const REACH: Duration = Duration::from_secs(2);
@@ -239,7 +249,7 @@ async fn enter(
     // The real numbers depend on settings this machine does not have yet.
     let mut question = Question {
         secret: super::hex(&token.secret),
-        version: VERSION.into(),
+        version: version(),
         address: here.reached_at,
         resources: WorkerResources::default(),
     };
