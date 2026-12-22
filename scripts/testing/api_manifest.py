@@ -17,8 +17,8 @@ import tomllib
 import typing
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = ("", "agg", "cache", "client", "errors", "events", "events.sink",
-           "expr", "query", "stream", "table", "validation")
+MODULES = ("", "cache", "client", "columns", "errors", "events", "events.sink", "models",
+           "query", "stream", "table", "validation")
 # The root also re-exports management and gateway APIs, outside this snapshot.
 ROOT_EXCLUSIONS = {
     "AwsCredentials", "AwsCredentialsOptions", "AwsCredentialsProvider", "Cluster",

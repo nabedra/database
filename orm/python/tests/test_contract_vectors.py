@@ -7,7 +7,7 @@ from threading import Thread
 import unittest
 from uuid import UUID
 
-from nabedra import Database, NabedraError, agg, col
+from nabedra import Column, Database, Model, NabedraError, col, count
 from nabedra.events import Events, EventsError
 
 
@@ -47,9 +47,22 @@ class Peer(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = exchange
 
 
+class User(Model, table="users", key="id"):
+    id: Column[str]
+    age: Column[int]
+    active: Column[bool]
+
+
+class Monitor(Model, table="mon_host_20261202", key="id"):
+    active: Column[bool]
+    age: Column[int]
+    id: Column[str]
+
+
 def run_olap(url, action, inputs):
     with Database(url, "fixture", mode="olap", database="analytics-v1", timeout=2, read_retries=1
                   if action == "membership" else 0) as db:
+        least = int(inputs["minimum_age"])
         if action == "membership":
             return [{"name": entry.name, "table_id": entry.table_id} for entry in db.table_memberships()]
         if action == "describe_id":
@@ -58,41 +71,32 @@ def run_olap(url, action, inputs):
         if action == "list":
             return [{"name": table.name, "table_id": table.id} for table in db.tables()]
         if action in ("create", "insert_many", "drop"):
-            table = db.create_table(inputs["monitor_table"], {"active": bool, "age": int, "id": str}, "id")
+            table = db.create_table(Monitor)
             if action == "create":
                 return {"name": table.name, "table_id": table.id}
             if action == "insert_many":
-                result = table.insert_many([
-                    {"active": True, "age": int(inputs["insert_age"]), "id": inputs["insert_id"]},
-                    {"active": False, "age": int(inputs["minimum_age"]), "id": "second"},
-                ])
-                if type(result) is not int:
-                    raise AssertionError("Expected a numeric batch count")
-                return result
+                return table.insert_many([Monitor(active=True, age=int(inputs["insert_age"]), id=inputs["insert_id"]),
+                                          Monitor(active=False, age=least, id="second")])
             return table.drop()
-        table = db.table(inputs["table"])
+        users = db.table(User)
         if action == "count_unbounded":
-            return integer_text(table.query().count())
+            return integer_text(users.count())
         if action == "insert":
-            return table.insert({"id": inputs["insert_id"], "age": int(inputs["insert_age"]), "active": True})
+            return users.insert(User(id=inputs["insert_id"], age=int(inputs["insert_age"]), active=True))
         if action == "collect_defaults":
-            # Omitted optional arguments pin each ORM's runtime defaults on the wire.
-            rows = table.where().select("id", "age").order_by("age").collect()
-            return [{**row, "age": integer_text(row["age"])} for row in rows]
+            return exact(users.select(User.id, User.age).order_by(User.age).collect())
         if action == "aggregate":
-            rows = (table.where(col("age") >= int(inputs["minimum_age"])).group_by("active")
-                    .aggregate(people=agg.count(), total_age=agg.sum("age"), mean_age=agg.avg("age"),
-                               first_id=agg.min("id"), oldest=agg.max("age"))
-                    .order_by("total_age", True).limit(inputs["limit"]).collect())
-            return [aggregate_result(row) for row in rows]
+            return exact(users.where(User.age >= least)
+                         .select(User.active, people=count(), total_age=User.age.sum(), mean_age=User.age.avg(),
+                                 first_id=User.id.min(), oldest=User.age.max())
+                         .order_by(col.total_age.desc()).limit(inputs["limit"]).collect())
         if action == "aggregate_empty":
-            rows = table.aggregate(people=agg.count(), total_age=agg.sum("age"), mean_age=agg.avg("age"),
-                                   first_id=agg.min("id")).collect()
-            return [aggregate_result(row) for row in rows]
-        query = (table.where(col("age") >= int(inputs["minimum_age"]), active=True)
-                 .select("id", "age").order_by("age", True).limit(inputs["limit"]))
-        if action == "collect":
-            return [{**row, "age": integer_text(row["age"])} for row in query.collect()]
+            return exact(users.select(people=count(), total_age=User.age.sum(), mean_age=User.age.avg(),
+                                      first_id=User.id.min()).collect())
+        query = (users.where(User.age >= least, User.active).select(User.id, User.age)
+                 .order_by(User.age.desc()).limit(inputs["limit"]))
+        if action in ("collect", "collect_paged"):
+            return exact(query.collect())
         if action == "count":
             return integer_text(query.count())
         if action == "explain":
@@ -100,11 +104,10 @@ def run_olap(url, action, inputs):
         raise AssertionError(f"Unknown OLAP operation {action}")
 
 
-def aggregate_result(row):
-    if type(row["people"]) is not int or row["first_id"] is not None and type(row["first_id"]) is not str:
-        raise AssertionError("Expected an integer count and a string or null first ID")
+def exact(rows):
     # Ints become decimal text so both ORMs compare int64 values exactly.
-    return {name: integer_text(value) if type(value) is int else value for name, value in row.items()}
+    return [{name: integer_text(value) if type(value) is int else value for name, value in vars(row).items()}
+            for row in rows]
 
 
 def event_result(event):

@@ -14,7 +14,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.create\",\"payload\":{\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\"}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.create\",\"payload\":{\"name\":\"mon_host_20261202\",\"columns\":[[\"active\",\"bool\"],[\"age\",\"int\"],[\"id\",\"text\"]],\"key\":\"id\",\"format\":\"parquet\"}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -23,7 +23,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000011\",\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\",\"column_ids\":{\"active\":1,\"age\":2,\"id\":3}}}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000011\",\"name\":\"mon_host_20261202\",\"columns\":[[\"active\",\"bool\"],[\"age\",\"int\"],[\"id\",\"text\"]],\"key\":\"id\",\"format\":\"parquet\"}}"
       },
       "result": {
         "name": "mon_host_20261202",
@@ -37,7 +37,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.insert_many\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000011\",\"rows\":[{\"active\":true,\"age\":9223372036854775807,\"id\":\"雪\"},{\"active\":false,\"age\":9007199254740993,\"id\":\"second\"}]}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.insert_many\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000011\",\"columns\":[\"active\",\"age\",\"id\"],\"values\":[[true,false],[9223372036854775807,9007199254740993],[\"雪\",\"second\"]]}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -84,7 +84,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"00000000-0000-0000-0000-000000000011\",\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\",\"column_ids\":{\"active\":1,\"age\":2,\"id\":3}}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"00000000-0000-0000-0000-000000000011\",\"name\":\"mon_host_20261202\",\"columns\":[[\"active\",\"bool\"],[\"age\",\"int\"],[\"id\",\"text\"]],\"key\":\"id\",\"format\":\"parquet\"}]}"
       },
       "result": [
         {
@@ -211,7 +211,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000010\",\"name\":\"users\",\"schema\":{\"id\":\"utf8\",\"age\":\"int64\",\"active\":\"bool\"},\"key\":\"id\",\"format\":\"parquet\",\"nullable_columns\":[\"age\"],\"column_ids\":{\"id\":1,\"age\":2,\"active\":3}}}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000010\",\"name\":\"users\",\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"],[\"active\",\"bool\"]],\"key\":\"id\",\"format\":\"parquet\"}}"
       },
       "result": {
         "name": "users",
@@ -225,7 +225,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":null,\"filter\":null,\"group_by\":null,\"aggregates\":null,\"order_by\":null,\"limit\":null}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -252,7 +252,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000010\",\"name\":\"users\",\"schema\":{\"id\":\"utf8\",\"age\":\"int64\",\"active\":\"bool\"},\"key\":\"id\",\"format\":\"parquet\"}}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000010\",\"name\":\"users\",\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"],[\"active\",\"bool\"]],\"key\":\"id\",\"format\":\"parquet\"}}"
       },
       "result": null
     },
@@ -263,7 +263,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":[\"id\",\"age\"],\"filter\":{\"op\":\"and\",\"args\":[{\"op\":\"ge\",\"column\":\"age\",\"value\":9007199254740993},{\"op\":\"eq\",\"column\":\"active\",\"value\":true}]},\"group_by\":null,\"aggregates\":null,\"order_by\":{\"column\":\"age\",\"desc\":true},\"limit\":2}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -272,7 +272,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"雪\",\"age\":9223372036854775807}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"]],\"values\":[[\"雪\"],[9223372036854775807]],\"next\":null}}"
       },
       "result": [
         {
@@ -288,7 +288,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":[\"id\",\"age\"],\"filter\":{\"op\":\"and\",\"args\":[{\"op\":\"ge\",\"column\":\"age\",\"value\":9007199254740993},{\"op\":\"eq\",\"column\":\"active\",\"value\":true}]},\"group_by\":null,\"aggregates\":null,\"order_by\":{\"column\":\"age\",\"desc\":true},\"limit\":2}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -308,7 +308,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.explain\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":[\"id\",\"age\"],\"filter\":{\"op\":\"and\",\"args\":[{\"op\":\"ge\",\"column\":\"age\",\"value\":9007199254740993},{\"op\":\"eq\",\"column\":\"active\",\"value\":true}]},\"group_by\":null,\"aggregates\":null,\"order_by\":{\"column\":\"age\",\"desc\":true},\"limit\":2}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.explain\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -328,7 +328,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.insert\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"row\":{\"id\":\"雪\",\"age\":9223372036854775807,\"active\":true}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.insert_many\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"],\"values\":[[\"雪\"],[9223372036854775807],[true]]}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -337,7 +337,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":null}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":1}"
       },
       "result": null
     },
@@ -348,7 +348,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":[\"id\",\"age\"],\"filter\":null,\"group_by\":null,\"aggregates\":null,\"order_by\":{\"column\":\"age\",\"desc\":false},\"limit\":null}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"asc\",[\"col\",1]]]}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -357,7 +357,7 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"雪\",\"age\":9223372036854775807}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"]],\"values\":[[\"雪\"],[9223372036854775807]],\"next\":null}}"
       },
       "result": [
         {
@@ -373,7 +373,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":null,\"filter\":{\"op\":\"ge\",\"column\":\"age\",\"value\":9007199254740993},\"group_by\":[\"active\"],\"aggregates\":[{\"name\":\"people\",\"fn\":\"count\",\"column\":null},{\"name\":\"total_age\",\"fn\":\"sum\",\"column\":\"age\"},{\"name\":\"mean_age\",\"fn\":\"avg\",\"column\":\"age\"},{\"name\":\"first_id\",\"fn\":\"min\",\"column\":\"id\"},{\"name\":\"oldest\",\"fn\":\"max\",\"column\":\"age\"}],\"order_by\":{\"column\":\"total_age\",\"desc\":true},\"limit\":2}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]]]},{\"do\":\"select\",\"columns\":[[\"active\",[\"col\",2]],[\"people\",[\"count_rows\"]],[\"total_age\",[\"sum\",[\"col\",1]]],[\"mean_age\",[\"avg\",[\"col\",1]]],[\"first_id\",[\"min\",[\"col\",0]]],[\"oldest\",[\"max\",[\"col\",1]]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",2]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -382,12 +382,12 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"active\":true,\"people\":\"18446744073709551617\",\"total_age\":9223372036854775806,\"mean_age\":4.611686018427388e+18,\"first_id\":\"9007199254740993\",\"oldest\":4611686018427387903}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"active\",\"bool\"],[\"people\",\"int\"],[\"total_age\",\"int\"],[\"mean_age\",\"float\"],[\"first_id\",\"text\"],[\"oldest\",\"int\"]],\"values\":[[true],[9007199254740993],[9223372036854775806],[4.611686018427388e+18],[\"9007199254740993\"],[4611686018427387903]],\"next\":null}}"
       },
       "result": [
         {
           "active": true,
-          "people": "18446744073709551617",
+          "people": "9007199254740993",
           "total_age": "9223372036854775806",
           "mean_age": 4.611686018427388e+18,
           "first_id": "9007199254740993",
@@ -402,7 +402,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":null,\"filter\":null,\"group_by\":null,\"aggregates\":[{\"name\":\"people\",\"fn\":\"count\",\"column\":null},{\"name\":\"total_age\",\"fn\":\"sum\",\"column\":\"age\"},{\"name\":\"mean_age\",\"fn\":\"avg\",\"column\":\"age\"},{\"name\":\"first_id\",\"fn\":\"min\",\"column\":\"id\"}],\"order_by\":null,\"limit\":null}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"select\",\"columns\":[[\"people\",[\"count_rows\"]],[\"total_age\",[\"sum\",[\"col\",1]]],[\"mean_age\",[\"avg\",[\"col\",1]]],[\"first_id\",[\"min\",[\"col\",0]]]]}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -411,14 +411,64 @@
       },
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"people\":\"0\",\"total_age\":0,\"mean_age\":null,\"first_id\":null}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"people\",\"int\"],[\"total_age\",\"int?\"],[\"mean_age\",\"float?\"],[\"first_id\",\"text?\"]],\"values\":[[0],[null],[null],[null]],\"next\":null}}"
       },
       "result": [
         {
           "people": "0",
-          "total_age": "0",
+          "total_age": null,
           "mean_age": null,
           "first_id": null
+        }
+      ]
+    },
+    "collect_first": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"]],\"values\":[[\"雪\"],[9223372036854775807]],\"next\":\"r1.2\"}}"
+      },
+      "result": null
+    },
+    "collect_paged": {
+      "setup": [
+        "describe",
+        "collect_first"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"next\":\"r1.2\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"]],\"values\":[[\"b\"],[1]],\"next\":null}}"
+      },
+      "result": [
+        {
+          "id": "雪",
+          "age": "9223372036854775807"
+        },
+        {
+          "id": "b",
+          "age": "1"
         }
       ]
     }
@@ -821,25 +871,11 @@
       }
     },
     {
-      "name": "count exceeds limit",
-      "operation": "count",
-      "response": {
-        "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":\"3\"}"
-      },
-      "error": {
-        "type": "ProtocolError",
-        "status_code": 200,
-        "code": "protocol_error",
-        "outcome": null
-      }
-    },
-    {
       "name": "projected int64 exceeds range",
       "operation": "collect",
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"雪\",\"age\":9223372036854775808}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"]],\"values\":[[\"雪\"],[9223372036854775808]],\"next\":null}}"
       },
       "error": {
         "type": "ProtocolError",
@@ -849,11 +885,11 @@
       }
     },
     {
-      "name": "row has an unexpected column",
+      "name": "result has an unexpected column",
       "operation": "collect",
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"雪\",\"age\":1,\"active\":true}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"],[\"active\",\"bool\"]],\"values\":[[\"雪\"],[1],[true]],\"next\":null}}"
       },
       "error": {
         "type": "ProtocolError",
@@ -919,15 +955,15 @@
       }
     },
     {
-      "name": "aggregates carry group keys, then aggregates in request order",
+      "name": "groups and totals in one select",
       "operation": "aggregate"
     },
     {
-      "name": "an aggregate without group_by over no rows has null avg and min",
+      "name": "totals over no rows are empty and a count is 0",
       "operation": "aggregate_empty"
     },
     {
-      "name": "the server rejects an aggregate query",
+      "name": "the server rejects totals",
       "operation": "aggregate",
       "response": {
         "status": 400,
@@ -941,11 +977,11 @@
       }
     },
     {
-      "name": "a grouped aggregate is never null",
+      "name": "a total over a group is never empty",
       "operation": "aggregate",
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"active\":true,\"people\":\"2\",\"total_age\":2,\"mean_age\":null,\"first_id\":\"雪\",\"oldest\":1}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"active\",\"bool\"],[\"people\",\"int\"],[\"total_age\",\"int\"],[\"mean_age\",\"float?\"],[\"first_id\",\"text\"],[\"oldest\",\"int\"]],\"values\":[[true],[2],[2],[null],[\"雪\"],[1]],\"next\":null}}"
       },
       "error": {
         "type": "ProtocolError",
@@ -959,7 +995,7 @@
       "operation": "aggregate_empty",
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"people\":0.0,\"total_age\":0,\"mean_age\":null,\"first_id\":null}]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"people\",\"int\"],[\"total_age\",\"int?\"],[\"mean_age\",\"float?\"],[\"first_id\",\"text?\"]],\"values\":[[0.0],[null],[null],[null]],\"next\":null}}"
       },
       "error": {
         "type": "ProtocolError",
@@ -969,11 +1005,11 @@
       }
     },
     {
-      "name": "an aggregate without group_by returns one row",
-      "operation": "aggregate_empty",
+      "name": "columns of different lengths",
+      "operation": "collect",
       "response": {
         "status": 200,
-        "body": "{\"request_id\":\"@request_id\",\"data\":[]}"
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"]],\"values\":[[\"雪\"],[1,2]],\"next\":null}}"
       },
       "error": {
         "type": "ProtocolError",
@@ -981,6 +1017,38 @@
         "code": "protocol_error",
         "outcome": null
       }
+    },
+    {
+      "name": "a column with another type",
+      "operation": "collect",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"text\"]],\"values\":[[\"雪\"],[\"1\"]],\"next\":null}}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "an empty value where the type has none",
+      "operation": "collect",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"columns\":[[\"id\",\"text\"],[\"age\",\"int\"]],\"values\":[[\"雪\"],[null]],\"next\":null}}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "the next part is asked for with its text alone",
+      "operation": "collect_paged"
     }
   ]
 }

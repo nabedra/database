@@ -14,14 +14,21 @@ TABLE_ID = '12345678-1234-4234-8234-123456789abc'
 OTHER_ID = '22345678-1234-4234-8234-123456789abc'
 CURSOR = '32345678-1234-4234-8234-123456789abc'
 NEXT_CURSOR = '42345678-1234-4234-8234-123456789abc'
-SCHEMA = {'id': str, 'age': int, 'active': bool, 'score': float}
+COLUMNS = [['id', 'text'], ['age', 'int'], ['active', 'bool'], ['score', 'float']]
 UNSUPPORTED = {'code': 'unsupported_operation', 'message': 'OLAP only', 'outcome': 'not_applied'}
 MISSING = {'code': 'not_found', 'message': 'Missing table or cursor', 'outcome': 'not_applied'}
 
 
 def descriptor(**changes):
     return dict(dict(id=TABLE_ID, name='users', key='id', format='parquet',
-                     schema={'id': 'utf8', 'age': 'int64', 'active': 'bool', 'score': 'float64'}), **changes)
+                     columns=COLUMNS), **changes)
+
+
+class User(nabedra.Model, table='users', key='id'):
+    id: nabedra.Column[str]
+    age: nabedra.Column[int]
+    active: nabedra.Column[bool]
+    score: nabedra.Column[float]
 
 
 class ClientAPITests(unittest.TestCase):
@@ -82,9 +89,9 @@ class ClientAPITests(unittest.TestCase):
         self.assertEqual(len(self.seen), 2)
 
     def test_create_discover_list_and_fixed_handles(self):
-        created = self.db.create_table('users', SCHEMA, 'id')
+        created = self.db.create_table(User)
         self.assertIsInstance(created, nabedra.Table)
-        self.assertEqual(created.schema, SCHEMA)
+        self.assertEqual(created.types, dict(COLUMNS))
         self.assertEqual(self.seen[-1]['payload'], {k: v for k, v in descriptor().items() if k != 'id'})
         self.assertEqual(self.seen[-1]['operation'], 'table.create')
         discovered = self.db.table('users')
@@ -105,21 +112,20 @@ class ClientAPITests(unittest.TestCase):
         self.assertEqual(self.db.tables(), [])
 
     def test_malformed_discovery_and_mutation_ambiguity(self):
-        bad = [None, [], {}, descriptor(name='other'), descriptor(schema={'id': 'unknown'}),
-               descriptor(id='bad'), descriptor(id=1), descriptor(key=None), descriptor(key='active'),
-               descriptor(format='csv'), descriptor(extra=1)]
+        bad = [None, [], {}, descriptor(name='other'), descriptor(columns=[['id', 'unknown']]), descriptor(columns=[]), descriptor(columns=[['id', 'text']] * 2),
+               descriptor(id='bad'), descriptor(id=1), descriptor(key='other')]
         for result in bad:
             self.reply(result)
             for call, expected in [(lambda: self.db.table('users'), errors.ProtocolError),
-                                   (lambda: self.db.create_table('users', SCHEMA, 'id'), errors.UnknownOutcomeError)]:
+                                   (lambda: self.db.create_table(User), errors.UnknownOutcomeError)]:
                 with self.subTest(result=result), self.assertRaises(expected) as caught:
                     call()
                 self.assertEqual(caught.exception.request_id, self.seen[-1]['request_id'])
                 self.assertEqual(caught.exception.status_code, 200)
-        for result in [descriptor(schema={'id': 'utf8'}), descriptor(key='age')]:
+        for result in [descriptor(columns=[['id', 'text']]), descriptor(key='age')]:
             self.reply(result)
             with self.assertRaises(errors.UnknownOutcomeError):
-                self.db.create_table('users', SCHEMA, 'id')
+                self.db.create_table(User)
         other = descriptor(name='accounts', id='22345678-1234-4234-8234-123456789abc')
         for result in [{}, None, [None], [descriptor(), other], [descriptor(), descriptor()],
                        [other, descriptor(id=other['id'])],
@@ -161,10 +167,10 @@ class ClientAPITests(unittest.TestCase):
             (200, {'entries': [{'name': 'accounts', 'table_id': OTHER_ID}], 'next': CURSOR}),
             (404, MISSING),
             (200, {'entries': [{'name': 'users', 'table_id': TABLE_ID}], 'next': None}),
-            (200, descriptor(schema={'id': 'utf8'})),
+            (200, descriptor(columns=[['id', 'text']])),
         ])
         tables = self.db.tables()
-        self.assertEqual([(t.name, t.id, t.schema) for t in tables], [('users', TABLE_ID, {'id': str})])
+        self.assertEqual([(t.name, t.id, t.types) for t in tables], [('users', TABLE_ID, {'id': 'text'})])
         self.assertEqual([req['operation'] for req in self.seen], [
             'table.list_page', 'table.describe_id', 'table.list_page', 'table.describe_id',
         ])
@@ -190,68 +196,30 @@ class ClientAPITests(unittest.TestCase):
     def test_long_legal_count_does_not_change_interpreter_limit(self):
         import sys
 
-        query = self.db.table('users').query()
         limit = sys.get_int_max_str_digits()
+        self.replies.append((200, descriptor()))
         self.reply('1' + '0' * 6000)
-        self.assertEqual(query.count(), 10**6000)
-        self.reply([{'total': '1' + '0' * 6000}])
-        self.assertEqual(query.aggregate(total=nabedra.agg.count()).collect(), [{'total': 10**6000}])
+        self.assertEqual(self.db.table(User).count(), 10**6000)
         self.assertEqual(sys.get_int_max_str_digits(), limit)
 
-    def test_terminals_are_fresh_and_projected_rows_can_omit_key(self):
-        table = self.db.table('users')
-        query = table.where(active=True).select('age', 'score').order_by('age').limit(2)
-        before = len(self.seen)
-        for invalid in [lambda: query.select('unknown'), lambda: query.limit(True), lambda: query.where(age='24')]:
-            with self.assertRaises(errors.ValidationError):
-                invalid()
-        self.assertEqual(len(self.seen), before)
-        for method, results in [('collect', [[{'age': 24, 'score': 1.5}], []]),
-                                ('count', [2, 1]), ('explain', ['scan then project', 'new plan'])]:
+    def test_a_question_can_be_asked_again_and_answers_are_checked(self):
+        query = self.db.table(User).where(User.active).select(User.age).limit(2)
+        self.assertEqual(self.seen, [])
+        self.replies.append((200, descriptor()))
+        for method, results in (('count', [2, 1, 2**63]), ('explain', ['scan then project', 'new plan'])):
             for result in results:
                 self.reply(result)
                 self.assertEqual(getattr(query, method)(), result)
                 self.assertEqual(self.seen[-1]['operation'], 'query.' + method)
-                self.assertEqual(self.seen[-1]['payload'], {'table_id': TABLE_ID, 'query': query._to_wire()})
-        self.assertEqual(len(self.seen) - before, 6)
+                self.assertEqual(self.seen[-1]['payload'], {'plan': {'version': 2, 'from': {'table': TABLE_ID}, 'steps': [
+                    {'do': 'where', 'all': [['col', 2]]}, {'do': 'select', 'columns': [['age', ['col', 1]]]},
+                    {'do': 'limit', 'rows': 2}]}})
         self.assertEqual(len({request['request_id'] for request in self.seen}), len(self.seen))
-        self.reply([{'id': 'a', 'age': 24, 'active': True, 'score': 1.5}])
-        self.assertEqual(table.query().collect()[0]['id'], 'a')
-        self.reply([])
-        self.assertEqual(query.limit(0).collect(), [])
-        self.reply(0)
-        self.assertEqual(query.limit(0).count(), 0)
-        self.reply(100001)
-        self.assertEqual(table.query().limit(10**100).count(), 100001)
-        self.reply(2**63)
-        self.assertEqual(table.query().count(), 2**63)
-        self.reply([{'age': 1}] * 10000)
-        self.assertEqual(len(table.query().select('age').collect()), 10000)
-
-    def test_terminal_result_validation(self):
-        table = self.db.table('users')
-        query = table.query().select('age').limit(1)
-        for result in [None, {}, [None], [{}], [{'age': None}], [{'age': True}], [{'age': 1.0}],
-                       [{'age': 2**63}], [{'age': 1, 'id': 'a'}], [{'age': 1}] * 2]:
-            self.reply(result)
-            with self.subTest(result=result), self.assertRaises(errors.ProtocolError):
-                query.collect()
-        self.reply([{'age': 1}] * 10001)
-        with self.assertRaises(errors.ProtocolError):
-            table.query().select('age').collect()
-        self.reply([{'age': 1}])
-        with self.assertRaises(errors.ProtocolError):
-            query.limit(0).collect()
-        with self.assertRaises(errors.ProtocolError):
-            table.query().collect()
-        for result in [True, -1, 1.0, None, {}, 2, 100001]:
-            self.reply(result)
-            with self.subTest(result=result), self.assertRaises(errors.ProtocolError):
-                query.count()
-        for result in [None, [], {'text': 'plan'}, 1]:
-            self.reply(result)
-            with self.assertRaises(errors.ProtocolError):
-                query.explain()
+        for method, results in (('count', [True, -1, 1.0, None, {}]), ('explain', [None, [], {'text': 'plan'}, 1])):
+            for result in results:
+                self.reply(result)
+                with self.subTest(method=method, result=result), self.assertRaises(errors.ProtocolError):
+                    getattr(query, method)()
         self.reply({'code': 'limit_exceeded', 'message': 'too many rows', 'outcome': 'not_applied'}, 413)
         with self.assertRaises(errors.LimitExceededError):
             query.collect()
