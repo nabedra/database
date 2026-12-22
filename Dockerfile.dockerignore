@@ -9,6 +9,8 @@
 !server/check/Cargo.toml
 !server/rt/Cargo.toml
 !server/rt/src/
+!server/swim/Cargo.toml
+!server/swim/src/
 !server/protocol/Cargo.toml
 !server/protocol/src/
 !server/resources/Cargo.toml
