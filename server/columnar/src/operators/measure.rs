@@ -64,6 +64,10 @@ pub(super) trait Measure: Send + 'static {
     fn load(&self, cell: &mut Self::Cell, from: Saved<'_>) -> Result<usize>;
     fn finish(&self, cell: &Self::Cell, times: usize, out: &mut Self::Out) -> Result<()>;
     fn done(&self, out: Self::Out) -> Result<ArrayRef>;
+    /// Any part of a cell. Reading those of many groups first, the processor waits for all at once.
+    fn touch(_: &Self::Cell) -> i64 {
+        0
+    }
     /// Bytes of a cell outside of it, where they can be many.
     fn weight(&self, _: &Self::Cell) -> usize {
         0
@@ -103,7 +107,26 @@ impl<M: Measure> Cells<M> {
             heap: 0,
         })
     }
+
+    /// How many groups to read together: all, or few when the cells are far from the processor.
+    fn step(&self, groups: usize) -> usize {
+        if self.cells.len() * size_of::<M::Cell>() > FAR {
+            NEAR
+        } else {
+            groups.max(1)
+        }
+    }
+
+    fn touch(&self, groups: &[u32]) {
+        let cells = groups.iter().map(|id| M::touch(&self.cells[*id as usize]));
+        std::hint::black_box(cells.fold(0, |all, one| all ^ one));
+    }
 }
+
+/// Bytes of cells that are no longer near the processor.
+const FAR: usize = 1 << 20;
+/// Groups whose cells are read together.
+const NEAR: usize = 64;
 
 impl<M: Measure> State for Cells<M> {
     fn grow(&mut self, groups: usize) {
@@ -113,8 +136,15 @@ impl<M: Measure> State for Cells<M> {
     }
 
     fn update(&mut self, ids: &[u32], columns: &[ArrayRef]) -> Result<()> {
-        let mut to = Grouped(&mut self.cells, ids);
-        self.heap += self.measure.feed(columns, 0..ids.len(), false, &mut to)?;
+        let step = self.step(ids.len());
+        for start in (0..ids.len()).step_by(step) {
+            let rows = start..ids.len().min(start + step);
+            if step == NEAR {
+                self.touch(&ids[rows.clone()]);
+            }
+            let mut to = Grouped(&mut self.cells, ids);
+            self.heap += self.measure.feed(columns, rows, false, &mut to)?;
+        }
         Ok(())
     }
 
@@ -146,9 +176,15 @@ impl<M: Measure> State for Cells<M> {
 
     fn finish(&self, groups: &[u32]) -> Result<ArrayRef> {
         let mut out = M::Out::default();
-        for group in groups {
-            self.measure
-                .finish(&self.cells[*group as usize], 1, &mut out)?;
+        let step = self.step(groups.len());
+        for groups in groups.chunks(step) {
+            if step == NEAR {
+                self.touch(groups);
+            }
+            for group in groups {
+                self.measure
+                    .finish(&self.cells[*group as usize], 1, &mut out)?;
+            }
         }
         self.measure.done(out)
     }
@@ -314,6 +350,10 @@ impl Measure for WholeSum {
     /// Whole numbers, or the bits of floats.
     type Out = Vec<Option<i128>>;
 
+    fn touch(cell: &WholeCell) -> i64 {
+        cell.count
+    }
+
     fn empty(&self) -> WholeCell {
         WholeCell::default()
     }
@@ -441,6 +481,10 @@ pub(super) struct FloatCell {
 impl Measure for FloatSum {
     type Cell = FloatCell;
     type Out = Vec<Option<f64>>;
+
+    fn touch(cell: &FloatCell) -> i64 {
+        cell.count
+    }
 
     fn empty(&self) -> FloatCell {
         FloatCell::default()
@@ -591,6 +635,10 @@ impl Measure for Variance {
     type Cell = VarianceCell;
     type Out = Vec<Option<f64>>;
 
+    fn touch(cell: &VarianceCell) -> i64 {
+        cell.count
+    }
+
     fn empty(&self) -> VarianceCell {
         VarianceCell::default()
     }
@@ -677,6 +725,10 @@ pub(super) struct CorrelationCell {
 impl Measure for Correlation {
     type Cell = CorrelationCell;
     type Out = Vec<Option<f64>>;
+
+    fn touch(cell: &CorrelationCell) -> i64 {
+        cell.count
+    }
 
     fn empty(&self) -> CorrelationCell {
         CorrelationCell::default()

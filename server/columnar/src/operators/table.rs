@@ -21,6 +21,14 @@ pub(super) struct Table {
     /// Numbers, or views: 15 bytes and their length, or a place in `long`.
     keys: Vec<u128>,
     long: Vec<u8>,
+    /// Numbers of the keys from `low` on, plus one, when most keys are close to each other, as ids
+    /// are. They are not in `slots`. It is never larger than the slots they would need.
+    direct: Vec<u32>,
+    low: u128,
+    /// Keys in `slots`.
+    hashed: usize,
+    /// How many keys there were when `direct` was last tried.
+    tried: usize,
 }
 
 /// Keys of a batch as the table keeps them.
@@ -73,17 +81,19 @@ impl Table {
     }
 
     pub fn size(&self) -> usize {
-        self.slots.capacity() * 8 + self.keys.capacity() * 16 + self.long.capacity()
+        self.slots.capacity() * 8
+            + self.direct.capacity() * 4
+            + self.keys.capacity() * 16
+            + self.long.capacity()
     }
 
     /// The most bytes it could hold while it takes `rows` more keys of `bytes` bytes.
     pub fn size_with(&self, rows: usize, bytes: usize) -> usize {
-        let slots = Self::slots_for(self.len() + rows);
-        let slots = if slots > self.slots.len() {
-            slots + self.slots.len()
-        } else {
-            slots
-        };
+        let mut slots = self.slots.len() + self.direct.len() / 2;
+        if Self::slots_for(self.hashed + rows) > self.slots.len() {
+            // A direct index as large as all the slots, and slots for a quarter of the keys.
+            slots += Self::slots_for(self.len() + rows) * 3 / 2;
+        }
         slots * 8 + 2 * (self.len() + rows) * 16 + 2 * (self.long.len() + bytes)
     }
 
@@ -110,8 +120,14 @@ impl Table {
             };
             self.keys.push(key);
         }
-        self.reserve(0);
-        for slot in old.slots {
+        self.hashed = self.len();
+        self.reserve(0, false);
+        let near = old.direct.iter().filter(|number| **number != 0);
+        let near = near.map(|number| {
+            let key = old.keys[*number as usize - 1];
+            hash(key, 0) >> 32 << 32 | u64::from(*number)
+        });
+        for slot in old.slots.iter().copied().chain(near) {
             let id = (slot as u32).wrapping_sub(1) as usize;
             if slot != 0 && kept[id] {
                 let tag = (slot >> 32) as u32;
@@ -119,6 +135,42 @@ impl Table {
                 self.slots[place] = u64::from(tag) << 32 | u64::from(numbers[id] + 1);
             }
         }
+    }
+
+    /// Puts most keys in a direct index, when they are close enough to each other.
+    fn index(&mut self, rows: usize) -> bool {
+        let span = 2 * Self::slots_for(self.len() + rows);
+        let low = self.keys.iter().copied().min().unwrap_or(0);
+        let near = |key: &u128| *key - low < span as u128;
+        let hashed = self.len() - self.keys.iter().filter(|key| near(key)).count();
+        if hashed > self.len() / 4 || span > 1 << 31 {
+            return false;
+        }
+        let size = Self::slots_for(hashed + rows);
+        (self.low, self.hashed) = (low, hashed);
+        self.direct = Vec::new();
+        // The last one stands for every key outside.
+        self.direct = vec![0; span + 1];
+        self.slots = vec![0; size];
+        self.shift = 32 - size.trailing_zeros();
+        for id in 0..self.keys.len() {
+            let key = self.keys[id];
+            if near(&key) {
+                self.direct[(key - low) as usize] = id as u32 + 1;
+            } else {
+                let tag = (hash(key, 0) >> 32) as u32;
+                let place = self.free(tag);
+                self.slots[place] = u64::from(tag) << 32 | (id as u64 + 1);
+            }
+        }
+        true
+    }
+
+    /// Where a number is in the direct index, if it can be there.
+    fn near(&self, key: u128) -> Option<usize> {
+        let at = key.wrapping_sub(self.low);
+        let span = self.direct.len().saturating_sub(1);
+        (at < span as u128).then_some(at as usize)
     }
 
     /// The first free place for a key.
@@ -134,10 +186,16 @@ impl Table {
         (keys * 3 / 2).next_power_of_two().max(2 * WINDOW)
     }
 
-    fn reserve(&mut self, rows: usize) {
-        let size = Self::slots_for(self.len() + rows);
+    fn reserve(&mut self, rows: usize, numbers: bool) {
+        let size = Self::slots_for(self.hashed + rows);
         if size <= self.slots.len() {
             return;
+        }
+        if numbers && self.len() >= 4 * WINDOW && self.len() >= 2 * self.tried {
+            self.tried = self.len();
+            if self.index(rows) {
+                return;
+            }
         }
         let old = std::mem::replace(&mut self.slots, vec![0; size]);
         self.shift = 32 - size.trailing_zeros();
@@ -170,6 +228,16 @@ impl Table {
     /// Puts the number of each row's key in `ids`, and the rows that brought a new key in `fresh`.
     pub fn insert(&mut self, keys: &Keys, ids: &mut Vec<u32>, fresh: &mut Vec<u32>) {
         self.look(&Probe::new(keys), ids, |table, probe, tag, row| {
+            let id = table.keys.len() as u32;
+            if let Some(at) = table.near(probe.keys[row]) {
+                if table.direct[at] != 0 {
+                    return table.direct[at] - 1;
+                }
+                table.direct[at] = id + 1;
+                table.keys.push(probe.keys[row]);
+                fresh.push(row as u32);
+                return id;
+            }
             let mut place = table.place(tag);
             loop {
                 let slot = table.slots[place];
@@ -182,7 +250,6 @@ impl Table {
                 }
                 place = (place + 1) & (table.slots.len() - 1);
             }
-            let id = table.keys.len() as u32;
             let key = if probe.is_long(row) {
                 let bytes = probe.bytes.expect("long keys are bytes").row(row);
                 let start = table.long.len();
@@ -192,6 +259,7 @@ impl Table {
                 probe.keys[row]
             };
             table.keys.push(key);
+            table.hashed += 1;
             table.slots[place] = u64::from(tag) << 32 | u64::from(id + 1);
             fresh.push(row as u32);
             id
@@ -201,6 +269,9 @@ impl Table {
     /// Puts the number of each row's key in `ids`, or `NONE`.
     pub fn find(&mut self, keys: &Keys, ids: &mut Vec<u32>) {
         self.look(&Probe::new(keys), ids, |table, probe, tag, row| {
+            if table.near(probe.keys[row]).is_some() {
+                return NONE;
+            }
             let mut place = table.place(tag);
             loop {
                 let slot = table.slots[place];
@@ -229,7 +300,22 @@ impl Table {
         let mut slots = [0u64; WINDOW];
         for start in (0..probe.keys.len()).step_by(WINDOW) {
             let rows = WINDOW.min(probe.keys.len() - start);
-            self.reserve(rows);
+            self.reserve(rows, probe.bytes.is_none());
+            if !self.direct.is_empty() {
+                let (low, outside) = (self.low, self.direct.len() as u128 - 1);
+                let keys = &probe.keys[start..start + rows];
+                for (at, key) in tags.iter_mut().zip(keys) {
+                    *at = key.wrapping_sub(low).min(outside) as u32;
+                }
+                let numbers = tags[..rows].iter().map(|at| self.direct[*at as usize]);
+                ids.extend(numbers.map(|number| number.wrapping_sub(1)));
+                for (row, id) in ids.iter_mut().enumerate().skip(start) {
+                    if *id == NONE {
+                        *id = other(self, probe, probe.tag(row), row);
+                    }
+                }
+                continue;
+            }
             for (at, tag) in tags[..rows].iter_mut().enumerate() {
                 *tag = probe.tag(start + at);
             }

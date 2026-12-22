@@ -109,6 +109,13 @@ pub(super) fn batch(
     )?)
 }
 
+/// A copy of some columns. Those of a batch from a file keep all of it in memory.
+pub(super) fn alone(rows: &RecordBatch, columns: &[usize]) -> Result<Vec<ArrayRef>> {
+    let columns: Vec<ArrayRef> = columns.iter().map(|at| rows.column(*at).clone()).collect();
+    let all = (0..rows.num_rows() as u32).collect::<Vec<_>>();
+    take(&columns, &UInt32Array::from(all))
+}
+
 pub(super) fn take(columns: &[ArrayRef], rows: &UInt32Array) -> Result<Vec<ArrayRef>> {
     columns
         .iter()

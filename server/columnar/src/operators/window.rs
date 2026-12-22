@@ -19,7 +19,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use super::frame::{Edge, Slide, slide};
 use super::key::{By, Encoder, Keys};
 use super::memory::{Held, Space};
-use super::rows::{Rows, batch, kind};
+use super::rows::{Rows, alone, batch, kind};
 use super::run::{Picks, Run, RunReader, Spool};
 use super::sort::Sorter;
 use super::total::{Finish, Function, Total};
@@ -350,7 +350,7 @@ impl Distinct {
             let places = Int64Array::from_iter_values(at..at + rows.num_rows() as i64);
             at += rows.num_rows() as i64;
             let mut columns: Vec<ArrayRef> = vec![Arc::new(groups), Arc::new(places)];
-            columns.extend(self.columns.iter().map(|at| Arc::clone(rows.column(*at))));
+            columns.extend(alone(&rows, &self.columns)?);
             sorter.push(batch(&schema, columns, rows.num_rows())?)?;
         }
 
@@ -399,11 +399,8 @@ impl Distinct {
                 row += usize::from(first);
                 at += 1;
             }
-            let columns = vec![
-                Arc::new(BooleanArray::from(firsts)) as ArrayRef,
-                Arc::clone(rows.column(width)),
-                Arc::clone(rows.column(width + 1)),
-            ];
+            let mut columns: Vec<ArrayRef> = vec![Arc::new(BooleanArray::from(firsts))];
+            columns.extend(alone(&rows, &[width, width + 1])?);
             spool.push(batch(&marked, columns, rows.num_rows())?)?;
         }
         let (run, held) = spool.finish()?;

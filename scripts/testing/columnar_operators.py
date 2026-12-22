@@ -660,9 +660,11 @@ def compare(options):
     return 1 if failed or outside else 0
 
 
+# DuckDB leaves the columns of a join where they are until something reads them, so its join adds
+# them up. The operators always make the rows.
 TIMED = {
     "total": ("total keys=0 do=sum:1;count_rows", "SELECT k, sum(v), count(*) FROM filtered GROUP BY k"),
-    "join": ("join on=0-0 how=inner", "SELECT * FROM large JOIN small ON large.k = small.k2"),
+    "join": ("join on=0-0 how=inner", "SELECT sum(k), sum(v), sum(k2), sum(w) FROM large JOIN small ON large.k = small.k2"),
     "sort": ("sort by=0a", "SELECT * FROM sorted ORDER BY k"),
     "rank": ("window keys=0 by=1a do=rank", "SELECT *, rank() OVER (PARTITION BY g ORDER BY v) FROM ranked"),
 }
@@ -685,15 +687,16 @@ def timed(options):
     for name in options.only or TIMED:
         ours, sql = TIMED[name]
         paths = [f"{folder}/{file}.parquet" for file in files[name]]
-        line = f"{ours} in={paths[0]}" + (f" with={paths[1]}" if len(paths) > 1 else "") + " repeat=3"
-        theirs = []
+        line = f"{ours} in={paths[0]}" + (f" with={paths[1]}" if len(paths) > 1 else "") + " repeat=1"
+        ours_took, theirs = [], []
+        # One after the other, so that a busy moment of the machine is not only in one of them.
         for _ in range(3):
             begin = time.perf_counter()
             # It runs the whole query and throws the rows away, as the operators do here.
             db.execute(f"EXPLAIN ANALYZE {sql}").fetchall()
             theirs.append(time.perf_counter() - begin)
-        [answer] = run_lines([line], folder)
-        mine, reference = float(answer.split()[4]), sorted(theirs)[1]
+            ours_took.append(float(run_lines([line], folder)[0].split()[4]))
+        mine, reference = sorted(ours_took)[1], sorted(theirs)[1]
         slow |= mine > 3 * reference
         print(f"{name:6} {mine:.2f} s, DuckDB {reference:.2f} s, {mine / reference:.2f} times", flush=True)
     if not options.folder:

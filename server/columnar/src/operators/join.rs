@@ -829,17 +829,27 @@ fn chosen(plan: &Plan, side: usize, rows: &RecordBatch, matched: &[bool]) -> (us
 }
 
 /// Rows of a side for some pairs, where `NONE` is an empty row.
-fn picked(from: &RecordBatch, rows: &[u32]) -> Result<Vec<ArrayRef>> {
+/// The columns in `known` are taken from there.
+fn picked(from: &RecordBatch, rows: &[u32], known: &[(usize, &ArrayRef)]) -> Result<Vec<ArrayRef>> {
     let whole = rows.len() == from.num_rows()
         && rows.iter().enumerate().all(|(at, row)| at == *row as usize);
     if whole {
         return Ok(from.columns().to_vec());
     }
-    if rows.contains(&NONE) {
+    let rows = if rows.contains(&NONE) {
         let rows = rows.iter().map(|row| (*row != NONE).then_some(*row));
-        return take(from.columns(), &rows.collect::<UInt32Array>());
-    }
-    take(from.columns(), &UInt32Array::from(rows.to_vec()))
+        rows.collect::<UInt32Array>()
+    } else {
+        UInt32Array::from(rows.to_vec())
+    };
+    let columns = from.columns().iter().enumerate();
+    let columns = columns.map(
+        |(at, column)| match known.iter().find(|(known, _)| *known == at) {
+            Some((_, array)) => Ok(Arc::clone(array)),
+            None => Ok(arrow_select::take::take(column, &rows, None)?),
+        },
+    );
+    columns.collect()
 }
 
 /// Checks some pairs, notes who found a match and gives the ones that leave.
@@ -855,7 +865,21 @@ fn pairs(
     let mut mask = None;
     let mut made = None;
     if !plan.once() || plan.condition.is_some() {
-        let (one, other) = (picked(&built.rows, build)?, picked(&passing.rows, probe)?);
+        let other = picked(&passing.rows, probe, &[])?;
+        // A key that is equal has the same bytes on both sides, and is already here.
+        let known: Vec<(usize, &ArrayRef)> = if build.contains(&NONE) {
+            Vec::new()
+        } else {
+            let keys = plan.keys[side].iter().zip(&plan.keys[1 - side]);
+            let same = |array: &ArrayRef| {
+                let kind = array.data_type();
+                !kind.is_floating() && !kind.is_nested()
+            };
+            keys.map(|(built, passing)| (*built, &other[*passing]))
+                .filter(|(_, array)| same(array))
+                .collect()
+        };
+        let one = picked(&built.rows, build, &known)?;
         let columns = if side == 0 {
             [one, other]
         } else {
