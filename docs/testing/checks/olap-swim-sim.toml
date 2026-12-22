@@ -1,0 +1,13 @@
+id = "olap-swim-sim"
+module = "olap"
+kinds = ["S"]
+guarantees = ["OLAP-G11"]
+scenarios = ["R05"]
+tiers = ["T1"]
+command = ["cargo", "test", "--locked", "--release", "-p", "nabedra-swim", "--test", "simulation", "--", "--nocapture"]
+cwd = "server"
+timeout_s = 1800
+needs = []
+result_parser = "cargo-test"
+# 600 histories of 3 to 50 machines, one of 2,000, and a build that ignores what others say.
+env = { SWIM_RUNS = "600" }

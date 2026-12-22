@@ -1912,6 +1912,7 @@ dependencies = [
  "nabedra-resources",
  "nabedra-rt",
  "nabedra-sim",
+ "nabedra-swim",
  "nabedra-transport",
  "openraft",
  "parquet",
@@ -2072,6 +2073,16 @@ dependencies = [
  "nabedra-transport",
  "ring",
  "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "nabedra-swim"
+version = "0.5.1"
+dependencies = [
+ "nabedra-rt",
+ "ring",
  "tokio",
  "uuid",
 ]

@@ -21,7 +21,7 @@ packages = ["nabedra-sim"]
 
 [[layer]]
 name = "protocol"
-packages = ["nabedra-protocol", "nabedra-kv"]
+packages = ["nabedra-protocol", "nabedra-kv", "nabedra-swim"]
 
 [[layer]]
 name = "resources"
@@ -77,6 +77,9 @@ normal = ["nabedra-rt", "nabedra-check"]
 [planned.nabedra-kv]
 normal = ["nabedra-rt"]
 
+[planned.nabedra-swim]
+normal = ["nabedra-rt"]
+
 [planned.nabedra-protocol]
 
 [planned.nabedra-resources]
@@ -108,7 +111,7 @@ dev = ["nabedra-resources", "nabedra-transport", "nabedra-oltp-storage"]
 [planned.nabedra-database]
 normal = [
   "nabedra-rt", "nabedra-kv", "nabedra-protocol", "nabedra-resources", "nabedra-oltp-types",
-  "nabedra-transport", "nabedra-oltp-storage", "nabedra-oltp-replication",
+  "nabedra-transport", "nabedra-oltp-storage", "nabedra-oltp-replication", "nabedra-swim",
 ]
 dev = ["nabedra-check", "nabedra-transport", "nabedra-oltp-storage", "nabedra-oltp-replication"]
 
