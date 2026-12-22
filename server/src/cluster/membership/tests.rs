@@ -411,10 +411,11 @@ fn external_admission_replacement_and_permanent_retirement() {
     next["session_id"] = json!(id(9));
     out.nodes[0].retired_incarnations = (100..116).map(id).collect();
     out.validate().unwrap();
-    assert!(matches!(
-        registration_plan(&out, owner(), &proof(&next), id(11)),
-        Err(StorageError::LimitExceeded)
-    ));
+    // A machine may restart any number of times. The list stays at 16 with the last one in it.
+    let replaced = change(registration_plan(&out, owner(), &proof(&next), id(11)).unwrap());
+    assert_eq!(replaced.nodes[0].retired_incarnations.len(), 16);
+    assert!(replaced.nodes[0].retired_incarnations.contains(&id(4)));
+    assert!(registration_plan(&replaced, owner(), &p, id(12)).is_err());
     assert!(registration_plan(&c, owner(), &proof(&claims(Some(id(6)))), id(10)).is_err());
 }
 #[test]
