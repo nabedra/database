@@ -2,7 +2,7 @@
   "name": "nabedra",
   "version": "0.5.1",
   "description": "Asynchronous TypeScript client for Nabedra Database and Cache",
-  "license": "MIT",
+  "license": "FSL-1.1-ALv2",
   "type": "module",
   "engines": {
     "node": ">=22.13"

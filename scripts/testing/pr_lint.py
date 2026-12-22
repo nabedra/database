@@ -3,16 +3,14 @@
 
   pr_lint.py [file|-] [--base SHA --head SHA] [--changed-files FILE]
 
-Every pull request body needs the four lines `Guarantees:`, `Evidence:`, `Not run:` and
-`Reviewers:`. A fifth line, `Design:`, is required when the pull request changes `specs/**`, changes
-a `## Design review` section of a plan in `plans/`, or touches a path of an L2 or L3 module in
-docs/testing/modules.toml other than a Markdown file (.agents/skills/design-review/SKILL.md, "Pull
-request body"). Markdown whose file name says it is a design, such as DESIGN.md, counts like code. Its
-value is
-spec paths with T check run URLs and their verdicts, or `none: <reason>`. The changed files come from
-`git diff base...head`, or from a newline-separated --changed-files list. With a list, a changed plan
-that has a `## Design review` section counts as changing it. Without either, the `Design:` line is
-checked only when present.
+Until 2026-12-22 every pull request body needed the four lines `Guarantees:`, `Evidence:`, `Not run:`
+and `Reviewers:`. A fifth line, `Design:`, was required when the pull request changed `specs/**`, changed
+a `## Design review` section of a plan in `plans/`, or touched a path of an L2 or L3 module in
+docs/testing/modules.toml other than a Markdown file. Markdown whose file name says it is a design, such
+as DESIGN.md, counts like code. Its value is spec paths with T check run URLs and their verdicts, or
+`none: <reason>`. The changed files come from `git diff base...head`, or from a newline-separated
+--changed-files list. With a list, a changed plan that has a `## Design review` section counts as changing
+it. Without either, the `Design:` line is checked only when present.
 """
 
 import argparse

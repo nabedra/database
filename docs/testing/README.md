@@ -36,9 +36,9 @@ labelled as a fault model and does not replace the real-environment checks the r
 | `repeat_gate.py` | Run exact named cases once, or repeat with an explicit count for a flakiness investigation |
 | `triage.py` | Rerun a real-environment failure under the statistical rule. A T check is never retried or unblocked |
 | `ab.py` | Paired A/B performance runs of base against head on one runner |
-| `pr_lint.py` | Check the four required lines of a pull request body, and the `Design:` line when the diff needs one. Run it by hand; no Actions job does |
+| `pr_lint.py` | Check the `Guarantees:`, `Evidence:`, `Not run:`, `Reviewers:` and `Design:` lines of a pull request body. They were required until 2026-12-22, and no job runs it |
 | `tla_check.py`, `tla_trace.py` | Kind T: check a design spec with the pinned TLC (baselines, coverage, mutants), and validate traces against it. See [specs/README.md](../../specs/README.md) |
-| `licenses.py` | Fail on a dependency license outside the allowlist |
+| `licenses.py` | Fail on a dependency license outside the allowlist, or a package of ours without `FSL-1.1-ALv2` |
 
 ### Check kinds
 
@@ -53,21 +53,21 @@ labelled as a fault model and does not replace the real-environment checks the r
 | R | Real environment: processes, Docker, kind or real S3 |
 | P | Performance, paired A/B only |
 | K | Soak |
-| T | TLA+ design spec and trace validation, see [design review](../../.agents/skills/design-review/SKILL.md) and [specs](../../specs/README.md) |
+| T | TLA+ design spec and trace validation, see [specs](../../specs/README.md) |
 
 ### Assurance levels and tiers
 
 Each register declares a level. L1 covers standalone engines and clients, L2 covers replicated and
 coordinated protocols, and L3 covers the strictly serializable transactional path. The level sets
 the required kinds and the seed budgets
-([details](../../.agents/skills/code-review/references/guarantees.md#assurance-levels)).
+([details](guarantees/README.md#assurance-levels-and-budgets)).
 
 | Tier | Where | When |
 | --- | --- | --- |
 | T0 | Developer machine | Run the smallest warm integration case or the specific reproducing seed. |
 | T1 | Focused Actions | Check the touched journey on the final revision. Dispatch a paired run for a performance claim. |
 | T2 / weekly | Merged main | Run compatibility, varied fault seeds, recovery, infrastructure and soak campaigns once per batch. |
-| T3 | On request | Extended qualification for a specific deployment. Publishing development packages follows the [manual release guide](../../.agents/skills/nabedra-change/references/releasing.md). |
+| T3 | On request | Extended qualification for a specific deployment. Publishing development packages follows the [manual release guide](../releasing.md). |
 
 ## Engine feedback
 
@@ -152,7 +152,7 @@ if [ -n "$CHECKS" ]; then
 fi
 ```
 
-[GitHub Actions for checks](../../.agents/skills/code-review/references/gh-actions.md) explains how
+[GitHub Actions for checks](github-actions.md) explains how
 to find the run by its request ID, wait without blocking, read the raw results and record them.
 
 ### 5. Read the nightly run
@@ -209,7 +209,7 @@ replay: NABEDRA_SEED=<seed> NABEDRA_CASES=1
 Put the assignments after `replay:` in front of the same test command.
 For properties, this regenerates the original input and runs shrinking
 again. If the same seed and configuration pass on replay, report a
-determinism bug. See [simulation](../../.agents/skills/code-review/references/simulation.md).
+determinism bug. See [simulation](simulation.md).
 
 ### 8. Run the paired A/B runner
 
@@ -237,12 +237,10 @@ local worktrees are removed.
 
 ## Rules that apply to every change
 
-- The implementer never records its own work as verified. Tests come from an adversarial tester on
-  a different model, and a non-author reviewer approves.
+- Whoever fixed a defect does not write the check for it, and a tester never edits product code.
 - A new test counts when it fails on the original defect or mutant and passes on the fixed revision.
 - A crash never reruns. Other real-environment failures rerun only under the statistical rule.
-- Every bug goes through the [bug loop](../../.agents/skills/code-review/references/bug-loop.md)
-  and leaves a bug record and a new invariant.
-- Every pull request body has `Guarantees:`, `Evidence:`, `Not run:` and `Reviewers:` lines.
+- A fixed bug leaves a [bug record](bugs/README.md) and the invariant it added.
 
-The full protocol is in the [code-review skill](../../.agents/skills/code-review/SKILL.md).
+[AGENTS.md](../../AGENTS.md) has the owner's standing rules, and the
+[testing skill](../../.agents/skills/testing/SKILL.md) explains rubrics and evidence.

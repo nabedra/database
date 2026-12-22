@@ -1,6 +1,5 @@
 # Heavy builds and verification on free standard runners.
-# How agents run it: .agents/skills/code-review/references/gh-actions.md. Where builds run:
-# .agents/skills/nabedra-builds/SKILL.md. Opt-in S3 checks use OIDC on dispatches.
+# How agents run it: docs/testing/github-actions.md. Opt-in S3 checks use OIDC on dispatches.
 #
 # Manually dispatch a run pinned to a pushed commit.
 # Job definitions come from the selected ref. The sha input selects the code under test.

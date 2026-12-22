@@ -89,7 +89,7 @@ T1 runs each workload twice per seed and compares the trace hashes. A mismatch f
 
 Local simulation runs one thread per agent: `--test-threads=1`, and `-j 2` for the build. Locally
 run at most the T0 budget, about 20 seeds of the touched workload, in under 60 s. Large seed counts
-run on Actions through the `checks` dispatch input (see [evidence](evidence.md)).
+run on Actions through the `checks` [dispatch input](github-actions.md#choose-what-to-run).
 
 ## `tokio_unstable`
 

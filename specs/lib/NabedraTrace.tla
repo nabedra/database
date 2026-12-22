@@ -1,7 +1,7 @@
 ---------------------------- MODULE NabedraTrace ----------------------------
 (***************************************************************************)
 (* Reusable trace-validation helpers for nabedra.trace/1 traces.          *)
-(* See .agents/skills/design-review/references/trace-validation.md.       *)
+(* See specs/trace-validation.md.                                        *)
 (*                                                                         *)
 (* A trace spec <Name>Trace.tla EXTENDS <Name> and NabedraTrace. It reads *)
 (* the trace named by the TRACE_PATH environment variable, which          *)

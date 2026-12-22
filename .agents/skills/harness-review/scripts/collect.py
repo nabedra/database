@@ -26,13 +26,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[1]
-SKILLS = ".agents/skills"
+HARNESS = ("AGENTS.md", "CLAUDE.md", ".agents")
 REPAIR = re.compile(r"\b(fix(es|ed|up)?|revert|flak\w*|follow-?ups?|repair|regression|retry)\b", re.I)
 PULL = re.compile(r"#(\d+)")
 # First match wins.
 CATEGORIES = [
     ("evidence", re.compile(r"^docs/testing/(evidence|coverage-matrix|catalog\.json)")),
-    ("harness", re.compile(r"^(\.agents/|\.github/|scripts/(testing|ci_)|docs/testing/|CONTRIBUTING\.md)")),
+    ("harness", re.compile(r"^(AGENTS\.md|CLAUDE\.md|\.agents/|\.github/|scripts/(testing|ci_)|docs/testing/|CONTRIBUTING\.md)")),
     ("specs", re.compile(r"^specs/")),
     ("docs", re.compile(r"(\.md$|^docs/|^plans/|/docs/|/notes/|LICENSE$)")),
     ("tests", re.compile(r"(^scripts/|(^|/)(tests?|testdata|fuzz|benches)(/|_|\.)|[/_]tests?\.(rs|py|ts)$"
@@ -276,15 +276,15 @@ def report_ci(repo: str, start: dt.datetime, sample: int, changes: list[dict], p
 def report_harness(base: str, head: str) -> None:
     def sizes(rev: str) -> dict[str, int]:
         out = {}
-        for line in git("ls-tree", "-r", "-l", rev, SKILLS).splitlines():
+        for line in git("ls-tree", "-r", "-l", rev, *HARNESS).splitlines():
             meta, path = line.split("\t", 1)
             if path.endswith(".md"):
                 out[path] = int(meta.split()[3])
         return out
 
     before, after = sizes(base), sizes(head)
-    print(f"## Harness\n\nSkill text: {sum(before.values())} bytes before, {sum(after.values())} now.")
-    rows = [[f"`{p.removeprefix(SKILLS + '/')}`", before.get(p, 0), after.get(p, 0)]
+    print(f"## Harness\n\nRule and skill text: {sum(before.values())} bytes before, {sum(after.values())} now.")
+    rows = [[f"`{p}`", before.get(p, 0), after.get(p, 0)]
             for p in sorted(before.keys() | after.keys()) if before.get(p) != after.get(p)]
     if rows:
         table(["Changed file", "Before", "Now"], rows)

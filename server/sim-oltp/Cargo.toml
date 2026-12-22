@@ -3,7 +3,7 @@ name = "nabedra-sim-oltp"
 version.workspace = true
 edition = "2024"
 rust-version = "1.94.1"
-license = "MIT"
+license = "FSL-1.1-ALv2"
 publish = false
 description = "Deterministic simulation of Nabedra OLTP"
 

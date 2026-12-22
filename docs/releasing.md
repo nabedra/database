@@ -1,7 +1,7 @@
 # Releasing Nabedra
 
 A user request to publish Nabedra starts one manual development release of the eleven
-[ordered crates](../../../../scripts/release/publish_order.txt) to crates.io and the
+[ordered crates](../scripts/release/publish_order.txt) to crates.io and the
 `nabedra` wheel and sdist to PyPI. Own version preparation, publication and verification
 through completion. GitHub Releases and tags, npm, images and platform archives are
 separate requests.

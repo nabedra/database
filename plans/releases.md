@@ -1,6 +1,6 @@
 # Releases
 
-The active [manual development release process](../.agents/skills/nabedra-change/references/releasing.md)
+The active [manual development release process](../docs/releasing.md)
 covers crates.io and PyPI.
 
 The roadmap below records the earlier multi-registry release proposal as of
@@ -114,7 +114,7 @@ flowchart LR
 | `npm` | `ubuntu-24.04` | `npm ci`, `npm test`, `npm pack`, import test of the tarball |
 | `crates` | `ubuntu-24.04` | `cargo publish --workspace --dry-run --locked` with compilation |
 | `smoke` | Per target | Start each binary and image, write and read through both ORMs, stop cleanly, restart and read again. OLAP uses the loopback object store. Cache runs standalone on macOS, because clustered Cache needs Linux. |
-| `publish` | `ubuntu-24.04`, environment `release` | The order in [step 5 of the guide](../.agents/skills/nabedra-change/references/releasing.md#5-publish). `contents: write`, `packages: write`, `id-token: write`, `attestations: write`, only in this job. |
+| `publish` | `ubuntu-24.04`, environment `release` | The order in [the guide](../docs/releasing.md#verify-and-publish). `contents: write`, `packages: write`, `id-token: write`, `attestations: write`, only in this job. |
 | `verify` | Clean runners | Installs from each registry and repeats a short smoke test. Runs before the GitHub Release is published. |
 
 Rules for the implementation:

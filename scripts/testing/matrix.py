@@ -46,7 +46,7 @@ REGISTER_HEADER = ["id", "guarantee", "failure model", "scenarios", "checks", "n
 TEST_FILE_GLOBS = ("server/**/tests/**", "**/test_*.py", "orm/**/test/**", "orm/**/tests/**",
                    "orm/contract/**")
 CHECK_FILE = re.compile(r"docs/testing/checks/([a-z0-9-]+)\.toml")
-# Design specs (.agents/skills/design-review). specs/<module>/** selects that module's checks, which
+# Design specs (specs/README.md). specs/<module>/** selects that module's checks, which
 # include its kind T checks. The shared tooling selects the testing module and every T check.
 SPEC_FILE = re.compile(r"specs/([^/]+)/.+")
 SPEC_TOOLING = ("specs/lib/", "specs/tools/")

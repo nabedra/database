@@ -3,7 +3,7 @@ name = "nabedra-events"
 version = "0.5.1"
 edition = "2024"
 rust-version = "1.94.1"
-license = "MIT"
+license = "FSL-1.1-ALv2"
 publish = false
 
 # Events is its own workspace with its own lock file and target directory. The server

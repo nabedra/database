@@ -1,106 +1,105 @@
 ---
 name: testing
-description: Use when finding or having to fix a bug, improve or benchmark performance, do a code review or testing or design review
+description: Use for rubrics, evidence, a code review, a performance review, or a bug to find or fix.
 ---
 
 # Testing
 
-Here we define our testing protocol. It consists of three parts: a design review, a code review, and a performance/benchmarking review. Each review must have a rubric that specifies what conditions must be met by the system, organized by category and functionality. These rubrics shall be created if the codebase has none, and reused if the server has. The folder structure to hold them is the following:
+A rubric is a CSV of what the product guarantees. Each row, a record, is one guarantee. A check is the
+script that shows whether it holds, and the evidence is what the check observed.
+
+[AGENTS.md](../../../AGENTS.md) says who does what, how many attempts a record gets and what a PASS is.
+
+## Files
+
 ```text
-docs/testing/<sub-project>/           # <sub-project> is a project from the repo; e.g., "olap", "oltp", "orm/python", etc.    
-  STATUS.md                           # a Markdown file representing the status of each test case  
-  rubrics/                            # here we include all rubrics in different CSV files. Each CSV is a different category of tests
-    scalability.csv
-    coordination.csv
-    recovery.csv
-    security.csv
-    performance.csv
-    fault_tolerance.csv
-    concurrency.csv
-    ...                               # there is no maximum number of rubrics/categories we can have; it depends on the project
-  evidence/                           # store in folders, one per CSV, the evidence for every id. Each should come in markdown file and be short; usually it will link to a Github Actions CI run or give a brief documentation of a local run (or in the cloud, in a fleet of VMs, etc) it made to check it worked
-    scalability/
-        assets/                       # any asset like logs or screenshots or videos recorded, whatever, is stored in the assets and referenced by the corresponding <id>.md file. No asset should be here without being referenced by the associated Markdown
-          SC-001/
-            example-asset.png
-            ...
-          ...
-      SC-001.md
-      SC-002.md
-      ...
-    coordination/
-      ...
-    ...
-  helpers/                            # any file, script, bash command, whatever that is used to run the test and gather evidence
-    scalability/
-      SC-001/
-        script_run1.py
-        script_run2.py
-        ...
-      ...
-    ...
-
-specs/<module>/                       TLA+ properties linked to guarantee IDs
+docs/testing/<version>/
+  README.md              # what this version does to earlier records
+  RUBRIC-FREEZE.sha256
+  <component>/           # olap, oltp, cache, events, orm/python or orm/typescript
+    STATUS.md            # one row for each record: | ID | Name | Kind | Status | Note |
+    rubrics/<category>.csv
+    evidence/<category>/<ID>.md
+    evidence/<category>/assets/<ID>/
+    helpers/<ID>/        # the check
 ```
 
-Each rubric CSV must have exactly these five columns: 
-1. `id`. Test's unique id.
-2. `type`. Enum. Can be `use-case`, `invariant` or `liveness`.
-3. `functionality`. The system-level functionality to which the guarantee belongs independently of its underlying implementation.
-4. `name`. A short, descriptive and unambiguous name identifying the specific guarantee being verified.
-5. `specification`. A concrete and exhaustive description of the expected behaviour, including applicable conditions, assumptions, constraints, edge cases and exceptions. It must leave as little room for subjective interpretation as possible.
-6. `pass_criteria`. A concrete, demanding and finite set of requirements that must all be satisfied for the guarantee to be considered verified. It must specify the required verification methods, scenarios, expected outcomes, quantitative thresholds (where applicable) and supporting evidence.
+No version has rubrics yet, so the first one creates these files. Start a later version from the files
+of the newest one.
 
-For example:
-```csv
-id,type,functionality,name,specification,pass_criteria
-CSCH-001,invariant,Container scheduling,Resource allocation safety,"For every node the sum of CPU and memory requests of all assigned workloads must never exceed the node's allocatable CPU and memory. This must hold during concurrent scheduling, workload deletion, scheduler restarts and network partitions.","Review all code paths that modify resource allocations; execute E2E tests against a real cluster; execute at least 10000 deterministic simulation scenarios covering concurrent allocations, node failures and network partitions; observe zero invariant violations; demonstrate that deliberately introducing an allocation accounting bug causes verification to fail."
-```
+Older guarantees are in the [registers](../../../docs/testing/guarantees/README.md), such as `OLTP-G04`.
+Their checks are in `docs/testing/checks/` and their results in `docs/testing/coverage-matrix.md`.
+[The testing system](../../../docs/testing/README.md) explains the tools. They stay valid: use them, and
+write a guarantee in one place only.
 
-As rules:
-- Each record must represent exactly one independently verifiable guarantee.
-- Avoid subjective terms such as correctly, efficiently, properly or robustly without defining them.
-- Specifications must describe behaviour, not implementation.
-- Rubrics should have a good amount of required guarantees, and each record of each rubric should represent a very valuable test/claim/guarantee for the system for it to work and be used in production settings.
-- `PASS` criteria must be demanding but finite.
-- Missing evidence for any mandatory criterion results in `UNVERIFIED`, not `PASS`.
+## Records
 
-## Test types
-Every record on every rubric can be of either of these three types:
-1. `use-case`. Measures what must work. E.g., `CACHE-G01` says that "supported commands reply byte for byte as Valkey 8.1 does".
-2. `invariant`. Measures what must never happen, whatever the operations or faults. E.g., `SCHED-G01` says that "admitted resources never exceed capacity".
-3. `liveness`. Measures what must eventually happen. E.g., `SCHED-G03` says that "an eligible request is granted within the allowed number of rounds".
+A CSV has exactly these six columns:
 
-## Templates
-There is a `STATUS.md` template file at `./assets/STATUS.md`. Use it to keep track of the status of all the criteria in the rubrics. Give each a status of `PASS`, `FAIL`, or `UNVERIFIED` depending on the tests run, the evidence gathered and the acceptance criteria in the rubrics.
+| Column | Holds |
+| --- | --- |
+| `id` | A unique ID, as `OLAP-001` |
+| `type` | `use-case`: what must work. `invariant`: what must never happen. `liveness`: what must happen in the end |
+| `functionality` | The part of the system, whatever its implementation |
+| `name` | The guarantee in a few words |
+| `specification` | The expected behaviour with its conditions, edge cases and exceptions |
+| `pass_criteria` | A finite list of what must be observed: scenarios, counts, limits and a negative control |
 
-## Fixing loop
-When you are asked by the user to fix a bug or review or test an implementation, you shall do the following:
-1. If there are no rubrics or they are incomplete, come up with them. **Make sure the user reads the new rubrics or the additions you made to the rubrics before proceeding**. Note: generally you won't be adding more conditions to the rubric, that is rare, but might happen. Most of the time though you will be making sure that new implementations fullfil the rubrics we already have.
-2. Have a major agent like Fable or Astra orchestrate the agents, have a mid-tier model like Opus or Sol handle the implementation of the features and fixes, and use a model like Sonnet or Sol to make the testing scripts and gather the evidence. Then use a model like Haiku or Luna for reading, research and CI/GH Actions waiting to save up in token cost.
-3. Once all implementation agents apply all features or fixes requested or implied by the request of the user, spawn the testing agents to test the implementation and gather evidence.
-4. Usually you shall not rerun all tests; only those that might be of relevance for a given implementation or fix. E.g., if the user asks to fix a bug on some encryption setting or asks to add JWT, tests should be those applicable from `security.md` and those of `performance.csv` or `recovery.csv` should be ignored.
-5. Only when explicitly asked by the user or by another skill should you run all tests for all records in all rubrics, and update the guarantees.
+- One record holds one guarantee that a power user would want before running this in production.
+- Describe behaviour, not implementation. Put a number where you would write "quickly" or "correctly".
 
-When you get to fix an issue make sure that all pass criteria and what counts as "done" is decided and fixed upfront. Otherwise you might fall into an infinite loop in which you keep fixing other unrelated stuff that you were not asked for or that are not related to the task at hand.
+## The work
 
-## Levels of testing
-There are three phases or levels of testing:
-1. [Design review](references/design-review.md). Here you use TLA+ to model the behaviour of the system and find safety and liveness checks upfront, in the design itself, prior to doing code or performance review. This might help us not implement a method that is buggy or incorrectly designed in the first place.
-2. [Code review](references/code-review.md). Here we make end-to-end tests of the implementation or fix made. The goal is to claim the guarantees specified in the rubrics, by making any change necessary to the code. 
-3. [Performance review](references/performance-review.md). We measure the speed and latency of the system to make sure it falls under the desired thresholds, usually X times faster than an alternative similar project or software on Y features.
+1. Find the records and register rows the change touches. For the registers,
+   `python3 scripts/testing/matrix.py select --base <sha> --head <sha>` lists them with their checks.
+   Check only those. Run everything only when the owner asks.
+2. Write the records that are missing, freeze them, show them to the owner and carry on without waiting.
+3. Implement, then have another agent write and run the checks. A simple bug can be fixed where it is,
+   without a plan or a team.
+4. A fixed bug leaves a check that fails on the old code and a [bug record](../../../docs/testing/bugs/README.md).
+5. Write the evidence, then update `STATUS.md`.
 
-It is important to have guarantees at each of these three levels of review. Read the linked reference of a level before running it. Take a look at the references to know more details on how to do each review level/phase.
+| Status | When |
+| --- | --- |
+| `PASS` | Every sentence of the pass criteria was observed |
+| `FAIL` | A sentence was observed to be false |
+| `PARTIAL_PASS` | Some sentences were observed, none was false, and the rest is still to be checked |
+| `BLOCKED` | Something outside the product prevents a verdict, such as a broken fixture |
+| `PENDING` | No check has run |
 
-## DOs
-- Try to batch tests in manual CI (Github Actions) runs for parallelism and discharge load from the local laptop.
-- Make these CI runs relatively quick. There are checks that of course might take hours to run, but most of them should be able to run in less than 10-30 minutes, depending on the task.
-- Tasks that require multiple machines, run them locally through Docker VMs.
-- Avoid overloading this laptop's disk with huge, heavy evidences in the evidence folders.
-- You can have a shared/ folder on the helpers/ or evidence/ folders if the material on it is used by more than one rubric record.
-- Only make tests that power uses might find interesting and might want guarantees for.
-- **Important:** tests and evidence must be replicable. For complex setups like a database, this means that we would need to use a simulator to produce and fix the bugs. We might also have to make use of test/sandbox environments/APIs and digital twins if we work with external APIs like Stripe's or AWS's.
+For anything but a PASS, say what is missing and what the next check is.
 
-## DON'Ts
-- Never write a unit test. We have seen they are completely unnecessary.
-- Do not enter into an indefinite loop for a given fix. If you get stuck report back to the user after a maximum of 3 attempts (unless the user gives you budget for more attempts) and say what's still wrong, what you tried and why you couldn't succeed.
+## Where a check runs
+
+- **On a GitHub runner** for full suites, images, crash campaigns and many seeds.
+  [GitHub Actions for checks](../../../docs/testing/github-actions.md) explains how to dispatch and read
+  a run.
+- **On the laptop** for one scenario on a built binary, a few [seeds](../../../docs/testing/simulation.md),
+  timed checks, and several machines as Docker containers.
+- Workflows start by hand, never on a commit or a PR. S3 is the only cloud service a check may call.
+
+`specs/` holds [TLA+ models](../../../specs/README.md) of some protocols, with their own checks. Write a
+new one only when the owner asks.
+
+## Evidence
+
+One short note for each record, so that somebody else can repeat the check: the commit and the binary's
+hash, the machines, how each sentence was observed with the measured values, how the negative control
+failed, what was not observed, and the command to run it again. Raw output goes in `assets/`, up to about
+200 KB, and the note links it. Use a seed, a simulator or a sandbox where a real run cannot be repeated.
+
+## Performance
+
+A performance record times something a user waits for, such as a point read or a 100,000-row insert, and
+sets a limit. Keep it small enough for the laptop.
+
+- Against an older commit, use [the paired runner](../../../docs/testing/perf/README.md).
+- Against another system, give both the same data, durability, CPU and memory:
+
+| Engine | Compare with |
+| --- | --- |
+| OLTP | ScyllaDB, Cassandra or MongoDB for point operations. PostgreSQL, MySQL or CockroachDB for transactions. SQLite embedded |
+| OLAP | Spark SQL, ClickHouse or Trino on several machines. DuckDB or ClickHouse on one |
+| Cache | Valkey, Redis, Memcached |
+| Events | Kafka, Redpanda, Pulsar, NATS JetStream |
+| Vector search | pgvector, Qdrant, Milvus, Pinecone |

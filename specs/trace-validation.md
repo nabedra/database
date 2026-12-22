@@ -21,7 +21,7 @@ follows Cirstea, Kuppe, Loillier and Merz,
 - Write a line at the point where the step takes effect, such as after the
   fsync or after the reply is sent, not where it starts.
 - Times come from the simulated clock, and the trace is deterministic for a
-  seed. See [determinism](../../code-review/references/simulation.md#determinism).
+  seed. See [determinism](../docs/testing/simulation.md#determinism).
 - TLC integers have 32 bits, and TLC wraps a larger JSON integer without an
   error. The runner checks `t` and `seed` itself, with exact integers, and
   TLC reads a copy of the trace without them. An integer in `vars` or
@@ -113,7 +113,7 @@ is never a rejection.
 scripts/testing/tla_trace.py lint` checks the format, and `tla_trace.py
 check` runs the trace spec once per trace. See
 `specs/selftest/TwoPhaseTrace.tla` for a complete example and
-[specs](../../../../specs/README.md) for the commands, and for what the
+[specs](README.md) for the commands, and for what the
 runner does and does not detect in a weak trace spec.
 
 Earlier trace specs used `IsEvent`, `MatchVar` and `MatchSet`, which
@@ -135,11 +135,10 @@ the same guarantees as its design spec.
 A rejected trace is never a flake. The cause is one of three:
 
 - the code took a step the design does not allow. That is a code bug, so
-  follow the [bug loop](../../code-review/references/bug-loop.md);
+  fix it and leave a [bug record](../docs/testing/bugs/README.md);
 - the instrumentation logged the wrong value or the wrong point. Fix it
   and record the fix;
-- the design changed in the code. Return to the
-  [design review](../SKILL.md) and update the plan and the spec first.
+- the design changed in the code. Update the plan and the spec first.
 
 Replay the seed to reproduce the trace, as in
-[replay](../../code-review/references/simulation.md#replay).
+[replay](../docs/testing/simulation.md#replay).
