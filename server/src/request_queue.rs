@@ -2,6 +2,7 @@
 //! installation and must replicate each returned record before exposing its state.
 #[cfg(feature = "olap")]
 pub(crate) mod admission;
+pub(crate) mod text;
 use crate::protocol::{self, ProtocolError};
 use crate::storage::context::{RequestContext, StorageKey};
 use serde::{Deserialize, Serialize};
@@ -93,15 +94,18 @@ pub struct RequestRecord {
     pub digest: String,
     pub sequence: u64,
     pub version: u64,
+    #[serde(with = "text")]
     pub body: Vec<u8>,
     pub accepted: bool,
     pub state: RequestState,
+    #[serde(with = "text::option")]
     pub pinned_catalog: Option<Vec<u8>>,
     /// The scheduler grows an accepted read's charge before sending its output.
     #[cfg(feature = "olap")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_result_reservation: Option<u32>,
     pub response_status: Option<u16>,
+    #[serde(with = "text::option")]
     pub response_body: Option<Vec<u8>>,
     pub completed_at_ms: Option<u64>,
     pub result_expired: bool,
