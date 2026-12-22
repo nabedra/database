@@ -33,8 +33,10 @@ Requests and read snapshots live in replicated worker RAM. Individual failures
 retain accepted work while another complete copy survives. Joining workers copy
 outstanding requests before readiness; drains transfer copies before removal.
 After a fixed/manual cluster's last queue holder stops, use `--cold-start` on
-the API or local `serve` to fence old authority and create a fresh run. Stop
-every API and worker process from the previous run before doing this. An old
+the API to fence old authority and create a fresh run. Stop
+every API and worker process from the previous run before doing this. Machines
+that run `nabedra database serve` ask each other whether that is so, and then
+begin the new run themselves. An old
 mutation receipt can reconcile a durable success or failure, or report
 abandonment after fencing and proving there was no publication. Storage
 failure can prevent that check temporarily. Heartbeat expiry

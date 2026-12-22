@@ -161,8 +161,10 @@ pub(crate) fn registration_plan(
                             && n.incarnation.is_some()
                             && n.session.as_ref().is_some_and(|s| s.id != e.session_id()),
                     )?;
+                    // Another incarnation has to prove itself with a key made for it, so what
+                    // is dropped here cannot come back as it was.
                     if n.retired_incarnations.len() == 16 {
-                        return Err(StorageError::LimitExceeded);
+                        n.retired_incarnations.remove(0);
                     }
                     n.retired_incarnations
                         .push(n.incarnation.ok_or(StorageError::Conflict)?);
@@ -372,6 +374,36 @@ pub(crate) fn loss_candidate(
     let mut result = root.clone();
     result.nodes[i].state = NodeState::Lost;
     candidate(root, owner, observation, proposal, result)
+}
+
+/// A machine of the database says that this incarnation has stopped. `None` if the cluster does
+/// not count on it any more.
+pub(crate) fn departed_candidate(
+    root: &Control,
+    owner: Owner,
+    node_id: Uuid,
+    incarnation: Uuid,
+    proposal: Uuid,
+) -> Result<Option<MembershipCandidate>, StorageError> {
+    let observation = base(root, owner)?;
+    let Some(i) = root.nodes.iter().position(|n| {
+        n.node_id == node_id
+            && n.incarnation == Some(incarnation)
+            && matches!(
+                n.state,
+                NodeState::Starting | NodeState::Ready | NodeState::Draining
+            )
+    }) else {
+        return Ok(None);
+    };
+    let mut result = root.clone();
+    let node = &mut result.nodes[i];
+    node.state = if node.state == NodeState::Draining {
+        NodeState::Stopped
+    } else {
+        NodeState::Lost
+    };
+    candidate(root, owner, observation, proposal, result).map(Some)
 }
 
 #[allow(dead_code)] // C03b store child consumes this through cluster visibility.

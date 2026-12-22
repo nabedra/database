@@ -81,6 +81,10 @@ impl ObjectKey {
     pub fn bootstrap() -> Self {
         Self("cluster/bootstrap.json".into())
     }
+    /// The machines of a database and the tokens that let new ones in.
+    pub fn machines() -> Self {
+        Self("cluster/machines.json".into())
+    }
     pub fn heartbeat(incarnation: Uuid) -> Self {
         Self(format!("cluster/heartbeats/{incarnation}.json"))
     }
@@ -165,6 +169,7 @@ impl ObjectKey {
         self.0 == "catalog.json"
             || self.0 == "cluster/control.json"
             || self.0 == "cluster/bootstrap.json"
+            || self.0 == "cluster/machines.json"
             || self.0.starts_with("cluster/heartbeats/")
             || self.0.starts_with("table-control/heads/")
             || self.0.starts_with("table-control/stream-pin-activity/")
@@ -203,6 +208,9 @@ impl ObjectKey {
         }
         if path == "cluster/bootstrap.json" {
             return Ok(Self::bootstrap());
+        }
+        if path == "cluster/machines.json" {
+            return Ok(Self::machines());
         }
         if let Some(hash) = path
             .strip_prefix("decision-index/")

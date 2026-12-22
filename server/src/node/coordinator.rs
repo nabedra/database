@@ -371,7 +371,7 @@ impl Peers<'_> {
         let view = self
             .worker
             .remote_scheduler
-            .view(&root)
+            .view(&root, self.worker.seat.as_ref())
             .inspect_err(|error| {
                 job.count_failure("coordinator_placement_view", error.code);
             })?;
@@ -1078,7 +1078,10 @@ fn owner_error(err: OwnerError) -> ProtocolError {
 impl Peers<'_> {
     async fn reduction_grant(&self) -> Result<crate::scheduling::Reservation> {
         let root = self.worker.root().await?;
-        let remote = self.worker.remote_scheduler.view(&root)?;
+        let remote = self
+            .worker
+            .remote_scheduler
+            .view(&root, self.worker.seat.as_ref())?;
         let local = remote
             .nodes
             .iter()

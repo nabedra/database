@@ -92,11 +92,41 @@ impl Api {
             ProbeMembers::StartingRegistrations,
             || *stop.borrow(),
             || self.load(),
-            |base, member| async move { self.probe(&base, member).await },
+            |base, member| async move {
+                self.probe(&base, member).await?;
+                self.after_join(stop.clone()).await;
+                Ok(())
+            },
         )
         .await;
     }
+
+    /// Requests that run while a worker joins begin again with the new members. When many
+    /// workers join one after the other, a request would begin again each time and never end. So
+    /// the next one joins when those that waited for this one are done.
+    async fn after_join(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let joined = time::now();
+        let done = async {
+            loop {
+                let stats = self
+                    .queue_call(crate::node::queue_runtime::Command::Stats)
+                    .await;
+                if let Ok(crate::node::queue_runtime::Reply::Stats { oldest_wait_ms, .. }) = stats
+                    && u128::from(oldest_wait_ms) <= (time::now() - joined).as_millis()
+                {
+                    return;
+                }
+                time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => {}
+            _ = time::timeout(BETWEEN_JOINS, done) => {}
+        }
+    }
 }
+
+const BETWEEN_JOINS: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeMembers {

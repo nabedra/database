@@ -66,11 +66,13 @@ impl<'de> Deserialize<'de> for Auth {
         })
     }
 }
+#[derive(Clone)]
 #[allow(dead_code)] // C08b2 retains both original file and effective token.
 pub(crate) struct HttpToken {
     pub(crate) bytes: Arc<[u8]>,
     pub(crate) value: String,
 }
+#[derive(Clone)]
 #[allow(dead_code)] // C08b2 identities use sorted DER, constructors use these same roots/PEM.
 pub(crate) struct CaMaterial {
     pub(crate) pem: Arc<[u8]>,
@@ -133,6 +135,16 @@ impl Reader {
         let value = startup_config::decode_api(&bytes)?;
         self.check()?;
         Ok(LoadedInput { bytes, value })
+    }
+    /// The API configuration in `bytes`, which stand for the input file.
+    pub(crate) fn api_from(
+        &self,
+        bytes: &[u8],
+    ) -> Result<LoadedInput<ApiConfig>, ConfigurationError> {
+        Ok(LoadedInput {
+            bytes: bytes.into(),
+            value: startup_config::decode_api(bytes)?,
+        })
     }
     pub(crate) fn bootstrap(&mut self) -> Result<LoadedInput<Bootstrap>, ConfigurationError> {
         let path = self.input.clone();

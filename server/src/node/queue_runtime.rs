@@ -179,6 +179,7 @@ impl BootstrapSnapshot {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
     Submit {
+        #[serde(with = "crate::request_queue::text")]
         body: Vec<u8>,
         #[serde(default)]
         context: Option<crate::storage::context::RequestContext>,
@@ -1728,7 +1729,7 @@ impl Worker {
             fence: Option<CatalogFence>,
             initialization_allowed: bool,
         }
-        for endpoint in &self.ready.prepared.input.value.template.api_urls {
+        for endpoint in self.api_urls() {
             let request = Request::builder()
                 .method("GET")
                 .uri(format!(
@@ -1746,7 +1747,7 @@ impl Worker {
                 .body(Body::empty())
                 .map_err(|_| invalid())?;
             if let Ok(response) = self
-                .client
+                .api_client
                 .request(request, nabedra_rt::time::now() + Duration::from_secs(5))
                 .await
             {

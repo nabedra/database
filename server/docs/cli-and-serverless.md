@@ -19,9 +19,8 @@ Fixed mode serves one database with the operator's AWS credentials. Use
 an existing bucket and an empty prefix. See [S3 permissions](reference.md#s3-permissions).
 
 ```sh
-nabedra database init --mode fixed --storage s3://app-a/nabedra/ \
-  --region eu-west-1 --output nabedra-database.json --non-interactive
-nabedra database serve --config nabedra-database.json
+nabedra database init --storage s3://app-a/nabedra
+nabedra database serve
 ```
 
 Run `init` once. It writes version 2 JSON and a protected
@@ -33,15 +32,14 @@ your own token, use `init --data-token-file`. Supervised data tokens must have
 43 to 4,096 characters drawn from letters, digits and `._~+/-`, with optional
 `=` padding at the end.
 
-`serve` starts the API and owns its local worker processes in the foreground.
-`--local-workers` counts processes, default 1. Set the thread count per worker
-with `init --threads-per-worker` and keep the same worker template settings
-when you reopen the database. `init` writes the standalone server's defaults:
-four threads, a 3 GiB worker memory budget, a 1 GiB task ceiling and a 256 MiB
-control reserve. Each local worker needs a host with at least 4 GiB of RAM.
-Local worker processes share one host failure domain. `nabedra.serve.launched` reports that the API listener and local
-processes launched. Check `/health/ready` for readiness and cluster status for
-enrollment.
+`serve` runs the machine in the foreground: it takes requests, works on them
+and lets other machines in. It measures its processors and memory and keeps a
+fifth of the memory for the system. `init --threads-per-worker` sets the most
+threads that each machine uses. Without a certificate, `serve` answers
+requests only from the machine itself. To answer other clients, set `tls`
+with your `cert_file`, `key_file` and `ca_file` in the configuration.
+`nabedra.serve.launched` says that it listens. Check `/health/ready` for
+readiness.
 
 ```sh
 nabedra database doctor --config nabedra-database.json --json
@@ -52,30 +50,61 @@ nabedra database cluster status --url http://127.0.0.1:8000 \
 `doctor` checks configuration, versions, secret permissions and storage
 reads. A passing check does not establish write access. Exit codes are 0
 for success, 2 for argument or configuration errors, and 1 for runtime
-failures. Signal termination keeps its exit status.
+failures. `serve` ends with 0 when a signal stops it and its work is done.
+
+### More machines
+
+On a machine of the database:
+
+```sh
+nabedra database invite
+```
+
+It prints two lines. Run them on the new machine:
+
+```sh
+printf %s 'nabedra-join-...' | nabedra database join 10.0.0.1:8000 --token-stdin
+nabedra database serve
+```
+
+The new machine needs the same version of the program, its own access to the
+bucket, and port 8000 open to the other machines, TCP and UDP. `join` checks
+all three and says what is missing. It leaves nothing behind when it fails.
+The settings and the credentials of the database come from the machine that
+invited it, encrypted. A token never brings access to the bucket.
+
+A token lets one machine in and ends after 15 minutes. For several machines,
+use `invite --reusable --until 2027-01-31T18:00Z`. `invite` also says the
+name of the token, and `invite --revoke NAME` ends it before its time.
+
+```sh
+nabedra database machines
+nabedra database leave
+```
+
+`machines` shows who works, starts, finishes its work or does not answer.
+`leave` finishes or hands over the work of the machine and takes it off the
+list. A machine that was taken out is refused when it comes back. To take out
+one that is gone for good, run `leave --machine ID` on another one.
+
+Machines find each other through the bucket and tell each other who answers,
+so any of them may stop, and none is special. Each has a key of its own in
+`nabedra-database.key`, made at its first start and never sent. They talk to
+each other only through TLS and check each other's key against the list in the
+bucket.
 
 ### Restart and recover
 
-On SIGINT or SIGTERM the launcher stops admission, attempts to drain and
-reaps its children. After a full stop, use `--cold-start` with the original
-config and auth files. Stop every API and worker process from the previous
-run first, including processes on other hosts. Old processes can make a
-cold start look ready while queries fail.
+On SIGINT or SIGTERM `serve` stops admission and attempts to drain. Start it
+again with the same command and files. While other machines run, it joins the
+work again. After all of them stopped, the first ones to start ask each other
+whether the work of before is over. When it is, a new run begins with an
+empty queue and all committed rows. When a machine that had work does not
+answer, the others wait and say which one. Start it, or take it out with
+`leave --machine ID` if it is gone for good. `serve --cold-start` begins at
+once and gives up what the silent machines had accepted and not finished.
 
-```sh
-nabedra database serve --config nabedra-database.json --cold-start
-```
-
-Cold start fences the old run and opens committed rows with a fresh queue.
-Keep receipt identities for reconciling prior writes. To restart only the
-API while the previous workers are alive, use the same config without
-`--cold-start`. A run that never had any ready workers can also restart
-without that flag. Use the persisted cluster name and settings. The default
-cluster name for new deployments is `Nabedra`.
-
-The fixed-mode shortcut `serve --mode fixed --storage ... --region ...`
-requires matching files previously saved by `init` in the current directory.
-Use `serve --config` to select the file directly. Native standalone
+Keep receipt identities for reconciling prior writes. Native standalone
 `nabedra-db serve` databases use a different deployment identity. Reopen them
 with their original launcher.
 
@@ -96,11 +125,11 @@ nabedra database init --mode serverless \
   --control-storage s3://nabedra-ops/production/ --region eu-west-1 \
   --data-token-file /run/secrets/nabedra-data --output nabedra-serverless.json \
   --non-interactive
-nabedra database serve --config nabedra-serverless.json --local-workers 2
+nabedra database serve --config nabedra-serverless.json
 ```
 
-Use distinct admin, enrollment and gateway data tokens. Workers can run on
-different hosts. Synchronize their clocks with the API hosts to within two
+Use distinct admin, enrollment and gateway data tokens. Add machines as
+[above](#more-machines). Synchronize their clocks with the API hosts to within two
 seconds. Use consistent S3 endpoints and addressing settings for each
 tenant. See the [cluster process reference](reference.md#cluster-process-acceptance).
 
@@ -182,12 +211,12 @@ flowchart TD
 
 ```sh
 docker build -t nabedra-database:local .
-docker run --rm -p 8000:8000 \
-  --mount type=bind,src="$PWD/deploy",dst=/etc/nabedra,readonly \
+docker run --rm --network host \
+  --mount type=bind,src="$PWD/deploy",dst=/etc/nabedra \
   nabedra-database:local database serve --config /etc/nabedra/nabedra-database.json
 ```
 
-Put the config and protected secret files under the mounted directory with container-readable paths. Configure a workload role for control storage, verified TLS for external API/worker links, and an explicit reachable bind/advertise address. Listeners default to loopback. Separate workers use `database worker --bootstrap /run/secrets/worker.json`. No daemonization, cloud provisioning or registry upload occurs automatically.
+The mounted directory holds the config, the auth file and the key of the machine, which the first start writes there. Configure a workload role for control storage. Machines have to reach each other on their own addresses, so use the host's network or one that all of them share. A machine that other machines see under another address than its own sets `address` in the config. Workers that a provider starts use `database worker --bootstrap /run/secrets/worker.json`. No daemonization, cloud provisioning or registry upload occurs automatically.
 
 The [historical CLI acceptance ledger](../../docs/testing/cli-serverless-evidence.md)
 records the 2026-11-16 S3 run, including a catalog migration check for
