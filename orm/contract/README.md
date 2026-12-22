@@ -20,6 +20,24 @@ Parameters retain their declared names and types. Python records runtime default
 
 For an approved API change, update both ORMs and run `python3.11 scripts/testing/api_manifest.py generate`. This retains the manifest's explicit allowlist. Each key names the language, module and symbol that currently have a one-sided declaration. Add a reason for an approved language-specific exception and remove it when the counterpart exists.
 
+## Plan vectors
+
+[`olap/plan-vectors.json`](olap/plan-vectors.json) has the questions of [the plan](olap/PLAN.md) and the mistakes. The server and both ORMs test themselves against it.
+
+| Key | Has |
+| --- | --- |
+| `tables` | The tables by a label. `name` and `id` are the table's, `model` is what Python calls it, `columns` are `[name, type]` and `key` can be null. The labels that start with `tpch` are for the queries that do |
+| `queries` | `name`, `plan` with what must be sent, and `result` with the names and types of the answer |
+| `mistakes` | `name` and `message`. Nothing may be sent |
+
+- `python` is the question as Python writes it, to read what the case is about. `Order`, `Customer` and `Visit` are the models of the tables. TypeScript keeps its own version of each by its name.
+- `engine` is `oltp` when the database is one. Without it, it is OLAP.
+- `{0}`, `{1}`… in a message stand for what the languages write differently. `names` has them in that order, as `[Python, TypeScript]`.
+- `"only": "python"` marks a mistake that the other language can't make, or finds in another way.
+- Plans are compared as JSON values, so `1` and `1.0` are equal.
+
+The file is written by `python plan_vectors.py write` in `orm/python/tests`, from `plan_queries.py`, `plan_tpch.py` and `plan_mistakes.py`. Without `write` it fails when the file differs. The plans of the 22 TPC-H questions were run on DuckDB with a separate reader of the plan, and gave the rows of DuckDB's own queries.
+
 ## Wire vectors
 
 Each case selects an operation and can override its response or decoded result. The operations list the preceding exchanges, the expected request and a default response. Both clients send real HTTP requests to a local fixture. The tests compare method, path, authentication, database and lease headers, and the complete UTF-8 body. The fixture substitutes the generated OLAP request ID for `@request_id` when echoing it back. Response bodies are raw strings so malformed JSON, duplicate fields, and integer-versus-float tokens survive fixture loading.

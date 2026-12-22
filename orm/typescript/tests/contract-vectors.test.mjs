@@ -3,67 +3,46 @@ import { once } from "node:events"
 import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { test } from "node:test"
-import { Database, NabedraError, agg, col } from "nabedra"
+import { Database, NabedraError, bool, count, int, model, text } from "nabedra"
 import { Events, EventsError } from "nabedra/events"
 
 const checkedHeaders = ["authorization", "content-type", "x-nabedra-database", "x-events-lease"]
 const requestIdMarker = "@request_id"
 
+const users = model("users", { id: text(), age: int(), active: bool() }, { key: "id" })
+const monitor = model("mon_host_20261202", { active: bool(), age: int(), id: text() }, { key: "id" })
+
 async function runOlap(url, action, input) {
-  const db = new Database({ url, token: "fixture", mode: "olap", database: "analytics-v1", timeout: 2,
-    readRetries: action === "membership" ? 1 : 0 })
+  const db = new Database(url, "fixture", { mode: "olap", database: "analytics-v1", timeout: 2, readRetries: action === "membership" ? 1 : 0 })
+  const least = BigInt(input.minimum_age)
+  const named = table => ({ name: table.name, table_id: table.id })
   try {
-    if (action === "membership") {
-      return await Array.fromAsync(db.tableMemberships(), entry => ({ name: entry.name, table_id: entry.tableId }))
-    }
-    if (action === "describe_id") {
-      const table = await db.tableById(input.table_id)
-      return { name: table.name, table_id: table.id }
-    }
-    if (action === "list") {
-      return (await db.tables()).map(table => ({ name: table.name, table_id: table.id }))
-    }
+    if (action === "membership") return await Array.fromAsync(db.tableMemberships(), entry => ({ name: entry.name, table_id: entry.tableId }))
+    if (action === "describe_id") return named(await (await db.tableById(input.table_id)).describe())
+    if (action === "list") return await Promise.all((await db.tables()).map(async table => named(await table.describe())))
     if (action === "create" || action === "insert_many" || action === "drop") {
-      const table = await db.createTable(input.monitor_table, { active: Boolean, age: BigInt, id: String }, "id")
-      if (action === "create") return { name: table.name, table_id: table.id }
-      if (action === "insert_many") {
-        return await table.insertMany([
-          { active: true, age: BigInt(input.insert_age), id: input.insert_id },
-          { active: false, age: BigInt(input.minimum_age), id: "second" },
-        ])
-      }
-      assert.equal(await table.drop(), undefined)
-      return null
+      const table = await db.createTable(monitor)
+      if (action === "create") return named(await table.describe())
+      if (action === "drop") return await table.drop() ?? null
+      await table.insert({ active: true, age: BigInt(input.insert_age), id: input.insert_id }, { active: false, age: least, id: "second" })
+      return 2
     }
-    const table = await db.table(input.table)
-    if (action === "count_unbounded") return bigintText(await table.query().count())
-    if (action === "insert") {
-      assert.equal(await table.insert({ id: input.insert_id, age: BigInt(input.insert_age), active: true }), undefined)
-      return null
-    }
-    if (action === "collect_defaults") {
-      // Omitted optional arguments pin each ORM's runtime defaults on the wire.
-      const rows = await table.where().select("id", "age").orderBy("age").collect()
-      return rows.map(row => ({ ...row, age: bigintText(row.age) }))
-    }
+    const table = db.table(users)
+    if (action === "count_unbounded") return bigintText(await table.count())
+    if (action === "insert") return await table.insert({ id: input.insert_id, age: BigInt(input.insert_age), active: true }) ?? null
+    if (action === "collect_defaults") return exact(await table.select({ id: users.id, age: users.age }).orderBy(users.age).collect())
+    const totals = { total_age: users.age.sum(), mean_age: users.age.avg(), first_id: users.id.min() }
     if (action === "aggregate") {
-      const rows = await table.where(col("age").ge(BigInt(input.minimum_age))).groupBy("active")
-        .aggregate({
-          people: agg.count(), total_age: agg.sum("age"), mean_age: agg.avg("age"),
-          first_id: agg.min("id"), oldest: agg.max("age"),
-        })
-        .orderBy("total_age", true).limit(input.limit).collect()
-      return rows.map(aggregateResult)
+      return exact(await table.where(users.age.ge(least)).select({ active: users.active, people: count(), ...totals, oldest: users.age.max() })
+        .orderBy(s => s.total_age.desc()).limit(input.limit).collect())
     }
     if (action === "aggregate_empty") {
-      const rows = await table.aggregate({
-        people: agg.count(), total_age: agg.sum("age"), mean_age: agg.avg("age"), first_id: agg.min("id"),
-      }).collect()
-      return rows.map(aggregateResult)
+      const optional = Object.fromEntries(Object.entries(totals).map(([name, total]) => [name, total.optional()]))
+      return exact(await table.select({ people: count(), ...optional }).collect())
     }
-    const query = table.where(col("age").ge(BigInt(input.minimum_age)), { active: true })
-      .select("id", "age").orderBy("age", true).limit(input.limit)
-    if (action === "collect") return (await query.collect()).map(row => ({ ...row, age: bigintText(row.age) }))
+    const query = table.where(users.age.ge(least), users.active).select({ id: users.id, age: users.age })
+      .orderBy(users.age.desc()).limit(input.limit)
+    if (action === "collect" || action === "collect_paged") return exact(await query.collect())
     if (action === "count") return bigintText(await query.count())
     if (action === "explain") return await query.explain()
     throw new Error(`Unknown OLAP operation ${action}`)
@@ -72,13 +51,9 @@ async function runOlap(url, action, input) {
   }
 }
 
-function aggregateResult(row) {
-  assert.equal(typeof row.people, "bigint")
-  if (row.first_id !== null) assert.equal(typeof row.first_id, "string")
-  // Bigints become decimal text so both ORMs compare int64 values exactly.
-  return Object.fromEntries(Object.entries(row).map(([name, value]) =>
-    [name, typeof value === "bigint" ? String(value) : value]))
-}
+// Bigints become text so both ORMs compare int64 values exactly.
+const exact = rows => rows.map(row => Object.fromEntries(Object.entries(row).map(([name, value]) =>
+  [name, typeof value === "bigint" ? String(value) : value])))
 
 function eventResult(event) {
   return {

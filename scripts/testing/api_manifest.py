@@ -17,8 +17,8 @@ import tomllib
 import typing
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = ("", "agg", "cache", "client", "errors", "events", "events.sink",
-           "expr", "query", "stream", "table", "validation")
+# Models, columns, queries and tables have no module of their own in TypeScript. Both languages give them at the root.
+MODULES = ("", "cache", "client", "errors", "events", "events.sink", "stream")
 # The root also re-exports management and gateway APIs, outside this snapshot.
 ROOT_EXCLUSIONS = {
     "AwsCredentials", "AwsCredentialsOptions", "AwsCredentialsProvider", "Cluster",

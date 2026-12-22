@@ -108,21 +108,21 @@ class ReceiptsTests(unittest.TestCase):
 
     def test_client_selector_reaches_submission_and_poll(self):
         table_id = str(uuid.uuid4())
-        query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
+        plan = {'version': 2, 'from': {'table': table_id}, 'steps': []}
         identity = str(uuid.uuid4())
         with Database(self.url, 'scope-token', database='tenant-a') as database:
-            receipt = database.submit('query.count', {'table_id': table_id, 'query': query}, request_id=identity)
+            receipt = database.submit('query.count', {'plan': plan}, request_id=identity)
             type(self).state, type(self).result = 'succeeded', '18446744073709551617'
             self.assertEqual(receipt.poll().result, '18446744073709551617')
         for selector in ('../bad', 'bad\r\nheader', ''):
             with self.subTest(selector=selector), self.assertRaises(ValidationError):
                 with Database(self.url, 'scope-token', database=selector) as database:
-                    database.submit('query.count', {'table_id': table_id, 'query': query}, request_id=identity)
+                    database.submit('query.count', {'plan': plan}, request_id=identity)
         self.assertEqual(self.selectors, ['tenant-a', 'tenant-a'])
         self.assertEqual(self.seen, [
             ('/v1/requests', 'Bearer scope-token', {
                 'request_id': identity, 'operation': 'query.count',
-                'payload': {'table_id': table_id, 'query': query},
+                'payload': {'plan': plan},
             }),
             (f'/v1/requests/{self.run_id}/{identity}', 'Bearer scope-token', None),
         ])

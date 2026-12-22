@@ -1,10 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises"
+import type { Column, Columns, Flat, KindOf, Shape } from "./column.js"
 import { NabedraError, NotFoundError, ProtocolError, TransportError, ValidationError } from "./errors.js"
-import { tableFromDescriptor, type Table } from "./table.js"
+import { ownerOf, type Owner } from "./expression.js"
+import { checkName, parseType, scalar, typeText, withEmpty, type Kind } from "./kinds.js"
+import { quoted, refuse } from "./mistakes.js"
+import { Plan, Step, baseStep, refsOf, stepColumn, type Connection, type TableDescription } from "./plan.js"
+import { Query } from "./query.js"
+import { Table, fileSource, readColumns, readDescription, type BadRows, type FileFormat } from "./table.js"
 import {
-  floatToken,
   hasFields,
-  isJsonObject,
   retryableRead,
   Transport,
   validDuration,
@@ -12,15 +16,7 @@ import {
   type ReceiptError,
   type ReceiptState,
 } from "./transport.js"
-import {
-  schemaToWire,
-  validateFormat,
-  validateIdentifier,
-  validateNullableColumns,
-  validateSchema,
-  type KeyColumn,
-  type Schema,
-} from "./validation.js"
+import { validateIdentifier } from "./validation.js"
 
 export type { ReceiptError, ReceiptState } from "./transport.js"
 
@@ -33,10 +29,9 @@ export interface DatabaseOptions {
   database?: string | null
   apiUrl?: string | null
   /**
-   * Send table discovery, get, collect, count and explain again, as new requests, after TransportError,
-   * OverloadedError or StorageError, up to this many times (0 to 10, default 0), with jittered backoff. All
-   * attempts share one deadline, `timeout` seconds after the first one starts. Writes, submit, receipt polls and
-   * streams are never retried by this option.
+   * Send reads again, as new requests, after TransportError, OverloadedError or StorageError, up to this many
+   * times (0 to 10, default 0), with jittered backoff. All attempts share one deadline, `timeout` seconds after the
+   * first one starts. Writes, submit, receipt polls and streams are never retried by this option.
    */
   readRetries?: number
 }
@@ -73,42 +68,18 @@ function tableUuid(value: unknown, ErrorType: typeof NabedraError = ValidationEr
   return value
 }
 
-function scalarToken(value: unknown): unknown {
-  return typeof value === "number" ? floatToken(value) : value
-}
+/** Any column of a table or of files without a model. Its type is known when the query is built, not in the editor. */
+export type AnyColumn = Column<Kind | null>
+export type AnyShape = { readonly [name: string]: AnyColumn }
 
-function rowTokens(row: unknown): unknown {
-  return isJsonObject(row) ? Object.fromEntries(Object.entries(row).map(([key, value]) => [key, scalarToken(value)])) : row
+export interface ReadOptions {
+  /** Needed when the name of the files doesn't say it. */
+  format?: FileFormat
+  /** What to do with a row that can't be read: "stop", "skip" to leave it out, or "keep" to have its text in the column bad_row. */
+  badRows?: BadRows
 }
-
-function predicateTokens(predicate: unknown, depth = 0): unknown {
-  if (!isJsonObject(predicate) || depth >= 32) return predicate
-  if (Object.hasOwn(predicate, "value")) return { ...predicate, value: scalarToken(predicate.value) }
-  if (Array.isArray(predicate.args)) return { ...predicate, args: predicate.args.map(value => predicateTokens(value, depth + 1)) }
-  if (Object.hasOwn(predicate, "arg")) return { ...predicate, arg: predicateTokens(predicate.arg, depth + 1) }
-  return predicate
-}
-
-function submitPayload(operation: string, payload: JsonObject): JsonObject {
-  if (!isJsonObject(payload)) return payload
-  switch (operation) {
-    case "table.insert":
-    case "table.upsert":
-      return Object.hasOwn(payload, "row") ? { ...payload, row: rowTokens(payload.row) } : payload
-    case "table.insert_many":
-      return Array.isArray(payload.rows) ? { ...payload, rows: payload.rows.map(rowTokens) } : payload
-    case "table.update":
-      return Object.hasOwn(payload, "values") ? { ...payload, values: rowTokens(payload.values) } : payload
-    case "query.collect":
-    case "query.count":
-    case "query.explain":
-      return isJsonObject(payload.query) && Object.hasOwn(payload.query, "filter")
-        ? { ...payload, query: { ...payload.query, filter: predicateTokens(payload.query.filter) } }
-        : payload
-    default:
-      return payload
-  }
-}
+/** With { badRows: "keep" } a bad row has its text in bad_row, and nothing in the others. */
+export type WithBadRows<S> = Flat<{ readonly [P in keyof S]: Column<KindOf<S[P]> | null> } & { readonly bad_row: Column<"text" | null> }>
 
 export class RequestReceipt {
   readonly #transport: Transport
@@ -171,29 +142,31 @@ export class RequestReceipt {
 
 export class Database {
   readonly #transport: Transport
-  readonly #mode: "olap" | "oltp"
+  readonly #connection: Connection
+  readonly #descriptions = new Map<string, Promise<TableDescription>>()
 
   constructor(options?: DatabaseOptions)
+  constructor(url: string | null | undefined, options?: Omit<DatabaseOptions, "url">)
   constructor(url: string | null | undefined, token?: string | null, options?: Omit<DatabaseOptions, "url" | "token">)
-  constructor(urlOrOptions?: DatabaseOptions | string | null, suppliedToken?: string | null,
-    connection: Omit<DatabaseOptions, "url" | "token"> = {}) {
-    const options = urlOrOptions !== null && typeof urlOrOptions === "object"
-      ? urlOrOptions : { ...connection, url: urlOrOptions, token: suppliedToken }
+  constructor(urlOrOptions?: DatabaseOptions | string | null, second?: string | null | Omit<DatabaseOptions, "url">,
+    third: Omit<DatabaseOptions, "url" | "token"> = {}) {
+    const options: DatabaseOptions = urlOrOptions !== null && typeof urlOrOptions === "object" ? urlOrOptions
+      : second !== null && typeof second === "object" ? { ...second, url: urlOrOptions } : { ...third, url: urlOrOptions, token: second }
     const { url, token, mode = "oltp", timeout, caFile, database, apiUrl, readRetries } = options
     if (mode !== "olap" && mode !== "oltp") throw new ValidationError("Mode must be olap or oltp")
     if (apiUrl != null && url != null) throw new ValidationError("Supply url only once")
     this.#transport = new Transport(apiUrl ?? url, token ?? process.env.NABEDRA_TOKEN, {
       timeout, caFile, database, readRetries,
     })
-    this.#mode = mode
+    this.#connection = { transport: this.#transport, mode, describe: (owner, again) => owner.pinned === undefined ? this.#describe(owner.table!, again) : Promise.resolve(owner.pinned) }
   }
 
   get mode(): "olap" | "oltp" {
-    return this.#mode
+    return this.#connection.mode
   }
 
   async submit(operation: string, payload: JsonObject, options: SubmitOptions = {}): Promise<RequestReceipt> {
-    const { requestId, runId, state, result, error } = await this.#transport.submit(operation, submitPayload(operation, payload), options.requestId)
+    const { requestId, runId, state, result, error } = await this.#transport.submit(operation, payload, options.requestId)
     return new RequestReceipt(requestId, runId, state, result, error, this.#transport)
   }
 
@@ -202,52 +175,89 @@ export class Database {
     return new RequestReceipt(requestId, runId, state, result, error, this.#transport)
   }
 
-  async createTable<S extends Schema, K extends KeyColumn<S>, N extends Exclude<keyof S & string, K> = never>(
-    name: string,
-    schema: S,
-    key: K,
-    { format = "parquet", nullableColumns = [] }: { format?: "parquet"; nullableColumns?: readonly N[] } = {},
-  ): Promise<Table<S, K, N>> {
-    name = validateIdentifier(name)
-    validateIdentifier(key)
-    const checked = validateSchema(schema, key)
-    format = validateFormat(format)
-    const nullable = validateNullableColumns(nullableColumns, checked, key)
-    const wireSchema = schemaToWire(checked)
-    const payload = {
-      name, schema: wireSchema, key, format,
-      ...(nullable.size > 0 ? { nullable_columns: [...nullable].sort() } : {}),
+  /** Create the table of a model. */
+  async createTable<S extends Shape>(model: S): Promise<Table<S>> {
+    const owner = tableOwner(model, "createTable()")
+    if (owner.key === null) refuse(`${owner.label} needs a key: the column that identifies a row. Write model(${quoted(owner.label)}, { ... }, { key: "id" }).`)
+    if (this.mode === "oltp") {
+      for (const [name, type] of owner.columns) {
+        if (!["text", "int", "float", "bool"].includes(type.name)) {
+          refuse(`${quoted(name)} is ${typeText(withEmpty(type, false))}, which needs an OLAP table. An OLTP one has text(), int(), float() and bool(). Write ${name}: text(), or open new Database(url, { mode: "olap" }).`)
+        }
+      }
     }
-    return this.#transport.request("table.create", payload, (data) => {
-      const table = tableFromDescriptor<S, K, N>(this.#transport, data)
-      const received = schemaToWire(table.schema)
-      const receivedNullable = table.nullableColumns
-      if (table.name !== name || table.key !== key || table.format !== format
-          || Object.keys(received).length !== Object.keys(wireSchema).length
-          || Object.entries(wireSchema).some(([column, type]) => received[column] !== type)
-          || receivedNullable.length !== nullable.size || receivedNullable.some(column => !nullable.has(column))) {
-        throw new ProtocolError("Created descriptor does not match submitted metadata")
+    const columns = owner.columns.map(([name, type]) => [name, typeText(type)])
+    const created = await this.#transport.request("table.create", { name: owner.table, columns, key: owner.key, format: "parquet" }, data => {
+      const table = readDescription(data)
+      if (table.name !== owner.table || table.key !== owner.key || table.columns.length !== columns.length
+          || table.columns.some(({ name, type }, index) => name !== columns[index][0] || typeText(type) !== columns[index][1])) {
+        throw new ProtocolError("The created table is not the one of the model")
       }
       return table
     })
+    this.#descriptions.set(created.name, Promise.resolve(created))
+    return new Table<S>(this.#connection, owner)
   }
 
-  async table(name: string): Promise<Table> {
-    name = validateIdentifier(name)
-    return this.#transport.request("table.describe", { name }, (data) => {
-      const table = tableFromDescriptor(this.#transport, data)
-      if (table.name !== name) throw new ProtocolError("Described table name does not match requested name")
-      return table
+  /** The table of a model. With only a name, ask the server for its columns. */
+  table<S extends Shape>(model: S): Table<S>
+  table(name: string): Promise<Table<AnyShape>>
+  table<S extends Shape>(model: S | string): Table<S> | Promise<Table<AnyShape>> {
+    if (typeof model !== "string") return new Table<S>(this.#connection, tableOwner(model, "table()"))
+    checkName(model, "a table")
+    return this.#describe(model, true).then(description => this.#untyped(description))
+  }
+
+  /** Files in a bucket, by pattern: `db.read("s3://raw/orders/*.parquet", orders)`. Without a model, ask the server for their columns. */
+  read<S extends Shape>(path: string, model: S, options: ReadOptions & { badRows: "keep" }): Query<WithBadRows<S>>
+  read<S extends Shape>(path: string, model: S, options?: ReadOptions): Query<Columns<S>>
+  read(path: string, options?: ReadOptions): Promise<Query<AnyShape>>
+  read(path: string, modelOrOptions?: Shape | ReadOptions, more?: ReadOptions): Query<any> | Promise<Query<AnyShape>> {
+    if (this.mode === "oltp") refuse('read() needs an OLAP database. Write new Database(url, { mode: "olap" }).')
+    const owner = ownerOf(modelOrOptions)
+    const { format, badRows = "stop" } = (owner === undefined ? modelOrOptions as ReadOptions | undefined : more) ?? {}
+    const { files, format: kind, bad_rows } = fileSource(path, format, badRows)
+    const query = (from: Owner): Query<AnyShape> => {
+      let step = baseStep(from)
+      if (bad_rows === "keep") {
+        if (step.has("bad_row")) refuse('{ badRows: "keep" } adds a column "bad_row", and these files already have one. Write { badRows: "skip" }.')
+        step = new Step([...from.columns.map(([name, type]) => stepColumn(name, type, "")), stepColumn("bad_row", scalar("text"), "")], refsOf(from))
+      }
+      const columns = Object.fromEntries(step.columns.slice(0, from.columns.length).map(({ name, type }) => [name, typeText(type)]))
+      return new Query({ connection: this.#connection, step, plan: new Plan({ files, format: kind, columns, bad_rows }, []) })
+    }
+    if (owner !== undefined) return query(owner)
+    return this.#transport.request("files.describe", { files, format: kind }, data => {
+      if (!hasFields(data, "columns")) throw new ProtocolError("Expected the columns of the files")
+      return query(foundOwner({ columns: readColumns(data.columns) }))
     })
   }
 
-  /** Read the current descriptor of an exact OLAP table generation. */
-  async tableById(tableId: string): Promise<Table> {
-    tableId = tableUuid(tableId)
-    return this.#transport.request("table.describe_id", { table_id: tableId }, (data) => {
-      const table = tableFromDescriptor(this.#transport, data)
-      if (table.id !== tableId) throw new ProtocolError("Described table ID does not match requested ID")
+  #untyped(description: TableDescription): Table<AnyShape> {
+    return new Table<AnyShape>(this.#connection, foundOwner(description))
+  }
+
+  /** What the server says about a table. It is asked for once, and again when the table isn't the same any more. */
+  #describe(name: string, again = false): Promise<TableDescription> {
+    const known = this.#descriptions.get(name)
+    if (known !== undefined && !again) return known
+    const asked = this.#transport.request("table.describe", { name }, data => {
+      const table = readDescription(data)
+      if (table.name !== name) throw new ProtocolError("Described table name does not match requested name")
       return table
+    })
+    this.#descriptions.set(name, asked)
+    asked.catch(() => { if (this.#descriptions.get(name) === asked) this.#descriptions.delete(name) })
+    return asked
+  }
+
+  /** Read the current descriptor of an exact OLAP table generation. */
+  async tableById(tableId: string): Promise<Table<AnyShape>> {
+    tableId = tableUuid(tableId)
+    return this.#transport.request("table.describe_id", { table_id: tableId }, data => {
+      const table = readDescription(data)
+      if (table.id !== tableId) throw new ProtocolError("Described table ID does not match requested ID")
+      return this.#untyped(table)
     })
   }
 
@@ -294,7 +304,7 @@ export class Database {
   }
 
   /** Load live descriptors for captured memberships, sorted by name. */
-  async tables(): Promise<Table[]> {
+  async tables(): Promise<Table<AnyShape>[]> {
     let page: MembershipPage
     try {
       page = await this.#membershipPage(tablePageSize)
@@ -303,7 +313,7 @@ export class Database {
       throw error
     }
 
-    const tables: Table[] = []
+    const tables: Table<AnyShape>[] = []
     for await (const entry of this.#tableMemberships(page, tablePageSize)) {
       try {
         const table = await this.tableById(entry.tableId)
@@ -316,17 +326,17 @@ export class Database {
     return tables
   }
 
-  #legacyTables(): Promise<Table[]> {
+  #legacyTables(): Promise<Table<AnyShape>[]> {
     return this.#transport.request("table.list", {}, (data) => {
       if (!Array.isArray(data)) throw new ProtocolError("Expected a table descriptor list")
-      const tables = data.map((item: unknown) => tableFromDescriptor(this.#transport, item))
+      const tables = data.map(readDescription)
       const names = tables.map((table) => table.name)
-      const ids = tables.map((table) => table.id.toLowerCase())
+      const ids = tables.map((table) => table.id)
       if (names.some((name, index) => index > 0 && names[index - 1] >= name)
           || new Set(ids).size !== ids.length) {
         throw new ProtocolError("Table list must have sorted unique names and unique IDs")
       }
-      return tables
+      return tables.map(table => this.#untyped(table))
     })
   }
 
@@ -337,6 +347,22 @@ export class Database {
 
   [Symbol.dispose](): void {
     this.close()
+  }
+}
+
+function tableOwner(model: unknown, method: string): Owner {
+  const owner = ownerOf(model)
+  if (owner === undefined) return refuse(`${method} takes a model${method === "table()" ? " or the name of a table" : ""}. Write db.${method.slice(0, -1)}orders).`)
+  if (owner.table === null) refuse(`${method} takes a table, and this is the shape of an answer. Write model("orders", { ... }).`)
+  return owner
+}
+
+/** The model of a table or files whose columns are only known while the program runs. */
+function foundOwner(found: TableDescription | Pick<TableDescription, "columns">): Owner {
+  const table = "id" in found ? found : undefined
+  return {
+    label: table?.name ?? "The files", table: table?.name ?? null, key: table?.key ?? null, definitions: null, pinned: table,
+    columns: found.columns.map(({ name, type }) => [name, type]),
   }
 }
 

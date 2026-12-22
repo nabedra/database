@@ -1,257 +1,325 @@
-"""Immutable server table handles and single-request row operations."""
+"""Tables: a query over all of its rows, and the ways to change them."""
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from copy import copy
 from dataclasses import dataclass
-import json
-from types import MappingProxyType
-from typing import Any, Generic, Literal, Never, TypeVar, cast, overload
-from uuid import UUID
+from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, cast
 
-from .agg import Aggregate
-from .client import _Transport
-from .columns import Column, Columns
-from .errors import LimitExceededError, ProtocolError, ValidationError
-from .expr import Expr
-from .join import JoinAggregate, JoinGroup, JoinPair, JoinQuery, QualifiedColumn, _build_join
-from ._models import _dataclass_row, _dataclass_schema
+from ._plan import VALUE, Scope, Slot
+from ._rows import columns_of, decode_count, decoded, encoded, objects
+from ._types import PHRASES, Type, parse
+from ._where import on_user_line
+from .columns import Column, Expression, Value
+from .errors import LimitExceededError, NotFoundError, ProtocolError, QueryError, ValidationError
+from .models import Model, Row
 from .query import Query
-from .validation import (
-    AggregateRow, Key, Row, Scalar, Schema, _decode_row, _validate_nullable_columns,
-    _validate_row_for_schema, schema_from_wire, schema_to_wire, validate_format,
-    validate_identifier, validate_key, validate_schema,
-)
+from .validation import validate_identifier
 
+if TYPE_CHECKING:
+    from .client import Database
+
+__all__ = ["BadRows", "FileFormat", "Loaded", "Table"]
+
+R = TypeVar("R")
+BadRows: TypeAlias = Literal["stop", "skip", "keep"]
+FileFormat: TypeAlias = Literal["parquet", "csv", "json"]
 _MAX_ROWS = 10_000
-_MAX_BODY = 8 * 1024 * 1024
-_DESCRIPTOR_FIELDS = {'id', 'name', 'schema', 'key', 'format'}
-_OPTIONAL_DESCRIPTOR_FIELDS = {'nullable_columns', 'column_ids'}
-_Model = TypeVar('_Model')
-_Bound = TypeVar('_Bound')
+_FORMATS = {"parquet": "parquet", "csv": "csv", "tsv": "csv", "json": "json", "jsonl": "json", "ndjson": "json"}
 
 
-def _null_result(data: object) -> None:
-    if data is not None:
-        raise ProtocolError('Expected a null result')
+@dataclass(frozen=True, slots=True)
+class Loaded:
+    """What load() did: the new files, the rows they had and the bad rows it left out."""
+
+    files: int
+    rows: int
+    bad_rows: int
 
 
-def _bool_result(data: object) -> bool:
-    if type(data) is not bool:
-        raise ProtocolError('Expected a boolean result')
-    return data
+class Described:
+    """A table as the server knows it."""
+
+    __slots__ = ("id", "key", "name", "scope")
+
+    def __init__(self, table_id: str, name: str, slots: tuple[Slot, ...], key: str | None) -> None:
+        self.id = table_id
+        self.name = name
+        self.scope = Scope(slots, {})
+        self.key = key
 
 
-@dataclass(frozen=True, slots=True, eq=False, init=False)
-class Table(Generic[_Model]):
-    """Construct from a wire descriptor; keep its ID and schema for this handle."""
-
-    id: str
-    name: str
-    key: str
-    format: Literal['parquet']
-    nullable_columns: frozenset[str]
-    _schema: Mapping[str, type]
-    _column_ids: Mapping[str, int]
-    _transport: _Transport
-    _model: type[_Model] | None
-    _scope: object
-    columns: Columns[_Model]
-
-    def __init__(self: Table[Never], transport: _Transport, descriptor: object) -> None:
-        if (type(descriptor) is not dict or _DESCRIPTOR_FIELDS - descriptor.keys()
-                or descriptor.keys() - _DESCRIPTOR_FIELDS - _OPTIONAL_DESCRIPTOR_FIELDS):
-            raise ProtocolError('Invalid table descriptor fields')
-        table_id = descriptor['id']
-        if type(table_id) is not str or len(table_id) != 36:
-            raise ProtocolError('Table ID must be a hyphenated UUID string')
+def read_types(columns: object) -> tuple[Slot, ...]:
+    """Read [[name, type]...] from the server."""
+    if type(columns) is not list or not columns:
+        raise ProtocolError("The server sent a table without columns")
+    slots = []
+    for column in columns:
+        if type(column) is not list or len(column) != 2 or type(column[0]) is not str or not column[0]:
+            raise ProtocolError("The server sent a column without its name and type")
         try:
-            parsed = UUID(table_id)
-        except ValueError:
-            raise ProtocolError('Invalid table UUID') from None
-        if str(parsed) != table_id.lower():
-            raise ProtocolError('Table ID must be a hyphenated UUID string')
-        name = validate_identifier(descriptor['name'])
-        key = validate_identifier(descriptor['key'])
-        format = validate_format(descriptor['format'])
-        schema = validate_schema(schema_from_wire(descriptor['schema']), key=key)
-        nullable = descriptor.get('nullable_columns', [])
-        if type(nullable) is not list:
-            raise ProtocolError('Expected an array of nullable columns')
-        nullable_columns = _validate_nullable_columns(nullable, schema, key)
-        ids = descriptor.get('column_ids', {})
-        if (type(ids) is not dict or (ids and ids.keys() != schema.keys())
-                or any(type(value) is not int or not 0 <= value < 2**64 for value in ids.values())
-                or len(set(ids.values())) != len(ids)):
-            raise ProtocolError('Invalid table column IDs')
-        for field, value in (('id', table_id), ('name', name), ('key', key), ('format', format),
-                             ('nullable_columns', nullable_columns), ('_schema', MappingProxyType(schema)),
-                             ('_column_ids', MappingProxyType(dict(ids))), ('_transport', transport)):
-            object.__setattr__(self, field, value)
-        scope = object()
-        object.__setattr__(self, '_model', None)
-        object.__setattr__(self, '_scope', scope)
-        object.__setattr__(self, 'columns', Columns(self._schema, scope))
+            kind, empty = parse(column[1])
+        except (ValueError, TypeError):
+            raise ProtocolError(f'The server sent an unknown type for "{column[0]}"') from None
+        slots.append(Slot(column[0], kind, VALUE if empty else None))
+    if len({slot.name for slot in slots}) != len(slots):
+        raise ProtocolError("The server sent two columns with one name")
+    return tuple(slots)
+
+
+def described(data: object) -> Described:
+    from .client import _table_uuid
+
+    if type(data) is not dict or not {"id", "name", "columns", "key", "format"} <= data.keys():
+        raise ProtocolError("The server sent a table without its id, name, columns, key and format")
+    slots = read_types(data["columns"])
+    key = data["key"]
+    if key is not None and key not in {slot.name for slot in slots}:
+        raise ProtocolError("The server sent a key that is not a column")
+    return Described(_table_uuid(data["id"], protocol=True), validate_identifier(data["name"]), slots, key)
+
+
+def model_scope(model: type[Model], *, empty: bool = False) -> Scope:
+    """The columns of a model as the first step sees them. They never change, so each model keeps its own."""
+    if empty:
+        slots = tuple(Slot(name, _known(model, name, made), VALUE) for name, made in model.__columns__.items())
+        return Scope(slots, {(model, name): at for at, name in enumerate(model.__columns__)})
+    scope = model.__scope__
+    if scope is None:
+        slots = tuple(Slot(name, _known(model, name, made), VALUE if made._says else None)
+                      for name, made in model.__columns__.items())
+        scope = model.__scope__ = Scope(slots, {(model, name): at for at, name in enumerate(model.__columns__)})
+    return scope
+
+
+def _known(model: type[Model], name: str, made: Column[object]) -> Type:
+    if made._type is None:
+        raise QueryError(f'The type of "{name}" in {model.__name__} is not known. Write {name}: Column[...].')
+    return made._type
+
+
+def matched(model: type[Model], table: Described) -> list[object]:
+    """Check a model against the table. The step that brings its columns into the order of the model, if needed."""
+    theirs, name = table.scope, model.__name__
+    for slot in model_scope(model).slots:
+        at = theirs.named.get(slot.name)
+        if at is None:
+            raise ValidationError(f'The table "{table.name}" has no column "{slot.name}", and {name} does. It has: '
+                                  f"{', '.join(theirs.named)}. Write db.table({name}).add_column({name}.{slot.name}) to add it.")
+        there = theirs.slots[at]
+        if there.type.kind != slot.type.kind:
+            raise ValidationError(f'"{slot.name}" is {PHRASES[there.type.kind]} in the table "{table.name}", and '
+                                  f"{PHRASES[slot.type.kind]} in {name}. Change its type in {name}.")
+        if there.empty is not None and slot.empty is None:
+            raise ValidationError(f'"{slot.name}" can be empty in the table "{table.name}", and {name} says it can\'t. '
+                                  f"Write {slot.name}: Column[... | None].")
+    if list(model.__columns__) == list(theirs.named):
+        return []
+    return [{"do": "select", "columns": [[each, ["col", theirs.named[each]]] for each in model.__columns__]}]
+
+
+def file_format(path: object, given: object) -> str:
+    if not isinstance(path, str) or not path:
+        raise QueryError('read() needs the path of the files. Write db.read("s3://bucket/folder/*.parquet").')
+    if given is not None:
+        if given not in ("parquet", "csv", "json"):
+            raise QueryError(f'format= can be "parquet", "csv" or "json", not "{given}". Write format="parquet".')
+        return str(given)
+    name = path.rsplit("/", 1)[-1].lower()
+    parts = name.split(".")
+    if len(parts) > 2 and parts[-1] in ("gz", "zst", "bz2", "snappy"):
+        parts.pop()
+    found = _FORMATS.get(parts[-1]) if len(parts) > 1 else None
+    if found is None:
+        raise QueryError(f'The name "{name}" doesn\'t say what kind of files these are. Write format="parquet", '
+                         'format="csv" or format="json".')
+    return found
+
+
+def bad_rows_option(value: object) -> str:
+    if value not in ("stop", "skip", "keep"):
+        raise QueryError(f'bad_rows= can be "stop", "skip" or "keep", not "{value}". Write bad_rows="skip".')
+    return str(value)
+
+
+class Table(Query[R], Generic[R]):
+    """A table of the database. Ask it questions as any query, or change its rows."""
+
+    __slots__ = ()
 
     @property
-    def schema(self) -> Schema:
-        return dict(self._schema)
+    def name(self) -> str:
+        source = self._source
+        return source.name if isinstance(source, Described) else cast(str, cast("type[Model]", source).__table__)
 
     @property
-    def column_ids(self) -> dict[str, int]:
-        return dict(self._column_ids)
+    def id(self) -> str:
+        """The identity the server gave it. A table created again with the same name has another one."""
+        return self._described().id
 
-    def _with_model(self, model: type[_Bound]) -> Table[_Bound]:
-        schema, nullable = _dataclass_schema(model)
-        if validate_schema(schema, key=self.key) != self._schema or nullable != self.nullable_columns:
-            raise ValidationError(f"Dataclass {model.__name__!r} does not match the table descriptor")
-        table = copy(self)
-        object.__setattr__(table, '_model', model)
-        return cast(Table[_Bound], table)
+    @property
+    def key(self) -> str | None:
+        return self._described().key
 
-    def _write_row(self, row: object) -> Row:
-        if self._model is not None and (isinstance(row, self._model) or not isinstance(row, Mapping)):
-            row = _dataclass_row(self._model, row)
-        return _validate_row_for_schema(row, self._schema, key=self.key, nullable_columns=self.nullable_columns)
+    @property
+    def types(self) -> dict[str, str]:
+        """Each column with its type as the server writes it, such as {"price": "decimal(12,2)"}."""
+        return {slot.name: slot.type.wire + ("?" if slot.empty is not None else "")
+                for slot in self._described().scope.slots}
 
-    def insert(self, row: Mapping[str, Scalar | None] | _Model) -> None:
-        checked = self._write_row(row)
-        return self._transport.request('table.insert', {'table_id': self.id, 'row': checked}, decode=_null_result)
+    def _described(self) -> Described:
+        source = self._source
+        return source if isinstance(source, Described) else self._db._describe(cast(str, cast("type[Model]", source).__table__))[0]
 
-    def insert_many(self, rows: Iterable[Mapping[str, Scalar | None] | _Model]) -> int:
-        # Empty rows already account for both brackets and the entire envelope.
-        envelope = {'request_id': '0' * 36, 'operation': 'table.insert_many',
-                    'payload': {'table_id': self.id, 'rows': []}}
-        encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode
-        size = len(encode(envelope).encode('utf-8'))
-        batch = []
+    def _write(self, operation: str, payload: dict[str, object], decode: object) -> object:
+        """Send a change. The server refuses an old identity before it changes anything, so one more try is safe."""
+        source = self._source
+        if isinstance(source, Described):
+            return self._db._send(operation, {"table_id": source.id, **payload}, decode)
+        model = cast("type[Model]", source)
+        table, known = self._db._describe(cast(str, model.__table__))
+        matched(model, table)
+        try:
+            return self._db._send(operation, {"table_id": table.id, **payload}, decode)
+        except NotFoundError:
+            self._db._forget()
+            if not known:
+                raise
+        table, _ = self._db._describe(cast(str, model.__table__))
+        matched(model, table)
+        return self._db._send(operation, {"table_id": table.id, **payload}, decode)
+
+    def insert(self, *rows: R) -> None:
+        """Add these rows. All of them are saved, or none."""
+        if not rows:
+            raise ValidationError("insert() needs a row. Write insert(Order(...)).")
+        if len(rows) == 1 and isinstance(rows[0], list | tuple):
+            raise ValidationError("insert() takes rows, not a list. Write insert_many(rows).")
+        self.insert_many(rows)
+
+    def insert_many(self, rows: Iterable[R]) -> int:
+        """Add up to 10,000 rows in one step, and return how many. All of them are saved, or none."""
+        batch: list[object] = []
         try:
             iterator = iter(rows)
         except TypeError:
-            raise ValidationError('Rows must be iterable') from None
+            raise ValidationError("insert_many() takes a list of rows. Write insert(row) for one.") from None
         for row in iterator:
             if len(batch) == _MAX_ROWS:
-                raise LimitExceededError('Batch exceeds 10000 rows')
-            checked = self._write_row(row)
-            try:
-                encoded = encode(checked).encode('utf-8')
-            except (ValueError, TypeError, UnicodeError, RecursionError):
-                raise ValidationError('Row must encode as finite UTF-8 JSON') from None
-            size += len(encoded) + bool(batch)
-            if size > _MAX_BODY:
-                raise LimitExceededError('Encoded request exceeds 8 MiB')
-            batch.append(checked)
+                raise LimitExceededError("insert_many() takes up to 10,000 rows, and each call is saved by itself. "
+                                         "Divide them into several calls.")
+            batch.append(row)
+        if not batch:
+            return 0
+        names, values = columns_of(batch, self._shape, self._own_scope().slots)
 
-        def count_result(data: object) -> int:
+        def inserted(data: object) -> int:
             if type(data) is not int or data != len(batch):
-                raise ProtocolError('Inserted count must match submitted batch')
+                raise ProtocolError("The server saved another number of rows")
             return data
 
-        return self._transport.request('table.insert_many', {'table_id': self.id, 'rows': batch}, decode=count_result)
+        return cast(int, self._write("table.insert_many", {"columns": names, "values": values}, inserted))
 
-    def get(self, key: Key) -> Row | None:
-        checked = validate_key(key, self._schema, self.key)
+    def _own_scope(self) -> Scope:
+        source = self._source
+        return source.scope if isinstance(source, Described) else model_scope(cast("type[Model]", source))
 
-        def row_result(data: object) -> Row | None:
+    def upsert(self, row: R) -> None:
+        """Add a row, or replace the one with the same key."""
+        names, values = columns_of((row,), self._shape, self._own_scope().slots)
+        self._write("table.upsert", {"row": {name: value[0] for name, value in zip(names, values, strict=True)}}, _nothing)
+
+    def _key(self, key: object) -> object:
+        source = self._source
+        name = source.key if isinstance(source, Described) else cast("type[Model]", source).__key__
+        if name is None:
+            raise ValidationError(f"{self.name} has no key to find a row by. Write where(...).first().")
+        slot = self._own_scope().slots[self._own_scope().named[name]]
+        return encoded(name, slot.type, False, (key,))[0]
+
+    def get(self, key: str | int) -> R | None:
+        """The row with this key, or None."""
+        slots, shape = self._own_scope().slots, self._shape
+
+        def row(data: object) -> object:
             if data is None:
                 return None
-            return _decode_row(data, self._schema, self.nullable_columns)
+            if type(data) is not dict or not {slot.name for slot in slots} >= data.keys():
+                raise ProtocolError("The server sent a row with other columns")
+            columns = [decoded(slot.type, slot.empty is not None, [data.get(slot.name)], slot.type) for slot in slots]
+            return objects(shape, [slot.name for slot in slots], columns, 1)[0]
 
-        return self._transport.request('table.get', {'table_id': self.id, 'key': checked}, decode=row_result)
+        return cast("R | None", self._write("table.get", {"key": self._key(key)}, row))
 
-    def update(self, key: Key, values: Row) -> bool:
-        checked_key = validate_key(key, self._schema, self.key)
-        checked_values = _validate_row_for_schema(values, self._schema, key=self.key, partial=True,
-                                                  nullable_columns=self.nullable_columns)
-        return self._transport.request('table.update', {'table_id': self.id, 'key': checked_key, 'values': checked_values}, decode=_bool_result)
+    def update(self, key: str | int, values: Mapping[str, Value]) -> bool:
+        """Change these columns of the row with this key. False when there is none."""
+        slots = {slot.name: slot for slot in self._own_scope().slots}
+        for name in values:
+            if name not in slots:
+                raise ValidationError(f'The table has no column "{name}". It has: {", ".join(slots)}.')
+        made = {name: encoded(name, slots[name].type, slots[name].empty is not None, (value,))[0]
+                for name, value in values.items()}
+        return cast(bool, self._write("table.update", {"key": self._key(key), "values": made}, _yes_or_no))
 
-    def upsert(self, row: Mapping[str, Scalar | None] | _Model) -> None:
-        checked = self._write_row(row)
-        return self._transport.request('table.upsert', {'table_id': self.id, 'row': checked}, decode=_null_result)
+    def delete(self, key: str | int) -> bool:
+        """Delete the row with this key. False when there is none."""
+        return cast(bool, self._write("table.delete", {"key": self._key(key)}, _yes_or_no))
 
-    def delete(self, key: Key) -> bool:
-        checked = validate_key(key, self._schema, self.key)
-        return self._transport.request('table.delete', {'table_id': self.id, 'key': checked}, decode=_bool_result)
+    def load(self, path: str, *, format: FileFormat | None = None, bad_rows: Literal["stop", "skip"] = "stop") -> Loaded:
+        """Add the rows of files in a bucket. Files that were loaded before are left out."""
+        self._olap("load()")
+        if bad_rows not in ("stop", "skip") and bad_rows_option(bad_rows):
+            raise QueryError('load() can\'t keep bad rows in a table. Write bad_rows="skip", and look at them with '
+                             'db.read(path, bad_rows="keep").')
+        payload: dict[str, object] = {"files": path, "format": file_format(path, format),
+                                      "bad_rows": bad_rows_option(bad_rows)}
 
-    def query(self) -> Query[Row]:
-        return Query(self)
+        def loaded(data: object) -> Loaded:
+            if type(data) is not dict or data.keys() != {"files", "rows", "bad_rows"}:
+                raise ProtocolError("The server didn't say what it loaded")
+            return Loaded(*(decode_count(data[name]) for name in ("files", "rows", "bad_rows")))
 
-    @overload
-    def inner_join(
-        self, right: Table[Any], *, left_on: str, right_on: str,
-        left_columns: Sequence[str] | None = None, right_columns: Sequence[str] | None = None,
-        group_by: None = None, aggregates: None = None,
-    ) -> JoinQuery[list[JoinPair]]: ...
-
-    @overload
-    def inner_join(
-        self, right: Table[Any], *, left_on: str, right_on: str,
-        left_columns: None = None, right_columns: None = None,
-        group_by: Sequence[QualifiedColumn], aggregates: Mapping[str, JoinAggregate],
-    ) -> JoinQuery[list[JoinGroup]]: ...
-
-    @overload
-    def inner_join(
-        self, right: Table[Any], *, left_on: str, right_on: str,
-        left_columns: Sequence[str] | None = None, right_columns: Sequence[str] | None = None,
-        group_by: Sequence[QualifiedColumn] | None = None,
-        aggregates: Mapping[str, JoinAggregate] | None = None,
-    ) -> JoinQuery[list[JoinPair] | list[JoinGroup]]: ...
-
-    def inner_join(
-        self, right: Table[Any], *, left_on: str, right_on: str,
-        left_columns: Sequence[str] | None = None, right_columns: Sequence[str] | None = None,
-        group_by: Sequence[QualifiedColumn] | None = None,
-        aggregates: Mapping[str, JoinAggregate] | None = None,
-    ) -> JoinQuery[list[JoinPair] | list[JoinGroup]]:
-        """Build a bounded native inner join. Omitted raw sides use sorted schema columns."""
-        return _build_join(self, right, left_on, right_on, left_columns, right_columns, group_by, aggregates)
-
-    def where(self, expr: Expr | None = None, **filters: Scalar) -> Query[Row]:
-        return self.query().where(expr, **filters)
-
-    def group_by(self, *columns: str | Column[Any]) -> Query[Row]:
-        """Start an OLAP aggregate query; see Query.group_by."""
-        return self.query().group_by(*columns)
-
-    def aggregate(self, /, **aggregates: Aggregate) -> Query[AggregateRow]:
-        """Start an OLAP aggregate query; see Query.aggregate."""
-        return self.query().aggregate(**aggregates)
+        return cast(Loaded, self._write("table.load", payload, loaded))
 
     def drop(self) -> None:
-        return self._transport.request('table.drop', {'table_id': self.id}, decode=_null_result)
+        """Delete the table with all its rows."""
+        self._db._send("table.drop", {"table_id": self._described().id}, _nothing)
+        self._db._forget()
 
-    def add_column(self, column: str, column_type: type) -> Table[Never]:
-        """Add a nullable OLAP column and return the updated table handle."""
-        column = validate_identifier(column)
-        wire_type = schema_to_wire({column: column_type})[column]
-        payload = {'table_id': self.id, 'column': column, 'type': wire_type}
-        return self._transport.request(
-            'table.add_column', payload, decode=lambda data: self._changed_table(data, column, column_type))
+    def add_column(self, column: Column[object] | Expression[object]) -> None:
+        """Add a column that the model already has: add_column(Order.note). The old rows have it empty."""
+        self._olap("add_column()")
+        if not isinstance(column, Expression) or column._fn != "ref" or column._name is None or column._type is None:
+            raise QueryError("add_column() takes a column of a model. Write add_column(Order.note).")
+        if not column._says:
+            raise QueryError(f'"{column._name}" needs to accept empty values, because the old rows have none. Write '
+                             f"{column._name}: Column[... | None] = column(default=None).")
+        self._db._send("table.add_column", {"table_id": self._described().id,
+                                            "column": [column._name, column._type.wire + "?"]}, described)
+        self._db._forget()
 
-    def drop_column(self, column: str) -> Table[Never]:
-        """Drop a non-key OLAP column and return the updated table handle."""
-        column = validate_identifier(column)
-        if column == self.key:
-            raise ValidationError('Cannot drop the primary key')
-        return self._transport.request(
-            'table.drop_column', {'table_id': self.id, 'column': column},
-            decode=lambda data: self._changed_table(data, column, None))
-
-    def _changed_table(self, data: object, column: str, column_type: type | None) -> Table[Never]:
-        table = _table_from_descriptor(self._transport, data)
-        if (table.id.lower() != self.id.lower() or table.name != self.name
-                or table.key != self.key or table.format != self.format
-                or table._schema.get(column) is not column_type
-                or (column_type is not None and column not in table.nullable_columns)):
-            raise ProtocolError('Updated descriptor does not match the column operation')
-        return table
+    def drop_column(self, name: str) -> None:
+        """Delete a column with its values. Take it out of the model too."""
+        self._olap("drop_column()")
+        self._db._send("table.drop_column", {"table_id": self._described().id, "column": validate_identifier(name)},
+                       described)
+        self._db._forget()
 
 
-def _table_from_descriptor(transport: _Transport, data: object) -> Table[Never]:
-    """Decode one descriptor inside transport.request's decode callback.
+def _nothing(data: object) -> None:
+    if data is not None:
+        raise ProtocolError("Expected a null result")
 
-    Database uses decode=lambda data: _table_from_descriptor(transport, data).
-    Invalid data raises ProtocolError, ValidationError or LimitExceededError.
-    """
-    return Table(transport, data)
+
+def _yes_or_no(data: object) -> bool:
+    if type(data) is not bool:
+        raise ProtocolError("Expected a boolean result")
+    return data
+
+
+def wire_columns(model: type[Model]) -> Sequence[list[str]]:
+    return [[slot.name, slot.type.wire + ("?" if slot.empty is not None else "")] for slot in model_scope(model).slots]
+
+
+if not TYPE_CHECKING:
+    on_user_line(Table)
+

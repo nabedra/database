@@ -8,8 +8,7 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { inspect } from "node:util"
-import { Decimal } from "decimal.js"
-import { Events, EventsError, EventsProtocolError, EventsUnknownOutcomeError, PublishRecord } from "nabedra/events"
+import { Decimal, Events, EventsError, EventsProtocolError, EventsUnknownOutcomeError, PublishRecord } from "nabedra/events"
 
 const topicId = "00000000-0000-0000-0000-000000000001"
 const eventId = "00000000-0000-0000-0000-000000000002"
@@ -241,7 +240,7 @@ test("Events sink waits for a receipt and reconciles the same delivery before ac
       }
     }
   })
-  const schema = { event_key: "utf8", partition: "int64", offset: "utf8", published_at: "utf8", data: "utf8" }
+  const columns = [["event_key", "text"], ["partition", "int"], ["offset", "text"], ["published_at", "text"], ["data", "text"]]
   const destination = await fixture(t, async (request, response) => {
     assert.equal(request.headers.authorization, "Bearer destination")
     assert.equal(request.headers["x-nabedra-database"], "analytics-v1")
@@ -254,14 +253,15 @@ test("Events sink waits for a receipt and reconciles the same delivery before ac
         data = inserted
       } else {
         assert.equal(body.operation, "table.describe")
-        data = { id: tableId, name: "events", key: "event_key", format: "parquet", schema }
+        data = { id: tableId, name: "events", key: "event_key", format: "parquet", columns }
       }
       reply(response, { request_id: body.request_id, data })
     } else if (request.path === "/v1/requests") {
       assert.equal(body.operation, "table.insert_many")
       assert.equal(body.payload.table_id, tableId)
-      assert.equal(body.payload.rows.length, 1)
-      inserted = body.payload.rows[0]
+      assert.deepEqual(body.payload.columns, columns.map(([name]) => name))
+      assert.ok(body.payload.values.every(list => list.length === 1))
+      inserted = Object.fromEntries(columns.map(([name], index) => [name, body.payload.values[index][0]]))
       identity = body.request_id
       ++submissions
       reply(response, { request_id: identity, run_id: runId, state: "queued" }, 202)

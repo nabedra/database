@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import test from 'node:test'
 
-import { Database } from '../dist/client.js'
+import { Database, bool, float, int, model } from '../dist/index.js'
 import {
   AuthenticationError, LimitExceededError, ProtocolError, StreamAbandonedError, StreamExpiredError,
   StreamUnsupportedError, ValidationError,
@@ -18,6 +19,11 @@ const arrowType = 'application/vnd.apache.arrow.stream'
 const caps = {
   version: 1, run_id: runId, max_batch_rows: 100, max_batch_bytes: 2048, max_prefetch_batches: 2,
 }
+
+const samples = model('samples', { id: int(), score: float(), visible: bool() }, { key: 'id' })
+/** A batch of ids as the server writes it. */
+const ids = (...values) => ({ columns: [['id', 'int']], values: [values] })
+const idText = text => Buffer.from(`{"columns":[["id","int"]],"values":[[${text}]]}`)
 
 function response(status, body, type = 'application/json', framing = 'length') {
   return { status, body: Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body)), type, framing }
@@ -65,7 +71,7 @@ async function fixture(t) {
     if (path === '/root/v1/operations') {
       reply = response(200, { request_id: data.request_id, data: {
         id: tableId, name: 'samples', key: 'id', format: 'parquet',
-        schema: { id: 'int64', score: 'float64', visible: 'bool' },
+        columns: [['id', 'int'], ['score', 'float'], ['visible', 'bool']],
       } })
     } else if (path === '/root/v1/streams/capabilities') {
       reply = config.caps
@@ -92,9 +98,9 @@ async function fixture(t) {
   }))
   const database = new Database({
     url: `http://127.0.0.1:${server.address().port}/root`, database: 'training',
-    token: 'stream-test-token', timeout: 3,
+    token: 'stream-test-token', timeout: 3, mode: 'olap',
   })
-  const table = await database.table('samples')
+  const table = database.table(samples)
   return {
     config, batches, openFramings, table,
     streamCalls: () => calls.filter(call => call.path.startsWith('/root/v1/stream')),
@@ -109,13 +115,13 @@ async function collect(stream) {
 
 test('ST05 lazily opens leased streams, keeps one socket per lease and closes early', async t => {
   const { table, batches, streamCalls } = await fixture(t)
-  const query = table.where({ visible: true }).select('id')
+  const query = table.where(samples.visible).select({ id: samples.id })
   const snapshot = query.streamSnapshot({ shards: 2 })
   assert.throws(() => snapshot.id, ValidationError)
   assert.deepEqual(streamCalls(), [])
   assert.equal(await snapshot.open(), snapshot)
   assert.equal(snapshot.id, snapshotId)
-  batches.push(response(200, Buffer.from('{"rows":[{"id":9223372036854775807},{"id":-9223372036854775808}]}')))
+  batches.push(response(200, idText('9223372036854775807,-9223372036854775808')))
   const stream = query.stream({ batchRows: 2, snapshot: snapshot.id, shard: 1 })
   assert.equal(streamCalls().length, 2)
   let count = 0
@@ -136,12 +142,14 @@ test('ST05 lazily opens leased streams, keeps one socket per lease and closes ea
     [snapCaps.path, snapshotOpen.path, streamCaps.path, streamOpen.path],
     ['/root/v1/streams/capabilities', '/root/v1/stream-snapshots', '/root/v1/streams/capabilities', '/root/v1/streams'],
   )
-  assert.equal(streamOpen.data.table_id, tableId)
+  assert.deepEqual(streamOpen.data.plan, { version: 2, from: { table: tableId }, steps: [
+    { do: 'where', all: [['col', 2]] }, { do: 'select', columns: [['id', ['col', 0]]] },
+  ] })
   assert.equal(streamOpen.data.snapshot_id, snapshotId)
   assert.equal(streamOpen.data.expected_run_id, runId)
   assert.equal(streamOpen.data.shard, 1)
   assert.equal(streamOpen.data.prefetch_batches, 1)
-  assert.deepEqual(streamOpen.data.query, snapshotOpen.data.query)
+  assert.deepEqual(streamOpen.data.plan, snapshotOpen.data.plan)
   assert.equal(batch.path, `${streamPath}/batches/0`)
   assert.deepEqual([close.method, close.path], ['DELETE', streamPath])
   assert.deepEqual([snapshotClose.method, snapshotClose.path], ['DELETE', `/root/v1/stream-snapshots/${runId}/${snapshotId}`])
@@ -154,8 +162,8 @@ test('ST05 lazily opens leased streams, keeps one socket per lease and closes ea
 test('ST04 retries incomplete frames without changing request identity or batch sequence', async t => {
   const { table, batches, openFramings, streamCalls } = await fixture(t)
   openFramings.push('truncated')
-  const full = { rows: [{ id: 4 }, { id: 8 }] }
-  const tail = { rows: [{ id: 12 }] }
+  const full = ids(4, 8)
+  const tail = ids(12)
   batches.push(
     errorResponse(503, 'storage_unavailable'),
     response(200, full, 'application/json', 'chunk-close'),
@@ -163,7 +171,7 @@ test('ST04 retries incomplete frames without changing request identity or batch 
     response(200, tail, 'application/json', 'truncated'),
     response(200, tail),
   )
-  const stream = table.query().select('id').stream({ batchRows: 2 })
+  const stream = table.select({ id: samples.id }).stream({ batchRows: 2 })
   // Promise-based calls share the iterator state and the same ordered batch sequence.
   const [first, second] = await Promise.all([stream.next(), stream.next()])
   assert.deepEqual(first, { done: false, value: [{ id: 4n }, { id: 8n }] })
@@ -182,14 +190,19 @@ test('ST04 retries incomplete frames without changing request identity or batch 
 
 test('ST02 and U02 reject bad rows, framing, and limits before acknowledging another batch', async t => {
   const { table, config, batches, streamCalls } = await fixture(t)
-  const query = table.query().select('id')
+  const query = table.select({ id: samples.id })
   const cases = [
-    response(200, Buffer.from('{"rows":[{"id":3,"id":4}]}')),
-    response(200, Buffer.from('{"rows":[{"id":3.0},{"id":4}]}')),
-    response(200, { rows: [{ id: false }] }),
-    response(200, { rows: [{ id: 3, visible: true }] }),
-    response(200, { rows: [{ id: 3 }, { id: 4 }, { id: 5 }] }),
-    response(200, { rows: [{ id: 3 }] }),
+    response(200, Buffer.from('{"columns":[["id","int"]],"values":[[3,4]],"values":[[3,4]]}')),
+    response(200, idText('3.0,4')),
+    response(200, ids(false, 4)),
+    response(200, ids(null, 4)),
+    response(200, { columns: [['id', 'text']], values: [['3', '4']] }),
+    response(200, { columns: [['id', 'int'], ['visible', 'bool']], values: [[3, 4], [true, true]] }),
+    response(200, { ...ids(3, 4), next: 'p2' }),
+    response(200, ids(3, 4, 5)),
+    response(200, ids(3)),
+    response(200, ids()),
+    response(200, idText('9223372036854775808,4')),
     response(200, Buffer.alloc(2049, 0x20)),
   ]
   for (const malformed of cases) {
@@ -214,7 +227,7 @@ test('ST02 and U02 reject bad rows, framing, and limits before acknowledging ano
 
 test('ST05 preserves typed capability and lease errors', async t => {
   const { table, config, batches, streamCalls } = await fixture(t)
-  const query = table.query().select('id')
+  const query = table.select({ id: samples.id })
   const cases = [
     [response(404, Buffer.from('route missing'), 'text/plain'), StreamUnsupportedError],
     [response(200, { ...caps, version: 2 }), StreamUnsupportedError],
@@ -239,38 +252,17 @@ test('ST05 preserves typed capability and lease errors', async t => {
   }
 })
 
-test('ST02 returns native Apache Arrow batches and rejects invalid IPC', async t => {
-  let arrow
-  try {
-    arrow = await import('apache-arrow')
-  } catch (error) {
-    if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error
-    t.skip('apache-arrow optional dependency is unavailable')
-    return
-  }
+test('ST02 gives the bytes of Arrow batches and rejects malformed ones', async t => {
   const { table, batches, streamCalls } = await fixture(t)
-  const query = table.query().select('id')
-  function ipc(type, values, copies = 1, nullable = false, name = 'id') {
-    const input = arrow.tableFromArrays({ [name]: arrow.vectorFromArray(values, type) })
-    const schema = new arrow.Schema([new arrow.Field(name, type, nullable)])
-    const record = new arrow.RecordBatch(schema, input.batches[0].data)
-    return Buffer.from(arrow.tableToIPC(new arrow.Table(schema, Array(copies).fill(record)), 'stream'))
-  }
-  const good = ipc(new arrow.Int64(), [9n, 14n])
+  const { first } = JSON.parse(readFileSync(new URL('./fixtures/arrow.json', import.meta.url), 'utf8'))
+  const good = Buffer.from(first, 'base64')
+  const query = table.select({ n: samples.id })
   batches.push(response(200, good, arrowType))
   const [batch] = await collect(query.stream({ format: 'arrow', batchRows: 2 }))
-  assert.ok(batch instanceof arrow.RecordBatch)
-  assert.deepEqual([...batch.getChild('id')], [9n, 14n])
+  assert.ok(batch instanceof Uint8Array)
+  assert.deepEqual(Buffer.from(batch), good)
 
-  const badFrames = [
-    good.subarray(0, -8),
-    ipc(new arrow.Int32(), [9, 14]),
-    ipc(new arrow.Int64(), [9n, 14n], 2),
-    ipc(new arrow.Int64(), [9n, 14n], 1, true),
-    ipc(new arrow.Int64(), [9n, null], 1, false),
-    Buffer.concat([good, good]),
-  ]
-  for (const malformed of badFrames) {
+  for (const malformed of [good.subarray(0, -8), Buffer.concat([good, good]), good.subarray(8), Buffer.from('arrow')]) {
     const before = streamCalls().length
     batches.push(response(200, malformed, arrowType))
     await assert.rejects(collect(query.stream({ format: 'arrow', batchRows: 2 })), ProtocolError)
@@ -278,7 +270,6 @@ test('ST02 returns native Apache Arrow batches and rejects invalid IPC', async t
     assert.equal(calls.filter(call => call.path.includes('/batches/')).length, 1)
     assert.equal(calls.at(-1).method, 'DELETE')
   }
-
-  batches.push(response(200, ipc(new arrow.Float64(), [Infinity, NaN], 1, false, 'score'), arrowType))
-  await assert.rejects(collect(table.query().select('score').stream({ format: 'arrow' })), ProtocolError)
+  batches.push(response(200, good, arrowType))
+  await assert.rejects(collect(query.stream({ format: 'arrow', batchRows: 1 })), ProtocolError)
 })

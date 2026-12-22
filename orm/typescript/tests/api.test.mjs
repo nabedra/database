@@ -12,12 +12,18 @@ import * as cli from "nabedra/cli"
 import * as sink from "nabedra/events/sink"
 
 const root = ["AuthenticationError", "AwsCredentials", "BatchStream", "Cache", "Cluster", "ConflictError", "DB", "Database",
-  "Expr", "Gateway", "GatewayContext", "HTTPResponse", "JoinUnsupportedError", "KubernetesProvider", "LimitExceededError",
-  "NabedraError", "NotFoundError", "OverloadedError", "ProtocolError", "ProviderError", "Query",
+  "Gateway", "GatewayContext", "HTTPResponse", "KubernetesProvider", "LimitExceededError",
+  "NabedraError", "NotFoundError", "OverloadedError", "ProtocolError", "ProviderError", "Query", "QueryError",
   "RequestReceipt", "S3", "StorageError", "StreamAbandonedError", "StreamExpiredError", "StreamSnapshot",
-  "StreamUnsupportedError", "Table", "TableMembership", "TransportError", "UnknownOutcomeError", "ValidationError", "agg", "col", "serve"]
+  "StreamUnsupportedError", "Table", "TableMembership", "TransportError", "UnknownOutcomeError", "ValidationError",
+  "alias", "bool", "buckets", "bytes", "concat", "count", "date", "decimal", "denseRank", "float", "greatest", "int", "least", "list", "model",
+  "rank", "record", "rowNumber", "serve", "shape", "text", "timestamp", "value", "when"]
+/** What each language needs of its own: how it makes models, columns and values, and what Python has as types. */
+const onlyTypeScript = ["alias", "bool", "bytes", "date", "decimal", "float", "int", "list", "model", "record", "shape", "text", "timestamp", "value"]
+const onlyPython = ["Column", "Expression", "Loaded", "Model", "Ordering", "Row", "Untyped", "Value", "When", "col", "column"]
+const camelCase = name => name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase())
 
-const eventValues = ["Batch", "Event", "Events", "EventsError", "EventsProtocolError", "EventsTransportError",
+const eventValues = ["Batch", "Decimal", "Event", "Events", "EventsError", "EventsProtocolError", "EventsTransportError",
   "EventsUnknownOutcomeError", "Lease", "PublishRecord", "Subscription"]
 
 function classMembers(prototype) {
@@ -26,7 +32,6 @@ function classMembers(prototype) {
 
 test("package has the Python ORM and Events exports with camelCase public members", () => {
   assert.deepEqual(Object.keys(orm).sort(), root)
-  assert.deepEqual(Object.keys(orm.agg).sort(), ["Aggregate", "avg", "count", "max", "min", "sum"])
   assert.deepEqual(Object.keys(events).sort(), eventValues)
   assert.deepEqual(Object.keys(deployment).sort(), [
     "AutomaticGrowth", "CloudLifecycleControl", "DockerGrowthAdapter", "DockerProvider", "DockerWorker",
@@ -42,15 +47,12 @@ test("package has the Python ORM and Events exports with camelCase public member
   assert.deepEqual(classMembers(Cache.prototype), ["close", "delete", "expire", "get", "increment", "persist", "set", "ttlMs"])
   assert.equal(new orm.Database("http://localhost", "test", { mode: "olap" }).mode, "olap")
   assert.deepEqual(classMembers(orm.Database.prototype),
-    ["close", "createTable", "mode", "receipt", "submit", "table", "tableById", "tableMemberships", "tables"])
+    ["close", "createTable", "mode", "read", "receipt", "submit", "table", "tableById", "tableMemberships", "tables"])
   assert.deepEqual(classMembers(orm.Table.prototype),
-    ["addColumn", "aggregate", "columnIds", "columns", "delete", "drop", "dropColumn", "get", "groupBy", "innerJoin", "insert", "insertMany",
-      "nullableColumns", "query", "schema", "update", "upsert", "where"])
+    ["addColumn", "delete", "describe", "drop", "dropColumn", "get", "insert", "load", "name", "update", "upsert"])
   assert.deepEqual(classMembers(orm.Query.prototype),
-    ["aggregate", "collect", "count", "explain", "groupBy", "limit", "orderBy", "select", "stream", "streamSnapshot",
-      "where"])
-  assert.deepEqual(classMembers(orm.Expr.prototype),
-    ["and", "eq", "ge", "gt", "isNotNull", "isNull", "le", "lt", "ne", "not", "or"])
+    ["collect", "count", "distinct", "explain", "explode", "first", "join", "limit", "orderBy", "save", "select", "show", "stream",
+      "streamSnapshot", "toArrow", "union", "where", "withColumns"])
   assert.deepEqual(classMembers(orm.Cluster.prototype), ["autoscale", "scale", "status"])
   assert.deepEqual(classMembers(orm.RequestReceipt.prototype), ["poll", "terminal", "wait"])
   assert.deepEqual(classMembers(orm.Gateway.prototype), ["aclose", "close", "handle", "handleAsync", "middleware"])
@@ -62,13 +64,12 @@ test("compares exports with the Python package", { skip: !process.env.NABEDRA_TE
     "import json, sys",
     "sys.path.insert(0, sys.argv[1])",
     "import nabedra, nabedra.deployment, nabedra.events",
-    "print(json.dumps([nabedra.__all__, nabedra.events.__all__, nabedra.deployment.__all__, nabedra.agg.__all__]))",
+    "print(json.dumps([nabedra.__all__, nabedra.events.__all__, nabedra.deployment.__all__]))",
   ].join("\n")
-  const [rootNames, eventNames, deploymentNames, aggNames] = JSON.parse(execFileSync(process.env.NABEDRA_TEST_PYTHON,
+  const [rootNames, eventNames, deploymentNames] = JSON.parse(execFileSync(process.env.NABEDRA_TEST_PYTHON,
     ["-c", script, source], { encoding: "utf8", timeout: 10_000 }))
-  const aliases = new Set(["AggregateRow", "Key", "Row", "Scalar", "Schema"])
-  assert.deepEqual(rootNames.filter(name => !aliases.has(name)).sort(), Object.keys(orm).sort())
-  assert.deepEqual(eventNames.sort(), Object.keys(events).sort())
-  assert.deepEqual(aggNames.filter(name => name !== "AggregateFunction").sort(), Object.keys(orm.agg).sort())
+  assert.deepEqual(rootNames.filter(name => !onlyPython.includes(name)).map(camelCase).sort(),
+    Object.keys(orm).filter(name => !onlyTypeScript.includes(name)).sort())
+  assert.deepEqual(eventNames.sort(), Object.keys(events).filter(name => name !== "Decimal").sort())
   assert.deepEqual(deploymentNames.filter(name => name !== "StatefulGrowthAdapter").sort(), Object.keys(deployment).sort())
 })

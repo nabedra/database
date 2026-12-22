@@ -14,18 +14,18 @@ from ..errors import (
     TransportError,
     UnknownOutcomeError,
 )
+from ..models import Row
 from ..table import Table
-from ..validation import Row
 from ._client import Event
 from ._http import canonical_json
 
 ROW_KEY = "event_key"
-ROW_SCHEMA = {
-    ROW_KEY: str,
-    "partition": int,
-    "offset": str,
-    "published_at": str,
-    "data": str,
+ROW_TYPES = {
+    ROW_KEY: "text",
+    "partition": "int",
+    "offset": "text",
+    "published_at": "text",
+    "data": "text",
 }
 
 
@@ -43,7 +43,7 @@ class _Pending:
     row_count: int
 
 
-def _row(event: Event) -> Row:
+def _row(event: Event) -> dict[str, str | int]:
     try:
         data = canonical_json(event.data).decode("utf-8")
     except (ValueError, TypeError, RecursionError):
@@ -74,14 +74,14 @@ class Writer:
         self._pending: dict[int, _Pending] = {}
         self._needs_reconciliation: set[int] = set()
 
-    def destination(self) -> Table:
+    def destination(self) -> Table[Row]:
         try:
             table = self._database.table(self._table_name)
         except NotFoundError:
             raise SinkPaused("Configured destination table is missing") from None
         if table.id.lower() != self._table_id:
             raise SinkPaused("Destination table UUID changed")
-        if table.key != ROW_KEY or table.schema != ROW_SCHEMA:
+        if table.key != ROW_KEY or table.types != ROW_TYPES:
             raise SinkPaused("Destination table key or schema changed")
         return table
 
@@ -124,7 +124,9 @@ class Writer:
         """Observe an accepted write before allowing a new lease to submit one."""
         return partition not in self._pending or self._settle(partition, wait=False) != "pending"
 
-    def _missing(self, expected: list[Row], check_lease: Callable[[], None]) -> list[Row]:
+    def _missing(
+        self, expected: list[dict[str, str | int]], check_lease: Callable[[], None],
+    ) -> list[dict[str, str | int]]:
         table = self.destination()
         missing = []
         for row in expected:
@@ -135,7 +137,7 @@ class Writer:
                 raise SinkPaused("Destination table disappeared during reconciliation") from None
             if existing is None:
                 missing.append(row)
-            elif existing != row:
+            elif vars(existing) != row:
                 raise SinkPaused("Destination already has different data for this event identity")
         return missing
 
@@ -156,7 +158,10 @@ class Writer:
                 table = self.destination()
                 check_lease()
                 try:
-                    receipt = self._database.submit("table.insert_many", {"table_id": table.id, "rows": rows})
+                    receipt = self._database.submit("table.insert_many", {
+                        "table_id": table.id, "columns": list(ROW_TYPES),
+                        "values": [[row[name] for row in rows] for name in ROW_TYPES],
+                    })
                 except (ConflictError, UnknownOutcomeError):
                     self._needs_reconciliation.add(partition)
                 except NotFoundError:

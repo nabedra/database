@@ -1,12 +1,12 @@
 import { open } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
-import { Decimal } from "decimal.js"
 import { Database } from "../client.js"
 import { NabedraError, OverloadedError, StorageError, TransportError } from "../errors.js"
 import { isJsonObject, type JsonObject } from "../transport.js"
 import { validateIdentifier } from "../validation.js"
 import { Events, eventName, wireUuid, type Lease } from "./client.js"
+import { Decimal } from "./decimal.js"
 import {
   EventsError, EventsTransportError, EventsUnknownOutcomeError, boundedInt, endpoint, jsonLoads,
   maxPageCount, maxPartition, positiveSeconds, type EventsOptions,
