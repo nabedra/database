@@ -7,7 +7,6 @@ import * as tls from "node:tls"
 import {
   AuthenticationError,
   ConflictError,
-  JoinUnsupportedError,
   LimitExceededError,
   NabedraError,
   NotFoundError,
@@ -80,15 +79,15 @@ const idleSocketMs = 25_000
 const maxTimerMs = 2_147_483_647
 const mutations = new Set([
   "table.create", "table.drop", "table.add_column", "table.drop_column", "table.insert", "table.insert_many", "table.update",
-  "table.upsert", "table.delete",
+  "table.upsert", "table.delete", "table.load", "query.save",
 ])
 const reads = new Set([
   "table.describe", "table.describe_id", "table.list", "table.list_page",
-  "table.get", "query.collect", "query.count", "query.explain",
+  "table.get", "files.describe", "query.collect", "query.count", "query.explain",
 ])
 const strictIntegers = new Set([
   "table.create", "table.describe", "table.describe_id", "table.list", "table.add_column", "table.drop_column",
-  "table.get", "query.collect", "query.count", "table.insert_many",
+  "table.get", "query.collect", "query.count", "table.insert_many", "table.load", "query.save",
 ])
 
 export const errorMappings: ReadonlyMap<string, { status: number; type: typeof NabedraError }> = new Map([
@@ -632,10 +631,10 @@ export class Transport {
       timeout?: number
       integers?: "bigint"
       deadline?: number
-      join?: boolean
+      parse?: (body: Buffer) => unknown
     },
   ): Promise<{ status: number; value: JsonObject }> {
-    const { body, requestId, mutation, timeout, integers, deadline, join } = options
+    const { body, requestId, mutation, timeout, integers, deadline, parse } = options
     const failure = (message: string, statusCode: number | null, network = false): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : (network ? TransportError : ProtocolError)
       return new kind(message, { requestId, statusCode })
@@ -654,14 +653,11 @@ export class Transport {
 
     const { status, headers } = response
     if (headers["content-type"]?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
-      if (join && status === 404) {
-        throw new JoinUnsupportedError("The endpoint does not support native joins", { requestId, statusCode: status })
-      }
       throw failure("Response is not application/json", status)
     }
     let value: unknown
     try {
-      value = parseJson(response.body, { integers })
+      value = parse === undefined ? parseJson(response.body, { integers }) : parse(response.body)
     } catch {
       throw failure("Malformed response JSON", status)
     }
@@ -686,13 +682,14 @@ export class Transport {
     operation: string,
     payload: JsonObject,
     decode?: (data: unknown) => T,
+    parse?: (body: Buffer) => unknown,
   ): Promise<T> {
-    if (mutations.has(operation) || this.#readRetries === 0) return this.#requestOnce(operation, payload, decode)
+    if (mutations.has(operation) || this.#readRetries === 0) return this.#requestOnce(operation, payload, decode, undefined, parse)
     // One absolute deadline, in performance.now() seconds, for every attempt and backoff.
     const deadline = performance.now() / 1000 + this.timeout
     for (let attempt = 0; ; ++attempt) {
       try {
-        return await this.#requestOnce(operation, payload, decode, deadline)
+        return await this.#requestOnce(operation, payload, decode, deadline, parse)
       } catch (error) {
         const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
         if (!retryableRead(error) || attempt === this.#readRetries || performance.now() / 1000 + delay >= deadline) {
@@ -709,6 +706,7 @@ export class Transport {
     payload: JsonObject,
     decode?: (data: unknown) => T,
     deadline?: number,
+    parse?: (body: Buffer) => unknown,
   ): Promise<T> {
     const mutation = mutations.has(operation)
     if (!mutation && !reads.has(operation)) throw new ValidationError("Unsupported v0 operation")
@@ -718,7 +716,7 @@ export class Transport {
     const requestId = randomUUID()
     const body = operationBody(operation, payload, requestId)
     const { status, value } = await this.#envelope("POST", "/v1/operations", {
-      body, requestId, mutation, integers: strictIntegers.has(operation) ? "bigint" : undefined, deadline,
+      body, requestId, mutation, integers: strictIntegers.has(operation) ? "bigint" : undefined, deadline, parse,
     })
     const failure = (message: string): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : ProtocolError
@@ -739,6 +737,40 @@ export class Transport {
     }
   }
 
+  /** One part of a result in Arrow, and the text that asks for the next one. */
+  async requestArrow(payload: JsonObject): Promise<{ body: Buffer; next: string | null }> {
+    const deadline = performance.now() / 1000 + this.timeout
+    for (let attempt = 0; ; ++attempt) {
+      try {
+        return await this.#arrowOnce(payload, deadline)
+      } catch (error) {
+        const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
+        if (!retryableRead(error) || attempt === this.#readRetries || performance.now() / 1000 + delay >= deadline) throw error
+        await new Promise(resolve => setTimeout(resolve, delay * 1000))
+      }
+    }
+  }
+
+  async #arrowOnce(payload: JsonObject, deadline: number): Promise<{ body: Buffer; next: string | null }> {
+    const requestId = randomUUID()
+    const { status, headers, body } = await this.exchange("POST", "/v1/operations", {
+      body: operationBody("query.collect", payload, requestId), deadline,
+      headers: { "Content-Type": "application/json", Accept: "application/vnd.apache.arrow.stream, application/json" },
+    })
+    const failure = (message: string): NabedraError => new ProtocolError(message, { requestId, statusCode: status })
+    const content = headers["content-type"]?.split(";", 1)[0].trim().toLowerCase()
+    if (status === 200 && content === "application/vnd.apache.arrow.stream") {
+      const next = headers["x-nabedra-next"]
+      return { body, next: typeof next === "string" && next !== "" ? next : null }
+    }
+    let value: unknown
+    try {
+      if (content === "application/json") value = parseJson(body)
+    } catch { /* Refused below. */ }
+    if (status === 200 || !isJsonObject(value)) throw failure("Expected Arrow data")
+    validateServerError(value, requestId, status, failure, true)
+  }
+
   async join<T>(payload: JsonObject, decode: (data: unknown) => T): Promise<T> {
     const requestId = randomUUID()
     let body: Buffer
@@ -749,21 +781,11 @@ export class Transport {
     }
     if (body.byteLength > 32 * 1024) throw new LimitExceededError("Encoded join request exceeds 32 KiB")
     const { status, value } = await this.#envelope("POST", "/v1/joins", {
-      body, requestId, mutation: false, integers: "bigint", join: true,
+      body, requestId, mutation: false, integers: "bigint",
     })
     const diagnostics = { requestId, statusCode: status }
     const failure = (message: string): ProtocolError => new ProtocolError(message, diagnostics)
-    if (status !== 200) {
-      try {
-        validateServerError(value, requestId, status, failure, true)
-      } catch (error) {
-        if (error instanceof NabedraError && error.code === "unsupported_operation"
-            && error.outcome === "not_applied") {
-          throw new JoinUnsupportedError(error.message, diagnostics)
-        }
-        throw error
-      }
-    }
+    if (status !== 200) validateServerError(value, requestId, status, failure, true)
     if (!hasFields(value, "request_id", "data") || value.request_id !== requestId) {
       throw failure("Invalid join success envelope")
     }

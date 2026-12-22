@@ -9,7 +9,7 @@ import { test } from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
 import { promisify } from "node:util"
 import { randomUUID } from "node:crypto"
-import { AuthenticationError, ConflictError, Database, NotFoundError, col } from "nabedra"
+import { AuthenticationError, ConflictError, Database, NotFoundError, bool, float, int, model, text } from "nabedra"
 
 const binary = process.env.NABEDRA_TEST_SERVER_BINARY
 const python = process.env.NABEDRA_TEST_PYTHON
@@ -88,25 +88,23 @@ async function startServer(t) {
 test("O01/T06 live ORM and Q04–Q06 receipt identity", { skip: !binary, timeout: 180_000 }, async t => {
   const { stop, ...connection } = await startServer(t)
   const db = new Database({ ...connection, mode: "olap", timeout: 15 })
-  const schema = { id: String, age: BigInt, score: Number, active: Boolean }
-  const users = await db.createTable("typescript_users", schema, "id")
-  assert.deepEqual(users.schema, schema)
-  assert.equal(users.key, "id")
-  assert.equal(users.format, "parquet")
-  assert.equal((await db.table(users.name)).id, users.id)
-  assert.deepEqual((await db.tables()).map(table => table.id), [users.id])
+  const User = model("typescript_users", { id: text(), age: int(), score: float(), active: bool() }, { key: "id" })
+  const users = await db.createTable(User)
+  const { id: usersId, ...described } = await users.describe()
+  assert.deepEqual(described, { name: "typescript_users", key: "id", columns: { id: "text", age: "int", score: "float", active: "bool" } })
+  assert.equal((await (await db.table(users.name)).describe()).id, usersId)
+  assert.deepEqual((await db.tables()).map(table => table.name), [users.name])
 
   const alice = { id: "alice", age: (1n << 63n) - 1n, score: -0, active: true }
   const bob = { id: "bob", age: -(1n << 63n), score: 0.5, active: false }
   const carol = { id: "carol", age: 24n, score: 3, active: true }
   assert.equal(await users.insert(alice), undefined)
-  assert.equal(await users.insertMany([bob, carol]), 2)
-  assert.equal(await users.insertMany([]), 0)
+  await users.insert(bob, carol)
   assert.deepEqual(await users.get("alice"), alice)
   assert.deepEqual(await users.get("bob"), bob)
   assert.equal(await users.get("missing"), null)
-  const adults = users.where(col("age").ge(18n).and(col("active").eq(false).not()))
-  assert.deepEqual(await adults.orderBy("age", true).select("id").limit(2).collect(),
+  const adults = users.where(User.age.ge(18), User.active)
+  assert.deepEqual(await adults.orderBy(User.age.desc()).select({ id: User.id }).limit(2).collect(),
     [{ id: "alice" }, { id: "carol" }])
   assert.equal(await adults.limit(1).count(), 1n)
   assert.equal(await adults.count(), 2n)
@@ -117,13 +115,13 @@ test("O01/T06 live ORM and Q04–Q06 receipt identity", { skip: !binary, timeout
   assert.equal((await users.get("alice")).age, 25n)
   assert.equal(await users.delete("missing"), false)
   assert.equal(await users.delete("carol"), true)
-  await assert.rejects(users.insertMany([{ ...carol, id: "new" }, alice]), ConflictError)
+  await assert.rejects(users.insert({ ...carol, id: "new" }, alice), ConflictError)
   assert.equal(await users.get("new"), null)
   assert.equal((await users.get("alice")).age, 25n)
 
   const requestId = randomUUID()
   const row = { id: "receipt", age: 42n, score: 2, active: true }
-  const payload = { table_id: users.id, row }
+  const payload = { table_id: usersId, row }
   const accepted = await db.submit("table.upsert", payload, { requestId })
   const settled = await accepted.wait({ timeout: 5 })
   assert.equal(settled.requestId, requestId)
@@ -140,20 +138,21 @@ test("O01/T06 live ORM and Q04–Q06 receipt identity", { skip: !binary, timeout
 
   const perBatch = []
   for (const size of [1, 100, 1_000]) {
-    const table = await db.createTable(`typescript_batch_${size}`, { id: BigInt, value: String }, "id")
+    const Batch = model(`typescript_batch_${size}`, { id: int(), value: text() }, { key: "id" })
+    const table = await db.createTable(Batch)
     const rows = Array.from({ length: size }, (_, index) => ({ id: BigInt(index), value: `row-${index}-é` }))
     const start = performance.now()
-    assert.equal(await table.insertMany(rows), size)
-    perBatch.push({ rows: size, insertManyMs: Number((performance.now() - start).toFixed(2)) })
-    assert.equal(await table.query().count(), BigInt(size))
-    assert.deepEqual(await table.query().orderBy("id").collect(), rows)
+    await table.insert(...rows)
+    perBatch.push({ rows: size, insertMs: Number((performance.now() - start).toFixed(2)) })
+    assert.equal(await table.count(), BigInt(size))
+    assert.deepEqual(await table.orderBy(Batch.id).collect(), rows)
     assert.deepEqual(await table.get(BigInt(size - 1)), rows.at(-1))
     await table.drop()
   }
   await users.drop()
   await assert.rejects(users.get("alice"), NotFoundError)
-  const replacement = await db.createTable(users.name, schema, "id")
-  assert.notEqual(replacement.id, users.id)
+  const replacement = await db.createTable(User)
+  assert.notEqual((await replacement.describe()).id, usersId)
   await replacement.drop()
   t.diagnostic(JSON.stringify(perBatch))
 
@@ -203,7 +202,8 @@ async function idleConnection(host, port) {
 test("O01 PERF2e a full listener evicts the oldest idle connection and the ORM replaces it", { skip: !binary, timeout: 120_000 }, async t => {
   const { stop, ...connection } = await startServer(t)
   const db = new Database({ ...connection, timeout: 15 })
-  const table = await db.createTable("typescript_evicted", { id: String, n: BigInt }, "id")
+  const Evicted = model("typescript_evicted", { id: text(), n: int() }, { key: "id" })
+  const table = await db.createTable(Evicted)
   // The ORM's pooled connection is idle now. Fill every slot with newer idle connections: each one
   // past the budget evicts the oldest idle connection, so the ORM's is evicted and every filler stays.
   const fillers = []
@@ -218,7 +218,7 @@ test("O01 PERF2e a full listener evicts the oldest idle connection and the ORM r
   while (!fillers[0].state.ended) await sleep(10)
   assert.equal(fillers[0].state.error, null)
   assert.equal(fillers[1].state.ended, false)
-  assert.equal(await table.where(col("id").eq("evicted")).count(), 1n)
+  assert.equal(await table.where(Evicted.id.eq("evicted")).count(), 1n)
   assert.deepEqual(await table.get("evicted"), { id: "evicted", n: 1n })
   await table.drop()
   await stop()

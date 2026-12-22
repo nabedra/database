@@ -3,12 +3,14 @@ import { randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { test } from "node:test"
-import { Database, OverloadedError, StorageError, TransportError, UnknownOutcomeError, ValidationError } from "nabedra"
+import { Database, OverloadedError, StorageError, TransportError, UnknownOutcomeError, ValidationError, int, model, text } from "nabedra"
 
 const tableId = "12345678-1234-4234-8234-123456789abc"
-const descriptor = { id: tableId, name: "users", schema: { id: "utf8", age: "int64" }, key: "id", format: "parquet" }
+const descriptor = { id: tableId, name: "users", columns: [["id", "text"], ["age", "int"]], key: "id", format: "parquet" }
 const unknown = [503, { code: "outcome_unknown", message: "result unavailable", outcome: "unknown" }]
 const unknownStorage = [503, { code: "storage_unavailable", message: "store slow", outcome: "unknown" }]
+
+const User = model("users", { id: text(), age: int() }, { key: "id" })
 
 async function peer(t) {
   const state = { seen: [], replies: [], fallback: descriptor }
@@ -34,7 +36,8 @@ async function peer(t) {
   state.table = async (options = {}) => {
     const db = new Database({ url: state.url, token: "test", mode: "olap", ...options })
     t.after(() => db.close())
-    const users = await db.table("users")
+    const users = db.table(User)
+    await users.describe()
     state.seen.length = 0
     return { db, users }
   }
@@ -45,8 +48,8 @@ test("a read without a result is a retryable TransportError", async t => {
   const fixture = await peer(t)
   const { users } = await fixture.table()
   const reads = {
-    "table.get": () => users.get("ada"), "query.count": () => users.query().count(),
-    "query.collect": () => users.query().collect(), "query.explain": () => users.query().explain(),
+    "table.get": () => users.get("ada"), "query.count": () => users.count(),
+    "query.collect": () => users.collect(), "query.explain": () => users.explain(),
   }
   for (const [operation, read] of Object.entries(reads)) {
     fixture.replies.push(unknown)
@@ -60,15 +63,14 @@ test("a read without a result is a retryable TransportError", async t => {
     })
   }
   fixture.replies.push(unknownStorage)
-  await assert.rejects(users.query().count(), error => error instanceof StorageError && error.outcome === "not_applied")
+  await assert.rejects(users.count(), error => error instanceof StorageError && error.outcome === "not_applied")
 })
 
 test("a mutation keeps its unknown outcome and request ID", async t => {
   const fixture = await peer(t)
   const { users } = await fixture.table()
   const mutations = {
-    "table.insert": () => users.insert({ id: "ada", age: 36n }),
-    "table.insert_many": () => users.insertMany([{ id: "ada", age: 36n }]),
+    "table.insert_many": () => users.insert({ id: "ada", age: 36n }),
     "table.delete": () => users.delete("ada"),
   }
   for (const [operation, mutate] of Object.entries(mutations)) {
@@ -92,12 +94,12 @@ test("receipt reads and read submissions are TransportErrors", async t => {
   fixture.replies.push(unknown)
   await assert.rejects(db.receipt(runId, requestId),
     error => error instanceof TransportError && error.requestId === requestId && error.outcome === "not_applied")
-  const query = { select: null, filter: null, group_by: null, aggregates: null, order_by: null, limit: null }
+  const plan = { version: 2, from: { table: tableId }, steps: [] }
   fixture.replies.push(unknown)
-  await assert.rejects(db.submit("query.count", { table_id: users.id, query }, { requestId }),
+  await assert.rejects(db.submit("query.count", { plan }, { requestId }),
     error => error instanceof TransportError && !(error instanceof UnknownOutcomeError))
   fixture.replies.push(unknown)
-  await assert.rejects(db.submit("table.delete", { table_id: users.id, key: "ada" }, { requestId }),
+  await assert.rejects(db.submit("table.delete", { table_id: tableId, key: "ada" }, { requestId }),
     error => error instanceof UnknownOutcomeError && error.requestId === requestId)
 })
 
@@ -106,12 +108,12 @@ test("readRetries resend reads only", async t => {
   const { users } = await fixture.table({ readRetries: 3 })
   fixture.replies.push(unknown, [429, { code: "overloaded", message: "busy", outcome: "not_applied" }])
   fixture.fallback = 7
-  assert.equal(await users.query().count(), 7n)
+  assert.equal(await users.count(), 7n)
   assert.equal(fixture.seen.length, 3)
   assert.equal(new Set(fixture.seen.map(({ value }) => value.request_id)).size, 3)
   fixture.seen.length = 0
   fixture.replies.push(unknown, unknown, unknown, unknown)
-  await assert.rejects(users.query().count(), TransportError)
+  await assert.rejects(users.count(), TransportError)
   assert.equal(fixture.seen.length, 4)
   fixture.seen.length = 0
   fixture.replies.length = 0
@@ -119,8 +121,8 @@ test("readRetries resend reads only", async t => {
   await assert.rejects(users.insert({ id: "ada", age: 36n }), UnknownOutcomeError)
   assert.equal(fixture.seen.length, 1)
   fixture.seen.length = 0
-  fixture.replies.push([404, { code: "not_found", message: "gone", outcome: "not_applied" }])
-  await assert.rejects(users.query().count())
+  fixture.replies.push([400, { code: "validation_error", message: "no", outcome: "not_applied" }])
+  await assert.rejects(users.count())
   assert.equal(fixture.seen.length, 1)
 })
 
@@ -129,7 +131,7 @@ test("readRetries share one deadline", async t => {
   const { users } = await fixture.table({ readRetries: 1, timeout: 0.5 })
   fixture.replies.push([...unknown, 0.3], [200, 7, 0.35])
   const started = performance.now()
-  await assert.rejects(users.query().count(), TransportError)
+  await assert.rejects(users.count(), TransportError)
   assert.ok(performance.now() - started < 650, `${performance.now() - started} ms`)
   assert.equal(fixture.seen.length, 2)
 })
@@ -138,10 +140,9 @@ test("writes are sent once with readRetries", async t => {
   const fixture = await peer(t)
   const { db, users } = await fixture.table({ readRetries: 5 })
   const writes = {
-    "table.create": () => db.createTable("other", { id: String }, "id"),
+    "table.create": () => db.createTable(model("other", { id: text() }, { key: "id" })),
     "table.drop": () => users.drop(),
-    "table.insert": () => users.insert({ id: "ada", age: 36n }),
-    "table.insert_many": () => users.insertMany([{ id: "ada", age: 36n }]),
+    "table.insert_many": () => users.insert({ id: "ada", age: 36n }),
     "table.update": () => users.update("ada", { age: 37n }),
     "table.upsert": () => users.upsert({ id: "ada", age: 36n }),
     "table.delete": () => users.delete("ada"),
@@ -166,7 +167,7 @@ test("readRetries default to none and are bounded", async t => {
   const fixture = await peer(t)
   const { users } = await fixture.table()
   fixture.replies.push(unknown, unknown)
-  await assert.rejects(users.query().count(), TransportError)
+  await assert.rejects(users.count(), TransportError)
   assert.equal(fixture.seen.length, 1)
   for (const bad of [-1, 11, 1.5, true, "2", NaN]) {
     assert.throws(() => new Database({ url: fixture.url, token: "test", readRetries: bad }), ValidationError, String(bad))
