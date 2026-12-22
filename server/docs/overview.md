@@ -90,25 +90,22 @@ orm/python/.venv/bin/python -m pip install 'nabedra[database]==0.3.0'
 ```
 
 With the server at `http://127.0.0.1:8000`, supply its bearer token privately in
-`NABEDRA_TOKEN` and run this example with `orm/python/.venv/bin/python`. It uses a fresh
-table name on each run and retains the table:
+`NABEDRA_TOKEN` and run this example with `orm/python/.venv/bin/python`. It creates
+a table and keeps it:
 
 ```python
-import uuid
-from nabedra import Database, col
+from nabedra import Column, Database, Model
 
-db = Database(url="http://127.0.0.1:8000", mode="olap")
-users = db.create_table(
-    "guide_users_" + uuid.uuid4().hex,
-    {"id": str, "age": int, "active": bool},
-    key="id",
-)
-users.insert_many([
-    {"id": "alice", "age": 24, "active": True},
-    {"id": "bob", "age": 17, "active": False},
-])
-rows = users.where(col("age") >= 18).select("id", "age").collect()
-assert rows == [{"id": "alice", "age": 24}]
+class User(Model, table="guide_users", key="id"):
+    id: Column[str]
+    age: Column[int]
+    active: Column[bool]
+
+db = Database("http://127.0.0.1:8000", mode="olap")
+users = db.create_table(User)
+users.insert(User(id="alice", age=24, active=True), User(id="bob", age=17, active=False))
+for user in users.where(User.age >= 18):
+    print(user.id, user.age)
 ```
 
 The Python distribution is `nabedra`; import it as `nabedra`. The `database`
@@ -130,8 +127,7 @@ connection while work runs, submit an operation and retain its receipt:
 
 ```python
 receipt = db.submit("query.count", {
-    "table_id": users.id,
-    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None},
+    "plan": {"version": 2, "from": {"table": users.id}, "steps": []},
 })
 print(receipt.run_id, receipt.request_id)
 terminal = receipt.wait(timeout=30)

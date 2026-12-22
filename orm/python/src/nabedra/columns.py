@@ -974,6 +974,7 @@ class Column(Expression[T], Generic[T]):
     @overload
     def to_int(self) -> Column[int | None]: ...
     def to_int(self, *, errors: str | None = None) -> object:
+        """A whole number. With errors="null", empty when it can't be one."""
         return self._call("to_int", options=_errors(errors))
 
     @overload
@@ -983,6 +984,7 @@ class Column(Expression[T], Generic[T]):
     @overload
     def to_float(self) -> Column[float | None]: ...
     def to_float(self, *, errors: str | None = None) -> object:
+        """A float. With errors="null", empty when it can't be one."""
         return self._call("to_float", options=_errors(errors))
 
     @overload
@@ -992,6 +994,7 @@ class Column(Expression[T], Generic[T]):
     @overload
     def to_bool(self) -> Column[bool | None]: ...
     def to_bool(self, *, errors: str | None = None) -> object:
+        """True or false, from "true" and "false" or from a number. With errors="null", empty when it can't be one."""
         return self._call("to_bool", options=_errors(errors))
 
     @overload

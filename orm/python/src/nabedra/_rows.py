@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from functools import lru_cache
+import gc
 from itertools import repeat
 import re
 from typing import TYPE_CHECKING, Any, cast
@@ -261,7 +262,15 @@ def objects(kind: type[object], names: Sequence[str], columns: Sequence[list[Any
     if not names:
         return [kind.__new__(kind) for _ in repeat(None, count)]
     put = kind.__dict__.get("__dict__") or _holder(kind)
-    return _maker(tuple(names))(kind, columns, object.__new__, put.__set__)
+    make = _maker(tuple(names))
+    # New rows are never garbage, and looking for it among them takes longer than making them.
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        return make(kind, columns, object.__new__, put.__set__)
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def _holder(kind: type[object]) -> Any:
