@@ -4,19 +4,19 @@
 | --- | --- |
 | Baseline | 0.5.1 |
 | Use cases | [docs/product/USE_CASES.md](../../product/USE_CASES.md) |
-| Rubric frozen | 2026-12-22, before any work on 1.0. Check it with `sha256sum -c RUBRIC-FREEZE.sha256` in this folder |
+| Rubric frozen | 2026-12-22, before any work on 1.0. The six records of [the plan to replace PySpark](../../../plans/olap-replaces-pyspark.md) joined the same day, in files of their own: OLAP-040 to 042, ORM-014, ORM-015 and SRV-030. Check it with `sha256sum -c RUBRIC-FREEZE.sha256` in this folder |
 | Checked | Nothing yet |
 
-1.0 is the version a bank, a large product or a startup can trust with its only copy of the data. These 170 records say what that means. Until each one passes, or the owner drops it, the version isn't 1.0.
+1.0 is the version a bank, a large product or a startup can trust with its only copy of the data. These 176 records say what that means. Until each one passes, or the owner drops it, the version isn't 1.0.
 
 | Component | Records | About |
 | --- | --- | --- |
-| [server](server/STATUS.md) | 29 | Setup, security, operations and updates, for every engine |
+| [server](server/STATUS.md) | 30 | Setup, security, operations, size and updates, for every engine |
 | [oltp](oltp/STATUS.md) | 53 | Transactions, durability, availability, queries, schema, backup, scale and speed |
-| [olap](olap/STATUS.md) | 39 | Commits, queries, files, failures, scale, streams and speed |
+| [olap](olap/STATUS.md) | 42 | Commits, queries, files, failures, scale, streams and speed |
 | [cache](cache/STATUS.md) | 16 | Commands, memory, cluster and speed |
 | [events](events/STATUS.md) | 20 | The log, delivery, cluster, tables and speed |
-| [orm](orm/STATUS.md) | 13 | Python and TypeScript, always both |
+| [orm](orm/STATUS.md) | 15 | Python and TypeScript, always both |
 
 The use cases name about two thirds of the records. The others are what has to hold underneath, such as
 [one primary at a time](cache/STATUS.md).
