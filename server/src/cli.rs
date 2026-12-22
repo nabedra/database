@@ -46,7 +46,6 @@ pub enum Command {
     },
     /// Run and connect the machines of a database.
     #[cfg(feature = "olap")]
-    #[command(bin_name = "nabedra database")]
     Machine {
         #[command(subcommand)]
         command: crate::cluster::machine::Command,

@@ -39,6 +39,7 @@ pub struct Config {
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
     /// Run this machine: it takes queries, works on them and lets others in.
+    #[command(override_usage = "nabedra database serve [OPTIONS]")]
     Serve {
         #[command(flatten)]
         config: Config,
@@ -50,6 +51,7 @@ pub enum Command {
         cold_start: bool,
     },
     /// Print the two lines that add a new machine.
+    #[command(override_usage = "nabedra database invite [OPTIONS]")]
     Invite {
         #[command(flatten)]
         config: Config,
@@ -64,6 +66,7 @@ pub enum Command {
         revoke: Option<String>,
     },
     /// Add this machine to a database.
+    #[command(override_usage = "nabedra database join [OPTIONS] <MACHINE> --token-stdin")]
     Join {
         /// A machine of the database, such as 10.0.1.10:8000.
         machine: String,
@@ -77,6 +80,7 @@ pub enum Command {
         address: Option<SocketAddr>,
     },
     /// Show the machines of the database.
+    #[command(override_usage = "nabedra database machines [OPTIONS]")]
     Machines {
         #[command(flatten)]
         config: Config,
@@ -84,6 +88,7 @@ pub enum Command {
         json: bool,
     },
     /// Finish the work of this machine and take it out of the database.
+    #[command(override_usage = "nabedra database leave [OPTIONS]")]
     Leave {
         #[command(flatten)]
         config: Config,
