@@ -4,6 +4,8 @@ Preserve applicable scenarios, cite their IDs in implementation plans and test e
 
 For eligible OLTP operations, apply the [OLTP direct-path plan](../../plans/oltp-direct-path.md) where it supersedes Q03, Q05, or O23. Apply the queued scenarios to operations that still use the queue.
 
+Approved by the owner on 2026-12-22, and valid from the release that has it: accepted OLAP work is copied to three workers, or to all when there are fewer, and no longer to every ready worker. In Q03, R02, R03 and the regressions below, "required replication" and "every ready replica" then mean those three. A joining worker doesn't copy waiting work before it is ready. See [the plan](../../plans/olap-replaces-pyspark.md#3-machines) and OLAP-042.
+
 The queue lives in replicated worker memory. Retain accepted work through individual failures while a request copy survives. A complete worker shutdown abandons outstanding work; it does not roll back committed data. Test assertions must distinguish those outcomes from silent loss.
 
 ---

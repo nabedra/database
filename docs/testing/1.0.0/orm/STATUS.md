@@ -2,7 +2,7 @@
 
 Both ORMs, Python and TypeScript. They share one folder because a record holds only if both pass it.
 
-13 records: [parity](rubrics/parity.csv), [reliability](rubrics/reliability.csv), [development](rubrics/development.csv), [performance](rubrics/performance.csv). No check has run on any of them. The note says what is known today and which older guarantee the record covers.
+15 records: [parity](rubrics/parity.csv), [reliability](rubrics/reliability.csv), [development](rubrics/development.csv), [performance](rubrics/performance.csv), [questions](rubrics/questions.csv). No check has run on any of them. The note says what is known today and which older guarantee the record covers.
 
 | ID | Name | Kind | Status | Note |
 | --- | --- | --- | --- | --- |
@@ -19,3 +19,5 @@ Both ORMs, Python and TypeScript. They share one folder because a record holds o
 | ORM-011 | Someone new builds an app in half an hour | use-case | PENDING | Waits for transactions. |
 | ORM-012 | Old and new versions fit together or say so | invariant | PENDING | No check has run. Before 1.0 only the same version is supported. |
 | ORM-013 | The ORM adds little time | use-case | PENDING | No check has run in both languages. |
+| ORM-014 | A mistake in a question is explained before it is sent | use-case | PENDING | Partly built: unknown columns and wrong types are refused, without the correction. |
+| ORM-015 | Someone who knows PySpark moves a job in an hour | use-case | PENDING | Not possible today: no joins of three tables, dates, ranks or files. |

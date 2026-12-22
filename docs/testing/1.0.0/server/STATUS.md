@@ -2,7 +2,7 @@
 
 What every engine must do, whatever it stores: start, stay secure, be operated and be updated.
 
-29 records: [setup](rubrics/setup.csv), [security](rubrics/security.csv), [operations](rubrics/operations.csv), [upgrade](rubrics/upgrade.csv). No check has run on any of them. The note says what is known today and which older guarantee the record covers.
+30 records: [setup](rubrics/setup.csv), [security](rubrics/security.csv), [operations](rubrics/operations.csv), [upgrade](rubrics/upgrade.csv), [size](rubrics/size.csv). No check has run on any of them. The note says what is known today and which older guarantee the record covers.
 
 | ID | Name | Kind | Status | Note |
 | --- | --- | --- | --- | --- |
@@ -35,3 +35,4 @@ What every engine must do, whatever it stores: start, stay secure, be operated a
 | SRV-027 | Every 1.x opens the data of earlier 1.x versions | use-case | PENDING | Starts to apply when 1.0 is published. Covers EVT-G11. |
 | SRV-028 | A bad update can be undone | use-case | PENDING | Starts to apply when 1.0 is published. Covers the downgrade in EVT-G11. |
 | SRV-029 | Three machines are updated without stopping | liveness | PENDING | Open bug: a rolling restart leaves OLTP without a completed read or write for about a minute (`2026-11-25-oltp-sim-rolling-restart-no-progress`). Covers EVT-G11. |
+| SRV-030 | It stays small | invariant | PENDING | No check has run. 0.5.1 names 347 packages in `server/Cargo.lock`, its own included. |
