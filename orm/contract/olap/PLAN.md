@@ -200,6 +200,22 @@ These are the documented rules the records ask for. Where PySpark 4 and DuckDB d
   `skip`. Its conditions are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `between`, `is_in`, `is_null`, `and`, `or` and `not`. Any
   other step or function is refused with a message that says it needs an OLAP table.
 
+### Where a function differs from PySpark
+
+| Function | Here |
+| --- | --- |
+| `floor`, `ceil`, `sign` | Give an `int`, and refuse a float that has none, such as `NaN` or `1e300` |
+| `extract` without a match, `list_get` outside the list | An empty value |
+| `split` | Cuts at a text, not at a pattern |
+| `add_days`, `add_months` | A timestamp keeps its time |
+| `to_text` | Writes the shortest digits that give the same float back |
+| `to_float` | Refuses `2f` and `0x1p3` |
+| `to_decimal` | Refuses `NaN` and infinity |
+| Patterns of text | `$` is the very end. Looking ahead or behind, group references and possessive repetition are refused |
+| `in_zone` | Uses the time zone rules of 2024a |
+
+`ln`, `log10` and `log2` of 0 or less are empty, as in PySpark.
+
 ## Mistakes
 
 Both ORMs find these while the query is built, and give the same message. `plan-vectors.json` has them.

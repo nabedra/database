@@ -9,6 +9,7 @@ pub use crate::{
     types::{ColumnType, KeyType, Typed},
 };
 use crate::{
+    plan::Plan,
     tables::{AddColumnWire, CreateWire},
     types::shorten,
 };
@@ -16,7 +17,7 @@ pub use query_limit::QueryLimit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::{fmt, sync::Arc};
 use uuid::Uuid;
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -363,6 +364,109 @@ pub struct QueryPayload {
     pub query: Query,
 }
 
+/// A plan with the text it came in, which is how it travels between workers.
+#[derive(Debug, Clone)]
+pub struct PlanText {
+    json: Arc<str>,
+    plan: Arc<Plan>,
+}
+impl PlanText {
+    pub fn parse(json: &str) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            plan: Arc::new(Plan::parse(json.as_bytes())?),
+            json: json.into(),
+        })
+    }
+    pub fn json(&self) -> &str {
+        &self.json
+    }
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+}
+impl PartialEq for PlanText {
+    fn eq(&self, other: &Self) -> bool {
+        self.json == other.json
+    }
+}
+impl Serialize for PlanText {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw: &RawValue = serde_json::from_str(&self.json).map_err(serde::ser::Error::custom)?;
+        raw.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for PlanText {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(d)?;
+        Self::parse(raw.get()).map_err(serde::de::Error::custom)
+    }
+}
+
+/// How the values of a result are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultFormat {
+    #[default]
+    Json,
+    Arrow,
+}
+impl ResultFormat {
+    fn is_json(&self) -> bool {
+        *self == Self::Json
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PlanPayload {
+    pub plan: PlanText,
+    #[serde(skip_serializing_if = "ResultFormat::is_json")]
+    pub format: ResultFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NextPayload {
+    pub next: String,
+}
+
+/// Longer than any `next` that a server gives.
+const MAX_NEXT_BYTES: usize = 256;
+
+/// What `query.collect`, `query.count` and `query.explain` take from an OLAP client.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskWire {
+    plan: Option<Box<RawValue>>,
+    next: Option<String>,
+    format: Option<ResultFormat>,
+}
+fn decode_ask(name: &str, raw: &RawValue) -> Result<Operation, ProtocolError> {
+    let collect = name == "query.collect";
+    let takes = if collect {
+        "query.collect takes a \"plan\", with \"format\": \"arrow\" for Arrow, or \"next\" alone"
+    } else {
+        "query.count and query.explain take a \"plan\" alone"
+    };
+    let ask: AskWire = deserialize_object(&mut serde_json::Deserializer::from_str(raw.get()))
+        .map_err(|_| invalid(takes))?;
+    match (ask.plan, ask.next, ask.format) {
+        (None, Some(next), None) if collect && (1..=MAX_NEXT_BYTES).contains(&next.len()) => {
+            Ok(Operation::Next(NextPayload { next }))
+        }
+        (Some(plan), None, format) if collect || format.is_none() => {
+            let payload = PlanPayload {
+                plan: PlanText::parse(plan.get())?,
+                format: format.unwrap_or_default(),
+            };
+            Ok(match name {
+                "query.collect" => Operation::CollectPlan(payload),
+                "query.count" => Operation::CountPlan(payload),
+                _ => Operation::ExplainPlan(payload),
+            })
+        }
+        _ => Err(invalid(takes)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "operation", content = "payload", deny_unknown_fields)]
 pub enum Operation {
@@ -403,6 +507,15 @@ pub enum Operation {
     Count(QueryPayload),
     #[serde(rename = "query.explain")]
     Explain(QueryPayload),
+    #[serde(rename = "query.collect")]
+    CollectPlan(PlanPayload),
+    /// `query.collect` for the following part of a result.
+    #[serde(rename = "query.collect")]
+    Next(NextPayload),
+    #[serde(rename = "query.count")]
+    CountPlan(PlanPayload),
+    #[serde(rename = "query.explain")]
+    ExplainPlan(PlanPayload),
 }
 impl<'de> Deserialize<'de> for Operation {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -414,7 +527,7 @@ impl<'de> Deserialize<'de> for Operation {
         }
         // Preserve raw scalars even when payload precedes the operation tag.
         let wire: Wire = deserialize_object(d)?;
-        decode_operation(&wire.operation, &wire.payload).map_err(serde::de::Error::custom)
+        decode_operation(&wire.operation, &wire.payload, false).map_err(serde::de::Error::custom)
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -471,7 +584,7 @@ fn decode_request(raw: RawRequest, oltp: bool) -> Result<Request, ProtocolError>
     {
         return Err(unsupported_operation());
     }
-    let mut operation = decode_operation(&raw.operation, &raw.payload)?;
+    let mut operation = decode_operation(&raw.operation, &raw.payload, oltp)?;
     if oltp {
         if let Operation::InsertColumns(columns) = operation {
             operation = Operation::InsertMany(columns.into_rows()?);
@@ -484,7 +597,7 @@ fn decode_request(raw: RawRequest, oltp: bool) -> Result<Request, ProtocolError>
         operation,
     })
 }
-fn decode_operation(name: &str, p: &RawValue) -> Result<Operation, ProtocolError> {
+fn decode_operation(name: &str, p: &RawValue, oltp: bool) -> Result<Operation, ProtocolError> {
     let operation = match name {
         "table.create" => Operation::Create(payload::<CreateWire>(p)?.try_into()?),
         "table.describe" => Operation::Describe(payload(p)?),
@@ -500,6 +613,7 @@ fn decode_operation(name: &str, p: &RawValue) -> Result<Operation, ProtocolError
         "table.update" => Operation::Update(payload(p)?),
         "table.upsert" => Operation::Upsert(payload(p)?),
         "table.delete" => Operation::Delete(payload(p)?),
+        "query.collect" | "query.count" | "query.explain" if !oltp => decode_ask(name, p)?,
         "query.collect" => Operation::Collect(payload(p)?),
         "query.count" => Operation::Count(payload(p)?),
         "query.explain" => Operation::Explain(payload(p)?),
@@ -562,9 +676,9 @@ impl Operation {
             Self::Update(_) => "table.update",
             Self::Upsert(_) => "table.upsert",
             Self::Delete(_) => "table.delete",
-            Self::Collect(_) => "query.collect",
-            Self::Count(_) => "query.count",
-            Self::Explain(_) => "query.explain",
+            Self::Collect(_) | Self::CollectPlan(_) | Self::Next(_) => "query.collect",
+            Self::Count(_) | Self::CountPlan(_) => "query.count",
+            Self::Explain(_) | Self::ExplainPlan(_) => "query.explain",
         }
     }
 
@@ -588,7 +702,11 @@ impl Operation {
             | Self::Get(_)
             | Self::Collect(_)
             | Self::Count(_)
-            | Self::Explain(_) => false,
+            | Self::Explain(_)
+            | Self::CollectPlan(_)
+            | Self::Next(_)
+            | Self::CountPlan(_)
+            | Self::ExplainPlan(_) => false,
         }
     }
 

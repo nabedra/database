@@ -267,24 +267,82 @@ impl Table {
     }
 
     /// Puts the number of each row's key in `ids`, or `NONE`.
-    pub fn find(&mut self, keys: &Keys, ids: &mut Vec<u32>) {
-        self.look(&Probe::new(keys), ids, |table, probe, tag, row| {
-            if table.near(probe.keys[row]).is_some() {
-                return NONE;
-            }
-            let mut place = table.place(tag);
-            loop {
-                let slot = table.slots[place];
-                if slot == 0 {
+    pub fn find(&self, keys: &Keys, ids: &mut Vec<u32>) {
+        ids.clear();
+        if self.slots.is_empty() {
+            // Nothing was ever put in it.
+            let rows = match keys {
+                Keys::Numbers(keys) => keys.len(),
+                Keys::Bytes(packed) => packed.offsets.len() - 1,
+            };
+            ids.resize(rows, NONE);
+            return;
+        }
+        let probe = Probe::new(keys);
+        ids.reserve(probe.keys.len());
+        for start in (0..probe.keys.len()).step_by(WINDOW) {
+            let rows = WINDOW.min(probe.keys.len() - start);
+            self.first(&probe, start..start + rows, ids, |tag, row| {
+                if self.near(probe.keys[row]).is_some() {
                     return NONE;
                 }
-                let id = slot as u32 - 1;
-                if (slot >> 32) as u32 == tag && table.same(id as usize, probe, row) {
-                    return id;
+                let mut place = self.place(tag);
+                loop {
+                    let slot = self.slots[place];
+                    if slot == 0 {
+                        return NONE;
+                    }
+                    let id = slot as u32 - 1;
+                    if (slot >> 32) as u32 == tag && self.same(id as usize, &probe, row) {
+                        return id;
+                    }
+                    place = (place + 1) & (self.slots.len() - 1);
                 }
-                place = (place + 1) & (table.slots.len() - 1);
+            });
+        }
+    }
+
+    /// Tries the first place of some rows in short loops. What `other` gives stands for the rest.
+    fn first(
+        &self,
+        probe: &Probe<'_>,
+        window: std::ops::Range<usize>,
+        ids: &mut Vec<u32>,
+        other: impl Fn(u32, usize) -> u32,
+    ) {
+        let (start, rows) = (window.start, window.len());
+        let mut tags = [0u32; WINDOW];
+        if !self.direct.is_empty() {
+            let (low, outside) = (self.low, self.direct.len() as u128 - 1);
+            for (at, key) in tags.iter_mut().zip(&probe.keys[window]) {
+                *at = key.wrapping_sub(low).min(outside) as u32;
             }
-        });
+            let numbers = tags[..rows].iter().map(|at| self.direct[*at as usize]);
+            ids.extend(numbers.map(|number| number.wrapping_sub(1)));
+            for (row, id) in ids.iter_mut().enumerate().skip(start) {
+                if *id == NONE {
+                    *id = other(probe.tag(row), row);
+                }
+            }
+            return;
+        }
+        for (at, tag) in tags[..rows].iter_mut().enumerate() {
+            *tag = probe.tag(start + at);
+        }
+        let mut slots = [0u64; WINDOW];
+        for (slot, tag) in slots.iter_mut().zip(&tags[..rows]) {
+            *slot = self.slots[self.place(*tag)];
+        }
+        for at in 0..rows {
+            let (slot, tag, row) = (slots[at], tags[at], start + at);
+            let id = (slot as u32).wrapping_sub(1);
+            let hit = slot != 0 && (slot >> 32) as u32 == tag;
+            ids.push(if hit && self.same(id as usize, probe, row) {
+                id
+            } else {
+                other(tag, row)
+            });
+        }
     }
 
     /// Tries the first place of every row in short loops, and leaves the rest to `other`.
@@ -296,41 +354,14 @@ impl Table {
     ) {
         ids.clear();
         ids.reserve(probe.keys.len());
-        let mut tags = [0u32; WINDOW];
-        let mut slots = [0u64; WINDOW];
         for start in (0..probe.keys.len()).step_by(WINDOW) {
             let rows = WINDOW.min(probe.keys.len() - start);
             self.reserve(rows, probe.bytes.is_none());
-            if !self.direct.is_empty() {
-                let (low, outside) = (self.low, self.direct.len() as u128 - 1);
-                let keys = &probe.keys[start..start + rows];
-                for (at, key) in tags.iter_mut().zip(keys) {
-                    *at = key.wrapping_sub(low).min(outside) as u32;
+            self.first(probe, start..start + rows, ids, |_, _| NONE);
+            for (row, id) in ids.iter_mut().enumerate().skip(start) {
+                if *id == NONE {
+                    *id = other(self, probe, probe.tag(row), row);
                 }
-                let numbers = tags[..rows].iter().map(|at| self.direct[*at as usize]);
-                ids.extend(numbers.map(|number| number.wrapping_sub(1)));
-                for (row, id) in ids.iter_mut().enumerate().skip(start) {
-                    if *id == NONE {
-                        *id = other(self, probe, probe.tag(row), row);
-                    }
-                }
-                continue;
-            }
-            for (at, tag) in tags[..rows].iter_mut().enumerate() {
-                *tag = probe.tag(start + at);
-            }
-            for (slot, tag) in slots.iter_mut().zip(&tags[..rows]) {
-                *slot = self.slots[self.place(*tag)];
-            }
-            for at in 0..rows {
-                let (slot, tag, row) = (slots[at], tags[at], start + at);
-                let id = (slot as u32).wrapping_sub(1);
-                let hit = slot != 0 && (slot >> 32) as u32 == tag;
-                ids.push(if hit && self.same(id as usize, probe, row) {
-                    id
-                } else {
-                    other(self, probe, tag, row)
-                });
             }
         }
     }

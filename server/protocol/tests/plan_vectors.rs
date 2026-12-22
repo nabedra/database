@@ -47,15 +47,7 @@ fn every_shared_query_gives_the_columns_it_says() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../orm/contract/olap/plan-vectors.json"
     );
-    let vectors: Vectors = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
-        // The Python ORM's branch brings the file. When both are on main this arm goes.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("NOT CHECKED: {path} isn't in this branch");
-            return;
-        }
-        Err(error) => panic!("{path}: {error}"),
-    };
+    let vectors: Vectors = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let tables: BTreeMap<Uuid, Vec<Column>> = vectors
         .tables
         .values()
@@ -80,13 +72,7 @@ fn every_shared_query_gives_the_columns_it_says() {
             }
             Ok(typed) => {
                 for (got, expected) in typed.result().iter().zip(&expected) {
-                    // PLAN.md: `fill_null` can be empty as its second argument, and after a full join
-                    // the key of the right side can.
-                    let mut expected = expected.clone();
-                    if name == "join by name full" && expected.name == "customer_id" {
-                        expected.nullable = true;
-                    }
-                    if *got != expected {
+                    if got != expected {
                         wrong.push(format!(
                             "{name}: {} is {}, not {}",
                             expected.name,

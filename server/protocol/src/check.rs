@@ -169,11 +169,87 @@ pub(crate) fn check(plan: &Plan, tables: &impl Schemas) -> Result<TypedPlan> {
         steps: Vec::with_capacity(plan.steps.len()),
     };
     for (index, step) in plan.steps.iter().enumerate() {
-        let step = typed_step(step, typed.result(), tables)
+        let mut step = typed_step(step, typed.result(), tables)
             .map_err(|error| error.in_step(index, step.kind()))?;
+        settle_kept_keys(&typed, &mut step);
         typed.steps.push(step);
     }
     Ok(typed)
+}
+
+/// A `select` right after a full join on a name keeps the column once, as `fill_null(left, right)`.
+/// Each row has one of the two keys, so the column is empty only where a key was before the join.
+fn settle_kept_keys(before: &TypedPlan, step: &mut TypedStep) {
+    let TypedOperation::Select(expressions) = &mut step.operation else {
+        return;
+    };
+    let Some((join, earlier)) = before.steps.split_last() else {
+        return;
+    };
+    let TypedOperation::Join {
+        with,
+        on,
+        how: JoinKind::Full,
+    } = &join.operation
+    else {
+        return;
+    };
+    let left = earlier.last().map_or(&before.columns, |step| &step.columns);
+    let mut equal = Vec::new();
+    equal_columns(on, &mut equal);
+    for (expression, column) in expressions.iter_mut().zip(&mut step.columns) {
+        if let Kind::Call {
+            function: Function::FillNull,
+            arguments,
+            ..
+        } = &expression.kind
+            && let Some(pair) = column_pair(arguments)
+            && equal.contains(&pair)
+        {
+            let could = |index: usize| match index.checked_sub(left.len()) {
+                Some(index) => with.result()[index].nullable,
+                None => left[index].nullable,
+            };
+            expression.nullable = could(pair.0) || could(pair.1);
+            column.nullable = expression.nullable;
+        }
+    }
+}
+
+/// The columns that `on` wants to be equal.
+fn equal_columns(on: &Expr, found: &mut Vec<(usize, usize)>) {
+    if let Kind::Call {
+        function,
+        arguments,
+        ..
+    } = &on.kind
+    {
+        match function {
+            Function::And => arguments.iter().for_each(|part| equal_columns(part, found)),
+            Function::Eq => {
+                if let Some((a, b)) = column_pair(arguments) {
+                    found.extend([(a, b), (b, a)]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn column_pair(arguments: &[Expr]) -> Option<(usize, usize)> {
+    let column = |mut expression: &Expr| {
+        while let Kind::Cast(inner) = &expression.kind {
+            expression = inner;
+        }
+        match expression.kind {
+            Kind::Column(index) => Some(index),
+            _ => None,
+        }
+    };
+    match arguments {
+        [a, b] => Some((column(a)?, column(b)?)),
+        _ => None,
+    }
 }
 
 fn wrong<T>(message: impl Into<String>) -> Result<T> {
