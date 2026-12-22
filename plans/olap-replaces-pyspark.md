@@ -79,7 +79,7 @@ What makes it pleasant, and why:
 
 **The interface is not on paper only.** [The sketch](assets/olap-orm/sketch.py) runs on DuckDB. With it,
 [the 22 TPC-H questions](assets/olap-orm/tpch.py), one query each, gave the same rows as DuckDB's own SQL on
-600,572 order lines. mypy and pyright in strict mode, without a plugin, accept them and report all 24
+600,572 order lines. mypy in strict mode and pyright, without a plugin, accept them and report all 24
 [wrong lines](assets/olap-orm/typing_cases.py). tsc finds the exact type of every result and rejects all 20
 wrong lines of [the TypeScript version](assets/olap-orm/typing_cases.ts). The sketch fixes the names and
 the types. It is not product code and doesn't check speed.
@@ -190,19 +190,23 @@ shows it working. A tester who didn't write it checks the records.
 
 | | Package | Owns | Needs | Records |
 | --- | --- | --- | --- | --- |
-| 1a | Columnar operators | `server/columnar/` | – | 006 to 011, 015, checked alone against DuckDB |
+| 1a | Columnar functions | `server/columnar/src/functions/` | – | 008, checked alone against PySpark |
+| 1a | Columnar operators: total, join, sort, rank, distinct, spill | `server/columnar/src/operators/` | – | 006, 007, 009 to 011, 015, checked alone against DuckDB |
 | 1b | Plan and types | `server/protocol/`, `server/src/storage/`, writing and reading Parquet with the new types | – | 013 |
 | 1c | Python ORM | `orm/python/` | – | ORM-008, ORM-014 |
 | 1d | TypeScript ORM | `orm/typescript/` | – | ORM-008, ORM-014 |
-| 1e | Join and SWIM | `server/swim/`, `server/src/cluster/`, the CLI of both ORMs | 1c and 1d for the CLI | 040, 041 |
+| 1e | Join and SWIM | `server/swim/`, `server/src/cluster/`, the CLI of both ORMs | – | 040 |
+| 1f | The end of heartbeats and of the standing leader | `server/src/cluster/`, `server/src/node/runtime.rs` | 1e | 041 |
 | 2a | Run a plan on one machine | `server/src/engine/`, `server/src/node/coordinator.rs`, `server/src/node/job.rs` | 1a, 1b | 006 to 012, 014, 015, 019 |
 | 2b | Files in, results kept | `server/src/engine/files/`, `save` | 2a | 016, 017, 018 |
-| 2c | Three copies, homes and disk cache | `server/src/request_queue/`, `server/src/node/queue_*`, `server/src/engine/partition_cache/` | 1e | 039, 042 |
+| 2c | Three copies, homes and disk cache | `server/src/request_queue/`, `server/src/node/queue_*`, `server/src/engine/partition_cache/` | 1f | 039, 042 |
 | 3a | Exchange between workers | `server/src/node/exchange/`, stages in the planner | 2a, 2c | 009, 020, 035, 037 |
 | 3b | Async Python, guides, coming from PySpark | `orm/python/`, `docs/` | 2a | ORM-007, ORM-010, ORM-015 |
 
 - 1a, 1b, 1c and 1d don't wait for each other. They meet at [the plan](../orm/contract/olap/PLAN.md), the
   function list and `plan-vectors.json`, which 1c starts and 1d and 1b must pass.
+- `main` always works. The two ORMs are one PR, as every change callers can see, and it is merged with 2a, the
+  server that answers it. 1b adds the new plan next to the old one, and 2a removes the old one.
 - The laptop builds at most three Rust packages at a time: about 15 GB of memory and 50 GB of disk are free.
 - The release build and its size are checked after 2a, not at the end.
 
@@ -212,7 +216,7 @@ shows it working. A tester who didn't write it checks the records.
 | --- | --- |
 | Our own operators are slower than PySpark | 1a times a filter, a group with 1,000,000 groups, a join and a sort against DuckDB before 2a starts. Slower than 3 times DuckDB is a defect of 1a |
 | 119 functions in three places drift apart | One list, one file of vectors, and the server's answers compared with PySpark for each |
-| Removing heartbeats breaks the clean-up that keeps files in use | OLAP-041 (3) in the simulator before 1e is merged |
+| Removing heartbeats breaks the clean-up that keeps files in use | OLAP-041 (3) in the simulator before 1f is merged |
 | A long job outlives the lease of its pins | The end time moves while the query runs, and a query that lost it fails instead of reading |
 
 ## Not in this plan
