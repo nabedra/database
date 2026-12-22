@@ -91,6 +91,45 @@ impl Table {
         *self = Self::default();
     }
 
+    /// Forgets the keys that don't have `kept`, and numbers the others from 0 in the same order.
+    pub fn retain(&mut self, kept: &[bool]) {
+        let old = std::mem::take(self);
+        let mut numbers = Vec::with_capacity(old.len());
+        for (key, kept) in old.keys.iter().zip(kept) {
+            numbers.push(self.keys.len() as u32);
+            if !kept {
+                continue;
+            }
+            // Only a table of bytes has long ones.
+            let key = if !old.long.is_empty() && *key as u8 == LONG {
+                let start = self.long.len();
+                self.long.extend_from_slice(old.long(*key));
+                (start as u128) << 64 | *key & u128::from(u64::MAX)
+            } else {
+                *key
+            };
+            self.keys.push(key);
+        }
+        self.reserve(0);
+        for slot in old.slots {
+            let id = (slot as u32).wrapping_sub(1) as usize;
+            if slot != 0 && kept[id] {
+                let tag = (slot >> 32) as u32;
+                let place = self.free(tag);
+                self.slots[place] = u64::from(tag) << 32 | u64::from(numbers[id] + 1);
+            }
+        }
+    }
+
+    /// The first free place for a key.
+    fn free(&self, tag: u32) -> usize {
+        let mut place = self.place(tag);
+        while self.slots[place] != 0 {
+            place = (place + 1) & (self.slots.len() - 1);
+        }
+        place
+    }
+
     fn slots_for(keys: usize) -> usize {
         (keys * 3 / 2).next_power_of_two().max(2 * WINDOW)
     }
@@ -104,10 +143,7 @@ impl Table {
         self.shift = 32 - size.trailing_zeros();
         for slot in old {
             if slot != 0 {
-                let mut place = self.place((slot >> 32) as u32);
-                while self.slots[place] != 0 {
-                    place = (place + 1) & (size - 1);
-                }
+                let place = self.free((slot >> 32) as u32);
                 self.slots[place] = slot;
             }
         }

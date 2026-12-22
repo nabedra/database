@@ -349,6 +349,15 @@ impl Function {
 }
 
 impl Plan {
+    /// The order of its files.
+    fn orders(&self) -> Orders {
+        let kinds = self.key_kinds();
+        Box::new(move || {
+            let keys = (0..kinds.len()).map(By::asc);
+            Ok((Encoder::new(|key| &kinds[key], keys)?, None))
+        })
+    }
+
     fn new(total: &Total, input: &Schema) -> Result<Self> {
         let keys = total
             .keys
@@ -766,19 +775,19 @@ impl Work {
             )?)?;
             left = rest;
         }
-        self.runs.push(writer.finish()?);
+        let run = writer.finish()?;
         let ranks = ranks(&order);
-        for values in &mut self.groups.values {
-            values.spill(&ranks, &keys, &self.space)?;
+        for state in &mut self.groups.states {
+            state.clear();
         }
-        self.groups
-            .states
-            .iter_mut()
-            .for_each(|state| state.clear());
         (self.groups.key_bytes, self.groups.rows) = (0, 0);
         self.groups.count = usize::from(self.plan.keys.is_empty());
         self.held.set(0);
-        Ok(())
+        for values in &mut self.groups.values {
+            values.spill(&ranks, &keys, &self.space)?;
+        }
+        let orders = self.plan.orders();
+        super::run::add(&mut self.runs, run, &self.plan.main, &orders, &self.space)
     }
 }
 
@@ -831,13 +840,7 @@ impl Finish {
             .into_iter()
             .map(|values| values.merged(&work.space))
             .collect::<Result<_>>()?;
-        let kinds = work.plan.key_kinds();
-        let orders: Orders = Box::new(move || {
-            Ok((
-                Encoder::new(|key| &kinds[key], (0..kinds.len()).map(By::asc))?,
-                None,
-            ))
-        });
+        let orders = work.plan.orders();
         Ok(Self {
             files: Some(Merge::new(
                 &work.plan.main,

@@ -18,6 +18,9 @@ use super::rows::{batch, batch_bytes, split};
 use super::{BATCH, BATCH_BYTES, PIECE_BYTES};
 use crate::{Error, Result};
 
+/// The most runs that are read at once.
+const OPEN: usize = 64;
+
 /// A file without a name: the system deletes it when it is closed, even if the process is killed.
 /// Where a name can't be taken from an open file, it is deleted when dropped.
 struct TempFile {
@@ -109,6 +112,7 @@ impl RunWriter {
         self.flush()?;
         Ok(Run {
             size: self.size,
+            level: 1,
             stored: Stored::Disk(Arc::new(self.file)),
         })
     }
@@ -119,6 +123,8 @@ impl RunWriter {
 pub(super) struct Run {
     /// Bytes of its values.
     pub size: usize,
+    /// How many times its rows were written. In memory, 0.
+    level: usize,
     stored: Stored,
 }
 
@@ -133,6 +139,7 @@ impl Run {
         let size = batches.iter().map(batch_bytes).sum();
         Self {
             size,
+            level: 0,
             stored: Stored::Memory(Arc::new(batches)),
         }
     }
@@ -301,6 +308,33 @@ pub(super) struct Merge {
 /// The order of a merge: its keys and, where equal rows have to be told apart, all columns.
 pub(super) type Orders = Box<dyn Fn() -> Result<(Encoder, Option<Encoder>)> + Send>;
 
+/// Adds a sorted run. Once there are many it puts them together, because each one is an open file.
+pub(super) fn add(
+    runs: &mut Vec<Run>,
+    run: Run,
+    schema: &SchemaRef,
+    orders: &Orders,
+    space: &Space,
+) -> Result<()> {
+    runs.push(run);
+    loop {
+        let level = runs.last().map_or(0, |run| run.level);
+        let alike = runs.iter().rev().take_while(|run| run.level == level);
+        let alike = alike.count();
+        if level == 0 || alike < OPEN {
+            return Ok(());
+        }
+        let some = runs.split_off(runs.len() - alike);
+        let mut writer = RunWriter::new(schema, &space.disk)?;
+        for batch in Merge::new(schema, some, orders, space)? {
+            writer.write(batch?)?;
+        }
+        let mut run = writer.finish()?;
+        run.level = level + 1;
+        runs.push(run);
+    }
+}
+
 impl Merge {
     /// Reads as many runs at once as memory allows, but at least 8, writing larger ones first
     /// when there are more.
@@ -311,7 +345,7 @@ impl Merge {
         space: &Space,
     ) -> Result<Self> {
         let mut held = space.hold();
-        let mut together = runs.len().clamp(8, 64);
+        let mut together = runs.len().clamp(8, OPEN);
         while !held.set(together * 2 * PIECE_BYTES) && together > 8 {
             together = (together / 2).max(8);
         }

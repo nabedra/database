@@ -13,6 +13,7 @@ use arrow_array::{Array, ArrayRef, Int64Array, ListArray, PrimitiveArray};
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Schema};
 
+use super::BATCH;
 use super::key::{By, Encoder, Keys, codes};
 use super::least::{least_columns, least_order};
 use super::measure::{Correlation, Count, Flags, FloatSum, Measure, Single, Variance, valid};
@@ -303,6 +304,21 @@ struct Distinct {
 }
 
 impl Distinct {
+    /// Forgets the values that are no longer in the frame, once they are most of the table.
+    fn forget(&mut self) {
+        if self.table.len() < 2 * BATCH + 2 * self.different as usize {
+            return;
+        }
+        let group = self.group;
+        let kept = |(last, count): &(u64, i64)| *last == group && *count > 0;
+        let there: Vec<bool> = self.counts.iter().map(kept).collect();
+        self.table.retain(&there);
+        self.counts.retain(kept);
+        self.counts.shrink_to_fit();
+        // They have the old numbers.
+        self.recent.clear();
+    }
+
     fn change(&mut self, columns: &[ArrayRef], rows: Range<usize>, by: i64) -> Result<()> {
         let from = &columns[self.columns[0]];
         let known = self
@@ -312,6 +328,7 @@ impl Distinct {
         let ids = match known {
             Some((_, ids)) => Arc::clone(ids),
             None => {
+                self.forget();
                 let (mut ids, mut fresh) = (Vec::new(), Vec::new());
                 self.table.insert(
                     &self.encoder.encode(columns, from.len())?,
@@ -350,11 +367,6 @@ impl Slide for Distinct {
     fn clear(&mut self) {
         self.group += 1;
         self.different = 0;
-        if self.table.len() > 1 << 16 {
-            self.table.clear();
-            self.counts = Vec::new();
-            self.recent.clear();
-        }
     }
 
     fn add(&mut self, columns: &[ArrayRef], rows: Range<usize>) -> Result<()> {

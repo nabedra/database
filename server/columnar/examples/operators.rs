@@ -223,6 +223,24 @@ impl Table {
             .map(Ok);
         Rows::new(Arc::clone(&self.schema), batches)
     }
+
+    /// The rows of each part of the keys.
+    fn divided(&self, keys: &[usize], parts: usize) -> Outcome<Vec<Rows>> {
+        let mut divided: Vec<Vec<_>> = (0..parts).map(|_| Vec::new()).collect();
+        for batch in &self.batches {
+            for (part, rows) in divided.iter_mut().zip(divide(batch, keys, parts)?) {
+                part.push(Ok(rows));
+            }
+        }
+        let rows = |part: Vec<_>| Rows::new(Arc::clone(&self.schema), part);
+        Ok(divided.into_iter().map(rows).collect())
+    }
+}
+
+/// The rows of one part after another.
+fn all(mut parts: impl Iterator<Item = Outcome<Rows>>) -> Outcome<Rows> {
+    let first = parts.next().ok_or("no parts")??;
+    parts.try_fold(first, |before, part| Ok(union(before, part?)?))
 }
 
 /// `less:3,7`: the pair matches when column 3 is less than column 7. Both are 64-bit integers.
@@ -256,24 +274,8 @@ fn total(line: &Line<'_>, table: &Table, space: &Space) -> Outcome<Rows> {
     let input = Arc::clone(&table.schema);
     if let Some(parts) = line.number("divide")? {
         // One total for each part of the keys, as the caller does to use several threads.
-        let mut divided = vec![Vec::new(); parts];
-        for batch in &table.batches {
-            for (part, rows) in divided.iter_mut().zip(divide(batch, &total.keys, parts)?) {
-                part.push(rows);
-            }
-        }
-        let mut all: Option<Rows> = None;
-        for batches in divided {
-            let part = total.run(
-                Rows::new(Arc::clone(&input), batches.into_iter().map(Ok)),
-                space,
-            )?;
-            all = Some(match all {
-                Some(before) => union(before, part)?,
-                None => part,
-            });
-        }
-        return Ok(all.ok_or("no parts")?);
+        let runs = table.divided(&total.keys, parts)?.into_iter();
+        return all(runs.map(|rows| Ok(total.run(rows, space)?)));
     }
     let Some(parts) = line.number("parts")? else {
         return Ok(total.run(table.rows(), space)?);
@@ -350,6 +352,12 @@ fn start(what: &str, line: &Line<'_>, tables: &[Table], space: &Space) -> Outcom
                 },
                 condition: line.text("if").map(condition).transpose()?,
             };
+            if let Some(parts) = line.number("divide")? {
+                let (left, right): (Vec<_>, Vec<_>) = join.on.iter().copied().unzip();
+                let left = tables[0].divided(&left, parts)?.into_iter();
+                let sides = left.zip(tables[1].divided(&right, parts)?);
+                return all(sides.map(|(left, right)| Ok(join.run(left, right, space)?)));
+            }
             join.run(rows, tables[1].rows(), space)?
         }
         other => return Err(format!("no operator {other}").into()),

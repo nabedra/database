@@ -169,9 +169,21 @@ impl Sorter {
         for batch in self.sorted()? {
             writer.write(batch?)?;
         }
-        self.runs.push(writer.finish()?);
+        let run = writer.finish()?;
         self.held.set(self.resident);
-        Ok(())
+        let orders = self.orders();
+        super::run::add(&mut self.runs, run, &self.schema, &orders, &self.space)
+    }
+
+    fn orders(&self) -> Orders {
+        let (kinds, by, ties) = (self.kinds.clone(), self.by.clone(), self.ties);
+        Box::new(move || {
+            let kind = |column: usize| &kinds[column];
+            let ties = ties
+                .then(|| Encoder::new(kind, (0..kinds.len()).map(By::asc)).map(Encoder::exact))
+                .transpose()?;
+            Ok((Encoder::new(kind, by.iter().copied())?, ties))
+        })
     }
 
     pub fn finish(mut self) -> Result<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>> {
@@ -183,14 +195,7 @@ impl Sorter {
             })));
         }
         self.spill()?;
-        let (kinds, by, ties) = (self.kinds, self.by, self.ties);
-        let orders: Orders = Box::new(move || {
-            let kind = |column: usize| &kinds[column];
-            let ties = ties
-                .then(|| Encoder::new(kind, (0..kinds.len()).map(By::asc)).map(Encoder::exact))
-                .transpose()?;
-            Ok((Encoder::new(kind, by.iter().copied())?, ties))
-        });
+        let orders = self.orders();
         let merge = Merge::new(&self.schema, self.runs, &orders, &self.space)?;
         let mut left = self.limit.unwrap_or(usize::MAX);
         let held = self.held;

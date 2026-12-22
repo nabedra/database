@@ -11,6 +11,9 @@ ties and skewed keys, and runs random totals, windows, sorts, limits, joins and 
   come in another order and in batches of another size each time, and the result must have the same
   bytes. The order of a join follows its input, so there the rows must be the same.
 - totals also from states of 1, 2 and 3 parts, which must give the same bytes as in one place.
+- totals and joins also in 3 parts divided by key, which must give the same rows.
+- with little disk, which must be an error that says how much was needed, or the same bytes when it
+  was enough. No file may be left.
 - against DuckDB. Floats may differ by 1 part in 10^12 of what was added up, because DuckDB rounds
   on the way. On small tables they must be the exact value rounded once, computed with fractions.
 
@@ -33,6 +36,7 @@ import math
 import multiprocessing
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -132,7 +136,8 @@ def total(rng, over=False):
         return Total(f"sum:{column}", f"sum({number}){w}")
     if name == "avg":
         if number in DECIMALS:
-            return Total(f"avg:{column}", f"avg({number}::DOUBLE){w}", f"max(abs({number}::DOUBLE)){w}", exact=("avg", number))
+            # Ours is rounded to its last decimal, which is 1e-6 or less.
+            return Total(f"avg:{column}", f"avg({number}::DOUBLE){w}", f"(max(abs({number}::DOUBLE)){w} + 1e6)", exact=("avg", number))
         return Total(f"avg:{column}", f"avg({number}::DOUBLE){w}", f"max(abs({number}::DOUBLE)){w}", exact=("avg", number))
     if name in ("min", "max"):
         return Total(f"{name}:{AT[ordered]}", f"{name}({ordered}){w}")
@@ -267,8 +272,8 @@ def exact_check(db, out, keys, totals):
         source = f"SELECT {lists} FROM t GROUP BY {', '.join(keys)} ORDER BY {order}"
     groups = db.execute(source).fetchall()
     results = db.execute(f"SELECT {', '.join(f'f{at}' for at, _ in wanted)} FROM read_parquet('{out}', file_row_number=true) ORDER BY file_row_number").fetchall()
-    bad = 0
-    for values, result in zip(groups, results, strict=True):
+    bad = abs(len(groups) - len(results))
+    for values, result in zip(groups, results):
         columns = dict(zip(used, [v or [] for v in values]))
         for (_, one), got in zip(wanted, result):
             name, *of = one.exact
@@ -567,6 +572,9 @@ def seed(job):
             variants = [("", False), (" memory=0", True), (f" memory={rng.choice([300_000, 3_000_000, 20_000_000])}", True)]
             if case.what in ("total", "overflow"):
                 variants += [(" parts=1", False), (" parts=2", True), (f" parts=3 memory={rng.choice([0, 2_000_000])}", False)]
+            if case.what == "total" and "keys= " not in case.ours or case.what == "join" and "on= " not in case.ours:
+                variants.append((f" divide=3 memory={rng.choice([0, 10**9])}", False))
+            variants.append((f" memory=0 disk={rng.choice([1000, 100_000])}", False))
             for turn, (options, shuffled) in enumerate(variants):
                 shuffled = shuffled and case.what not in ("union", "explode")
                 columns = getattr(case, "columns", None)
@@ -589,6 +597,11 @@ def seed(job):
             STATS[f"operator {case.what}"] += turn == 0
             for name in getattr(case, "names", []) if turn == 0 else []:
                 STATS[f"{case.what} {name}"] += 1
+            if "disk=" in options and (short := re.fullmatch(r"error needs (\d+) bytes of temporary disk", answer)):
+                STATS["disk limits"] += 1
+                if int(short[1]) <= int(options.split("disk=")[1]):
+                    failures.append(("it needed less than it had", line, answer))
+                continue
             if case.expects_error:
                 problem, message = case.expects_error
                 if count(db, problem):
@@ -600,6 +613,11 @@ def seed(job):
                 failures.append(("error", line, answer))
                 continue
             STATS["through files"] += int(parts[3]) > 0
+            if "divide=" in options:
+                STATS["divided"] += 1
+                if bad := same_rows(db, f"FROM '{out}'", f"FROM '{folder}/out_{at}_0.parquet'"):
+                    failures.append((f"{bad} rows differ when divided", line, answer))
+                continue
             if case.same_bytes and turn > 0 and at in first:
                 if parts[1] != first[at]:
                     failures.append(("other bytes", line, answer))

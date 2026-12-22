@@ -230,8 +230,23 @@ impl Values {
             columns.extend(values);
             writer.write(batch(&self.schema, columns, rows)?)?;
         }
-        self.runs.push(writer.finish()?);
-        Ok(())
+        let run = writer.finish()?;
+        let orders = self.orders();
+        super::run::add(&mut self.runs, run, &self.schema, &orders, space)
+    }
+
+    fn all_kinds(&self) -> Vec<DataType> {
+        let fields = self.schema.fields().iter();
+        fields.map(|field| field.data_type().clone()).collect()
+    }
+
+    /// The order of its files: groups, and the values of each.
+    fn orders(&self) -> Orders {
+        let (kinds, ties) = (self.all_kinds(), self.ties());
+        Box::new(move || {
+            let make = || Encoder::new(|at| &kinds[at], (0..kinds.len()).map(By::asc));
+            Ok((make()?, if ties { Some(make()?.exact()) } else { None }))
+        })
     }
 
     /// Where the values of each group are read from, when `order` are the groups in order.
@@ -265,21 +280,11 @@ impl Values {
 
     /// The same when they are in files. The caller has written the last ones.
     pub fn merged(self, space: &Space) -> Result<Source> {
-        let kinds: Vec<DataType> = self
-            .schema
-            .fields()
-            .iter()
-            .map(|field| field.data_type().clone())
-            .collect();
-        let (keys, all, ties) = (self.keys, kinds.len(), self.ties());
+        let (kinds, orders) = (self.all_kinds(), self.orders());
+        let (keys, all) = (self.keys, kinds.len());
         let of = |at: usize| &kinds[at];
         let groups = Encoder::new(of, (0..keys).map(By::asc))?;
         let values = Encoder::new(of, (keys..all).map(By::asc))?;
-        let ordered = kinds.clone();
-        let orders: Orders = Box::new(move || {
-            let make = || Encoder::new(|at| &ordered[at], (0..all).map(By::asc));
-            Ok((make()?, if ties { Some(make()?.exact()) } else { None }))
-        });
         let rows = Merge::new(&self.schema, self.runs, &orders, space)?;
         Ok(Source::Files(Box::new(Files {
             rows,
