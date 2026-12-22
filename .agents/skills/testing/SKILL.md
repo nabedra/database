@@ -16,7 +16,7 @@ script that shows whether it holds, and the evidence is what the check observed.
 docs/testing/<version>/
   README.md              # what this version does to earlier records
   RUBRIC-FREEZE.sha256
-  <component>/           # olap, oltp, cache, events, orm/python or orm/typescript
+  <component>/           # server (all engines), oltp, olap, cache, events, orm (both languages)
     STATUS.md            # one row for each record: | ID | Name | Kind | Status | Note |
     rubrics/<category>.csv
     evidence/<category>/<ID>.md
@@ -24,8 +24,9 @@ docs/testing/<version>/
     helpers/<ID>/        # the check
 ```
 
-No version has rubrics yet, so the first one creates these files. Start a later version from the files
-of the newest one.
+[1.0.0](../../../docs/testing/1.0.0/README.md) is the first version with records and defines the words they use.
+Start a later version from the files of the newest one. A record starts from a use case in
+[docs/product](../../../docs/product/USE_CASES.md). When a verdict changes, change the mark of its use case too.
 
 Older guarantees are in the [registers](../../../docs/testing/guarantees/README.md), such as `OLTP-G04`.
 Their checks are in `docs/testing/checks/` and their results in `docs/testing/coverage-matrix.md`.

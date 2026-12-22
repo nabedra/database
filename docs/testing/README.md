@@ -16,6 +16,7 @@ labelled as a fault model and does not replace the real-environment checks the r
 
 | Path | Content |
 | --- | --- |
+| `docs/testing/1.0.0/` | What 1.0 must guarantee, as records with pass criteria and their status. New work starts here |
 | `docs/testing/guarantees/<module>.md` | One register per module: guarantee IDs, failure models, scenarios, required check kinds, `n/a` reasons and the assurance level |
 | `docs/testing/modules.toml` | Path globs to modules, modules to guarantees, hot paths, and the nightly budget split |
 | `docs/testing/checks/<id>.toml` | One runnable check: command, kinds, guarantees, scenarios, tiers and needs |
