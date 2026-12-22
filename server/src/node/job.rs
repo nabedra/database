@@ -1,11 +1,12 @@
 //! Typed CONTROL records only. Parsing does not resolve catalogs or publish data.
 //! Use the bounded parse/encode entry points at the future framing boundary.
 use crate::{
+    engine::{Change, ChangeSize},
     partition_size::{MAX_DECODED_PARTITION_BYTES, MAX_PARTITION_BYTES},
     protocol::{
-        self, BatchPayload, ErrorCode, Key, KeyPayload, MAX_BATCH_ROWS, MAX_BODY_BYTES,
-        MAX_TABLE_ROWS, Operation, Query, QueryPayload, Request, Row, RowPayload, TableDescriptor,
-        UpdatePayload,
+        self, BatchPayload, ColumnsPayload, ErrorCode, Key, KeyPayload, MAX_BATCH_ROWS,
+        MAX_BODY_BYTES, MAX_TABLE_ROWS, Operation, ProtocolError, Query, QueryPayload, Request,
+        Row, RowPayload, TableDescriptor, UpdatePayload,
     },
     snapshot::MAX_ENCODED_SNAPSHOT_BYTES,
     storage::{IndexedShard, KeyRange, ObjectHash, ObjectKey, PartitionFile},
@@ -18,6 +19,8 @@ use uuid::Uuid;
 pub(super) const CAPTURED_JOB_VERSION: u32 = 2;
 
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
+/// The values of a request and the names that are counted with each row.
+const MAX_COLUMNS_PAYLOAD_BYTES: u64 = 4 * protocol::MAX_DECODED_PAYLOAD_BYTES as u64;
 /// Escaped JSON row-array bound; the public response cap belongs to the reducer.
 pub const MAX_INTERNAL_ROW_BYTES: usize = 6 * MAX_DECODED_PARTITION_BYTES + 2;
 // Every logical partition row costs at least eight bytes before column values.
@@ -205,18 +208,54 @@ tagged!(FileInput {
 pub enum RowMutation {
     Insert(RowPayload),
     InsertMany(BatchPayload),
+    InsertColumns(ColumnsMutation),
     Update(UpdatePayload),
     Upsert(RowPayload),
     Delete(KeyPayload),
 }
+/// Some of the rows of `table.insert_many` by column, with what the coordinator counted, so nobody has
+/// to read them only to know how much memory they need.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnsMutation {
+    pub rows: u64,
+    pub payload_bytes: u64,
+    pub insert: ColumnsPayload,
+}
 impl RowMutation {
-    pub(crate) fn operation(&self) -> Operation {
-        match self {
+    fn validate(&self, table: &TableDescriptor) -> Result<Operation, ProtocolError> {
+        let operation = match self {
             Self::Insert(p) => Operation::Insert(p.clone()),
             Self::InsertMany(p) => Operation::InsertMany(p.clone()),
+            Self::InsertColumns(p) => Operation::InsertColumns(p.insert.clone()),
             Self::Update(p) => Operation::Update(p.clone()),
             Self::Upsert(p) => Operation::Upsert(p.clone()),
             Self::Delete(p) => Operation::Delete(p.clone()),
+        };
+        operation.validate_for_table(table)?;
+        Ok(operation)
+    }
+
+    pub(crate) fn change(&self, table: &TableDescriptor) -> Result<Change, ProtocolError> {
+        Ok(match self.validate(table)? {
+            Operation::InsertColumns(p) => {
+                Change::Columns(crate::columns::read_rows_by_column(table, &p)?.batch)
+            }
+            operation => Change::Rows(operation),
+        })
+    }
+
+    pub(crate) fn size(&self, table: &TableDescriptor) -> ChangeSize {
+        match self {
+            Self::Insert(p) | Self::Upsert(p) => {
+                ChangeSize::of_rows(std::slice::from_ref(&p.row), None)
+            }
+            Self::InsertMany(p) => ChangeSize::of_rows(&p.rows, None),
+            Self::InsertColumns(p) => {
+                ChangeSize::of_columns(table, p.rows as usize, p.payload_bytes as usize)
+            }
+            Self::Update(p) => ChangeSize::of_rows(std::slice::from_ref(&p.values), Some(&p.key)),
+            Self::Delete(p) => ChangeSize::of_rows(&[], Some(&p.key)),
         }
     }
 }
@@ -241,6 +280,7 @@ impl<'de> Deserialize<'de> for RowMutation {
         match t.kind.as_str() {
             "insert" => decode!(Insert),
             "insert_many" => decode!(InsertMany),
+            "insert_columns" => decode!(InsertColumns),
             "update" => decode!(Update),
             "upsert" => decode!(Upsert),
             "delete" => decode!(Delete),
@@ -345,9 +385,7 @@ impl FileInput {
                 payload_bytes,
             } => {
                 ObjectKey::parse_partition(object, table.id).map_err(|_| invalid())?;
-                range
-                    .validate(table.schema[&table.key])
-                    .map_err(|_| invalid())?;
+                range.validate(table.key_type()).map_err(|_| invalid())?;
                 check(
                     *row_count > 0
                         && *row_count <= MAX_PARTITION_ROWS as u64
@@ -571,7 +609,7 @@ impl JobEnvelope {
                         ),
             )?;
         }
-        let ty = self.table.schema[&self.table.key];
+        let ty = self.table.key_type();
         match &self.task {
             Task::Get { file, key } => {
                 file.validate(&self.table)?;
@@ -615,8 +653,14 @@ impl JobEnvelope {
                         }
                     }
                 }
-                let op = mutation.operation();
-                op.validate_for_table(&self.table).map_err(|_| invalid())?;
+                let op = mutation.validate(&self.table).map_err(|_| invalid())?;
+                if let RowMutation::InsertColumns(columns) = mutation {
+                    check(
+                        columns.rows > 0
+                            && columns.rows <= protocol::MAX_BATCH_ROWS as u64
+                            && columns.payload_bytes <= MAX_COLUMNS_PAYLOAD_BYTES,
+                    )?;
+                }
                 // Preserve the public mutation body limit, independently of the
                 // larger control envelope and the descriptor carried alongside it.
                 validate_body(op, self.operation_id)?;
@@ -781,6 +825,9 @@ impl ResultEnvelope {
                     (RowMutation::InsertMany(p), Effect::Count { value }) => {
                         check(*value == p.rows.len() as u64)?
                     }
+                    (RowMutation::InsertColumns(p), Effect::Count { value }) => {
+                        check(*value == p.rows)?
+                    }
                     (RowMutation::Update(_) | RowMutation::Delete(_), Effect::Found { .. }) => {}
                     (RowMutation::Insert(_) | RowMutation::Upsert(_), Effect::Null {}) => {}
                     _ => return Err(invalid()),
@@ -876,7 +923,7 @@ impl PartMeta {
     pub fn validate(&self, table: &TableDescriptor) -> Result<(), JobError> {
         table.validate().map_err(|_| invalid())?;
         self.range
-            .validate(table.schema[&table.key])
+            .validate(table.key_type())
             .map_err(|_| invalid())?;
         check(
             self.row_count > 0
@@ -961,7 +1008,7 @@ impl PreparationValidator {
             };
             if seen < self.declared {
                 remaining
-                    .validate(self.table.schema[&self.table.key])
+                    .validate(self.table.key_type())
                     .map_err(|_| invalid())?;
             }
         }

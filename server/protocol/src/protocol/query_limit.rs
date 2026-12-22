@@ -145,5 +145,4 @@ mod tests {
             assert!(serde_json::from_str::<QueryLimit>(bad).is_err(), "{bad}");
         }
     }
-
 }

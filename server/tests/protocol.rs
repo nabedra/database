@@ -140,7 +140,7 @@ fn strict_shapes_and_operation_classification() {
             "query.collect",
             json!({"table_id":ID,"query":query(json!({"op":"eq","column":"id","value":"a","extra":true}),Value::Null)}),
         ),
-        ("table.insert", json!({"table_id":ID,"row":{"id":[]}})),
+        ("table.insert", json!({"table_id":ID,"row":[{"id":"a"}]})),
         ("table.get", json!({"table_id":ID,"key":true})),
     ] {
         assert_eq!(
@@ -220,13 +220,7 @@ fn schema_rows_and_exact_scalars() {
             .validate_for_table(&t)
             .is_ok()
     );
-    for raw in [
-        "9223372036854775808",
-        "-9223372036854775809",
-        "1e400",
-        "{}",
-        "[]",
-    ] {
+    for raw in ["9223372036854775808", "-9223372036854775809", "1e400"] {
         assert!(serde_json::from_str::<Scalar>(raw).is_err(), "{raw}");
     }
     for raw in [
@@ -239,8 +233,11 @@ fn schema_rows_and_exact_scalars() {
     ] {
         assert!(serde_json::from_str::<Scalar>(raw).is_ok(), "{raw}");
     }
-    assert!(serde_json::to_string(&Scalar::Float64(f64::INFINITY)).is_err());
-    assert!(validate_scalar(&Scalar::Float64(f64::NAN), ColumnType::Float64).is_err());
+    assert_eq!(
+        serde_json::to_string(&Scalar::Float64(f64::INFINITY)).unwrap(),
+        "\"Infinity\""
+    );
+    assert!(validate_scalar(&Scalar::Float64(f64::NAN), &ColumnType::Float64).is_err());
 }
 #[test]
 fn query_depth_and_limits_are_enforced() {
@@ -381,6 +378,8 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
 
 #[test]
 fn scalar_syntax_survives_rows_and_nested_predicates() {
+    // Lists and records are read by the type of their column, and nothing compares with them.
+    let nested = |raw: &'static str| (raw, Some(Scalar::Nested(raw.into())));
     let cases = [
         ("-9223372036854775808", Some(Scalar::Int64(i64::MIN))),
         ("9223372036854775807", Some(Scalar::Int64(i64::MAX))),
@@ -393,10 +392,10 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
         ("9223372036854775808", None),
         ("-9223372036854775809", None),
         ("1e400", None),
-        (r#"{"$serde_json::private::Number":"1"}"#, None),
-        (r#"{"$serde_json::private::RawValue":"1"}"#, None),
-        ("{}", None),
-        ("[]", None),
+        nested(r#"{"$serde_json::private::Number":"1"}"#),
+        nested(r#"{"$serde_json::private::RawValue":"1"}"#),
+        nested("{}"),
+        nested("[]"),
         ("null", Some(Scalar::Null)),
     ];
     for (literal, expected) in cases {
@@ -410,6 +409,9 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
             r#"{{"table_id":"{ID}","query":{{"select":null,"filter":{filter},"group_by":null,"aggregates":null,"order_by":null,"limit":null}}}}"#
         );
         for (op, payload) in [("table.insert", row), ("query.collect", q)] {
+            let expected = expected
+                .clone()
+                .filter(|value| op == "table.insert" || !matches!(value, Scalar::Nested(_)));
             let raw = format!(r#"{{"request_id":"{ID}","operation":"{op}","payload":{payload}}}"#);
             let parsed = parse_request(raw.as_bytes());
             // Adjacent enum tags may appear after their payload on the wire.
@@ -434,6 +436,8 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
                         Scalar::Float64(_) => ColumnType::Float64,
                         Scalar::Utf8(_) => ColumnType::Utf8,
                         Scalar::Bool(_) => ColumnType::Bool,
+                        // Only a row has one, and rows aren't checked against the table here.
+                        Scalar::Nested(_) => ColumnType::Utf8,
                     },
                 )]
                 .into();
@@ -475,7 +479,9 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
         "$serde_json::private::Number",
         "$serde_json::private::RawValue",
     ] {
-        assert!(serde_json::from_value::<Scalar>(json!({marker:"1"})).is_err());
+        // It stays the object that it is. No name in it makes a number of it.
+        let read = serde_json::from_value::<Scalar>(json!({marker:"1"}));
+        assert!(!matches!(read, Ok(Scalar::Int64(_))), "{read:?}");
     }
 }
 

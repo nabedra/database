@@ -365,10 +365,11 @@ impl RestoreGraph {
             let mut page_id = root.value.first_page;
             let mut previous_end = None;
             let mut seen_span = false;
-            let key_type = *table
+            let key_type = table
                 .descriptor
                 .schema
                 .get(&table.descriptor.key)
+                .and_then(|ty| ty.key_type())
                 .ok_or_else(unknown)?;
             while let Some(current) = page_id {
                 if current.is_nil() {

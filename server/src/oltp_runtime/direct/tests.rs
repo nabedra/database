@@ -43,7 +43,7 @@ use crate::{
             WorkerEnrollment, WorkerIdentity,
         },
     },
-    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError, TableDescriptor, TableFormat},
+    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError, Schema, TableDescriptor, TableFormat},
 };
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use sha2::{Digest as _, Sha256};
@@ -213,7 +213,7 @@ fn descriptor(table: Uuid) -> TableDescriptor {
     TableDescriptor {
         id: table,
         name: "items".into(),
-        schema: BTreeMap::from([
+        schema: Schema::from([
             ("id".to_string(), ColumnType::Int64),
             ("value".to_string(), ColumnType::Int64),
             ("tag".to_string(), ColumnType::Utf8),

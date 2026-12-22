@@ -72,6 +72,7 @@ enum WireScalar {
     Float64(#[serde(with = "float_bits")] f64),
     Bool(bool),
     Null,
+    Nested(String),
 }
 
 mod float_bits {
@@ -253,6 +254,8 @@ enum ScalarRef<'a> {
     Float64(f64),
     Bool(bool),
     Null,
+    /// A column of a newer type, which this form of a query can count and nothing else.
+    Other,
 }
 
 impl<'a> ScalarRef<'a> {
@@ -263,6 +266,7 @@ impl<'a> ScalarRef<'a> {
             Scalar::Float64(value) => Self::Float64(*value),
             Scalar::Bool(value) => Self::Bool(*value),
             Scalar::Null => Self::Null,
+            Scalar::Nested(_) => Self::Other,
         }
     }
 
@@ -280,13 +284,10 @@ impl<'a> ScalarRef<'a> {
             Self::Int64(array.value(row))
         } else if let Some(array) = array.downcast_ref::<Float64Array>() {
             Self::Float64(array.value(row))
+        } else if let Some(array) = array.downcast_ref::<BooleanArray>() {
+            Self::Bool(array.value(row))
         } else {
-            Self::Bool(
-                array
-                    .downcast_ref::<BooleanArray>()
-                    .expect("validated Arrow type")
-                    .value(row),
-            )
+            Self::Other
         }
     }
 
@@ -297,6 +298,7 @@ impl<'a> ScalarRef<'a> {
             Self::Float64(value) => Scalar::Float64(value),
             Self::Bool(value) => Scalar::Bool(value),
             Self::Null => Scalar::Null,
+            Self::Other => unreachable!("a checked query only counts such a column"),
         }
     }
 
@@ -491,13 +493,13 @@ impl Groups {
             rows += group.rows;
             for (value, column) in key.0.iter_mut().zip(columns) {
                 if !(matches!(value.0, Scalar::Null) && table.nullable_columns.contains(column)) {
-                    crate::protocol::validate_scalar(&value.0, table.schema[column])
+                    crate::protocol::validate_scalar(&value.0, &table.schema[column])
                         .map_err(|_| invalid_partial())?;
                 }
                 normalize_key(&mut value.0);
             }
             for (partial, spec) in group.partials.iter().zip(specs) {
-                let ty = spec.column.as_ref().map(|column| table.schema[column]);
+                let ty = spec.column.as_ref().map(|column| &table.schema[column]);
                 let nullable = spec
                     .column
                     .as_ref()
@@ -520,14 +522,7 @@ impl Groups {
                         Partial::Float { bits, valid },
                         AggregateFn::Sum | AggregateFn::Avg,
                         Some(ColumnType::Float64),
-                    ) => {
-                        valid_count(*valid)
-                            && if *valid == 0 {
-                                *bits == 0
-                            } else {
-                                !f64::from_bits(*bits).is_nan()
-                            }
-                    }
+                    ) => valid_count(*valid) && (*valid != 0 || *bits == 0),
                     (Partial::Min(Some(value)), AggregateFn::Min, Some(ty))
                     | (Partial::Max(Some(value)), AggregateFn::Max, Some(ty)) => {
                         crate::protocol::validate_scalar(&value.0, ty).is_ok()

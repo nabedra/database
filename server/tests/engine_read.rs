@@ -149,7 +149,7 @@ fn table_head_key(table: &TableDescriptor) -> String {
 async fn install_index(engine: &Engine<Backend>, table: &TableDescriptor, shards: &[IndexedShard]) {
     let store = engine.storage();
     let index = store
-        .build_range_index(table.id, table.schema[&table.key], shards)
+        .build_range_index(table.id, table.key_type(), shards)
         .await
         .unwrap();
     let mut state = store.backend().fake.state.lock().unwrap();

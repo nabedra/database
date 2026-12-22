@@ -30,6 +30,7 @@ impl IndexValue {
             }
             Scalar::Float64(_) => return Err(invalid("nonfinite index scalar")),
             Scalar::Null => return Err(invalid("null index scalar")),
+            Scalar::Nested(_) => return Err(invalid("nested index scalar")),
         })
     }
     pub fn valid(&self) -> bool {

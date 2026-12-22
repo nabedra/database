@@ -650,7 +650,7 @@ pub(crate) fn validate_partition_rows(
         for row in rows {
             let key = row_key(table, row);
             if !range
-                .contains(&key, table.schema[&table.key])
+                .contains(&key, table.key_type())
                 .map_err(storage_failure)?
             {
                 return Err(corrupt());

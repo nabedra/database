@@ -1,6 +1,7 @@
 //! Execute exactly one coordinator-captured input on an admitted partition worker.
 use super::{
-    aggregate, mutation,
+    aggregate,
+    mutation::{self, Change, Merge},
     partition::{self, ReadFile, ReadInput},
 };
 use crate::worker_pool::WorkerRuntime;
@@ -14,7 +15,7 @@ use crate::{
         payload::aggregate::IO_BUFFER_BYTES,
     },
     partition_size::PartitionSize,
-    protocol::{ErrorCode, Key, Outcome, ProtocolError},
+    protocol::{ErrorCode, Key, KeyPayload, Outcome, ProtocolError, UpdatePayload},
     snapshot,
     storage::{ObjectStore, PartitionFile, Storage},
 };
@@ -40,7 +41,7 @@ pub(crate) fn run_captured<B: ObjectStore>(
         } => {
             let contains = |key: &Key| {
                 range
-                    .contains(key, job.table.schema[&job.table.key])
+                    .contains(key, job.table.key_type())
                     .map_err(|_| failure(ErrorCode::ValidationError))
                     .and_then(|yes| {
                         if yes {
@@ -59,6 +60,8 @@ pub(crate) fn run_captured<B: ObjectStore>(
                         contains(&partition::row_key(&job.table, row))?;
                     }
                 }
+                // Read once, into arrays, and checked against the range when they are written.
+                RowMutation::InsertColumns(_) => {}
                 RowMutation::Update(p) => contains(&p.key)?,
                 RowMutation::Delete(p) => contains(&p.key)?,
             }
@@ -109,15 +112,6 @@ fn read_file(file: &FileInput) -> ReadFile {
         }),
     }
 }
-fn mutation_inputs(mutation: &RowMutation) -> (&[crate::protocol::Row], Option<&Key>) {
-    match mutation {
-        RowMutation::Insert(p) | RowMutation::Upsert(p) => (std::slice::from_ref(&p.row), None),
-        RowMutation::InsertMany(p) => (&p.rows, None),
-        RowMutation::Update(p) => (std::slice::from_ref(&p.values), Some(&p.key)),
-        RowMutation::Delete(p) => (&[], Some(&p.key)),
-    }
-}
-
 /// Scratch for validating and framing a closed preparation. Its Parquet
 /// objects stay in the spool while the control record is sent.
 pub(crate) fn prepared_control_memory(job: &JobEnvelope) -> Result<u64, ProtocolError> {
@@ -127,16 +121,18 @@ pub(crate) fn prepared_control_memory(job: &JobEnvelope) -> Result<u64, Protocol
     else {
         unreachable!("prepared control");
     };
-    let (rows, key) = mutation_inputs(mutation);
-    let shape = snapshot::memory_shape(
-        &job.table,
-        rows.len(),
-        rows.iter().map(snapshot::row_payload).sum(),
-        0,
-    )?;
+    let size = mutation.size(&job.table);
+    let shape = snapshot::memory_shape(&job.table, size.rows as usize, size.payload as usize, 0)?;
     let range = mutation::staged_part_memory(range);
-    let key_bytes = match key {
-        Some(Key::Utf8(key)) => 8 * key.len() as u64,
+    let key_bytes = match mutation {
+        RowMutation::Update(UpdatePayload {
+            key: Key::Utf8(key),
+            ..
+        })
+        | RowMutation::Delete(KeyPayload {
+            key: Key::Utf8(key),
+            ..
+        }) => 8 * key.len() as u64,
         _ => 0,
     };
     Ok(IO_BUFFER_BYTES + 2 * shape + range + key_bytes)
@@ -163,7 +159,7 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
             } => mutation::rewrite_memory(
                 &job.table,
                 file,
-                mutation_inputs(mutation),
+                mutation.size(&job.table),
                 partition_size(*target_bytes)?,
             ),
             _ if job.task.aggregate_query().is_some() => aggregate::fold_memory(
@@ -188,13 +184,9 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
     };
     let mut payload = 0u64;
     if let Task::Prepare { mutation, .. } = &job.task {
-        let (rows, _) = mutation_inputs(mutation);
-        count = count.checked_add(rows.len() as u64).ok_or_else(limit)?;
-        for row in rows {
-            payload = payload
-                .checked_add(snapshot::row_payload(row) as u64)
-                .ok_or_else(limit)?;
-        }
+        let size = mutation.size(&job.table);
+        count = count.checked_add(size.rows).ok_or_else(limit)?;
+        payload = size.payload;
     }
     let input = snapshot::memory_shape(
         &job.table,
@@ -277,8 +269,7 @@ pub(crate) fn run_prepared(
         range, mutation, ..
     } = &job.task
     {
-        let contains =
-            |key: &Key| range.contains(key, job.table.schema[&job.table.key]).ok() == Some(true);
+        let contains = |key: &Key| range.contains(key, job.table.key_type()).ok() == Some(true);
         let valid = match mutation {
             RowMutation::Insert(p) | RowMutation::Upsert(p) => {
                 contains(&partition::row_key(&job.table, &p.row))
@@ -287,6 +278,7 @@ pub(crate) fn run_prepared(
                 .rows
                 .iter()
                 .all(|r| contains(&partition::row_key(&job.table, r))),
+            RowMutation::InsertColumns(_) => true,
             RowMutation::Update(p) => contains(&p.key),
             RowMutation::Delete(p) => contains(&p.key),
         };
@@ -334,7 +326,7 @@ fn run_file(
             &job.table,
             file,
             Bytes::from(bytes),
-            &mutation.operation(),
+            &mutation.change(&job.table)?,
             partition_size(*target_bytes)?,
             |result, changed| {
                 output
@@ -420,8 +412,33 @@ fn run_loaded(
     else {
         unreachable!("captured row reads always have an input file");
     };
-    let changed =
-        mutation::apply(&job.table, &mutation.operation(), rows).map_err(JobError::from)?;
+    let operation = match mutation.change(&job.table)? {
+        Change::Rows(operation) => operation,
+        Change::Columns(new) => {
+            let count = new.num_rows() as u64;
+            let mut producer = output.prepared(job, Effect::Count { value: count }, count != 0)?;
+            let old = mutation::old_rows(&job.table, rows)?;
+            let budget = crate::scheduling::task_memory_limit().unwrap_or(u64::MAX);
+            let mut merge = Merge::new(
+                &job.table,
+                range.clone(),
+                new,
+                partition_size(*target_bytes)?,
+                u64::MAX,
+                budget,
+                |part| {
+                    output
+                        .check(job)
+                        .and_then(|()| producer.push(part))
+                        .map_err(output_error)
+                },
+            );
+            merge.old(&old)?;
+            merge.finish()?;
+            return output.accept_prepared(job, producer.finish()?);
+        }
+    };
+    let changed = mutation::apply(&job.table, &operation, rows).map_err(JobError::from)?;
     let mut producer = output.prepared(job, effect(&changed.result), changed.changed)?;
     if changed.changed {
         let target = partition_size(*target_bytes)?;

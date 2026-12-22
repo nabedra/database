@@ -977,7 +977,7 @@ mod tests {
     use super::*;
     use crate::{
         config::WorkerResources,
-        protocol::{ColumnType, Query, TableFormat},
+        protocol::{ColumnType, Query, Schema, TableFormat},
         storage::{Catalog, CatalogEntry, TableData},
     };
 
@@ -1119,7 +1119,7 @@ mod tests {
             "examples".into(),
             CatalogEntry {
                 id: table,
-                schema: BTreeMap::from([("id".into(), ColumnType::Int64)]),
+                schema: Schema::from([("id".into(), ColumnType::Int64)]),
                 key: "id".into(),
                 format: TableFormat::Parquet,
                 data: TableData::Legacy {

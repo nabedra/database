@@ -303,7 +303,7 @@ async fn create_candidate(
     };
     let snapshot = TableSnapshot {
         index: store
-            .build_range_index(table, ColumnType::Int64, &[])
+            .build_range_index(table, crate::protocol::KeyType::Int64, &[])
             .await
             .unwrap(),
         descriptor,

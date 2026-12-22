@@ -81,11 +81,13 @@ pub fn compare(a: &Scalar, b: &Scalar) -> Ordering {
         (Scalar::Utf8(a), Scalar::Utf8(b)) => a.cmp(b),
         (Scalar::Int64(a), Scalar::Int64(b)) => a.cmp(b),
         (Scalar::Bool(a), Scalar::Bool(b)) => a.cmp(b),
-        // Numeric comparison makes both zero signs equal. Snapshot validation
-        // guarantees finite floats, so unordered comparison is impossible.
-        (Scalar::Float64(a), Scalar::Float64(b)) => {
-            a.partial_cmp(b).expect("schema-valid finite floats")
-        }
+        (Scalar::Float64(a), Scalar::Float64(b)) => compare_floats(*a, *b),
         _ => unreachable!("validated query and schema-valid rows have matching types"),
     }
+}
+
+/// Both zeros are equal, and NaN equals itself and comes after every number, as in PySpark.
+pub fn compare_floats(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b)
+        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }

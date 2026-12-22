@@ -61,7 +61,7 @@ impl TableSnapshot {
         {
             return Err(StorageError::InvalidCatalog);
         }
-        self.index.validate(table.schema[&table.key])
+        self.index.validate(table.key_type())
     }
 
     fn validate_change(&self, next: &Self, operation: &Operation) -> Result<(), StorageError> {
@@ -75,7 +75,7 @@ impl TableSnapshot {
                     .ok_or(StorageError::LimitExceeded)?;
                 if descriptor
                     .schema
-                    .insert(payload.column.clone(), payload.column_type)
+                    .insert(payload.column.clone(), payload.column_type.clone())
                     .is_some()
                 {
                     return Err(StorageError::InvalidCatalog);
@@ -287,6 +287,9 @@ impl TableRequestBinding {
                             .flat_map(|row| row.keys())
                             .all(|name| same(name))
                 }
+                Operation::InsertColumns(p) => {
+                    complete() && p.columns.iter().all(|name| same(name))
+                }
                 _ => true,
             };
         if stable { Ok(()) } else { Err(conflict) }
@@ -331,6 +334,7 @@ fn table_target(operation: &Operation) -> Result<Option<Uuid>, StorageError> {
         Operation::DropColumn(p) => p.table_id,
         Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
         Operation::InsertMany(p) => p.table_id,
+        Operation::InsertColumns(p) => p.table_id,
         Operation::Update(p) => p.table_id,
         Operation::Delete(p) => p.table_id,
         _ => return Err(StorageError::InvalidCatalog),

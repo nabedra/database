@@ -774,7 +774,7 @@ mod tests {
         let fill = PointFill {
             table_id: table,
             key_column: "id".into(),
-            key_type: crate::protocol::ColumnType::Int64,
+            key_type: crate::protocol::KeyType::Int64,
             schema_epoch: 1,
             shard: crate::oltp::mvcc::catalog::ShardRoute {
                 group: GroupIdentity {

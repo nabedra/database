@@ -51,7 +51,7 @@ pub(crate) fn retained_collect_table<'a>(
         .iter()
         .chain(std::iter::once(&table.key))
         .chain(query.order_by.iter().map(|order| &order.column))
-        .map(|column| (column.clone(), table.schema[column]))
+        .map(|column| (column.clone(), table.schema[column].clone()))
         .collect();
     Cow::Owned(TableDescriptor {
         id: table.id,

@@ -595,7 +595,7 @@ impl NativePlanner {
                             .schema
                             .get(column)
                             .ok_or_else(not_found)?;
-                        protocol::validate_scalar(value, *ty)?;
+                        protocol::validate_scalar(value, ty)?;
                     }
                 } else {
                     protocol::validate_row(

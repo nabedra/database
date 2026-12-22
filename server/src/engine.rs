@@ -33,7 +33,8 @@ pub use aggregate::AggregateRow;
 pub(crate) use identified::operation_table_id;
 pub use mutation::MutationResult;
 pub(crate) use mutation::{
-    create_descriptor, evolve_snapshot, staged_part_memory, validate_row_mutation,
+    Change, ChangeSize, create_descriptor, evolve_snapshot, staged_part_memory,
+    validate_row_mutation,
 };
 use nabedra_protocol::ExactCount;
 pub(crate) use partition::row_key;
@@ -81,6 +82,20 @@ impl Engine<crate::storage::S3Store> {
     }
 }
 
+fn public_descriptor<S: serde::Serializer>(
+    table: &TableDescriptor,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    table.clone().public().serialize(serializer)
+}
+
+fn public_descriptors<S: serde::Serializer>(
+    tables: &[TableDescriptor],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(tables.iter().map(|table| table.clone().public()))
+}
+
 /// Owned success data without an operation tag or response envelope.
 /// Descriptors serve create/describe, descriptors arrays serve list, and Null
 /// serves drop. Mutation preserves insert/upsert null, batch count and found bool.
@@ -88,7 +103,9 @@ impl Engine<crate::storage::S3Store> {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ExecuteResult {
+    #[serde(serialize_with = "public_descriptor")]
     Descriptor(TableDescriptor),
+    #[serde(serialize_with = "public_descriptors")]
     Descriptors(Vec<TableDescriptor>),
     TableListPage(TableListPage),
     Null,

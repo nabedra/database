@@ -1,0 +1,1 @@
+{"columns": [["at", "timestamp?"], ["n", "float?"], ["s", "text?"]], "values": [["2026-01-01T10:00:00.000000Z", null, "1969-12-31T23:59:59.999999Z"], [1.5, null, -0.0], ["a", null, "\u00e9"]], "next": null}

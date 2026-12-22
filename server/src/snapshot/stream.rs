@@ -124,7 +124,7 @@ fn materialize_row(
         .iter()
         .zip(batch.columns())
         .map(|(field, array)| {
-            let ty = *table.schema.get(field.name()).ok_or_else(stored)?;
+            let ty = table.schema.get(field.name()).ok_or_else(stored)?;
             Ok((field.name().clone(), scalar(array, ty, offset)?))
         })
         .collect()
@@ -143,7 +143,8 @@ fn validate_keys(
         .keys()
         .position(|name| name == &table.key)
         .ok_or_else(stored)?;
-    let key_type = table.schema[&table.key];
+    let key_type = table.key_type();
+    let key_column = &table.schema[&table.key];
     partition.range.validate(key_type).map_err(|_| stored())?;
     if let Some(key) = sought {
         key.validate(key_type)?;
@@ -159,7 +160,7 @@ fn validate_keys(
         }
         let array = batch.column(0);
         for index in 0..batch.num_rows() {
-            let key = match scalar(array, key_type, index)? {
+            let key = match scalar(array, key_column, index)? {
                 Scalar::Int64(value) => Key::Int64(value),
                 Scalar::Utf8(value) => Key::Utf8(value),
                 _ => return Err(stored()),

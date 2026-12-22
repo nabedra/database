@@ -5,9 +5,10 @@ use crate::{
         partition_cache::{PartitionBorrow, PartitionBuilder},
     },
     protocol::{
-        ColumnType, ComparisonOp, Key, LogicalPredicate, NullPredicate, Predicate, ProtocolError,
-        Query, Row, Scalar, TableDescriptor,
+        ColumnType, ComparisonOp, Key, KeyType, LogicalPredicate, NullPredicate, Predicate,
+        ProtocolError, Query, Row, Scalar, TableDescriptor,
     },
+    query_semantics::compare_floats,
     snapshot,
     storage::{KeyRange, PartitionFile},
 };
@@ -39,7 +40,7 @@ fn scan(
     }
     let key = Column::new(table, &table.key);
     if expected_rows != 0 {
-        file.range.validate(key.ty).ok()?;
+        file.range.validate(table.key_type()).ok()?;
     }
     let mut previous = None;
     let mut source_rows = 0;
@@ -55,7 +56,7 @@ fn scan(
             return None;
         }
         let keys = batch.column(key.index);
-        if !ordered_keys(keys, previous.as_ref(), key.ty, &file.range) {
+        if !ordered_keys(keys, previous.as_ref(), table.key_type(), &file.range) {
             return None;
         }
         previous = Some(keys.clone());
@@ -486,6 +487,7 @@ impl<B: Borrow<RecordBatch>> BatchRow<B> {
                         ColumnType::Utf8 => array::<StringArray>(column).value(self.index).len(),
                         ColumnType::Bool => 1,
                         ColumnType::Int64 | ColumnType::Float64 => 8,
+                        _ => crate::columns::value_bytes(column, self.index, self.index + 1),
                     }
                 };
                 8 + name.len() + value
@@ -499,7 +501,7 @@ impl<B: Borrow<RecordBatch>> BatchRow<B> {
     ) -> Result<Row, ProtocolError> {
         columns
             .map(|(i, (name, ty))| {
-                let value = snapshot::scalar(self.batch.borrow().column(i), *ty, self.index)?;
+                let value = snapshot::scalar(self.batch.borrow().column(i), ty, self.index)?;
                 Ok((name.clone(), value))
             })
             .collect()
@@ -509,7 +511,16 @@ impl<B: Borrow<RecordBatch>> BatchRow<B> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Column {
     index: usize,
-    ty: ColumnType,
+    order: Order,
+}
+
+/// How to compare a column. A query has been checked to sort only by one of these.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Text,
+    Integer,
+    Float,
+    Boolean,
 }
 
 impl Column {
@@ -520,7 +531,14 @@ impl Column {
             .enumerate()
             .find(|(_, (column, _))| column.as_str() == name)
             .expect("validated query and schema");
-        Self { index, ty: *ty }
+        let order = match ty {
+            ColumnType::Utf8 => Order::Text,
+            ColumnType::Int64 => Order::Integer,
+            ColumnType::Float64 => Order::Float,
+            ColumnType::Bool => Order::Boolean,
+            _ => unreachable!("validated query and schema"),
+        };
+        Self { index, order }
     }
 
     fn compare<B: Borrow<RecordBatch>>(self, a: &BatchRow<B>, b: &BatchRow<B>) -> Ordering {
@@ -532,18 +550,18 @@ impl Column {
             (false, true) => return Ordering::Less,
             (false, false) => {}
         }
-        match self.ty {
-            ColumnType::Utf8 => array::<StringArray>(lhs)
+        match self.order {
+            Order::Text => array::<StringArray>(lhs)
                 .value(a.index)
                 .cmp(array::<StringArray>(rhs).value(b.index)),
-            ColumnType::Int64 => array::<Int64Array>(lhs)
+            Order::Integer => array::<Int64Array>(lhs)
                 .value(a.index)
                 .cmp(&array::<Int64Array>(rhs).value(b.index)),
-            ColumnType::Float64 => array::<Float64Array>(lhs)
-                .value(a.index)
-                .partial_cmp(&array::<Float64Array>(rhs).value(b.index))
-                .expect("finite floats"),
-            ColumnType::Bool => array::<BooleanArray>(lhs)
+            Order::Float => compare_floats(
+                array::<Float64Array>(lhs).value(a.index),
+                array::<Float64Array>(rhs).value(b.index),
+            ),
+            Order::Boolean => array::<BooleanArray>(lhs)
                 .value(a.index)
                 .cmp(&array::<BooleanArray>(rhs).value(b.index)),
         }
@@ -560,11 +578,11 @@ fn array<T: 'static>(array: &ArrayRef) -> &T {
 fn ordered_keys(
     keys: &ArrayRef,
     previous: Option<&ArrayRef>,
-    ty: ColumnType,
+    ty: KeyType,
     range: &KeyRange,
 ) -> bool {
     match ty {
-        ColumnType::Int64 => {
+        KeyType::Int64 => {
             let bound = |key: &Key| match key {
                 Key::Int64(value) => *value,
                 _ => unreachable!("validated range"),
@@ -576,7 +594,7 @@ fn ordered_keys(
                 range.upper.as_ref().map(bound),
             )
         }
-        ColumnType::Utf8 => {
+        KeyType::Utf8 => {
             fn bound(key: &Key) -> &str {
                 match key {
                     Key::Utf8(value) => value,
@@ -591,7 +609,6 @@ fn ordered_keys(
                 range.upper.as_ref().map(bound),
             )
         }
-        _ => unreachable!("validated key type"),
     }
 }
 
@@ -635,12 +652,12 @@ fn evaluate(predicate: &Predicate, batch: &RecordBatch, i: usize) -> Option<bool
             let order = match &p.value {
                 Scalar::Utf8(value) => array::<StringArray>(column).value(i).cmp(value.as_str()),
                 Scalar::Int64(value) => array::<Int64Array>(column).value(i).cmp(value),
-                Scalar::Float64(value) => array::<Float64Array>(column)
-                    .value(i)
-                    .partial_cmp(value)
-                    .expect("finite floats"),
+                Scalar::Float64(value) => {
+                    compare_floats(array::<Float64Array>(column).value(i), *value)
+                }
                 Scalar::Bool(value) => array::<BooleanArray>(column).value(i).cmp(value),
                 Scalar::Null => return None,
+                Scalar::Nested(_) => unreachable!("validated predicate value"),
             };
             Some(match p.op {
                 ComparisonOp::Eq => order.is_eq(),

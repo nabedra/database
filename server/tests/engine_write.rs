@@ -1236,7 +1236,7 @@ async fn retained_neighbor_metadata_can_exceed_the_old_table_limits() {
         shards.push(shard);
     }
     let index = store
-        .build_range_index(table.id, ColumnType::Int64, &shards)
+        .build_range_index(table.id, protocol::KeyType::Int64, &shards)
         .await
         .unwrap();
     {

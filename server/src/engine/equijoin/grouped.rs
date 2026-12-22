@@ -96,6 +96,7 @@ impl<'a> KeyValue<'a> {
             }
             Some(Scalar::Float64(_)) => Err(stored_error()),
             Some(Scalar::Utf8(value)) => Ok(Self::Text(value)),
+            Some(Scalar::Nested(_)) => Err(stored_error()),
         }
     }
 }

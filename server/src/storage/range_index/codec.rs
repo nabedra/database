@@ -5,7 +5,7 @@ use super::{
     count::PageCount,
     keys::{Endpoint, ExternalKey, INLINE_KEY_BYTES, MAX_KEY_BYTES},
 };
-use crate::{partition_size::MAX_PARTITION_BYTES, protocol::ColumnType};
+use crate::{partition_size::MAX_PARTITION_BYTES, protocol::KeyType};
 use std::cmp::Ordering;
 use uuid::Uuid;
 
@@ -244,7 +244,7 @@ impl Page {
     pub(super) fn decode(
         bytes: &[u8],
         table_id: Uuid,
-        key_type: ColumnType,
+        key_type: KeyType,
     ) -> Result<Self, StorageError> {
         if bytes.len() > MAX_RANGE_INDEX_PAGE_BYTES {
             return Err(INVALID);
@@ -483,19 +483,19 @@ impl<'a> Input<'a> {
         }
     }
 
-    fn bound(&mut self, key_type: ColumnType, unbounded: u8) -> Result<Bound, StorageError> {
+    fn bound(&mut self, key_type: KeyType, unbounded: u8) -> Result<Bound, StorageError> {
         let tag = self.byte()?;
         let key = match (tag, key_type) {
             (tag, _) if tag == unbounded => return Ok(None),
-            (INT64, ColumnType::Int64) => Endpoint::Int(i64::from_be_bytes(self.array()?)),
-            (UTF8, ColumnType::Utf8) => {
+            (INT64, KeyType::Int64) => Endpoint::Int(i64::from_be_bytes(self.array()?)),
+            (UTF8, KeyType::Utf8) => {
                 let len = self.u32()? as usize;
                 if len > INLINE_KEY_BYTES {
                     return Err(INVALID);
                 }
                 Endpoint::Text(self.string(len)?)
             }
-            (EXTERNAL_UTF8, ColumnType::Utf8) => {
+            (EXTERNAL_UTF8, KeyType::Utf8) => {
                 let len = self.u32()?;
                 if !(INLINE_KEY_BYTES + 1..=MAX_KEY_BYTES).contains(&(len as usize)) {
                     return Err(INVALID);

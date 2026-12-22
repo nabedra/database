@@ -107,7 +107,12 @@ fn compact_null_runs_and_row_overhead_are_bounded_on_every_read_path() {
     // Build an over-budget file by calling the raw writer. Each all-null
     // column is a short RLE definition-level run with no data values.
     let mut bytes = Vec::new();
-    encode_into(&table, &rows, &mut bytes).unwrap();
+    encode_into(
+        &table,
+        &columns::rows_batch(&table, Arc::new(columns::table_schema(&table)), &rows).unwrap(),
+        &mut bytes,
+    )
+    .unwrap();
     assert!(bytes.len() < 64 << 10);
     let file = file(&table, &rows, &bytes);
     assert!(file.payload_bytes < 2 << 20);
@@ -401,7 +406,7 @@ fn ordinary_reads_of_a_populated_shard_survive_a_nullable_add() {
                         let keys = batch
                             .column(index)
                             .as_any()
-                            .downcast_ref::<Int64Array>()
+                            .downcast_ref::<arrow_array::Int64Array>()
                             .unwrap();
                         assert!(
                             keys.values()
@@ -425,7 +430,7 @@ fn ordinary_reads_of_a_populated_shard_survive_a_nullable_add() {
 fn bounded_lookup_of_a_near_limit_shard_can_expand_a_wide_row() {
     let mut before = table();
     before.column_ids = [("id".into(), 1), ("text".into(), 2)].into();
-    let metadata = budget::writer_metadata(2, true).unwrap();
+    let metadata = budget::writer_metadata(&before, true).unwrap();
     let text_len = (MAX_DECODED_PARTITION_BYTES - metadata - 2_048) / 8;
     let rows = [row(3, "x".repeat(text_len))];
     let bytes: Bytes = encode(&before, &rows).unwrap().into();

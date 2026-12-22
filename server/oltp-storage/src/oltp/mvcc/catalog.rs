@@ -337,10 +337,11 @@ impl CatalogHandle {
             return Err(invalid());
         }
         key.validate(
-            *table
+            table
                 .descriptor
                 .schema
                 .get(&table.descriptor.key)
+                .and_then(|ty| ty.key_type())
                 .ok_or_else(invalid)?,
         )?;
         let route = self

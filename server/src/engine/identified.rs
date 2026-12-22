@@ -18,6 +18,7 @@ pub(crate) fn operation_table_id(operation: &Operation) -> Option<Uuid> {
         Operation::DropColumn(p) => p.table_id,
         Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
         Operation::InsertMany(p) => p.table_id,
+        Operation::InsertColumns(p) => p.table_id,
         Operation::Get(p) | Operation::Delete(p) => p.table_id,
         Operation::Update(p) => p.table_id,
         Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table_id,
@@ -468,7 +469,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let storage = self.storage();
         let descriptor = create_descriptor(table_id, payload)?;
         let index = storage
-            .build_range_index(table_id, descriptor.schema[&descriptor.key], &[])
+            .build_range_index(table_id, descriptor.key_type(), &[])
             .await
             .map_err(storage_failure)?;
         let snapshot = TableSnapshot {
@@ -476,7 +477,11 @@ impl<B: ObjectStore + 'static> Engine<B> {
             index,
             descriptor,
         };
-        let encoded = response::encode_success(request.request_id, &snapshot.descriptor, false);
+        let encoded = response::encode_success(
+            request.request_id,
+            &ExecuteResult::Descriptor(snapshot.descriptor.clone()),
+            false,
+        );
         if encoded.status != 200 {
             return Err(response_error(&encoded)?);
         }
@@ -523,7 +528,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             Operation::Create(_) | Operation::AddColumn(_) | Operation::DropColumn(_) => {
                 ExecuteResult::Descriptor(data(encoded)?)
             }
-            Operation::InsertMany(_) => {
+            Operation::InsertMany(_) | Operation::InsertColumns(_) => {
                 ExecuteResult::Mutation(MutationResult::Count(data(encoded)?))
             }
             Operation::Update(_) | Operation::Delete(_) => {

@@ -147,7 +147,7 @@ fn stored_fixture(
     bytes.into()
 }
 #[test]
-fn stored_null_nonfinite_duplicates_and_wrong_physical_type() {
+fn stored_null_duplicates_and_wrong_physical_type() {
     use arrow_array::{ArrayRef, Float64Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field};
     use std::sync::Arc;
@@ -178,9 +178,10 @@ fn stored_null_nonfinite_duplicates_and_wrong_physical_type() {
             Arc::new(Int64Array::from(vec![1])),
         ],
     );
+    // Not a number of JSON, but a float that a table can have.
     assert_eq!(
-        decode(&t, bytes, None).unwrap_err().code,
-        ErrorCode::StorageUnavailable
+        decode(&t, bytes, None).unwrap()[0]["f"],
+        Scalar::Float64(f64::INFINITY)
     );
 }
 #[test]
@@ -349,7 +350,7 @@ fn partition_splits_preserve_typed_order_ranges_and_payload() {
                     Scalar::Utf8(s) => Key::Utf8(s.clone()),
                     _ => unreachable!(),
                 };
-                assert!(file.range.contains(&key, t.schema[&t.key]).unwrap());
+                assert!(file.range.contains(&key, t.key_type()).unwrap());
             }
             if i > 0 {
                 let first = match &batch[0][&t.key] {

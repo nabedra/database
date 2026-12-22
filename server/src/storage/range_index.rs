@@ -6,7 +6,7 @@ use super::{
     Storage, StorageError, WriteCondition,
 };
 use crate::{
-    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError},
+    protocol::{ErrorCode, Key, KeyType, Outcome, ProtocolError},
     scheduling::{MemoryCharge, ResourceScheduler},
 };
 use nabedra_protocol::ExactCount;
@@ -199,13 +199,11 @@ impl RangeIndexPosition {
         Self { endpoint: None }
     }
 
-    fn validate(&self, key_type: ColumnType) -> Result<(), StorageError> {
+    fn validate(&self, key_type: KeyType) -> Result<(), StorageError> {
         match (&self.endpoint, key_type) {
-            (None, _) | (Some(Endpoint::Int(_)), ColumnType::Int64) => Ok(()),
-            (Some(Endpoint::Text(key)), ColumnType::Utf8) if key.len() <= INLINE_KEY_BYTES => {
-                Ok(())
-            }
-            (Some(Endpoint::External(reference)), ColumnType::Utf8)
+            (None, _) | (Some(Endpoint::Int(_)), KeyType::Int64) => Ok(()),
+            (Some(Endpoint::Text(key)), KeyType::Utf8) if key.len() <= INLINE_KEY_BYTES => Ok(()),
+            (Some(Endpoint::External(reference)), KeyType::Utf8)
                 if (INLINE_KEY_BYTES + 1..=MAX_KEY_BYTES).contains(&(reference.len as usize)) =>
             {
                 Ok(())
@@ -225,7 +223,7 @@ pub struct RangeIndex<'a, B> {
 struct IndexStore<'a, B> {
     storage: &'a Storage<B>,
     table_id: Uuid,
-    key_type: ColumnType,
+    key_type: KeyType,
 }
 
 impl<B: ObjectStore> Storage<B> {
@@ -234,7 +232,7 @@ impl<B: ObjectStore> Storage<B> {
         &self,
         table_id: Uuid,
         head: &RangeIndexHead,
-        schema_key_type: ColumnType,
+        schema_key_type: KeyType,
     ) -> Result<RangeIndex<'_, B>, StorageError> {
         self.open_index(table_id, head, schema_key_type, None).await
     }
@@ -243,7 +241,7 @@ impl<B: ObjectStore> Storage<B> {
         &self,
         table_id: Uuid,
         head: &RangeIndexHead,
-        schema_key_type: ColumnType,
+        schema_key_type: KeyType,
         scratch: RangeIndexScratch,
     ) -> Result<RangeIndex<'_, B>, StorageError> {
         self.open_index(table_id, head, schema_key_type, Some(scratch))
@@ -254,7 +252,7 @@ impl<B: ObjectStore> Storage<B> {
         &self,
         table_id: Uuid,
         head: &RangeIndexHead,
-        schema_key_type: ColumnType,
+        schema_key_type: KeyType,
         mut scratch: Option<RangeIndexScratch>,
     ) -> Result<RangeIndex<'_, B>, StorageError> {
         head.validate(schema_key_type)?;

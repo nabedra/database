@@ -8,7 +8,7 @@ async fn captured_reads_complete_input_and_validate_before_io() {
             "cluster" => j.cluster_id = nabedra_rt::ids::uuid_v4(),
             "operation" => j.operation_id = nabedra_rt::ids::uuid_v4(),
             "table" => j.table.id = nabedra_rt::ids::uuid_v4(),
-            "schema" => j.table.schema.clear(),
+            "schema" => j.table.schema = Default::default(),
             "range" => {
                 j.task = Task::Get {
                     file: crate::node::job::FileInput::Partition {

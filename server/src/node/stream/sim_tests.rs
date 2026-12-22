@@ -216,11 +216,7 @@ impl World {
         let head = storage.load_table_head(self.table).await.unwrap();
         let snapshot = head.snapshot();
         let index = storage
-            .open_range_index(
-                self.table,
-                &snapshot.index,
-                snapshot.descriptor.schema[&snapshot.descriptor.key],
-            )
+            .open_range_index(self.table, &snapshot.index, snapshot.descriptor.key_type())
             .await
             .unwrap();
         let range = KeyRange {

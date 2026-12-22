@@ -234,7 +234,7 @@ impl<'de> Visitor<'de> for RowSeed<'_> {
                 return Err(de::Error::custom("duplicate field"));
             }
             let value = map.next_value_seed(ScalarSeed {
-                ty: *ty,
+                ty,
                 nullable: self.table.nullable_columns.contains(&key),
             })?;
             row.insert(key, value);
@@ -244,14 +244,14 @@ impl<'de> Visitor<'de> for RowSeed<'_> {
         Ok(row)
     }
 }
-struct ScalarSeed {
-    ty: ColumnType,
+struct ScalarSeed<'a> {
+    ty: &'a ColumnType,
     nullable: bool,
 }
-impl<'de> DeserializeSeed<'de> for ScalarSeed {
+impl<'de> DeserializeSeed<'de> for ScalarSeed<'_> {
     type Value = Scalar;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Scalar, D::Error> {
-        if self.ty == ColumnType::Utf8 {
+        if *self.ty == ColumnType::Utf8 {
             return match Option::<String>::deserialize(d)? {
                 Some(value) => Ok(Scalar::Utf8(value)),
                 None if self.nullable => Ok(Scalar::Null),
@@ -264,6 +264,12 @@ impl<'de> DeserializeSeed<'de> for ScalarSeed {
             return Ok(value);
         }
         protocol::validate_scalar(&value, self.ty).map_err(|_| de::Error::custom("scalar type"))?;
+        // JSON has no number for these, and a row has.
+        if let (ColumnType::Float64 | ColumnType::Float32, Scalar::Utf8(word)) = (self.ty, &value)
+            && let Some(float) = nabedra_protocol::values::parse_float_word(word)
+        {
+            return Ok(Scalar::Float64(float));
+        }
         Ok(value)
     }
 }
@@ -320,6 +326,33 @@ impl<R: BufRead> Guard<R> {
         }
         Ok(n)
     }
+    /// A list or a record, whose syntax and types are checked when its text is read.
+    fn container(&mut self) -> Result<(), JobError> {
+        let mut depth = 0;
+        loop {
+            if self.peek()? == Some(b'"') {
+                let (mut used, budget) = (self.used, self.budget);
+                self.string(|_| {
+                    used += 1;
+                    check(used <= budget)
+                })?;
+                self.used = used;
+                continue;
+            }
+            self.charge(1)?;
+            match self.byte()? {
+                b'[' | b'{' => {
+                    depth += 1;
+                    check(depth <= 2 * nabedra_protocol::types::MAX_TYPE_DEPTH)?;
+                }
+                b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return Ok(());
+            }
+        }
+    }
     // Emits decoded bytes as they arrive. Key matching uses bounded schema
     // candidate flags rather than retaining any spelling of the key token.
     fn string(&mut self, mut emit: impl FnMut(u8) -> Result<(), JobError>) -> Result<(), JobError> {
@@ -368,6 +401,16 @@ fn guard<R: BufRead>(
     count: usize,
     budget: usize,
 ) -> Result<(), JobError> {
+    // The budget counts values as a file keeps them. Most of the newer types are longer as text, and a
+    // record repeats its names.
+    let nested = |ty: &ColumnType| matches!(ty, ColumnType::List(_) | ColumnType::Record(_));
+    let budget = if table.schema.values().any(nested) {
+        MAX_INTERNAL_ROW_BYTES
+    } else if table.schema.values().any(|ty| ty.legacy_name().is_none()) {
+        budget.saturating_mul(16)
+    } else {
+        budget
+    };
     let mut g = Guard {
         reader,
         used: 0,
@@ -411,7 +454,7 @@ fn guard<R: BufRead>(
                     g.ws()?;
                     match g.peek()?.ok_or_else(invalid)? {
                         b'"' => {
-                            check(*ty == ColumnType::Utf8)?;
+                            check(!matches!(ty, ColumnType::Int64 | ColumnType::Bool))?;
                             let mut used = g.used;
                             let cap = g.budget;
                             g.string(|_| {
@@ -448,6 +491,7 @@ fn guard<R: BufRead>(
                                 n += 1;
                             }
                         }
+                        b'[' | b'{' if nested(ty) => g.container()?,
                         _ => return Err(invalid()),
                     }
                     g.ws()?;

@@ -403,7 +403,7 @@ mod tests {
         let table = TableDescriptor {
             id: Uuid::from_u128(1),
             name: "typed".into(),
-            schema: std::collections::BTreeMap::from([
+            schema: crate::protocol::Schema::from([
                 ("id".into(), crate::protocol::ColumnType::Int64),
                 ("text".into(), crate::protocol::ColumnType::Utf8),
             ]),

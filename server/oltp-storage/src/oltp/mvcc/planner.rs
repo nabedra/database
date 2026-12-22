@@ -276,7 +276,7 @@ impl NativePlanner {
         let checked_table = table.clone();
         let operation = self
             .cpu(owner.clone(), move || {
-                operation.validate_for_table(&checked_table.descriptor)?;
+                operation.validate_for_oltp_table(&checked_table.descriptor)?;
                 Ok(operation)
             })
             .await?;
@@ -1147,6 +1147,7 @@ fn table_id(op: &Operation) -> Option<Uuid> {
         Operation::Drop(p) => Some(p.table_id),
         Operation::Insert(p) | Operation::Upsert(p) => Some(p.table_id),
         Operation::InsertMany(p) => Some(p.table_id),
+        Operation::InsertColumns(p) => Some(p.table_id),
         Operation::Get(p) | Operation::Delete(p) => Some(p.table_id),
         Operation::Update(p) => Some(p.table_id),
         Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => Some(p.table_id),

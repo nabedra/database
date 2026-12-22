@@ -11,6 +11,7 @@ use crate::{
     api::response::{self, EncodedResponse},
     engine::{self, ExecuteResult, aggregate},
     protocol::{self, ErrorCode, Operation, Outcome, ProtocolError, Request, TableDescriptor},
+    snapshot,
     storage::{
         Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, LoadedTableNamespace,
         LocatedShard, PreparedTablePublication, PublicationOutcome, RangeIndex, RangeIndexCursor,
@@ -726,7 +727,7 @@ async fn create(
             return Ok(encoded);
         }
         let index = storage
-            .build_range_index(id, descriptor.schema[&descriptor.key], &[])
+            .build_range_index(id, descriptor.key_type(), &[])
             .await
             .map_err(storage_error)?;
         let snapshot = TableSnapshot {
@@ -1660,6 +1661,46 @@ async fn plan_write(
                 tasks.push(task(located, mutation)?);
             }
             Some(n)
+        }
+        Operation::InsertColumns(p) => {
+            let rows = crate::columns::read_rows_by_column(table, &p)?;
+            let count = rows.batch.num_rows();
+            let mut start = 0;
+            let mut located: Option<LocatedShard> = None;
+            let mut tasks_of = Vec::new();
+            for row in 0..count {
+                let key = snapshot::batch_key(table, &rows.batch, row);
+                let routed = located.as_ref().is_some_and(|shard| {
+                    shard.shard.file.range.contains(&key, index.head().key_type) == Ok(true)
+                });
+                if !routed && !index.head().is_empty() {
+                    if row != start {
+                        tasks_of.push((located.take(), start..row));
+                        start = row;
+                    }
+                    located = Some(
+                        index
+                            .route(&key)
+                            .await
+                            .map_err(storage_error)?
+                            .ok_or_else(unavailable)?,
+                    );
+                }
+            }
+            if count != 0 {
+                tasks_of.push((located, start..count));
+            }
+            let pieces = rows.pieces(&p, tasks_of.iter().map(|(_, rows)| rows.clone()))?;
+            for ((located, range), insert) in tasks_of.into_iter().zip(pieces) {
+                let payload = snapshot::batch_payload(table, &rows.batch, range.start, range.end)?;
+                let mutation = RowMutation::InsertColumns(job::ColumnsMutation {
+                    rows: range.len() as u64,
+                    payload_bytes: payload as u64,
+                    insert,
+                });
+                tasks.push(task(located, mutation)?);
+            }
+            Some(count)
         }
         operation => {
             let (key, mutation) = match operation {

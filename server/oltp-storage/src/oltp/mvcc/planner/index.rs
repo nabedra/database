@@ -559,7 +559,7 @@ impl NativePlanner {
                                 p.column == column.as_str()
                                     && p.op == protocol::ComparisonOp::Eq
                                     && exact_index_scalar(
-                                        captured.descriptor.schema[column.as_str()],
+                                        &captured.descriptor.schema[column.as_str()],
                                         &p.value,
                                     )
                             }) {
@@ -571,7 +571,7 @@ impl NativePlanner {
                             for p in comparisons.iter().filter(|p| {
                                 p.column == column.as_str()
                                     && exact_index_scalar(
-                                        captured.descriptor.schema[column.as_str()],
+                                        &captured.descriptor.schema[column.as_str()],
                                         &p.value,
                                     )
                             }) {
@@ -710,7 +710,7 @@ impl NativePlanner {
 /// Mixed integer/float predicates retain the shared exact comparator as a
 /// residual. Seeking a differently tagged or rounded scalar could exclude a
 /// valid boundary, including float(2^63) > int64::MAX.
-fn exact_index_scalar(kind: protocol::ColumnType, scalar: &protocol::Scalar) -> bool {
+fn exact_index_scalar(kind: &protocol::ColumnType, scalar: &protocol::Scalar) -> bool {
     matches!(
         (kind, scalar),
         (protocol::ColumnType::Int64, protocol::Scalar::Int64(_))

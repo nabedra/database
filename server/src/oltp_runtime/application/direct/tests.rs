@@ -44,7 +44,7 @@ use crate::{
         },
     },
     oltp_runtime::direct::{DirectConfig, DirectExecutor, DirectGate, DirectTable, StaticSchema},
-    protocol::{TableDescriptor, TableFormat},
+    protocol::{ColumnType, Schema, TableDescriptor, TableFormat},
 };
 use nabedra_check::{
     checker::direct,
@@ -179,7 +179,7 @@ fn descriptor(table: Uuid) -> TableDescriptor {
     TableDescriptor {
         id: table,
         name: "items".into(),
-        schema: BTreeMap::from([
+        schema: Schema::from([
             ("id".to_string(), ColumnType::Int64),
             ("value".to_string(), ColumnType::Int64),
         ]),
@@ -455,7 +455,7 @@ impl Cluster {
         TableFill {
             table_id: self.table,
             key_column: "id".into(),
-            key_type: ColumnType::Int64,
+            key_type: KeyType::Int64,
             schema_epoch: 1,
             shards: groups.iter().map(|g| self.shard(*g)).collect(),
         }
@@ -2078,7 +2078,7 @@ fn o03_scan_and_route_keys_follow_the_route_key_column() {
     let route = TableRoute {
         table_id: table,
         key_column: "id".into(),
-        key_type: ColumnType::Int64,
+        key_type: KeyType::Int64,
         schema_epoch: 1,
         range: Arc::new(RangeRoute::new(group(None, Some(10)))),
         unavailable: AtomicBool::new(false),
@@ -2169,7 +2169,7 @@ fn o28_topology_cache_is_a_byte_bounded_range_lru() {
         Arc::new(TableRoute {
             table_id,
             key_column: "id".into(),
-            key_type: ColumnType::Int64,
+            key_type: KeyType::Int64,
             schema_epoch: 1,
             range: Arc::new(RangeRoute::new(shard)),
             unavailable: AtomicBool::new(false),

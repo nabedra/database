@@ -80,11 +80,7 @@ pub async fn export_offline<B: ObjectStore + Clone + Send + Sync + 'static>(
                 add_snapshot_digest(&mut digest, &snapshot)?;
                 let table = &snapshot.descriptor;
                 let index = runtime
-                    .block_on(storage.open_range_index(
-                        table.id,
-                        &snapshot.index,
-                        table.schema[&table.key],
-                    ))
+                    .block_on(storage.open_range_index(table.id, &snapshot.index, table.key_type()))
                     .map_err(|_| storage_error())?;
                 let total = runtime
                     .block_on(index.totals())

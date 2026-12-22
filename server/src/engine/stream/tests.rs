@@ -480,10 +480,11 @@ async fn st01_projection_keeps_partition_integrity_checks() {
     let (fixture, workers) = ScanFixture::new();
     let table = table();
     let mut rows: Vec<_> = (0..27).map(|id| row(id, id.to_string())).collect();
-    rows[3].insert("score".into(), Scalar::Float64(f64::NAN));
+    // Keys out of order, in a column that isn't asked for.
+    rows.swap(3, 4);
     let catalog = fixture.partitioned(&table, &rows, 13).await;
     let query = Query {
-        select: Some(vec!["id".into()]),
+        select: Some(vec!["active".into()]),
         ..all()
     };
     let scan = Arc::new(PinnedScan::capture(&catalog, table.id, query).unwrap());

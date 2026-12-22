@@ -246,8 +246,8 @@ fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Bytes {
         .windows(from.len())
         .enumerate()
         .filter(|(_, s)| *s == from);
+    // The value in its page. The footer may have it again, as the minimum or the maximum.
     let (offset, _) = positions.next().unwrap();
-    assert!(positions.next().is_none());
     let mut bytes = bytes.to_vec();
     bytes[offset..offset + to.len()].copy_from_slice(to);
     Bytes::from(bytes)
@@ -331,9 +331,7 @@ fn partition_reads_reject_null_in_unselected_column() {
     use parquet::arrow::ArrowWriter;
 
     let (mut table, mut file, _, _) = fixture("id");
-    table
-        .schema
-        .retain(|name, _| name == "id" || name == "active");
+    table.schema = table.schema.only(|name| name == "id" || name == "active");
     let schema = Arc::new(Schema::new(vec![
         Field::new("active", DataType::Boolean, true),
         Field::new("id", DataType::Int64, false),
@@ -466,11 +464,13 @@ fn old_wide_shard_supports_get_count_collect_and_aggregate() {
     let crate::engine::partition::ReadFile::Partition(file) = file else {
         unreachable!()
     };
-    let operation = crate::protocol::Operation::Update(crate::protocol::UpdatePayload {
-        table_id: table.id,
-        key: key.clone(),
-        values: Row::from([("value".into(), Scalar::Int64(17))]),
-    });
+    let operation = crate::engine::mutation::Change::Rows(crate::protocol::Operation::Update(
+        crate::protocol::UpdatePayload {
+            table_id: table.id,
+            key: key.clone(),
+            values: Row::from([("value".into(), Scalar::Int64(17))]),
+        },
+    ));
     let mut rewritten = Vec::new();
     let (result, changed) = crate::scheduling::with_task_limit(128 << 20, || {
         crate::engine::mutation::rewrite(

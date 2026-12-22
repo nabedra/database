@@ -5,7 +5,7 @@ use super::{
     codec::MAX_ENTRIES,
     keys::{INLINE_KEY_BYTES, MAX_KEY_BYTES},
 };
-use crate::protocol::ColumnType;
+use crate::protocol::KeyType;
 use std::{cmp::Ordering, mem::size_of, sync::Arc};
 use uuid::Uuid;
 
@@ -17,10 +17,10 @@ impl<B: ObjectStore> Storage<B> {
     pub async fn build_range_index(
         &self,
         table_id: Uuid,
-        key_type: ColumnType,
+        key_type: KeyType,
         shards: &[IndexedShard],
     ) -> Result<RangeIndexHead, StorageError> {
-        if !matches!(key_type, ColumnType::Int64 | ColumnType::Utf8) {
+        if !matches!(key_type, KeyType::Int64 | KeyType::Utf8) {
             return Err(INVALID);
         }
         let io = IndexStore {

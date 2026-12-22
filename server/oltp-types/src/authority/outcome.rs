@@ -6,8 +6,8 @@ use crate::{
     types::{Digest, Page, Text},
 };
 use nabedra_protocol::protocol::{
-    ColumnType, ErrorCode, ErrorResponse, Outcome, ProtocolError, SuccessResponse, TableDescriptor,
-    TableFormat,
+    ColumnType, ErrorCode, ErrorResponse, Outcome, ProtocolError, Schema, SuccessResponse,
+    TableDescriptor, TableFormat,
 };
 use nabedra_resources::memory::ScratchLease;
 use serde::{Deserialize, Serialize};
@@ -31,20 +31,26 @@ impl Eq for ReplyOwner {}
 #[serde(deny_unknown_fields)]
 pub struct OutcomeColumn {
     name: Text<64>,
-    #[serde(deserialize_with = "bounded_column_type")]
+    #[serde(
+        serialize_with = "column_type_name",
+        deserialize_with = "bounded_column_type"
+    )]
     ty: ColumnType,
+}
+fn column_type_name<S: serde::Serializer>(
+    ty: &ColumnType,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    ty.legacy_name()
+        .ok_or_else(|| serde::ser::Error::custom("invalid bounded column type"))?
+        .serialize(serializer)
 }
 fn bounded_column_type<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ColumnType, D::Error> {
     let ty = Text::<7>::deserialize(deserializer)?;
-    match ty.as_str() {
-        "utf8" => Ok(ColumnType::Utf8),
-        "int64" => Ok(ColumnType::Int64),
-        "float64" => Ok(ColumnType::Float64),
-        "bool" => Ok(ColumnType::Bool),
-        _ => Err(serde::de::Error::custom("invalid bounded column type")),
-    }
+    ColumnType::from_legacy_name(ty.as_str())
+        .ok_or_else(|| serde::de::Error::custom("invalid bounded column type"))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +59,9 @@ pub struct OutcomeTable {
     name: Text<64>,
     key: Text<64>,
     schema: Page<OutcomeColumn>,
+    /// Whether the table was created with `columns`, which have an order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    declared: bool,
     #[serde(skip)]
     owner: ReplyOwner,
 }
@@ -123,81 +132,28 @@ impl MutationOutcome {
                 MutationValue::Count(serde_json::from_str(input).map_err(|_| invalid())?)
             }
             Some(b'{') => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Descriptor {
-                    id: uuid::Uuid,
-                    name: Text<64>,
-                    key: Text<64>,
-                    format: Text<7>,
-                    schema: Columns,
-                }
-                struct Columns(BTreeMap<Text<64>, ColumnType>);
-                impl<'de> Deserialize<'de> for Columns {
-                    fn deserialize<D: serde::Deserializer<'de>>(
-                        deserializer: D,
-                    ) -> Result<Self, D::Error> {
-                        struct Visitor;
-                        impl<'de> serde::de::Visitor<'de> for Visitor {
-                            type Value = Columns;
-                            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                                f.write_str("at most128 typed schema columns")
-                            }
-                            fn visit_map<A: serde::de::MapAccess<'de>>(
-                                self,
-                                mut map: A,
-                            ) -> Result<Columns, A::Error> {
-                                let mut out = BTreeMap::new();
-                                while out.len() < 128 {
-                                    let Some(key) = map.next_key::<Text<64>>()? else {
-                                        return Ok(Columns(out));
-                                    };
-                                    if out.contains_key(&key) {
-                                        return Err(serde::de::Error::custom(
-                                            "duplicate schema column",
-                                        ));
-                                    }
-                                    let ty = map.next_value::<Text<7>>()?;
-                                    let ty = match ty.as_str() {
-                                        "utf8" => ColumnType::Utf8,
-                                        "int64" => ColumnType::Int64,
-                                        "float64" => ColumnType::Float64,
-                                        "bool" => ColumnType::Bool,
-                                        _ => {
-                                            return Err(serde::de::Error::custom(
-                                                "invalid column type",
-                                            ));
-                                        }
-                                    };
-                                    out.insert(key, ty);
-                                }
-                                if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
-                                    return Err(serde::de::Error::custom(
-                                        "too many schema columns",
-                                    ));
-                                }
-                                Ok(Columns(out))
-                            }
-                        }
-                        deserializer.deserialize_map(Visitor)
-                    }
-                }
-                let table: Descriptor = serde_json::from_str(input).map_err(|_| invalid())?;
-                if table.format.as_str() != "parquet" {
+                let table: TableDescriptor = serde_json::from_str(input).map_err(|_| invalid())?;
+                if !table.nullable_columns.is_empty() || !table.column_ids.is_empty() {
                     return Err(invalid());
                 }
+                table.validate()?;
                 let created = OutcomeTable {
                     owner: ReplyOwner::default(),
                     id: table.id,
-                    name: table.name,
-                    key: table.key,
+                    name: Text::new(table.name).map_err(|_| invalid())?,
+                    key: Text::new(table.key).map_err(|_| invalid())?,
+                    declared: table.schema.is_declared(),
                     schema: Page::new(
                         table
                             .schema
-                            .0
-                            .into_iter()
-                            .map(|(name, ty)| OutcomeColumn { name, ty })
-                            .collect(),
+                            .iter()
+                            .map(|(name, ty)| {
+                                Ok(OutcomeColumn {
+                                    name: Text::new(name.clone()).map_err(|_| invalid())?,
+                                    ty: ty.clone(),
+                                })
+                            })
+                            .collect::<Result<_, ProtocolError>>()?,
                     )
                     .map_err(|_| invalid())?,
                 };
@@ -252,15 +208,22 @@ impl MutationOutcome {
 }
 impl OutcomeTable {
     fn descriptor(&self) -> Result<TableDescriptor, ProtocolError> {
-        let mut schema = BTreeMap::new();
-        let mut previous = None;
-        for column in self.schema.iter() {
-            if previous.is_some_and(|name: &str| name >= column.name.as_str()) {
+        let columns = self
+            .schema
+            .iter()
+            .map(|column| (column.name.as_str().to_owned(), column.ty.clone()));
+        let schema = if self.declared {
+            Schema::declared(columns.collect()).ok_or_else(invalid)?
+        } else {
+            if !self
+                .schema
+                .iter()
+                .is_sorted_by(|a, b| a.name.as_str() < b.name.as_str())
+            {
                 return Err(invalid());
             }
-            previous = Some(column.name.as_str());
-            schema.insert(column.name.as_str().to_owned(), column.ty);
-        }
+            columns.collect()
+        };
         let descriptor = TableDescriptor {
             id: self.id,
             name: self.name.as_str().to_owned(),

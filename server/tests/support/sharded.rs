@@ -23,7 +23,7 @@ pub async fn shards<B: ObjectStore>(
 ) -> Vec<IndexedShard> {
     let head = store.load_table_head(table.id).await.unwrap();
     let index = store
-        .open_range_index(table.id, &head.snapshot().index, table.schema[&table.key])
+        .open_range_index(table.id, &head.snapshot().index, table.key_type())
         .await
         .unwrap();
     let mut shards = Vec::new();

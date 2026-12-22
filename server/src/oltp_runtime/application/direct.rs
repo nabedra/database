@@ -49,7 +49,7 @@ use crate::{
         },
         types::{Authority, Digest, GroupIdentity, GroupKind, ReadTs, Text},
     },
-    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError},
+    protocol::{ErrorCode, Key, KeyType, Outcome, ProtocolError},
     response::{self, EncodedResponse},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -193,7 +193,7 @@ pub(crate) struct Voter {
 pub(crate) struct TableFill {
     pub table_id: Uuid,
     pub key_column: String,
-    pub key_type: ColumnType,
+    pub key_type: KeyType,
     pub schema_epoch: u64,
     pub shards: Vec<ShardRoute>,
 }
@@ -204,7 +204,7 @@ pub(crate) struct TableFill {
 pub(crate) struct PointFill {
     pub table_id: Uuid,
     pub key_column: String,
-    pub key_type: ColumnType,
+    pub key_type: KeyType,
     pub schema_epoch: u64,
     pub shard: ShardRoute,
 }
@@ -268,7 +268,7 @@ impl RangeRoute {
 pub(crate) struct TableRoute {
     pub table_id: Uuid,
     pub key_column: String,
-    pub key_type: ColumnType,
+    pub key_type: KeyType,
     pub schema_epoch: u64,
     pub range: Arc<RangeRoute>,
     // Keep key-column metadata on an unavailable range so retrying an
@@ -1226,7 +1226,6 @@ impl DirectGateway {
             || shard.routing_epoch == 0
             || shard.schema_epoch != fill.schema_epoch
             || fill.schema_epoch == 0
-            || !matches!(fill.key_type, ColumnType::Int64 | ColumnType::Utf8)
             || [&shard.span.start, &shard.span.end]
                 .into_iter()
                 .flatten()
@@ -1384,7 +1383,7 @@ struct CatalogHeader {
     pin: PinnedCatalog,
     table: OwnedRecord<TableRecord>,
     root: OwnedRecord<RoutingRoot>,
-    key_type: ColumnType,
+    key_type: KeyType,
 }
 
 async fn catalog_header(
@@ -1402,10 +1401,11 @@ async fn catalog_header(
             ..
         } => record,
     };
-    let key_type = *table
+    let key_type = table
         .descriptor
         .schema
         .get(&table.descriptor.key)
+        .and_then(|ty| ty.key_type())
         .ok_or_else(route_unavailable)?;
     let root = match catalog.routing_root(&pin, table_id).await? {
         CatalogRead::Value {
@@ -1417,7 +1417,7 @@ async fn catalog_header(
         }
         _ => return Err(route_unavailable()),
     };
-    if table.descriptor.id != table_id || !matches!(key_type, ColumnType::Int64 | ColumnType::Utf8)
+    if table.descriptor.id != table_id
     {
         return Err(route_unavailable());
     }

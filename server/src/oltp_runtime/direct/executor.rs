@@ -613,7 +613,7 @@ impl DirectExecutor {
             }
         };
         operation
-            .validate_for_table(&table.descriptor)
+            .validate_for_oltp_table(&table.descriptor)
             .map_err(failed)?;
         Ok(table)
     }

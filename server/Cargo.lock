@@ -1883,8 +1883,10 @@ name = "nabedra-database"
 version = "0.5.1"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
+ "arrow-select",
  "aws-config",
  "aws-sdk-s3",
  "aws-smithy-http-client",
@@ -2010,6 +2012,7 @@ dependencies = [
 name = "nabedra-protocol"
 version = "0.5.1"
 dependencies = [
+ "base64",
  "num-bigint",
  "serde",
  "serde_json",

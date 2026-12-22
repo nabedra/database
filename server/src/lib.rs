@@ -23,6 +23,8 @@ pub mod cli;
 #[cfg(feature = "olap")]
 pub mod cluster;
 #[cfg(feature = "olap")]
+pub mod columns;
+#[cfg(feature = "olap")]
 pub mod commit;
 #[cfg(any(feature = "olap", feature = "oltp"))]
 pub mod config;

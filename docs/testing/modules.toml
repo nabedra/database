@@ -137,6 +137,10 @@ level = "L2"
 register = "docs/testing/guarantees/olap.md"
 paths = [
   "server/tests/shard_memory.rs",
+  "server/tests/foreign_parquet.rs",
+  "server/tests/data/parquet/**",
+  "server/src/columns/**",
+  "scripts/testing/realenv/olap_types.py",
   "server/src/engine.rs",
   "server/src/engine/**",
   "server/src/storage.rs",
@@ -206,6 +210,7 @@ hot_paths = [
   "server/src/engine/query.rs",
   "server/src/engine/read.rs",
   "server/src/engine/partition.rs",
+  "server/src/columns/**",
   "server/src/snapshot.rs",
   "server/src/snapshot/**",
   "server/protocol/src/query_semantics.rs",

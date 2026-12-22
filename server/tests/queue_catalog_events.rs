@@ -675,11 +675,7 @@ impl History {
         let store = self.engine.storage();
         let descriptor = &snapshot.descriptor;
         let index = store
-            .open_range_index(
-                self.table,
-                &snapshot.index,
-                descriptor.schema[&descriptor.key],
-            )
+            .open_range_index(self.table, &snapshot.index, descriptor.key_type())
             .await
             .unwrap();
         let mut actual = BTreeMap::new();

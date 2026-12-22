@@ -1,13 +1,13 @@
 //! The batch row count is independent of its encoding. Count past an over-cap
 //! prefix so a short tail can still be discarded when drop_last is set.
 use super::{BatchFormat, BatchOptions, PinnedScan, error, resource};
-use crate::protocol::{ColumnType, ErrorCode, ProtocolError, Row, Scalar};
-use arrow_array::{
-    ArrayRef, RecordBatch,
-    builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder},
+use crate::{
+    columns::{self, Builder},
+    protocol::{ColumnType, ErrorCode, ProtocolError, Row, Scalar},
 };
+use arrow_array::RecordBatch;
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{Field, Schema};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use std::{
     io::{self, Write},
@@ -114,7 +114,7 @@ impl Serialize for ProjectedRow<'_> {
 }
 
 struct ArrowBatch {
-    columns: Vec<ArrowColumn>,
+    columns: Vec<Builder>,
     schema: Arc<Schema>,
     payload: usize,
 }
@@ -123,16 +123,15 @@ impl ArrowBatch {
         let columns: Vec<_> = scan
             .output_columns()
             .iter()
-            .map(|name| ArrowColumn::new(scan.table.schema[name]))
+            .map(|name| Builder::with_capacity(&scan.table.schema[name], 0, 0))
             .collect();
         let schema = Arc::new(Schema::new(
             scan.output_columns()
                 .iter()
-                .zip(&columns)
-                .map(|(name, column)| {
+                .map(|name| {
                     Field::new(
                         name,
-                        column.data_type(),
+                        columns::data_type(&scan.table.schema[name]),
                         scan.table.nullable_columns.contains(name),
                     )
                 })
@@ -156,14 +155,18 @@ impl ArrowBatch {
                     scan.table.nullable_columns.contains(name) && row_index.is_multiple_of(8),
                 );
                 let bytes = match &row[name] {
-                    Scalar::Null => match scan.table.schema[name] {
+                    Scalar::Null => match &scan.table.schema[name] {
                         ColumnType::Utf8 => 4,
                         ColumnType::Int64 | ColumnType::Float64 => 8,
                         ColumnType::Bool => usize::from(row_index.is_multiple_of(8)),
+                        _ => 1,
                     },
+                    // The other types take fewer bytes than their text, but one at least.
+                    _ if scan.table.schema[name].legacy_name().is_none() => 1,
                     Scalar::Utf8(value) => value.len() + 4,
                     Scalar::Int64(_) | Scalar::Float64(_) => 8,
                     Scalar::Bool(_) => usize::from(row_index.is_multiple_of(8)),
+                    Scalar::Nested(_) => 1,
                 };
                 sum.checked_add(bytes + validity)
                     .filter(|sum| *sum <= limit)
@@ -173,13 +176,15 @@ impl ArrowBatch {
         };
         self.payload = payload;
         for (column, name) in self.columns.iter_mut().zip(scan.output_columns()) {
-            column.push(&row[name]);
+            column
+                .push_scalar(&row[name])
+                .expect("a value that was read as this type");
         }
         true
     }
 
     fn finish(self, limit: usize) -> Result<Vec<u8>, ProtocolError> {
-        let arrays = self.columns.into_iter().map(ArrowColumn::finish).collect();
+        let arrays = self.columns.into_iter().map(Builder::finish).collect();
         let batch =
             RecordBatch::try_new(self.schema.clone(), arrays).map_err(|_| encode_error())?;
         let mut sink = BoundedSink::new(limit);
@@ -192,55 +197,6 @@ impl ArrowBatch {
             return Err(sink.failure());
         }
         Ok(sink.bytes)
-    }
-}
-
-enum ArrowColumn {
-    Utf8(StringBuilder),
-    Int64(Int64Builder),
-    Float64(Float64Builder),
-    Bool(BooleanBuilder),
-}
-impl ArrowColumn {
-    fn new(ty: ColumnType) -> Self {
-        match ty {
-            ColumnType::Utf8 => Self::Utf8(StringBuilder::with_capacity(0, 0)),
-            ColumnType::Int64 => Self::Int64(Int64Builder::with_capacity(0)),
-            ColumnType::Float64 => Self::Float64(Float64Builder::with_capacity(0)),
-            ColumnType::Bool => Self::Bool(BooleanBuilder::with_capacity(0)),
-        }
-    }
-
-    fn data_type(&self) -> DataType {
-        match self {
-            Self::Utf8(_) => DataType::Utf8,
-            Self::Int64(_) => DataType::Int64,
-            Self::Float64(_) => DataType::Float64,
-            Self::Bool(_) => DataType::Boolean,
-        }
-    }
-
-    fn push(&mut self, value: &Scalar) {
-        match (self, value) {
-            (Self::Utf8(builder), Scalar::Null) => builder.append_null(),
-            (Self::Utf8(builder), Scalar::Utf8(value)) => builder.append_value(value),
-            (Self::Int64(builder), Scalar::Null) => builder.append_null(),
-            (Self::Int64(builder), Scalar::Int64(value)) => builder.append_value(*value),
-            (Self::Float64(builder), Scalar::Null) => builder.append_null(),
-            (Self::Float64(builder), Scalar::Float64(value)) => builder.append_value(*value),
-            (Self::Bool(builder), Scalar::Null) => builder.append_null(),
-            (Self::Bool(builder), Scalar::Bool(value)) => builder.append_value(*value),
-            _ => unreachable!("validated projection"),
-        }
-    }
-
-    fn finish(mut self) -> ArrayRef {
-        match &mut self {
-            Self::Utf8(builder) => Arc::new(builder.finish()),
-            Self::Int64(builder) => Arc::new(builder.finish()),
-            Self::Float64(builder) => Arc::new(builder.finish()),
-            Self::Bool(builder) => Arc::new(builder.finish()),
-        }
     }
 }
 

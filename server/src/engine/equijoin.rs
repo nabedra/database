@@ -78,12 +78,20 @@ enum Key<'a> {
     Text(&'a str),
 }
 
-fn read_key<'a>(row: &'a Row, column: &str, ty: ColumnType) -> Result<Option<Key<'a>>, JoinError> {
+/// The types that a join of this form can match on.
+#[derive(Clone, Copy, PartialEq)]
+enum KeyKind {
+    Integer,
+    Boolean,
+    Text,
+}
+
+fn read_key<'a>(row: &'a Row, column: &str, ty: KeyKind) -> Result<Option<Key<'a>>, JoinError> {
     match (row.get(column), ty) {
         (None | Some(Scalar::Null), _) => Ok(None),
-        (Some(Scalar::Int64(v)), ColumnType::Int64) => Ok(Some(Key::Integer(*v))),
-        (Some(Scalar::Bool(v)), ColumnType::Bool) => Ok(Some(Key::Boolean(*v))),
-        (Some(Scalar::Utf8(v)), ColumnType::Utf8) => Ok(Some(Key::Text(v))),
+        (Some(Scalar::Int64(v)), KeyKind::Integer) => Ok(Some(Key::Integer(*v))),
+        (Some(Scalar::Bool(v)), KeyKind::Boolean) => Ok(Some(Key::Boolean(*v))),
+        (Some(Scalar::Utf8(v)), KeyKind::Text) => Ok(Some(Key::Text(v))),
         _ => Err(stored_error()),
     }
 }
@@ -93,7 +101,7 @@ pub(crate) struct JoinPlan<'schema> {
     right: &'schema TableDescriptor,
     left_key: &'schema str,
     right_key: &'schema str,
-    key_type: ColumnType,
+    key_type: KeyKind,
 }
 
 impl<'schema> JoinPlan<'schema> {
@@ -111,17 +119,23 @@ impl<'schema> JoinPlan<'schema> {
             .schema
             .get_key_value(right_key)
             .ok_or_else(|| invalid("unknown right join key"))?;
-        if key_type != right_type || *key_type == ColumnType::Float64 {
+        let kind = match key_type {
+            ColumnType::Int64 => Some(KeyKind::Integer),
+            ColumnType::Bool => Some(KeyKind::Boolean),
+            ColumnType::Utf8 => Some(KeyKind::Text),
+            _ => None,
+        };
+        let Some(kind) = kind.filter(|_| key_type == right_type) else {
             return Err(invalid(
                 "join keys require the same int64, bool or UTF-8 type",
             ));
-        }
+        };
         Ok(Self {
             left,
             right,
             left_key,
             right_key,
-            key_type: *key_type,
+            key_type: kind,
         })
     }
 
@@ -197,7 +211,7 @@ impl<'schema> JoinPlan<'schema> {
         let dense_width = usize::try_from(i128::from(maximum) - i128::from(minimum) + 1)
             .ok()
             .filter(|&width| {
-                self.key_type == ColumnType::Int64 && width <= matches.saturating_mul(4)
+                self.key_type == KeyKind::Integer && width <= matches.saturating_mul(4)
             })
             .filter(|&width| {
                 workspace_items::<usize>(width).is_ok_and(|bytes| bytes <= head_budget)
@@ -311,7 +325,7 @@ pub(crate) struct PreparedJoin<'a, 'schema> {
     build: &'a [Row],
     build_side: Side,
     probe_column: &'schema str,
-    key_type: ColumnType,
+    key_type: KeyKind,
     heads: Heads<'a>,
     next: Vec<usize>,
 }
@@ -354,7 +368,7 @@ pub(crate) struct PairIter<'a> {
     build: &'a [Row],
     build_side: Side,
     probe_column: &'a str,
-    key_type: ColumnType,
+    key_type: KeyKind,
     heads: &'a Heads<'a>,
     next: &'a [usize],
     remaining: std::slice::Iter<'a, Row>,
