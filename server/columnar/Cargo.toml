@@ -1,0 +1,18 @@
+[package]
+name = "nabedra-columnar"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94.1"
+description = "Columnar functions and operators of the Nabedra OLAP engine"
+license = "FSL-1.1-ALv2"
+repository = "https://github.com/nabedra/database"
+readme.workspace = true
+publish = true
+
+[dependencies]
+arrow-array = "=60.1.0"
+arrow-buffer = "=60.1.0"
+arrow-ipc = { version = "=60.1.0", default-features = false }
+arrow-schema = "=60.1.0"
+arrow-select = "=60.1.0"
+hashbrown = { version = "=0.17.1", default-features = false }
