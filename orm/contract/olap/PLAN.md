@@ -61,6 +61,19 @@ equal rows included, as in SQL.
 up to 38 digits, `bool`, `date`, `timestamp` (microseconds, UTC), `bytes`, `list(type)`, `record{name: type}`.
 A type followed by `?` can be empty.
 
+## Tables and rows
+
+| Operation | Takes |
+| --- | --- |
+| `table.create` | `{"name", "columns": [[name, type]…], "key", "format": "parquet"}`. `table.describe` gives the same back, in the same order |
+| `table.insert_many` | `{"table_id", "columns": [name…], "values": [[…]…]}`, by column as in a result |
+| `table.add_column` | `{"table_id", "column": [name, type]}`. The type ends with `?`, because the old rows have no value |
+
+- A column whose type has no `?` refuses an empty value, and the message names it.
+- An OLTP table takes `text`, `int`, `float` and `bool`, and refuses the others by name.
+- These replace `schema`, `rows`, `utf8`, `int64` and `float64`. The server takes both forms until both ORMs
+  send the new one.
+
 ## Results
 
 ```json
@@ -69,6 +82,8 @@ A type followed by `?` can be empty.
 
 - Values go by column, not by row. It is smaller and quicker to turn into objects.
 - Integers are JSON numbers with every digit. Decimals, dates and timestamps are text, in the forms above.
+- Bytes are base64, a list is a JSON list and a record is a JSON object. A float that JSON has no number for is
+  `"NaN"`, `"Infinity"` or `"-Infinity"`.
 - `next` is null at the end. Otherwise it asks for the next part of the same result, from the same moment.
 - An ORM that can read Arrow asks for `"format": "arrow"` and gets Arrow batches.
 
