@@ -1887,9 +1887,14 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "arrow-select",
+ "chrono",
+ "chrono-tz",
  "hashbrown",
  "num-bigint",
  "parquet",
+ "regex",
+ "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
