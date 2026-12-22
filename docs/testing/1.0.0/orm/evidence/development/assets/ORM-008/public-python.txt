@@ -1,0 +1,217 @@
+public objects: 154
+places with Any: 200 written or implied, 12 from libraries without types
+by module: {'nabedra.gateway': 28, 'nabedra.deployment.docker': 23, 'nabedra.deployment.ec2': 20, 'nabedra.deployment.live': 17, 'nabedra.gateway_protocol': 15, 'nabedra.deployment.live_eks': 14, 'nabedra.deployment.live_ec2': 14, 'nabedra.deployment.eks': 12, 'nabedra.deployment.live_docker': 12, 'nabedra.deployment.worker_drain': 6, 'nabedra.deployment.controller': 6, 'nabedra.deployment.cloud_control': 6, 'nabedra.providers': 5, 'nabedra.deployment.ebs_host': 5, 'nabedra.deployment.eks_replacement': 4, 'nabedra.cluster': 3, 'nabedra.serve': 3, 'nabedra.aws': 3, 'nabedra.cache': 2, 'nabedra.events._client': 1, 'nabedra.cli': 1}
+    nabedra.aws.AwsCredentials.__post_init__ | whole signature | not annotated
+    nabedra.aws.AwsCredentials.__repr__ | whole signature | not annotated
+    nabedra.aws.default_credentials | whole signature | not annotated
+    nabedra.cache.Cache.__exit__ | parameter None | not annotated
+    nabedra.cache.Cache.__init__ | whole signature | not annotated
+    nabedra.cli.main | whole signature | not annotated
+    nabedra.cluster.Cluster.autoscale | result | generic without its arguments
+    nabedra.cluster.Cluster.scale | result | generic without its arguments
+    nabedra.cluster.Cluster.status | result | generic without its arguments
+    nabedra.deployment.cloud_control.CloudLifecycleControl.__init__ | whole signature | not annotated
+    nabedra.deployment.cloud_control.CloudLifecycleControl.begin_worker_drain | whole signature | not annotated
+    nabedra.deployment.cloud_control.CloudLifecycleControl.check_worker_replacement | whole signature | not annotated
+    nabedra.deployment.cloud_control.CloudLifecycleControl.worker_drain_status | whole signature | not annotated
+    nabedra.deployment.cloud_control.CloudLifecycleControl.worker_replacement_status | whole signature | not annotated
+    nabedra.deployment.cloud_control.ec2_worker_tags | whole signature | not annotated
+    nabedra.deployment.controller.GrowthController.__init__ | whole signature | not annotated
+    nabedra.deployment.controller.GrowthController.configure | whole signature | not annotated
+    nabedra.deployment.controller.GrowthController.inventory | whole signature | not annotated
+    nabedra.deployment.controller.GrowthController.mounted | whole signature | not annotated
+    nabedra.deployment.controller.GrowthController.reconcile | whole signature | not annotated
+    nabedra.deployment.controller.GrowthController.status | whole signature | not annotated
+    nabedra.deployment.docker.DockerProvider.__init__ | whole signature | not annotated
+    nabedra.deployment.docker.DockerProvider.cluster_id | attribute | not annotated
+    nabedra.deployment.docker.DockerProvider.ensure_pool | whole signature | not annotated
+    nabedra.deployment.docker.DockerProvider.ensure_worker | parameter additional_mounts | not annotated
+    nabedra.deployment.docker.DockerProvider.ensure_worker | parameter claim_id | not annotated
+    nabedra.deployment.docker.DockerProvider.ensure_worker | parameter deadline | not annotated
+    nabedra.deployment.docker.DockerProvider.ensure_worker | parameter inspect_only | not annotated
+    nabedra.deployment.docker.DockerProvider.ensure_worker | result | not annotated
+    nabedra.deployment.docker.DockerProvider.expand_pool | whole signature | not annotated
+    nabedra.deployment.docker.DockerProvider.image | attribute | not annotated
+    nabedra.deployment.docker.DockerProvider.inspect_launch_environment | whole signature | not annotated
+    nabedra.deployment.docker.DockerProvider.inspect_worker | whole signature | not annotated
+    nabedra.deployment.docker.DockerProvider.network | attribute | not annotated
+    nabedra.deployment.docker.DockerProvider.pool_name | whole signature | not annotated
+    nabedra.deployment.docker.DockerProvider.timeout | attribute | not annotated
+    nabedra.deployment.docker.DockerProvider.worker_ids | whole signature | not annotated
+    nabedra.deployment.docker.DockerProvider.worker_pool_names | whole signature | not annotated
+    nabedra.deployment.docker.DockerWorker.validate | whole signature | not annotated
+    nabedra.deployment.docker.UnsupportedVolumeExpansion.__init__ | whole signature | not annotated
+    nabedra.deployment.docker.UnsupportedVolumeExpansion.resource_id | attribute | not annotated
+    nabedra.deployment.docker.digest | whole signature | not annotated
+    nabedra.deployment.docker.identity | whole signature | not annotated
+    nabedra.deployment.docker.private_bytes | whole signature | not annotated
+    nabedra.deployment.ebs_host.EbsLinuxHost.__init__ | whole signature | not annotated
+    nabedra.deployment.ebs_host.EbsLinuxHost.grow | whole signature | not annotated
+    nabedra.deployment.ebs_host.EbsLinuxHost.instance_id | attribute | not annotated
+    nabedra.deployment.ebs_host.EbsLinuxHost.mount_paths | attribute | not annotated
+    nabedra.deployment.ebs_host.EbsLinuxHost.unmounted | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.__init__ | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.attach_pool | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.client | attribute | not annotated
+    nabedra.deployment.ec2.Ec2Provider.cluster_id | attribute | not annotated
+    nabedra.deployment.ec2.Ec2Provider.detach_pool | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.ensure_pool | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.ensure_worker | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.expand_pool | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.grow_filesystem | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.inspect_volume | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.inspect_worker | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.launch_template | attribute | not annotated
+    nabedra.deployment.ec2.Ec2Provider.lifecycle_authority | attribute | not annotated
+    nabedra.deployment.ec2.Ec2Provider.local_host | attribute | not annotated
+    nabedra.deployment.ec2.Ec2Provider.max_volume_gib | attribute | not annotated
+    nabedra.deployment.ec2.Ec2Provider.retained_inventory | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.stage_worker | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.staging_template | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.stop_worker | whole signature | not annotated
+    nabedra.deployment.ec2.Ec2Provider.zones | attribute | not annotated
+    nabedra.deployment.eks.EksProvider.__init__ | whole signature | not annotated
+    nabedra.deployment.eks.EksProvider.ensure_pool | decorated signature | not annotated
+    nabedra.deployment.eks.EksProvider.ensure_worker | decorated signature | not annotated
+    nabedra.deployment.eks.EksProvider.expand_pool | decorated signature | not annotated
+    nabedra.deployment.eks.EksProvider.lifecycle_authority | attribute | not annotated
+    nabedra.deployment.eks.EksProvider.list_nodes | whole signature | not annotated
+    nabedra.deployment.eks.EksProvider.replace_worker_mounts | decorated signature | not annotated
+    nabedra.deployment.eks.EksProvider.replacement_verifier | attribute | not annotated
+    nabedra.deployment.eks.EksProvider.start_node | whole signature | not annotated
+    nabedra.deployment.eks.EksProvider.stop_node | whole signature | not annotated
+    nabedra.deployment.eks.EksProvider.stop_worker | decorated signature | not annotated
+    nabedra.deployment.eks.EksProvider.storage_class | attribute | not annotated
+    nabedra.deployment.eks_replacement.EksReplacementVerifier.__init__ | whole signature | not annotated
+    nabedra.deployment.eks_replacement.EksReplacementVerifier.public_key | attribute | not annotated
+    nabedra.deployment.eks_replacement.audience | whole signature | not annotated
+    nabedra.deployment.eks_replacement.reconcile | whole signature | not annotated
+    nabedra.deployment.live.AutomaticGrowth.__init__ | parameter planner | not annotated
+    nabedra.deployment.live.AutomaticGrowth.__init__ | parameter timeout | not annotated
+    nabedra.deployment.live.AutomaticGrowth.iterate | whole signature | not annotated
+    nabedra.deployment.live.AutomaticGrowth.planner | attribute | from another Any
+    nabedra.deployment.live.AutomaticGrowth.timeout | attribute | not annotated
+    nabedra.deployment.live.AutomaticGrowth.workers | attribute | from another Any
+    nabedra.deployment.live.GrowthTarget.worker | attribute | generic without its arguments
+    nabedra.deployment.live.HostObservation.worker | attribute | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.observe | parameter inventories | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.observe | parameter policy | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.provision | parameter intent | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.provision | result | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.register | parameter intent | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.register | parameter record | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.register | result | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.target | parameter action | generic without its arguments
+    nabedra.deployment.live.StatefulGrowthAdapter.target | parameter inventories | generic without its arguments
+    nabedra.deployment.live_docker.DockerGrowthAdapter.__init__ | whole signature | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.adapter_id | attribute | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.bind_endpoints | whole signature | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.cluster_id | attribute | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.monthly_spend_floor | attribute | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.observe | whole signature | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.provider | attribute | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.provision | whole signature | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.register | whole signature | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.register_worker | whole signature | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.target | whole signature | not annotated
+    nabedra.deployment.live_docker.DockerGrowthAdapter.workers | attribute | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.__init__ | whole signature | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.adapter_id | attribute | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.bind_endpoints | whole signature | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.cluster_id | attribute | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.instances | attribute | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.observe | whole signature | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.pool_slots | attribute | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.provider | attribute | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.provision | whole signature | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.provision_worker | whole signature | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.register | whole signature | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.register_worker | whole signature | not annotated
+    nabedra.deployment.live_ec2.Ec2GrowthAdapter.target | whole signature | not annotated
+    nabedra.deployment.live_ec2.Ec2PoolSlot.__post_init__ | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.__init__ | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.adapter_id | attribute | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.bind_endpoints | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.cluster_id | attribute | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.max_volume_bytes | attribute | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.observe | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.provider | attribute | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.provision | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.provision_worker | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.pvcs | attribute | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.register | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.register_worker | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.target | whole signature | not annotated
+    nabedra.deployment.live_eks.EksGrowthAdapter.workers | attribute | not annotated
+    nabedra.deployment.worker_drain.DockerWorkerDrain.__init__ | parameter admin_token | not annotated
+    nabedra.deployment.worker_drain.DockerWorkerDrain.__init__ | parameter api_url | not annotated
+    nabedra.deployment.worker_drain.DockerWorkerDrain.__init__ | parameter ca_file | not annotated
+    nabedra.deployment.worker_drain.DockerWorkerDrain.begin | whole signature | not annotated
+    nabedra.deployment.worker_drain.DockerWorkerDrain.status | whole signature | not annotated
+    nabedra.deployment.worker_drain.DockerWorkerDrain.stop | whole signature | not annotated
+    nabedra.events._client.Lease.__exit__ | parameter None | not annotated
+    nabedra.gateway.Gateway.__aenter__ | whole signature | not annotated
+    nabedra.gateway.Gateway.__aexit__ | whole signature | not annotated
+    nabedra.gateway.Gateway.__enter__ | whole signature | not annotated
+    nabedra.gateway.Gateway.__exit__ | whole signature | not annotated
+    nabedra.gateway.Gateway.__init__ | whole signature | not annotated
+    nabedra.gateway.Gateway.__repr__ | whole signature | not annotated
+    nabedra.gateway.Gateway.aclose | whole signature | not annotated
+    nabedra.gateway.Gateway.close | whole signature | not annotated
+    nabedra.gateway.Gateway.middleware | whole signature | not annotated
+    nabedra.gateway.GatewayContext.__getattr__ | whole signature | not annotated
+    nabedra.gateway.GatewayContext.__init__ | whole signature | not annotated
+    nabedra.gateway.GatewayContext.__repr__ | whole signature | not annotated
+    nabedra.gateway.GatewayContext.__setattr__ | whole signature | not annotated
+    nabedra.gateway.GatewayContext.principal | attribute | not annotated
+    nabedra.gateway.GatewayContext.reject | whole signature | not annotated
+    nabedra.gateway.GatewayContext.storage | attribute | not annotated
+    nabedra.gateway.Headers | base Mapping | generic without its arguments
+    nabedra.gateway.Headers.__getitem__ | whole signature | not annotated
+    nabedra.gateway.Headers.__init__ | whole signature | not annotated
+    nabedra.gateway.Headers.__iter__ | whole signature | not annotated
+    nabedra.gateway.Headers.__len__ | whole signature | not annotated
+    nabedra.gateway.Headers.__repr__ | whole signature | not annotated
+    nabedra.gateway.Headers.__setattr__ | whole signature | not annotated
+    nabedra.gateway.Headers.get_all | whole signature | not annotated
+    nabedra.gateway.Headers.pairs | whole signature | not annotated
+    nabedra.gateway.Operation.payload | attribute | generic without its arguments
+    nabedra.gateway.S3.__post_init__ | whole signature | not annotated
+    nabedra.gateway.S3.__repr__ | whole signature | not annotated
+    nabedra.gateway_protocol.cell | whole signature | not annotated
+    nabedra.gateway_protocol.fields | whole signature | not annotated
+    nabedra.gateway_protocol.files | whole signature | not annotated
+    nabedra.gateway_protocol.freeze | whole signature | not annotated
+    nabedra.gateway_protocol.identifier | whole signature | not annotated
+    nabedra.gateway_protocol.identity | whole signature | not annotated
+    nabedra.gateway_protocol.loads | whole signature | not annotated
+    nabedra.gateway_protocol.names | whole signature | not annotated
+    nabedra.gateway_protocol.payload | whole signature | not annotated
+    nabedra.gateway_protocol.require | whole signature | not annotated
+    nabedra.gateway_protocol.row | whole signature | not annotated
+    nabedra.gateway_protocol.scalar | whole signature | not annotated
+    nabedra.gateway_protocol.source | whole signature | not annotated
+    nabedra.gateway_protocol.text | whole signature | not annotated
+    nabedra.gateway_protocol.typed | whole signature | not annotated
+    nabedra.providers.KubernetesProvider.__init__ | parameter pod_spec | generic without its arguments
+    nabedra.providers.KubernetesProvider.__init__ | parameter volume_mounts | generic without its arguments
+    nabedra.providers.KubernetesProvider.list_nodes | decorated signature | not annotated
+    nabedra.providers.KubernetesProvider.start_node | decorated signature | not annotated
+    nabedra.providers.KubernetesProvider.stop_node | decorated signature | not annotated
+    nabedra.query.Query.stream_arrow | result | from a library without types
+    nabedra.query.Query.to_arrow | result | from a library without types
+    nabedra.query.Query.to_pandas | result | from a library without types
+    nabedra.query.Query.to_polars | result | from a library without types
+    nabedra.query.pandas | attribute | from a library without types
+    nabedra.query.polars | attribute | from a library without types
+    nabedra.query.pyarrow | attribute | from a library without types
+    nabedra.serve.serve | parameter list_nodes | not annotated
+    nabedra.serve.serve | parameter start_node | not annotated
+    nabedra.serve.serve | parameter stop_node | not annotated
+    nabedra.stream.RecordBatch | attribute | from a library without types
+    nabedra.table.Table.stream_arrow | result | from a library without types
+    nabedra.table.Table.to_arrow | result | from a library without types
+    nabedra.table.Table.to_pandas | result | from a library without types
+    nabedra.table.Table.to_polars | result | from a library without types
+pyright --verifytypes: {'score': 0, 'exported': {'withKnownType': 0, 'withAmbiguousType': 0, 'withUnknownType': 0}}
+control, new with the types of dense_rank removed: [('nabedra.columns.dense_rank', 'whole signature', 'not annotated')]

@@ -1,0 +1,115 @@
+== mypy
+(1) right programs with errors: 0 of 60
+(2) wrong reported on the line: 40 of 60
+    MISSED a07 typo in the name of a column to update | ['db.table(Customer).update("c1", {"nmae": "Cy"})'] | ['nothing'] | nabedra.errors.ValidationError: The table has no column "nmae". It has: id, name, country, joined, vip, score.
+    MISSED a08 typo in a column of the step before | ['best.order_by(col.revenu.desc()).show()'] | ['nothing'] | nabedra.errors.QueryError: There is no column "revenu" in this step. Did you mean "revenue"?
+    MISSED a09 join by a name only one side has | ['both = orders.join(db.table(Customer), on="customer_id")'] | ['nothing'] | nabedra.errors.QueryError: on="customer_id" needs that column on both sides, and the right one has id, name, country, joined, vip, score. Write on=Order.customer_id == Customer.id.
+    MISSED b10 update with the wrong type | ['db.table(Customer).update("c1", {"vip": "yes"})'] | ['nothing'] | nabedra.errors.ValidationError: "vip" is a bool, and row 1 has "yes" (str). Give it a bool.
+    MISSED c09 left join without saying that it can be empty | ['name = Customer.name', 'both.select(Named).show()'] | ['nothing'] | nabedra.errors.QueryError: "name" can be empty when the join finds no row. Add .optional() or .fill_null("").
+    MISSED d04 a table that was not joined | ['both.select(Customer.name, Product.title).show()'] | ['nothing'] | nabedra.errors.QueryError: Product.title is not in this step. Did you forget to join Product?
+    MISSED d05 the far side of a semi join | ['known.select(Order.id, Customer.name).show()'] | ['nothing'] | nabedra.errors.QueryError: Customer.name is not in this step. Did you forget to join Customer?
+    MISSED e01 filtering rows by a total | ['orders.where(Order.price.sum() > 100).show()'] | ['nothing'] | nabedra.errors.QueryError: where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e02 a total as a new column | ['orders.with_columns(total=Order.price.sum()).show()'] | ['nothing'] | nabedra.errors.QueryError: "total" is a total, which joins rows into one. Put it in select(), or write column.sum().over() to keep every row.
+    MISSED e03 a total of a total | ['db.table(Order).select(total=Order.price.sum().sum()).show()'] | ['nothing'] | nabedra.errors.QueryError: sum() is a total of a total, which takes two steps. Put the first one in select(), and this one in the next select().
+    MISSED e04 sorting a table by a total | ['orders.order_by(count().desc()).show()'] | ['nothing'] | nabedra.errors.QueryError: order_by() can't use a total or a rank directly. Put it in select() first, then use its name.
+    MISSED e05 groups of a limit by a total | ['orders.limit(3, per=Order.price.sum()).show()'] | ['nothing'] | nabedra.errors.QueryError: per= can't use a total or a rank directly. Put it in select() first, then use its name.
+    MISSED e06 joining on a total | ['both = orders.join(db.table(Customer), on=count() > 1)'] | ['nothing'] | nabedra.errors.QueryError: on= looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e07 filtering groups before there are any | ['orders.where(count() > 1).show()'] | ['nothing'] | nabedra.errors.QueryError: where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e08 the rows with the largest quantity | ['orders.where(Order.quantity == Order.quantity.max()).show()'] | ['nothing'] | nabedra.errors.QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    MISSED e09 a share without over() | ['orders.with_columns(share=Order.price / Order.price.sum()).show()'] | ['nothing'] | nabedra.errors.QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    MISSED e10 a total times a column | ['orders.select(Order.country, revenue=Order.price.sum() * Order.quantity).show()'] | ['nothing'] | nabedra.errors.QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    MISSED f04 typo on a row of named columns | ['print(row.revenu)'] | ['nothing'] | nabedra.errors.ValidationError: NotPrepared('the program was sent to the server as query.collect')
+    MISSED f05 typo on a new column | ['print(row.totl)'] | ['nothing'] | nabedra.errors.ValidationError: NotPrepared('the program was sent to the server as query.collect')
+    MISSED f06 typo on a joined row | ['print(row.nmae)'] | ['nothing'] | nabedra.errors.ValidationError: NotPrepared('the program was sent to the server as query.collect')
+    errors in corrected twins: 0
+(3) results equal: 164 of 182; programs with a difference: 8 ['r18', 'r19', 'r30', 'r32', 'r38', 'r50', 'r51', 'r53']
+    r18.10: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'str'
+    r19.13: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'str'
+    r19.14: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'Decimal'
+    r19.15: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'int'
+    r30.10: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'str'
+    r30.11: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'Decimal'
+    r30.12: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'None | str'
+    r32.16: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'str'
+    r32.17: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'Decimal'
+    r38.12: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'str'
+    r38.13: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'Decimal'
+    r50.10: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'str'
+    r50.11: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'str'
+    r51.10: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'str'
+    r51.11: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'int'
+    r53.10: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'None | str'
+    r53.11: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'None | str'
+    r53.12: checker 'str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | dec', value 'Decimal | None'
+== pyright
+(1) right programs with errors: 0 of 60
+(2) wrong reported on the line: 40 of 60
+    MISSED a07 typo in the name of a column to update | ['db.table(Customer).update("c1", {"nmae": "Cy"})'] | ['nothing'] | nabedra.errors.ValidationError: The table has no column "nmae". It has: id, name, country, joined, vip, score.
+    MISSED a08 typo in a column of the step before | ['best.order_by(col.revenu.desc()).show()'] | ['nothing'] | nabedra.errors.QueryError: There is no column "revenu" in this step. Did you mean "revenue"?
+    MISSED a09 join by a name only one side has | ['both = orders.join(db.table(Customer), on="customer_id")'] | ['nothing'] | nabedra.errors.QueryError: on="customer_id" needs that column on both sides, and the right one has id, name, country, joined, vip, score. Write on=Order.customer_id == Customer.id.
+    MISSED b10 update with the wrong type | ['db.table(Customer).update("c1", {"vip": "yes"})'] | ['nothing'] | nabedra.errors.ValidationError: "vip" is a bool, and row 1 has "yes" (str). Give it a bool.
+    MISSED c09 left join without saying that it can be empty | ['name = Customer.name', 'both.select(Named).show()'] | ['nothing'] | nabedra.errors.QueryError: "name" can be empty when the join finds no row. Add .optional() or .fill_null("").
+    MISSED d04 a table that was not joined | ['both.select(Customer.name, Product.title).show()'] | ['nothing'] | nabedra.errors.QueryError: Product.title is not in this step. Did you forget to join Product?
+    MISSED d05 the far side of a semi join | ['known.select(Order.id, Customer.name).show()'] | ['nothing'] | nabedra.errors.QueryError: Customer.name is not in this step. Did you forget to join Customer?
+    MISSED e01 filtering rows by a total | ['orders.where(Order.price.sum() > 100).show()'] | ['nothing'] | nabedra.errors.QueryError: where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e02 a total as a new column | ['orders.with_columns(total=Order.price.sum()).show()'] | ['nothing'] | nabedra.errors.QueryError: "total" is a total, which joins rows into one. Put it in select(), or write column.sum().over() to keep every row.
+    MISSED e03 a total of a total | ['db.table(Order).select(total=Order.price.sum().sum()).show()'] | ['nothing'] | nabedra.errors.QueryError: sum() is a total of a total, which takes two steps. Put the first one in select(), and this one in the next select().
+    MISSED e04 sorting a table by a total | ['orders.order_by(count().desc()).show()'] | ['nothing'] | nabedra.errors.QueryError: order_by() can't use a total or a rank directly. Put it in select() first, then use its name.
+    MISSED e05 groups of a limit by a total | ['orders.limit(3, per=Order.price.sum()).show()'] | ['nothing'] | nabedra.errors.QueryError: per= can't use a total or a rank directly. Put it in select() first, then use its name.
+    MISSED e06 joining on a total | ['both = orders.join(db.table(Customer), on=count() > 1)'] | ['nothing'] | nabedra.errors.QueryError: on= looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e07 filtering groups before there are any | ['orders.where(count() > 1).show()'] | ['nothing'] | nabedra.errors.QueryError: where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e08 the rows with the largest quantity | ['orders.where(Order.quantity == Order.quantity.max()).show()'] | ['nothing'] | nabedra.errors.QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    MISSED e09 a share without over() | ['orders.with_columns(share=Order.price / Order.price.sum()).show()'] | ['nothing'] | nabedra.errors.QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    MISSED e10 a total times a column | ['orders.select(Order.country, revenue=Order.price.sum() * Order.quantity).show()'] | ['nothing'] | nabedra.errors.QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    MISSED f04 typo on a row of named columns | ['print(row.revenu)'] | ['nothing'] | nabedra.errors.ValidationError: NotPrepared('the program was sent to the server as query.collect')
+    MISSED f05 typo on a new column | ['print(row.totl)'] | ['nothing'] | nabedra.errors.ValidationError: NotPrepared('the program was sent to the server as query.collect')
+    MISSED f06 typo on a joined row | ['print(row.nmae)'] | ['nothing'] | nabedra.errors.ValidationError: NotPrepared('the program was sent to the server as query.collect')
+    errors in corrected twins: 0
+(3) results equal: 164 of 182; programs with a difference: 8 ['r18', 'r19', 'r30', 'r32', 'r38', 'r50', 'r51', 'r53']
+    r18.10: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'str'
+    r19.13: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'str'
+    r19.14: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'Decimal'
+    r19.15: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'int'
+    r30.10: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'str'
+    r30.11: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'Decimal'
+    r30.12: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'None | str'
+    r32.16: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'str'
+    r32.17: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'Decimal'
+    r38.12: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'str'
+    r38.13: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'Decimal'
+    r50.10: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'str'
+    r50.11: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'str'
+    r51.10: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'str'
+    r51.11: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'int'
+    r53.10: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'None | str'
+    r53.11: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'None | str'
+    r53.12: checker 'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Val', value 'Decimal | None'
+failed to run: {}
+== tsc
+(1) right programs with errors: 0 of 60
+(2) wrong reported on the line: 47 of 60
+    MISSED b03 a Date for a date column | ['await table.where(orders.day.ge(new Date())).show()'] | ['nothing'] | QueryError: "day" is a date, so it can't be compared with 2026-12-22T23:52:49.082Z. Write "2026-01-31".
+    MISSED c09 left join without saying that it can be empty | ['name: customers.name,', 'await both.select(Named).show()'] | ['nothing'] | QueryError: "name" can be empty when the join finds no row. Add .optional() or .fillNull("").
+    MISSED d04 a table that was not joined | ['await both.select({ name: customers.name, title: products.title }).show()'] | ['nothing'] | QueryError: products.title is not in this step. Did you forget to join products?
+    MISSED d05 the far side of a semi join | ['await known.select({ id: orders.id, name: customers.name }).show()'] | ['nothing'] | QueryError: customers.name is not in this step. Did you forget to join customers?
+    MISSED e01 filtering rows by a total | ['await table.where(orders.price.sum().gt(100)).show()'] | ['nothing'] | QueryError: where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e03 a total of a total | ['await db.table(orders).select({ total: orders.price.sum().sum() }).show()'] | ['nothing'] | QueryError: sum() is a total of a total, which takes two steps. Put the first one in select(), and this one in the next select().
+    MISSED e04 sorting a table by a total | ['await table.orderBy(count().desc()).show()'] | ['nothing'] | QueryError: orderBy() can't use a total or a rank directly. Put it in select() first, then use its name.
+    MISSED e05 groups of a limit by a total | ['await table.limit(3, { per: orders.price.sum() }).show()'] | ['nothing'] | QueryError: per can't use a total or a rank directly. Put it in select() first, then use its name.
+    MISSED e06 joining on a total | ['const both = table.join(db.table(customers), count().gt(1))'] | ['nothing'] | QueryError: join() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e07 filtering groups before there are any | ['await table.where(count().gt(1)).show()'] | ['nothing'] | QueryError: where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+    MISSED e08 the rows with the largest quantity | ['await table.where(orders.quantity.eq(orders.quantity.max())).show()'] | ['nothing'] | QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    MISSED e09 a share without over() | ['await table.withColumns({ share: orders.price.div(orders.price.sum()) }).show()'] | ['nothing'] | QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    MISSED e10 a total times a column | ['await table.select({ country: orders.country, revenue: orders.price.sum().mul(orders.quantity) }).show()'] | ['nothing'] | QueryError: This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+    errors in corrected twins: 0
+(3) results equal: 173 of 180; programs with a difference: 4 ['r23', 'r24', 'r25', 'r58']
+    r23.19: checker 'boolean | null', value 'boolean'
+    r24.19: checker 'string | null', value 'string'
+    r25.17: checker 'string | null', value 'string'
+    r25.18: checker 'boolean | null', value 'boolean'
+    r25.19: checker 'string[] | null', value 'string[]'
+    r58.18: checker 'bigint | null', value 'bigint'
+    r58.20: checker 'string | null', value 'string'
+failed to run: {}
+unexpected in probes: []
+server problems: []
