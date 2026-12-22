@@ -229,15 +229,15 @@ fn answers(rows: usize, nulls: Option<&NullBuffer>, f: impl Fn(usize) -> bool) -
 /// The first letter of each word in its title form and the others in lower case. Words stand
 /// between spaces.
 fn title(text: &str, out: &mut Writer) {
-    let lower = text.to_lowercase();
-    let mut starts = true;
-    for char in lower.chars() {
-        if starts {
-            title_char(char, out);
-        } else {
-            out.push_char(char);
-        }
-        starts = char == ' ';
+    for word in text.split_inclusive(' ') {
+        let Some(first) = word.chars().next() else {
+            continue;
+        };
+        title_char(first, out);
+        // The whole word in lower case first: what a letter becomes can depend on the one before.
+        let lower = word.to_lowercase();
+        let skip = first.to_lowercase().map(char::len_utf8).sum();
+        out.push(&lower[skip..]);
     }
 }
 

@@ -8,7 +8,7 @@ use arrow_array::types::{
     ArrowPrimitiveType, Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type,
     Int32Type, Int64Type, TimestampMicrosecondType,
 };
-use arrow_array::{Array, ArrayRef, BooleanArray, make_array, new_null_array};
+use arrow_array::{Array, ArrayRef, BooleanArray, ListArray, make_array, new_null_array};
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 
@@ -555,6 +555,17 @@ fn converted(array: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
     if *from == DataType::Null {
         return Ok(new_null_array(to, array.len()));
     }
+    if let (DataType::List(_), DataType::List(item)) = (from, to)
+        && !same(from, to)
+    {
+        let list = array.as_list::<i32>();
+        return Ok(Arc::new(ListArray::try_new(
+            item.clone(),
+            list.offsets().clone(),
+            converted(list.values(), item.data_type())?,
+            list.nulls().cloned(),
+        )?));
+    }
     if same(from, to) {
         // Only what the inner fields say about empty values differs.
         let children = array.to_data().child_data().to_vec();
@@ -766,7 +777,15 @@ fn java_float(value: impl std::fmt::LowerExp + Into<f64> + Copy) -> String {
         Some(number) => ("-", number),
         None => ("", number),
     };
-    let digits: String = number.chars().filter(|char| *char != '.').collect();
+    let mut digits: String = number.chars().filter(|char| *char != '.').collect();
+    if digits.len() == 1 && exponent < -40 {
+        // Java writes at least two digits, which matters for the few bits of the tiniest floats.
+        let two = format!("{:.1e}", value);
+        digits = two.chars().filter(char::is_ascii_digit).take(2).collect();
+        if digits.ends_with('0') {
+            digits.pop();
+        }
+    }
     match exponent {
         0..7 => {
             let whole = exponent as usize + 1;

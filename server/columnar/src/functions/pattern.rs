@@ -6,7 +6,7 @@ use super::dates::{
     write_padded, write_year,
 };
 use super::kernel::Writer;
-use super::zone::{Zone, parse_offset};
+use super::zone::Zone;
 
 const MONTHS: [&str; 12] = [
     "January",
@@ -45,15 +45,77 @@ enum Item {
     },
     /// Digits of the second after its point.
     Fraction(usize),
-    /// `VV`, `z` or `O`: the zone by its name, which is always UTC when writing.
+    /// `VV` or `z`: the zone by its name, which is always UTC when writing.
     ZoneName(&'static str),
-    /// `X`, `x` and `Z`: the text for UTC, and whether the offset has a colon.
+    /// `O`: `GMT+8`, or `GMT+08:00` in full.
+    FromGmt {
+        full: bool,
+    },
+    /// `X`, `x` and `Z`: the text for UTC, and how it writes the others.
     Offset {
         zero: &'static str,
-        colon: bool,
+        form: Offset,
     },
     /// What stands in square brackets.
     Optional(Vec<Item>),
+}
+
+/// The parts of an offset after its two digits for the hour.
+#[derive(Clone, Copy)]
+struct Offset {
+    colon: bool,
+    needs_minute: bool,
+    takes_second: bool,
+}
+
+impl Offset {
+    /// The offset inside the name of a zone, such as `UTC+01:00`.
+    const IN_NAME: Self = Self::new(5);
+
+    /// The form that this many letters `X` ask for.
+    const fn new(letters: usize) -> Self {
+        Self {
+            colon: letters == 3 || letters == 5,
+            needs_minute: letters > 1,
+            takes_second: letters > 3,
+        }
+    }
+
+    /// Reads `+hh`, then perhaps minutes and seconds, and gives the seconds and the rest.
+    fn read(self, text: &str) -> Option<(i64, &str)> {
+        let sign = match text.as_bytes().first()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let (hours, mut rest) = two_digits(&text[1..])?;
+        let mut parts = [0; 2];
+        let count = 1 + self.takes_second as usize;
+        for (place, part) in parts[..count].iter_mut().enumerate() {
+            let after = match self.colon {
+                true => rest.strip_prefix(':'),
+                false => Some(rest),
+            };
+            match after.and_then(two_digits) {
+                Some(found) => (*part, rest) = found,
+                None if place == 0 && self.needs_minute => return None,
+                None => break,
+            }
+        }
+        offset(sign, hours, parts).map(|seconds| (seconds, rest))
+    }
+}
+
+fn two_digits(text: &str) -> Option<(i64, &str)> {
+    let digits = text.get(..2)?;
+    let are_digits = digits.bytes().all(|byte| byte.is_ascii_digit());
+    are_digits.then(|| Some((digits.parse().ok()?, &text[2..])))?
+}
+
+/// Seconds east of UTC, up to 18 hours.
+fn offset(sign: i64, hours: i64, [minutes, seconds]: [i64; 2]) -> Option<i64> {
+    let total = hours * 3600 + minutes * 60 + seconds;
+    (minutes < 60 && seconds < 60 && total <= 18 * 3600).then_some(sign * total)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -251,8 +313,8 @@ fn letters(letter: char, count: usize, has_era: bool, reading: bool) -> Result<I
         ))
     };
     match letter {
-        'y' | 'u' => {
-            let field = if letter == 'y' && has_era {
+        'y' => {
+            let field = if has_era {
                 Field::YearOfEra
             } else {
                 Field::Year
@@ -293,23 +355,23 @@ fn letters(letter: char, count: usize, has_era: bool, reading: bool) -> Result<I
         'z' if reading => only_written(),
         'z' if count <= 3 => Ok(Item::ZoneName("UTC")),
         'z' if count == 4 => Ok(Item::ZoneName("Coordinated Universal Time")),
-        'O' if count == 1 || count == 4 => Ok(Item::ZoneName("GMT")),
+        'O' if count == 1 || count == 4 => Ok(Item::FromGmt { full: count == 4 }),
         'X' if count <= 5 => Ok(Item::Offset {
             zero: "Z",
-            colon: count == 3 || count == 5,
+            form: Offset::new(count),
         }),
         'x' if count <= 5 => Ok(Item::Offset {
             zero: ["+00", "+0000", "+00:00", "+0000", "+00:00"][count - 1],
-            colon: count == 3 || count == 5,
+            form: Offset::new(count),
         }),
         'Z' if count <= 3 => Ok(Item::Offset {
             zero: "+0000",
-            colon: false,
+            form: Offset::new(2),
         }),
-        'Z' if count == 4 => Ok(Item::ZoneName("GMT")),
+        'Z' if count == 4 => Ok(Item::FromGmt { full: true }),
         'Z' if count == 5 => Ok(Item::Offset {
             zero: "Z",
-            colon: true,
+            form: Offset::new(5),
         }),
         'F' | 'a' | 'S' | 'V' | 'z' | 'O' | 'X' | 'x' | 'Z' => too_many(),
         _ => Err(format!(
@@ -409,6 +471,7 @@ fn write_items(items: &[Item], out: &mut Writer, moment: &Moment) {
                 write_padded(out, nanos / 10i64.pow(9 - *digits as u32), *digits);
             }
             Item::ZoneName(name) => out.push(name),
+            Item::FromGmt { .. } => out.push("GMT"),
             Item::Offset { zero, .. } => out.push(zero),
             Item::Optional(items) => write_items(items, out, moment),
         }
@@ -466,26 +529,22 @@ fn read_items<'a>(items: &[Item], mut text: &'a str, found: &mut Found) -> Optio
                 &text[count..]
             }
             Item::ZoneName(_) => {
-                let length = text
-                    .find(|char: char| !char.is_ascii_alphanumeric() && !"/_+-:".contains(char))
-                    .unwrap_or(text.len());
-                found.zone = Some(Zone::parse(&text[..length])?);
-                &text[length..]
+                let (zone, rest) = read_zone(text)?;
+                found.zone = Some(zone);
+                rest
             }
-            Item::Offset { zero, colon } => {
-                if *zero == "Z" && text.starts_with(['Z', 'z']) {
-                    found.zone = Some(Zone::Fixed(0));
-                    &text[1..]
-                } else {
-                    let length = match (zero.len(), colon) {
-                        (_, true) => 6,
-                        (3, false) => 3,
-                        (1, false) if text.len() < 5 => 3,
-                        _ => 5,
-                    };
-                    found.zone = Some(Zone::Fixed(parse_offset(text.get(..length)?)?));
-                    &text[length..]
-                }
+            Item::FromGmt { full } => {
+                let (offset, rest) = read_from_gmt(text, *full)?;
+                found.zone = Some(Zone::Fixed(offset));
+                rest
+            }
+            Item::Offset { zero, form } => {
+                let (offset, rest) = match text.strip_prefix(['Z', 'z']) {
+                    Some(rest) if *zero == "Z" => (0, rest),
+                    _ => form.read(text)?,
+                };
+                found.zone = Some(Zone::Fixed(offset));
+                rest
             }
             Item::Optional(items) => {
                 let mut attempt = found.clone();
@@ -500,6 +559,56 @@ fn read_items<'a>(items: &[Item], mut text: &'a str, found: &mut Found) -> Optio
         };
     }
     Some(text)
+}
+
+/// The text without this start, in upper or lower case.
+fn strip<'a>(text: &'a str, start: &str) -> Option<&'a str> {
+    let same = text.get(..start.len())?.eq_ignore_ascii_case(start);
+    same.then(|| &text[start.len()..])
+}
+
+/// A zone by its name, its offset, or both as in `UTC+01:00`.
+fn read_zone(text: &str) -> Option<(Zone, &str)> {
+    let end = |char: char| !char.is_ascii_alphanumeric() && !"/_+-".contains(char);
+    let (name, rest) = text.split_at(text.find(end).unwrap_or(text.len()));
+    let after = ["UTC", "GMT", "UT"]
+        .iter()
+        .find_map(|start| strip(text, start))
+        .unwrap_or(text);
+    if after.starts_with(['+', '-']) {
+        let (offset, rest) = Offset::IN_NAME.read(after)?;
+        return Some((Zone::Fixed(offset), rest));
+    }
+    Some((Zone::parse(name).or_else(|| Zone::in_any_case(name))?, rest))
+}
+
+/// `GMT`, and after it perhaps an offset: `+8` or `-3:30`, or always `+08:00` in full.
+fn read_from_gmt(text: &str, full: bool) -> Option<(i64, &str)> {
+    let rest = strip(text, "GMT")?;
+    let sign = match rest.as_bytes().first() {
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => return Some((0, rest)),
+    };
+    if full {
+        return Offset::IN_NAME.read(rest);
+    }
+    let digits = &rest[1..];
+    let count = digits
+        .bytes()
+        .take(2)
+        .take_while(u8::is_ascii_digit)
+        .count();
+    let hours = digits[..count].parse().ok()?;
+    let mut rest = &digits[count..];
+    let mut parts = [0; 2];
+    for part in &mut parts {
+        match rest.strip_prefix(':').and_then(two_digits) {
+            Some(found) => (*part, rest) = found,
+            None => break,
+        }
+    }
+    offset(sign, hours, parts).map(|seconds| (seconds, rest))
 }
 
 impl Number {

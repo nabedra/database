@@ -166,16 +166,7 @@ fn product(a: i128, b: i128, drop: i32) -> Option<i128> {
         };
         return fits(value, 38).then_some(value);
     }
-    let value = i256::from_i128(a).wrapping_mul(i256::from_i128(b));
-    // PySpark keeps 39 digits of a product before it rounds to the scale of the result.
-    let extra = value.wrapping_abs().checked_ilog10()? as i32 + 1 - 39;
-    if extra <= 0 {
-        return settle(value, drop);
-    }
-    if extra >= drop {
-        return None;
-    }
-    settle(wide_half_up(value, wide_power(extra)), drop - extra)
+    settle(i256::from_i128(a).wrapping_mul(i256::from_i128(b)), drop)
 }
 
 pub(super) fn divide(args: Args, sizes: Decimals) -> Result<Bound> {
@@ -187,14 +178,6 @@ pub(super) fn divide(args: Args, sizes: Decimals) -> Result<Bound> {
     let data_type = reduced(p1 - s1 + s2 + scale, scale);
     let scale = size(&data_type);
     let raise = scale + s2 - s1;
-    // From this divisor on, PySpark's first rounding, to 38 digits after the point, can turn a
-    // little less than a half into a half.
-    let twice = power(38 - scale);
-    let plain = if scale == 38 {
-        u128::MAX
-    } else {
-        twice as u128
-    };
     let to = data_type.clone();
     args.strict(data_type, false, move |values, rows, nulls| {
         let a = values[0].side::<Decimal128Type>();
@@ -205,9 +188,7 @@ pub(super) fn divide(args: Args, sizes: Decimals) -> Result<Bound> {
             if b == 0 {
                 return Err(Error::DivisionByZero);
             }
-            if let Some(a) = raise_a.and_then(|raise| a.checked_mul(raise))
-                && b.unsigned_abs() < plain
-            {
+            if let Some(a) = raise_a.and_then(|raise| a.checked_mul(raise)) {
                 let (whole, rest) = (a / b, (a % b).abs());
                 let up = rest >= b.abs() - rest;
                 let sign = if (a < 0) == (b < 0) { 1 } else { -1 };
@@ -217,35 +198,27 @@ pub(super) fn divide(args: Args, sizes: Decimals) -> Result<Bound> {
                     false => Err(Error::Overflow("div")),
                 };
             }
-            wide_quotient(a, b, raise, twice).ok_or(Error::Overflow("div"))
+            wide_quotient(a, b, raise).ok_or(Error::Overflow("div"))
         })?;
         Ok(output(out, nulls, &to))
     })
 }
 
-fn wide_quotient(a: i128, b: i128, raise: i32, twice: i128) -> Option<i128> {
+fn wide_quotient(a: i128, b: i128, raise: i32) -> Option<i128> {
     let (a, b) = (i256::from_i128(a), i256::from_i128(b));
     let (over, under) = match raise {
         // Over 76 digits divided by at most 38 can't give a result that fits.
         0.. => (a.checked_mul(wide_power(raise))?, b),
         _ => (a, b.checked_mul(wide_power(-raise))?),
     };
-    let negative = over.is_negative() != under.is_negative();
-    let under = under.wrapping_abs();
-    let (whole, rest) = over.wrapping_abs().wrapping_div_rem(under);
-    let short = under.wrapping_sub(rest).wrapping_sub(rest);
-    let up = !short.is_positive()
-        || (twice > 1
-            && short
-                .checked_mul(i256::from_i128(twice))
-                .is_some_and(|short| short <= under));
-    let whole = if up {
-        whole.wrapping_add(i256::ONE)
+    let one = under.wrapping_abs();
+    let value = if under.is_negative() {
+        over.wrapping_neg()
     } else {
-        whole
+        over
     };
-    let value = whole.to_i128().filter(|value| fits(*value, 38))?;
-    Some(if negative { -value } else { value })
+    let value = wide_half_up(value, one).to_i128();
+    value.filter(|value| fits(*value, 38))
 }
 
 pub(super) fn remainder(args: Args, sizes: Decimals) -> Result<Bound> {

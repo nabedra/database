@@ -40,6 +40,20 @@ impl Zone {
         text.parse().ok().map(Self::Named)
     }
 
+    /// Finds a name whatever its letters are, upper or lower case.
+    pub fn in_any_case(name: &str) -> Option<Self> {
+        if ["Z", "UTC", "GMT", "UT"]
+            .iter()
+            .any(|utc| utc.eq_ignore_ascii_case(name))
+        {
+            return Some(Self::Fixed(0));
+        }
+        let mut zones = chrono_tz::TZ_VARIANTS.iter();
+        zones
+            .find(|zone| zone.name().eq_ignore_ascii_case(name))
+            .map(|zone| Self::Named(*zone))
+    }
+
     /// Seconds east of UTC at a moment.
     fn offset(self, seconds: i64) -> i64 {
         let zone = match self {
@@ -94,7 +108,7 @@ fn within_rules(seconds: i64) -> i64 {
 }
 
 /// Reads an offset: `+h`, `+hh`, `+hhmm`, `+hhmmss`, or its parts with a colon between them.
-pub(super) fn parse_offset(text: &str) -> Option<i64> {
+fn parse_offset(text: &str) -> Option<i64> {
     let sign = match text.as_bytes().first()? {
         b'+' => 1,
         b'-' => -1,
