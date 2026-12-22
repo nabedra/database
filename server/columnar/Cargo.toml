@@ -15,4 +15,9 @@ arrow-buffer = "=60.1.0"
 arrow-ipc = { version = "=60.1.0", default-features = false }
 arrow-schema = "=60.1.0"
 arrow-select = "=60.1.0"
+num-bigint = { version = "=0.5.1", default-features = false }
 hashbrown = { version = "=0.17.1", default-features = false }
+
+[dev-dependencies]
+# The examples exchange tables with DuckDB.
+parquet = { version = "=60.1.0", default-features = false, features = ["arrow"] }

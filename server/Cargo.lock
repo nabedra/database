@@ -1888,6 +1888,8 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "hashbrown",
+ "num-bigint",
+ "parquet",
 ]
 
 [[package]]

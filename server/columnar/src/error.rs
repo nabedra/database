@@ -20,6 +20,11 @@ pub enum Error {
     Resources {
         needed: u64,
     },
+    /// An error in making one column of the result.
+    Column {
+        column: String,
+        error: Box<Error>,
+    },
     Io(std::io::Error),
     Arrow(ArrowError),
 }
@@ -32,6 +37,7 @@ impl std::fmt::Display for Error {
             Self::Invalid { value, to } => write!(f, "'{value}' is not a {to}"),
             Self::Type(message) => f.write_str(message),
             Self::Resources { needed } => write!(f, "needs {needed} bytes of temporary disk"),
+            Self::Column { column, error } => write!(f, "'{column}': {error}"),
             Self::Io(error) => error.fmt(f),
             Self::Arrow(error) => error.fmt(f),
         }
