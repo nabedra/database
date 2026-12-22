@@ -10,13 +10,11 @@ import { test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
-// DR-11/DR-13: the fixed shortcut never creates a database and restarts safely.
-// The fixture's doctor sees only the control object, like nabedra-db doctor.
+// What the CLI says when a database, its settings or its auth file are not as they were.
 const run = promisify(execFile)
 const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url))
 const storage = "s3://test-bucket/fixed/"
-const shortcut = (...extra) => ["serve", "--mode", "fixed", "--storage", storage, "--region", "eu-west-1", ...extra]
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "nabedra-ts-fixed-"))
@@ -40,12 +38,9 @@ async function fixture(t) {
   }
   const count = async (name = "launches") => existsSync(join(store, name + ".jsonl"))
     ? (await readFile(join(store, name + ".jsonl"), "utf8")).trim().split("\n").length : 0
-  const snapshot = async () => Object.fromEntries(await Promise.all((await readdir(store))
-    .filter(name => !name.endsWith(".jsonl")).map(async name => [name, await readFile(join(store, name), "utf8")])))
-  const args = list => list[0] === "serve" ? [...list, "--local-workers", "0"] : list
   const finished = async (cwd, list, extra = {}) => {
     try {
-      const { stdout, stderr } = await run(process.execPath, [cli, "database", ...args(list)],
+      const { stdout, stderr } = await run(process.execPath, [cli, "database", ...list],
         { cwd, env: { ...env, ...extra }, timeout: 15_000 })
       return { code: 0, stdout, stderr }
     } catch (error) {
@@ -53,7 +48,7 @@ async function fixture(t) {
     }
   }
   const launched = async (cwd, list) => {
-    const child = spawn(process.execPath, [cli, "database", ...args(list)],
+    const child = spawn(process.execPath, [cli, "database", ...list],
       { cwd, env, stdio: ["ignore", "pipe", "pipe"] })
     let stderr = ""
     child.stderr.on("data", chunk => { stderr += chunk })
@@ -74,120 +69,34 @@ async function fixture(t) {
     assert.equal(result.code, 0, result.stderr)
     return JSON.parse(result.stdout)
   }
-  return { store, directory, count, snapshot, finished, launched, init }
+  /** An OLTP database, whose API process the CLI itself looks after. */
+  const oltp = async cwd => {
+    const { config } = await init(cwd)
+    await writeFile(config, JSON.stringify({ version: 1, engine: "oltp", bind: "127.0.0.1:0", database: "app",
+      auth_file: "nabedra-database.auth.json", topology: { mode: "local", data_dir: "data" } }))
+  }
+  return { directory, count, finished, launched, init, oltp }
 }
 
-test("DR-11 a fresh directory never creates a database, even on a native prefix", { timeout: 60_000 }, async t => {
-  const { store, directory, count, snapshot, finished } = await fixture(t)
-  // Native prefix: a catalog without a control object, which doctor cannot see.
-  await writeFile(join(store, "catalog.json"), "{\"native\":true}")
-  for (const prefix of ["native", "managed"]) {
-    if (prefix === "managed") await writeFile(join(store, "control.json"), "{\"managed\":true}")
-    const before = await snapshot()
-    for (const extra of [[], ["--cold-start"], ["--cluster-name", "Retained"]]) {
-      const app = await directory("fresh")
-      const result = await finished(app, shortcut(...extra))
-      assert.equal(result.code, 2, result.stderr)
-      assert(result.stderr.includes(`There is no nabedra-database.json in ${app}`), result.stderr)
-      assert(result.stderr.includes(`nabedra database init --mode fixed --storage ${storage} --region eu-west-1 --non-interactive`))
-      assert(result.stderr.includes(" and then: nabedra database serve --config nabedra-database.json"), result.stderr)
-      if (extra[0] === "--cluster-name") assert(result.stderr.includes("--cluster-name Retained"))
-      assert.deepEqual(await readdir(app), [])
-    }
-    assert.deepEqual(await snapshot(), before)
-  }
-  assert.deepEqual([await count(), await count("doctor")], [0, 0])
-})
-
-test("DR-11 a restart after shutdown needs an explicit cold start", { timeout: 60_000 }, async t => {
-  const { directory, count, finished, launched, init } = await fixture(t)
-  const app = await directory()
-  const files = await init(app)
-  const before = [await readFile(files.config), await readFile(files.auth_file)]
-  const start = `nabedra database serve --config ${join(app, "nabedra-database.json")}`
-  let result = await finished(app, shortcut("--cold-start"))
-  assert.equal(result.code, 2, result.stderr)
-  assert(result.stderr.includes(`has not run yet, so --cold-start does not apply. Start it with: ${start}`), result.stderr)
-  assert.equal(await count(), 0)
-  await launched(app, shortcut())
-  result = await finished(app, shortcut())
-  assert.equal(result.code, 2, result.stderr)
-  assert(result.stderr.includes("A restart needs --cold-start, which fences any server still using this storage. "
-    + `Once its previous server has stopped, start it with: ${start} --cold-start`), result.stderr)
-  assert.equal(await count(), 1)
-  await launched(app, shortcut("--cold-start"))
-  await launched(app, ["serve", "--config", "nabedra-database.json", "--cold-start"])
-  assert.equal(await count(), 3)
-  assert.deepEqual([await readFile(files.config), await readFile(files.auth_file)], before)
-})
-
-test("DR-11 an init-only setup over a native prefix is refused", { timeout: 60_000 }, async t => {
-  const { store, directory, count, snapshot, finished, init } = await fixture(t)
-  const app = await directory()
-  await init(app)
-  await writeFile(join(store, "catalog.json"), "{\"native\":true}")
-  const before = await snapshot()
-  let result = await finished(app, shortcut())
-  assert.equal(result.code, 2, result.stderr)
-  assert(result.stderr.includes(`${storage} already holds data that this new setup cannot open, for example a `
-    + "database served by nabedra-db serve. The server refused it."), result.stderr)
-  assert.deepEqual([await snapshot(), await count()], [before, 1])
-  assert(existsSync(join(app, "nabedra-database.json")))
-  result = await finished(app, ["serve", "--config", "nabedra-database.json"])
-  assert.equal(result.code, 2, result.stderr)
-  assert.match(result.stderr, /A prefix served by nabedra-db serve opens only with nabedra-db serve/)
-  assert.deepEqual(await snapshot(), before)
-  assert(result.stderr.includes("nabedra-db: the storage prefix holds a standalone catalog; reopen it with nabedra-db serve\n"))
-})
-
-test("DR-11 the wrong-directory recovery command runs from the original directory", { timeout: 60_000 }, async t => {
-  const { directory, count, finished, launched, init } = await fixture(t)
-  const app = await directory()
-  await init(app)
-  await launched(app, shortcut("--cluster-name", "Retained"))
-  const result = await finished(await directory("elsewhere"), shortcut("--cluster-name", "Retained"))
-  assert.equal(result.code, 2, result.stderr)
-  const command = /its nabedra-database\.json and run: (.*?) \(only once/.exec(result.stderr)[1]
-  assert.equal(command, "nabedra database serve --config nabedra-database.json --cluster-name Retained --cold-start")
-  await launched(app, command.split(" ").slice(2))
-  assert.equal(await count(), 2)
-})
-
-test("DR-11 the restart command keeps the cluster name", { timeout: 60_000 }, async t => {
-  const { directory, finished, launched, init } = await fixture(t)
-  const app = await directory()
-  await init(app)
-  await launched(app, shortcut("--cluster-name", "Retained"))
-  const result = await finished(app, shortcut("--cluster-name", "Retained"))
-  assert.equal(result.code, 2, result.stderr)
-  assert(result.stderr.includes(`${join(app, "nabedra-database.json")} --cluster-name Retained --cold-start`), result.stderr)
-  await launched(app, shortcut("--cluster-name", "Retained", "--cold-start"))
-})
-
-test("DR-11 reuse refuses mismatched settings and unreadable storage", { timeout: 60_000 }, async t => {
-  const { directory, count, finished, init } = await fixture(t)
-  const app = await directory()
-  await init(app)
-  const cases = [
-    [["serve", "--mode", "fixed", "--storage", "s3://test-bucket/other/", "--region", "eu-west-1"], {}, 2, /belongs to a different database/],
-    [shortcut(), { NABEDRA_TOKEN: "E".repeat(43) }, 2, /NABEDRA_TOKEN does not match the data token/],
-    [shortcut("--threads-per-worker", "8"), {}, 2, /was created with --threads-per-worker 4/],
-    [shortcut(), { FIXTURE_DOCTOR: "fail" }, 1, /Cannot read s3:\/\/test-bucket\/fixed\/ to check the database/],
-  ]
-  for (const [list, env, code, message] of cases) {
-    const result = await finished(app, list, env)
-    assert.equal(result.code, code, result.stderr)
-    assert.match(result.stderr, message)
+test("serve without a database says what to do", { timeout: 60_000 }, async t => {
+  const { directory, count, finished } = await fixture(t)
+  const app = await directory("fresh")
+  for (const extra of [[], ["--cold-start"], ["--cluster-name", "Retained"]]) {
+    const result = await finished(app, ["serve", ...extra])
+    assert.equal(result.code, 2, result.stderr)
+    assert.match(result.stderr, /There is no nabedra-database\.json here\..*nabedra database init/)
+    assert.deepEqual(await readdir(app), [])
   }
   assert.equal(await count(), 0)
 })
 
 test("DR-11 serve --config reports refusals", { timeout: 60_000 }, async t => {
-  const { directory, finished, launched, init } = await fixture(t)
+  const { directory, finished, launched, oltp } = await fixture(t)
   const app = await directory()
-  await launched(app, ["serve", "--config", (await init(app)).config])
+  await oltp(app)
+  await launched(app, ["serve"])
   const other = await directory("other")
-  await init(other)
+  await oltp(other)
   let result = await finished(other, ["serve", "--config", "nabedra-database.json"])
   assert.equal(result.code, 2, result.stderr)
   assert.match(result.stderr, /The storage holds a database this setup cannot open/)
@@ -209,7 +118,7 @@ test("DR-11 auth file errors name the file", { timeout: 60_000 }, async t => {
   const original = await readFile(auth)
   const restore = "Restore the original auth file from this database's first setup"
   await chmod(auth, 0o644)
-  let result = await finished(app, shortcut())
+  let result = await finished(app, ["serve"])
   assert.equal(result.code, 2, result.stderr)
   assert(result.stderr.includes(`The auth file ${auth} is readable by other users. Run: chmod 600 ${auth}`), result.stderr)
   await unlink(auth)

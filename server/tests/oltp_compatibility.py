@@ -62,7 +62,7 @@ class OlapServer(AbstractContextManager):
             config = example('fixed', storage, self.root / 'auth.json', threads=2, bind=f'127.0.0.1:{port}')
             protected_write(self.root / 'config.json', config)
             self.process = subprocess.Popen([sys.executable, '-m', 'nabedra.cli', 'database', 'serve',
-                '--config', str(self.root / 'config.json'), '--local-workers', '1', '--threads-per-worker', '2'],
+                '--config', str(self.root / 'config.json')],
                 env=self.env, stdout=subprocess.PIPE, stderr=self.diagnostics)
             message = announcement(self.process)
             assert message.get('event') == 'nabedra.serve.launched', message

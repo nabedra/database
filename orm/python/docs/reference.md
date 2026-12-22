@@ -132,34 +132,36 @@ The installed console command groups database administration under `database`:
 
 ```sh
 nabedra database init --help
-nabedra database serve --config nabedra-database.json
-nabedra database doctor --config nabedra-database.json
+nabedra database serve
+nabedra database invite
+nabedra database join 10.0.0.1:8000 --token-stdin
+nabedra database machines
+nabedra database leave
+nabedra database doctor
 nabedra database cluster --help
 nabedra --version
 ```
 
 `python -m nabedra database <command>` uses the same command parser.
 
-For a new fixed database, run `init` once with an empty S3 prefix.
+For a new database, run `init` once with an empty S3 prefix.
 
 ```sh
-nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
-  --region eu-west-1 --output nabedra-database.json --non-interactive
-nabedra database serve --config nabedra-database.json
+nabedra database init --storage s3://your-bucket/nabedra
+nabedra database serve
 ```
 
-Keep `nabedra-database.json` and the protected `nabedra-database.auth.json`.
-`init` gives each worker four threads, a 3 GiB memory budget and a 1 GiB task
-ceiling; use a host with at least 4 GiB of RAM.
+Keep `nabedra-database.json`, the protected `nabedra-database.auth.json` and
+`nabedra-database.key`. Use a host with at least 4 GiB of RAM.
 Set `NABEDRA_TOKEN` to the auth file's `data_token` for client requests.
-After every process from the previous run has stopped, restart with
-`nabedra database serve --config nabedra-database.json --cold-start`.
+After a stop, start it again with the same command. To add a machine, run
+`nabedra database invite` and then the two lines that it prints on the new one.
 See the [CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
-for S3 setup and supervised restarts.
+for S3 setup, more machines and restarts.
 
 The CLI uses `Nabedra` as the persisted cluster identifier for new clusters.
 To attach to a cluster created by the earlier CLI, preserve its existing name
-with `nabedra database serve --config nabedra-database.json --cluster-name MeshDB`.
+with `nabedra database serve --cluster-name MeshDB`.
 Use `--cluster-name` for any other existing identifier too. Names must match
 `[A-Za-z_][A-Za-z0-9_]{0,63}`. This flag selects the expected durable identity;
 it does not rename or migrate stored cluster records. Keep the existing cluster
