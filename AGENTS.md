@@ -2,7 +2,8 @@
 
 Nabedra Database is a Rust server (`server/`) built as one of three engines, OLAP, OLTP or Cache, with
 the storage engine `nabedra-kv` (`server/kv/`), the event log (`server/events/`) and ORMs for Python
-and TypeScript (`orm/`). Plans are in `plans/`. Guarantees, checks and evidence are in `docs/testing/`.
+and TypeScript (`orm/`). What users want is in `docs/product/`, and what 1.0 must guarantee in
+`docs/testing/1.0.0/`. Plans are in `plans/`. Guarantees, checks and evidence are in `docs/testing/`.
 
 These are the owner's standing rules, so no task prompt has to repeat them. A task prompt can change one
 for that task. Nothing else does.

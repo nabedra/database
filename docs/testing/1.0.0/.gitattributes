@@ -1,0 +1,3 @@
+# The freeze is a hash of the bytes, so these files keep the same line endings everywhere.
+*.csv text eol=lf
+RUBRIC-FREEZE.sha256 text eol=lf

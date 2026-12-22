@@ -30,6 +30,7 @@ orm/
   typescript/    TypeScript ORM and CLI
   cache-contract/  Behavior both Cache clients must share, with its test runner
 scripts/         Installer and acceptance runners that span components
+docs/product/    Use cases, journeys and architecture, in plain words
 docs/testing/    Test contracts, audits and recorded test runs
 plans/           Design plans and requirements
 ```
