@@ -1,8 +1,9 @@
 # The query a client sends
 
 Both ORMs build this and the server reads it. Whoever changes it changes all three in the same PR.
-[functions.json](functions.json) lists every function. `plan-vectors.json` holds queries with the exact
-JSON both ORMs must send, and the server's tests read the same file.
+[functions.json](functions.json) lists every function. [plan-vectors.json](plan-vectors.json) holds queries
+with the exact JSON both ORMs must send, and the server's tests read the same file. Its format is in
+[the README](../README.md#plan-vectors).
 
 ```json
 {"version": 2,
@@ -14,7 +15,17 @@ JSON both ORMs must send, and the server's tests read the same file.
    {"do": "limit", "rows": 10}]}
 ```
 
-It goes to `query.collect`, `query.count`, `query.explain`, `query.save` and the streams as `{"plan": …}`.
+| Operation | Takes | Gives |
+| --- | --- | --- |
+| `query.collect` | `{"plan"}`, or `{"next"}` for the next part. `"format": "arrow"` for Arrow | [A result](#results) |
+| `query.count` | `{"plan"}` | The number of rows |
+| `query.explain` | `{"plan"}` | Text |
+| `query.save` | `{"plan", "name", "mode": "create", "append", "replace" or "merge", "job": text or null}` | `{"rows": n}` |
+| `files.describe` | `{"files", "format"}` | `{"columns": [[name, type]…]}` |
+| `/v1/streams` and `/v1/stream-snapshots` | `"plan"` in place of `table_id` and `query` | Batches as `{"columns", "values"}`, or Arrow |
+
+`create` refuses a name that exists. `merge` replaces the rows with the same key and adds the others. A job
+that already finished changes nothing when it is sent again.
 
 ## Where rows come from
 
@@ -41,7 +52,25 @@ in the result and in messages, so two tables can have the same names.
 | `{"do": "union", "with": {"from", "steps"}}` | The rows of both, repeated ones too. Same number and types of columns |
 | `{"do": "explode", "column": n}` | One row for each item of a list |
 
-`with_columns` is a `select` that names every column. It is not a step of its own.
+Each call in the ORM is one step, in the order it was written. Nothing is joined together or left out, and
+`steps` is there also when it is empty. Three calls are written with `select`:
+
+- `with_columns` names every column. A column with the name of another takes its place, and new ones go last.
+- A join `on` a name is a `join` with `eq`, then a `select` that keeps the column once, in its place on the
+  left. Its value is the left one for `inner` and `left`, the right one for `right`, and
+  `["fill_null", left, right]` for `full`. `semi` and `anti` need no `select`.
+- When the table has its columns in another order than the model, or more of them, the first step is a
+  `select` that puts them in the order of the model.
+
+What a step can hold:
+
+- Totals and `over` go in `select` only. One `select` has totals or `over`, not both. Outside the total, a
+  column with a total has only values and other totals: `sum(a) / sum(b)`, but not `a / sum(b)`.
+- `explode` puts the item in the place of the list, with its name. An empty list gives no row.
+- `union` goes by position and keeps the names of the left side. Numbers of different size become the wider.
+- `skip` leaves out the first rows, with `per` those of each value.
+- `"bad_rows": "keep"` adds a last column `bad_row`, `text?`, with the text of the row. The other columns are
+  empty in that row, so the ORM sends all their types with `?`.
 
 ## Expressions
 
@@ -52,6 +81,29 @@ in the result and in messages, so two tables can have the same names.
 | `["mul", a, b]` | A function of `functions.json` with its arguments. Options such as a unit or a pattern are plain JSON values |
 | `["over", total, {"per": […], "order": […], "last": {"rows": 7} or {"seconds": 604800}}]` | A total or a rank over other rows, without joining them into one. All three options can be left out |
 
+A value takes the type of the column it meets: with a decimal column `10` is `["decimal", "10"]`, and with a
+float one `["float", 10]`. A decimal or a float that meets an int column keeps its own type. Without a column,
+as in `when(a, 1).otherwise(0)`, the values decide together. `"NaN"`, `"Infinity"` and `"-Infinity"` are floats.
+
+**Arguments and options.** What can be a column is an expression, such as the length in `slice`. The rest are
+plain values after the arguments: a unit, a pattern, a zone, the name of a field, the new text in
+`replace_matches`, the part in `percentile`, the number in `buckets`, the digits and scale in `to_decimal`. The
+ones that can be left out go last, together in one object, which is only there when it has something:
+
+| Functions | Object |
+| --- | --- |
+| `round` | `{"digits": 1}`. Without it, 0 |
+| `extract` | `{"group": 2}`. Without it, the whole match |
+| `count_distinct`, `percentile` | `{"error": 0.01}` |
+| `previous`, `next` | `{"offset": 2, "default": expression}`. Without them, 1 and empty |
+| `to_date`, `to_timestamp` | `{"pattern": "dd/MM/yyyy", "errors": "null"}` |
+| `to_int`, `to_float`, `to_decimal`, `to_bool` | `{"errors": "null"}` |
+
+- `["when", condition, value, condition, value, otherwise?]` is flat. `["is_in", a, value, value…]` too.
+- `over` always has its object, `{}` when it is the whole result. `order` is written as `by` in `sort`.
+- Patterns of dates are PySpark's: `yyyy-MM-dd HH:mm:ss`.
+- A date plus a number of days is `add_days`, and a timestamp plus seconds is `add_seconds`.
+
 A `last` in rows counts this row too. Without `last`, an order means from the first row to this one, with
 equal rows included, as in SQL.
 
@@ -59,7 +111,42 @@ equal rows included, as in SQL.
 
 `text`, `int` (64 bits, or `int32`, `int16`, `int8`), `float` (64 bits, or `float32`), `decimal(digits, scale)`
 up to 38 digits, `bool`, `date`, `timestamp` (microseconds, UTC), `bytes`, `list(type)`, `record{name: type}`.
-A type followed by `?` can be empty.
+A type followed by `?` can be empty. A decimal without digits in the model is `decimal(18,4)`, which fits in 64
+bits.
+
+**Results of functions.** `functions.json` has the kind. This is the exact type:
+
+| Of | Type |
+| --- | --- |
+| Two ints | The larger size. `div` gives `float` |
+| An int or a float with a float | `float`, or `float32` when both are |
+| `add`, `sub` of decimals `(p1,s1)`, `(p2,s2)` | scale `s = max(s1,s2)`, digits `max(p1-s1, p2-s2) + s + 1` |
+| `mul` | scale `s1+s2`, digits `p1+p2+1` |
+| `div` | scale `s = max(6, s1+p2+1)`, digits `p1-s1+s2+s` |
+| `mod` | scale `s = max(s1,s2)`, digits `min(p1-s1, p2-s2) + s` |
+| `when`, `fill_null`, `greatest`, `least`, `union` | The type that holds all: scale `s = max(s1,s2)`, digits `max(p1-s1, p2-s2) + s` |
+| `sum` | `int` for any int, `float` for any float, `decimal(38, same scale)` |
+| `avg`, `percentile` | `float`, or a decimal with 4 more digits and 4 more scale, up to 38 |
+
+- An int that meets a decimal counts as `(20,0)`, `int32` as `(10,0)`, `int16` as `(5,0)` and `int8` as `(3,0)`. A
+  value has the digits it is written with: `0.05` is `(2,2)`.
+- With more than 38 digits, the scale becomes `max(38 - (digits - scale), min(scale, 6))` and the digits 38. The
+  value is rounded, a half away from zero. These rules are PySpark's.
+
+**When a result can be empty.** When an argument can, apart from these:
+
+| Function | Can be empty |
+| --- | --- |
+| `null_if`, `extract`, `list_get`, anything with `"errors": "null"`, `when` without a last value | Always |
+| `previous`, `next` | Always without a `default`. With one, as their column |
+| `stddev`, `variance`, `correlation` | Always, because they need two values |
+| `fill_null` | As its second argument |
+| `greatest`, `least` | Only when all their arguments can |
+| `count_rows`, `count`, `count_distinct`, `to_list`, `is_null`, `same_as`, ranks | Never |
+| Other totals | Also when the `select` has no group, because there can be no rows |
+
+After a join, the columns of the side that can be missing can be empty: the right ones for `left`, the left ones
+for `right` and all for `full`.
 
 ## Tables and rows
 
@@ -67,8 +154,12 @@ A type followed by `?` can be empty.
 | --- | --- |
 | `table.create` | `{"name", "columns": [[name, type]…], "key", "format": "parquet"}`. `table.describe` gives the same back, in the same order |
 | `table.insert_many` | `{"table_id", "columns": [name…], "values": [[…]…]}`, by column as in a result |
+| `table.load` | `{"table_id", "files", "format", "bad_rows": "stop" or "skip"}`. Gives `{"files": n, "rows": n, "bad_rows": n}`, of the files that weren't loaded before |
 | `table.add_column` | `{"table_id", "column": [name, type]}`. The type ends with `?`, because the old rows have no value |
 
+- A description is `{"id", "name", "columns", "key", "format"}`. `key` is null in a table that `query.save` made.
+- `table.get`, `table.update`, `table.upsert` and `table.insert` keep their rows as JSON objects, with the values in
+  the forms below.
 - A column whose type has no `?` refuses an empty value, and the message names it.
 - An OLTP table takes `text`, `int`, `float` and `bool`, and refuses the others by name.
 - These replace `schema`, `rows`, `utf8`, `int64` and `float64`. The server takes both forms until both ORMs
@@ -85,7 +176,10 @@ A type followed by `?` can be empty.
 - Bytes are base64, a list is a JSON list and a record is a JSON object. A float that JSON has no number for is
   `"NaN"`, `"Infinity"` or `"-Infinity"`.
 - `next` is null at the end. Otherwise it asks for the next part of the same result, from the same moment.
-- An ORM that can read Arrow asks for `"format": "arrow"` and gets Arrow batches.
+- The next part is `query.collect` with `{"next": text}` and nothing else. A `next` can be asked for twice, so a
+  lost answer costs one more request.
+- An ORM that can read Arrow asks for `"format": "arrow"` and gets Arrow batches: the body is one Arrow stream of
+  type `application/vnd.apache.arrow.stream`, and the header `X-Nabedra-Next` has `next`. Errors are JSON as always.
 
 ## Rules
 
@@ -101,5 +195,16 @@ These are the documented rules the records ask for. Where PySpark 4 and DuckDB d
 - Texts compare by their UTF-8 bytes.
 - The server checks every type again. A plan it doesn't accept is refused before any file is read, with
   the step, the column's name and what would be right.
-- A table in an OLTP database takes `where`, `select` of plain columns, `sort` and `limit`. Any other step
-  is refused with a message that says it needs an OLAP table.
+- A table in an OLTP database takes `where`, `select` of plain columns, `sort` by plain columns, and `limit` with
+  `skip`. Its conditions are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `between`, `is_in`, `is_null`, `and`, `or` and `not`. Any
+  other step or function is refused with a message that says it needs an OLAP table.
+
+## Mistakes
+
+Both ORMs find these while the query is built, and give the same message. `plan-vectors.json` has them.
+
+- An answer whose type says it can't be empty is refused when the table above says it can. `.optional()` or
+  `.fill_null()` settles it. An answer without a model or a shape isn't checked.
+- A misspelled name gets the closest one: the fewest letters to add, remove or change, without looking at
+  capitals, and at most one in three of what was written, or one. The first one wins a tie. When none is close,
+  the message lists them all.
