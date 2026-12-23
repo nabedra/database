@@ -1,0 +1,323 @@
+id	language	counted	error	line	requests	fix accepted	same meaning	message
+W01	python	yes	QueryError	ok	-	yes	yes	Order has no column "contry". Did you mean "country"?
+W01	typescript	yes	QueryError	ok	-	yes	yes	orders has no column "contry". Did you mean "country"?
+W02	python	yes	QueryError	ok	-	yes	yes	"country" is text, so it can't be compared with 5. Write "5".
+W02	typescript	yes	QueryError	ok	-	yes	yes	"country" is text, so it can't be compared with 5. Write "5".
+W03	python	no	QueryError	ok	-	-	-	"day" is a date, so it can't be compared with 20260101. Write date(2026, 1, 1).
+W03	typescript	no	QueryError	ok	-	-	-	"day" is a date, so it can't be compared with 20260101. Write "2026-01-01".
+W04	python	no	QueryError	ok	-	-	-	"price" is a decimal, so it can't be compared with "ten". Write a decimal.
+W04	typescript	no	QueryError	ok	-	-	-	"price" is a decimal, so it can't be compared with "ten". Write a decimal, such as "10.00".
+W05	python	no	QueryError	ok	-	yes	yes	where() needs a condition, and "price" is a decimal. Write a comparison, such as column > 0.
+W05	typescript	no	QueryError	ok	-	yes	yes	where() needs a condition, and "price" is a decimal. Write a comparison, such as column.gt(0).
+W06	python	no	QueryError	ok	-	yes	yes	Nothing equals an empty value. Write column.is_null().
+W06	typescript	no	QueryError	ok	-	yes	yes	Nothing equals an empty value. Write column.isNull().
+W07	python	yes	QueryError	ok	-	yes	yes	where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+W07	typescript	yes	QueryError	ok	-	no	no	where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+W08	python	yes	QueryError	ok	-	yes	yes	A column has no value yet, so and, or, not, if and in can't use it. Write a & b, a | b, ~a, when(a, x).otherwise(y), column.between(1, 5) or column.is_in([...]).
+W08	typescript	yes	QueryError	ok	-	yes	no	where() takes conditions, not 0. Write it with columns, such as s => s.country.eq("ES").
+W10	python	no	QueryError	ok	-	yes	yes	where() takes conditions, not text. Write it with columns, such as col.country == "ES".
+W10	typescript	no	QueryError	ok	-	yes	yes	where() takes conditions, not text. Write it with columns, such as s => s.country.eq("ES").
+W11	python	no	QueryError	ok	-	no	no	Customer.country is not in this step. Did you forget to join Customer?
+W11	typescript	no	QueryError	ok	-	no	no	customers.country is not in this step. Did you forget to join customers?
+W12	python	no	QueryError	ok	-	yes	yes	isin() is .is_in([...]) here.
+W12	typescript	no	QueryError	ok	-	yes	yes	isin() is .isIn([...]) here.
+W13	python	no	QueryError	ok	-	yes	yes	filter() is where(condition) here.
+W13	typescript	no	QueryError	ok	-	yes	yes	filter() is where(condition) here.
+W14	python	yes	QueryError	ok	-	yes	yes	"country" is text, so it can't be compared with 1. Write "1".
+W14	typescript	yes	QueryError	ok	-	yes	yes	"country" is text, so it can't be compared with 1. Write "1".
+W15	python	no	QueryError	ok	-	-	-	is_in() needs a list. Write is_in(["ES"]).
+W15	typescript	no	QueryError	ok	-	-	-	isIn() needs a list. Write isIn(["ES"]).
+W16	python	yes	QueryError	ok	-	yes	yes	"price" is a decimal, so it can't be compared with "low". Write a decimal.
+W16	typescript	yes	QueryError	ok	-	yes	yes	"price" is a decimal, so it can't be compared with "low". Write a decimal, such as "10.00".
+W17	python	no	QueryError	ok	-	yes	yes	A column has no value yet, so and, or, not, if and in can't use it. Write a & b, a | b, ~a, when(a, x).otherwise(y), column.between(1, 5) or column.is_in([...]).
+W17	typescript	no	QueryError	ok	-	yes	no	where() got false, not a condition. JavaScript worked it out by itself: write column.eq(value), not column === value.
+W18	python	no	QueryError	ok	-	-	-	"paid" is a bool, so it can't be compared with "yes". Write True or False.
+W18	typescript	no	QueryError	ok	-	-	-	"paid" is a bool, so it can't be compared with "yes". Write true or false.
+S01	python	yes	QueryError	ok	-	yes	yes	Order has no column "prise". Did you mean "price"?
+S01	typescript	yes	QueryError	ok	-	yes	yes	orders has no column "prise". Did you mean "price"?
+S02	python	no	QueryError	ok	-	yes	yes	Order has no column "quantty". Did you mean "quantity"?
+S02	typescript	no	QueryError	ok	-	yes	yes	orders has no column "quantty". Did you mean "quantity"?
+S03	python	no	QueryError	ok	-	-	-	sum() is a total of a total, which takes two steps. Put the first one in select(), and this one in the next select().
+S03	typescript	no	QueryError	ok	-	-	-	sum() is a total of a total, which takes two steps. Put the first one in select(), and this one in the next select().
+S04	python	yes	QueryError	ok	-	yes	yes	This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+S04	typescript	yes	QueryError	ok	-	yes	yes	This mixes a total with a column of each row. Write column.sum().over() to have the total next to each row.
+S06	python	no	QueryError	ok	-	yes	yes	A calculation needs a name. Write select(total=...) for the calculation on "price".
+S06	typescript	no	QueryError	ok	-	no	no	select() takes an object with a name for each column. Write select({ total: column.sum() }).
+S07	python	no	QueryError	ok	-	yes	yes	select() takes columns, not text. Write col.country.
+S07	typescript	no	QueryError	ok	-	no	no	select() takes an object with a name for each column. Write select({ total: column.sum() }).
+S08	python	yes	QueryError	ok	-	no	no	"place" looks at other rows with over(), and other columns are totals. Put the totals in this select(), and over() in the next one.
+S08	typescript	yes	QueryError	ok	-	no	no	"place" looks at other rows with over(), and other columns are totals. Put the totals in this select(), and over() in the next one.
+S09	python	yes	QueryError	ok	-	yes	yes	select() needs at least one column. Write select(Order.country).
+S09	typescript	yes	QueryError	ok	-	no	no	select() needs at least one column. Write select({ total: column.sum() }).
+S10	python	no	QueryError	ok	-	yes	yes	Order.price is no longer here: this step has country, quantity. Add it to the select() before.
+S10	typescript	no	QueryError	ok	-	yes	yes	orders.price is no longer here: this step has country, quantity. Add it to the select() before.
+S11	python	no	QueryError	ok	-	yes	yes	There is no column "revnue" in this step. Did you mean "revenue"?
+S11	typescript	no	QueryError	ok	-	yes	yes	There is no column "revnue" in this step. Did you mean "revenue"?
+S12	python	no	QueryError	ok	-	yes	yes	groupBy() is select(country=..., total=...): what isn't a total is a group here.
+S12	typescript	no	QueryError	ok	-	yes	yes	groupBy() is select({ country: ..., total: ... }): what isn't a total is a group here.
+S13	python	yes	QueryError	ok	-	yes	yes	agg() is select(country=..., total=...): what isn't a total is a group here.
+S13	typescript	yes	QueryError	ok	-	yes	yes	agg() is select({ country: ..., total: ... }): what isn't a total is a group here.
+S14	python	no	QueryError	ok	-	yes	yes	withColumn() is with_columns(name=...) here.
+S14	typescript	no	QueryError	ok	-	yes	yes	withColumn() is withColumns({ name: ... }) here.
+S15	python	yes	TypeError	ok	-	no	no	Table.drop() takes 1 positional argument but 2 were given
+S15	typescript	yes	TypeError	no	table.describe,table.drop	no	no	orders.drop(...).collect is not a function
+S16	python	yes	QueryError	ok	-	yes	no	withColumnRenamed() is select(new_name=column) here.
+S16	typescript	yes	QueryError	ok	-	yes	no	withColumnRenamed() is select({ newName: column }) here.
+S17	python	no	QueryError	ok	-	yes	yes	alias() is select(new_name=column) here.
+S17	typescript	no	QueryError	ok	-	yes	yes	alias() is select({ newName: column }) here.
+C01	python	yes	QueryError	ok	-	yes	yes	"total" is a total, which joins rows into one. Put it in select(), or write column.sum().over() to keep every row.
+C01	typescript	yes	QueryError	ok	-	yes	yes	"total" is a total, which joins rows into one. Put it in select(), or write column.sum().over() to keep every row.
+C02	python	yes	TypeError	ok	-	no	no	Query.with_columns() takes 1 positional argument but 2 were given
+C02	typescript	yes	QueryError	ok	-	yes	yes	withColumns() takes an object with a name for each column. Write withColumns({ total: column.mul(2) }).
+C03	python	yes	QueryError	ok	-	no	no	There is no column "gross" in this step. It has: id, customer_id, product_id, country, price, quantity, discount, day, at, paid, note, tags, ship.
+C03	typescript	yes	QueryError	ok	-	no	no	withColumns() takes columns, not a function. Write withColumns({ total: column.mul(2) }).
+J01	python	yes	QueryError	ok	-	yes	yes	on="customer_id" needs that column on both sides, and the right one has id, name, country, segment, signup, score. Write on=Order.customer_id == Customer.id.
+J01	typescript	yes	QueryError	ok	-	yes	yes	on="customer_id" needs that column on both sides, and the right one has id, name, country, segment, signup, score. Write orders.customer_id.eq(customers.id).
+J02	python	yes	QueryError	ok	-	yes	yes	"customer_id" is text and "score" is an int, so they can't be compared. Convert "score" with .to_text().
+J02	typescript	yes	QueryError	ok	-	yes	yes	"customer_id" is text and "score" is an int, so they can't be compared. Convert "score" with .toText().
+J03	python	no	QueryError	ok	-	yes	yes	how="outer" is how="full" here.
+J03	typescript	no	QueryError	ok	-	no	no	join "outer" is "full" here.
+J04	python	no	QueryError	ok	-	-	-	how="left_outer" is how="left" here.
+J04	typescript	no	QueryError	ok	-	-	-	join "left_outer" is "left" here.
+J05	python	yes	TypeError	ok	-	no	no	Query.join() missing 1 required positional argument: 'on'
+J05	typescript	yes	QueryError	ok	-	no	no	join() got undefined, not a condition. JavaScript worked it out by itself: write column.eq(value), not column === value.
+J06	python	no	QueryError	ok	-	yes	yes	Product.id is not in this step. Did you forget to join Product?
+J06	typescript	no	QueryError	ok	-	yes	yes	products.id is not in this step. Did you forget to join products?
+J07	python	no	QueryError	ok	-	-	-	join() needs a query. Write join(db.table(Customer), on=...).
+J07	typescript	no	QueryError	ok	-	-	-	join() needs a query. Write join(db.table(customers), ...).
+J08	python	no	QueryError	ok	-	no	no	Both sides have the columns of Order. Use a second name for one: Other = Order.alias(), then db.table(Other).
+J08	typescript	no	QueryError	ok	-	no	no	Both sides have the columns of orders. Use a second name for one: Other = alias(orders), then db.table(Other).
+J09	python	yes	QueryError	ok	-	yes	yes	Two tables have a column "country". Write Order.country or Customer.country.
+J09	typescript	yes	QueryError	ok	-	yes	yes	Two tables have a column "country". Write orders.country or customers.country.
+J10	python	yes	QueryError	ok	-	no	no	Customer.name is not in this step. Did you forget to join Customer?
+J10	typescript	yes	QueryError	ok	-	no	no	customers.name is not in this step. Did you forget to join customers?
+J11	python	yes	QueryError	ok	-	yes	yes	on= takes one condition or one name. Write on=(A.x == B.x) & (A.y == B.y).
+J11	typescript	yes	QueryError	ok	-	yes	no	join() takes conditions, not a list. Write it with columns, such as s => s.country.eq("ES").
+O01	python	yes	QueryError	ok	-	no	no	Order has no column "pirce". It has: id, customer_id, product_id, country, price, quantity, discount, day, at, paid, note, tags, ship.
+O01	typescript	yes	QueryError	ok	-	no	no	orders has no column "pirce". It has: id, customer_id, product_id, country, price, quantity, discount, day, at, paid, note, tags, ship.
+O02	python	no	QueryError	ok	-	yes	yes	order_by() takes columns, not text. Write col.price.
+O02	typescript	no	QueryError	ok	-	yes	yes	orderBy() takes columns, not text. Write s => s.price.
+O03	python	yes	TypeError	ok	-	no	no	Query.order_by() got an unexpected keyword argument 'ascending'
+O03	typescript	yes	QueryError	ok	-	yes	yes	orderBy() takes columns, not an object. Write orderBy(s => s.price.desc()).
+O04	python	yes	QueryError	ok	-	yes	no	Order.price is no longer here: this step has country, revenue. Add it to the select() before.
+O04	typescript	yes	QueryError	ok	-	yes	no	orders.price is no longer here: this step has country, revenue. Add it to the select() before.
+O05	python	yes	QueryError	ok	-	yes	yes	order_by() can't use a total or a rank directly. Put it in select() first, then use its name.
+O05	typescript	yes	QueryError	ok	-	no	no	orderBy() can't use a total or a rank directly. Put it in select() first, then use its name.
+O06	python	yes	QueryError	ok	-	yes	yes	sort_values() is order_by(column) here.
+O06	typescript	yes	QueryError	ok	-	no	no	A query has no sortValues(). It has: where, select, withColumns, join, orderBy, limit, distinct, union, explode, collect, first, count, show, explain, toArrow, save, stream, streamSnapshot.
+L01	python	yes	QueryError	ok	-	yes	yes	limit() needs a whole number from 0, not -1. Write limit(10).
+L01	typescript	yes	QueryError	ok	-	yes	yes	limit() needs a whole number from 0, not -1. Write limit(10).
+L02	python	no	QueryError	ok	-	-	-	limit() needs a whole number from 0, not "10". Write limit(10).
+L02	typescript	no	QueryError	ok	-	-	-	limit() needs a whole number from 0, not "10". Write limit(10).
+L03	python	no	QueryError	ok	-	yes	yes	Order has no column "contry". Did you mean "country"?
+L03	typescript	no	QueryError	ok	-	yes	yes	orders has no column "contry". Did you mean "country"?
+L04	python	yes	QueryError	ok	-	yes	yes	per= can't use a total or a rank directly. Put it in select() first, then use its name.
+L04	typescript	yes	QueryError	ok	-	no	no	per can't use a total or a rank directly. Put it in select() first, then use its name.
+L05	python	yes	TypeError	ok	-	no	no	Query.limit() got an unexpected keyword argument 'offset'
+L05	typescript	yes	QueryError	ok	-	yes	yes	limit() has no option "offset". It has: per, skip.
+L06	python	yes	QueryError	ok	-	no	no	head() is limit(5) here.
+L06	typescript	yes	QueryError	ok	-	no	no	head() is limit(5) here.
+D01	python	yes	TypeError	ok	-	no	no	Query.distinct() takes 1 positional argument but 2 were given
+D01	typescript	yes	ProtocolError	no	query.collect	no	no	Invalid operation result
+D02	python	no	QueryError	ok	-	yes	no	dropDuplicates() is distinct() here.
+D02	typescript	no	QueryError	ok	-	yes	no	dropDuplicates() is distinct() here.
+U01	python	yes	QueryError	ok	-	yes	yes	union() needs the same columns on both sides, and there are 2 here and 1 there. Pick them with select() on each side.
+U01	typescript	yes	QueryError	ok	-	yes	yes	union() needs the same columns on both sides, and there are 2 here and 1 there. Pick them with select() on each side.
+U02	python	no	QueryError	ok	-	yes	yes	union() needs the same types on both sides. Column 1 is "country", text, here and "price", a decimal, there. Put them in the same order with select() on each side.
+U02	typescript	no	ProtocolError	no	query.collect	no	no	Invalid operation result
+U03	python	yes	QueryError	ok	-	yes	yes	union() needs a query. Write union(db.table(Order)).
+U03	typescript	yes	QueryError	ok	-	yes	yes	union() needs a query. Write union(db.table(orders)).
+U04	python	yes	QueryError	ok	-	yes	no	union() needs a query. Write union(db.table(Order)).
+U04	typescript	yes	QueryError	ok	-	no	no	union() needs a query. Write union(db.table(orders)).
+E01	python	no	QueryError	ok	-	-	-	explode() needs a list, and "country" is text. Write with_columns(part=column.split(",")).explode(col.part).
+E01	typescript	no	QueryError	ok	-	-	-	explode() needs a list, and "country" is text. Write withColumns({ part: column.split(",") }).explode(s => s.part).
+E02	python	no	QueryError	ok	-	-	-	Order has no column "tag". Did you mean "tags"?
+E02	typescript	no	QueryError	ok	-	-	-	There is no column "tag" in this step. Did you mean "tags"?
+E03	python	yes	QueryError	ok	-	yes	yes	explode() takes columns, not text. Write col.tags.
+E03	typescript	yes	QueryError	ok	-	yes	yes	explode() takes columns, not text. Write s => s.tags.
+E04	python	no	QueryError	ok	-	yes	yes	Order.tags is no longer here: this step has id, country. Add it to the select() before.
+E04	typescript	no	QueryError	ok	-	no	no	There is no column "tags" in this step. It has: id, country.
+F01	python	no	QueryError	ok	-	yes	yes	Order has no column "contry". Did you mean "country"?
+F01	typescript	no	QueryError	ok	-	yes	yes	orders has no column "contry". Did you mean "country"?
+F02	python	yes	QueryError	ok	-	yes	yes	The name "data.txt" doesn't say what kind of files these are. Write format="parquet", format="csv" or format="json".
+F02	typescript	yes	QueryError	ok	-	yes	yes	The name "data.txt" doesn't say what kind of files these are. Write { format: "parquet" }, { format: "csv" } or { format: "json" }.
+F03	python	yes	QueryError	ok	-	yes	yes	format= can be "parquet", "csv" or "json", not "excel". Write format="parquet".
+F03	typescript	yes	QueryError	ok	-	yes	yes	format can be "parquet", "csv" or "json", not "excel". Write { format: "parquet" }.
+F04	python	yes	QueryError	ok	-	yes	yes	bad_rows= can be "stop", "skip" or "keep", not "ignore". Write bad_rows="skip".
+F04	typescript	yes	QueryError	ok	-	yes	yes	badRows can be "stop", "skip" or "keep", not "ignore". Write { badRows: "skip" }.
+F05	python	no	QueryError	ok	-	yes	yes	There is no column "pge" in this step. Did you mean "page"?
+F05	typescript	no	QueryError	ok	-	yes	yes	There is no column "pge" in this step. Did you mean "page"?
+F06	python	yes	ProtocolError	no	query.collect	no	no	The server sent a result with other columns
+F06	typescript	yes	ProtocolError	no	query.collect	no	no	Invalid operation result
+F07	python	yes	QueryError	ok	-	yes	yes	read() needs the path of the files. Write db.read("s3://bucket/folder/*.parquet").
+F07	typescript	yes	QueryError	ok	-	yes	yes	read() needs the path of the files. Write db.read("s3://bucket/folder/*.parquet").
+F08	python	yes	QueryError	ok	-	yes	yes	load() can't keep bad rows in a table. Write bad_rows="skip", and look at them with db.read(path, bad_rows="keep").
+F08	typescript	yes	QueryError	ok	-	yes	yes	load() can't keep bad rows in a table. Write { badRows: "skip" }, and look at them with db.read(path, { badRows: "keep" }).
+F09	python	yes	AttributeError	ok	-	no	no	'function' object has no attribute 'parquet'
+F09	typescript	yes	TypeError	ok	-	no	no	db.read.parquet is not a function
+V01	python	yes	QueryError	ok	-	yes	yes	mode="overwrite" is mode="replace" here.
+V01	typescript	yes	QueryError	ok	-	yes	yes	mode "overwrite" is "replace" here.
+V02	python	no	QueryError	ok	-	-	-	There is no mode "ignore". There is: create, append, replace, merge.
+V02	typescript	no	QueryError	ok	-	-	-	There is no mode "ignore". There is: create, append, replace, merge.
+V03	python	yes	QueryError	ok	-	yes	yes	"best countries" can't be the name of a table. Use letters, digits and _, such as save("best_countries").
+V03	typescript	yes	QueryError	ok	-	yes	yes	"best countries" can't be the name of a table. Use letters, digits and _, such as save("best_countries").
+V04	python	yes	QueryError	ok	-	yes	yes	job= is a text that names this run. Write job="2026-12-22".
+V04	typescript	yes	QueryError	ok	-	yes	yes	job is a text that names this run. Write { job: "2026-12-22" }.
+V05	python	yes	QueryError	ok	-	yes	yes	saveAsTable() is save("name") here.
+V05	typescript	yes	QueryError	ok	-	yes	yes	saveAsTable() is save("name") here.
+V06	python	no	QueryError	ok	-	yes	yes	Two tables have a column "id". Pick the columns with select() after the join, and give one of them another name.
+V06	typescript	no	QueryError	ok	-	yes	yes	Two tables have a column "id". Pick the columns with select() after the join, and give one of them another name.
+N01	python	yes	QueryError	ok	-	yes	yes	sum() needs a number, and "country" is text. Write .to_decimal(12, 2) or .to_float() first.
+N01	typescript	yes	QueryError	ok	-	yes	yes	sum() needs a number, and "country" is text. Write .toDecimal(12, 2) or .toFloat() first.
+N02	python	no	QueryError	ok	-	yes	yes	+ adds numbers, and "country" is text. Write concat(a, b) to join texts.
+N02	typescript	no	QueryError	ok	-	yes	yes	+ adds numbers, and "country" is text. Write concat(a, b) to join texts.
+N03	python	no	QueryError	ok	-	yes	yes	Dates aren't subtracted here. Write start.days_until(end).
+N03	typescript	no	QueryError	ok	-	yes	yes	Dates aren't subtracted here. Write start.daysUntil(end).
+N04	python	yes	QueryError	ok	-	yes	no	round() needs a whole number from -38, not "2". Write round(1).
+N04	typescript	yes	QueryError	ok	-	yes	no	round() needs a whole number from -38, not "2". Write round(1).
+N05	python	yes	QueryError	ok	-	yes	yes	abs() needs a number, and "country" is text. Write .to_decimal(12, 2) or .to_float() first.
+N05	typescript	yes	QueryError	ok	-	yes	yes	abs() needs a number, and "country" is text. Write .toDecimal(12, 2) or .toFloat() first.
+M01	python	yes	QueryError	ok	-	yes	yes	when() needs a condition first, and "price" is a decimal. Write when(column > 0, value).
+M01	typescript	yes	QueryError	ok	-	yes	yes	when() needs a condition first, and "price" is a decimal. Write when(column.gt(0), value).
+M02	python	yes	QueryError	ok	-	yes	yes	when() gives text in one case and 0 in another. Write "0".
+M02	typescript	yes	QueryError	ok	-	yes	yes	when() gives text in one case and 0 in another. Write "0".
+M03	python	no	QueryError	ok	-	-	-	"price" is a decimal and "country" is text, so they can't be compared. Convert "country" with .to_decimal(12, 2).
+M03	typescript	no	QueryError	ok	-	-	-	"price" is a decimal and "country" is text, so they can't be compared. Convert "country" with .toDecimal(12, 2).
+M04	python	no	QueryError	ok	-	yes	yes	concat() needs text, and "quantity" is an int. Write .to_text() first.
+M04	typescript	no	QueryError	ok	-	yes	yes	concat() needs text, and "quantity" is an int. Write .toText() first.
+M05	python	no	QueryError	ok	-	yes	yes	"note" is text, so it can't be filled with 0. Write "0".
+M05	typescript	no	QueryError	ok	-	yes	yes	"note" is text, so it can't be filled with 0. Write "0".
+M06	python	yes	QueryError	ok	-	yes	yes	"quantity" is an int, so it can't be compared with "0". Write 0.
+M06	typescript	yes	ProtocolError	no	query.collect	yes	no	Invalid operation result
+M07	python	yes	QueryError	ok	-	yes	yes	fillna() is .fill_null(value) here.
+M07	typescript	yes	QueryError	ok	-	yes	yes	fillna() is .fillNull(value) here.
+T01	python	no	QueryError	ok	-	yes	yes	lower() needs text, and "quantity" is an int. Write .to_text() first.
+T01	typescript	no	QueryError	ok	-	yes	yes	lower() needs text, and "quantity" is an int. Write .toText() first.
+T02	python	yes	QueryError	ok	-	yes	yes	contains() needs text, not 5. Write "5".
+T02	typescript	yes	QueryError	ok	-	yes	yes	contains() needs text, not 5. Write "...".
+T03	python	yes	QueryError	ok	-	yes	yes	startswith() is .starts_with(text) here.
+T03	typescript	yes	QueryError	ok	-	yes	yes	startswith() is .startsWith(text) here.
+T04	python	yes	QueryError	ok	-	yes	no	substring() is .slice(start, length) here.
+T04	typescript	yes	QueryError	ok	-	yes	no	substring() is .slice(start, length) here.
+T05	python	yes	TypeError	ok	-	no	no	Column.split() missing 1 required positional argument: 'by'
+T05	typescript	yes	QueryError	ok	-	yes	yes	split() takes one value, not 0. Write column.split(value).
+T06	python	yes	ProtocolError	no	table.describe,query.collect	no	no	The server sent a result with other columns
+T06	typescript	yes	ProtocolError	no	query.collect	no	no	Invalid operation result
+A01	python	no	QueryError	ok	-	yes	yes	year() needs a date or a timestamp, and "country" is text. Write .to_date() first.
+A01	typescript	no	QueryError	ok	-	yes	yes	year() needs a date or a timestamp, and "country" is text. Write .toDate() first.
+A02	python	yes	QueryError	ok	-	yes	yes	trunc() has no unit "months". Did you mean "month"?
+A02	typescript	yes	QueryError	ok	-	yes	yes	trunc() has no unit "months". Did you mean "month"?
+A03	python	no	QueryError	ok	-	-	-	hour() needs a timestamp, and "day" is a date. Write .to_timestamp() first.
+A03	typescript	no	QueryError	ok	-	-	-	hour() needs a timestamp, and "day" is a date. Write .toTimestamp() first.
+A04	python	no	QueryError	ok	-	yes	yes	trunc() gives a date, which has no hour. Write .trunc_time("hour").
+A04	typescript	no	QueryError	ok	-	yes	yes	trunc() gives a date, which has no hour. Write .truncTime("hour").
+A05	python	no	QueryError	ok	-	yes	no	format() has no % signs in its patterns. Write "yyyy-MM-dd HH:mm:ss".
+A05	typescript	no	QueryError	ok	-	yes	no	format() has no % signs in its patterns. Write "yyyy-MM-dd HH:mm:ss".
+A06	python	yes	ProtocolError	no	query.collect	no	no	The server sent a result with other columns
+A06	typescript	yes	ProtocolError	no	query.collect	no	no	Invalid operation result
+A07	python	yes	QueryError	ok	-	yes	yes	datediff() is start.days_until(end) here.
+A07	typescript	yes	QueryError	ok	-	yes	yes	datediff() is start.daysUntil(end) here.
+A08	python	yes	QueryError	ok	-	yes	yes	add_days() needs an int, not "30". Write 30.
+A08	typescript	yes	QueryError	ok	-	yes	no	addDays() needs an int, not "30". Write 10.
+K01	python	no	QueryError	ok	-	yes	yes	A decimal has 1 to 38 digits, and its scale is part of them. 2 and 4 don't fit. Write to_decimal(12, 2).
+K01	typescript	no	QueryError	ok	-	yes	yes	A decimal has 1 to 38 digits, and its scale is part of them. 2 and 4 don't fit. Write toDecimal(12, 2).
+K02	python	no	QueryError	ok	-	yes	yes	cast() is .to_int(), .to_float(), .to_decimal(12, 2), .to_text() or .to_date() here.
+K02	typescript	no	QueryError	ok	-	yes	yes	cast() is .toInt(), .toFloat(), .toDecimal(12, 2), .toText() or .toDate() here.
+K03	python	yes	QueryError	ok	-	yes	yes	to_date() needs text or a timestamp, and "quantity" is an int. Write .to_text() first.
+K03	typescript	yes	QueryError	ok	-	yes	yes	toDate() needs text or a timestamp, and "quantity" is an int. Write .toTimestamp() first.
+K04	python	yes	QueryError	ok	-	yes	yes	errors= can only be "null", which gives an empty value, not "ignore". Write errors="null", or leave it out to stop at the first error.
+K04	typescript	yes	QueryError	ok	-	yes	yes	toInt() takes { errors: "null" }, which gives an empty value for what can't be converted, not an object. Leave it out to stop at the first error.
+R01	python	no	QueryError	ok	-	-	-	list_length() needs a list, and "country" is text. Write .split(",") first.
+R01	typescript	no	QueryError	ok	-	-	-	listLength() needs a list, and "country" is text. Write .split(",") first.
+R02	python	no	QueryError	ok	-	yes	yes	An item of "tags" is text, so it can't be compared with 5. Write "5".
+R02	typescript	no	QueryError	ok	-	yes	yes	An item of "tags" is text, so it can't be compared with 5. Write "5".
+R03	python	yes	QueryError	ok	-	yes	yes	"ship" has no field "cty". Did you mean "city"?
+R03	typescript	yes	QueryError	ok	-	yes	yes	"ship" has no field "cty". Did you mean "city"?
+R04	python	yes	QueryError	ok	-	no	no	A column has no size(). It has: abs, add_days, add_months, add_seconds, all, any, asc, atan2, avg, between, ceil, contains, correlation, cos, count, count_distinct, day, day_of_year, days_until, desc, ends_with, exp, extract, field, fill_null, find, first, floor, format, hour, in_zone, is_in, is_null, last, last_day, length, list_contains, list_get, list_length, ln, log10, log2, lower, matches, max, max_by, min, min_by, minute, month, months_until, next, null_if, optional, over, pad_end, pad_start, percentile, pow, previous, quarter, repeat, replace, replace_matches, reverse, round, same_as, second, seconds_until, sha256, sign, sin, slice, split, sqrt, starts_with, stddev, sum, tan, title, to_bool, to_date, to_decimal, to_float, to_int, to_list, to_text, to_timestamp, trim, trim_end, trim_start, trunc, trunc_time, upper, variance, week, weekday, year.
+R04	typescript	yes	QueryError	ok	-	yes	yes	size() is .listLength() here.
+G01	python	no	QueryError	ok	-	yes	yes	avg() needs a number, and "day" is a date. Take a part of it first, such as .year().
+G01	typescript	no	QueryError	ok	-	yes	yes	avg() needs a number, and "day" is a date. Take a part of it first, such as .year().
+G02	python	no	QueryError	ok	-	yes	yes	percentile() takes a part from 0 to 1, not 50. Write percentile(0.5).
+G02	typescript	no	QueryError	ok	-	yes	yes	percentile() takes a part from 0 to 1, not 50. Write percentile(0.5).
+G03	python	yes	TypeError	ok	-	no	no	count() takes 0 positional arguments but 1 was given
+G03	typescript	yes	QueryError	ok	-	yes	yes	count() counts rows. Write column.count() for how many are not empty.
+G04	python	yes	QueryError	ok	-	yes	yes	mean() is .avg() here.
+G04	typescript	yes	QueryError	ok	-	yes	yes	mean() is .avg() here.
+G05	python	yes	QueryError	ok	-	yes	yes	nunique() is .count_distinct() here.
+G05	typescript	yes	QueryError	ok	-	yes	yes	nunique() is .countDistinct() here.
+G06	python	yes	QueryError	ok	-	yes	yes	any() needs a condition, and "country" is text. Compare it with something, such as column == value.
+G06	typescript	yes	QueryError	ok	-	yes	yes	any() needs a condition, and "country" is text. Compare it with something, such as column.eq(value).
+G07	python	yes	QueryError	ok	-	yes	yes	correlation() needs a number, and "country" is text. Write .to_decimal(12, 2) or .to_float() first.
+G07	typescript	yes	QueryError	ok	-	yes	yes	correlation() needs a number, and "country" is text. Write .toDecimal(12, 2) or .toFloat() first.
+X01	python	no	QueryError	ok	-	yes	yes	rank() needs to know which rows it looks at. Write rank().over(order_by=column).
+X01	typescript	no	QueryError	ok	-	yes	yes	rank() needs to know which rows it looks at. Write rank().over({ orderBy: column }).
+X02	python	yes	QueryError	ok	-	yes	yes	rank() needs an order. Write .over(order_by=column).
+X02	typescript	yes	QueryError	ok	-	yes	yes	rank() needs an order. Write .over({ orderBy: column }).
+X03	python	no	QueryError	ok	-	yes	yes	previous() needs to know which rows it looks at. Write previous().over(order_by=column).
+X03	typescript	no	QueryError	ok	-	yes	yes	previous() needs to know which rows it looks at. Write column.previous().over({ orderBy: column }).
+X04	python	no	QueryError	ok	-	yes	yes	lag() is .previous() here.
+X04	typescript	no	QueryError	ok	-	yes	yes	lag() is .previous() here.
+X05	python	no	QueryError	ok	-	no	no	over() takes columns, not text. Write col.d.
+X05	typescript	no	QueryError	ok	-	no	no	over() takes columns, not text. Write s => s.day.
+X06	python	yes	TypeError	ok	-	no	no	Column.over() got an unexpected keyword argument 'partition_by'
+X06	typescript	yes	QueryError	ok	-	yes	yes	over() has no option "partitionBy". It has: per, orderBy, last.
+X07	python	no	QueryError	ok	-	-	-	last= needs an order: the last rows of what? Write .over(order_by=column, last=7).
+X07	typescript	no	QueryError	ok	-	-	-	last needs an order: the last rows of what? Write .over({ orderBy: column, last: 7 }).
+X08	python	no	QueryError	ok	-	yes	yes	where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+X08	typescript	no	QueryError	ok	-	yes	yes	where() looks at one row at a time. Put the total or rank in select() first, then use its name in where().
+X09	python	no	QueryError	ok	-	-	-	.over() goes right after a total or a rank. Write column.sum().over(...).
+X09	typescript	no	QueryError	ok	-	-	-	.over() goes right after a total or a rank. Write column.sum().over(...).
+X10	python	yes	QueryError	ok	-	yes	yes	buckets() needs a whole number from 1, not 0. Write buckets(1).
+X10	typescript	yes	QueryError	ok	-	yes	yes	buckets() needs a whole number from 1, not 0. Write buckets(1).
+Y01	python	yes	QueryError	ok	-	yes	yes	"name" can be empty when the join finds no row. Add .optional() or .fill_null("").
+Y01	typescript	yes	QueryError	ok	-	yes	yes	"name" can be empty when the join finds no row. Add .optional() or .fillNull("").
+Y02	python	yes	QueryError	ok	-	yes	yes	"revenue" can be empty when there are no rows. Add .optional() or .fill_null(0).
+Y02	typescript	yes	QueryError	ok	-	yes	yes	"revenue" can be empty when there are no rows. Add .optional() or .fillNull(0).
+Y03	python	no	QueryError	ok	-	yes	yes	"price" can be empty when the join finds no row. Add .optional() or .fill_null(0).
+Y03	typescript	no	QueryError	ok	-	yes	yes	"price" can be empty when the join finds no row. Add .optional() or .fillNull(0).
+Z01	python	yes	QueryError	ok	-	yes	yes	merge() is join(other, on=...) here.
+Z01	typescript	yes	QueryError	ok	-	yes	yes	merge() is join(other, ...) here.
+Z02	python	yes	QueryError	ok	-	yes	yes	sort() is order_by(column) here.
+Z02	typescript	yes	QueryError	ok	-	yes	yes	sort() is orderBy(column) here.
+Z03	python	yes	QueryError	ok	-	yes	yes	rlike() is .matches(pattern) here.
+Z03	typescript	yes	QueryError	ok	-	yes	yes	rlike() is .matches(pattern) here.
+Z04	python	yes	QueryError	ok	-	yes	yes	isNotNull() is ~column.is_null() here.
+Z04	typescript	yes	QueryError	ok	-	yes	yes	isNotNull() is column.isNull().not() here.
+Z05	python	yes	QueryError	ok	-	yes	yes	approx_count_distinct() is .count_distinct(error=0.01) here.
+Z05	typescript	yes	QueryError	ok	-	yes	yes	A column has no approxCountDistinct(). Did you mean countDistinct()?
+Z06	python	yes	QueryError	ok	-	no	no	A column has no quantile(). It has: abs, add_days, add_months, add_seconds, all, any, asc, atan2, avg, between, ceil, contains, correlation, cos, count, count_distinct, day, day_of_year, days_until, desc, ends_with, exp, extract, field, fill_null, find, first, floor, format, hour, in_zone, is_in, is_null, last, last_day, length, list_contains, list_get, list_length, ln, log10, log2, lower, matches, max, max_by, min, min_by, minute, month, months_until, next, null_if, optional, over, pad_end, pad_start, percentile, pow, previous, quarter, repeat, replace, replace_matches, reverse, round, same_as, second, seconds_until, sha256, sign, sin, slice, split, sqrt, starts_with, stddev, sum, tan, title, to_bool, to_date, to_decimal, to_float, to_int, to_list, to_text, to_timestamp, trim, trim_end, trim_start, trunc, trunc_time, upper, variance, week, weekday, year.
+Z06	typescript	yes	QueryError	ok	-	yes	yes	quantile() is .percentile(0.5) here.
+Z07	python	yes	QueryError	ok	-	no	no	A column has no dt(). It has: abs, add_days, add_months, add_seconds, all, any, asc, atan2, avg, between, ceil, contains, correlation, cos, count, count_distinct, day, day_of_year, days_until, desc, ends_with, exp, extract, field, fill_null, find, first, floor, format, hour, in_zone, is_in, is_null, last, last_day, length, list_contains, list_get, list_length, ln, log10, log2, lower, matches, max, max_by, min, min_by, minute, month, months_until, next, null_if, optional, over, pad_end, pad_start, percentile, pow, previous, quarter, repeat, replace, replace_matches, reverse, round, same_as, second, seconds_until, sha256, sign, sin, slice, split, sqrt, starts_with, stddev, sum, tan, title, to_bool, to_date, to_decimal, to_float, to_int, to_list, to_text, to_timestamp, trim, trim_end, trim_start, trunc, trunc_time, upper, variance, week, weekday, year.
+Z07	typescript	yes	QueryError	ok	-	no	no	A column has no dt(). Did you mean lt()?
+Z08	python	yes	QueryError	ok	-	yes	yes	collect_list() is .to_list() here.
+Z08	typescript	yes	QueryError	ok	-	no	no	A column has no collectList(). The functions are in the README.
+Z09	python	yes	TypeError	ok	-	no	no	Query.limit() missing 1 required positional argument: 'n'
+Z09	typescript	yes	QueryError	ok	-	yes	yes	limit() needs a whole number from 0, not undefined. Write limit(10).
+Z10	python	yes	QueryError	ok	-	no	no	"tags" is a list, so it can't be compared with "new". Write a list.
+Z10	typescript	yes	QueryError	ok	-	no	no	"tags" is a list, so it can't be compared with "new". Use a column that is a list.
+Z11	python	yes	QueryError	ok	-	yes	yes	sum() needs a number, and "paid" is a bool. Write .to_int() first.
+Z11	typescript	yes	QueryError	ok	-	yes	yes	sum() needs a number, and "paid" is a bool. Write .toInt() first.
+Z12	python	yes	TypeError	ok	-	no	no	Column.replace() missing 1 required positional argument: 'new'
+Z12	typescript	yes	QueryError	ok	-	yes	yes	replace() takes 2 values, not 1. Write column.replace(value, value).
+Z13	python	yes	QueryError	ok	-	yes	yes	in_zone() needs a timestamp, and "day" is a date. Write .to_timestamp() first.
+Z13	typescript	yes	QueryError	ok	-	yes	yes	inZone() needs a timestamp, and "day" is a date. Write .toTimestamp() first.
+Z14	python	yes	QueryError	ok	-	yes	yes	field() needs a record, and "country" is text. Pick a column that is a record.
+Z14	typescript	yes	QueryError	ok	-	yes	yes	field() needs a record, and "country" is text. Pick a column that is a record.
+Z15	python	yes	QueryError	ok	-	yes	yes	list_get() counts from 0, not -1. For the last item write column.list_get(column.list_length() - 1).
+Z15	typescript	yes	QueryError	ok	-	yes	yes	listGet() counts from 0, not -1. For the last item write column.listGet(column.listLength().sub(1)).
+Z16	python	yes	TypeError	ok	-	no	no	when() missing 1 required positional argument: 'value'
+Z16	typescript	yes	QueryError	ok	-	no	no	when() got undefined instead of a value. Is the name of the variable right?
+Z17	python	yes	TypeError	ok	-	no	no	Query.save() missing 1 required positional argument: 'name'
+Z17	typescript	yes	QueryError	ok	-	yes	yes	undefined can't be the name of a table. Use letters, digits and _, such as save("best_countries").
+Z18	python	yes	QueryError	ok	-	yes	no	where() takes conditions, not <nabedra.columns.Ordering object at 0x......>. Write it with columns, such as col.country == "ES".
+Z18	typescript	yes	QueryError	ok	-	yes	no	where() takes conditions, not an object. Write it with columns, such as s => s.country.eq("ES").
+Z19	python	yes	QueryError	ok	-	yes	yes	where() needs a condition. Write where(Order.price > 10).
+Z19	typescript	yes	QueryError	ok	-	yes	yes	where() needs a condition. Write where(s => s.price.gt(10)).
+Z20	python	yes	QueryError	ok	-	yes	yes	order_by() needs a column. Write order_by(Order.price.desc()).
+Z20	typescript	yes	QueryError	ok	-	yes	yes	orderBy() needs a column. Write orderBy(s => s.price.desc()).
+Z21	python	yes	TypeError	ok	-	no	no	Column.percentile() missing 1 required positional argument: 'at'
+Z21	typescript	yes	QueryError	ok	-	yes	yes	percentile() takes a part from 0 to 1, not undefined. Write percentile(0.5).
+Z22	python	yes	QueryError	ok	-	yes	yes	add_months() needs a date or a timestamp, and "country" is text. Write .to_date() first.
+Z22	typescript	yes	QueryError	ok	-	yes	yes	addMonths() needs a date or a timestamp, and "country" is text. Write .toDate() first.
+Z23	python	yes	none	no	table.load	no	no	
+Z23	typescript	yes	none	no	table.load	no	no	
