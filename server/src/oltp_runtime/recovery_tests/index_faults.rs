@@ -12,7 +12,12 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub(crate) use crate::oltp::test_hooks::index_faults::observe_attempt;
@@ -96,14 +101,16 @@ pub(in crate::oltp_runtime) async fn serve(runtime: Arc<WorkerRuntime>, director
                 continue;
             };
             let watchdog = command.watchdog();
-            let result =
-                match nabedra_rt::time::timeout(watchdog, runtime.run_index_fault_command(command))
-                    .await
-                {
-                    Ok(Ok(data)) => json!({"data": data}),
-                    Ok(Err(error)) => json!({"error": error}),
-                    Err(_) => json!({"fixture_error": "index command watchdog expired"}),
-                };
+            let result = match nabedra_rt::time::timeout(
+                watchdog,
+                runtime.run_index_fault_command(command),
+            )
+            .await
+            {
+                Ok(Ok(data)) => json!({"data": data}),
+                Ok(Err(error)) => json!({"error": error}),
+                Err(_) => json!({"fixture_error": "index command watchdog expired"}),
+            };
             write(&input.with_extension("result"), &result);
         }
         nabedra_rt::time::sleep(Duration::from_millis(20)).await;

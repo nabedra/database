@@ -263,8 +263,7 @@ pub(super) fn apply(
         }
         GrowthCommand::Provisioned { resource_id, .. } => {
             if super::machine::worker_drain::blocks_worker(tx, record.intent.worker.worker_id)?
-                && (record.phase != GrowthPhase::AwaitingMount
-                    || record.provider_resource.as_ref() != Some(resource_id))
+                && (record.phase != GrowthPhase::AwaitingMount || record.provider_resource.as_ref() != Some(resource_id))
             {
                 return rejected(Fault::Busy);
             }
@@ -346,8 +345,7 @@ pub(super) fn publish_replacement_pool(
         return rejected(Fault::NotFound);
     };
     let ready = load::<crate::oltp_replication::types::WorkerIdentity>(
-        tx,
-        &super::machine::ready_key(state.ready_generation, proof.worker.worker_id),
+        tx, &super::machine::ready_key(state.ready_generation, proof.worker.worker_id),
     )?;
     if state.pending.is_some()
         || ready != Some(proof.worker)

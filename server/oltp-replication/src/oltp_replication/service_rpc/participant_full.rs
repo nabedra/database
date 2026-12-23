@@ -132,10 +132,7 @@ impl ParticipantEndpoint {
             }
             Method::ParticipantResolveTimestampPoint => {
                 matches!(self.proof.handle.identity().kind, GroupKind::Data { .. })
-                    && matches!(
-                        head.action,
-                        ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_)
-                    )
+                    && matches!(head.action, ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_))
             }
             Method::ParticipantPropose { .. } => {
                 matches!(
@@ -152,13 +149,10 @@ impl ParticipantEndpoint {
                     && direct::allowed(&head)
             }
             Method::ParticipantFence { transition_id, .. } => match head.action {
-                ServiceAction::ControlFence {
-                    transition_id: actual,
+                ServiceAction::ControlFence { transition_id: actual }
+                | ServiceAction::ScopedQueueFenceReceipt { transfer_id: actual, .. } => {
+                    actual == transition_id
                 }
-                | ServiceAction::ScopedQueueFenceReceipt {
-                    transfer_id: actual,
-                    ..
-                } => actual == transition_id,
                 ServiceAction::ParticipantProof { source_group } => {
                     let target = self.proof.handle.identity();
                     target.kind == GroupKind::Catalog || target.group_id == source_group
@@ -298,11 +292,7 @@ impl ParticipantEndpoint {
                 *authority
             }
             ParticipantCommand::PreparePage {
-                authority,
-                txn,
-                manifest,
-                plan,
-                ..
+                authority, txn, manifest, plan, ..
             } => {
                 if self
                     .status(*txn, *manifest)
@@ -318,10 +308,7 @@ impl ParticipantEndpoint {
                 *authority
             }
             ParticipantCommand::Seal {
-                authority,
-                txn,
-                manifest,
-                ..
+                authority, txn, manifest, ..
             } => {
                 let plan = self
                     .status(*txn, *manifest)
@@ -422,18 +409,10 @@ impl ParticipantEndpoint {
         Ok(())
     }
 
-    async fn status(
-        &self,
-        txn: TxnId,
-        manifest: ManifestRef,
-    ) -> Result<Arc<StatusProofClient>, ProtocolError> {
+    async fn status(&self, txn: TxnId, manifest: ManifestRef) -> Result<Arc<StatusProofClient>, ProtocolError> {
         self.check_status(txn, manifest)?;
         let group = registered_target(&self.proof.control, manifest.status_group_id).await?;
-        if self
-            .status_topology
-            .as_ref()
-            .is_some_and(|topology| !topology.contains(&group))
-        {
+        if self.status_topology.as_ref().is_some_and(|topology| !topology.contains(&group)) {
             return Err(invalid());
         }
         StatusProofClient::new(
@@ -462,18 +441,10 @@ impl ParticipantEndpoint {
         };
         let validated = match command {
             ParticipantCommand::PrepareTimestampPoint { page, .. }
-            | ParticipantCommand::RejectTimestampPoint { page, .. }
-                if scoped =>
-            {
-                page.payload()?
-            }
+            | ParticipantCommand::RejectTimestampPoint { page, .. } if scoped => page.payload()?,
             ParticipantCommand::PrepareTimestampPoint { .. }
             | ParticipantCommand::RejectTimestampPoint { .. }
-            | ParticipantCommand::SealTimestampPoint { .. }
-                if !scoped =>
-            {
-                return Err(invalid());
-            }
+            | ParticipantCommand::SealTimestampPoint { .. } if !scoped => return Err(invalid()),
             _ => command,
         };
         match validated {
@@ -484,12 +455,7 @@ impl ParticipantEndpoint {
                 // Split transitions require proof reads through their own service.
                 return Err(invalid());
             }
-            ParticipantCommand::PreparePage {
-                txn,
-                manifest,
-                guards,
-                ..
-            } => {
+            ParticipantCommand::PreparePage { txn, manifest, guards, .. } => {
                 self.check_status(*txn, *manifest)?;
                 if !scoped && head.action != ServiceAction::Owner {
                     return Err(invalid());
@@ -523,9 +489,7 @@ impl ParticipantEndpoint {
                 }
                 self.check_status(*txn, *manifest)?;
             }
-            ParticipantCommand::Resolve {
-                authority, proof, ..
-            } => {
+            ParticipantCommand::Resolve { authority, proof, .. } => {
                 let statement = proof.statement();
                 self.check_status(statement.txn, statement.manifest)?;
                 if !self
@@ -723,14 +687,9 @@ impl Endpoint for ParticipantEndpoint {
                             cluster_id: session.group().cluster_id,
                             database: session.group().database.clone(),
                         };
-                        let authority = control
-                            .service_role(
-                                &queue_scope,
-                                session.remote(),
-                                ServiceAction::Owner,
-                                session.group().clone(),
-                            )
-                            .await?;
+                        let authority = control.service_role(
+                            &queue_scope, session.remote(), ServiceAction::Owner, session.group().clone(),
+                        ).await?;
                         if authority.effective_authority != scope.authority {
                             return Err(unavailable());
                         }
@@ -740,8 +699,7 @@ impl Endpoint for ParticipantEndpoint {
                         }
                         #[cfg(any(test, feature = "test-hooks"))]
                         read_attempt::fixture::running(grant).await;
-                        let page =
-                            Self::scan(handle, node, input, Some((scope.read_ts, grant.input)));
+                        let page = Self::scan(handle, node, input, Some((scope.read_ts, grant.input)));
                         #[cfg(any(test, feature = "test-hooks"))]
                         let page = continuation_fixture::observe_read(grant, page);
                         page.await
@@ -762,13 +720,7 @@ impl Endpoint for ParticipantEndpoint {
                     let result = reply(&shared, &session, node, result).await;
                     drop(running);
                     #[cfg(any(test, feature = "test-hooks"))]
-                    read_attempt::fixture::record(
-                        scope,
-                        grant.group,
-                        "run-finished",
-                        ticket,
-                        grant.worker,
-                    );
+                    read_attempt::fixture::record(scope, grant.group, "run-finished", ticket, grant.worker);
                     #[cfg(any(test, feature = "test-hooks"))]
                     if success {
                         read_attempt::fixture::record(
@@ -836,10 +788,7 @@ impl Endpoint for ParticipantEndpoint {
                         match head.action {
                             ServiceAction::ScopedCatalogRead(scope) => {
                                 self.verify_pin(&session, &head, scope, None).await?;
-                                self.proof
-                                    .handle
-                                    .read_verified_scoped_catalog(scope, key)
-                                    .await
+                                self.proof.handle.read_verified_scoped_catalog(scope, key).await
                             }
                             ServiceAction::ScopedQueueExecute(scope) => {
                                 if self.proof.handle.identity().kind == GroupKind::Catalog {
@@ -847,14 +796,8 @@ impl Endpoint for ParticipantEndpoint {
                                     if scoped_admission_read(scope) {
                                         let table_id = match &key {
                                             MvccKey::CatalogRoutingRoot { table_id }
-                                            | MvccKey::CatalogRoutingPage { table_id, .. } => {
-                                                *table_id
-                                            }
-                                            MvccKey::CatalogTable { table_id }
-                                                if !current_route =>
-                                            {
-                                                *table_id
-                                            }
+                                            | MvccKey::CatalogRoutingPage { table_id, .. } => *table_id,
+                                            MvccKey::CatalogTable { table_id } if !current_route => *table_id,
                                             _ => return Err(invalid()),
                                         };
                                         if table_id != scope.table_id {
@@ -866,20 +809,11 @@ impl Endpoint for ParticipantEndpoint {
                                     } else {
                                         self.verify_pin(&session, &head, scope, None).await?;
                                     }
-                                    self.proof
-                                        .handle
-                                        .read_verified_scoped_catalog(scope, key)
-                                        .await
+                                    self.proof.handle.read_verified_scoped_catalog(scope, key).await
                                 } else {
                                     let kind = match &key {
-                                        MvccKey::Row { table_id, .. }
-                                            if *table_id == scope.table_id =>
-                                        {
-                                            None
-                                        }
-                                        MvccKey::IndexEntry { table_id, .. }
-                                            if *table_id == scope.table_id =>
-                                        {
+                                        MvccKey::Row { table_id, .. } if *table_id == scope.table_id => None,
+                                        MvccKey::IndexEntry { table_id, .. } if *table_id == scope.table_id => {
                                             Some(RequestKind::Mutation)
                                         }
                                         _ => return Err(invalid()),
@@ -909,12 +843,9 @@ impl Endpoint for ParticipantEndpoint {
                         if let ServiceAction::ScopedQueueExecute(scope) = head.action {
                             let input = request.payload()?;
                             if self.proof.handle.identity().group_id != scope.queue_group_id
-                                || input.read_ts != scope.read_ts
-                                || input.keys.len() != 1
-                                || !input.keys.iter().all(|key| {
-                                    matches!(key,
-                                    MvccKey::Row { table_id, .. } if *table_id == scope.table_id)
-                                })
+                                || input.read_ts != scope.read_ts || input.keys.len() != 1
+                                || !input.keys.iter().all(|key| matches!(key,
+                                    MvccKey::Row { table_id, .. } if *table_id == scope.table_id))
                             {
                                 return Err(invalid());
                             }
@@ -1014,19 +945,12 @@ impl Endpoint for ParticipantEndpoint {
                         let ServiceAction::ScopedQueueExecute(scope) = head.action else {
                             return Err(invalid());
                         };
-                        let guard = self
-                            .proof
-                            .handle
-                            .scoped_lifecycle_guard(scope, txn)
-                            .await?
+                        let guard = self.proof.handle.scoped_lifecycle_guard(scope, txn).await?
                             .map(VerifiedLifecycleGuard::into_sealed);
                         let shared = self.proof.shared.clone();
-                        self.proof
-                            .shared
-                            .execute(ExecutionClass::Control, self.proof.node, 0, move || {
-                                shared.encode_in(ByteClass::Progress, &guard, 16 << 10)
-                            })
-                            .await
+                        self.proof.shared.execute(ExecutionClass::Control, self.proof.node, 0, move || {
+                            shared.encode_in(ByteClass::Progress, &guard, 16 << 10)
+                        }).await
                     }
                     Method::ParticipantAcquire => {
                         let shared = self.proof.shared.clone();
@@ -1045,17 +969,14 @@ impl Endpoint for ParticipantEndpoint {
                             .await?;
                         let scope = if let ServiceAction::ScopedQueueExecute(scope) = head.action {
                             if self.proof.handle.identity().kind != GroupKind::Catalog
-                                || mode != GuardMode::Shared
-                                || binding.table_id != scope.table_id
+                                || mode != GuardMode::Shared || binding.table_id != scope.table_id
                                 || binding.txn.request_id != scope.request.request_id
-                                || binding.txn.attempt != 1
-                                || binding.request != scope.request
+                                || binding.txn.attempt != 1 || binding.request != scope.request
                                 || binding.read_ts != scope.read_ts
                             {
                                 return Err(invalid());
                             }
-                            self.verify_pin(&session, &head, scope, Some(RequestKind::Mutation))
-                                .await?;
+                            self.verify_pin(&session, &head, scope, Some(RequestKind::Mutation)).await?;
                             let grant = service_grant(&self.proof.control, &session, &head).await?;
                             if grant.effective_authority != binding.authority
                                 || grant.owner != Some(session.remote())
@@ -1107,8 +1028,11 @@ impl Endpoint for ParticipantEndpoint {
                                     self.proof.handle.identity(),
                                     &transfer,
                                 )?;
-                                let receipt =
-                                    self.proof.handle.apply_scoped_queue_fence(fence).await?;
+                                let receipt = self
+                                    .proof
+                                    .handle
+                                    .apply_scoped_queue_fence(fence)
+                                    .await?;
                                 return self.encode_scoped_fence(receipt).await;
                             }
                             ServiceAction::ScopedQueueFenceReceipt { queue_group_id, .. } => {
@@ -1145,8 +1069,7 @@ impl Endpoint for ParticipantEndpoint {
                             .await
                     }
                     Method::ParticipantResolveTimestampPoint => {
-                        self.resolve_timestamp_point(&session, &head, sections)
-                            .await
+                        self.resolve_timestamp_point(&session, &head, sections).await
                     }
                     Method::Direct(header) | Method::DirectForward(header) => {
                         let forward = matches!(head.method, Method::DirectForward(_));
@@ -1202,10 +1125,7 @@ impl Endpoint for ParticipantEndpoint {
                         self.validate(&session, command.payload()?, &head).await?;
                         let value = match head.action {
                             ServiceAction::ScopedQueueExecute(scope) => {
-                                self.proof
-                                    .handle
-                                    .propose_verified_scoped(scope, command)
-                                    .await?
+                                self.proof.handle.propose_verified_scoped(scope, command).await?
                             }
                             _ => self.proof.handle.propose(command).await?,
                         };
@@ -1347,13 +1267,7 @@ impl ParticipantClient {
                 }
             })
             .await
-            .map_err(|error| {
-                if mutation {
-                    mutation_uncertain(error)
-                } else {
-                    error
-                }
-            })
+            .map_err(|error| if mutation { mutation_uncertain(error) } else { error })
     }
 
     async fn decoded<T: serde::de::DeserializeOwned + Send + 'static>(
@@ -1404,9 +1318,9 @@ impl ParticipantClient {
             .await?;
         // An accepted queued query still needs its pinned Catalog view.
         // Wait for a local slot with the same charged read before sending.
-        let outgoing_deadline = (matches!(action, ServiceAction::Owner)
-            && client.group.kind == GroupKind::Catalog)
-            .then(|| nabedra_rt::time::now() + SERVICE_CONVERGENCE);
+        let outgoing_deadline =
+            (matches!(action, ServiceAction::Owner) && client.group.kind == GroupKind::Catalog)
+                .then(|| nabedra_rt::time::now() + SERVICE_CONVERGENCE);
         let response = client
             .call_with_outgoing_deadline(
                 action,
@@ -1469,10 +1383,7 @@ impl RemoteParticipant for ParticipantClient {
                 );
             let limit = if progress {
                 128 << 10
-            } else if matches!(
-                self.proof.client.action,
-                ServiceAction::ScopedQueueExecute(_)
-            ) {
+            } else if matches!(self.proof.client.action, ServiceAction::ScopedQueueExecute(_)) {
                 SCOPED_PREPARE_PAYLOAD_BYTES
             } else {
                 MAX_FIXED_COMMAND_BYTES
@@ -1509,9 +1420,7 @@ impl RemoteParticipant for ParticipantClient {
                 Method::ParticipantPropose { progress }
             };
             let response = if repeat {
-                client
-                    .repeat_as(client.action, method, Some(payload))
-                    .await?
+                client.repeat_as(client.action, method, Some(payload)).await?
             } else if wait_for_outgoing {
                 client
                     .call_with_outgoing_deadline(
@@ -1532,13 +1441,7 @@ impl RemoteParticipant for ParticipantClient {
                         error
                     }
                 })?;
-            Ok(
-                crate::oltp_replication::authority::consensus::owned_applied(
-                    value.position,
-                    value.reply,
-                    owner,
-                ),
-            )
+            Ok(crate::oltp_replication::authority::consensus::owned_applied(value.position, value.reply, owner))
         })
     }
     fn resolve_timestamp_point(
@@ -1550,12 +1453,7 @@ impl RemoteParticipant for ParticipantClient {
     }
 
     fn read_at(&self, read_ts: ReadTs, key: MvccKey) -> ParticipantFuture<'_, ChargedBytes> {
-        Box::pin(self.read_at_as(
-            self.proof.client.action,
-            read_ts,
-            key,
-            MAX_FIXED_COMMAND_BYTES,
-        ))
+        Box::pin(self.read_at_as(self.proof.client.action, read_ts, key, MAX_FIXED_COMMAND_BYTES))
     }
     fn read_scoped_catalog(
         &self,
@@ -1628,16 +1526,13 @@ impl RemoteParticipant for ParticipantClient {
             let replica = read_attempt::read_replica(&client.shared)?;
             let queue = read_attempt::read_queue(&client.shared)?;
             #[cfg(any(test, feature = "test-hooks"))]
-            let continuation =
-                continuation_fixture::checkpoint(scope, client, &payload, digest).await;
+            let continuation = continuation_fixture::checkpoint(scope, client, &payload, digest).await;
             if continuing {
                 queue.resume_read_continuation(scope).await?;
             }
             #[cfg(any(test, feature = "test-hooks"))]
             if let Some(continuation) = continuation {
-                continuation
-                    .probe(client, &queue, scope, &payload, digest)
-                    .await?;
+                continuation.probe(client, &queue, scope, &payload, digest).await?;
             }
             let routes = client.control.replica_routes(&client.group).await?;
             let preferred = client.leader.load(Ordering::Relaxed);
@@ -1714,11 +1609,7 @@ impl RemoteParticipant for ParticipantClient {
                     #[cfg(any(test, feature = "test-hooks"))]
                     let current =
                         read_attempt::fixture::disconnect(scope, client.group.group_id, current);
-                    let response = match current
-                        .await
-                        .map_err(ProtocolError::from)
-                        .and_then(|reply| reply)
-                    {
+                    let response = match current.await.map_err(ProtocolError::from).and_then(|reply| reply) {
                         Ok(response) => response,
                         Err(cause) => {
                             if !read.settle().await {
@@ -1744,11 +1635,7 @@ impl RemoteParticipant for ParticipantClient {
                         })
                         .await?;
                     #[cfg(any(test, feature = "test-hooks"))]
-                    continuation_fixture::page(
-                        *read.grant,
-                        payload.as_ref().unwrap(),
-                        page.payload()?,
-                    );
+                    continuation_fixture::page(*read.grant, payload.as_ref().unwrap(), page.payload()?);
                     return Ok(page);
                 }
             }
@@ -1903,27 +1790,18 @@ impl RemoteParticipant for ParticipantClient {
                 return Err(invalid());
             };
             let response = client.read(Method::ParticipantScopedGuard { txn }).await?;
-            let Some(guard) = (*response
-                .reply
-                .decode_section::<Option<SealedLifecycleGuard>>(0)?)
-            .clone() else {
+            let Some(guard) = (*response.reply.decode_section::<Option<SealedLifecycleGuard>>(0)?).clone() else {
                 return Ok(None);
             };
             let binding = guard.binding().clone();
-            if guard.mode() != GuardMode::Shared
-                || binding.txn != txn
-                || binding.table_id != scope.table_id
-                || binding.request != scope.request
-                || binding.read_ts != scope.read_ts
+            if guard.mode() != GuardMode::Shared || binding.txn != txn || binding.table_id != scope.table_id
+                || binding.request != scope.request || binding.read_ts != scope.read_ts
             {
                 return Err(invalid());
             }
             VerifiedLifecycleGuard::from_authenticated(
-                response.participant_context(ParticipantProofKind::Lifecycle)?,
-                guard,
-                &binding,
-            )
-            .map(Some)
+                response.participant_context(ParticipantProofKind::Lifecycle)?, guard, &binding,
+            ).map(Some)
         })
     }
     fn strong_index_attempt_closed(
@@ -1949,19 +1827,11 @@ impl RemoteParticipant for ParticipantClient {
                 && mode == GuardMode::Shared;
             let response = if repeat {
                 // The same binding retrieves the existing shared guard.
-                client
-                    .repeat_as(client.action, method, Some(payload))
-                    .await?
+                client.repeat_as(client.action, method, Some(payload)).await?
             } else {
                 client.call(method, Some(payload)).await?
             };
-            let decode_error = |error| {
-                if repeat {
-                    mutation_uncertain(error)
-                } else {
-                    error
-                }
-            };
+            let decode_error = |error| if repeat { mutation_uncertain(error) } else { error };
             let context = response
                 .participant_context(ParticipantProofKind::Lifecycle)
                 .map_err(decode_error)?;

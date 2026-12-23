@@ -1,3 +1,4 @@
+use nabedra_resources::config::WorkerResources;
 use super::*;
 use crate::{
     oltp::pool::{ByteClass, OltpPool, PoolIdentity, SharedResourceConfig, WorkerSharedResources},
@@ -10,7 +11,6 @@ use crate::{
         owned::serialized_digest,
     },
 };
-use nabedra_resources::config::WorkerResources;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
@@ -28,9 +28,7 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) async fn new() -> Self {
-        let dir =
-            Dir(std::env::temp_dir()
-                .join(format!("oltp-timestamps-{}", nabedra_rt::ids::uuid_v4())));
+        let dir = Dir(std::env::temp_dir().join(format!("oltp-timestamps-{}", nabedra_rt::ids::uuid_v4())));
         let shared = WorkerSharedResources::new(
             9,
             WorkerResources {
@@ -1043,55 +1041,21 @@ async fn q06_retirement_rechecks_current_tso_release_and_keeps_original_on_retry
     let original = ready(member);
     fixture.initialize(original).await;
     let (identity, request) = binding(original.view);
-    let TimestampReply::Snapshot(pin) = fixture.apply(begin(original, &identity, request)).await
-    else {
+    let TimestampReply::Snapshot(pin) = fixture.apply(begin(original, &identity, request)).await else {
         panic!("storage pin");
     };
-    fixture
-        .apply(bind_context(original, &identity, pin, request))
-        .await;
+    fixture.apply(bind_context(original, &identity, pin, request)).await;
     let initial = proof(member, original, identity.clone(), request, pin);
     let initial_position = fixture.next;
-    assert_eq!(
-        fixture
-            .apply(TimestampCommand::Release {
-                proof: initial.clone()
-            })
-            .await,
-        TimestampReply::Released
-    );
-    assert_eq!(
-        fixture
-            .apply(TimestampCommand::Release {
-                proof: proof(member, original, identity.clone(), request, pin)
-            })
-            .await,
-        TimestampReply::Released
-    );
-    assert_eq!(
-        released_at(&fixture, identity.nonce).await,
-        initial_position
-    );
+    assert_eq!(fixture.apply(TimestampCommand::Release { proof: initial.clone() }).await, TimestampReply::Released);
+    assert_eq!(fixture.apply(TimestampCommand::Release { proof: proof(member, original, identity.clone(), request, pin) }).await, TimestampReply::Released);
+    assert_eq!(released_at(&fixture, identity.nonce).await, initial_position);
     let mut next = original;
     next.view.membership_revision += 1;
-    assert!(matches!(
-        fixture
-            .apply(TimestampCommand::FenceReady {
-                transition_id: nabedra_rt::ids::uuid_v4(),
-                expected: original,
-                next,
-            })
-            .await,
-        TimestampReply::ReadyFenced(_)
-    ));
-    assert_eq!(
-        fixture
-            .apply(TimestampCommand::Release {
-                proof: initial.clone()
-            })
-            .await,
-        TimestampReply::Rejected(Fault::StaleReadyView)
-    );
+    assert!(matches!(fixture.apply(TimestampCommand::FenceReady {
+        transition_id: nabedra_rt::ids::uuid_v4(), expected: original, next,
+    }).await, TimestampReply::ReadyFenced(_)));
+    assert_eq!(fixture.apply(TimestampCommand::Release { proof: initial.clone() }).await, TimestampReply::Rejected(Fault::StaleReadyView));
 
     let mut statement = initial.statement.clone();
     statement.ready = next;
@@ -1101,65 +1065,32 @@ async fn q06_retirement_rechecks_current_tso_release_and_keeps_original_on_retry
     let seal = |statement: TerminalCopyStatement| {
         let digest = statement_digest(&statement).unwrap();
         let mut verifier = TerminalVerifier::begin(statement, next).unwrap();
-        verifier
-            .accept(
-                member,
-                &AuthenticatedAck::from_transport(member, digest, nabedra_rt::ids::uuid_v4()),
-            )
-            .unwrap();
+        verifier.accept(member, &AuthenticatedAck::from_transport(member, digest, nabedra_rt::ids::uuid_v4())).unwrap();
         verifier.finish(next).unwrap().into_sealed()
     };
-    assert_eq!(
-        fixture
-            .apply(TimestampCommand::Release {
-                proof: seal(changed)
-            })
-            .await,
-        TimestampReply::Rejected(Fault::InvalidBinding)
-    );
+    assert_eq!(fixture.apply(TimestampCommand::Release { proof: seal(changed) }).await, TimestampReply::Rejected(Fault::InvalidBinding));
     let refreshed_at = fixture.next;
-    assert_eq!(
-        fixture
-            .apply(TimestampCommand::Release {
-                proof: seal(statement.clone())
-            })
-            .await,
-        TimestampReply::Released
-    );
-    assert_eq!(
-        fixture
-            .apply(TimestampCommand::Release {
-                proof: seal(statement)
-            })
-            .await,
-        TimestampReply::Released
-    );
+    assert_eq!(fixture.apply(TimestampCommand::Release { proof: seal(statement.clone()) }).await, TimestampReply::Released);
+    assert_eq!(fixture.apply(TimestampCommand::Release { proof: seal(statement) }).await, TimestampReply::Released);
     assert_eq!(released_at(&fixture, identity.nonce).await, refreshed_at);
 }
 
 async fn released_at(fixture: &Fixture, nonce: Uuid) -> u64 {
-    let bytes = fixture
-        .machine
-        .store()
-        .read_metadata(BUDGET, move |view| {
-            let bytes = view.get(&pin_key(nonce))?.unwrap();
-            let record: PinRecord = serde_json::from_slice(bytes.as_slice()).unwrap();
-            let PinState::Released { applied_at, .. } = record.state else {
-                panic!("released storage pin");
-            };
-            view.encode(&applied_at.index)
-        })
-        .await
-        .unwrap();
+    let bytes = fixture.machine.store().read_metadata(BUDGET, move |view| {
+        let bytes = view.get(&pin_key(nonce))?.unwrap();
+        let record: PinRecord = serde_json::from_slice(bytes.as_slice()).unwrap();
+        let PinState::Released { applied_at, .. } = record.state else {
+            panic!("released storage pin");
+        };
+        view.encode(&applied_at.index)
+    }).await.unwrap();
     serde_json::from_slice(bytes.as_slice()).unwrap()
 }
 
 #[tokio::test]
 async fn o16_o21_o26_o27_o28_automatic_split_keeps_bound_placement_on_exact_retry() {
-    use super::split::{
-        AutomaticSplitOrigin, ImageCut, SplitAttempt, SplitIntent, SplitPlacement,
-        SplitSourcePlacement, SplitTimestampCommand, SplitVoter,
-    };
+    use super::split::{AutomaticSplitOrigin, ImageCut, SplitAttempt, SplitIntent, SplitPlacement,
+        SplitSourcePlacement, SplitTimestampCommand, SplitVoter};
     use crate::oltp::mvcc::{
         planner::split::child_group,
         store::{
@@ -1181,20 +1112,11 @@ async fn o16_o21_o26_o27_o28_automatic_split_keeps_bound_placement_on_exact_retr
     let authority = ready.view.authority();
     let table_id = nabedra_rt::ids::uuid_v4();
     let source = GroupIdentity {
-        kind: GroupKind::Data {
-            table_id,
-            shard_id: nabedra_rt::ids::uuid_v4(),
-        },
+        kind: GroupKind::Data { table_id, shard_id: nabedra_rt::ids::uuid_v4() },
         group_id: nabedra_rt::ids::uuid_v4(),
         ..fixture.machine.store().identity().clone()
     };
-    let origin = AutomaticSplitOrigin {
-        epoch: ShardEpoch {
-            schema: 1,
-            routing: 2,
-        },
-        slot: 1,
-    };
+    let origin = AutomaticSplitOrigin { epoch: ShardEpoch { schema: 1, routing: 2 }, slot: 1 };
     let split_id = origin.id(&source);
     let intent = SplitIntent {
         split_id,
@@ -1213,26 +1135,17 @@ async fn o16_o21_o26_o27_o28_automatic_split_keeps_bound_placement_on_exact_retr
         digest: intent.digest().unwrap(),
     };
     assert!(matches!(
-        fixture
-            .apply(TimestampCommand::SplitMetadata {
-                command: SplitTimestampCommand::Open {
-                    authority,
-                    intent: intent.clone(),
-                    catalog_group_id,
-                    reservation,
-                    pin_id: nabedra_rt::ids::uuid_v4(),
-                },
-            })
-            .await,
+        fixture.apply(TimestampCommand::SplitMetadata {
+            command: SplitTimestampCommand::Open {
+                authority, intent: intent.clone(), catalog_group_id, reservation, pin_id: nabedra_rt::ids::uuid_v4(),
+            },
+        }).await,
         TimestampReply::Snapshot(_)
     ));
     let read = |store: GroupStore| async move {
-        let raw = store
-            .read_metadata(split::BUDGET, move |view| {
-                view.get(&split::key(split_id))?.ok_or_else(unknown)
-            })
-            .await
-            .unwrap();
+        let raw = store.read_metadata(split::BUDGET, move |view| {
+            view.get(&split::key(split_id))?.ok_or_else(unknown)
+        }).await.unwrap();
         serde_json::from_slice::<SplitAttempt>(raw.as_slice()).unwrap()
     };
     let attempt = read(fixture.machine.store().clone()).await;
@@ -1249,25 +1162,15 @@ async fn o16_o21_o26_o27_o28_automatic_split_keeps_bound_placement_on_exact_retr
             authority,
         },
         GuardMode::Exclusive,
-    )
-    .into_sealed();
-    let TimestampReply::Snapshot(image) = fixture
-        .apply(TimestampCommand::SplitMetadata {
-            command: SplitTimestampCommand::Cut {
-                authority,
-                split_id,
-                guard: guard.clone(),
-                pin_id: nabedra_rt::ids::uuid_v4(),
-            },
-        })
-        .await
-    else {
+    ).into_sealed();
+    let TimestampReply::Snapshot(image) = fixture.apply(TimestampCommand::SplitMetadata {
+        command: SplitTimestampCommand::Cut {
+            authority, split_id, guard: guard.clone(), pin_id: nabedra_rt::ids::uuid_v4(),
+        },
+    }).await else {
         panic!("split image cut was refused")
     };
-    let span = KeySpan {
-        start: None,
-        end: None,
-    };
+    let span = KeySpan { start: None, end: None };
     let children = std::array::from_fn(|index| SplitBinding {
         split_id,
         source: source.clone(),
@@ -1276,51 +1179,31 @@ async fn o16_o21_o26_o27_o28_automatic_split_keeps_bound_placement_on_exact_retr
         source_span: span.clone(),
         target: child_group(&source, split_id, index).unwrap(),
         target_span: if index == 0 {
-            KeySpan {
-                start: None,
-                end: Some(intent.boundary.clone()),
-            }
+            KeySpan { start: None, end: Some(intent.boundary.clone()) }
         } else {
-            KeySpan {
-                start: Some(intent.boundary.clone()),
-                end: None,
-            }
+            KeySpan { start: Some(intent.boundary.clone()), end: None }
         },
         read_ts: image.read_ts,
         guard: guard.clone(),
     });
-    let voters: Vec<_> = [2, 13, 41]
-        .into_iter()
-        .map(|node_id| {
-            let worker = worker();
-            SplitVoter {
-                worker,
-                member: ReplicaMember {
-                    node_id,
-                    worker_id: worker.worker_id,
-                    pool_id: nabedra_rt::ids::uuid_v4(),
-                },
-                registered_pool_generation: (node_id == 41).then_some(9),
-            }
-        })
-        .collect();
+    let voters: Vec<_> = [2, 13, 41].into_iter().map(|node_id| {
+        let worker = worker();
+        SplitVoter {
+            worker,
+            member: ReplicaMember { node_id, worker_id: worker.worker_id, pool_id: nabedra_rt::ids::uuid_v4() },
+            registered_pool_generation: (node_id == 41).then_some(9),
+        }
+    }).collect();
     let placement = SplitPlacement {
         source: SplitSourcePlacement {
             record: GroupRecord {
                 identity: source,
                 generation: nabedra_rt::ids::uuid_v4(),
                 replica_count: 3,
-                replica_root: group_root(
-                    3,
-                    voters.iter().fold(group_seed(), |prior, voter| {
-                        group_step(prior, &voter.member)
-                    }),
-                ),
-                membership_position: AppliedPosition {
-                    term: 3,
-                    node_id: 41,
-                    index: 20,
-                },
+                replica_root: group_root(3, voters.iter().fold(group_seed(), |prior, voter| {
+                    group_step(prior, &voter.member)
+                })),
+                membership_position: AppliedPosition { term: 3, node_id: 41, index: 20 },
             },
             voters: Page::new(voters).unwrap(),
             domains: Some(Digest::from_bytes([6; 32])),
@@ -1330,9 +1213,7 @@ async fn o16_o21_o26_o27_o28_automatic_split_keeps_bound_placement_on_exact_retr
     };
     let bind = |placement: Option<SplitPlacement>| TimestampCommand::SplitMetadata {
         command: SplitTimestampCommand::Bind {
-            authority,
-            split_id,
-            children: Box::new(children.clone()),
+            authority, split_id, children: Box::new(children.clone()),
             placement: placement.map(Box::new),
         },
     };
@@ -1367,10 +1248,7 @@ async fn o16_o21_o26_o27_o28_automatic_split_keeps_bound_placement_on_exact_retr
     old.placement = None;
     let old_encoding = serde_json::to_value(&old).unwrap();
     assert!(old_encoding.get("placement").is_none());
-    assert_eq!(
-        serde_json::from_value::<ImageCut>(old_encoding).unwrap(),
-        old
-    );
+    assert_eq!(serde_json::from_value::<ImageCut>(old_encoding).unwrap(), old);
 }
 
 #[tokio::test]

@@ -5,12 +5,12 @@ pub mod metadata;
 #[doc(hidden)]
 pub mod point;
 use super::*;
+use nabedra_oltp_types::authority::BackupOwnerRef;
 use crate::oltp::pool::ByteClass;
 use crate::oltp_replication::{
     authority::status::{MutationOutcome, StatusService},
     owned::serialized_digest,
 };
-use nabedra_oltp_types::authority::BackupOwnerRef;
 use point::PointArchiveCut;
 const CLOSURES: &[u8] = b"ts/archive-closure/v1/";
 const PAGE_BUDGET: TransactionBudget = TransactionBudget {

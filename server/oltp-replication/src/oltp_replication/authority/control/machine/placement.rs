@@ -1,17 +1,13 @@
-use super::super::{data_worker::DataWorkerRegistration, growth, restart::RestartMountProof};
 use super::*;
 use crate::oltp::mvcc::store::lifecycle::{GuardMode, SealedLifecycleGuard};
-use crate::oltp_deployment::controller::{GrowthPolicy, GrowthRecord};
 use crate::oltp_replication::{
-    authority::control::{
-        ReplicaMove, ReplicaMovePhase,
-        placement::{
-            ReplicaMovePublication, source_binding, target_binding, verify_remote_activation,
-            verify_remote_retirement,
-        },
-    },
+    authority::control::{ReplicaMove, ReplicaMovePhase, placement::{
+        ReplicaMovePublication, source_binding, target_binding, verify_remote_activation, verify_remote_retirement,
+    }},
     owned::serialized_digest,
 };
+use crate::oltp_deployment::controller::{GrowthPolicy, GrowthRecord};
+use super::super::{data_worker::DataWorkerRegistration, growth, restart::RestartMountProof};
 
 pub(in crate::oltp_replication::authority::control) const ACTIVE: &[u8] = b"ct/replica-move-active";
 
@@ -111,9 +107,7 @@ pub(super) fn begin(
     {
         return fault(Fault::Stale);
     }
-    if pool_drain::blocks_pool(tx, request.target.pool_id)?
-        || worker_drain::blocks_worker(tx, request.target.worker_id)?
-    {
+    if pool_drain::blocks_pool(tx, request.target.pool_id)? || worker_drain::blocks_worker(tx, request.target.worker_id)? {
         return fault(Fault::Busy);
     }
     if !target_matches(tx, plan, scope, None)? {
@@ -357,9 +351,7 @@ pub(super) fn retire(
         || proof.worker != source_worker
         || match (plan.remote_source.as_ref(), remote) {
             (None, None) => false,
-            (Some(_), Some(signature)) => {
-                verify_remote_retirement(scope, &plan, proof, signature).is_err()
-            }
+            (Some(_), Some(signature)) => verify_remote_retirement(scope, &plan, proof, signature).is_err(),
             _ => true,
         }
     {
@@ -431,8 +423,7 @@ fn target_matches(
         let Some(policy) = load::<GrowthPolicy>(tx, growth::POLICY)? else {
             return Ok(false);
         };
-        let Some(claim) = load::<Uuid>(tx, &growth::pool_claim_key(plan.request.target.pool_id))?
-        else {
+        let Some(claim) = load::<Uuid>(tx, &growth::pool_claim_key(plan.request.target.pool_id))? else {
             return Ok(false);
         };
         if claim != source.target_claim {
@@ -475,21 +466,13 @@ fn target_matches(
         &plan.next,
         &policy,
         |worker| registration(tx, worker),
-    )?
-    else {
+    )? else {
         return Ok(false);
     };
     Ok(plan.failure_domains == Some(target.domains)
         && proof.is_none_or(|proof| {
             proof.remote.as_ref().is_some_and(|signature| {
-                verify_remote_activation(
-                    scope,
-                    plan,
-                    &proof.activation,
-                    signature,
-                    target.mount_public_key,
-                )
-                .is_ok()
+                verify_remote_activation(scope, plan, &proof.activation, signature, target.mount_public_key).is_ok()
             })
         }))
 }
@@ -498,9 +481,7 @@ fn registration(
     tx: &mut GroupTransaction<'_>,
     worker: Uuid,
 ) -> Result<Option<(DataWorkerRegistration, GrowthRecord)>, ProtocolError> {
-    let Some(registration) =
-        load::<DataWorkerRegistration>(tx, &key(data_worker::REGISTERED, worker))?
-    else {
+    let Some(registration) = load::<DataWorkerRegistration>(tx, &key(data_worker::REGISTERED, worker))? else {
         return Ok(None);
     };
     let claim = load::<GrowthRecord>(tx, &growth::key(registration.intent.claim_id))?

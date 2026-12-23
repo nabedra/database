@@ -104,14 +104,7 @@ impl LocalServices {
         eprintln!(
             "nabedra-db: registered consensus heartbeat_ms=500 election_min_ms=1500 election_max_ms=3000"
         );
-        let deadline = nabedra_rt::time::now()
-            + std::time::Duration::from_secs(if replacing {
-                240
-            } else if rolling {
-                120
-            } else {
-                60
-            });
+        let deadline = nabedra_rt::time::now() + std::time::Duration::from_secs(if replacing { 240 } else if rolling { 120 } else { 60 });
         let last_error = Arc::new(Mutex::new(None::<ProtocolError>));
         let error_trace = last_error.clone();
         let scope = QueueScope {
@@ -891,9 +884,7 @@ where
     }
     Err(unavailable())
 }
-pub(in crate::oltp_runtime) async fn wait_startup(
-    deadline: tokio::time::Instant,
-) -> Result<(), ProtocolError> {
+pub(in crate::oltp_runtime) async fn wait_startup(deadline: tokio::time::Instant) -> Result<(), ProtocolError> {
     if nabedra_rt::time::now() >= deadline {
         return Err(unavailable());
     }
@@ -1079,9 +1070,7 @@ fn spawn_membership(
                 if current.owner == local
                     && let Some(Pending::Ready(pending)) = state.pending
                 {
-                    if pending.change
-                        != crate::oltp_replication::authority::control::ReadyChange::Join
-                    {
+                    if pending.change != crate::oltp_replication::authority::control::ReadyChange::Join {
                         return Ok(false);
                     }
                     if pending.phase == ReadyPhase::AwaitingQueueProof {
@@ -1091,12 +1080,7 @@ fn spawn_membership(
                             source_ready: pending.expected,
                         };
                         let proof = queue.copy_join(ticket, &peer).await?;
-                        accepted(
-                            control
-                                .publish_ready(nabedra_rt::ids::uuid_v4(), proof)
-                                .await?
-                                .reply,
-                        )?;
+                        accepted(control.publish_ready(nabedra_rt::ids::uuid_v4(), proof).await?.reply)?;
                     } else if control.data_worker(pending.target).await?.is_some() {
                         join_owner.advance(&control, &pending).await?;
                     }
@@ -1185,9 +1169,7 @@ impl ParticipantResolver for RegisteredParticipants {
                     return Err(unavailable());
                 }
                 let ready = ready_members(&self.control, current.ready).await?;
-                self.data
-                    .host_all(spec.clone(), &self.control, &ready, &voters)
-                    .await
+                self.data.host_all(spec.clone(), &self.control, &ready, &voters).await
             }
             .await;
             tracing::debug!(group_id = %group.group_id, stage = "data_host", ms = nabedra_rt::time::elapsed(started).as_millis(), ok = hosted.is_ok(), "initial Data group");

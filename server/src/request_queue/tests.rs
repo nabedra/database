@@ -447,10 +447,7 @@ fn aggregate_collect_reserves_by_groups_and_output_columns() {
     };
     // A global aggregate is one row, even without a limit.
     assert_eq!(
-        reservation(
-            query(serde_json::Value::Null, serde_json::Value::Null),
-            false
-        ),
+        reservation(query(serde_json::Value::Null, serde_json::Value::Null), false),
         MIN_VARIABLE_RESULT_BYTES
     );
     // Groups x (keys + aggregates) x cell estimate, not the unprojected width.

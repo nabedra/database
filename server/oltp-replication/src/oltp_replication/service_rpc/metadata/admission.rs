@@ -8,11 +8,7 @@ use uuid::Uuid;
 #[doc(hidden)]
 pub use nabedra_oltp_types::queue::OwnerAdmissionTicket;
 
-pub(crate) fn ticket_matches(
-    ticket: &OwnerAdmissionTicket,
-    cap: &dyn NeverAcceptedAdmission,
-    group: &GroupIdentity,
-) -> bool {
+pub(crate) fn ticket_matches(ticket: &OwnerAdmissionTicket, cap: &dyn NeverAcceptedAdmission, group: &GroupIdentity) -> bool {
     ticket.nonce != Uuid::nil()
         && ticket.status_group == *group
         && ticket.expected.reservation == cap.reservation()

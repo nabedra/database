@@ -8,7 +8,8 @@ pub(crate) mod maintenance;
 pub(crate) mod pool_recovery;
 
 pub(crate) use crate::oltp::test_hooks::{
-    index_holds, mark, pause, pool_sync, refuse_staged_copy, transaction_checkpoint,
+    index_holds, mark, pause, pool_sync, refuse_staged_copy,
+    transaction_checkpoint,
 };
 
 pub(super) async fn build_archive_split_index(
@@ -22,7 +23,10 @@ pub(super) async fn build_archive_split_index(
         match std::fs::read(&input) {
             Ok(raw) => break raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                assert!(nabedra_rt::time::now() < deadline, "no split index request");
+                assert!(
+                    nabedra_rt::time::now() < deadline,
+                    "no split index request"
+                );
                 nabedra_rt::time::sleep(Duration::from_millis(25)).await;
             }
             Err(error) => panic!("read private split index request: {error}"),
@@ -543,7 +547,8 @@ async fn replacement_peer_probe(config: PathBuf) {
             authority::control::{ControlClient, ControlRoutes, PublishedControlRoutes},
             manager::system_recovery::ReplacementCapabilityEndpoint,
             multiplex::{
-                EndpointRegistry, PeerDirectory, Purpose, TransportConfig, WorkerTransport,
+                EndpointRegistry, PeerDirectory, Purpose, TransportConfig,
+                WorkerTransport,
             },
             types::{GroupIdentity, WorkerEnrollment, WorkerIdentity},
         },

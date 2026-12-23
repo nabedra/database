@@ -320,6 +320,7 @@ impl Outcome {
     fn violate(&mut self, rule: &'static str, detail: String) {
         self.violations.push((rule, detail));
     }
+
 }
 
 impl Log {

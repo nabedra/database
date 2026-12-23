@@ -1,20 +1,18 @@
 use super::*;
-use crate::oltp_replication::authority::timestamp::split::{
-    MAX_SPLIT_VOTERS, SplitSourcePlacement, SplitVoter,
-};
 use crate::{
     oltp::mvcc::store::lifecycle::VerifiedLifecycleGuard,
     oltp_deployment::controller::{GrowthPolicy, GrowthRecord},
     oltp_replication::{
         authority::control::{
-            RemoteMoveView, RemoteSourceBinding, ReplicaActivationEvidence, ReplicaMove,
-            ReplicaMovePhase, ReplicaMoveRequest,
-            placement::{
-                RemoteTargetBinding, ReplicaMovePublication, source_binding, target_binding,
-            },
+            RemoteMoveView, RemoteSourceBinding, ReplicaActivationEvidence, ReplicaMove, ReplicaMovePhase,
+            ReplicaMoveRequest,
+            placement::{RemoteTargetBinding, ReplicaMovePublication, source_binding, target_binding},
         },
         owned::serialized_digest,
     },
+};
+use crate::oltp_replication::authority::timestamp::split::{
+    MAX_SPLIT_VOTERS, SplitSourcePlacement, SplitVoter,
 };
 
 impl ControlHandle {
@@ -25,8 +23,7 @@ impl ControlHandle {
     ) -> Result<ChargedBytes, ProtocolError> {
         let scope = self.identity().clone();
         self.read(move |view| {
-            let stale =
-                || unavailable("automatic split source placement or ready membership changed");
+            let stale = || unavailable("automatic split source placement or ready membership changed");
             let current = state(view)?;
             if current.ready.view.authority() != authority
                 || expected.identity.cluster_id != scope.cluster_id
@@ -34,8 +31,7 @@ impl ControlHandle {
                 || !matches!(expected.identity.kind, GroupKind::Data { .. })
                 || !matches!(expected.replica_count, 1 | 3 | 5)
                 || load::<GroupRecord>(view, &machine::key(GROUPS, expected.identity.group_id))?
-                    .as_ref()
-                    != Some(&expected)
+                    .as_ref() != Some(&expected)
             {
                 return Err(stale());
             }
@@ -64,71 +60,49 @@ impl ControlHandle {
             let mut fixed = bootstrap.replica_count == expected.replica_count;
             for member in &members {
                 let worker = load::<WorkerIdentity>(
-                    view,
-                    &machine::ready_key(current.ready_generation, member.worker_id),
-                )?
-                .ok_or_else(stale)?;
+                    view, &machine::ready_key(current.ready_generation, member.worker_id),
+                )?.ok_or_else(stale)?;
                 if !target_ready(view, &current, worker)?
-                    || view
-                        .get(&machine::pool_drain::barrier_key(member.pool_id))?
-                        .is_some()
-                    || view
-                        .get(&machine::worker_drain::barrier_key(member.worker_id))?
-                        .is_some()
+                    || view.get(&machine::pool_drain::barrier_key(member.pool_id))?.is_some()
+                    || view.get(&machine::worker_drain::barrier_key(member.worker_id))?.is_some()
                 {
                     return Err(stale());
                 }
-                let registered_pool_generation =
-                    if let Some((registered, growth)) = registration(view, worker.worker_id)? {
-                        if registered.intent.worker() != worker
-                            || registered.intent.run_id != authority.run_id
-                            || !registered.completed(&growth)
-                        {
-                            return Err(stale());
-                        }
-                        fixed = false;
-                        Some(
-                            registered
-                                .mounted_pool(member.pool_id)
-                                .ok_or_else(stale)?
-                                .pool_generation,
-                        )
-                    } else {
-                        let original = load::<ReplicaMember>(
-                            view,
-                            &machine::member_worker_key(bootstrap.generation, member.worker_id),
-                        )?;
-                        // Moving between mounts on one fixed worker preserves its
-                        // failure domain. The mounted worker verifies that pool.
-                        fixed &= original.is_some();
-                        None
-                    };
-                voters.push(SplitVoter {
-                    member: member.clone(),
-                    worker,
-                    registered_pool_generation,
-                });
+                let registered_pool_generation = if let Some((registered, growth)) =
+                    registration(view, worker.worker_id)?
+                {
+                    if registered.intent.worker() != worker
+                        || registered.intent.run_id != authority.run_id
+                        || !registered.completed(&growth)
+                    {
+                        return Err(stale());
+                    }
+                    fixed = false;
+                    Some(registered.mounted_pool(member.pool_id).ok_or_else(stale)?.pool_generation)
+                } else {
+                    let original = load::<ReplicaMember>(
+                        view, &machine::member_worker_key(bootstrap.generation, member.worker_id),
+                    )?;
+                    // Moving between mounts on one fixed worker preserves its
+                    // failure domain. The mounted worker verifies that pool.
+                    fixed &= original.is_some();
+                    None
+                };
+                voters.push(SplitVoter { member: member.clone(), worker, registered_pool_generation });
             }
             let policy = load::<GrowthPolicy>(view, super::super::growth::POLICY)?;
-            let explicit_zones = policy
-                .as_ref()
-                .is_some_and(|policy| !policy.initial_replica_zones.is_empty());
+            let explicit_zones = policy.as_ref().is_some_and(|policy| !policy.initial_replica_zones.is_empty());
             let domains = if let (Ok(rf3), Some(policy)) = (
-                <&[ReplicaMember; 3]>::try_from(members.as_slice()),
-                policy.as_ref(),
+                <&[ReplicaMember; 3]>::try_from(members.as_slice()), policy.as_ref(),
             ) {
-                super::super::placement::failure_domains(rf3, rf3, &policy, |worker| {
-                    registration(view, worker)
-                })?
+                super::super::placement::failure_domains(rf3, rf3, &policy, |worker| registration(view, worker))?
             } else {
                 None
             };
             // Fixed deployments already enforce their configured topology.
             // An altered placement must prove its current three failure domains.
             if (!fixed || (expected.replica_count == 3 && explicit_zones)) && domains.is_none() {
-                return Err(unavailable(
-                    "automatic split needs three verified replica failure domains",
-                ));
+                return Err(unavailable("automatic split needs three verified replica failure domains"));
             }
             let source = SplitSourcePlacement {
                 record: expected,
@@ -137,8 +111,7 @@ impl ControlHandle {
             };
             source.validate(&source.record.identity)?;
             view.encode(&source)
-        })
-        .await
+        }).await
     }
 
     pub(crate) async fn acknowledge_replica_retired_remote(
@@ -158,8 +131,7 @@ impl ControlHandle {
             authorization,
             proof: proof.clone(),
             remote: Some(signature.clone()),
-        })
-        .await
+        }).await
     }
 
     pub(crate) async fn replica_source_binding(
@@ -167,25 +139,23 @@ impl ControlHandle {
         plan: ReplicaMove,
     ) -> Result<(RemoteSourceBinding, Digest), ProtocolError> {
         let scope = self.identity().clone();
-        let raw = self
-            .read(move |view| {
-                let current = state(view)?;
-                if current.owner != Some(plan.owner)
-                    || current.ready.view.authority() != plan.authority
-                    || !target_ready(view, &current, plan.owner)?
-                    || !target_ready(view, &current, plan.request.worker)?
-                    || !placement_current(view, &plan.expected)?
-                {
-                    return Err(unauthorized());
-                }
-                let (source, domains) =
-                    read_source_binding(view, &scope, &plan)?.ok_or_else(unauthorized)?;
-                if !target_ready(view, &current, source.worker)? {
-                    return Err(unauthorized());
-                }
-                view.encode(&(source, domains))
-            })
-            .await?;
+        let raw = self.read(move |view| {
+            let current = state(view)?;
+            if current.owner != Some(plan.owner)
+                || current.ready.view.authority() != plan.authority
+                || !target_ready(view, &current, plan.owner)?
+                || !target_ready(view, &current, plan.request.worker)?
+                || !placement_current(view, &plan.expected)?
+            {
+                return Err(unauthorized());
+            }
+            let (source, domains) = read_source_binding(view, &scope, &plan)?
+                .ok_or_else(unauthorized)?;
+            if !target_ready(view, &current, source.worker)? {
+                return Err(unauthorized());
+            }
+            view.encode(&(source, domains))
+        }).await?;
         machine::decode(raw.as_ref())
     }
 
@@ -220,9 +190,7 @@ impl ControlHandle {
         self.read(move |view| {
             let plan = load::<ReplicaMove>(view, &machine::placement::move_key(id))?
                 .ok_or_else(unauthorized)?;
-            let source = plan
-                .remote_source
-                .as_ref()
+            let source = plan.remote_source.as_ref()
                 .is_some_and(|source| source.worker == remote);
             let target = plan.remote_target()
                 && plan.request.worker == remote
@@ -232,24 +200,16 @@ impl ControlHandle {
             }
             let current = state(view)?;
             let fenced = current.ready.view.authority() != plan.authority;
-            let active =
-                move_active(view, &current, &plan)? && target_ready(view, &current, remote)?;
+            let active = move_active(view, &current, &plan)? && target_ready(view, &current, remote)?;
             let eligible = match &plan.phase {
                 ReplicaMovePhase::Published { placement, .. } if source => {
                     // Exact source retries use the published proof even after a policy change.
                     active && placement_current(view, placement)?
                 }
                 ReplicaMovePhase::Claimed | ReplicaMovePhase::Moving if target => {
-                    active
-                        && placement_current(view, &plan.expected)?
-                        && read_target_binding(
-                            view,
-                            &plan.request,
-                            plan.authority,
-                            &plan.old,
-                            &plan.next,
-                        )?
-                        .is_some_and(|binding| Some(binding.domains) == plan.failure_domains)
+                    active && placement_current(view, &plan.expected)?
+                        && read_target_binding(view, &plan.request, plan.authority, &plan.old, &plan.next)?
+                            .is_some_and(|binding| Some(binding.domains) == plan.failure_domains)
                 }
                 ReplicaMovePhase::Published { placement, .. } if target => {
                     active && placement_current(view, placement)?
@@ -279,16 +239,13 @@ impl ControlHandle {
                 ReplicaMovePhase::Published { placement, .. } => (&plan.next, placement),
                 _ => return Err(unauthorized()),
             };
-            let member = members
-                .iter()
+            let member = members.iter()
                 .find(|member| member.node_id == node)
                 .ok_or_else(unauthorized)?;
             let current = state(view)?;
             let voter = load::<WorkerIdentity>(
-                view,
-                &machine::ready_key(current.ready_generation, member.worker_id),
-            )?
-            .ok_or_else(unauthorized)?;
+                view, &machine::ready_key(current.ready_generation, member.worker_id),
+            )?.ok_or_else(unauthorized)?;
             let target_learner = plan.phase == ReplicaMovePhase::Moving
                 && plan.remote_target()
                 && plan.request.worker == caller;
@@ -301,8 +258,7 @@ impl ControlHandle {
                 return Err(unauthorized());
             }
             view.encode(&(plan, voter))
-        })
-        .await
+        }).await
     }
 
     pub(crate) async fn replica_move_voter(
@@ -316,7 +272,10 @@ impl ControlHandle {
     }
 
     #[doc(hidden)]
-    pub async fn replica_move(&self, id: Uuid) -> Result<Option<ReplicaMove>, ProtocolError> {
+    pub async fn replica_move(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<ReplicaMove>, ProtocolError> {
         let raw = self
             .read(move |view| {
                 let value: Option<ReplicaMove> = load(view, &machine::placement::move_key(id))?;
@@ -447,14 +406,9 @@ fn move_active(
         && load::<Uuid>(view, machine::placement::ACTIVE)? == Some(plan.id))
 }
 
-fn placement_current(
-    view: &mut GroupRead<'_>,
-    record: &GroupRecord,
-) -> Result<bool, ProtocolError> {
-    Ok(
-        load::<GroupRecord>(view, &machine::key(GROUPS, record.identity.group_id))?.as_ref()
-            == Some(record),
-    )
+fn placement_current(view: &mut GroupRead<'_>, record: &GroupRecord) -> Result<bool, ProtocolError> {
+    Ok(load::<GroupRecord>(view, &machine::key(GROUPS, record.identity.group_id))?
+        .as_ref() == Some(record))
 }
 
 fn target_ready(
@@ -483,9 +437,7 @@ fn read_target_binding(
     let Some(policy) = load::<GrowthPolicy>(view, growth::POLICY)? else {
         return Ok(None);
     };
-    target_binding(request, authority, old, next, &policy, |worker| {
-        registration(view, worker)
-    })
+    target_binding(request, authority, old, next, &policy, |worker| registration(view, worker))
 }
 
 fn read_source_binding(
@@ -497,8 +449,7 @@ fn read_source_binding(
     let Some(policy) = load::<GrowthPolicy>(view, growth::POLICY)? else {
         return Ok(None);
     };
-    let Some(claim) = load::<Uuid>(view, &growth::pool_claim_key(plan.request.target.pool_id))?
-    else {
+    let Some(claim) = load::<Uuid>(view, &growth::pool_claim_key(plan.request.target.pool_id))? else {
         return Ok(None);
     };
     let target = load::<GrowthRecord>(view, &growth::key(claim))?.ok_or_else(unauthorized)?;
@@ -522,19 +473,12 @@ fn read_source_binding(
 fn registration(
     view: &mut GroupRead<'_>,
     worker: Uuid,
-) -> Result<
-    Option<(
-        super::super::data_worker::DataWorkerRegistration,
-        GrowthRecord,
-    )>,
-    ProtocolError,
-> {
+) -> Result<Option<(super::super::data_worker::DataWorkerRegistration, GrowthRecord)>, ProtocolError> {
     use super::super::{data_worker::DataWorkerRegistration, growth};
     let Some(registration) = load::<DataWorkerRegistration>(
         view,
         &machine::key(machine::data_worker::REGISTERED, worker),
-    )?
-    else {
+    )? else {
         return Ok(None);
     };
     let claim = load::<GrowthRecord>(view, &growth::key(registration.intent.claim_id))?

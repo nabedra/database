@@ -1,4 +1,6 @@
+use nabedra_resources::config::{ExecutionConfig, WorkerResources};
 use super::*;
+use serde::Deserialize;
 use crate::{
     oltp::mvcc::{CanonicalJson, store::initial_root},
     oltp_replication::authority::{
@@ -11,8 +13,6 @@ use crate::{
     },
     oltp_runtime::{bootstrap::LocalServices, worker_endpoint::AuthorityReader},
 };
-use nabedra_resources::config::{ExecutionConfig, WorkerResources};
-use serde::Deserialize;
 
 struct Directory(std::path::PathBuf);
 impl Drop for Directory {
@@ -325,9 +325,8 @@ async fn o06_o14_timestamp_service_retries_same_snapshot_after_leader_convergenc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn o10_o15_status_service_uses_actual_control_routes_and_rejects_forged_outcome() {
     nabedra_rt::time::timeout(std::time::Duration::from_secs(40), async {
-        let directory = Directory(
-            std::env::temp_dir().join(format!("status-service-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let directory =
+            Directory(std::env::temp_dir().join(format!("status-service-{}", nabedra_rt::ids::uuid_v4())));
         let services = LocalServices::open(
             &directory.0,
             "service",

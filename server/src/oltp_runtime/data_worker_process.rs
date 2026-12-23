@@ -15,13 +15,10 @@ use super::{
 use crate::{
     config::{ExecutionConfig, WorkerResources},
     executor::Executor,
-    oltp::{
-        mvcc::{catalog::CatalogHandle, planner::ParticipantResolver},
-        pool::{
-            ByteClass, ExecutionClass, OltpPool, SharedResourceConfig, WorkerSharedResources,
-            mount::VerifiedPoolMount,
-        },
-    },
+    oltp::{mvcc::{catalog::CatalogHandle, planner::ParticipantResolver}, pool::{
+        ByteClass, ExecutionClass, OltpPool, SharedResourceConfig, WorkerSharedResources,
+        mount::VerifiedPoolMount,
+    }},
     oltp_deployment::{
         inventory::WorkerPoolInventory,
         live::{InventoryPin, UsageSample, process_counters},
@@ -36,9 +33,7 @@ use crate::{
             },
             status::{PartitionedStatus, StatusService, StatusTopology},
         },
-        manager::{
-            GroupPlacement, HostedGroupManager, RemotePlacementTarget, shard_split::SplitEndpoint,
-        },
+        manager::{GroupPlacement, HostedGroupManager, RemotePlacementTarget, shard_split::SplitEndpoint},
         multiplex::{EndpointRegistry, Purpose, TransportConfig, WorkerClient, WorkerTransport},
         service_rpc::{StatusClient, TimestampClient},
         types::*,
@@ -217,12 +212,10 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
     let registry = Arc::new(EndpointRegistry::new(shared.clone()));
     registry.reserve(group.clone())?.bind(
         Purpose::SystemRecovery,
-        Arc::new(
-            crate::oltp_replication::manager::system_recovery::ReplacementCapabilityEndpoint {
-                group: group.clone(),
-                shared: shared.clone(),
-            },
-        ),
+        Arc::new(crate::oltp_replication::manager::system_recovery::ReplacementCapabilityEndpoint {
+            group: group.clone(),
+            shared: shared.clone(),
+        }),
     )?;
     let transport = Arc::new(WorkerTransport::new(
         &node.intent.enrollment,
@@ -246,33 +239,24 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
     let last_error = Mutex::new(None);
     let replacement = if let Some(drain) = node.eks_replacement_drain {
         let permit: EksReplacementPermit = startup_read(
-            deadline,
-            &last_error,
-            "read exact EKS replacement mount permit",
+            deadline, &last_error, "read exact EKS replacement mount permit",
             || async {
                 let token = replacement_token(&shared).await?;
-                joining
-                    .replacement_permit(&token)
-                    .await
-                    .map_err(limited_enrollment_retry)
+                joining.replacement_permit(&token).await.map_err(limited_enrollment_retry)
             },
-        )
-        .await?;
+        ).await?;
         if node.intent.native_target.is_none() {
             node.intent.native_target = permit.next.native_target.clone();
         }
         if permit.drain_id != drain || permit.next != node.intent {
-            return Err(refused(
-                "Control EKS replacement permit differs from the protected bootstrap",
-            ));
+            return Err(refused("Control EKS replacement permit differs from the protected bootstrap"));
         }
         node.intent.validate(&group)?;
         Some(permit)
     } else {
         None
     };
-    let listener = nabedra_transport::backend::current()
-        .bind(node.bind)
+    let listener = nabedra_transport::backend::current().bind(node.bind)
         .await
         .map_err(|_| unavailable("data worker transport bind failed"))?;
     let http = TcpListener::bind(config.bind)
@@ -284,18 +268,11 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
     let (pool, key, added_pool) = nabedra_rt::time::timeout_at(
         deadline,
         shared.execute(ExecutionClass::Control, 0, 0, move || {
-            let added = mount_permit
-                .as_ref()
-                .map(|permit| {
-                    let expected = &permit.added.mount;
-                    let native = VerifiedPoolMount::verify(expected.clone(), None)?;
-                    OltpPool::open_registered(
-                        native,
-                        expected.identity.clone(),
-                        mount_resources.clone(),
-                    )
-                })
-                .transpose()?;
+            let added = mount_permit.as_ref().map(|permit| {
+                let expected = &permit.added.mount;
+                let native = VerifiedPoolMount::verify(expected.clone(), None)?;
+                OltpPool::open_registered(native, expected.identity.clone(), mount_resources.clone())
+            }).transpose()?;
             let native = match &mount_permit {
                 Some(permit) => VerifiedPoolMount::reopen_eks(permit)?,
                 None => VerifiedPoolMount::verify(expectation.clone(), None)?,
@@ -693,14 +670,11 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
 
     let result = match result {
         Ok(joined) => {
-            let voter_refresh = nabedra_rt::task::spawn(
-                control_routes.run_refresh(control.clone(), stop.subscribe()),
-            );
+            let voter_refresh =
+                nabedra_rt::task::spawn(control_routes.run_refresh(control.clone(), stop.subscribe()));
             let refresh = nabedra_rt::task::spawn(directory.run_refresh(control, stop.subscribe()));
-            let membership =
-                nabedra_rt::task::spawn(follow_membership(joined.clone(), stop.subscribe()));
-            let retirement =
-                nabedra_rt::task::spawn(prune_retired(joined.clone(), stop.subscribe()));
+            let membership = nabedra_rt::task::spawn(follow_membership(joined.clone(), stop.subscribe()));
+            let retirement = nabedra_rt::task::spawn(prune_retired(joined.clone(), stop.subscribe()));
             let (drain_stop, draining) = watch::channel(false);
             let drain = nabedra_rt::task::spawn(follow_drain(joined.clone(), draining));
             let (settle_stop, settling) = watch::channel(false);
@@ -717,9 +691,7 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
             let _ = drain_stop.send(true);
             let _ = drain.await;
             let _ = settle_stop.send(true);
-            let settled = settlement
-                .await
-                .map_err(|_| unavailable("data placement settlement task failed"));
+            let settled = settlement.await.map_err(|_| unavailable("data placement settlement task failed"));
             let _ = stop.send(true);
             let _ = refresh.await;
             let _ = voter_refresh.await;
@@ -730,11 +702,7 @@ async fn start(config: Config, auth: Auth) -> Result<(), ProtocolError> {
         Err(error) => Err(error),
     };
     let _ = stop.send(true);
-    if let Some(refresh) = revocation_refresh
-        .lock()
-        .ok()
-        .and_then(|mut task| task.take())
-    {
+    if let Some(refresh) = revocation_refresh.lock().ok().and_then(|mut task| task.take()) {
         let _ = refresh.await;
     }
     let transport = transport_task
@@ -947,26 +915,17 @@ async fn follow_drain(joined: Arc<Joined>, mut stop: watch::Receiver<bool>) {
             _ = interval.tick() => {}
         }
         let result = async {
-            let Some(record) = joined.control.own_worker_drain().await? else {
-                return Ok(());
-            };
-            if !matches!(record.phase, WorkerDrainPhase::QueueRemoved { .. }) {
-                return Ok(());
-            }
+            let Some(record) = joined.control.own_worker_drain().await? else { return Ok(()); };
+            if !matches!(record.phase, WorkerDrainPhase::QueueRemoved { .. }) { return Ok(()); }
             let proof = joined.placement.close_drained_worker(&record).await?;
             #[cfg(test)]
             super::recovery_tests::pause("worker_native_closed", record.id).await;
             let id = transition_id("data-worker-native-closed", &record.id)?;
             match joined.joining.close_worker(id, proof).await? {
-                ControlReply::WorkerDrain(record)
-                    if matches!(record.phase, WorkerDrainPhase::Closed { .. }) =>
-                {
-                    Ok(())
-                }
+                ControlReply::WorkerDrain(record) if matches!(record.phase, WorkerDrainPhase::Closed { .. }) => Ok(()),
                 _ => Err(bootstrap_timeout()),
             }
-        }
-        .await;
+        }.await;
         if let Err(error) = result {
             tracing::debug!(code=?error.code, message=error.message, "data worker waits for drain settlement");
         }
@@ -1288,25 +1247,19 @@ fn limited_enrollment_retry(error: ProtocolError) -> ProtocolError {
 }
 
 async fn replacement_token(shared: &Arc<WorkerSharedResources>) -> Result<String, ProtocolError> {
-    shared
-        .execute(ExecutionClass::Control, 0, 0, || {
-            const MAX: usize = 8192;
-            let mut token = String::new();
-            std::fs::File::open("/var/run/nabedra-replacement/token")
-                .map_err(|_| bootstrap_timeout())?
-                .take((MAX + 1) as u64)
-                .read_to_string(&mut token)
-                .map_err(|_| invalid())?;
-            if !(32..=MAX).contains(&token.len())
-                || !token
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-            {
-                return Err(invalid());
-            }
-            Ok(token)
-        })
-        .await
+    shared.execute(ExecutionClass::Control, 0, 0, || {
+        const MAX: usize = 8192;
+        let mut token = String::new();
+        std::fs::File::open("/var/run/nabedra-replacement/token")
+            .map_err(|_| bootstrap_timeout())?.take((MAX + 1) as u64)
+            .read_to_string(&mut token).map_err(|_| invalid())?;
+        if !(32..=MAX).contains(&token.len())
+            || !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(invalid());
+        }
+        Ok(token)
+    }).await
 }
 
 fn invalid() -> ProtocolError {

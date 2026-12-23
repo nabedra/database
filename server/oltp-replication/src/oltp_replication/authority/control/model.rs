@@ -517,19 +517,13 @@ impl OwnedPayload for ControlCommand {
             Self::PoolDrain { command, .. } => command.heap_bytes(),
             Self::BeginWorkerDrain { intent, .. } => intent.heap_bytes(),
             Self::CloseDataWorker { proof, .. } => proof.heap_bytes(),
-            Self::EksWorkerReplacement { request, .. } => {
-                size_of::<super::SignedEksReplacement>() + request.action.heap_bytes()
-            }
-            Self::CompleteEksWorkerReplacement { mounted, .. } => {
-                size_of::<super::worker_drain::EksMountedReplacement>() + mounted.heap_bytes()
-            }
+            Self::EksWorkerReplacement { request, .. } => size_of::<super::SignedEksReplacement>() + request.action.heap_bytes(),
+            Self::CompleteEksWorkerReplacement { mounted, .. } => size_of::<super::worker_drain::EksMountedReplacement>() + mounted.heap_bytes(),
             Self::PrepareDataWorker { intent, .. } => {
                 size_of::<super::DataWorkerIntent>() + intent.heap_bytes()
             }
             Self::CompleteDataWorker { intent, mount, .. } => {
-                size_of::<super::DataWorkerIntent>()
-                    + intent.heap_bytes()
-                    + mount.provider_volume_id.capacity()
+                size_of::<super::DataWorkerIntent>() + intent.heap_bytes() + mount.provider_volume_id.capacity()
             }
             Self::ReplicaRetired { proof, .. } => proof.group.database.capacity_bytes(),
             Self::BeginReplicaMove { plan, .. } => {
@@ -542,9 +536,7 @@ impl OwnedPayload for ControlCommand {
                     + proof.membership.group.database.capacity_bytes()
                     + proof.activation.group.database.capacity_bytes()
             }
-            Self::ArmReplicaMove { .. } => {
-                size_of::<crate::oltp::mvcc::store::lifecycle::SealedLifecycleGuard>()
-            }
+            Self::ArmReplicaMove { .. } => size_of::<crate::oltp::mvcc::store::lifecycle::SealedLifecycleGuard>(),
             Self::Growth { command, .. } => command.heap_bytes(),
             Self::Enroll { next, .. } => next.endpoint.len() + next.server_name.len(),
             Self::PrepareRestart { intent, .. } | Self::CompleteRestart { intent, .. } => {
@@ -731,18 +723,10 @@ pub enum ServiceAction {
     },
     QueueRetirement,
     ApiIngress,
-    StatusProof {
-        source_group: Uuid,
-    },
-    TimestampProof {
-        source_group: Uuid,
-    },
-    ParticipantProof {
-        source_group: Uuid,
-    },
-    ControlFence {
-        transition_id: Uuid,
-    },
+    StatusProof { source_group: Uuid },
+    TimestampProof { source_group: Uuid },
+    ParticipantProof { source_group: Uuid },
+    ControlFence { transition_id: Uuid },
     Operator,
     /// A Data range leader executing direct commits (T7): Catalog reads for
     /// its table schema and `AllocateDirect` on the Timestamp group. A worker
@@ -789,9 +773,7 @@ pub(crate) struct TimestampPointRoute {
 }
 
 impl ScopedIngressGrant {
-    pub(super) fn from_placement(
-        queue: &super::ScopedQueuePlacement,
-    ) -> Result<Self, ProtocolError> {
+    pub(super) fn from_placement(queue: &super::ScopedQueuePlacement) -> Result<Self, ProtocolError> {
         let GroupKind::Data { table_id, shard_id } = queue.group.kind else {
             return Err(stale_service_route());
         };
@@ -809,19 +791,13 @@ impl ScopedIngressGrant {
     }
 
     #[doc(hidden)]
-    pub fn placement(
-        self,
-        control: &GroupIdentity,
-    ) -> Result<super::ScopedQueuePlacement, ProtocolError> {
+    pub fn placement(self, control: &GroupIdentity) -> Result<super::ScopedQueuePlacement, ProtocolError> {
         let queue = super::ScopedQueuePlacement {
             group: GroupIdentity {
                 cluster_id: control.cluster_id,
                 database: control.database.clone(),
                 group_id: self.group_id,
-                kind: GroupKind::Data {
-                    table_id: self.table_id,
-                    shard_id: self.shard_id,
-                },
+                kind: GroupKind::Data { table_id: self.table_id, shard_id: self.shard_id },
                 group_format_version: GROUP_FORMAT_VERSION,
             },
             data_generation: self.data_generation,

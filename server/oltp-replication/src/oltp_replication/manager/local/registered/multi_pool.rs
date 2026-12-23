@@ -33,9 +33,9 @@ pub(super) async fn open_configured(
     for (entry, anchor) in std::mem::take(config) {
         let previous = anchor.retained_worker_if_initialized()?;
         let exclusion = match (previous, entry.mount.profile) {
-            (Some(old), PoolMountProfile::Docker { .. }) if old != worker => Some(
-                operator.exclude_previous_before_open(&policy, nabedra_rt::ids::uuid_v4(), old)?,
-            ),
+            (Some(old), PoolMountProfile::Docker { .. }) if old != worker => {
+                Some(operator.exclude_previous_before_open(&policy, nabedra_rt::ids::uuid_v4(), old)?)
+            }
             (Some(old), PoolMountProfile::Ebs) if old != worker => {
                 return Err(ProtocolError::new(
                     ErrorCode::UnsupportedOperation,

@@ -32,11 +32,11 @@ fn hash(bytes: &[u8]) -> Digest {
 
 mod queue_latency;
 use queue_latency::{AcceptanceTiming, QueueLatency, QueueLatencySnapshot};
-mod read_grants;
-mod removal;
 #[cfg(test)]
 pub(super) mod scoped;
 pub(super) mod scoped_store;
+mod removal;
+mod read_grants;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -45,12 +45,12 @@ fn invalid<T>(_: T) -> QueueError {
     QueueError::Invalid
 }
 
-pub use nabedra_oltp_types::queue::{
-    AcceptedContext, JoinPageHeader, JoinPhase, JoinSnapshot, MAX_CONTEXT_BYTES, MAX_HEADER_BYTES,
-    OriginalAuthorization, QUEUE_FORMAT_VERSION, QueueAuthority, QueueReadToken, QueueScope,
-    ReadGrantSet, RecordVersion,
-};
 pub(crate) use nabedra_oltp_types::queue::{MAX_READ_GRANTS, MAX_RECORD_HEADER_BYTES};
+pub use nabedra_oltp_types::queue::{
+    AcceptedContext, OriginalAuthorization, QueueAuthority, QueueReadToken, QueueScope,
+    JoinPageHeader, JoinPhase, JoinSnapshot, RecordVersion, ReadGrantSet,
+    MAX_CONTEXT_BYTES, MAX_HEADER_BYTES, QUEUE_FORMAT_VERSION,
+};
 
 pub type RecordHeader = nabedra_oltp_types::queue::RecordHeader<RequestState>;
 
@@ -64,11 +64,7 @@ impl nabedra_oltp_types::queue::RecordState for RequestState {
     }
 }
 
-fn validate_context(
-    context: &AcceptedContext,
-    scope: &QueueScope,
-    record: &RequestRecord,
-) -> Result<(), QueueError> {
+fn validate_context(context: &AcceptedContext, scope: &QueueScope, record: &RequestRecord) -> Result<(), QueueError> {
     context.validate_binding(
         scope,
         record.run_id,
@@ -88,10 +84,7 @@ pub(super) async fn wait_for_local_ready_view(
     // Registered membership polls every 250 ms and skips quiet passes for up to 2 s.
     nabedra_rt::time::timeout(Duration::from_secs(3), async {
         loop {
-            let local = replica
-                .lock()
-                .map_err(|_| QueueError::Unavailable)?
-                .authority();
+            let local = replica.lock().map_err(|_| QueueError::Unavailable)?.authority();
             if local == expected {
                 return Ok(());
             }
@@ -287,9 +280,7 @@ impl PreparedInstall {
         let body = section(0)?;
         let context_bytes = section(1)?;
         let context: AcceptedContext = serde_json::from_slice(context_bytes).map_err(invalid)?;
-        header
-            .read_grants
-            .validate_context(&context, context_bytes)?;
+        header.read_grants.validate_context(&context, context_bytes)?;
         let record = RequestRecord {
             context: None,
             run_id: header.ready.view.run_id,
@@ -421,9 +412,7 @@ impl WorkerReplica {
         Ok(())
     }
 
-    pub(crate) fn scoped_queues(
-        &mut self,
-    ) -> Result<&mut scoped_store::ScopedQueueStore, QueueError> {
+    pub(crate) fn scoped_queues(&mut self) -> Result<&mut scoped_store::ScopedQueueStore, QueueError> {
         self.scoped.as_deref_mut().ok_or(QueueError::Unavailable)
     }
 
@@ -441,10 +430,7 @@ impl WorkerReplica {
                 }
             }
         }
-        Some((
-            queued,
-            oldest.map(|record| (record.request_id, record.version)),
-        ))
+        Some((queued, oldest.map(|record| (record.request_id, record.version))))
     }
     pub(crate) fn stats(&self) -> QueueStats {
         let (charged_queue_bytes, charged_result_bytes) = self.queue.charged_bytes();
@@ -831,12 +817,7 @@ impl WorkerReplica {
             return Ok(None);
         }
         self.shared
-            .copy_bytes(
-                record
-                    .pinned_catalog
-                    .as_deref()
-                    .ok_or(QueueError::Invalid)?,
-            )
+            .copy_bytes(record.pinned_catalog.as_deref().ok_or(QueueError::Invalid)?)
             .map(Some)
             .map_err(|_| QueueError::Overloaded)
     }
@@ -882,9 +863,7 @@ impl WorkerReplica {
         self.has_read_grants(record.request_id)
             || !record.state.terminal()
             || (!self.terminal_expired(record, now)
-                && self
-                    .terminal_copy_confirmation(self.authority, record)
-                    .is_none())
+                && self.terminal_copy_confirmation(self.authority, record).is_none())
     }
     pub(crate) fn has_recovery_work(&self, now: u64, active: &BTreeSet<Uuid>) -> bool {
         self.queue
@@ -892,9 +871,7 @@ impl WorkerReplica {
             .any(|record| self.needs_recovery(record, now) && !active.contains(&record.request_id))
     }
     fn terminal_expired(&self, record: &RequestRecord, now: u64) -> bool {
-        record.accepted
-            && record.state.terminal()
-            && !self.has_read_grants(record.request_id)
+        record.accepted && record.state.terminal() && !self.has_read_grants(record.request_id)
             && record
                 .completed_at_ms
                 .is_some_and(|done| now.saturating_sub(done) >= self.retention_ms)
@@ -913,8 +890,7 @@ impl WorkerReplica {
         self.queue
             .records()
             .filter(|record| {
-                after.is_none_or(|after| record.request_id > after)
-                    && self.needs_recovery(record, now)
+                after.is_none_or(|after| record.request_id > after) && self.needs_recovery(record, now)
             })
             .take(maximum.min(128))
             .map(|record| record.request_id)
@@ -965,15 +941,11 @@ impl WorkerReplica {
         let Some(record) = self.queue.record(id) else {
             return Ok(());
         };
-        if !self.terminal_expired(record, now) || !proof.matches(&self.terminal_copy_statement(id)?)
-        {
+        if !self.terminal_expired(record, now) || !proof.matches(&self.terminal_copy_statement(id)?) {
             return Err(QueueError::Stale);
         }
         let sequence = record.sequence;
-        let generation = self
-            .retirement_generation
-            .checked_add(1)
-            .ok_or(QueueError::Overloaded)?;
+        let generation = self.retirement_generation.checked_add(1).ok_or(QueueError::Overloaded)?;
         self.queue.retire_terminal(id, record.version)?;
         self.retired_through_sequence = self.retired_through_sequence.max(sequence);
         self.retirement_generation = generation;
@@ -1189,8 +1161,7 @@ impl WorkerReplica {
             .record(incoming.request_id)
             .is_none_or(|old| old.version != incoming.version);
         self.queue.install_validated(prepared.record)?;
-        let grant_changed =
-            self.record_read_grants(prepared.version.request_id, prepared.read_grants);
+        let grant_changed = self.record_read_grants(prepared.version.request_id, prepared.read_grants);
         if let Some(metadata) = prepared.terminal {
             self.terminal_metadata
                 .insert(prepared.version.request_id, metadata);
@@ -1379,9 +1350,7 @@ impl WorkerReplica {
             return None;
         }
         let barrier = self.barriers.get(&record.request_id)?;
-        (barrier.complete
-            && barrier.terminal_confirmed
-            && barrier.version.version == record.version)
+        (barrier.complete && barrier.terminal_confirmed && barrier.version.version == record.version)
             .then_some(barrier.version)
     }
 
@@ -1516,18 +1485,8 @@ impl WorkerReplica {
         let mut digest = Sha256::new();
         digest.update(b"nabedra/terminal-record/v1");
         digest.update(metadata.response_hash.as_bytes());
-        digest.update(
-            record
-                .response_status
-                .ok_or(QueueError::Invalid)?
-                .to_be_bytes(),
-        );
-        digest.update(
-            record
-                .completed_at_ms
-                .ok_or(QueueError::Invalid)?
-                .to_be_bytes(),
-        );
+        digest.update(record.response_status.ok_or(QueueError::Invalid)?.to_be_bytes());
+        digest.update(record.completed_at_ms.ok_or(QueueError::Invalid)?.to_be_bytes());
         digest.update([record.state as u8]);
         Ok(TerminalCopyStatement {
             ready: self.authority.ready,
@@ -1721,10 +1680,7 @@ impl crate::oltp_replication::queue_access::QueueCopySource for WorkerReplica {
         self.join_statement(current)
     }
 
-    fn empty_bootstrap_statement(
-        &self,
-        ticket: JoinTicket,
-    ) -> Result<QueueCopyStatement, QueueError> {
+    fn empty_bootstrap_statement(&self, ticket: JoinTicket) -> Result<QueueCopyStatement, QueueError> {
         self.empty_bootstrap_statement(ticket)
     }
 }
@@ -1736,8 +1692,7 @@ impl ReplicaReadSource for WorkerReplica {
         owner: WorkerIdentity,
         target: WorkerIdentity,
     ) -> Result<ChargedBytes, protocol::ProtocolError> {
-        self.scan_context(scope, owner, target)
-            .map_err(QueueError::protocol)
+        self.scan_context(scope, owner, target).map_err(QueueError::protocol)
     }
 
     fn knows_read_grant(&self, grant: ReadGrant) -> Result<bool, protocol::ProtocolError> {

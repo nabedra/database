@@ -1,5 +1,8 @@
 use super::model::unavailable;
-use crate::{oltp_replication::types::WorkerIdentity, protocol::ProtocolError};
+use crate::{
+    oltp_replication::types::WorkerIdentity,
+    protocol::ProtocolError,
+};
 use serde::{Deserialize, Serialize};
 use std::mem::size_of;
 use uuid::Uuid;

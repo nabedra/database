@@ -12,8 +12,6 @@ use axum_server::{
     Handle,
     tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
-#[cfg(all(feature = "oltp", feature = "sim"))]
-pub(crate) use nabedra_rt::net::AnyListener as ApiListener;
 use std::{future::Future, io};
 #[cfg(feature = "olap")]
 use std::{
@@ -23,6 +21,8 @@ use std::{
 };
 #[cfg(any(test, not(all(feature = "oltp", feature = "sim"))))]
 use tokio::net::TcpListener;
+#[cfg(all(feature = "oltp", feature = "sim"))]
+pub(crate) use nabedra_rt::net::AnyListener as ApiListener;
 #[cfg(not(all(feature = "oltp", feature = "sim")))]
 pub(crate) type ApiListener = TcpListener;
 
@@ -45,10 +45,7 @@ impl axum_server::Address for ApiAddress {
 #[cfg(all(feature = "oltp", feature = "sim"))]
 impl axum_server::AddrListener<ApiStream, ApiAddress> for ApiIncoming {
     async fn bind_to(address: ApiAddress) -> io::Result<Self> {
-        nabedra_transport::backend::current()
-            .bind(address.0)
-            .await
-            .map(Self)
+        nabedra_transport::backend::current().bind(address.0).await.map(Self)
     }
 
     async fn accept_stream(&self) -> io::Result<(ApiStream, ApiAddress)> {

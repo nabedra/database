@@ -20,12 +20,12 @@ use crate::{
     request_queue::{QueueError, RequestState},
 };
 use futures_util::{StreamExt, stream::FuturesOrdered};
-use nabedra_rt::time::{sleep_until, timeout_at};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
+use nabedra_rt::time::{sleep_until, timeout_at};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use uuid::Uuid;
 
@@ -58,20 +58,13 @@ pub trait ReplicaTransport: Send + Sync + 'static {
         Box::pin(async { Err(QueueError::Unavailable.protocol()) })
     }
     fn copy_read_grants(
-        &self,
-        _target: WorkerIdentity,
-        _scope: QueueScope,
-        _view: AuthorityView,
-        _id: Uuid,
-        _set: ReadGrantSet,
+        &self, _target: WorkerIdentity, _scope: QueueScope, _view: AuthorityView,
+        _id: Uuid, _set: ReadGrantSet,
     ) -> EndpointFuture<'_, ()> {
         Box::pin(async { Err(QueueError::Unavailable.protocol()) })
     }
     fn settle_read_grant(
-        &self,
-        _scope: QueueScope,
-        _view: AuthorityView,
-        _grant: ReadGrant,
+        &self, _scope: QueueScope, _view: AuthorityView, _grant: ReadGrant,
     ) -> EndpointFuture<'_, ()> {
         Box::pin(async { Err(QueueError::Unavailable.protocol()) })
     }
@@ -90,9 +83,7 @@ impl ReplicaTransport for QueuePeerClient {
         frame: &'a RecordFrame,
         expected: RecordVersion,
     ) -> EndpointFuture<'a, CopyAcknowledgement> {
-        Box::pin(QueuePeerClient::install_version(
-            self, target, frame, expected,
-        ))
+        Box::pin(QueuePeerClient::install_version(self, target, frame, expected))
     }
     fn state(
         &self,
@@ -104,22 +95,13 @@ impl ReplicaTransport for QueuePeerClient {
         Box::pin(QueuePeerClient::state(self, target, scope, view, id))
     }
     fn copy_read_grants(
-        &self,
-        target: WorkerIdentity,
-        scope: QueueScope,
-        view: AuthorityView,
-        id: Uuid,
-        set: ReadGrantSet,
+        &self, target: WorkerIdentity, scope: QueueScope, view: AuthorityView,
+        id: Uuid, set: ReadGrantSet,
     ) -> EndpointFuture<'_, ()> {
-        Box::pin(QueuePeerClient::copy_read_grants(
-            self, target, scope, view, id, set,
-        ))
+        Box::pin(QueuePeerClient::copy_read_grants(self, target, scope, view, id, set))
     }
     fn settle_read_grant(
-        &self,
-        scope: QueueScope,
-        view: AuthorityView,
-        grant: ReadGrant,
+        &self, scope: QueueScope, view: AuthorityView, grant: ReadGrant,
     ) -> EndpointFuture<'_, ()> {
         Box::pin(QueuePeerClient::settle_read_grant(self, scope, view, grant))
     }
@@ -344,10 +326,7 @@ impl QueueCoordinator {
             }
         })
     }
-    pub(super) fn bind_for_reads(
-        &self,
-        shared: &WorkerSharedResources,
-    ) -> Result<(), ProtocolError> {
+    pub(super) fn bind_for_reads(&self, shared: &WorkerSharedResources) -> Result<(), ProtocolError> {
         shared.bind_read_queue(&self.read_slot)
     }
 
@@ -760,12 +739,8 @@ impl QueueCoordinator {
         let gate = self.gate(id)?;
         let _progress = gate.lock().await;
         let current = self.current().await?;
-        let set = self
-            .replica
-            .lock()
-            .map_err(|_| QueueError::Unavailable.protocol())?
-            .update_read_grant(current, grant, add)
-            .map_err(QueueError::protocol)?;
+        let set = self.replica.lock().map_err(|_| QueueError::Unavailable.protocol())?
+            .update_read_grant(current, grant, add).map_err(QueueError::protocol)?;
         if let Some(set) = set {
             self.replicate_read_grants(current, id, set).await?;
         }
@@ -872,10 +847,7 @@ impl QueueCoordinator {
     pub(crate) async fn settle_read_grant(&self, grant: ReadGrant) -> Result<(), ProtocolError> {
         let current = self.current().await?;
         let (scope, shared) = {
-            let replica = self
-                .replica
-                .lock()
-                .map_err(|_| QueueError::Unavailable.protocol())?;
+            let replica = self.replica.lock().map_err(|_| QueueError::Unavailable.protocol())?;
             if replica.authority() != current
                 || replica.local_identity() != current.owner
                 || grant.scope.request.run_id != current.ready.view.run_id
@@ -887,25 +859,16 @@ impl QueueCoordinator {
         let settled = if current.owner == grant.worker {
             shared.read_attempts.settle(grant)
         } else {
-            nabedra_rt::time::timeout(
-                std::time::Duration::from_secs(2),
-                self.peers
-                    .settle_read_grant(scope, current.ready.view, grant),
-            )
-            .await
-            .unwrap_or_else(|_| Err(QueueError::Unavailable.protocol()))
+            nabedra_rt::time::timeout(std::time::Duration::from_secs(2),
+                self.peers.settle_read_grant(scope, current.ready.view, grant),
+            ).await.unwrap_or_else(|_| Err(QueueError::Unavailable.protocol()))
         };
         if let Err(error) = settled {
             // Only a committed proof for this exact process can substitute
             // for the receiver's authenticated confirmation.
-            if !matches!(
-                nabedra_rt::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    self.authority.excludes_process(grant.worker),
-                )
-                .await,
-                Ok(Ok(true))
-            ) {
+            if !matches!(nabedra_rt::time::timeout(std::time::Duration::from_secs(2),
+                self.authority.excludes_process(grant.worker),
+            ).await, Ok(Ok(true))) {
                 return Err(error);
             }
         }
@@ -913,36 +876,22 @@ impl QueueCoordinator {
     }
 
     pub(crate) async fn settle_request_read_grants(&self, id: Uuid) -> Result<(), ProtocolError> {
-        let grants = self
-            .replica
-            .lock()
-            .map_err(|_| QueueError::Unavailable.protocol())?
+        let grants = self.replica.lock().map_err(|_| QueueError::Unavailable.protocol())?
             .pending_read_grants(id);
         for grant in grants {
             #[cfg(test)]
             crate::oltp_replication::service_rpc::read_fixture::record(
-                grant.scope,
-                grant.group,
-                "owner-recovering",
-                grant.ticket,
-                grant.worker,
+                grant.scope, grant.group, "owner-recovering", grant.ticket, grant.worker,
             );
             self.settle_read_grant(grant).await?;
             #[cfg(test)]
             crate::oltp_replication::service_rpc::read_fixture::record(
-                grant.scope,
-                grant.group,
-                "owner-recovered",
-                grant.ticket,
-                grant.worker,
+                grant.scope, grant.group, "owner-recovered", grant.ticket, grant.worker,
             );
         }
         let gate = self.gate(id)?;
         let _progress = gate.lock().await;
-        let set = self
-            .replica
-            .lock()
-            .map_err(|_| QueueError::Unavailable.protocol())?
+        let set = self.replica.lock().map_err(|_| QueueError::Unavailable.protocol())?
             .pending_read_grant_copy(id);
         if let Some(set) = set {
             let current = self.current().await?;
@@ -996,7 +945,10 @@ impl QueueCoordinator {
 }
 
 impl QueueReadSource for QueueCoordinator {
-    fn resume_read_continuation(&self, scope: ReadScope) -> ConsensusFuture<'_, ()> {
+    fn resume_read_continuation(
+        &self,
+        scope: ReadScope,
+    ) -> ConsensusFuture<'_, ()> {
         Box::pin(self.resume_read_continuation(scope))
     }
 

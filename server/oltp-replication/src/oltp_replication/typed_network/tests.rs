@@ -1,5 +1,5 @@
-use super::*;
 use nabedra_resources::config::WorkerResources;
+use super::*;
 #[path = "../../../../tests/support/tls.rs"]
 mod tls;
 use crate::{
@@ -15,9 +15,9 @@ use crate::{
         types::*,
     },
 };
-use nabedra_rt::time::timeout;
 use openraft::storage::RaftStateMachine;
 use std::{collections::BTreeMap, path::PathBuf};
+use nabedra_rt::time::timeout;
 use tokio::{net::TcpListener, sync::oneshot};
 use uuid::Uuid;
 
@@ -121,9 +121,8 @@ impl PeerDirectory for Directory {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn o05_o28_typed_mtls_snapshot_installs_exact_group_cut_with_data_wire_full() {
     timeout(Duration::from_secs(40), async {
-        let dir = Temporary(
-            std::env::temp_dir().join(format!("typed-snapshot-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let dir =
+            Temporary(std::env::temp_dir().join(format!("typed-snapshot-{}", nabedra_rt::ids::uuid_v4())));
         std::fs::create_dir(&dir.0).unwrap();
         let certificates = tls::certificates(&dir.0, 3);
         let cluster = nabedra_rt::ids::uuid_v4();
@@ -265,12 +264,7 @@ async fn o05_o28_typed_mtls_snapshot_installs_exact_group_cut_with_data_wire_ful
             hosts[leader].clone(),
         );
         handle
-            .fence(
-                nabedra_rt::ids::uuid_v4(),
-                None,
-                ready.view.authority(),
-                ready,
-            )
+            .fence(nabedra_rt::ids::uuid_v4(), None, ready.view.authority(), ready)
             .await
             .unwrap();
         // SNAP1: what the replication task sends a lagging follower: a fresh
@@ -348,9 +342,7 @@ async fn o05_o28_typed_mtls_snapshot_installs_exact_group_cut_with_data_wire_ful
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn o06_o16_o17_rf3_lost_timestamp_voter_replacement() {
     timeout(Duration::from_secs(60), async {
-        let dir = Temporary(
-            std::env::temp_dir().join(format!("typed-move-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let dir = Temporary(std::env::temp_dir().join(format!("typed-move-{}", nabedra_rt::ids::uuid_v4())));
         std::fs::create_dir(&dir.0).unwrap();
         let certificates = tls::certificates(&dir.0, 4);
         let cluster = nabedra_rt::ids::uuid_v4();
@@ -665,12 +657,7 @@ async fn o06_o16_o17_rf3_lost_timestamp_voter_replacement() {
             hosts[leader].clone(),
         );
         handle
-            .fence(
-                nabedra_rt::ids::uuid_v4(),
-                Some(authority),
-                next_authority,
-                next_ready,
-            )
+            .fence(nabedra_rt::ids::uuid_v4(), Some(authority), next_authority, next_ready)
             .await
             .unwrap();
         assert_eq!(

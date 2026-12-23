@@ -224,8 +224,7 @@ impl RemoteRuntime {
                 return Err(error);
             }
         };
-        let refresh =
-            nabedra_rt::task::spawn(directory.run_refresh(control.clone(), stop.subscribe()));
+        let refresh = nabedra_rt::task::spawn(directory.run_refresh(control.clone(), stop.subscribe()));
         // Gateways advertise too: one that cannot settle request ids at the
         // anchor before going queued must keep the capability inactive.
         let direct = super::worker_runtime::direct_capability::DirectSwitch::new(

@@ -40,8 +40,7 @@ pub(crate) use nabedra_oltp_types::queue::{
     CopyPhase, ScopedCopyStamp, ScopedInventoryEntry, placement_digest,
 };
 
-pub(crate) type ScopedTransferRecord =
-    nabedra_oltp_types::queue::ScopedTransferRecord<RequestState>;
+pub(crate) type ScopedTransferRecord = nabedra_oltp_types::queue::ScopedTransferRecord<RequestState>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

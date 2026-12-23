@@ -84,10 +84,7 @@ impl IndexBackend for Paused {
     }
 }
 async fn exercise_case(case: &str) {
-    let path = std::env::temp_dir().join(format!(
-        "nabedra-index-{case}-{}",
-        nabedra_rt::ids::uuid_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("nabedra-index-{case}-{}", nabedra_rt::ids::uuid_v4()));
     let execution = ExecutionConfig {
         max_pending_requests: 32,
         max_queue_bytes_per_replica: 8 << 20,

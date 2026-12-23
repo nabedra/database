@@ -273,12 +273,9 @@ async fn voters_inner(
         }
         let (stop, stopped) = oneshot::channel();
         stops.push(stop);
-        tasks.push(nabedra_rt::task::spawn(transport.clone().run(
-            listener,
-            async {
-                let _ = stopped.await;
-            },
-        )));
+        tasks.push(nabedra_rt::task::spawn(transport.clone().run(listener, async {
+            let _ = stopped.await;
+        })));
         voters.push(Voter {
             consensus,
             store,
