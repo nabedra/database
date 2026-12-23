@@ -17,6 +17,8 @@ shortcut), and prepare no longer compares the snapshot's direct schema with the 
 looked up with. Keeping the shortcut would widen the window beyond the original. The fix's own test fails
 with this patch, but only on its retry counter: it fences before the lookup, which the store read sees. The
 probe fences between lookup and snapshot and shows the old descriptor committing.
+Refreshed when OLTP moved to query plans: the shortcut now gives the table lookup a check of the row's values
+(`&mut settle`) instead of the operation. The patch removes the same two decision points.
 """
 # The phase 11 workloads do not exist yet: workload, profile and expect are what this patch needs,
 # not a detection. ../simulator.toml says which faults and trigger, and what is missing.
@@ -55,16 +57,11 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 197 filtered out
 # Transcribed from review-121, which judged head 58fa013b. These are the bytes it read. The assertion type is read from
 # the failure text it reports. The digest covers revert.patch and probe.patch. The review's patched runs applied
 # revert.patch alone.
-[review]
-digest = "d5464ab6d50a55d21804a52b9952e2b75d466c759872efd3bfb82be31b673341"
-verdict = "sensitive"
-assertion = "state"
-reviewer = "Claude Opus 5.5 (REVIEW-121, independent reviewer of PR #121, wrote no patch)"
-source = "wave-p8/reports/review-121.md, 2026-11-24, on 58fa013bbcc5047a6d12529cc388514362ca57eb. The report is outside this repository."
-notes = """\
-Patch read: the lookup is fixed for all attempts again, not wider than the original. The verdict rests on the \
-review's own tests: an acknowledged update has no entry in the published index. Not on the probe.\
-"""
+# That [review] named digest d5464ab6d50a55d21804a52b9952e2b75d466c759872efd3bfb82be31b673341 (the patch before the
+# refresh of port_notes), verdict sensitive, assertion state, reviewer "Claude Opus 5.5 (REVIEW-121, independent
+# reviewer of PR #121, wrote no patch)", source wave-p8/reports/review-121.md on 58fa013b. The refreshed patch
+# (review digest 63bc2a5457043153148d2b3c76aef873324fec327e9ac7bb009878ec201dbc0f) has not been reviewed again, so
+# there is no [review] until someone who did not refresh it reads it (README: a refreshed patch needs another review).
 
 [[rules]]  # 3.7
 kind = "CoveringIndexComplete"

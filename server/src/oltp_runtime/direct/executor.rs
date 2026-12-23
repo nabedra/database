@@ -564,9 +564,8 @@ impl DirectExecutor {
         operation: &mut Operation,
         deadline: Instant,
     ) -> Result<(Option<GroupSchema>, Arc<DirectTable>), DirectResponse> {
-        let mut settle = |table: &TableDescriptor| operation.validate_for_oltp_table(table);
         if let Some(epochs) = self.known_epochs(handle)
-            && let Ok(table) = self.table(request, &epochs, &mut settle, deadline).await
+            && let Ok(table) = self.table(request, &epochs, operation, deadline).await
         {
             return Ok((epochs.direct_schema, table));
         }
@@ -576,7 +575,7 @@ impl DirectExecutor {
             self.epochs(handle, clock, request, deadline),
         )
         .await?;
-        let table = self.table(request, &epochs, settle, deadline).await?;
+        let table = self.table(request, &epochs, operation, deadline).await?;
         Ok((epochs.direct_schema, table))
     }
 
@@ -584,7 +583,20 @@ impl DirectExecutor {
         &self,
         request: &DirectRequest,
         epochs: &ParticipantEpochs,
-        check: impl FnOnce(&TableDescriptor) -> Result<(), protocol::ProtocolError>,
+        operation: &mut Operation,
+        deadline: Instant,
+    ) -> Result<Arc<DirectTable>, DirectResponse> {
+        let table = self.current_table(request, epochs, deadline).await?;
+        operation
+            .validate_for_oltp_table(&table.descriptor)
+            .map_err(failed)?;
+        Ok(table)
+    }
+
+    async fn current_table(
+        &self,
+        request: &DirectRequest,
+        epochs: &ParticipantEpochs,
         deadline: Instant,
     ) -> Result<Arc<DirectTable>, DirectResponse> {
         let lookup = catalog_read(
@@ -597,24 +609,18 @@ impl DirectExecutor {
             ),
         )
         .await?;
-        let table = match lookup {
-            SchemaLookup::Table(table) => table,
-            SchemaLookup::Blocked => {
-                return Err(DirectResponse::Fallback {
-                    reason: FallbackReason::Schema,
-                });
-            }
-            SchemaLookup::StaleEpoch => return Err(stale_route(Some(epochs))),
-            SchemaLookup::Missing => {
-                return Err(failed(ProtocolError::new(
-                    ErrorCode::NotFound,
-                    "table or shard not found",
-                    Outcome::NotApplied,
-                )));
-            }
-        };
-        check(&table.descriptor).map_err(failed)?;
-        Ok(table)
+        match lookup {
+            SchemaLookup::Table(table) => Ok(table),
+            SchemaLookup::Blocked => Err(DirectResponse::Fallback {
+                reason: FallbackReason::Schema,
+            }),
+            SchemaLookup::StaleEpoch => Err(stale_route(Some(epochs))),
+            SchemaLookup::Missing => Err(failed(ProtocolError::new(
+                ErrorCode::NotFound,
+                "table or shard not found",
+                Outcome::NotApplied,
+            ))),
+        }
     }
 
     /// Waits out a transient failure, or reports the deadline.
@@ -742,14 +748,13 @@ impl DirectExecutor {
                 self.learn_epochs(handle, epochs);
                 let table = timed(
                     perf_stage!("leader.get.table"),
-                    self.table(
-                        request,
-                        &epochs,
-                        |table| parsed.operation.validate_for_table(table),
-                        deadline,
-                    ),
+                    self.current_table(request, &epochs, deadline),
                 )
                 .await?;
+                parsed
+                    .operation
+                    .validate_for_table(&table.descriptor)
+                    .map_err(failed)?;
                 match snapshot.latest {
                     Err(error) if error.code == ErrorCode::StorageUnavailable => {
                         if !self.pause(deadline, RetryCause::Unavailable).await {
