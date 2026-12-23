@@ -314,6 +314,13 @@ impl Cluster {
         }
     }
 
+    /// Why somebody still leads.
+    fn reasons(&self) -> Vec<String> {
+        let running = self.running.lock().unwrap();
+        let lead = running.iter().filter(|(_, m)| m.lead.has_reason());
+        lead.map(|(n, m)| format!("{n}: {}", m.lead.reasons()))
+            .collect()
+    }
     /// Every running machine offers work to every running one and to no other.
     fn agree(&self) -> bool {
         let running = self.running.lock().unwrap();
@@ -497,6 +504,8 @@ struct Machine {
     inbox: mpsc::Sender<Message>,
     /// The worker as it enrolled last.
     incarnation: Mutex<Option<Uuid>>,
+    /// How many queries it coordinates.
+    queries: AtomicU64,
 }
 
 impl Machine {
@@ -536,6 +545,7 @@ impl Machine {
             view,
             inbox,
             incarnation: Mutex::default(),
+            queries: AtomicU64::new(0),
         });
         let world = &cluster.world;
         world.spawn_node(node(n), machine.view.clone().gossip(messages));
@@ -691,11 +701,17 @@ impl Machine {
 
     /// The worker: enrolls, and again when the cluster no longer counts on it.
     async fn work(self: Arc<Self>) {
-        loop {
+        'worker: loop {
             let me = ids::uuid_v4();
             *self.incarnation.lock().unwrap() = Some(me);
             let mut news = self.view.news.subscribe();
+            // A worker that gets no place in 30 s begins again as another one. An answer may have been
+            // lost, and what was written down as lost never comes back as it was.
+            let end = time::now() + secs(30);
             while !self.finds_a_place(me).await {
+                if time::now() > end {
+                    continue 'worker;
+                }
                 time::sleep(ms(100)).await;
             }
             'counted_on: loop {
@@ -847,11 +863,13 @@ impl Machine {
                 };
                 pins(&mut self.cluster.truth.lock().unwrap());
                 let end = AtomicU64::new(ends_at);
+                self.queries.fetch_add(1, Ordering::Relaxed);
                 let query = self.query(root, fence, (table, pin, &end), pace);
                 let answer = tokio::select! {
                     answer = query => answer,
                     () = self.keep(table, pin, &end) => unreachable!(),
                 };
+                self.queries.fetch_sub(1, Ordering::Relaxed);
                 self.cluster.truth.lock().unwrap().pins.remove(&pin);
                 release_settled_capture(&self.storage, Some(capture), fence).await;
                 answer
@@ -1047,7 +1065,15 @@ impl Machine {
                 }
             }
             let base = storage.load_table_head(table).await.map_err(failed)?;
-            if base.state() != TableHeadState::Live || base.fence() != fence {
+            if base.state() != TableHeadState::Live {
+                // It may be this very request that dropped it.
+                let found = super::olap::replay(storage, &binding).await?;
+                return Ok(found.map_or(Answer::Refused, |found| Answer::Done {
+                    table,
+                    status: found.response_status,
+                }));
+            }
+            if base.fence() != fence {
                 return Err(unavailable());
             }
             let answer = json!({"request_id": request.request_id, "data": {}}).to_string();
@@ -1629,6 +1655,21 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
 
 /// Everything acknowledged is there once, what was dropped is gone, and nobody leads.
 async fn settled(cluster: &Arc<Cluster>, direct: &Storage<Bucket>) {
+    // A client that went to another machine left its query behind, and that one goes on for as long
+    // as it takes.
+    let runs = || {
+        let running = cluster.running.lock().unwrap();
+        let queries = running.values().map(|m| m.queries.load(Ordering::Relaxed));
+        queries.sum::<u64>()
+    };
+    let end = time::now() + EVERYTHING_ANSWERED;
+    while runs() > 0 {
+        if time::now() > end {
+            cluster.problem(format!("{} queries never ended", runs()));
+            break;
+        }
+        time::sleep(secs(1)).await;
+    }
     let end = time::now() + secs(600);
     let left = loop {
         let root = direct.load_control(time::now() + secs(5)).await.unwrap();
@@ -1647,7 +1688,19 @@ async fn settled(cluster: &Arc<Cluster>, direct: &Storage<Bucket>) {
             })
             .sum();
         let left = if ready != cluster.count {
-            format!("{ready} of {} machines take part", cluster.count)
+            let others = root.nodes.iter().filter(|n| n.state != NodeState::Ready);
+            let others: Vec<_> = others
+                .map(|n| {
+                    let machine = (0..cluster.count).find(|at| id(*at) == n.node_id);
+                    let machine = machine.and_then(|at| cluster.machine(at));
+                    let runs = machine.map(|m| *m.incarnation.lock().unwrap() == n.incarnation);
+                    format!("{:?}, the worker is this one: {runs:?}", n.state)
+                })
+                .collect();
+            format!(
+                "{ready} of {} machines take part: {others:?}",
+                cluster.count
+            )
         } else if files != 0 {
             format!("{files} files of dropped tables are left")
         } else if root.controller.lease_state == LeaseState::Held {
@@ -1712,10 +1765,11 @@ async fn idle(cluster: &Arc<Cluster>) -> (u64, usize) {
     let doubts = cluster.store.applied().split_off(writes);
     if doubts.len() > cluster.count {
         cluster.problem(format!(
-            "(7) {} machines without work wrote {} times in 10 min, first {}",
+            "(7) {} machines without work wrote {} times in 10 min, first {}, because {:?}",
             cluster.count,
             doubts.len(),
-            doubts[0].key
+            doubts[0].key,
+            cluster.reasons()
         ));
     }
     let writes = writes + doubts.len();
@@ -1731,9 +1785,10 @@ async fn idle(cluster: &Arc<Cluster>) -> (u64, usize) {
     let written = cluster.store.applied().split_off(writes);
     if let Some(first) = written.first() {
         cluster.problem(format!(
-            "(7) an idle cluster wrote {} times, first {}",
+            "(7) an idle cluster wrote {} times, first {}, because {:?}",
             written.len(),
-            first.key
+            first.key,
+            cluster.reasons()
         ));
     }
     let after = count(cluster);
@@ -1773,14 +1828,27 @@ fn simulate(seed: u64, build: Build) -> Report {
     })
 }
 fn sweep(first: u64, runs: u64, build: Build) -> BTreeMap<u64, Report> {
+    // To run red seeds again.
+    let only = std::env::var("NABEDRA_ONLY").unwrap_or_default();
+    let only: Vec<u64> = only.split_whitespace().flat_map(str::parse).collect();
+    let seeds: Vec<u64> = match (&*only, build) {
+        (&[_, ..], Build::Real) => only,
+        _ => (first..first + runs).collect(),
+    };
+    let seeds = &seeds;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) as u64;
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|thread| {
                 scope.spawn(move || {
-                    (first..first + runs)
-                        .filter(|seed| seed % threads == thread)
-                        .map(|seed| (seed, simulate(seed, build)))
+                    (seeds.iter().enumerate())
+                        .filter(|(at, _)| *at as u64 % threads == thread)
+                        .map(|(_, seed)| {
+                            let start = std::time::Instant::now();
+                            let report = simulate(*seed, build);
+                            println!("seed {seed} took {:.1?}", start.elapsed());
+                            (*seed, report)
+                        })
                         .collect::<Vec<_>>()
                 })
             })
@@ -1830,8 +1898,8 @@ fn being_wrong_about_who_is_alive_costs_time_only() {
     assert_eq!(red, 0, "{red} of {runs} seeds are red");
     // The same seed takes the same steps.
     if nabedra_rt::sim::TOKIO_RNG_SEEDED {
-        for seed in first..first + runs.min(3) {
-            assert_eq!(simulate(seed, Build::Real).trace, reports[&seed].trace);
+        for (seed, report) in reports.iter().take(3) {
+            assert_eq!(simulate(*seed, Build::Real).trace, report.trace);
         }
     }
 }

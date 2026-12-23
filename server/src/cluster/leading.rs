@@ -254,6 +254,17 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
                     || self.doubted(&root).next().is_some()
             })
     }
+    #[cfg(all(test, feature = "sim"))]
+    pub(crate) fn reasons(&self) -> String {
+        let root = self.seen();
+        let doubted = root.as_ref().map_or(0, |root| self.doubted(root).count());
+        format!(
+            "leads {}, in order {}, clean-up owed {}, doubts {doubted}",
+            self.leads(),
+            self.in_order.load(Ordering::Acquire),
+            self.clean_up.is_owed(),
+        )
+    }
     /// The members that the cluster counts on and that look dead from here. A machine that was
     /// itself written down as lost says nothing about the others while one of them answers.
     fn doubted<'a>(&'a self, root: &'a Control) -> impl Iterator<Item = &'a Node> {
