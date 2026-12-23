@@ -1335,6 +1335,7 @@ impl Scans<'_> {
         let window = nodes.len().min(peers.cap);
         // What is left goes on here with the rest of the memory.
         let most = peers.worker.cpu.resources().working_bytes() / 4;
+        let has_room = || peers.worker.cpu.scheduler().has_room_for_task(0);
         let mut held = 0;
         for leaf in &leaves {
             let pin = self
@@ -1347,6 +1348,7 @@ impl Scans<'_> {
             let mut full = false;
             let mut failure = None;
             loop {
+                full |= !has_room();
                 while !full && failure.is_none() && running.len() < window {
                     let Some(piece) = pieces.next() else {
                         break;
@@ -1368,6 +1370,9 @@ impl Scans<'_> {
                     break;
                 };
                 match scanned {
+                    // What goes on here needs a task, and it couldn't start beside these rows. They are
+                    // read again then, as part of it.
+                    Ok(_) if !has_room() => full = true,
                     Ok(arrived) => {
                         held += arrived.memory.bytes();
                         full |= held > most;

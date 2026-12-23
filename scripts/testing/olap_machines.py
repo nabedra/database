@@ -1050,7 +1050,7 @@ def main():
     try:
         journey.run()
     except Exception as error:
-        journey.record('the journey ran to its end', False, error=f'{type(error).__name__}: {error}'[:1500])
+        journey.record('the journey ran to its end', False, error=f'{type(error).__name__}: {error}'[-1500:])
     finally:
         journey.logs(options.logs)
         if not options.keep:

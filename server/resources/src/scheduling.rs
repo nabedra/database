@@ -627,6 +627,20 @@ impl ResourceScheduler {
             .map(|(&id, n)| (id, n.threads, n.bytes + n.retained))
             .collect()
     }
+    /// Whether a task of the largest size can start once the ones that run now have ended. Who holds
+    /// memory and then waits for a task has to leave this much, or both wait for ever.
+    pub fn has_room_for_task(&self, node: u64) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        let outputs = state
+            .allocated
+            .values()
+            .filter(|a| a.node == node && a.retained);
+        let outputs: u64 = outputs.map(|a| a.bytes).sum();
+        state.nodes.get(&node).is_some_and(|node| {
+            let held = node.retained.saturating_add(outputs);
+            held.saturating_add(node.limits.task_memory_limit_bytes) <= node.limits.working_bytes()
+        })
+    }
     pub fn oltp_capacity(&self, id: u64) -> Option<(u64, u64, WorkerResources)> {
         let state = self.shared.state.lock().ok()?;
         let node = state.nodes.get(&id)?;
