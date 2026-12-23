@@ -68,6 +68,43 @@ while not os.path.exists(stop):
     time.sleep(0.1)
 '''
 
+# Four readers and two writers on one machine, with the settings the ORM has by itself.
+WORK = r'''
+import json, os, sys, threading, time
+from nabedra import Database, agg, col
+token = json.load(open('nabedra-database.auth.json'))['data_token']
+db = Database(url='http://127.0.0.1:8000', token=token, mode='olap')
+if sys.argv[1] == 'make':
+    db.create_table('ledger', {'id': int}, key='id')
+    sys.exit()
+if sys.argv[1] == 'read':
+    print(json.dumps([row['id'] for row in db.table('ledger').query().order_by('id').collect()]))
+    sys.exit()
+stop, first = sys.argv[2], int(sys.argv[3])
+said = threading.Lock()
+def work(thread):
+    writes, number = thread >= 4, 0
+    table = db.table('ledger' if writes else 'rows')
+    while not os.path.exists(stop):
+        number += 1
+        began, error, row = time.time(), None, None
+        try:
+            if writes:
+                row = first + thread * 100_000 + number
+                table.insert({'id': row})
+            else:
+                got = table.where(col('text') > f'!{thread}-{number}').aggregate(rows=agg.count()).collect()
+                error = None if got == [{'rows': 48_000}] else 'wrong answer: ' + repr(got)
+        except Exception as failure:
+            error = type(failure).__name__ + ': ' + str(failure)
+        with said:
+            print(json.dumps({'at': began, 'ms': round((time.time() - began) * 1000), 'error': error, 'row': row}), flush=True)
+        time.sleep(0.1)
+threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
+[thread.start() for thread in threads]
+[thread.join() for thread in threads]
+'''
+
 # Runs next to a machine and looks for secrets in what goes over its network and in the process list.
 WATCH = r'''
 import glob, os, socket, sys, threading, time
@@ -518,6 +555,67 @@ class Journey:
         self.first.python(WATCH, log='watch.log')
         self.first.python(QUERIES, 'query', log='queries.log')
 
+    def one_crash(self):
+        """Any one machine dies, each in its turn, and the others go on within 10 s."""
+        self.first.shell('touch /tmp/stop-queries')
+        # What watches the network does not survive the first machine.
+        self.secrets_stay('before the crashes')
+        self.first.python(WORK, 'make')
+        rounds = []
+        for number in range(self.options.one_crashes):
+            dies = self.machines[number % len(self.machines)]
+            witness = self.machines[(number + 1 + number // len(self.machines)) % len(self.machines)]
+            log, stop = f'one-crash-{number}.log', f'/tmp/stop-one-crash-{number}'
+            witness.python(WORK, 'work', stop, str((number + 1) * 1_000_000), log=log)
+            time.sleep(10)
+            killed = time.time()
+            run('docker', 'kill', dies.name)
+            stays_away = number * 2 >= self.options.one_crashes
+            time.sleep(45 if stays_away else 1)
+            run('docker', 'start', dies.name)
+            dies.background('nabedra database serve', 'serve.log')
+            time.sleep(15 if stays_away else 45)
+            witness.shell(f'touch {stop}')
+            ended = time.time()
+            while 'exit ' not in witness.log(log) and time.time() < ended + 60:
+                time.sleep(0.5)
+            rows = [json.loads(row) for row in witness.log(log).splitlines() if row.startswith('{')]
+
+            def gap(writes):
+                done = [killed, *sorted(row['at'] + row['ms'] / 1000 for row in rows
+                                        if (row['row'] is not None) == writes and not row['error']), ended]
+                done = [moment for moment in done if killed <= moment <= ended]
+                return round(max(after - before for before, after in itertools.pairwise(done)), 1)
+            errors = [row for row in rows if row['error']]
+            rounds.append(dict(dies=dies.name, away=stays_away, reads=sum(row['row'] is None for row in rows),
+                               writes=sum(row['row'] is not None for row in rows), read_gap=gap(False), write_gap=gap(True),
+                               slowest_ms=max(row['ms'] for row in rows), errors=[row['error'] for row in errors][:3],
+                               failed_reads=sum(row['row'] is None for row in errors),
+                               acknowledged={row['row'] for row in rows if row['row'] is not None and not row['error']},
+                               unknown={row['row'] for row in errors if row['row'] is not None}))
+            print(f'     {number}:', {name: value for name, value in rounds[-1].items()
+                                     if name not in ('acknowledged', 'unknown')}, flush=True)
+        facts = dict(rounds=len(rounds), reads=sum(r['reads'] for r in rounds), writes=sum(r['writes'] for r in rounds))
+        self.record('no gap without a read is longer than 10 s', max(r['read_gap'] for r in rounds) <= 10,
+                    longest=max(r['read_gap'] for r in rounds), **facts)
+        self.record('no gap without a write is longer than 15 s', max(r['write_gap'] for r in rounds) <= 15,
+                    longest=max(r['write_gap'] for r in rounds), **facts)
+        failed = sum(r['failed_reads'] for r in rounds)
+        self.record('at least 99% of the reads succeed', failed * 100 <= facts['reads'], failed=failed, **facts)
+        found = json.loads(self.first.python(WORK, 'read').stdout)
+        acknowledged = set().union(*(r['acknowledged'] for r in rounds))
+        unknown = set().union(*(r['unknown'] for r in rounds))
+        self.record('every acknowledged write is there once', len(found) == len(set(found)) and acknowledged <= set(found)
+                    and set(found) <= acknowledged | unknown, acknowledged=len(acknowledged), unknown=len(unknown),
+                    found=len(found))
+        self.record("every write's outcome is known within 30 s", not unknown
+                    and max(r['slowest_ms'] for r in rounds) <= 30_000, unknown=len(unknown),
+                    slowest_ms=max(r['slowest_ms'] for r in rounds))
+        self.first.shell('rm -f /tmp/stop-queries /tmp/stop-watch')
+        self.first.python(WATCH, log='watch.log')
+        self.first.python(QUERIES, 'query', log='queries.log')
+        time.sleep(20)
+
     def leave(self):
         # The coordinator has the most to hand over.
         machine = self.machines[3]
@@ -611,7 +709,8 @@ class Journey:
         names = run('docker', 'ps', '-a', '--filter', f'name=^{PREFIX}', '--format', '{{.Names}}').stdout.split()
         for name in names:
             if name != PREFIX + 'store':
-                for log in ('serve.log', 'queries.log', *(f'crash-{n}.log' for n in range(self.options.crashes))):
+                for log in ('serve.log', 'queries.log', *(f'crash-{n}.log' for n in range(self.options.crashes)),
+                            *(f'one-crash-{n}.log' for n in range(self.options.one_crashes))):
                     text = run('docker', 'exec', name, 'sh', '-c', f'cat /root/{log}', check=False).stdout
                     if text:
                         (directory / f'{name}-{log}').write_text(text)
@@ -636,6 +735,7 @@ def main():
     parser.add_argument('--settle-seconds', type=int, default=120, help='how long after the last query the step idle begins')
     parser.add_argument('--many', type=int, default=20)
     parser.add_argument('--crashes', type=int, default=20, help='how often two machines crash')
+    parser.add_argument('--one-crashes', type=int, default=10, help='how often one machine crashes in the step one_crash')
     parser.add_argument('--logs', type=Path, default=ROOT / 'target/testing-logs/olap-machines')
     parser.add_argument('--keep', action='store_true', help='leave the containers for a look')
     options = parser.parse_args()

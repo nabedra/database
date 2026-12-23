@@ -1,0 +1,17 @@
+id = "olap-one-crash"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G11"]
+scenarios = ["R01", "R05", "U01"]
+tiers = ["T1"]
+# Each of five machines dies in its turn while others read and write: how long nobody gets an answer.
+command = ["bash", "-euc", '''
+target=${CARGO_TARGET_DIR:-server/target}
+cargo build --locked --release --manifest-path server/Cargo.toml --bin nabedra-db
+python3 scripts/testing/olap_machines.py --binary "$target/release/nabedra-db" --steps grow,one_crash
+''']
+cwd = "."
+timeout_s = 3600
+needs = ["docker"]
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
