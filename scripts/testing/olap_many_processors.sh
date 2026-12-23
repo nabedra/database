@@ -41,10 +41,12 @@ if 'import Database, agg, col' in text:
         "table.insert_many([{'id': i, 'g': f'g{i % 10}', 'v': i % 1000, 'pad': f'{i:06d}' * 16}":
             "table.insert_many([table_model(id=i, g=f'g{i % 10}', v=i % 1000, pad=f'{i:06d}' * 16)",
         "table_id=table.id": "table_id=table.describe().id",
-        "group_by('g').aggregate(total=agg.sum('v'))": "select(col('g'), total=col('v').sum())",
-        "select('id', 'v').collect()": "select(col('id'), col('v')).collect()",
+        "group_by('g').aggregate(total=agg.sum('v'))": "select(col['g'], total=col['v'].sum())",
+        "select('id', 'v').collect()": "select(col['id'], col['v']).collect()",
         "got == [{'id': key, 'v': key % 1000}]": "[vars(row) for row in got] == [{'id': key, 'v': key % 1000}]",
         "'table_id': table.id": "'table_id': table.describe().id",
+        "col('v') >= 995": "col['v'] >= 995",
+        "col('id') == key": "col['id'] == key",
         "\ndef group_sums(": """
 def model(name):
     global table_model
