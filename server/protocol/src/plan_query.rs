@@ -46,7 +46,7 @@ impl PlanQuery {
     pub fn next(&self, part: &Part) -> Result<String, ProtocolError> {
         let token = Token {
             version: PART_VERSION,
-            plan: &*self.json,
+            plan: &self.json,
             part,
         };
         let json = serde_json::to_vec(&token).map_err(|_| not_a_next())?;

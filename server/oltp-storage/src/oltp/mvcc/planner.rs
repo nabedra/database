@@ -679,6 +679,7 @@ impl NativePlanner {
     }
 
     /// The rows that are there don't change: a column they lack is empty in them.
+    #[allow(clippy::too_many_arguments)]
     async fn add_column(
         &self,
         payload: protocol::AddColumnPayload,

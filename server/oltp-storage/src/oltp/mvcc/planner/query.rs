@@ -258,12 +258,11 @@ fn bound_label<T>(bound: &Option<(T, bool)>) -> &'static str {
     }
 }
 
-fn not_a_next() -> PlanError {
+fn not_a_next() -> ProtocolError {
     failure(
         ErrorCode::ValidationError,
         "\"next\" is the text of the answer before it, and this isn't one",
     )
-    .into()
 }
 
 /// A read of one table: at which moment, for which request, and how.
@@ -279,7 +278,7 @@ impl NativePlanner {
     pub(super) fn query_pin(
         pin: &PinnedCatalog,
         query: &PlanQuery,
-    ) -> Result<PinnedCatalog, PlanError> {
+    ) -> Result<PinnedCatalog, ProtocolError> {
         let mut pin = pin.clone();
         if let Some(part) = &query.part {
             let read_ts = ReadTs::new(part.read_ts).map_err(|_| not_a_next())?;
@@ -479,14 +478,14 @@ impl NativePlanner {
             let (after, skip) = match part.map(|part| &part.from) {
                 None => (None, walk.query.skip),
                 Some(Place::After(key)) => (Some(self.after(&walk, key).await?), 0),
-                Some(Place::Rows(_)) => return Err(not_a_next()),
+                Some(Place::Rows(_)) => return Err(not_a_next().into()),
             };
             self.rows(&mut walk, after, skip, limit).await?
         } else {
             given = match part.map(|part| &part.from) {
                 None => 0,
                 Some(Place::Rows(given)) => *given,
-                Some(Place::After(_)) => return Err(not_a_next()),
+                Some(Place::After(_)) => return Err(not_a_next().into()),
             };
             let mut rows = self.after_tail(&mut walk).await?;
             let start = usize::try_from(given).unwrap_or(usize::MAX).min(rows.len());

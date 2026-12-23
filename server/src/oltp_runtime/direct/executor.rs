@@ -37,7 +37,7 @@ use crate::{
         },
         types::{CommitTs, Digest, GroupKind},
     },
-    protocol::{self, ErrorCode, Key, Operation, Outcome, ProtocolError, Row, TableDescriptor},
+    protocol::{self, ErrorCode, Key, Operation, Outcome, ProtocolError, Row},
 };
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
