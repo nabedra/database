@@ -110,9 +110,17 @@ impl Table {
     }
 }
 
-/// Waits for a file and gives it, with how long it was waited for before the query had a thread.
-pub(crate) type Coming =
-    Box<dyn FnOnce() -> std::result::Result<(Bytes, Duration), ProtocolError> + Send>;
+/// Waits for a file.
+pub(crate) type Coming = Box<dyn FnOnce() -> std::result::Result<Came, ProtocolError> + Send>;
+
+/// A file that came.
+pub(crate) struct Came {
+    pub bytes: Bytes,
+    /// How long it was waited for before the query had a thread.
+    pub before: Duration,
+    /// Whether this server still had it, so nothing was read from the bucket.
+    pub kept: bool,
+}
 
 /// Where the files of tables are. It gives whole files that match their digest.
 pub(crate) trait Bucket: Send + Sync {
@@ -448,13 +456,19 @@ impl Reader {
         let came = coming();
         let waited = nabedra_rt::time::elapsed(start).as_nanos() as u64;
         seen.waited.fetch_add(waited, Ordering::Relaxed);
-        let (bytes, before) = came.map_err(failed)?;
+        let Came {
+            bytes,
+            before,
+            kept,
+        } = came.map_err(failed)?;
         let before = before.as_nanos() as u64;
         seen.waited.fetch_add(before, Ordering::Relaxed);
         seen.nanos.fetch_add(before, Ordering::Relaxed);
-        seen.requests.fetch_add(1, Ordering::Relaxed);
         seen.files.fetch_add(1, Ordering::Relaxed);
-        seen.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if !kept {
+            seen.requests.fetch_add(1, Ordering::Relaxed);
+            seen.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
         let file = ColumnFile::open(&table.descriptor, bytes, shard.file.row_count);
         Ok(Opened {
             file: file.map_err(failed)?,

@@ -25,7 +25,6 @@ from acceptance_scheduler import Cluster, Evidence, read_http_message, wait_for
 OPEN = '/v1/streams'
 CAPABILITIES = OPEN + '/capabilities'
 MAX_BODY = 2 * 1024 * 1024
-QUERY = {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}
 
 
 def batch_path(opened, sequence=None):
@@ -43,6 +42,11 @@ class Response:
         assert self.status == status, (self.status, self.body[:512])
         assert self.headers.get_content_type() == 'application/json', self.headers
         return json.loads(self.body)
+
+    def rows(self):
+        value = self.json()
+        names = [name for name, _type in value['columns']]
+        return [dict(zip(names, row, strict=True)) for row in zip(*value['values'], strict=True)]
 
     def error(self, status, code):
         value = self.json(status)
@@ -270,8 +274,8 @@ class StreamCluster(Cluster):
         return super().start_worker(node, threads, api_urls=api_urls)
 
     def worker_resources(self, threads):
-        # Queue, receipts, control reserve and one task require 1,152 MiB.
-        return {'max_threads': threads, 'memory_limit_bytes': 1152 << 20,
+        # Queue, receipts, control reserve and one task fit in 1,280 MiB.
+        return {'max_threads': threads, 'memory_limit_bytes': 1280 << 20,
                 'task_memory_limit_bytes': 256 << 20, 'control_memory_reserve_bytes': 128 << 20}
 
     @contextmanager
@@ -317,7 +321,7 @@ class StreamCluster(Cluster):
     def open_body(self, table, *, run=None, depth=0, rows=3):
         return {'request_id': str(uuid.uuid4()),
                 'expected_run_id': run or self.ready_run()['run_id'],
-                'table_id': table, 'query': QUERY, 'batch_rows': rows,
+                'plan': {'version': 2, 'from': {'table': table}, 'steps': []}, 'batch_rows': rows,
                 'prefetch_batches': depth, 'format': 'rows', 'drop_last': False,
                 'snapshot_id': None, 'shard': 0}
 
@@ -362,7 +366,7 @@ def seed(cluster):
     data = [{'id': index, 'text': f'value-{index}'}
             for index in range(23)]
     created = cluster.submit('table.create', {
-        'name': 'items', 'schema': {'id': 'int64', 'text': 'utf8'},
+        'name': 'items', 'columns': [['id', 'int'], ['text', 'text']],
         'key': 'id', 'format': 'parquet',
     })
     result = cluster.terminal(created)
@@ -402,7 +406,7 @@ def join_with_legacy_peer(cluster, legacy_binary, evidence):
     assert cluster.start_worker(uuid.UUID(older).int, 1) == older
     assert cluster.ready_run()['run_id'] == run
     opened = cluster.open(body)
-    assert cluster.batch(opened, 0).json()['rows'] == rows[:3]
+    assert cluster.batch(opened, 0).rows() == rows[:3]
     cluster.fetch('DELETE', batch_path(opened)).empty()
     evidence.append('ST04/R03: mixed workers declined new streams, and replacing the legacy worker enabled an exact batch on the same run')
 
@@ -422,7 +426,7 @@ def lease_lifecycle(cluster, table, rows, extra, evidence):
         for seq in range(4):
             reply = cluster.batch(opened, seq)
             assert reply.headers['Cache-Control'] == 'no-store'
-            joined += reply.json()['rows']
+            joined += reply.rows()
             assert cluster.batch(opened, seq, url=extra).body == reply.body
             if seq > 0:
                 cluster.batch(opened, seq - 1).error(409, 'conflict')
@@ -434,21 +438,21 @@ def lease_lifecycle(cluster, table, rows, extra, evidence):
         cluster.batch(opened, 4).error(410, 'stream_expired')
     evidence.append('ST03/ST04/Q05/Q06: all depths, exact rows, same-run open and batch replay, monotonic sequences, EOF replay and idempotent close across APIs')
 
-    pending = [cluster.open(cluster.open_body(table, run=run)) for _ in range(16)]
+    pending = [cluster.open(cluster.open_body(table, run=run)) for _ in range(32)]
     rejected = cluster.open_body(table, run=run)
     cluster.fetch('POST', OPEN, rejected).error(429, 'overloaded')
     try:
-        first = cluster.batch(pending[0], 0).json()['rows']
+        first = cluster.batch(pending[0], 0).rows()
         assert first == rows[:3]
         status, result = cluster.operation('table.get', {'table_id': table, 'key': 9})
         assert status == 200 and result['data'] == rows[9], result
         cluster.fetch('DELETE', batch_path(pending.pop())).empty()
         pending.append(cluster.open(rejected, url=extra))
-        assert cluster.batch(pending[0], 1).json()['rows'] == rows[3:6]
+        assert cluster.batch(pending[0], 1).rows() == rows[3:6]
     finally:
         for handle in pending:
             cluster.fetch('DELETE', batch_path(handle)).empty()
-    evidence.append('ST03/Q02: 16 paused consumers exhausted active-stream admission; an ordinary read and accepted streams progressed; close allowed the previously rejected open')
+    evidence.append('ST03/Q02: 32 paused consumers exhausted active-stream admission; an ordinary read and accepted streams progressed; close allowed the previously rejected open')
 
     body = cluster.open_body(table, run=run)
     raw = json.dumps(body).replace('"batch_rows":', '"batch_rows": 1, "batch_rows":', 1)
@@ -462,17 +466,21 @@ def lease_lifecycle(cluster, table, rows, extra, evidence):
     cluster.fetch('POST', batch_path(opened, '-1')).error(400, 'validation_error')
     cluster.fetch('POST', batch_path(opened, 0), b'extra').error(413, 'limit_exceeded')
     # The same valid identity must still start at zero after the rejected traffic.
-    assert cluster.batch(opened, 0).json()['rows'] == rows[:3]
+    assert cluster.batch(opened, 0).rows() == rows[:3]
     cluster.fetch('DELETE', batch_path(opened)).empty()
     evidence.append('ST04/U02: duplicate fields, row/depth bounds, malformed sequence/body, bearer and fixed-mode scope refusal preserved the valid sequence')
 
 
 def sdk_faults(cluster, _table, rows, extra, evidence):
-    from nabedra import Database
+    from nabedra import Column, Database, Model
+
+    class Item(Model, table='items', key='id'):
+        id: Column[int]
+        text: Column[str]
 
     proxy = PublicFaultProxy(extra)
     try:
-        query = Database(proxy.url, token=cluster.auth['data_token']).table('items').query()
+        query = Database(proxy.url, cluster.auth['data_token'], mode='olap').table(Item)
         proxy.faults[('POST', OPEN)] = 'drop'
         with query.stream(batch_rows=5, prefetch_batches=0) as stream:
             opened = [record for record in proxy.exchanges if record[0] == ('POST', OPEN)]
@@ -484,7 +492,7 @@ def sdk_faults(cluster, _table, rows, extra, evidence):
             batch_one = ('POST', batch_path(lease, 1))
             proxy.faults[batch_zero] = 'drop'
             proxy.faults[batch_one] = 'truncate'
-            assert [row for batch in stream for row in batch] == rows
+            assert [{'id': row.id, 'text': row.text} for batch in stream for row in batch] == rows
         for pair, fault in ((batch_zero, 'drop'), (batch_one, 'truncate')):
             attempts = [record for record in proxy.exchanges if record[0] == pair]
             assert attempts[0][1] == fault and all(attempt[1] is None for attempt in attempts[1:])
@@ -512,8 +520,8 @@ def overlapping_delivery(cluster, table, rows, extra, evidence):
             assert status == 200 and result['data'] == rows[9], result
             assert not gate.release.is_set()
             assert not demand.done()
-        assert demand.result(20).json()['rows'] == rows[:3]
-    assert cluster.batch(opened, 0, url=extra).json()['rows'] == rows[:3]
+        assert demand.result(20).rows() == rows[:3]
+    assert cluster.batch(opened, 0, url=extra).rows() == rows[:3]
     cluster.fetch('DELETE', batch_path(opened)).empty()
     evidence.append('ST03/ST04/Q03/Q05: real second API refused overlapping same-sequence delivery while complete replica ACK was held')
     evidence.append('ST03/C07: an ordinary table.get settled before the stream checkpoint acknowledgement was released')
@@ -577,7 +585,7 @@ def stale_signed_request(cluster, table, rows, extra, evidence):
     finally:
         if primary_stopped:
             cluster.start_api()
-    assert cluster.batch(opened, 0, url=extra).json()['rows'] == rows[:3]
+    assert cluster.batch(opened, 0, url=extra).rows() == rows[:3]
     cluster.fetch('DELETE', batch_path(opened), url=extra).empty()
     evidence.append('ST04/R05/U02: an untouched old-term API request returned retryable 503 from the same live worker, while a changed signature returned 401')
 
@@ -585,7 +593,7 @@ def stale_signed_request(cluster, table, rows, extra, evidence):
 def apis_and_failover(cluster, table, rows, extra, evidence):
     opened = cluster.open(cluster.open_body(table))
     first = cluster.batch(opened, 0)
-    assert first.json()['rows'] == rows[:3]
+    assert first.rows() == rows[:3]
     cluster.stop_api()
     cluster.start_api()
     assert cluster.ready_run()['run_id'] == opened['run_id']
@@ -612,7 +620,7 @@ def apis_and_failover(cluster, table, rows, extra, evidence):
     cluster.takeover(owner, previous['scheduler_term'], opened['run_id'])
     assert cluster.batch(opened, 0, url=extra).body == first.body
     second = cluster.batch(opened, 1)
-    assert second.json()['rows'] == rows[3:6]
+    assert second.rows() == rows[3:6]
     evidence.append('ST04/R01/R06: killed scan owner before first replica received its new checkpoint; survivor replayed the prior frame and recomputed its successor')
 
     before_join = cluster.control()['scheduler']
@@ -629,7 +637,7 @@ def apis_and_failover(cluster, table, rows, extra, evidence):
         else:
             raise AssertionError('fixture did not lose the public batch reply')
         captured = [record[3] for record in proxy.exchanges if record[0] == ('POST', path)]
-        assert len(captured) == 1 and captured[0].json()['rows'] == rows[6:9], captured
+        assert len(captured) == 1 and captured[0].rows() == rows[6:9], captured
     finally:
         proxy.close()
     control = cluster.control()['scheduler']
@@ -640,7 +648,7 @@ def apis_and_failover(cluster, table, rows, extra, evidence):
     assert former_process.wait(8) == -signal.SIGKILL
     cluster.takeover(former, control['scheduler_term'], opened['run_id'])
     assert cluster.batch(opened, 2).body == captured[0].body
-    assert cluster.batch(opened, 3, url=extra).json()['rows'] == rows[9:12]
+    assert cluster.batch(opened, 3, url=extra).rows() == rows[9:12]
     cluster.fetch('DELETE', batch_path(opened)).empty()
     evidence.append('ST04/Q06/R01/R06: after replacement worker readiness, a complete batch reply was lost and its owner killed; surviving owner delivered the same bytes and continued')
 
@@ -658,13 +666,13 @@ def stale_owner(cluster, table, rows, extra, evidence):
             process.send_signal(signal.SIGSTOP)
             try:
                 cluster.takeover(owner, old['scheduler_term'], opened['run_id'])
-                assert cluster.batch(opened, 0, url=extra).json()['rows'] == rows[:3]
+                assert cluster.batch(opened, 0, url=extra).rows() == rows[:3]
             finally:
                 process.send_signal(signal.SIGCONT)
                 gate.release.set()
         obsolete = demand.result(45)
         assert obsolete.status in (429, 503), (obsolete.status, obsolete.body[:512])
-    assert cluster.batch(opened, 1, url=extra).json()['rows'] == rows[3:6]
+    assert cluster.batch(opened, 1, url=extra).rows() == rows[3:6]
     cluster.fetch('DELETE', batch_path(opened)).empty()
     cluster.stop_worker(owner)
     cluster.start_worker(uuid.UUID(owner).int, 1)
@@ -674,7 +682,7 @@ def stale_owner(cluster, table, rows, extra, evidence):
 def recovery_deadline(cluster, table, rows, extra, evidence):
     opened = cluster.open(cluster.open_body(table))
     first = cluster.batch(opened, 0)
-    assert first.json()['rows'] == rows[:3]
+    assert first.rows() == rows[:3]
     former = cluster.control()['scheduler']
     process, _, _ = cluster.workers[former['coordinator_node']]
     process.kill()
@@ -695,7 +703,7 @@ def recovery_deadline(cluster, table, rows, extra, evidence):
         assert cluster.batch(opened, 0, url=extra).body == first.body
         assert gate.pages[2] == gate.cursor, gate.pages
 
-    assert cluster.batch(opened, 1).json()['rows'] == rows[3:6]
+    assert cluster.batch(opened, 1).rows() == rows[3:6]
     cluster.fetch('DELETE', batch_path(opened)).empty()
     cluster.start_worker(uuid.UUID(former['coordinator_node']).int, 1)
     evidence.append('ST04/R01/Q03: takeover kept its acknowledged page cursor across a deadline and an ordinary read settled while the next peer page was held')
@@ -730,7 +738,7 @@ def cold_start(cluster, table, rows, extra, evidence):
     assert status == 200 and result['data'] == rows[9], result
     fresh_body = {**body, 'expected_run_id': new['run_id'], 'request_id': str(uuid.uuid4())}
     fresh = cluster.open(fresh_body)
-    assert cluster.batch(fresh, 0).json()['rows'] == rows[:3]
+    assert cluster.batch(fresh, 0).rows() == rows[:3]
     cluster.fetch('DELETE', batch_path(fresh)).empty()
     evidence.append('ST04/R04: all workers stopped; cold run refused old handle and unanswered old-run open and read the durable table')
 

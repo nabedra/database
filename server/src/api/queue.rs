@@ -43,7 +43,7 @@ impl LocalQueue {
         let resources = engine.worker_pool().resources();
         let budget = StandaloneQueueBudget::new(&config, resources)?;
         let read_slots = budget
-            .read_slots(resources, engine.partition_cache_reserved_bytes())
+            .read_slots(resources, engine.cache_reserved_bytes())
             .ok_or_else(|| {
                 ProtocolError::new(
                     ErrorCode::ValidationError,

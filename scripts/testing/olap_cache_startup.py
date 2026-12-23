@@ -97,19 +97,20 @@ def verify_case(binary, env, label, endpoint, gets, memory, expect_hit, *, histo
         operation(port, "table.insert_many", {
             **identity, "rows": [{"id": 1, "text": "first"}, {"id": 2, "text": "second"}],
         })
-        projection = {**identity, "query": {
-            "select": ["text"], "filter": {"op": "eq", "column": "id", "value": 1},
-            "group_by": None, "aggregates": None, "order_by": None, "limit": None,
-        }}
+        projection = {"plan": {"version": 2, "from": {"table": table["id"]}, "steps": [
+            {"do": "where", "all": [["eq", ["col", 0], ["int", "1"]]]},
+            {"do": "select", "columns": [["text", ["col", 1]]]},
+        ]}}
+        first = {"columns": [["text", "text"]], "values": [["first"]], "next": None}
         before = gets.snapshot()
-        assert operation(port, "query.collect", projection) == [{"text": "first"}]
+        assert operation(port, "query.collect", projection) == first
         cold = gets.snapshot() - before
         assert cold == 1, (label, "cold projection GETs", cold)
         before = gets.snapshot()
         assert operation(port, "table.get", {**identity, "key": 1}) == {"id": 1, "text": "first"}
         point = gets.snapshot() - before
         before = gets.snapshot()
-        assert operation(port, "query.collect", projection) == [{"text": "first"}]
+        assert operation(port, "query.collect", projection) == first
         repeat = gets.snapshot() - before
         expected = 0 if expect_hit else 1
         assert (point, repeat) == (expected, expected), (label, point, repeat)

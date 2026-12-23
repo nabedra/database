@@ -29,7 +29,7 @@ use super::{
 use crate::{
     api::response::{EncodedResponse, encode_success},
     engine::{
-        Engine, ExecuteResult,
+        Engine, ExecuteResult, KeptFiles,
         plan::{self, Asked, Others, Part, Parts, PinnedPlan, Place, Reader, Store},
     },
     protocol::{ErrorCode, MAX_CATALOG_BYTES, Operation, PlanText, ProtocolError},
@@ -98,6 +98,12 @@ impl<B: ObjectStore> Source<B> {
 impl<B: ObjectStore + 'static> Store<B> for Source<B> {
     fn storage(&self) -> &Storage<B> {
         Source::storage(self)
+    }
+    fn kept(&self) -> Option<&Arc<KeptFiles>> {
+        match self {
+            Self::Local(engine) => engine.kept(),
+            Self::Worker { .. } => None,
+        }
     }
 }
 #[derive(Clone)]

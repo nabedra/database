@@ -412,6 +412,17 @@ def check_statistics(paths):
     print(f"statistics: {checked:,} columns of {len(paths)} files leave no value out, {exact:,} are exact", flush=True)
 
 
+def collected(client, plan):
+    """The rows of a query, with all its parts."""
+    found, ask = [], {"plan": plan}
+    while ask:
+        part = client("query.collect", ask)
+        names = [name for name, _type in part["columns"]]
+        found += [dict(zip(names, row)) for row in zip(*part["values"], strict=True)]
+        ask = part["next"] and {"next": part["next"]}
+    return found
+
+
 def journey(args):
     os.environ["TZ"] = "Asia/Tokyo"
     time.tzset()
@@ -476,15 +487,15 @@ def journey(args):
 
         cluster.restart()
         assert client("table.describe", {"name": "everything"}) == table
-        query = {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None}
-        counted = client("query.count", {"table_id": table["id"], "query": query})
-        assert int(counted) == count, (counted, count)
+        everything = {"version": 2, "from": {"table": table["id"]}, "steps": []}
+        counted = client("query.count", {"plan": everything})
+        assert counted == count, (counted, count)
+        key = ["col", names.index("id")]
         read = 0
         for start in [-len(values["id"]) + args.rows, *random.Random(2).sample(range(0, args.rows, 1000), args.pages)]:
-            page = client("query.collect", {"table_id": table["id"], "query": query | {
-                "filter": {"op": "and", "args": [
-                    {"op": "ge", "column": "id", "value": start}, {"op": "lt", "column": "id", "value": start + 1000}]},
-                "order_by": {"column": "id", "desc": False}}})
+            page = collected(client, everything | {"steps": [
+                {"do": "where", "all": [["ge", key, ["int", str(start)]], ["lt", key, ["int", str(start + 1000)]]]},
+                {"do": "sort", "by": [["asc", key]]}]})
             first = start - values["id"][0]
             assert len(page) == min(1000, count - first)
             for index, row in enumerate(page, first):

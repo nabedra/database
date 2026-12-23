@@ -1,10 +1,10 @@
 //! The tables of a query in the bucket.
 use super::{
     Tables,
-    scan::{Bucket, Coming, Table},
+    scan::{Bucket, Came, Coming, Table},
 };
 use crate::{
-    engine::{Engine, open_accounted_index, storage_failure},
+    engine::{Engine, kept_files::KeptFiles, open_accounted_index, storage_failure},
     protocol::{ErrorCode, Outcome, ProtocolError, TableDescriptor},
     storage::{IndexedShard, KeyRange, ObjectKey, ObjectStore, ReaderPin, Storage, StorageError},
     worker_pool::WorkerPool,
@@ -22,11 +22,18 @@ use uuid::Uuid;
 /// Something that keeps a connection to the bucket.
 pub(crate) trait Store<B: ObjectStore>: Clone + Send + Sync + 'static {
     fn storage(&self) -> &Storage<B>;
+    /// Where the files that were read stay, if this server keeps them.
+    fn kept(&self) -> Option<&Arc<KeptFiles>> {
+        None
+    }
 }
 
 impl<B: ObjectStore + 'static> Store<B> for Engine<B> {
     fn storage(&self) -> &Storage<B> {
         Engine::storage(self)
+    }
+    fn kept(&self) -> Option<&Arc<KeptFiles>> {
+        self.kept_files()
     }
 }
 
@@ -54,13 +61,29 @@ impl<B: ObjectStore + 'static, S: Store<B>> Remote<B, S> {
     }
 }
 
-async fn download<B: ObjectStore>(
-    storage: &Storage<B>,
+/// A file as it came, before its digest was looked at.
+struct Raw {
+    bytes: Bytes,
+    kept: bool,
+    keep: Option<Arc<KeptFiles>>,
+}
+
+async fn download<B: ObjectStore, S: Store<B>>(
+    store: &S,
     table: Uuid,
     shard: &IndexedShard,
-) -> Result<Bytes, ProtocolError> {
+) -> Result<Raw, ProtocolError> {
+    let keep = store.kept().cloned();
+    if let Some(bytes) = keep.as_ref().and_then(|files| files.get(shard)) {
+        return Ok(Raw {
+            bytes,
+            kept: true,
+            keep: None,
+        });
+    }
     let key = ObjectKey::parse_partition(&shard.file.object, table).map_err(storage_failure)?;
-    let object = storage
+    let object = store
+        .storage()
         .read(&key, shard.file.byte_size as usize)
         .await
         .map_err(|error| match error {
@@ -68,17 +91,29 @@ async fn download<B: ObjectStore>(
             StorageError::NotFound => unreadable(),
             other => storage_failure(other),
         })?;
-    Ok(object.bytes.into())
+    Ok(Raw {
+        bytes: object.bytes.into(),
+        kept: false,
+        keep,
+    })
 }
 
-/// The bytes of a file, once they match its digest.
-fn verified(
-    bytes: Bytes,
-    shard: &IndexedShard,
-    before: Duration,
-) -> Result<(Bytes, Duration), ProtocolError> {
-    shard.verify_bytes(&bytes).map_err(|_| unreadable())?;
-    Ok((bytes, before))
+impl Raw {
+    /// The file, once it matches its digest.
+    fn verified(self, shard: &IndexedShard, before: Duration) -> Result<Came, ProtocolError> {
+        let Self { bytes, kept, keep } = self;
+        if !kept {
+            shard.verify_bytes(&bytes).map_err(|_| unreadable())?;
+        }
+        if let Some(files) = keep {
+            files.keep(shard, &bytes);
+        }
+        Ok(Came {
+            bytes,
+            before,
+            kept,
+        })
+    }
 }
 
 impl<B: ObjectStore + 'static, S: Store<B>> Bucket for Remote<B, S> {
@@ -87,19 +122,18 @@ impl<B: ObjectStore + 'static, S: Store<B>> Bucket for Remote<B, S> {
         #[cfg(feature = "sim")]
         if nabedra_rt::sim::world().is_some() {
             return Box::new(move || {
-                let bytes =
-                    nabedra_rt::task::block_on_inline(download(store.storage(), table, &shard))?;
-                verified(bytes, &shard, Duration::ZERO)
+                nabedra_rt::task::block_on_inline(download(&store, table, &shard))?
+                    .verified(&shard, Duration::ZERO)
             });
         }
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         nabedra_rt::task::spawn_on(&self.runtime, async move {
-            let bytes = download(store.storage(), table, &shard).await;
+            let bytes = download(&store, table, &shard).await;
             let _ = sender.send(bytes.map(|bytes| (bytes, shard)));
         });
         Box::new(move || {
             let (bytes, shard) = receiver.recv().map_err(|_| unreadable())??;
-            verified(bytes, &shard, Duration::ZERO)
+            bytes.verified(&shard, Duration::ZERO)
         })
     }
 }
@@ -113,9 +147,9 @@ pub(super) struct Warm {
 
 impl Warm {
     /// Fetches the files that there is memory for.
-    pub async fn new<B: ObjectStore>(
+    pub async fn new<B: ObjectStore, S: Store<B>>(
         rest: Arc<dyn Bucket>,
-        storage: &Storage<B>,
+        store: &S,
         pool: &WorkerPool,
         files: Vec<(Uuid, IndexedShard)>,
     ) -> Result<Self, ProtocolError> {
@@ -126,13 +160,13 @@ impl Warm {
                 .ok()?;
             Some(async move {
                 let start = nabedra_rt::time::now_std();
-                let bytes = download(storage, table, &shard).await?;
+                let bytes = download(store, table, &shard).await?;
                 let before = nabedra_rt::time::elapsed(start);
                 let object = shard.file.object.clone();
                 let coming: Coming = Box::new(move || {
                     // The query has counted the file by now.
                     drop(charge);
-                    verified(bytes, &shard, before)
+                    bytes.verified(&shard, before)
                 });
                 Ok::<_, ProtocolError>((object, coming))
             })

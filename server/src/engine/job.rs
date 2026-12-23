@@ -352,7 +352,7 @@ fn run_file(
             let (source_rows, source_payload_bytes, row) = partition::get_input(
                 &job.table,
                 file,
-                ReadInput::Downloaded(bytes, &mut None),
+                ReadInput::Downloaded(bytes.into(), &mut None),
                 key,
             )?;
             (

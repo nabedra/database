@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT / "orm/python/src"))
 import local_store
 from acceptance_nodes import announcement, call
 from acceptance_scheduler import wait_for
-from realenv.rel_e2e_olap import LocalCluster, QUERY, STORE_TOKEN, TOKEN
+from realenv.rel_e2e_olap import LocalCluster, STORE_TOKEN, TOKEN
 
 
 LEGACY_SHA = "1489baea10e618b6f4c543e07088ca0d00f643b5"
@@ -169,7 +169,7 @@ class Wire:
         return elapsed, table_id
 
     def count(self, table, expected):
-        elapsed, count = self("query.count", {"table_id": table, "query": QUERY})
+        elapsed, count = self("query.count", {"plan": plan(table)})
         value = expected if self.count_wire == "number" else str(expected)
         assert type(count) is type(value) and count == value, (count, value)
         return elapsed
@@ -186,8 +186,15 @@ class Wire:
 
     def rows(self, table, count):
         self.count(table, count)
-        _, actual = self("query.collect", {"table_id": table, "query": QUERY})
-        assert sorted(actual, key=lambda row: row["id"]) == [sample_row(i) for i in range(count)]
+        _, actual = self("query.collect", {"plan": plan(table)})
+        names = [name for name, _type in actual["columns"]]
+        found = [dict(zip(names, row)) for row in zip(*actual["values"])]
+        assert actual["next"] is None
+        assert sorted(found, key=lambda row: row["id"]) == [sample_row(i) for i in range(count)]
+
+
+def plan(table):
+    return {"version": 2, "from": {"table": table}, "steps": []}
 
 
 def sample_row(key):

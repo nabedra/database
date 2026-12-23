@@ -3,7 +3,7 @@ use crate::{
     executor::{Admission, Executor},
     network::StreamWriteDeadline,
     node::{http, stream::wire},
-    protocol::{ErrorCode, MAX_PREDICATE_DEPTH, Outcome, ProtocolError},
+    protocol::{ErrorCode, MAX_PREDICATE_DEPTH, Outcome, PlanText, ProtocolError},
     scheduling::{MemoryCharge, ResourceScheduler},
     storage::context::RequestContext,
 };
@@ -441,7 +441,18 @@ fn parse_open<T: DeserializeOwned>(body: &[u8]) -> std::result::Result<T, Protoc
     {
         return Err(invalid());
     }
-    serde_json::from_slice(body).map_err(|_| invalid())
+    serde_json::from_slice(body).map_err(|_| plan_error(body).unwrap_or_else(invalid))
+}
+
+/// What is wrong with the plan of a request, in the words that `query.collect` uses.
+fn plan_error(body: &[u8]) -> Option<ProtocolError> {
+    #[derive(serde::Deserialize)]
+    struct Asked<'a> {
+        #[serde(borrow)]
+        plan: &'a serde_json::value::RawValue,
+    }
+    let asked: Asked = serde_json::from_slice(body).ok()?;
+    PlanText::parse(asked.plan.get()).err()
 }
 
 fn uuid(value: &str) -> std::result::Result<Uuid, ProtocolError> {

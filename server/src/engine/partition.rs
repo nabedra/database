@@ -1,5 +1,6 @@
 //! Files of rows: their download, their checks, and one row by its key.
 use super::{
+    KeptFiles,
     partition_cache::{
         CacheKey, FillGuard, FillPermit, PartitionBorrow, PartitionBuilder, PartitionCache,
         submit_charged,
@@ -47,6 +48,13 @@ impl ReadFile {
     fn digest(&self) -> Option<ObjectHash> {
         match self {
             Self::Indexed(located) => Some(located.shard.object_sha256),
+            _ => None,
+        }
+    }
+
+    fn kept(&self, files: &KeptFiles) -> Option<Bytes> {
+        match self {
+            Self::Indexed(located) => files.get(&located.shard),
             _ => None,
         }
     }
@@ -222,7 +230,7 @@ fn decode_file(
 }
 
 pub(super) enum ReadInput<'a> {
-    Downloaded(Vec<u8>, &'a mut Option<PartitionBuilder>),
+    Downloaded(Bytes, &'a mut Option<PartitionBuilder>),
     Cached(PartitionBorrow),
 }
 
@@ -260,7 +268,7 @@ pub(super) fn get_input(
 fn read_downloaded<T>(
     table: &TableDescriptor,
     file: &ReadFile,
-    bytes: Vec<u8>,
+    bytes: Bytes,
     builder: &mut Option<PartitionBuilder>,
     scan: impl FnOnce(
         &PartitionFile,
@@ -269,7 +277,6 @@ fn read_downloaded<T>(
     ) -> Result<(usize, usize, T), ProtocolError>,
     evaluate: impl FnOnce(Vec<Row>) -> T,
 ) -> Result<(usize, usize, T), ProtocolError> {
-    let bytes = Bytes::from(bytes);
     if let Some(partition) = file.partition() {
         return scan(partition, bytes, builder);
     }
@@ -314,6 +321,7 @@ pub(super) async fn read_row<B: ObjectStore>(
     pool: &WorkerPool,
     storage: &Storage<B>,
     cache: Option<&Arc<PartitionCache>>,
+    kept: Option<&KeptFiles>,
     table: TableDescriptor,
     file: ReadFile,
     key: Key,
@@ -344,8 +352,11 @@ pub(super) async fn read_row<B: ObjectStore>(
         None => (None, None, None, None),
     };
     let bytes = match &cached {
-        None => download_bytes(storage, &file, &object, cap).await?,
-        Some(_) => Vec::new(),
+        None => match kept.and_then(|kept| file.kept(kept)) {
+            Some(bytes) => bytes,
+            None => download_bytes(storage, &file, &object, cap).await?.into(),
+        },
+        Some(_) => Bytes::new(),
     };
     let uses_cache = cached.is_some() || fill.is_some();
     // Only the async side owns the guard. If submission or receive

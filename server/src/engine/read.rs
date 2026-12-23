@@ -85,6 +85,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             self.worker_pool(),
             self.storage(),
             self.partition_cache(),
+            self.kept_files().map(Arc::as_ref),
             table.clone(),
             ReadFile::Indexed(Arc::new(located)),
             payload.key,

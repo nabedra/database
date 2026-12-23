@@ -132,7 +132,7 @@ impl<'a, S> Asked<'a, S> {
         let request = self.pool.request_id();
         let granted = self.pool.resources().task_memory_limit_bytes;
         let mut site = Site::new(self.store.clone(), &self.pool, request, granted)?;
-        let warm = Warm::new(site.bucket, self.store.storage(), &self.pool, first).await?;
+        let warm = Warm::new(site.bucket, &self.store, &self.pool, first).await?;
         site.bucket = Arc::new(warm);
         let mut waiting = Some(StopOnDrop(site.stop.clone()));
         let job = self

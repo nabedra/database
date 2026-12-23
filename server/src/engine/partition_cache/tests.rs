@@ -416,7 +416,7 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
         .initialize_standalone_namespace(fence, false)
         .await
         .unwrap();
-    assert_eq!(engine.partition_cache_reserved_bytes(), 0);
+    assert_eq!(engine.cache_reserved_bytes(), 0);
     assert_eq!(
         engine
             .install_standalone_partition_cache(&ExecutionConfig::default())
