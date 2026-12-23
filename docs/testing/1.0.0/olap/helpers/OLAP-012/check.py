@@ -39,6 +39,7 @@ from queries import L  # noqa: E402
 
 STORE_IMAGE = "rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774"
 BASE_IMAGE = "python:3.13-slim-trixie"
+NODE_IMAGE = "node:22-slim"
 RUN = secrets.token_hex(3)
 P = f"t12-{RUN}-"
 KEY, SECRET = "t12" + secrets.token_hex(8), secrets.token_hex(24)
@@ -668,7 +669,15 @@ def three_machines(options, store, result):
         if ended:
             result.finding(f"(5) the server of {ended} had ended after loading")
 
-        answered = {}
+        # A save that answered "outcome unknown" may still commit. Before asking, look until each table is whole.
+        loaded, began = {}, time.time()
+        for table in TABLES:
+            each = client("await", BIG, table, str(rows[table]))[-1]
+            loaded[table] = {**each, "seconds_since_the_last_save_answered": round(time.time() - began, 1)}
+            say("table", table, loaded[table])
+            result.note("loaded_big", loaded)
+
+        answered, python_rows = {}, {}
         for n in NUMBERS:
             before = [m.received() for m in machines]
             got = client("ask", BIG, str(scale), "tables", str(n))[-1]
@@ -681,21 +690,48 @@ def three_machines(options, store, result):
                 each["from_files"] = again.get("error") or against_reference(again["rows"], answers[n])[0] or "right"
                 healthy()
             else:
+                python_rows[n] = got["rows"]
                 each["rows"] = len(got["rows"])
                 each["against_duckdb"], each["largest_difference"] = against_reference(got["rows"], answers[n])
             answered[f"q{n:02}"] = each
             say(f"q{n:02} at scale {scale}: {json.dumps(each)[:900]}")
             result.note("big", answered)
+
+        # The same 22 from TypeScript, on the same tables.
+        out = options.work / "ts-big"
+        out.mkdir(exist_ok=True)
+        done = sh("docker", "run", "--rm", "--init", "--name", P + "typescript", "--network",
+                  "container:" + first.name, "-v", f"{options.typescript.parent}:/ts:ro", "-v", f"{out}:/out",
+                  "-e", "NABEDRA_TOKEN=" + token, NODE_IMAGE, "node", "/ts/out/run.mjs", "http://127.0.0.1:8000",
+                  BIG, str(scale), "tables", "/out/found.json", check=False, timeout=5400)
+        say(done.stdout[-3000:], done.stderr[-3000:])
+        found = json.loads((out / "found.json").read_text()) if (out / "found.json").exists() else {}
+        for n in NUMBERS:
+            got = found.get(str(n), {"seconds": 0, "error": f"no answer: {done.stderr[-500:]}"})
+            each = {"seconds": round(got["seconds"], 2)}
+            if "error" in got:
+                each["error"] = got["error"]
+            else:
+                each["rows"] = len(got["rows"])
+                each["against_duckdb"], each["largest_difference"] = against_reference(got["rows"], answers[n])
+                each["against_python"] = between_orms(python_rows[n], got["rows"]) if n in python_rows else "no rows"
+            answered[f"q{n:02} typescript"] = each
+            result.note("big", answered)
+        result.note("ended_at_the_end", healthy())
         result.note("machines_memory", {m.short: m.memory() for m in machines})
         failed = {name: each["error"] for name, each in answered.items() if "error" in each}
         wrong = {name: each["against_duckdb"] for name, each in answered.items() if each.get("against_duckdb")}
+        for name, each in answered.items():
+            if each.get("against_python"):
+                result.finding(f"(5, beyond the sentence) {name} at scale {scale}: {each['against_python']}")
         for name, text in failed.items():
             result.finding(f"(5) {name} at scale {scale}: {text}")
         for name, text in wrong.items():
             result.finding(f"(5, beyond the sentence) {name} at scale {scale} differs from DuckDB: {text}")
         total = sum(each["seconds"] for each in answered.values())
-        result.verdict("5", not failed, f"{22 - len(failed)} of 22 answered at scale {scale} on 3 machines of 4 GiB "
-                                        f"in {total:.0f} s in all; {len(wrong)} differ from DuckDB")
+        result.verdict("5", not failed, f"{44 - len(failed)} of 44 answers (22 questions, both ORMs) came at scale "
+                                        f"{scale} on 3 machines of 4 GiB, {total:.0f} s in all; {len(wrong)} differ "
+                                        f"from DuckDB")
     finally:
         for machine in machines:
             (options.logs / f"{machine.short}-serve.log").write_text(machine.log()[-2_000_000:])
@@ -704,7 +740,7 @@ def three_machines(options, store, result):
 def clean():
     names = sh("docker", "ps", "-a", "--filter", f"name=^{P}", "--format", "{{.Names}}", check=False).stdout.split()
     # The client goes first: it lives in the network of a machine.
-    for name in sorted(names, key=lambda each: not each.endswith("client")):
+    for name in sorted(names, key=lambda each: not each.endswith(("client", "typescript"))):
         sh("docker", "rm", "-f", "-v", name, check=False)
     for network in (P + "cluster", P + "bucket"):
         sh("docker", "network", "rm", network, check=False)

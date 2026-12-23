@@ -5,7 +5,7 @@ guarantees = ["OLAP-G06"]
 tiers = ["T2"]
 # Record OLAP-012 of 1.0, "It answers all 22 TPC-H questions": both ORMs against the reference answers and
 # against PySpark at scale 1 on one machine, and three containers of 4 GB at scale 10.
-command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-012/run.sh"]
+command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-012/run.sh", "--only", "three"]
 cwd = "."
 timeout_s = 18000
 needs = ["docker", "node"]

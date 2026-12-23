@@ -1,6 +1,7 @@
 """How check.py asks a question, here and in a container beside the three machines.
 
     client.py save FILES_PREFIX            loads the files into tables, one JSON line for each
+    client.py await FILES_PREFIX TABLE ROWS  waits until the table holds ROWS rows, and prints one JSON line
     client.py ask FILES_PREFIX SF KIND N   asks question N of the files or the tables, and prints one JSON line
 """
 import datetime
@@ -52,9 +53,30 @@ def save_table(db, prefix, model):
     return {"seconds": round(time.perf_counter() - began, 1), "rows": rows}
 
 
+def await_table(db, model, rows, limit=900):
+    """A write whose answer is lost may still commit. Looks until the table holds the rows, or gives up."""
+    began, last = time.perf_counter(), None
+    while True:
+        try:
+            found = db.table(model).count()
+        except Exception as error:  # noqa: BLE001
+            last = f"{type(error).__name__}: {error}"[:300]
+        else:
+            if found == rows:
+                return {"seconds": round(time.perf_counter() - began, 1), "rows": found, "before_that": last}
+            last = f"{found} rows"
+        if time.perf_counter() - began > limit:
+            return {"seconds": round(time.perf_counter() - began, 1), "error": f"not {rows} rows: {last}"}
+        time.sleep(2)
+
+
 def main():
     action, prefix = sys.argv[1], sys.argv[2]
     db = Database("http://127.0.0.1:8000", os.environ["NABEDRA_TOKEN"], mode="olap", timeout=1800)
+    if action == "await":
+        model = next(each for each in queries.MODELS if each.__table__ == sys.argv[3])
+        print(json.dumps(await_table(db, model, int(sys.argv[4]))))
+        return
     if action == "save":
         for model in queries.MODELS:
             print(json.dumps({"table": model.__table__, **save_table(db, prefix, model)}), flush=True)
