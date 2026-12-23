@@ -621,6 +621,11 @@ fn converted(array: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
             let array = array.as_primitive::<Float32Type>();
             wider::<_, Float64Type>(array, to, |value| value as f64)
         }
+        // A number that was written for a column of 32 bits: the nearest one it has.
+        (DataType::Float64, DataType::Float32) => {
+            let array = array.as_primitive::<Float64Type>();
+            wider::<_, Float32Type>(array, to, |value| value as f32)
+        }
         (DataType::Decimal128(_, scale), DataType::Float64) => {
             let scale = *scale as i32;
             let array = array.as_primitive::<Decimal128Type>();

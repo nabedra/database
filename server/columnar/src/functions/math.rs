@@ -24,6 +24,30 @@ macro_rules! float_function {
     };
 }
 
+/// Runs `$body` with `$native` as the Arrow type of an int type.
+macro_rules! for_int {
+    ($data_type:expr, $native:ident => $body:expr) => {
+        match $data_type {
+            DataType::Int8 => {
+                type $native = Int8Type;
+                $body
+            }
+            DataType::Int16 => {
+                type $native = Int16Type;
+                $body
+            }
+            DataType::Int32 => {
+                type $native = Int32Type;
+                $body
+            }
+            _ => {
+                type $native = Int64Type;
+                $body
+            }
+        }
+    };
+}
+
 /// A logarithm, empty for 0 and below as in PySpark.
 macro_rules! logarithm {
     ($name:literal, $f:expr) => {
@@ -61,15 +85,23 @@ pub(super) const FUNCTIONS: &[Function] = &[
         takes: "two ints",
         bind: |mut args| {
             args.count(2, 2)?;
-            args.int(0)?;
-            args.int(1)?;
-            args.strict(DataType::Int64, false, |values, rows, nulls| {
-                let (a, b) = (values[0].side::<Int64Type>(), values[1].side::<Int64Type>());
-                let out = each_valid(rows, nulls.as_ref(), |row| match b.at(row) {
-                    0 => Err(Error::DivisionByZero),
-                    b => a.at(row).checked_div(b).ok_or(Error::Overflow("floordiv")),
-                })?;
-                Ok(primitive::<Int64Type>(out, nulls, &DataType::Int64))
+            args.check(0, is_int)?;
+            args.check(1, is_int)?;
+            let size = common(args.data_type(0), args.data_type(1)).ok_or_else(|| args.wrong(1))?;
+            args.widen(0, &size)?;
+            args.widen(1, &size)?;
+            args.strict(size.clone(), false, move |values, rows, nulls| {
+                for_int!(size, P => {
+                    let (a, b) = (values[0].side::<P>(), values[1].side::<P>());
+                    let out = each_valid(rows, nulls.as_ref(), |row| {
+                        let b = b.at(row);
+                        if b == 0 {
+                            return Err(Error::DivisionByZero);
+                        }
+                        a.at(row).checked_div(b).ok_or(Error::Overflow("floordiv"))
+                    })?;
+                    Ok(primitive::<P>(out, nulls, &size))
+                })
             })
         },
     },
@@ -199,30 +231,6 @@ small_int!(i8, i16);
 small_int!(i16, i32);
 small_int!(i32, i64);
 int!(i64, i64::overflowing_mul);
-
-/// Runs `$body` with `$native` as the Arrow type of an int type.
-macro_rules! for_int {
-    ($data_type:expr, $native:ident => $body:expr) => {
-        match $data_type {
-            DataType::Int8 => {
-                type $native = Int8Type;
-                $body
-            }
-            DataType::Int16 => {
-                type $native = Int16Type;
-                $body
-            }
-            DataType::Int32 => {
-                type $native = Int32Type;
-                $body
-            }
-            _ => {
-                type $native = Int64Type;
-                $body
-            }
-        }
-    };
-}
 
 fn numbers(args: &Args) -> Result<()> {
     args.count(2, 2)?;
@@ -357,14 +365,27 @@ fn divide(mut args: Args) -> Result<Bound> {
         let sizes = decimals(&mut args)?;
         return decimal::divide(args, sizes);
     }
-    args.float(0)?;
-    args.float(1)?;
-    args.strict(DataType::Float64, false, |values, rows, nulls| {
-        let a = values[0].side::<Float64Type>();
-        let b = values[1].side::<Float64Type>();
-        refuse_zeros(rows, nulls.as_ref(), |row| b.at(row) == 0.0)?;
-        let out = zip(a, b, rows, |a, b| a / b);
-        Ok(primitive::<Float64Type>(out, nulls, &DataType::Float64))
+    let small = (0..2).all(|place| *args.data_type(place) == DataType::Float32);
+    let size = if small {
+        DataType::Float32
+    } else {
+        args.float(0)?;
+        args.float(1)?;
+        DataType::Float64
+    };
+    args.strict(size, false, move |values, rows, nulls| {
+        macro_rules! float {
+            ($type:ty, $size:expr) => {{
+                let (a, b) = (values[0].side::<$type>(), values[1].side::<$type>());
+                refuse_zeros(rows, nulls.as_ref(), |row| b.at(row) == 0.0)?;
+                let out = zip(a, b, rows, |a, b| a / b);
+                Ok(primitive::<$type>(out, nulls, &$size))
+            }};
+        }
+        match small {
+            true => float!(Float32Type, DataType::Float32),
+            false => float!(Float64Type, DataType::Float64),
+        }
     })
 }
 

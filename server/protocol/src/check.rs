@@ -908,6 +908,77 @@ impl Call<'_> {
         describe(&self.arguments[index], self.input)
     }
 
+    /// Gives the numbers written in the query the size of the columns they meet. One that is too large
+    /// for it is refused where it would be part of the answer.
+    fn size_values(&mut self) -> Result<()> {
+        use Function::*;
+        let count = self.arguments.len();
+        let places: Vec<usize> = match self.function {
+            Add | Sub | Mul | Mod | Div | Floordiv | Eq | Ne | Lt | Le | Gt | Ge | Between
+            | IsIn | SameAs | Greatest | Least | FillNull | NullIf => (0..count).collect(),
+            When => (0..count)
+                .filter(|index| index % 2 == 1 || (index + 1 == count && count % 2 == 1))
+                .collect(),
+            _ => return Ok(()),
+        };
+        let written = |expr: &Expr| matches!(expr.kind, Kind::Value(_));
+        let mut near: Option<(usize, ColumnType)> = None;
+        for index in &places {
+            let next = &self.arguments[*index];
+            if written(next) {
+                continue;
+            }
+            near = Some(match near {
+                None => (*index, next.ty.clone()),
+                Some((first, ty)) => {
+                    let known = Expr {
+                        ty,
+                        ..self.arguments[first].clone()
+                    };
+                    match common(&known, next) {
+                        Some(ty) => (first, ty),
+                        // `unify` says what is wrong with them.
+                        None => return Ok(()),
+                    }
+                }
+            });
+        }
+        let Some((column, ty)) = near else {
+            return Ok(());
+        };
+        let bits = match ty {
+            ColumnType::Int8 => 8,
+            ColumnType::Int16 => 16,
+            ColumnType::Int32 => 32,
+            ColumnType::Float32 => 0,
+            _ => return Ok(()),
+        };
+        let kept = matches!(
+            self.function,
+            Add | Sub | Mul | Mod | Floordiv | Greatest | Least | When | FillNull
+        );
+        for index in places {
+            match self.arguments[index].kind {
+                Kind::Value(Value::Float(_)) if bits == 0 => self.arguments[index].ty = ty.clone(),
+                Kind::Value(Value::Int(value)) if bits > 0 => {
+                    let most = (1i64 << (bits - 1)) - 1;
+                    if (-most - 1..=most).contains(&value) {
+                        self.arguments[index].ty = ty.clone();
+                    } else if kept {
+                        return wrong(format!(
+                            "\"{}\" gives an {ty} here, and {value} doesn't fit in one. Convert {} with \
+                             to_int",
+                            self.name(),
+                            self.describe(column)
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// One type for all these arguments, each cast to it. Decimals keep their own when `exact`.
     fn unify(
         &mut self,
@@ -1026,6 +1097,7 @@ fn call(
             }
         }
     }
+    call.size_values()?;
     let (ty, nullable) = result(&mut call, options, group)?;
     Ok(Expr {
         kind: Kind::Call {
@@ -1050,6 +1122,7 @@ fn result(call: &mut Call<'_>, options: &Options, group: Group) -> Result<(Colum
         Add | Sub | Mul | Mod => arithmetic(call)?,
         Div => match call.unify(0..2, true)? {
             ColumnType::Decimal { .. } => decimal_result(call),
+            ColumnType::Float32 => ColumnType::Float32,
             _ => {
                 for index in 0..2 {
                     replace(&mut call.arguments[index], |expr| {
@@ -1059,14 +1132,7 @@ fn result(call: &mut Call<'_>, options: &Options, group: Group) -> Result<(Colum
                 ColumnType::Float64
             }
         },
-        Floordiv => {
-            for index in 0..2 {
-                replace(&mut call.arguments[index], |expr| {
-                    cast(expr, &ColumnType::Int64)
-                });
-            }
-            ColumnType::Int64
-        }
+        Floordiv => call.unify(0..2, true)?,
         // Its digits after the point are zeros, so the type stays.
         Neg | Abs | Round => first(),
         Floor | Ceil | Sign => ColumnType::Int64,

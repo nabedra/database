@@ -132,7 +132,8 @@ fn walk(
         } => {
             let name = |at: &usize| from.columns[*at].name.clone();
             let by = keys.iter().map(name).collect::<Vec<_>>().join(", ");
-            let totals: Vec<_> = functions.iter().map(|(name, _)| name.clone()).collect();
+            let totals = tree.columns[tree.columns.len() - functions.len()..].iter();
+            let totals: Vec<_> = totals.map(|column| column.name.clone()).collect();
             match (totals.is_empty(), keys.is_empty()) {
                 (true, _) => format!("different values of {by}"),
                 (false, true) => format!("total {}", totals.join(", ")),
@@ -145,7 +146,8 @@ fn walk(
             order,
             functions,
         } => {
-            let names: Vec<_> = functions.iter().map(|one| one.name.clone()).collect();
+            let names = tree.columns[tree.columns.len() - functions.len()..].iter();
+            let names: Vec<_> = names.map(|column| column.name.clone()).collect();
             let mut text = format!("calculate {}", names.join(", "));
             if !per.is_empty() {
                 let per: Vec<_> = per

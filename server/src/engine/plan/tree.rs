@@ -275,25 +275,29 @@ pub(super) fn grow(plan: &TypedPlan) -> Tree {
             } => {
                 let mut wider = Wider::empty(tree);
                 let keys: Vec<_> = groups.iter().map(|group| wider.place(group)).collect();
+                let names: Vec<_> = totals
+                    .iter()
+                    .map(|one| describe(one, &wider.from.columns))
+                    .collect();
+                // An error in a total is told with the column of the user that shows it.
+                let shown = |at: usize| {
+                    let shows = columns
+                        .iter()
+                        .position(|one| reads(one).contains(&(keys.len() + at)));
+                    shows.map_or_else(|| names[at].clone(), |at| step.columns[at].name.clone())
+                };
                 let functions: Vec<_> = totals
                     .iter()
-                    .map(|one| {
-                        let name = describe(one, &wider.from.columns);
-                        (name, total(one, |argument| wider.place(argument)))
-                    })
+                    .enumerate()
+                    .map(|(at, one)| (shown(at), total(one, |argument| wider.place(argument))))
                     .collect();
                 let from = wider.finish();
                 let mut given: Vec<_> = keys.iter().map(|key| from.columns[*key].clone()).collect();
-                given.extend(
-                    totals
-                        .iter()
-                        .zip(&functions)
-                        .map(|(one, (name, _))| Column {
-                            name: name.clone(),
-                            ty: one.ty.clone(),
-                            nullable: one.nullable,
-                        }),
-                );
+                given.extend(totals.iter().zip(names).map(|(one, name)| Column {
+                    name,
+                    ty: one.ty.clone(),
+                    nullable: one.nullable,
+                }));
                 Tree {
                     node: Node::Total {
                         from: Box::new(from),
@@ -423,6 +427,7 @@ fn select(tree: Tree, exprs: &[Expr], columns: &[Column]) -> Tree {
     let mut windows: Vec<(Vec<usize>, Vec<By>, Vec<Ranked>)> = Vec::new();
     // For each `over`, its window and its place there.
     let mut found = Vec::new();
+    let mut names = Vec::new();
     for over in &overs {
         let Kind::Over {
             total: one,
@@ -435,8 +440,16 @@ fn select(tree: Tree, exprs: &[Expr], columns: &[Column]) -> Tree {
         };
         let per: Vec<usize> = per.iter().map(|one| wider.place(one)).collect();
         let order = wider.orders(order);
+        names.push(describe(over, &wider.from.columns));
+        let shows = exprs.iter().position(|expr| {
+            let mut within = Vec::new();
+            find_overs(expr, &mut within);
+            within.contains(over)
+        });
         let ranked = Ranked {
-            name: describe(over, &wider.from.columns),
+            name: columns[shows.expect("each came from a column")]
+                .name
+                .clone(),
             function: ranked(one, &mut wider),
             last: last.map(|last| match last {
                 Last::Rows(rows) => Frame::Rows(usize::try_from(rows).unwrap_or(usize::MAX)),
@@ -460,13 +473,13 @@ fn select(tree: Tree, exprs: &[Expr], columns: &[Column]) -> Tree {
     for (at, (per, order, functions)) in windows.into_iter().enumerate() {
         starts.push(tree.columns.len());
         let mut given = tree.columns.clone();
-        given.extend(functions.iter().enumerate().map(|(index, ranked)| {
+        given.extend((0..functions.len()).map(|index| {
             let over = found
                 .iter()
                 .position(|place| *place == (at, index))
                 .expect("each came from an over");
             Column {
-                name: ranked.name.clone(),
+                name: names[over].clone(),
                 ty: overs[over].ty.clone(),
                 nullable: overs[over].nullable,
             }

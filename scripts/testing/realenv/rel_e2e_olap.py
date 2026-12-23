@@ -654,7 +654,7 @@ def verify_shard_count(db, table, cluster, expected_rows, stage):
     operation_id = str(uuid.uuid4())
     with cluster.observe_shards(operation_id) as hits:
         counted = db.submit("query.count", plan(table.describe().id), request_id=operation_id).wait(timeout=45)
-    assert counted.state == "succeeded" and counted.result == str(expected_rows), counted
+    assert counted.state == "succeeded" and counted.result == expected_rows, counted
     shards = {}
     workers = []
     for index, records in enumerate(hits):

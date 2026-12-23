@@ -32,7 +32,7 @@ if not os.environ.get('NABEDRA_TEST_INSTALLED_PACKAGE'):
     sys.path.insert(0, str(ROOT / 'orm' / 'python' / 'src'))
 
 from nabedra import (  # noqa: E402
-    Column, Database, LimitExceededError, Model, StreamUnsupportedError, ValidationError, col, count,
+    Column, Database, LimitExceededError, Model, ValidationError, col, count,
 )
 
 from acceptance_scheduler import Cluster, Evidence  # noqa: E402
@@ -310,7 +310,7 @@ def end_to_end(db, evidence):
     overflows(edge.select(total=Edge.v.sum()), 'total', 'v')
     evidence.append('AGG-E2E-4: int sums reach INT64_MAX exactly and fail with LimitExceededError one past it; int avg uses the exact sum')
 
-    # The client refuses invalid queries before sending them. The server refuses to stream totals.
+    # The client refuses invalid queries before sending them. Totals can be streamed.
     grouped = orders.select(Order.country, n=count())
     refused([
         ('group_by() is select(country=..., total=...)', lambda: orders.group_by('country')),
@@ -321,15 +321,12 @@ def end_to_end(db, evidence):
         ('sum() needs a number, and "country" is text', lambda: orders.select(total=col.country.sum())),
         ('avg() needs a number, and "paid" is a bool', lambda: orders.select(mean=col.paid.avg())),
     ])
-    try:
-        with grouped.stream():
-            pass
-    except StreamUnsupportedError:
-        pass
-    else:
-        raise AssertionError('a stream of totals was accepted')
+    in_order = grouped.order_by(Order.country)
+    with in_order.stream() as batches:
+        streamed = [row for batch in batches for row in batch]
+    assert streamed and streamed == in_order.collect(), 'a stream of totals differs from the collected answer'
     evidence.append('AGG-E2E-5: the ORM refuses group_by, a total without a name or in where, columns that a total left out '
-                    'and bad types, and the server refuses to stream totals')
+                    'and bad types, and a stream of totals equals the collected answer')
 
 
 def random_facts(rng, count):
@@ -417,6 +414,8 @@ def build(table, spec):
 
 def reference(rows, spec):
     """Compute the expected rows, or LimitExceededError, from the rules of orm/contract/olap/PLAN.md."""
+    if spec['limit'] == 0:
+        return []  # Nothing is calculated for no rows, so nothing can be too large.
     keys = spec['group_by'] or []
     selected = [row for row in rows if spec['filter'] is None or spec['filter'][1](row)]
     groups = {}

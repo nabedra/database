@@ -190,6 +190,15 @@ pub(super) fn can_fail(expr: &Expr) -> bool {
 pub(super) fn engine(expr: &Expr) -> Engine {
     match &expr.kind {
         Kind::Column(index) => Engine::Column(*index),
+        // The engine's numbers have 64 bits until they are told another size.
+        Kind::Value(value @ (Value::Int(_) | Value::Float(_)))
+            if !matches!(expr.ty, ColumnType::Int64 | ColumnType::Float64) =>
+        {
+            Engine::Cast {
+                value: Box::new(Engine::Literal(literal(value))),
+                to: data_type(&expr.ty),
+            }
+        }
         Kind::Value(value) => Engine::Literal(literal(value)),
         Kind::Cast(value) => Engine::Cast {
             value: Box::new(engine(value)),

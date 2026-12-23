@@ -288,7 +288,11 @@ def cases(c) -> list[Case]:
                     note="`mod` of decimals: PySpark refuses a remainder whose quotient has over 39 digits. Here it is calculated.",
                     differs=lambda row, ours, theirs, our_error, their_error, x=f"{left}a", y=f"{right}b": their_error and ours == row[x] % row[y],
                 )
-            add(f"{name} {left} {right}", [name, a, b], f"{left}a {symbol} {right}b", **options)
+            sql = f"{left}a {symbol} {right}b"
+            if name == "div" and left == right == "f32":
+                options = dict(note="`div` of two 32-bit floats gives one of 32 bits. PySpark gives one of 64.")
+                sql = f"cast({sql} as float)"
+            add(f"{name} {left} {right}", [name, a, b], sql, **options)
     add("add w38b w38b", ["add", c.w38b, c.w38b], "w38b + w38b")
     add("mul w38b w38b", ["mul", c.w38b, c.w38b], "w38b * w38b")
     add("div w38a w38b", ["div", c.w38a, c.w38b], "w38a / w38b")
@@ -303,7 +307,12 @@ def cases(c) -> list[Case]:
     add("div literal decimal", ["div", c.d10a, dec("1.21")], "d10a / 1.21BD")
     add("div decimal by i64", ["div", c.d20a, c.i64b], "d20a / i64b")
     for left, right in [("i64", "i64"), ("i32", "i8"), ("i8", "i8")]:
-        add(f"floordiv {left} {right}", ["floordiv", getattr(c, f"{left}a"), getattr(c, f"{right}b")], f"{left}a div {right}b")
+        # Here the answer has the size of the larger of the two, which has no opposite of its smallest number.
+        options = {} if left == "i64" else dict(
+            note="`floordiv` keeps the size of its ints and refuses the one answer that doesn't fit. PySpark gives a 64-bit int.",
+            differs=lambda row, ours, theirs, our_error, their_error, size=int(left[1:]): our_error and theirs == 1 << (size - 1),
+        )
+        add(f"floordiv {left} {right}", ["floordiv", getattr(c, f"{left}a"), getattr(c, f"{right}b")], f"{left}a div {right}b", **options)
     long_decimal = lambda row, ours, *_: abs(ours) == abs(row["d38a"]) and len(ours.as_tuple().digits) > 34
     for kind in num:
         a = getattr(c, f"{kind}a")

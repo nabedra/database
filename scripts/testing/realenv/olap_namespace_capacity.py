@@ -249,7 +249,7 @@ def verify_rows(cluster, db, table_id, retries):
     assert type(count) is int and count == WRITE_ROWS, count
     assert [vars(row) for row in handle.order_by(col.id)] == [{"id": key} for key in range(WRITE_ROWS)]
     count, _ = successful_request(cluster, "query.count", plan(table_id), retries)
-    assert count == str(WRITE_ROWS), count
+    assert count == WRITE_ROWS, count
     aggregate, _ = successful_request(cluster, "query.collect", plan(
         table_id, {"do": "select", "columns": [["total", ["count_rows"]]]},
     ), retries)

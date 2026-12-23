@@ -214,6 +214,8 @@ These are the documented rules the records ask for. Where PySpark 4 and DuckDB d
 | `to_decimal` | Refuses `NaN` and infinity |
 | Patterns of text | `$` is the very end. Looking ahead or behind, group references and possessive repetition are refused |
 | `in_zone` | Uses the time zone rules of 2024a |
+| `floordiv` | Keeps the size of its ints, and refuses the one answer that doesn't fit: the smallest number by -1 |
+| `div` of two `float32` | Gives a `float32` |
 
 `ln`, `log10` and `log2` of 0 or less are empty, as in PySpark.
 

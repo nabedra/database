@@ -498,6 +498,9 @@ fn internal(error: &dyn std::fmt::Display) -> ProtocolError {
 fn told(error: Error, temp: &Temp) -> ProtocolError {
     let wrong =
         |message| ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied);
+    // The query is fine, and a number in the answer passed the limit of its type.
+    let too_large =
+        |message| ProtocolError::new(ErrorCode::LimitExceeded, message, Outcome::NotApplied);
     match error {
         Error::Source(error) => match error.downcast::<ProtocolError>() {
             Ok(error) => *error,
@@ -522,14 +525,14 @@ fn told(error: Error, temp: &Temp) -> ProtocolError {
             )
         }
         Error::Column { column, error } => match *error {
-            Error::Overflow(_) | Error::DivisionByZero | Error::Invalid { .. } => {
+            Error::Overflow(_) => too_large(format!("column \"{column}\": {error}")),
+            Error::DivisionByZero | Error::Invalid { .. } => {
                 wrong(format!("column \"{column}\": {error}"))
             }
             other => told(other, temp),
         },
-        Error::Overflow(_) | Error::DivisionByZero | Error::Invalid { .. } | Error::Type(_) => {
-            wrong(error.to_string())
-        }
+        Error::Overflow(_) => too_large(error.to_string()),
+        Error::DivisionByZero | Error::Invalid { .. } | Error::Type(_) => wrong(error.to_string()),
         other => internal(&other),
     }
 }

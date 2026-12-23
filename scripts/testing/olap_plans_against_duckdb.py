@@ -170,7 +170,10 @@ def vectors(peer: Peer, given: argparse.Namespace) -> int:
             plan_queries.Order: order_rows(rng, 400),
             plan_queries.Customer: [{"id": f"c{at}", "name": f"n{at % 50}", "country": rng.choice(["ES", "PT", "DE"])}
                                     for at in range(20, 80)],
-            plan_queries.Visit: visit_rows(rng, 300, numbers)}
+            plan_queries.Visit: visit_rows(rng, 300, numbers),
+            plan_queries.Reading: [{"id": at, "place": rng.choice([-9999, -7, 1, 2, 10, rng.randrange(1, 9999)]),
+                                    "level": rng.randrange(-10**9, 10**9), "heat": rng.randrange(-400, 400) / 8}
+                                   for at in range(200)]}
         for model, some in rows.items():
             peer.make(model, some)
         typescript = answers_of_typescript(given.url, "queries") if given.typescript else {}
