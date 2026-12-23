@@ -2120,6 +2120,9 @@ async fn settled(cluster: &Arc<Cluster>, direct: &Storage<Bucket>) {
             format!("{files} files of dropped tables are left")
         } else if root.controller.lease_state == LeaseState::Held {
             "somebody still leads".into()
+        } else if let Some(reason) = cluster.reasons().first() {
+            // Every machine that answered a query cleans up after it, one after the other.
+            format!("somebody still has to lead: {reason}")
         } else {
             break None;
         };
