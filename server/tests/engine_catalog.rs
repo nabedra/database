@@ -4,7 +4,7 @@ use nabedra_database_server::{
     partition_size::PartitionSize,
     worker_pool::{WorkerPool, WorkerThreads},
 };
-use std::num::NonZeroUsize;
+use std::{collections::BTreeSet, num::NonZeroUsize};
 #[path = "support/sharded.rs"]
 mod sharded;
 #[path = "support/storage.rs"]
@@ -70,8 +70,8 @@ async fn creation_publishes_a_namespace_binding_and_an_empty_table_head() {
     assert_ne!(head.decision_head(), Some(table.id));
     assert!(head.snapshot().index.is_empty());
     assert_eq!(
-        table.column_ids.keys().collect::<Vec<_>>(),
-        table.schema.keys().collect::<Vec<_>>()
+        table.column_ids.keys().collect::<BTreeSet<_>>(),
+        table.schema.keys().collect::<BTreeSet<_>>()
     );
     assert_eq!(head.snapshot().last_column_id, 4);
     assert!(sharded::shards(store, &table).await.is_empty());
