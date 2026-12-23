@@ -79,9 +79,10 @@ class Writer:
             table = self._database.table(self._table_name)
         except NotFoundError:
             raise SinkPaused("Configured destination table is missing") from None
-        if table.id.lower() != self._table_id:
+        found = table.describe()
+        if found.id.lower() != self._table_id:
             raise SinkPaused("Destination table UUID changed")
-        if table.key != ROW_KEY or table.types != ROW_TYPES:
+        if found.key != ROW_KEY or found.columns != ROW_TYPES:
             raise SinkPaused("Destination table key or schema changed")
         return table
 

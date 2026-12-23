@@ -4,6 +4,7 @@ import { joinStreams, readStream } from './arrow.js'
 import {
   LimitExceededError, NabedraError, ProtocolError, StreamUnsupportedError, ValidationError,
 } from './errors.js'
+import { quoted, suggest } from './mistakes.js'
 import { decodePage, type ResultColumn } from './results.js'
 import { StreamChannel, streamJson } from './streamTransport.js'
 import { hasFields, type JsonObject, type Transport } from './transport.js'
@@ -25,8 +26,6 @@ export interface StreamOptions {
   batchRows?: number
   /** How many batches the server prepares ahead, from 0 to 2. */
   prefetchBatches?: number
-  /** Rows, or the bytes of an Arrow IPC stream with one batch. */
-  format?: 'rows' | 'arrow'
   /** Leave out a last batch with fewer rows. */
   dropLast?: boolean
   /** The ID of a streamSnapshot(), to read the same moment as others. */
@@ -302,13 +301,26 @@ function arrowDecoder(raw: Buffer): [Uint8Array, number] {
 }
 
 export function batchStream<R>(
-  transport: Transport, plan: PlanOf, columns: readonly ResultColumn[],
-  { batchRows = 64, prefetchBatches = 1, format = 'rows', dropLast = false, snapshot = null, shard = 0 }: StreamOptions,
-): BatchStream<R[] | Uint8Array> {
+  transport: Transport, plan: PlanOf, columns: readonly ResultColumn[], options: StreamOptions,
+): BatchStream<R[]> {
+  return openStream(transport, plan, options, 'rows', jsonContent, rowsDecoder<R>(columns))
+}
+
+export function arrowBatchStream(transport: Transport, plan: PlanOf, options: StreamOptions): BatchStream<Uint8Array> {
+  return openStream(transport, plan, options, 'arrow', arrowContent, arrowDecoder)
+}
+
+function openStream<T>(
+  transport: Transport, plan: PlanOf,
+  { batchRows = 64, prefetchBatches = 1, dropLast = false, snapshot = null, shard = 0, ...others }: StreamOptions,
+  format: 'rows' | 'arrow', contentType: string, decode: BatchDecoder<T>,
+): BatchStream<T> {
+  for (const name of Object.keys(others)) {
+    throw new ValidationError(`stream() has no option ${quoted(name)}. ${suggest(name, ['batchRows', 'prefetchBatches', 'dropLast', 'snapshot', 'shard'])}`)
+  }
   integer(batchRows, 1, maxBatchRows, 'batchRows')
   integer(prefetchBatches, 0, 2, 'prefetchBatches')
   integer(shard, 0, maxU32, 'shard')
-  if (format !== 'rows' && format !== 'arrow') throw new ValidationError('Stream format must be rows or arrow')
   if (typeof dropLast !== 'boolean') throw new ValidationError('dropLast must be a bool')
   if (snapshot === null) {
     if (shard !== 0) throw new ValidationError('A nonzero shard requires a shared snapshot ID')
@@ -319,11 +331,7 @@ export function batchStream<R>(
   const lease = new StreamLease(transport, '/v1/streams', 'stream_id', plan, {
     batch_rows: batchRows, prefetch_batches: prefetchBatches, format, drop_last: dropLast, snapshot_id: snapshot, shard,
   })
-  return new BatchStream<R[] | Uint8Array>(lease, {
-    batchRows, dropLast,
-    contentType: format === 'arrow' ? arrowContent : jsonContent,
-    decode: format === 'arrow' ? arrowDecoder : rowsDecoder<R>(columns),
-  })
+  return new BatchStream<T>(lease, { batchRows, dropLast, contentType, decode })
 }
 
 export function streamSnapshot(transport: Transport, plan: PlanOf, shards: number): StreamSnapshot {

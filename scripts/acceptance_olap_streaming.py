@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from acceptance_nodes import FrontDoor, send, target
+from acceptance_nodes import ITEMS, FrontDoor, batch, plan, send, target
 from acceptance_scheduler import Cluster, Evidence, read_http_message, wait_for
 
 
@@ -44,9 +44,10 @@ class Response:
         return json.loads(self.body)
 
     def rows(self):
+        """The batch, which goes by column, as the rows that table.get gives."""
         value = self.json()
-        names = [name for name, _type in value['columns']]
-        return [dict(zip(names, row, strict=True)) for row in zip(*value['values'], strict=True)]
+        assert set(value) == {'columns', 'values'} and value['columns'] == ITEMS, value
+        return [dict(zip(('id', 'text'), row)) for row in zip(*value['values'], strict=True)]
 
     def error(self, status, code):
         value = self.json(status)
@@ -321,7 +322,7 @@ class StreamCluster(Cluster):
     def open_body(self, table, *, run=None, depth=0, rows=3):
         return {'request_id': str(uuid.uuid4()),
                 'expected_run_id': run or self.ready_run()['run_id'],
-                'plan': {'version': 2, 'from': {'table': table}, 'steps': []}, 'batch_rows': rows,
+                **plan(table), 'batch_rows': rows,
                 'prefetch_batches': depth, 'format': 'rows', 'drop_last': False,
                 'snapshot_id': None, 'shard': 0}
 
@@ -366,13 +367,13 @@ def seed(cluster):
     data = [{'id': index, 'text': f'value-{index}'}
             for index in range(23)]
     created = cluster.submit('table.create', {
-        'name': 'items', 'columns': [['id', 'int'], ['text', 'text']],
+        'name': 'items', 'columns': ITEMS,
         'key': 'id', 'format': 'parquet',
     })
     result = cluster.terminal(created)
     assert result['state'] == 'succeeded', result
     table = result['result']['id']
-    inserted = cluster.submit('table.insert_many', {'table_id': table, 'rows': data})
+    inserted = cluster.submit('table.insert_many', batch(table, ITEMS, data))
     result = cluster.terminal(inserted)
     assert result['state'] == 'succeeded' and result['result'] == len(data), result
     return table, data
@@ -480,7 +481,7 @@ def sdk_faults(cluster, _table, rows, extra, evidence):
 
     proxy = PublicFaultProxy(extra)
     try:
-        query = Database(proxy.url, cluster.auth['data_token'], mode='olap').table(Item)
+        query = Database(proxy.url, token=cluster.auth['data_token'], mode='olap').table('items')
         proxy.faults[('POST', OPEN)] = 'drop'
         with query.stream(batch_rows=5, prefetch_batches=0) as stream:
             opened = [record for record in proxy.exchanges if record[0] == ('POST', OPEN)]
@@ -492,7 +493,7 @@ def sdk_faults(cluster, _table, rows, extra, evidence):
             batch_one = ('POST', batch_path(lease, 1))
             proxy.faults[batch_zero] = 'drop'
             proxy.faults[batch_one] = 'truncate'
-            assert [{'id': row.id, 'text': row.text} for batch in stream for row in batch] == rows
+            assert [vars(row) for block in stream for row in block] == rows
         for pair, fault in ((batch_zero, 'drop'), (batch_one, 'truncate')):
             attempts = [record for record in proxy.exchanges if record[0] == pair]
             assert attempts[0][1] == fault and all(attempt[1] is None for attempt in attempts[1:])

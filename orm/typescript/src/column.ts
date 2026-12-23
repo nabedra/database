@@ -5,7 +5,7 @@ declare const kind: unique symbol
 /** Anything with a value of this kind for each row or group. */
 export interface Typed<out K extends Kind | null> { readonly [kind]: K }
 /** The key of an order: a column, or `column.desc()`. */
-export interface Order { readonly order: "asc" | "desc" }
+export interface Ordering { readonly order: "asc" | "desc" }
 export type Condition = Typed<"bool" | null>
 /** What withColumns() takes: anything but totals, which join rows into one. */
 export type RowShape = { readonly [name: string]: Typed<Kind | null> & { readonly over?: never } }
@@ -43,8 +43,10 @@ export type KindOfValue<V> = V extends string ? "text" : V extends bigint ? "int
 /** The kind of a column, or of a value that takes the kind of the column of kind K it meets. */
 type KindBeside<K, V> = V extends Typed<infer B> ? B
   : V extends number | bigint | string
-    ? K extends "decimal" ? "decimal" : K extends Floating ? "float" : K extends Whole ? V extends string ? "decimal" : KindOfValue<V> : K
+    ? K extends "decimal" ? "decimal" : K extends Whole ? V extends string ? "decimal" : WholeOr<K, KindOfValue<V>> : K
   : K
+/** A whole number takes the size of the ints it meets. A fraction stays a float. */
+type WholeOr<K, V> = V extends "int" ? K : V
 /** The kind that holds both of two numbers. */
 type Wider<A, B> = A extends unknown ? B extends unknown
   ? "decimal" extends A | B ? "decimal"
@@ -62,9 +64,10 @@ type Operand<K> = (K extends "decimal" ? number | bigint | string : K extends Wh
 type NullOf<V> = V extends Typed<infer B> ? Null<B> : never
 
 export interface Conversion { errors: "null" }
-export interface OrderOptions { nulls?: "first" | "last" }
+/** Empty values go last. */
+export interface OrderOptions { nullsFirst?: boolean }
 export type Keys = Typed<Kind | null> | readonly Typed<Kind | null>[]
-export type OrderKeys = Typed<Kind | null> | Order | readonly (Typed<Kind | null> | Order)[]
+export type OrderKeys = Typed<Kind | null> | Ordering | readonly (Typed<Kind | null> | Ordering)[]
 export type Last = number | { days?: number; hours?: number; minutes?: number; seconds?: number }
 export interface InOrder {
   /** Compute separately for each value of these. */
@@ -112,8 +115,8 @@ interface EveryKind<K extends Kind | null> extends Typed<K> {
   /** Empty where the column has this value, such as nullIf(0) before a division. */
   nullIf(value: Same<K, null>): Column<K | null>
 
-  asc(options?: OrderOptions): Order
-  desc(options?: OrderOptions): Order
+  asc(options?: OrderOptions): Ordering
+  desc(options?: OrderOptions): Ordering
 
   /** How many are not empty. */
   count(): Total<"int">

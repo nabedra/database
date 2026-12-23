@@ -32,7 +32,8 @@ ROOT_EXCLUSIONS = {
 PYTHON_NAMES = {
     "__eq__": "eq", "__ne__": "ne", "__lt__": "lt", "__le__": "le",
     "__gt__": "gt", "__ge__": "ge", "__and__": "and", "__or__": "or",
-    "__invert__": "not", "__iter__": "iterator", "__next__": "next",
+    "__invert__": "not", "__add__": "add", "__sub__": "sub", "__mul__": "mul", "__truediv__": "div",
+    "__floordiv__": "floordiv", "__mod__": "mod", "__neg__": "neg", "__iter__": "iterator", "__next__": "next",
     "__enter__": "enter", "__exit__": "dispose", "__bool__": "bool",
 }
 
@@ -47,7 +48,16 @@ def camel_case(name):
 def annotation(value):
     if value is inspect.Signature.empty:
         return None
-    return value if isinstance(value, str) else inspect.formatannotation(value)
+    return value if isinstance(value, str) else without_address(inspect.formatannotation(value))
+
+
+def without_address(text):
+    """The text of an object has its address, which changes with each run."""
+    return re.sub(r" at 0x[0-9a-f]+", "", text)
+
+
+def shown(value):
+    return without_address(repr(value))
 
 
 def entry(module, symbol, kind, params=None, returns=None, **metadata):
@@ -70,7 +80,7 @@ def python_signatures(module, symbol, kind, function, *, receiver=False, **metad
                 "name": param.name,
                 "kind": param.kind.name.lower(),
                 "type": annotation(param.annotation),
-                **({"default": repr(param.default)} if param.default is not param.empty else {}),
+                **({"default": shown(param.default)} if param.default is not param.empty else {}),
             })
         yield entry(module, symbol, kind, params, annotation(sig.return_annotation),
                     **({"overload": True} if overload is not function else {}),
@@ -128,12 +138,12 @@ def python_class(module, native, cls):
         elif inspect.isfunction(value):
             yield from python_signatures(module, symbol, "method", value, receiver=True, **spelling)
         elif member not in fields or member in assigned:
-            yield entry(module, symbol, "staticProperty", returns=annotation(type(value)), value=repr(value),
+            yield entry(module, symbol, "staticProperty", returns=annotation(type(value)), value=shown(value),
                         **spelling)
     for member, field_type in fields.items():
         symbol = name + "." + camel_case(member)
         value = vars(cls).get(member, inspect.Signature.empty)
-        default = {"value": repr(value)} if value is not inspect.Signature.empty and not inspect.isdatadescriptor(value) else {}
+        default = {"value": shown(value)} if value is not inspect.Signature.empty and not inspect.isdatadescriptor(value) else {}
         yield entry(module, symbol, "property", returns=field_type,
                     **default, **native_name(native + "." + member, symbol))
 
@@ -167,7 +177,7 @@ def python_symbols(source):
                     yield entry(module.__name__, name, "alias", returns=value.__name__, **native)
                 elif isinstance(value, (str, int, float, bool)):
                     yield entry(module.__name__, name, "constant", returns=annotation(type(value)),
-                                value=repr(value), **native)
+                                value=shown(value), **native)
                 else:
                     yield entry(module.__name__, name, "type", returns=annotation(value), **native)
     finally:

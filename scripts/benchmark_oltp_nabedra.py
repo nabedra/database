@@ -211,14 +211,15 @@ class Nabedra:
         return require_data(*response, request_id)
 
     def seed(self, rows):
-        create = {'name': TABLE, 'schema': {'id': 'int64', 'value': 'int64'}, 'key': 'id', 'format': 'parquet'}
+        create = {'name': TABLE, 'columns': [['id', 'int'], ['value', 'int']], 'key': 'id', 'format': 'parquet'}
         descriptor = self.operation('table.create', create)
         self.table_id = descriptor['id']
         if descriptor != create | {'id': self.table_id}:
             raise RuntimeError(f'seed created an unexpected table descriptor: {descriptor}')
         for start in range(0, rows, 128):
-            batch = [{'id': key, 'value': 0} for key in range(start, min(start + 128, rows))]
-            count = self.operation('table.insert_many', {'table_id': self.table_id, 'rows': batch})
+            batch = list(range(start, min(start + 128, rows)))
+            count = self.operation('table.insert_many', {'table_id': self.table_id, 'columns': ['id', 'value'],
+                                                         'values': [batch, [0] * len(batch)]})
             if count != len(batch):
                 raise RuntimeError(f'seed expected {len(batch)} inserted rows, got {count}')
         return {'descriptor': descriptor, 'data_placement': self.data_placement()}
@@ -319,17 +320,23 @@ class Nabedra:
             client.close()
 
     def read(self, _keys):
-        query = {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}
-        payload = {'table_id': self.table_id, 'query': query}
-        rows = self.operation('query.collect', payload)
-        count = self.operation('query.count', payload)
+        plan = {'plan': {'version': 2, 'from': {'table': self.table_id}, 'steps': []}}
+        part = self.operation('query.collect', plan)
+        parts = [part]
+        while part['next'] is not None:
+            part = self.operation('query.collect', {'next': part['next']})
+            parts.append(part)
+        count = self.operation('query.count', plan)
         values = {}
-        for row in rows:
-            if set(row) != {'id', 'value'} or type(row['id']) is not int or type(row['value']) is not int:
-                raise RuntimeError(f'invalid snapshot row: {row}')
-            if row['id'] in values:
-                raise RuntimeError(f'duplicate snapshot key: {row["id"]}')
-            values[row['id']] = row['value']
+        for part in parts:
+            if part['columns'] != [['id', 'int'], ['value', 'int']]:
+                raise RuntimeError(f'invalid snapshot columns: {part["columns"]}')
+            for key, value in zip(*part['values'], strict=True):
+                if type(key) is not int or type(value) is not int:
+                    raise RuntimeError(f'invalid snapshot row: {key}, {value}')
+                if key in values:
+                    raise RuntimeError(f'duplicate snapshot key: {key}')
+                values[key] = value
         if len(values) != count:
             raise RuntimeError(f'snapshot contains {len(values)} distinct keys, exact count is {count}')
         return values
@@ -444,7 +451,7 @@ def summarize_direct(before, after):
 
 def soak_seed(adapter, args, output):
     """Rows with incompressible payloads until each replica holds well over 4x cache + write buffer."""
-    create = {'name': SOAK_TABLE, 'schema': {'id': 'int64', 'value': 'int64', 'payload': 'utf8'},
+    create = {'name': SOAK_TABLE, 'columns': [['id', 'int'], ['value', 'int'], ['payload', 'text']],
               'key': 'id', 'format': 'parquet'}
     descriptor = adapter.operation('table.create', create)
     adapter.table_id = descriptor['id']
@@ -465,10 +472,11 @@ def soak_seed(adapter, args, output):
                 if not queue:
                     return
                 keys = queue.pop()
-            rows = [{'id': key, 'value': 0, 'payload': payload(key)} for key in keys]
+            batch = {'table_id': adapter.table_id, 'columns': ['id', 'value', 'payload'],
+                     'values': [list(keys), [0] * len(keys), [payload(key) for key in keys]]}
             for attempt in range(200):
-                result = adapter.point('table.insert_many', {'table_id': adapter.table_id, 'rows': rows}, uid(),
-                                       lambda count: count == len(rows), lambda _count: {})
+                result = adapter.point('table.insert_many', batch, uid(),
+                                       lambda count: count == len(keys), lambda _count: {})
                 if result['status'] == 'succeeded':
                     break
                 if result['status'] == 'rejected':

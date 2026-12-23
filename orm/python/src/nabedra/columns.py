@@ -14,7 +14,7 @@ from ._where import on_user_line, unknown_name
 from .errors import QueryError
 
 __all__ = [
-    "Column", "Expression", "Ordering", "Untyped", "Value", "When", "buckets", "col", "concat", "count", "dense_rank",
+    "Column", "Condition", "Expression", "Ordering", "Untyped", "Value", "When", "buckets", "col", "concat", "count", "dense_rank",
     "greatest", "least", "rank", "row_number", "when",
 ]
 
@@ -78,6 +78,9 @@ class Expression(Generic[T_co]):
 
     if TYPE_CHECKING:
         def _value(self) -> T_co: ...
+
+
+Condition: TypeAlias = Expression[bool | None]
 
 
 class Ordering:
@@ -1622,10 +1625,10 @@ def when(condition: Expression[bool | None], value: object) -> object:
 
 
 @overload
-def concat(first: Expression[str], *others: str | Expression[str]) -> Column[str]: ...
+def concat(first: str | Expression[str], *others: str | Expression[str]) -> Column[str]: ...
 @overload
-def concat(first: Expression[str | None], *others: str | Expression[str | None]) -> Column[str | None]: ...
-def concat(first: Expression[str | None], *others: object) -> object:
+def concat(first: str | Expression[str | None], *others: str | Expression[str | None]) -> Column[str | None]: ...
+def concat(first: str | Expression[str | None], *others: object) -> object:
     """Texts one after another. Empty when one of them is: use .fill_null("") on those."""
     return _make("concat", (first, *others))
 

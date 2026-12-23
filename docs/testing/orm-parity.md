@@ -15,7 +15,10 @@ changes that affect what callers can do or observe through an ORM.
    each ORM's public entry points. Compare results, side effects, and error
    meanings, using the same fixtures and server version for server-backed cases.
    Reuse the [export comparison](../../orm/typescript/tests/api.test.mjs) and
-   [request comparison](../../orm/typescript/tests/query.test.mjs) where relevant.
+   [request comparison](../../orm/typescript/tests/plan.test.mjs) where relevant.
+   Both ORMs must send what [plan-vectors.json](../../orm/contract/olap/plan-vectors.json) holds.
+   `python3 scripts/testing/api_manifest.py parity` compares the public names. A difference
+   needs its reason in the allowlist of [api-manifest.json](../../orm/api-manifest.json).
    Set `NABEDRA_TEST_PYTHON` to enable their Python comparisons.
 3. **Versions.** Check that all ORM manifests declare the same version. Bump
    them together in the same PR, including for a language-specific change that

@@ -16,8 +16,8 @@ import threading
 import time
 import uuid
 
-from nabedra import Database
-from rel_e2e_olap import LocalCluster, QUERY, ROOT, TOKEN, report, scheduler_state
+from nabedra import Database, col
+from rel_e2e_olap import LocalCluster, ROOT, TOKEN, plan, report, scheduler_state
 from acceptance_nodes import call
 from acceptance_scheduler import wait_for
 
@@ -25,11 +25,12 @@ from acceptance_scheduler import wait_for
 LEGACY_CATALOG_BYTES = 1 << 20
 RESPONSE_BYTES = 8 << 20
 NAME_COUNTS = {"quick": 8000, "dense": 12000}
-SCHEMA = {"id": "int64"} | {
-    f"{field}_reported_for_customer_{period}": "int64"
+ID = [["id", "int"]]
+COLUMNS = ID + [
+    [f"{field}_reported_for_customer_{period}", "int"]
     for field in ("gross_sales", "net_sales", "units_shipped", "units_returned", "distinct_orders")
     for period in ("current_month", "prior_month", "prior_year")
-}
+]
 PAGE_SIZE = 257
 WRITE_ROWS = 16
 TRANSIENT = {(429, "overloaded"), (503, "storage_unavailable"), (503, "outcome_unknown")}
@@ -70,8 +71,8 @@ def name_at(index):
     return f"eu_tenant_{index:05d}_customer_engagement_export_snapshot_v1"
 
 
-def create(cluster, name, retries, schema=SCHEMA):
-    payload = {"name": name, "schema": schema, "key": "id", "format": "parquet"}
+def create(cluster, name, retries, columns=COLUMNS):
+    payload = {"name": name, "columns": columns, "key": "id", "format": "parquet"}
     data, identity = successful_request(cluster, "table.create", payload, retries)
     assert all(data[key] == value for key, value in payload.items()), data
     table_id = uuid.UUID(data["id"])
@@ -244,16 +245,15 @@ def cold_restart(cluster, retries):
 
 def verify_rows(cluster, db, table_id, retries):
     handle = db.table_by_id(table_id)
-    count = handle.query().count()
+    count = handle.count()
     assert type(count) is int and count == WRITE_ROWS, count
-    assert handle.query().order_by("id").collect() == [{"id": key} for key in range(WRITE_ROWS)]
-    query = {"table_id": table_id, "query": QUERY}
-    count, _ = successful_request(cluster, "query.count", query, retries)
+    assert [vars(row) for row in handle.order_by(col.id)] == [{"id": key} for key in range(WRITE_ROWS)]
+    count, _ = successful_request(cluster, "query.count", plan(table_id), retries)
     assert count == str(WRITE_ROWS), count
-    aggregate, _ = successful_request(cluster, "query.collect", {
-        "table_id": table_id, "query": QUERY | {"aggregates": [{"name": "total", "fn": "count", "column": None}]},
-    }, retries)
-    assert aggregate == [{"total": str(WRITE_ROWS)}], aggregate
+    aggregate, _ = successful_request(cluster, "query.collect", plan(
+        table_id, {"do": "select", "columns": [["total", ["count_rows"]]]},
+    ), retries)
+    assert aggregate == {"columns": [["total", "int"]], "values": [[WRITE_ROWS]], "next": None}, aggregate
 
 
 def run(cluster, work, count):
@@ -274,7 +274,7 @@ def run(cluster, work, count):
         membership[name] = table_id
         if step % 1000 == 0:
             report("namespace-load", names=step, elapsed_seconds=time.monotonic() - started)
-    neighbor, _ = create(cluster, "unrelated_commit_ledger", retries, schema={"id": "int64"})
+    neighbor, _ = create(cluster, "unrelated_commit_ledger", retries, columns=ID)
     membership[neighbor["name"]] = neighbor["id"]
     verify_catalog_limits(cluster, descriptors, legacy_bindings)
     del descriptors, legacy_bindings
@@ -316,16 +316,16 @@ def run(cluster, work, count):
             finally:
                 drop_finished.set()
             assert wrote_during_ddl.wait(40), "no unrelated insert acknowledged between drop and recreate"
-            recreated, _ = create(cluster, rollover_name, retries, schema={"id": "int64"})
+            recreated, _ = create(cluster, rollover_name, retries, columns=ID)
             successor = recreated["id"]
             assert successor != retired and successor not in membership.values()
-            fresh, _ = create(cluster, "regional_customer_fulfillment_rollup", retries, schema={"id": "int64"})
+            fresh, _ = create(cluster, "regional_customer_fulfillment_rollup", retries, columns=ID)
             membership[rollover_name] = successor
             membership[fresh["name"]] = fresh["id"]
             retries.update(writer.result(timeout=45))
 
         require_not_found(cluster, retired)
-        assert db.table_by_id(successor).schema == {"id": int}
+        assert db.table_by_id(successor).describe().columns == dict(ID)
         verify_rows(cluster, db, neighbor["id"], retries)
         verify_membership([first, *python], original, "pinned-before-ddl", "python")
 
@@ -343,7 +343,7 @@ def run(cluster, work, count):
     require_not_found(cluster, retired)
     replayed, _ = successful_request(cluster, "table.drop", dropped_payload, retries, request_id=drop_id)
     assert replayed is None
-    assert db.table(rollover_name).id == db.table_by_id(successor).id == successor
+    assert db.table(rollover_name).describe().id == db.table_by_id(successor).describe().id == successor
     verify_rows(cluster, db, neighbor["id"], retries)
     report("namespace-capacity", names=len(live), unrelated_rows=WRITE_ROWS,
            retired_id=retired, successor_id=successor, retry_errors=dict(retries),

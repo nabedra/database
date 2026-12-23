@@ -20,7 +20,7 @@ import time
 import uuid
 from pathlib import Path
 
-from acceptance_nodes import exact, write, send
+from acceptance_nodes import exact, plan, write, send
 from acceptance_scheduler import Cluster, Evidence, wait_for
 
 
@@ -134,12 +134,12 @@ def run(binary):
                 assert all(p.result()[0] == 200 for p in probes), [p.result() for p in probes]
                 assert all(p.result()[0] == 200 for p in lives), [p.result() for p in lives]
             status, result = cluster.operation('table.create', {
-                'name': 'items', 'schema': {'id': 'int64'}, 'key': 'id', 'format': 'parquet'})
+                'name': 'items', 'columns': [['id', 'int']], 'key': 'id', 'format': 'parquet'})
             assert status == 200, result
             table = result['data']['id']
             status, _ = cluster.operation('table.insert', {'table_id': table, 'row': {'id': 1}})
             assert status == 200
-            query = {'table_id': table, 'query': {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}}
+            query = plan(table)
             # Wrong identity with --cold-start, while the real cluster serves.
             other = dict(config, cluster_id=str(uuid.uuid4()))
             write(cluster.root / 'other.json', other)

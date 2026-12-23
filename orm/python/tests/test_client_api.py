@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 import nabedra
-from nabedra import errors
+from nabedra import TableInfo, errors
 
 TABLE_ID = '12345678-1234-4234-8234-123456789abc'
 OTHER_ID = '22345678-1234-4234-8234-123456789abc'
@@ -91,7 +91,7 @@ class ClientAPITests(unittest.TestCase):
     def test_create_discover_list_and_fixed_handles(self):
         created = self.db.create_table(User)
         self.assertIsInstance(created, nabedra.Table)
-        self.assertEqual(created.types, dict(COLUMNS))
+        self.assertEqual(created.describe().columns, dict(COLUMNS))
         self.assertEqual(self.seen[-1]['payload'], {k: v for k, v in descriptor().items() if k != 'id'})
         self.assertEqual(self.seen[-1]['operation'], 'table.create')
         discovered = self.db.table('users')
@@ -106,7 +106,7 @@ class ClientAPITests(unittest.TestCase):
         for table in [created, discovered, *tables]:
             self.reply(None)
             self.assertIsNone(table.get('missing'))
-            self.assertEqual(self.seen[-1]['payload'], {'table_id': table.id, 'key': 'missing'})
+            self.assertEqual(self.seen[-1]['payload'], {'table_id': table.describe().id, 'key': 'missing'})
         self.reply([])
         self.replies.append((400, UNSUPPORTED))
         self.assertEqual(self.db.tables(), [])
@@ -146,7 +146,7 @@ class ClientAPITests(unittest.TestCase):
 
         replacement_id = '52345678-1234-4234-8234-123456789abc'
         self.reply(descriptor(id=replacement_id))
-        self.assertEqual(self.db.table('users').id, replacement_id)
+        self.assertEqual(self.db.table('users').describe().id, replacement_id)
         self.replies.extend([
             (200, {'entries': [], 'next': NEXT_CURSOR}),
             (200, {'entries': [{'name': 'users', 'table_id': TABLE_ID}], 'next': None}),
@@ -170,7 +170,7 @@ class ClientAPITests(unittest.TestCase):
             (200, descriptor(columns=[['id', 'text']])),
         ])
         tables = self.db.tables()
-        self.assertEqual([(t.name, t.id, t.types) for t in tables], [('users', TABLE_ID, {'id': 'text'})])
+        self.assertEqual([t.describe() for t in tables], [TableInfo(TABLE_ID, 'users', 'id', {'id': 'text'})])
         self.assertEqual([req['operation'] for req in self.seen], [
             'table.list_page', 'table.describe_id', 'table.list_page', 'table.describe_id',
         ])

@@ -78,7 +78,7 @@ class OrderEvent(Model, table="order_events", key="event_key"):
 
 db = Database("https://olap.example", token=database_token, mode="olap", database="analytics")
 table = db.create_table(OrderEvent)
-print(table.id)
+print(table.describe().id)
 ```
 
 Use that UUID in a sink configuration. The range includes `start` and excludes

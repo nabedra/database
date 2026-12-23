@@ -238,6 +238,14 @@ def _odd_value(fn: str, name: str, kind: Type, value: object) -> QueryError:
 
 
 Bound = Type | None
+# Where a value becomes part of the answer. Elsewhere it is only compared, and a large one does no harm.
+_KEEPS = frozenset(("add", "sub", "mul", "mod", "floordiv", "greatest", "least", "when", "fill_null"))
+
+
+def _fits(fn: str, value: object, kind: Type, near: Type | None) -> None:
+    """The answer has the type of the column, so a value must fit in it."""
+    if near is not None and near.kind == kind.kind == "int" and kind.bits > near.bits and fn in _KEEPS:
+        raise QueryError(f"{shown(value)} doesn't fit in an int of {near.bits} bits. Convert the column with .to_int().")
 
 
 def check(fn: str, values: Sequence[object], types: Sequence[Bound], names: Callable[[int], str],
@@ -275,10 +283,14 @@ def check(fn: str, values: Sequence[object], types: Sequence[Bound], names: Call
             elif widest(inner, kind) is None:
                 raise _apart(fn, f"An item of {names(0)}", inner, names(at), kind)
         elif kind is None:
-            made = literal(value, INT if need == "int" else None)
+            near = INT if need == "int" else None
+            if fn == "floordiv":
+                near = next((each for each in types if each is not None and each.kind == "int"), INT)
+            made = literal(value, near)
             if made is None or made[1].kind not in _NEEDS[need]:
                 raise QueryError(f"{_call(fn)} needs {_NEED_WORDS[need]}, not {shown(value)}. "
                                  f"{_instead(value, _EXAMPLES[need])}")
+            _fits(fn, value, made[1], near)
             wires[at], kind = made
         elif kind.kind not in _NEEDS[need]:
             raise _wrong_kind(fn, need, names(at), kind.kind)
@@ -372,6 +384,7 @@ def _alike(fn: str, values: list[object], types: list[Bound], names: Callable[[i
                 made = literal(values[at], near)
                 if made is None:
                     raise _odd_value(fn, names(first), near, values[at])
+                _fits(fn, values[at], made[1], near)
                 wires[at], kind = made
         kinds.append(kind)
     return kinds

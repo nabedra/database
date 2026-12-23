@@ -6,7 +6,7 @@ import { Database, NotFoundError } from "../../../orm/typescript/dist/index.js"
 
 const [url, token, size, oracle, held] = process.argv.slice(2)
 const { expected, retiredId, liveName, liveId } = JSON.parse(await readFile(oracle, "utf8"))
-const db = new Database({ url, token, mode: "olap", timeout: 30, readRetries: 5 })
+const db = new Database(url, { token, mode: "olap", timeout: 30, readRetries: 5 })
 try {
   const iterator = db.tableMemberships(Number(size))
   const first = await iterator.next()
@@ -25,10 +25,10 @@ try {
     error instanceof NotFoundError && error.code === "not_found" && error.statusCode === 404)
   if (liveId !== null) {
     const table = await db.tableById(liveId)
-    assert.equal(table.id, liveId)
+    assert.equal((await table.describe()).id, liveId)
     assert.equal(table.name, liveName)
-    assert.equal((await db.table(liveName)).id, liveId)
-    assert.equal(await table.query().count(), 0n)
+    assert.equal((await (await db.table(liveName)).describe()).id, liveId)
+    assert.equal(await table.count(), 0n)
   }
   const sha256 = createHash("sha256").update(JSON.stringify(actual)).digest("hex")
   console.log(JSON.stringify({ names: actual.length, sha256 }))

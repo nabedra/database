@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from nabedra import Column, Model, buckets, col, column, concat, count, greatest, rank, when
-from plan_queries import Customer, Order, Visit
+from plan_queries import Customer, Order, Reading, Visit
 
 
 def wrong(message, *names, only=False):
@@ -530,6 +530,11 @@ def left_semi(db):
 @wrong("col is not a function here. Write col.price or col[\"price\"].", only=True)
 def col_as_a_function(db):
     db.table(Order).where(col("price") > 5)
+
+
+@wrong("100000 doesn't fit in an int of 16 bits. Convert the column with {0}.", (".to_int()", ".toInt()"))
+def a_value_too_large_for_the_column(db):
+    db.table(Reading).select(more=Reading.place + 100000)
 
 
 # OLTP

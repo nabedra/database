@@ -2,7 +2,7 @@
   "schema": "nabedra.olap-growth-repeat/1",
   "base": "1489baea10e618b6f4c543e07088ca0d00f643b5",
   "selection": "fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6",
-  "count": 132,
+  "count": 122,
   "follow_up": {
     "server/src/storage/table_control/tests.rs": [
       "ddl_fast_paths_save_object_requests_with_identical_durable_receipts",
@@ -43,10 +43,6 @@
     ]
   },
   "files": {
-    "orm/python/tests/test_aggregate.py": [
-      "AggregateTests::test_grouped_rows_decode_with_exact_types",
-      "AggregateTests::test_single_row_without_group_by"
-    ],
     "orm/python/tests/test_client_api.py": [
       "ClientAPITests::test_environment_auth_and_explicit_override_reach_the_peer",
       "ClientAPITests::test_create_discover_list_and_fixed_handles",
@@ -59,36 +55,18 @@
     "orm/python/tests/test_gateway.py": [
       "GatewayTests::test_membership_payloads"
     ],
-    "orm/python/tests/test_gateway_host.py": [
-      "HostTests::test_gateway_forwards_valid_aggregate_queries_and_rejects_malformed_ones"
-    ],
-    "orm/python/tests/test_olap_schema.py": [
-      "OlapSchemaTests::test_null_predicates_aggregates_and_descriptor_errors"
-    ],
     "orm/python/tests/test_receipts.py": [
       "ReceiptsTests::test_client_selector_reaches_submission_and_poll"
-    ],
-    "orm/typescript/tests/aggregate.test.mjs": [
-      "grouped rows decode with exact types in request order",
-      "the single row without groupBy may hold null avg, min and max"
     ],
     "orm/typescript/tests/api.test.mjs": [
       "package has the Python ORM and Events exports with camelCase public members"
     ],
     "orm/typescript/tests/gateway.test.mjs": [
-      "the gateway forwards membership reads and rejects invalid page inputs",
-      "the gateway forwards valid aggregate queries and rejects malformed ones"
+      "the gateway forwards membership reads and rejects invalid page inputs"
     ],
     "orm/typescript/tests/live.test.mjs": [
       "O01/T06 live ORM and Q04–Q06 receipt identity",
       "O01 PERF2e a full listener evicts the oldest idle connection and the ORM replaces it"
-    ],
-    "orm/typescript/tests/olapSchema.test.mjs": [
-      "null predicates and COUNT(column) encode correctly and nullable aggregate responses keep their types"
-    ],
-    "orm/typescript/tests/query.test.mjs": [
-      "T06/U02 ORM wire contract, validation and batch bounds",
-      "membership remains lazy and preserves exact table generations across changes"
     ],
     "orm/typescript/tests/readOutcomes.test.mjs": [
       "readRetries resend reads only"
