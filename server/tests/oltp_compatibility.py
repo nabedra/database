@@ -157,8 +157,8 @@ def olap_scope(first, other):
         rejected(AuthenticationError, lambda: Database(url=first.url, token=other.token).tables())
         assert all(item.describe().id != table.id and item.name != table.name for item in foreign.tables())
         rejected(NotFoundError, lambda: foreign.table(table.name))
-        denied = foreign.submit('table.get', {'table_id': table.id, 'key': 1}).wait(timeout=20)
-        assert denied.state == 'failed' and denied.error["code"] == 'not_found', denied
+        # A read holds its table when it is accepted, so one that isn't there is refused at once.
+        rejected(NotFoundError, lambda: foreign.submit('table.get', {'table_id': table.id, 'key': 1}))
         assert table.get(1) == {'id': 1}
         typescript(url=other.url, token=other.token, foreignToken=first.token,
                    name=table.name, id=table.id)
