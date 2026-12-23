@@ -99,7 +99,7 @@ def outcome(values, request_id):
     end = time.time() + 30
     while time.time() < end:
         try:
-            receipt = db.submit('table.insert', {'table_id': ledger, 'row': values}, request_id=request_id)
+            receipt = db.submit('table.insert_many', {'table_id': ledger, **values}, request_id=request_id)
             receipt = receipt.wait(timeout=max(end - time.time(), 0.1))
             if receipt.state == 'succeeded':
                 return 'applied', None
@@ -126,7 +126,7 @@ def work(thread):
                     if getattr(failure, 'outcome', None) == 'not_applied':
                         ends = 'refused'
                         raise
-                    ends, error = outcome({'id': row}, failure.request_id)
+                    ends, error = outcome({'columns': ['id'], 'values': [[row]]}, failure.request_id)
             else:
                 got = [vars(row) for row in table.where(Part.text > f'!{thread}-{number}').select(rows=count()).collect()]
                 error = None if got == [{'rows': 48_000}] else 'wrong answer: ' + repr(got)

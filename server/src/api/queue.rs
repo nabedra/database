@@ -131,7 +131,7 @@ impl LocalQueue {
                     };
                     match result {
                         Ok(None) => {}
-                        Ok(Some(began)) => clean_up.passed(lane, began),
+                        Ok(Some(began)) => clean_up.passed(lane, began, &mut cursor),
                         Err(StorageError::Conflict) => break,
                         Err(error) => {
                             eprintln!("nabedra-db: OLAP maintenance will retry ({error})")

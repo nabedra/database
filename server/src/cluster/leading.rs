@@ -852,7 +852,7 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
         let owner = self.seen().map(|root| root.cluster_id);
         match sweep_page(&self.storage, owner, catalog.fence(), cursor).await {
             Ok(None) => {}
-            Ok(Some(began)) => self.clean_up.passed(lane, began),
+            Ok(Some(began)) => self.clean_up.passed(lane, began, cursor),
             Err(StorageError::Conflict) => cursor.reset(),
             Err(error) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
         }

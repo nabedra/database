@@ -53,6 +53,9 @@ pub(crate) struct CleanUp(std::sync::Mutex<Debt>);
 struct Debt {
     /// The last change that may have left something behind, in Unix milliseconds.
     since: Option<u64>,
+    /// When a file may be old enough to be removed that nothing names any more. Nothing has to change
+    /// until then.
+    later: Option<u64>,
     /// When the last pass of each lane began that left nothing to a later one.
     passes: [u64; 2],
 }
@@ -63,23 +66,36 @@ impl CleanUp {
         self.0.lock().unwrap().since = Some(crate::node::queue_runtime::now_ms());
     }
     pub(crate) fn is_owed(&self) -> bool {
-        self.0.lock().unwrap().since.is_some()
+        let debt = self.0.lock().unwrap();
+        debt.since.is_some()
+            || (debt.later).is_some_and(|later| later <= crate::node::queue_runtime::now_ms())
     }
-    pub(crate) fn passed(&self, lane: usize, began: u64) {
+    /// A pass of this lane that began then is over.
+    pub(crate) fn passed(&self, lane: usize, began: u64, cursor: &mut MaintenanceCursor) {
         {
             let mut debt = self.0.lock().unwrap();
             debt.passes[lane] = debt.passes[lane].max(began);
+            if let MaintenancePosition::Tables(_, unused) = &mut cursor.position {
+                if debt.since.is_some() {
+                    unused.changed(began);
+                }
+                debt.later = unused.next();
+            }
         }
-        self.settle(self.cleaned());
+        let cleaned = self.cleaned();
+        let mut debt = self.0.lock().unwrap();
+        debt.since = debt.since.filter(|since| *since >= cleaned);
     }
     /// Everything that changed before this time is clean.
     pub(crate) fn cleaned(&self) -> u64 {
         let [tables, names] = self.0.lock().unwrap().passes;
         tables.min(names.saturating_sub(GENERATION.as_millis() as u64))
     }
+    /// Another process cleaned up what changed before this time, and looks at the files later.
     pub(crate) fn settle(&self, cleaned: u64) {
         let mut debt = self.0.lock().unwrap();
         debt.since = debt.since.filter(|since| *since >= cleaned);
+        debt.later = debt.later.filter(|later| *later >= cleaned);
     }
 }
 

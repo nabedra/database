@@ -33,6 +33,8 @@ pub(crate) struct Unused(BTreeMap<String, State>);
 struct State {
     /// Nothing happens before this time.
     from: u64,
+    /// When the youngest file is old enough that was too young, or that a reader still named.
+    young: Option<u64>,
     after: Option<VersionCursor>,
     looking: Option<Named>,
     found: Vec<(Uuid, ObjectVersion)>,
@@ -45,6 +47,8 @@ struct Named {
     table: Uuid,
     /// None when it can't be said now.
     files: Option<HashSet<String>>,
+    /// Some of them only because of a reader, or it can't be said now.
+    passing: bool,
 }
 
 impl Unused {
@@ -70,9 +74,29 @@ impl Unused {
         }
         state.look(storage, now).await
     }
+
+    /// Files were written, or lost their name, until this time.
+    pub(crate) fn changed(&mut self, until: u64) {
+        for state in self.0.values_mut() {
+            state.wait_for(until.saturating_add(KEPT_MS));
+        }
+    }
+    /// When it has something to do again. Never, if no file is left that could go.
+    pub(crate) fn next(&self) -> Option<u64> {
+        self.0.values().filter_map(State::next).min()
+    }
 }
 
 impl State {
+    fn wait_for(&mut self, time: u64) {
+        self.young = self.young.max(Some(time));
+    }
+    fn next(&self) -> Option<u64> {
+        if self.again || self.after.is_some() {
+            return Some(self.from);
+        }
+        self.young.map(|young| young.max(self.from))
+    }
     async fn look<B: ObjectStore>(
         &mut self,
         storage: &Storage<B>,
@@ -80,6 +104,9 @@ impl State {
     ) -> Result<(), StorageError> {
         let namespace = storage.namespace.as_str();
         let prefix = format!("{namespace}{TABLES_PREFIX}");
+        if self.after.is_none() {
+            self.young = None;
+        }
         let page = storage
             .backend
             .list_versions(&prefix, self.after.as_ref(), MAX_LIST_PAGE)
@@ -87,15 +114,23 @@ impl State {
         validate_version_page(&prefix, self.after.as_ref(), MAX_LIST_PAGE, &page)?;
         // A store that doesn't say how old its objects are keeps them.
         for (object, modified) in page.versions.into_iter().zip(page.modified_ms) {
-            if now < modified.saturating_add(KEPT_MS) || self.found.len() >= MOST_FOUND {
-                continue;
-            }
             let Some((table, file)) = file_of(namespace, &object.key) else {
                 continue;
             };
+            let old = modified.saturating_add(KEPT_MS);
+            if now < old {
+                self.wait_for(old);
+                continue;
+            }
+            if self.found.len() >= MOST_FOUND {
+                continue;
+            }
             if self.looking.as_ref().is_none_or(|one| one.table != table) {
-                let files = named(storage, table).await?;
-                self.looking = Some(Named { table, files });
+                let named = named(storage, table).await?;
+                if named.passing {
+                    self.wait_for(now);
+                }
+                self.looking = Some(named);
             }
             let files = self.looking.as_ref().and_then(|one| one.files.as_ref());
             if files.is_some_and(|files| !files.contains(file)) {
@@ -121,7 +156,7 @@ impl State {
         if let Some((table, _)) = self.found.last() {
             let table = *table;
             let first = self.found.partition_point(|one| one.0 < table);
-            let files = named(storage, table).await?;
+            let files = named(storage, table).await?.files;
             let mut gone = self.found.split_off(first);
             gone.retain(|(_, object)| {
                 let file = file_of(namespace, &object.key);
@@ -136,6 +171,8 @@ impl State {
         if self.found.is_empty() {
             self.again = false;
             self.from = now + EVERY_MS - AGAIN_MS;
+            // Some may have stayed after all.
+            self.wait_for(now);
         }
         Ok(())
     }
@@ -151,31 +188,43 @@ fn file_of<'a>(namespace: &str, key: &'a str) -> Option<(Uuid, &'a str)> {
 }
 
 /// The files of a table now, and of all who read it as it was.
-async fn named<B: ObjectStore>(
-    storage: &Storage<B>,
-    table: Uuid,
-) -> Result<Option<HashSet<String>>, StorageError> {
+async fn named<B: ObjectStore>(storage: &Storage<B>, table: Uuid) -> Result<Named, StorageError> {
+    let unknown = Named {
+        table,
+        files: None,
+        passing: true,
+    };
     let mut files = HashSet::new();
     let head = match storage.load_table_head(table).await {
         Ok(head) => head,
         // The write that would have made it is over.
-        Err(StorageError::NotFound) => return Ok(Some(files)),
+        Err(StorageError::NotFound) => {
+            return Ok(Named {
+                files: Some(files),
+                passing: false,
+                ..unknown
+            });
+        }
         Err(error) => return Err(error),
     };
     // All its objects are removed elsewhere.
     if head.state() != TableHeadState::Live {
-        return Ok(None);
+        return Ok(Named {
+            passing: false,
+            ..unknown
+        });
     }
     let mut snapshots = vec![head.snapshot().clone()];
     for pin in head.reader_pins() {
         match storage.load_reader_pin(table, pin).await {
             Ok(pin) => snapshots.push(pin.snapshot().clone()),
             // It was let go, or another took its place.
-            Err(StorageError::NotFound) => return Ok(None),
+            Err(StorageError::NotFound) => return Ok(unknown),
             Err(error) => return Err(error),
         }
     }
     snapshots.dedup_by(|a, b| a.index == b.index);
+    let passing = snapshots.len() > 1;
     let window = NonZeroUsize::new(256).expect("not zero");
     for snapshot in snapshots {
         if snapshot.index.is_empty() {
@@ -200,5 +249,9 @@ async fn named<B: ObjectStore>(
             );
         }
     }
-    Ok(Some(files))
+    Ok(Named {
+        files: Some(files),
+        passing,
+        ..unknown
+    })
 }

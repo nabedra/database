@@ -134,11 +134,14 @@ struct Bucket {
     clock: Arc<Clock>,
     /// The right time at one moment.
     time: (tokio::time::Instant, std::time::SystemTime),
+    /// The hours that were left out since.
+    left_out: Arc<AtomicU64>,
 }
 impl Bucket {
     /// The date of an answer, in whole seconds.
     fn date(&self) -> std::time::SystemTime {
-        let now = self.time.1 + time::elapsed(self.time.0);
+        let left_out = secs(3_600 * self.left_out.load(Ordering::Relaxed));
+        let now = self.time.1 + time::elapsed(self.time.0) + left_out;
         let since = now.duration_since(std::time::UNIX_EPOCH).unwrap();
         std::time::UNIX_EPOCH + secs(since.as_secs())
     }
@@ -256,6 +259,7 @@ struct Cluster {
     world: Arc<World>,
     began: tokio::time::Instant,
     time: (tokio::time::Instant, std::time::SystemTime),
+    left_out: Arc<AtomicU64>,
     build: Build,
     count: usize,
     store: SimObjectStore,
@@ -285,6 +289,7 @@ impl Cluster {
             slow: false,
             clock: Arc::new(Clock::quiet()),
             time: self.time,
+            left_out: self.left_out.clone(),
         };
         Storage::new(bucket, Namespace::new(NAMESPACE).unwrap())
     }
@@ -566,6 +571,7 @@ impl Machine {
             slow: true,
             clock: Arc::new(Clock::quiet()),
             time: cluster.time,
+            left_out: cluster.left_out.clone(),
         };
         let storage = Arc::new(Storage::new(bucket, Namespace::new(NAMESPACE).unwrap()));
         let view = Arc::new(View {
@@ -1873,6 +1879,7 @@ struct Report {
     agree_ms: u64,
     requests_an_hour: u64,
     doubts: usize,
+    unnamed: usize,
     problems: Vec<String>,
     trace: u64,
 }
@@ -1951,6 +1958,7 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
         world: world.clone(),
         began: time::now(),
         time: (time::now(), time::wall_now()),
+        left_out: Arc::default(),
         build,
         count,
         store: store.clone(),
@@ -2029,6 +2037,7 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
     }
     settled(&cluster, &direct).await;
     let (requests_an_hour, doubts) = idle(&cluster).await;
+    let unnamed = a_day_later(&cluster, &direct).await;
     let trace = store.applied().iter().fold(seed, |hash, put| {
         let bytes = put.key.bytes().chain(put.bytes.iter().copied());
         bytes.fold(hash.rotate_left(5) ^ put.step, |hash, byte| {
@@ -2053,6 +2062,7 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
         agree_ms: truth.agree_ms,
         requests_an_hour,
         doubts,
+        unnamed,
         problems: truth.problems,
         trace,
     }
@@ -2215,6 +2225,65 @@ async fn idle(cluster: &Arc<Cluster>) -> (u64, usize) {
     (an_hour, doubts.len())
 }
 
+/// Nobody has asked for anything for a day. The files that no table names are gone, although nothing
+/// happened that would have made somebody look. Returns how many there were.
+async fn a_day_later(cluster: &Arc<Cluster>, direct: &Storage<Bucket>) -> usize {
+    let before = unnamed_files(cluster, direct).await.len();
+    // They are found when they are old enough, and removed an hour later.
+    for hours in [19, 2, 2] {
+        cluster.left_out.fetch_add(hours, Ordering::Relaxed);
+        for n in 0..cluster.count {
+            let by = secs(3_600 * hours);
+            cluster.world.jump_wall_forward(node(n), by);
+        }
+        time::sleep(secs(300)).await;
+    }
+    let left = unnamed_files(cluster, direct).await;
+    if let Some(first) = left.first() {
+        cluster.problem(format!(
+            "a day later {} of {before} files that no table names are left, first {first}, because {:?}",
+            left.len(),
+            cluster.reasons()
+        ));
+    }
+    let root = direct.load_control(time::now() + secs(5)).await.unwrap();
+    if root.root().controller.lease_state == LeaseState::Held {
+        cluster.problem("a day later somebody still leads".into());
+    }
+    before
+}
+
+async fn unnamed_files(cluster: &Cluster, direct: &Storage<Bucket>) -> Vec<String> {
+    let prefix = format!("{NAMESPACE}tables/");
+    let mut files: BTreeMap<Uuid, BTreeSet<String>> = BTreeMap::new();
+    for key in cluster.store.list(&prefix) {
+        let table = key[prefix.len()..].split('/').next().unwrap();
+        let file = &key[NAMESPACE.len()..];
+        if let Ok(table) = Uuid::parse_str(table)
+            && ObjectKey::parse_partition(file, table).is_ok()
+        {
+            files.entry(table).or_default().insert(file.to_owned());
+        }
+    }
+    for (table, files) in &mut files {
+        let Ok(head) = direct.load_table_head(*table).await else {
+            continue;
+        };
+        if head.state() != TableHeadState::Live || head.snapshot().index.is_empty() {
+            continue;
+        }
+        let index = direct
+            .open_range_index(*table, &head.snapshot().index, KeyType::Int64)
+            .await
+            .unwrap();
+        let mut cursor = index.cursor(&EVERYTHING).unwrap();
+        while let Some(found) = cursor.next().await.unwrap() {
+            files.remove(&found.shard.file.object.to_string());
+        }
+    }
+    files.into_values().flatten().collect()
+}
+
 fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
 }
@@ -2277,7 +2346,8 @@ fn being_wrong_about_who_is_alive_costs_time_only() {
          the longest took {} ms, {} results read in pages, {} tables dropped, {} queries ended \
          with their pin, a dead machine got its last work after at most {} ms, agreed after \
          at most {} ms, the slowest change took {} ms, an idle machine asks at most {} times an hour, \
-         {} idle clusters wrote because of a wrong suspicion, at most {} times",
+         {} idle clusters wrote because of a wrong suspicion, at most {} times, and {} files that no \
+         table named were removed a day later",
         start.elapsed(),
         sum(|r| r.reads as u64),
         sum(|r| r.writes as u64),
@@ -2293,6 +2363,7 @@ fn being_wrong_about_who_is_alive_costs_time_only() {
         most(|r| r.requests_an_hour),
         sum(|r| u64::from(r.doubts > 0)),
         most(|r| r.doubts as u64),
+        sum(|r| r.unnamed as u64),
     );
     let mut red = 0;
     for (seed, report) in &reports {
