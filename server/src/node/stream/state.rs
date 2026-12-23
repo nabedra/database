@@ -1130,8 +1130,7 @@ mod tests {
     #[test]
     fn st04_recovery_restores_a_complete_record_missing_from_the_new_owner() {
         let run = nabedra_rt::ids::uuid_v4();
-        let plan =
-            r#"{"version":2,"from":{"table":"00000000-0000-0000-0000-000000000009"},"steps":[]}"#;
+        let plan = r#"{"version":2,"from":{"table":"00000000-0000-0000-0000-000000000009","columns":["id"]},"steps":[]}"#;
         let scan = Arc::new(PinnedPlan {
             plan: crate::protocol::PlanText::parse(plan).unwrap(),
             pins: Vec::new(),

@@ -145,7 +145,7 @@ class ReadOutcomeTests(unittest.TestCase):
         with self.assertRaises(TransportError) as caught:
             db.receipt(run_id, request_id)
         self.assertEqual((caught.exception.request_id, caught.exception.outcome), (request_id, 'not_applied'))
-        plan = {'version': 2, 'from': {'table': users.describe().id}, 'steps': []}
+        plan = {'version': 2, 'from': {'table': users.describe().id, 'columns': ['id', 'age']}, 'steps': []}
         self.peer.replies.append(UNKNOWN)
         with self.assertRaises(TransportError) as caught:
             db.submit('query.count', {'plan': plan}, request_id=request_id)
@@ -178,7 +178,8 @@ class ReadOutcomeTests(unittest.TestCase):
         self.peer.replies.append((400, {'code': 'validation_error', 'message': 'no', 'outcome': 'not_applied'}))
         with self.assertRaises(Exception):
             users.count()
-        self.assertEqual(len(self.peer.seen), 1)  # Only transient failures are retried.
+        # Only transient failures are retried. A refused question looks once whether the table changed.
+        self.assertEqual([request['operation'] for _, request in self.peer.seen], ['query.count', 'table.describe'])
 
     def test_read_retries_share_one_deadline(self):
         _, users = self.table(read_retries=1, timeout=0.5)

@@ -247,16 +247,15 @@ impl Wider {
 /// The tree of a plan, step by step as it was written.
 pub(super) fn grow(plan: &TypedPlan) -> Tree {
     let table = match &plan.from {
-        Source::Table(table) => *table,
+        Source::Table(table) => table.id,
         Source::Files(files) => crate::engine::files::id_of(files),
     };
-    let everything: Vec<usize> = (0..plan.columns.len()).collect();
     let mut tree = Tree {
         node: Node::Scan {
             table,
-            read: everything.clone(),
+            read: plan.places.clone(),
             all: Vec::new(),
-            keep: everything,
+            keep: (0..plan.columns.len()).collect(),
         },
         columns: plan.columns.clone(),
     };

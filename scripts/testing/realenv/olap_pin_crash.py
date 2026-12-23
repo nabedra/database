@@ -107,7 +107,7 @@ def exercise(cluster):
 
     run = fetch('GET', CAPABILITIES).json()['run_id']
     opened = fetch('POST', OPEN, {
-        'request_id': str(uuid.uuid4()), 'expected_run_id': run, **plan(table),
+        'request_id': str(uuid.uuid4()), 'expected_run_id': run, **plan(table_handle.describe()),
         'prefetch_batches': 0, 'batch_rows': 1, 'format': 'rows',
         'drop_last': False, 'snapshot_id': None, 'shard': 0,
     }).json(201)

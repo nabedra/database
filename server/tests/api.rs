@@ -127,7 +127,7 @@ async fn aggregate_wire_example_filters_groups_and_orders_over_http() {
     assert_eq!(status, StatusCode::OK, "{inserted}");
     assert_eq!(inserted["data"], 5);
 
-    let mut plan = json!({"version": 2, "from": {"table": table_id}, "steps": [
+    let mut plan = json!({"version": 2, "from": {"table": table_id, "columns": ["id", "country", "status", "amount"]}, "steps": [
         {"do": "where", "all": [["gt", ["col", 3], ["float", 0.0]]]},
         {"do": "select", "columns": [
             ["country", ["col", 1]],

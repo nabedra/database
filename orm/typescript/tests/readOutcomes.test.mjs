@@ -94,7 +94,7 @@ test("receipt reads and read submissions are TransportErrors", async t => {
   fixture.replies.push(unknown)
   await assert.rejects(db.receipt(runId, requestId),
     error => error instanceof TransportError && error.requestId === requestId && error.outcome === "not_applied")
-  const plan = { version: 2, from: { table: tableId }, steps: [] }
+  const plan = { version: 2, from: { table: tableId, columns: ["id", "age"] }, steps: [] }
   fixture.replies.push(unknown)
   await assert.rejects(db.submit("query.count", { plan }, { requestId }),
     error => error instanceof TransportError && !(error instanceof UnknownOutcomeError))
@@ -123,7 +123,8 @@ test("readRetries resend reads only", async t => {
   fixture.seen.length = 0
   fixture.replies.push([400, { code: "validation_error", message: "no", outcome: "not_applied" }])
   await assert.rejects(users.count())
-  assert.equal(fixture.seen.length, 1)
+  // Only transient failures are retried. A refused question looks once whether the table changed.
+  assert.deepEqual(fixture.seen.map(({ value }) => value.operation), ["query.count", "table.describe"])
 })
 
 test("readRetries share one deadline", async t => {

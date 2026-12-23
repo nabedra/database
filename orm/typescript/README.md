@@ -189,6 +189,11 @@ A table can get a new column. Add it to the model as `text().optional()`, then c
 OLAP one `orders.dropColumn("note")` deletes a column. `orders.describe()` says what the server knows
 about it: its ID, its key and its columns.
 
+A model may have fewer columns than the table, in any order. Others can add columns
+while your program runs, and nothing changes for it. When they drop one that the model
+has, or add it again with another type, the next question throws a `ValidationError`
+that names the column and the model.
+
 ## Files
 
 The server reads Parquet, CSV and JSON files from its bucket:

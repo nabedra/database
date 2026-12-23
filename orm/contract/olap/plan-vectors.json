@@ -20,7 +20,7 @@
       "python": "return db.table(Order)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": []
       },
       "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
@@ -30,7 +30,7 @@
       "python": "return db.table(Order).where(Order.price > Decimal(\"10.00\"), Order.country == \"ES\").where(Order.quantity >= 2)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "where", "all": [["gt", ["col", 3], ["decimal", "10.00"]], ["eq", ["col", 2], ["text", "ES"]]]},
           {"do": "where", "all": [["ge", ["col", 4], ["int", "2"]]]}
@@ -43,7 +43,7 @@
       "python": "return db.table(Order).where(Order.country.is_in([\"ES\", \"PT\"]) | Order.coupon.is_null(), ~(Order.price < 5))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "where", "all": [["or", ["is_in", ["col", 2], ["text", "ES"], ["text", "PT"]], ["is_null", ["col", 6]]], ["not", ["lt", ["col", 3], ["decimal", "5"]]]]}
         ]
@@ -55,7 +55,7 @@
       "python": "return (db.table(Order)\n    .where(Order.at >= date(2026, 1, 1))\n    .select(Sales)\n    .order_by(Sales.revenue.desc())\n    .limit(10, per=Sales.month))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "where", "all": [["ge", ["col", 5], ["date", "2026-01-01"]]]},
           {"do": "select", "columns": [["country", ["col", 2]], ["month", ["trunc", ["col", 5], "month"]], ["revenue", ["sum", ["mul", ["col", 3], ["col", 4]]]], ["buyers", ["count_distinct", ["col", 1]]]]},
@@ -70,7 +70,7 @@
       "python": "return db.table(Order).select(Order.id, Order.price, total=Order.price * Order.quantity)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["price", ["col", 3]], ["total", ["mul", ["col", 3], ["col", 4]]]]}
         ]
@@ -82,7 +82,7 @@
       "python": "return db.table(Order).select(orders=count(), revenue=Order.price.sum(), dearest=Order.price.max())",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["orders", ["count_rows"]], ["revenue", ["sum", ["col", 3]]], ["dearest", ["max", ["col", 3]]]]}
         ]
@@ -94,7 +94,7 @@
       "python": "return db.table(Order).select(Order.country, orders=count()).order_by(Order.country, col.orders.desc())",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["country", ["col", 2]], ["orders", ["count_rows"]]]},
           {"do": "sort", "by": [["asc", ["col", 0]], ["desc", ["col", 1]]]}
@@ -107,7 +107,7 @@
       "python": "return db.table(Order).select(id=Order.customer_id, name=Order.country, country=Order.country).select(Customer)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 1]], ["name", ["col", 2]], ["country", ["col", 2]]]},
           {"do": "select", "columns": [["id", ["col", 0]], ["name", ["col", 1]], ["country", ["col", 2]]]}
@@ -120,7 +120,7 @@
       "python": "return db.table(Order).with_columns(price=Order.price * 2, total=Order.price * Order.quantity)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["customer_id", ["col", 1]], ["country", ["col", 2]], ["price", ["mul", ["col", 3], ["decimal", "2"]]], ["quantity", ["col", 4]], ["at", ["col", 5]], ["coupon", ["col", 6]], ["total", ["mul", ["col", 3], ["col", 4]]]]}
         ]
@@ -132,7 +132,7 @@
       "python": "return (db.table(Order)\n    .where(col.price > 5, col[\"country\"] != \"ES\")\n    .select(country=col.country, revenue=col.price.sum())\n    .where(col.revenue > 100))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "where", "all": [["gt", ["col", 3], ["decimal", "5"]], ["ne", ["col", 2], ["text", "ES"]]]},
           {"do": "select", "columns": [["country", ["col", 2]], ["revenue", ["sum", ["col", 3]]]]},
@@ -146,9 +146,9 @@
       "python": "return (db.table(Order)\n    .join(db.table(Customer), on=Order.customer_id == Customer.id)\n    .select(Order.id, Customer.name))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "inner"},
           {"do": "select", "columns": [["id", ["col", 0]], ["name", ["col", 8]]]}
         ]
       },
@@ -159,9 +159,9 @@
       "python": "class Buyer(Model):\n    order = Order.id\n    name = Customer.name.optional()\n    known = Customer.name.fill_null(\"?\")\n\nreturn db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"left\").select(Buyer)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "left"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "left"},
           {"do": "select", "columns": [["order", ["col", 0]], ["name", ["col", 8]], ["known", ["fill_null", ["col", 8], ["text", "?"]]]]}
         ]
       },
@@ -172,9 +172,9 @@
       "python": "return (db.table(Order)\n    .join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"right\")\n    .select(Customer.id, price=Order.price))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "right"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "right"},
           {"do": "select", "columns": [["id", ["col", 7]], ["price", ["col", 3]]]}
         ]
       },
@@ -185,9 +185,9 @@
       "python": "return (db.table(Order)\n    .join(db.table(Customer), on=(Order.customer_id == Customer.id) & (Order.country == Customer.country), how=\"full\")\n    .select(order=Order.id, customer=Customer.id))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["and", ["eq", ["col", 1], ["col", 7]], ["eq", ["col", 2], ["col", 9]]], "how": "full"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["and", ["eq", ["col", 1], ["col", 7]], ["eq", ["col", 2], ["col", 9]]], "how": "full"},
           {"do": "select", "columns": [["order", ["col", 0]], ["customer", ["col", 7]]]}
         ]
       },
@@ -198,9 +198,9 @@
       "python": "return db.table(Order).join(db.table(Customer).where(Customer.country == \"PT\"),\n                            on=Order.customer_id == Customer.id, how=\"semi\")",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "where", "all": [["eq", ["col", 2], ["text", "PT"]]]}]}, "on": ["eq", ["col", 1], ["col", 7]], "how": "semi"}
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": [{"do": "where", "all": [["eq", ["col", 2], ["text", "PT"]]]}]}, "on": ["eq", ["col", 1], ["col", 7]], "how": "semi"}
         ]
       },
       "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
@@ -210,9 +210,9 @@
       "python": "return db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"anti\")",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "anti"}
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "anti"}
         ]
       },
       "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
@@ -222,10 +222,10 @@
       "python": "people = db.table(Customer).select(customer_id=Customer.id, name=Customer.name)\nreturn db.table(Order).select(Order.customer_id, Order.price).join(people, on=\"customer_id\")",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["customer_id", ["col", 1]], ["price", ["col", 3]]]},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 0], ["col", 2]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 0], ["col", 2]], "how": "inner"},
           {"do": "select", "columns": [["customer_id", ["col", 0]], ["price", ["col", 1]], ["name", ["col", 3]]]}
         ]
       },
@@ -236,10 +236,10 @@
       "python": "people = db.table(Customer).select(customer_id=Customer.id, name=Customer.name)\nreturn db.table(Order).select(Order.price, Order.customer_id).join(people, on=\"customer_id\", how=\"right\")",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["price", ["col", 3]], ["customer_id", ["col", 1]]]},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 1], ["col", 2]], "how": "right"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 1], ["col", 2]], "how": "right"},
           {"do": "select", "columns": [["price", ["col", 0]], ["customer_id", ["col", 2]], ["name", ["col", 3]]]}
         ]
       },
@@ -250,10 +250,10 @@
       "python": "people = db.table(Customer).select(customer_id=Customer.id, name=Customer.name)\nreturn db.table(Order).select(Order.customer_id, Order.price).join(people, on=\"customer_id\", how=\"full\")",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["customer_id", ["col", 1]], ["price", ["col", 3]]]},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 0], ["col", 2]], "how": "full"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 0], ["col", 2]], "how": "full"},
           {"do": "select", "columns": [["customer_id", ["fill_null", ["col", 0], ["col", 2]]], ["price", ["col", 1]], ["name", ["col", 3]]]}
         ]
       },
@@ -264,9 +264,9 @@
       "python": "return db.table(Order).join(db.table(Customer), on=\"country\", how=\"semi\")",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 2], ["col", 9]], "how": "semi"}
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 2], ["col", 9]], "how": "semi"}
         ]
       },
       "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
@@ -276,9 +276,9 @@
       "python": "Other = Order.alias()\nreturn (db.table(Order)\n    .join(db.table(Other), on=(Order.country == Other.country) & (Order.price < Other.price))\n    .select(Order.id, dearer=Other.id))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000001"}, "steps": []}, "on": ["and", ["eq", ["col", 2], ["col", 9]], ["lt", ["col", 3], ["col", 10]]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]}, "steps": []}, "on": ["and", ["eq", ["col", 2], ["col", 9]], ["lt", ["col", 3], ["col", 10]]], "how": "inner"},
           {"do": "select", "columns": [["id", ["col", 0]], ["dearer", ["col", 7]]]}
         ]
       },
@@ -289,7 +289,7 @@
       "python": "return db.table(Order).order_by(Order.country, Order.price.desc(), Order.coupon.asc(nulls_first=True),\n                                Order.at.desc(nulls_first=True))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "sort", "by": [["asc", ["col", 2]], ["desc", ["col", 3]], ["asc", ["col", 6], "first"], ["desc", ["col", 5], "first"]]}
         ]
@@ -301,7 +301,7 @@
       "python": "return db.table(Order).order_by(Order.id).limit(20, skip=40)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "sort", "by": [["asc", ["col", 0]]]},
           {"do": "limit", "rows": 20, "skip": 40}
@@ -314,7 +314,7 @@
       "python": "return db.table(Order).order_by(Order.price.desc()).limit(3, per=[Order.country, Order.at.year()])",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "sort", "by": [["desc", ["col", 3]]]},
           {"do": "limit", "rows": 3, "per": [["col", 2], ["year", ["col", 5]]]}
@@ -327,7 +327,7 @@
       "python": "return db.table(Order).select(Order.country).distinct()",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["country", ["col", 2]]]},
           {"do": "distinct"}
@@ -340,10 +340,10 @@
       "python": "return (db.table(Order).select(place=Order.country, amount=Order.quantity)\n    .union(db.table(Customer).select(place=Customer.country, amount=Customer.name.length()))\n    .distinct())",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["place", ["col", 2]], ["amount", ["col", 4]]]},
-          {"do": "union", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "select", "columns": [["place", ["col", 2]], ["amount", ["length", ["col", 1]]]]}]}},
+          {"do": "union", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": [{"do": "select", "columns": [["place", ["col", 2]], ["amount", ["length", ["col", 1]]]]}]}},
           {"do": "distinct"}
         ]
       },
@@ -354,7 +354,7 @@
       "python": "return db.table(Visit).explode(Visit.tags).select(tag=col.tags, visits=count()).order_by(col.visits.desc())",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
         "steps": [
           {"do": "explode", "column": 7},
           {"do": "select", "columns": [["tag", ["col", 7]], ["visits", ["count_rows"]]]},
@@ -368,7 +368,7 @@
       "python": "return db.table(Visit).with_columns(word=Visit.page.split(\"/\")).explode(col.word).select(col.word)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["started", ["col", 1]], ["ended", ["col", 2]], ["page", ["col", 3]], ["seconds", ["col", 4]], ["weight", ["col", 5]], ["paid", ["col", 6]], ["tags", ["col", 7]], ["address", ["col", 8]], ["body", ["col", 9]], ["word", ["split", ["col", 3], ["text", "/"]]]]},
           {"do": "explode", "column": 10},
@@ -382,7 +382,7 @@
       "python": "return (db.table(Order)\n    .select(Order.customer_id, spent=Order.price.sum())\n    .select(average=col.spent.avg(), customers=count()))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["customer_id", ["col", 1]], ["spent", ["sum", ["col", 3]]]]},
           {"do": "select", "columns": [["average", ["avg", ["col", 1]]], ["customers", ["count_rows"]]]}
@@ -395,7 +395,7 @@
       "python": "return db.table(Order).select(Sales).where(Sales.revenue > 1000, Sales.buyers >= 10)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["country", ["col", 2]], ["month", ["trunc", ["col", 5], "month"]], ["revenue", ["sum", ["mul", ["col", 3], ["col", 4]]]], ["buyers", ["count_distinct", ["col", 1]]]]},
           {"do": "where", "all": [["gt", ["col", 2], ["decimal", "1000"]], ["ge", ["col", 3], ["int", "10"]]]}
@@ -452,7 +452,7 @@
       "python": "return (db.table(Order)\n    .join(db.read(\"s3://raw/customers.parquet\", Customer), on=Order.customer_id == Customer.id)\n    .select(Order.id, Customer.name))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "join", "with": {"from": {"files": "s3://raw/customers.parquet", "format": "parquet", "columns": {"id": "text", "name": "text", "country": "text"}, "bad_rows": "stop"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "inner"},
           {"do": "select", "columns": [["id", ["col", 0]], ["name", ["col", 8]]]}
@@ -465,7 +465,7 @@
       "python": "return db.table(Order).select(Order.id, share=Order.price / Order.price.sum().over())",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["share", ["div", ["col", 3], ["over", ["sum", ["col", 3]], {}]]]]}
         ]
@@ -477,7 +477,7 @@
       "python": "return db.table(Order).with_columns(usual=Order.price.avg().over(Order.country, Order.at.year()))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["customer_id", ["col", 1]], ["country", ["col", 2]], ["price", ["col", 3]], ["quantity", ["col", 4]], ["at", ["col", 5]], ["coupon", ["col", 6]], ["usual", ["over", ["avg", ["col", 3]], {"per": [["col", 2], ["year", ["col", 5]]]}]]]}
         ]
@@ -489,7 +489,7 @@
       "python": "return db.table(Order).select(Order.id, so_far=Order.quantity.sum().over(Order.country, order_by=Order.at))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["so_far", ["over", ["sum", ["col", 4]], {"per": [["col", 2]], "order": [["asc", ["col", 5]]]}]]]}
         ]
@@ -501,7 +501,7 @@
       "python": "return db.table(Order).select(Order.id, recent=Order.price.max().over(order_by=[Order.at, Order.id.desc()], last=7))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["recent", ["over", ["max", ["col", 3]], {"order": [["asc", ["col", 5]], ["desc", ["col", 0]]], "last": {"rows": 7}}]]]}
         ]
@@ -513,7 +513,7 @@
       "python": "return (db.table(Order)\n    .select(Order.at, sold=Order.quantity.sum())\n    .select(Order.at, week=col.sold.sum().over(order_by=Order.at, last=timedelta(days=7))))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["at", ["col", 5]], ["sold", ["sum", ["col", 4]]]]},
           {"do": "select", "columns": [["at", ["col", 0]], ["week", ["over", ["sum", ["col", 1]], {"order": [["asc", ["col", 0]]], "last": {"seconds": 604800}}]]]}
@@ -526,7 +526,7 @@
       "python": "dearest = Order.price.desc()\nreturn db.table(Order).select(\n    Order.id,\n    place=rank().over(Order.country, order_by=dearest),\n    dense=dense_rank().over(Order.country, order_by=dearest),\n    number=row_number().over(order_by=Order.id),\n    quarter=buckets(4).over(order_by=dearest),\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["place", ["over", ["rank"], {"per": [["col", 2]], "order": [["desc", ["col", 3]]]}]], ["dense", ["over", ["dense_rank"], {"per": [["col", 2]], "order": [["desc", ["col", 3]]]}]], ["number", ["over", ["row_number"], {"order": [["asc", ["col", 0]]]}]], ["quarter", ["over", ["buckets", 4], {"order": [["desc", ["col", 3]]]}]]]}
         ]
@@ -538,7 +538,7 @@
       "python": "return db.table(Order).select(\n    Order.id,\n    before=Order.price.previous().over(Order.customer_id, order_by=Order.at),\n    two_before=Order.quantity.previous(2, default=0).over(Order.customer_id, order_by=Order.at),\n    after=Order.price.next().over(Order.customer_id, order_by=Order.at),\n    opening=Order.price.first().over(Order.customer_id, order_by=Order.at),\n    latest=Order.price.last().over(Order.customer_id, order_by=Order.at),\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["id", ["col", 0]], ["before", ["over", ["previous", ["col", 3]], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]], ["two_before", ["over", ["previous", ["col", 4], {"offset": 2, "default": ["int", "0"]}], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]], ["after", ["over", ["next", ["col", 3]], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]], ["opening", ["over", ["first", ["col", 3]], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]], ["latest", ["over", ["last", ["col", 3]], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]]]}
         ]
@@ -550,7 +550,7 @@
       "python": "return db.table(Order).select(\n    plus=Order.price + 1, minus=1 - Order.price, times=Order.price * Decimal(\"1.21\"), over=Order.price / 3,\n    rest=Order.price % 10, half=Order.quantity // 2, ratio=Order.quantity / 2, taxed=Order.quantity * Decimal(\"0.21\"),\n    negative=-Order.price, size=abs(Order.price), whole=Order.price.round(), tenths=Order.price.round(1),\n    floor=Order.price.floor(), ceil=Order.price.ceil(), sign=Order.price.sign(),\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["plus", ["add", ["col", 3], ["decimal", "1"]]], ["minus", ["sub", ["decimal", "1"], ["col", 3]]], ["times", ["mul", ["col", 3], ["decimal", "1.21"]]], ["over", ["div", ["col", 3], ["decimal", "3"]]], ["rest", ["mod", ["col", 3], ["decimal", "10"]]], ["half", ["floordiv", ["col", 4], ["int", "2"]]], ["ratio", ["div", ["col", 4], ["int", "2"]]], ["taxed", ["mul", ["col", 4], ["decimal", "0.21"]]], ["negative", ["neg", ["col", 3]]], ["size", ["abs", ["col", 3]]], ["whole", ["round", ["col", 3]]], ["tenths", ["round", ["col", 3], {"digits": 1}]], ["floor", ["floor", ["col", 3]]], ["ceil", ["ceil", ["col", 3]]], ["sign", ["sign", ["col", 3]]]]}
         ]
@@ -562,7 +562,7 @@
       "python": "place, heat = Reading.place, Reading.heat\nreturn db.table(Reading).select(\n    half=place // 2, more=place + 1, less=1000 - place, times=place * 3, rest=place % 10, ratio=place / 2,\n    both=Reading.level // place, part=place * 0.5, exact=place * Decimal(\"0.05\"), total=place.sum().over(),\n    most=greatest(place, 5), filled=place.null_if(100000).fill_null(0), kind=when(place > 100000, 1).otherwise(place),\n    warm=heat * 0.5, warmer=heat + 1, cold=heat / 2)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000004"},
+        "from": {"table": "00000000-0000-0000-0000-000000000004", "columns": ["id", "place", "level", "heat"]},
         "steps": [
           {"do": "select", "columns": [["half", ["floordiv", ["col", 1], ["int", "2"]]], ["more", ["add", ["col", 1], ["int", "1"]]], ["less", ["sub", ["int", "1000"], ["col", 1]]], ["times", ["mul", ["col", 1], ["int", "3"]]], ["rest", ["mod", ["col", 1], ["int", "10"]]], ["ratio", ["div", ["col", 1], ["int", "2"]]], ["both", ["floordiv", ["col", 2], ["col", 1]]], ["part", ["mul", ["col", 1], ["float", 0.5]]], ["exact", ["mul", ["col", 1], ["decimal", "0.05"]]], ["total", ["over", ["sum", ["col", 1]], {}]], ["most", ["greatest", ["col", 1], ["int", "5"]]], ["filled", ["fill_null", ["null_if", ["col", 1], ["int", "100000"]], ["int", "0"]]], ["kind", ["when", ["gt", ["col", 1], ["int", "100000"]], ["int", "1"], ["col", 1]]], ["warm", ["mul", ["col", 3], ["float", 0.5]]], ["warmer", ["add", ["col", 3], ["float", 1]]], ["cold", ["div", ["col", 3], ["float", 2]]]]}
         ]
@@ -574,7 +574,7 @@
       "python": "x = Visit.seconds\nreturn db.table(Visit).select(\n    root=x.sqrt(), square=x ** 2, cube=x.pow(3), e=x.exp(), ln=x.ln(), log10=x.log10(), log2=x.log2(),\n    sin=x.sin(), cos=x.cos(), tan=x.tan(), angle=x.atan2(1.5), sized=x.abs() * 0.5 + 1, id_too=Visit.id * 0.5,\n    weighted=x * Visit.weight,\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
         "steps": [
           {"do": "select", "columns": [["root", ["sqrt", ["col", 4]]], ["square", ["pow", ["col", 4], ["int", "2"]]], ["cube", ["pow", ["col", 4], ["int", "3"]]], ["e", ["exp", ["col", 4]]], ["ln", ["ln", ["col", 4]]], ["log10", ["log10", ["col", 4]]], ["log2", ["log2", ["col", 4]]], ["sin", ["sin", ["col", 4]]], ["cos", ["cos", ["col", 4]]], ["tan", ["tan", ["col", 4]]], ["angle", ["atan2", ["col", 4], ["float", 1.5]]], ["sized", ["add", ["mul", ["abs", ["col", 4]], ["float", 0.5]], ["float", 1]]], ["id_too", ["mul", ["col", 0], ["float", 0.5]]], ["weighted", ["mul", ["col", 4], ["col", 5]]]]}
         ]
@@ -586,7 +586,7 @@
       "python": "return db.table(Order).select(\n    eq=Order.country == \"ES\", ne=Order.country != \"ES\", lt=Order.price < 10, le=Order.price <= Decimal(\"9.99\"),\n    gt=Order.quantity > 1, ge=Order.at >= date(2026, 1, 31), between=Order.price.between(5, Decimal(\"7.5\")),\n    one_of=Order.quantity.is_in([1, 2, 3]), empty=Order.coupon.is_null(), same=Order.coupon.same_as(\"X\"),\n    greatest=greatest(Order.price, Order.price * 2), least=least(Order.quantity, 10),\n    coupon=Order.coupon == Order.country,\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["eq", ["eq", ["col", 2], ["text", "ES"]]], ["ne", ["ne", ["col", 2], ["text", "ES"]]], ["lt", ["lt", ["col", 3], ["decimal", "10"]]], ["le", ["le", ["col", 3], ["decimal", "9.99"]]], ["gt", ["gt", ["col", 4], ["int", "1"]]], ["ge", ["ge", ["col", 5], ["date", "2026-01-31"]]], ["between", ["between", ["col", 3], ["decimal", "5"], ["decimal", "7.5"]]], ["one_of", ["is_in", ["col", 4], ["int", "1"], ["int", "2"], ["int", "3"]]], ["empty", ["is_null", ["col", 6]]], ["same", ["same_as", ["col", 6], ["text", "X"]]], ["greatest", ["greatest", ["col", 3], ["mul", ["col", 3], ["decimal", "2"]]]], ["least", ["least", ["col", 4], ["int", "10"]]], ["coupon", ["eq", ["col", 6], ["col", 2]]]]}
         ]
@@ -598,7 +598,7 @@
       "python": "cheap, spanish = Order.price < 10, Order.country == \"ES\"\nsize = when(Order.price > 100, \"big\").when(Order.price > 10, \"medium\").otherwise(\"small\")\nreturn db.table(Order).select(\n    both=cheap & spanish, either=cheap | spanish, neither=~(cheap | spanish), size=size,\n    maybe=when(spanish, Order.price), money=when(spanish, Order.price).otherwise(0),\n    mixed=when(spanish, 1).otherwise(Decimal(\"0.5\")),\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["both", ["and", ["lt", ["col", 3], ["decimal", "10"]], ["eq", ["col", 2], ["text", "ES"]]]], ["either", ["or", ["lt", ["col", 3], ["decimal", "10"]], ["eq", ["col", 2], ["text", "ES"]]]], ["neither", ["not", ["or", ["lt", ["col", 3], ["decimal", "10"]], ["eq", ["col", 2], ["text", "ES"]]]]], ["size", ["when", ["gt", ["col", 3], ["decimal", "100"]], ["text", "big"], ["gt", ["col", 3], ["decimal", "10"]], ["text", "medium"], ["text", "small"]]], ["maybe", ["when", ["eq", ["col", 2], ["text", "ES"]], ["col", 3]]], ["money", ["when", ["eq", ["col", 2], ["text", "ES"]], ["col", 3], ["decimal", "0"]]], ["mixed", ["when", ["eq", ["col", 2], ["text", "ES"]], ["decimal", "1"], ["decimal", "0.5"]]]]}
         ]
@@ -610,7 +610,7 @@
       "python": "return db.table(Order).select(\n    coupon=Order.coupon.fill_null(\"none\"), first=Order.coupon.fill_null(Order.country),\n    safe=Order.price / Order.quantity.null_if(0),\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["coupon", ["fill_null", ["col", 6], ["text", "none"]]], ["first", ["fill_null", ["col", 6], ["col", 2]]], ["safe", ["div", ["col", 3], ["null_if", ["col", 4], ["int", "0"]]]]]}
         ]
@@ -622,7 +622,7 @@
       "python": "page = Visit.page\nreturn db.table(Visit).select(\n    lower=page.lower(), upper=page.upper(), title=page.title(), trim=page.trim(), start=page.trim_start(),\n    end=page.trim_end(), length=page.length(), contains=page.contains(\"shop\"), starts=page.starts_with(\"/\"),\n    ends=page.ends_with(\".html\"), find=page.find(\"?\"), matches=page.matches(r\"^/\\d+\"),\n    extract=page.extract(r\"/(\\w+)/(\\d+)\", 2), whole=page.extract(r\"\\d+\"), replace=page.replace(\"-\", \" \"),\n    digits=page.replace_matches(r\"\\D+\", \"\"), slice=page.slice(0, 2), rest=page.slice(1), split=page.split(\"/\"),\n    joined=concat(page, \"#\", Visit.address.field(Address.city)), left=page.pad_start(10, \"0\"), right=page.pad_end(10),\n    repeat=page.repeat(2), reverse=page.reverse(), sha=page.sha256(),\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
         "steps": [
           {"do": "select", "columns": [["lower", ["lower", ["col", 3]]], ["upper", ["upper", ["col", 3]]], ["title", ["title", ["col", 3]]], ["trim", ["trim", ["col", 3]]], ["start", ["trim_start", ["col", 3]]], ["end", ["trim_end", ["col", 3]]], ["length", ["length", ["col", 3]]], ["contains", ["contains", ["col", 3], ["text", "shop"]]], ["starts", ["starts_with", ["col", 3], ["text", "/"]]], ["ends", ["ends_with", ["col", 3], ["text", ".html"]]], ["find", ["find", ["col", 3], ["text", "?"]]], ["matches", ["matches", ["col", 3], "^/\\d+"]], ["extract", ["extract", ["col", 3], "/(\\w+)/(\\d+)", {"group": 2}]], ["whole", ["extract", ["col", 3], "\\d+"]], ["replace", ["replace", ["col", 3], ["text", "-"], ["text", " "]]], ["digits", ["replace_matches", ["col", 3], "\\D+", ""]], ["slice", ["slice", ["col", 3], ["int", "0"], ["int", "2"]]], ["rest", ["slice", ["col", 3], ["int", "1"]]], ["split", ["split", ["col", 3], ["text", "/"]]], ["joined", ["concat", ["col", 3], ["text", "#"], ["field", ["col", 8], "city"]]], ["left", ["pad_start", ["col", 3], ["int", "10"], ["text", "0"]]], ["right", ["pad_end", ["col", 3], ["int", "10"], ["text", " "]]], ["repeat", ["repeat", ["col", 3], ["int", "2"]]], ["reverse", ["reverse", ["col", 3]]], ["sha", ["sha256", ["col", 3]]]]}
         ]
@@ -634,9 +634,9 @@
       "python": "at, started = Order.at, Visit.started\nreturn (db.table(Order).join(db.table(Visit), on=Order.quantity == Visit.id).select(\n    year=at.year(), quarter=at.quarter(), month=at.month(), week=at.week(), day=at.day(), weekday=at.weekday(),\n    day_of_year=at.day_of_year(), first=at.trunc(\"quarter\"), last=at.last_day(), next_week=at + timedelta(days=7),\n    week_ago=at - timedelta(days=7), later=at.add_days(Order.quantity), next_month=at.add_months(1),\n    days=at.days_until(date(2026, 12, 31)), months=at.months_until(date(2026, 12, 31)), text=at.format(\"dd/MM/yyyy\"),\n    hour=started.hour(), minute=started.minute(), second=started.second(), hourly=started.trunc_time(\"hour\"),\n    started_on=started.trunc(\"day\"), soon=started.add_seconds(90), sooner=started - timedelta(minutes=5),\n    took=started.seconds_until(Visit.ended), there=started.in_zone(\"Europe/Madrid\"),\n    old=started < datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc),\n))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000003"}, "steps": []}, "on": ["eq", ["col", 4], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]}, "steps": []}, "on": ["eq", ["col", 4], ["col", 7]], "how": "inner"},
           {"do": "select", "columns": [["year", ["year", ["col", 5]]], ["quarter", ["quarter", ["col", 5]]], ["month", ["month", ["col", 5]]], ["week", ["week", ["col", 5]]], ["day", ["day", ["col", 5]]], ["weekday", ["weekday", ["col", 5]]], ["day_of_year", ["day_of_year", ["col", 5]]], ["first", ["trunc", ["col", 5], "quarter"]], ["last", ["last_day", ["col", 5]]], ["next_week", ["add_days", ["col", 5], ["int", "7"]]], ["week_ago", ["add_days", ["col", 5], ["int", "-7"]]], ["later", ["add_days", ["col", 5], ["col", 4]]], ["next_month", ["add_months", ["col", 5], ["int", "1"]]], ["days", ["days_until", ["col", 5], ["date", "2026-12-31"]]], ["months", ["months_until", ["col", 5], ["date", "2026-12-31"]]], ["text", ["format", ["col", 5], "dd/MM/yyyy"]], ["hour", ["hour", ["col", 8]]], ["minute", ["minute", ["col", 8]]], ["second", ["second", ["col", 8]]], ["hourly", ["trunc_time", ["col", 8], "hour"]], ["started_on", ["trunc", ["col", 8], "day"]], ["soon", ["add_seconds", ["col", 8], ["int", "90"]]], ["sooner", ["add_seconds", ["col", 8], ["int", "-300"]]], ["took", ["seconds_until", ["col", 8], ["col", 9]]], ["there", ["in_zone", ["col", 8], "Europe/Madrid"]], ["old", ["lt", ["col", 8], ["timestamp", "2026-01-02T03:04:05.678901Z"]]]]}
         ]
       },
@@ -647,7 +647,7 @@
       "python": "page = Visit.page\nreturn db.table(Visit).select(\n    text=Visit.id.to_text(), number=page.to_int(), number_or_not=page.to_int(errors=\"null\"), real=page.to_float(),\n    money=page.to_decimal(12, 2), money_or_not=page.to_decimal(12, 2, errors=\"null\"), yes=page.to_bool(),\n    day=Visit.started.to_date(), day_from_text=page.to_date(\"dd/MM/yyyy\", errors=\"null\"),\n    plain_day=page.to_date(errors=\"null\"), moment=page.to_timestamp(), since_1970=Visit.id.to_timestamp(),\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
         "steps": [
           {"do": "select", "columns": [["text", ["to_text", ["col", 0]]], ["number", ["to_int", ["col", 3]]], ["number_or_not", ["to_int", ["col", 3], {"errors": "null"}]], ["real", ["to_float", ["col", 3]]], ["money", ["to_decimal", ["col", 3], 12, 2]], ["money_or_not", ["to_decimal", ["col", 3], 12, 2, {"errors": "null"}]], ["yes", ["to_bool", ["col", 3]]], ["day", ["to_date", ["col", 1]]], ["day_from_text", ["to_date", ["col", 3], {"pattern": "dd/MM/yyyy", "errors": "null"}]], ["plain_day", ["to_date", ["col", 3], {"errors": "null"}]], ["moment", ["to_timestamp", ["col", 3]]], ["since_1970", ["to_timestamp", ["col", 0]]]]}
         ]
@@ -659,7 +659,7 @@
       "python": "return db.table(Visit).select(\n    many=Visit.tags.list_length(), news=Visit.tags.list_contains(\"new\"), first=Visit.tags.list_get(0),\n    city=Visit.address.field(Address.city), zip=Visit.address.field(\"zip\"), body=Visit.body == b\"\\x00\\xff\",\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
         "steps": [
           {"do": "select", "columns": [["many", ["list_length", ["col", 7]]], ["news", ["list_contains", ["col", 7], ["text", "new"]]], ["first", ["list_get", ["col", 7], ["int", "0"]]], ["city", ["field", ["col", 8], "city"]], ["zip", ["field", ["col", 8], "zip"]], ["body", ["eq", ["col", 9], ["bytes", "AP8="]]]]}
         ]
@@ -671,7 +671,7 @@
       "python": "return db.table(Visit).select(\n    Visit.page, visits=count(), ended=Visit.ended.count(), days=Visit.started.trunc(\"day\").count_distinct(),\n    about=Visit.id.count_distinct(error=0.01), pairs=Visit.id.count_distinct(Visit.page), total=Visit.seconds.sum(),\n    ids=Visit.id.sum(), mean=Visit.id.avg(), shortest=Visit.seconds.min(), longest=Visit.seconds.max(),\n    median=Visit.seconds.percentile(0.5), p95=Visit.id.percentile(0.95, error=0.01), spread=Visit.seconds.stddev(),\n    variance=Visit.seconds.variance(), together=Visit.seconds.correlation(Visit.weight), any_paid=Visit.paid.any(),\n    all_paid=Visit.paid.all(), first_page=Visit.address.min_by(Visit.started), last_id=Visit.id.max_by(Visit.started),\n    ids_list=Visit.id.to_list(),\n)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
         "steps": [
           {"do": "select", "columns": [["page", ["col", 3]], ["visits", ["count_rows"]], ["ended", ["count", ["col", 2]]], ["days", ["count_distinct", ["trunc", ["col", 1], "day"]]], ["about", ["count_distinct", ["col", 0], {"error": 0.01}]], ["pairs", ["count_distinct", ["col", 0], ["col", 3]]], ["total", ["sum", ["col", 4]]], ["ids", ["sum", ["col", 0]]], ["mean", ["avg", ["col", 0]]], ["shortest", ["min", ["col", 4]]], ["longest", ["max", ["col", 4]]], ["median", ["percentile", ["col", 4], 0.5]], ["p95", ["percentile", ["col", 0], 0.95, {"error": 0.01}]], ["spread", ["stddev", ["col", 4]]], ["variance", ["variance", ["col", 4]]], ["together", ["correlation", ["col", 4], ["col", 5]]], ["any_paid", ["any", ["col", 6]]], ["all_paid", ["all", ["col", 6]]], ["first_page", ["min_by", ["col", 8], ["col", 1]]], ["last_id", ["max_by", ["col", 0], ["col", 1]]], ["ids_list", ["to_list", ["col", 0]]]]}
         ]
@@ -683,7 +683,7 @@
       "python": "return db.table(Order).select(Order.country, total=Order.price.sum(), mean=Order.price.avg(),\n                              median=Order.price.percentile(0.5), net=(Order.price * Decimal(\"0.79\")).sum() / count())",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
         "steps": [
           {"do": "select", "columns": [["country", ["col", 2]], ["total", ["sum", ["col", 3]]], ["mean", ["avg", ["col", 3]]], ["median", ["percentile", ["col", 3], 0.5]], ["net", ["div", ["sum", ["mul", ["col", 3], ["decimal", "0.79"]]], ["count_rows"]]]]}
         ]
@@ -696,7 +696,7 @@
       "python": "return (db.table(Customer)\n    .where(Customer.country.is_in([\"ES\", \"PT\"]), ~Customer.name.is_null())\n    .select(Customer.id, person=Customer.name)\n    .order_by(Customer.id.desc())\n    .limit(10, skip=20))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000002"},
+        "from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]},
         "steps": [
           {"do": "where", "all": [["is_in", ["col", 2], ["text", "ES"], ["text", "PT"]], ["not", ["is_null", ["col", 1]]]]},
           {"do": "select", "columns": [["id", ["col", 0]], ["person", ["col", 1]]]},
@@ -711,7 +711,7 @@
       "python": "class Summary(Model):\n    returnflag = Line.returnflag\n    linestatus = Line.linestatus\n    quantity = Line.quantity.sum()\n    base_price = Line.extendedprice.sum()\n    net_price = net.sum()\n    charge = (net * (1 + Line.tax)).sum()\n    avg_quantity = Line.quantity.avg()\n    avg_price = Line.extendedprice.avg()\n    avg_discount = Line.discount.avg()\n    lines = count()\n\nreturn (db.table(Line)\n    .where(Line.shipdate <= date(1998, 9, 2))\n    .select(Summary)\n    .order_by(Summary.returnflag, Summary.linestatus))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]},
         "steps": [
           {"do": "where", "all": [["le", ["col", 9], ["date", "1998-09-02"]]]},
           {"do": "select", "columns": [["returnflag", ["col", 7]], ["linestatus", ["col", 8]], ["quantity", ["sum", ["col", 3]]], ["base_price", ["sum", ["col", 4]]], ["net_price", ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]], ["charge", ["sum", ["mul", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]], ["add", ["decimal", "1"], ["col", 6]]]]], ["avg_quantity", ["avg", ["col", 3]]], ["avg_price", ["avg", ["col", 4]]], ["avg_discount", ["avg", ["col", 5]]], ["lines", ["count_rows"]]]},
@@ -725,12 +725,12 @@
       "python": "class Offer(Model):\n    acctbal = Supplier.acctbal\n    supplier = Supplier.name\n    nation = Nation.name\n    partkey = Part.partkey\n    mfgr = Part.mfgr\n    address = Supplier.address\n    phone = Supplier.phone\n    comment = Supplier.comment\n    cost = PartSupp.supplycost\n    cheapest = PartSupp.supplycost.min().over(Part.partkey)\n\nreturn (db.table(Part)\n    .join(db.table(PartSupp), on=Part.partkey == PartSupp.partkey)\n    .join(db.table(Supplier), on=PartSupp.suppkey == Supplier.suppkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .join(db.table(Region), on=Nation.regionkey == Region.regionkey)\n    .where(Part.size == 15, Part.type.ends_with(\"BRASS\"), Region.name == \"EUROPE\")\n    .select(Offer)\n    .where(Offer.cost == Offer.cheapest)\n    .select(Offer.acctbal, Offer.supplier, Offer.nation, Offer.partkey, Offer.mfgr, Offer.address, Offer.phone,\n            Offer.comment)\n    .order_by(Offer.acctbal.desc(), Offer.nation, Offer.supplier, Offer.partkey)\n    .limit(100))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000009"},
+        "from": {"table": "00000000-0000-0000-0000-000000000009", "columns": ["partkey", "name", "mfgr", "brand", "type", "size", "container"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 7]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["eq", ["col", 8], ["col", 11]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 14], ["col", 18]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005"}, "steps": []}, "on": ["eq", ["col", 20], ["col", 21]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a", "columns": ["partkey", "suppkey", "availqty", "supplycost"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]}, "steps": []}, "on": ["eq", ["col", 8], ["col", 11]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 14], ["col", 18]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005", "columns": ["regionkey", "name"]}, "steps": []}, "on": ["eq", ["col", 20], ["col", 21]], "how": "inner"},
           {"do": "where", "all": [["eq", ["col", 5], ["int", "15"]], ["ends_with", ["col", 4], ["text", "BRASS"]], ["eq", ["col", 22], ["text", "EUROPE"]]]},
           {"do": "select", "columns": [["acctbal", ["col", 16]], ["supplier", ["col", 12]], ["nation", ["col", 19]], ["partkey", ["col", 0]], ["mfgr", ["col", 2]], ["address", ["col", 13]], ["phone", ["col", 15]], ["comment", ["col", 17]], ["cost", ["col", 10]], ["cheapest", ["over", ["min", ["col", 10]], {"per": [["col", 0]]}]]]},
           {"do": "where", "all": [["eq", ["col", 8], ["col", 9]]]},
@@ -746,10 +746,10 @@
       "python": "class Unshipped(Model):\n    orderkey = Line.orderkey\n    revenue = net.sum()\n    orderdate = Order.orderdate\n    shippriority = Order.shippriority\n\nreturn (db.table(Customer)\n    .join(db.table(Order), on=Customer.custkey == Order.custkey)\n    .join(db.table(Line), on=Line.orderkey == Order.orderkey)\n    .where(Customer.mktsegment == \"BUILDING\", Order.orderdate < date(1995, 3, 15),\n           Line.shipdate > date(1995, 3, 15))\n    .select(Unshipped)\n    .order_by(Unshipped.revenue.desc(), Unshipped.orderdate)\n    .limit(10))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "from": {"table": "00000000-0000-0000-0000-000000000008", "columns": ["custkey", "name", "address", "nationkey", "phone", "acctbal", "mktsegment", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
           {"do": "where", "all": [["eq", ["col", 6], ["text", "BUILDING"]], ["lt", ["col", 12], ["date", "1995-03-15"]], ["gt", ["col", 25], ["date", "1995-03-15"]]]},
           {"do": "select", "columns": [["orderkey", ["col", 16]], ["revenue", ["sum", ["mul", ["col", 20], ["sub", ["decimal", "1"], ["col", 21]]]]], ["orderdate", ["col", 12]], ["shippriority", ["col", 14]]]},
           {"do": "sort", "by": [["desc", ["col", 1]], ["asc", ["col", 2]]]},
@@ -763,10 +763,10 @@
       "python": "late = db.table(Line).where(Line.commitdate < Line.receiptdate)\nreturn (db.table(Order)\n    .where(Order.orderdate >= date(1993, 7, 1), Order.orderdate < date(1993, 10, 1))\n    .join(late, on=Order.orderkey == Line.orderkey, how=\"semi\")\n    .select(Order.orderpriority, orders=count())\n    .order_by(Order.orderpriority))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000b"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]},
         "steps": [
           {"do": "where", "all": [["ge", ["col", 4], ["date", "1993-07-01"]], ["lt", ["col", 4], ["date", "1993-10-01"]]]},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "where", "all": [["lt", ["col", 10], ["col", 11]]]}]}, "on": ["eq", ["col", 0], ["col", 8]], "how": "semi"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": [{"do": "where", "all": [["lt", ["col", 10], ["col", 11]]]}]}, "on": ["eq", ["col", 0], ["col", 8]], "how": "semi"},
           {"do": "select", "columns": [["orderpriority", ["col", 5]], ["orders", ["count_rows"]]]},
           {"do": "sort", "by": [["asc", ["col", 0]]]}
         ]
@@ -778,13 +778,13 @@
       "python": "class Local(Model):\n    nation = Nation.name\n    revenue = net.sum()\n\nreturn (db.table(Customer)\n    .join(db.table(Order), on=Customer.custkey == Order.custkey)\n    .join(db.table(Line), on=Line.orderkey == Order.orderkey)\n    .join(db.table(Supplier), on=(Line.suppkey == Supplier.suppkey) & (Customer.nationkey == Supplier.nationkey))\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .join(db.table(Region), on=Nation.regionkey == Region.regionkey)\n    .where(Region.name == \"ASIA\", Order.orderdate >= date(1994, 1, 1), Order.orderdate < date(1995, 1, 1))\n    .select(Local)\n    .order_by(Local.revenue.desc()))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "from": {"table": "00000000-0000-0000-0000-000000000008", "columns": ["custkey", "name", "address", "nationkey", "phone", "acctbal", "mktsegment", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["and", ["eq", ["col", 18], ["col", 30]], ["eq", ["col", 3], ["col", 33]]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 33], ["col", 37]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005"}, "steps": []}, "on": ["eq", ["col", 39], ["col", 40]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]}, "steps": []}, "on": ["and", ["eq", ["col", 18], ["col", 30]], ["eq", ["col", 3], ["col", 33]]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 33], ["col", 37]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005", "columns": ["regionkey", "name"]}, "steps": []}, "on": ["eq", ["col", 39], ["col", 40]], "how": "inner"},
           {"do": "where", "all": [["eq", ["col", 41], ["text", "ASIA"]], ["ge", ["col", 12], ["date", "1994-01-01"]], ["lt", ["col", 12], ["date", "1995-01-01"]]]},
           {"do": "select", "columns": [["nation", ["col", 38]], ["revenue", ["sum", ["mul", ["col", 20], ["sub", ["decimal", "1"], ["col", 21]]]]]]},
           {"do": "sort", "by": [["desc", ["col", 1]]]}
@@ -797,7 +797,7 @@
       "python": "class Forecast(Model):\n    revenue = (Line.extendedprice * Line.discount).sum().optional()\n\nreturn (db.table(Line)\n    .where(Line.shipdate >= date(1994, 1, 1), Line.shipdate < date(1995, 1, 1),\n           Line.discount.between(Decimal(\"0.05\"), Decimal(\"0.07\")), Line.quantity < 24)\n    .select(Forecast))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]},
         "steps": [
           {"do": "where", "all": [["ge", ["col", 9], ["date", "1994-01-01"]], ["lt", ["col", 9], ["date", "1995-01-01"]], ["between", ["col", 5], ["decimal", "0.05"], ["decimal", "0.07"]], ["lt", ["col", 3], ["decimal", "24"]]]},
           {"do": "select", "columns": [["revenue", ["sum", ["mul", ["col", 4], ["col", 5]]]]]}
@@ -810,13 +810,13 @@
       "python": "Buyer = Nation.alias()\n\nclass Shipping(Model):\n    supp_nation = Nation.name\n    cust_nation = Buyer.name\n    year = Line.shipdate.year()\n    revenue = net.sum()\n\nfrance_germany = (Nation.name == \"FRANCE\") & (Buyer.name == \"GERMANY\")\ngermany_france = (Nation.name == \"GERMANY\") & (Buyer.name == \"FRANCE\")\nreturn (db.table(Supplier)\n    .join(db.table(Line), on=Supplier.suppkey == Line.suppkey)\n    .join(db.table(Order), on=Order.orderkey == Line.orderkey)\n    .join(db.table(Customer), on=Customer.custkey == Order.custkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .join(db.table(Buyer), on=Customer.nationkey == Buyer.nationkey)\n    .where(france_germany | germany_france, Line.shipdate.between(date(1995, 1, 1), date(1996, 12, 31)))\n    .select(Shipping)\n    .order_by(Shipping.supp_nation, Shipping.cust_nation, Shipping.year))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000007"},
+        "from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 21], ["col", 7]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000008"}, "steps": []}, "on": ["eq", ["col", 29], ["col", 22]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 3], ["col", 37]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 32], ["col", 40]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 21], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000008", "columns": ["custkey", "name", "address", "nationkey", "phone", "acctbal", "mktsegment", "comment"]}, "steps": []}, "on": ["eq", ["col", 29], ["col", 22]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 3], ["col", 37]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 32], ["col", 40]], "how": "inner"},
           {"do": "where", "all": [["or", ["and", ["eq", ["col", 38], ["text", "FRANCE"]], ["eq", ["col", 41], ["text", "GERMANY"]]], ["and", ["eq", ["col", 38], ["text", "GERMANY"]], ["eq", ["col", 41], ["text", "FRANCE"]]]], ["between", ["col", 16], ["date", "1995-01-01"], ["date", "1996-12-31"]]]},
           {"do": "select", "columns": [["supp_nation", ["col", 38]], ["cust_nation", ["col", 41]], ["year", ["year", ["col", 16]]], ["revenue", ["sum", ["mul", ["col", 11], ["sub", ["decimal", "1"], ["col", 12]]]]]]},
           {"do": "sort", "by": [["asc", ["col", 0]], ["asc", ["col", 1]], ["asc", ["col", 2]]]}
@@ -829,15 +829,15 @@
       "python": "Seller = Nation.alias()\n\nclass Share(Model):\n    year = Order.orderdate.year()\n    share = when(Seller.name == \"BRAZIL\", net).otherwise(Decimal(0)).sum() / net.sum()\n\nreturn (db.table(Part)\n    .join(db.table(Line), on=Part.partkey == Line.partkey)\n    .join(db.table(Supplier), on=Supplier.suppkey == Line.suppkey)\n    .join(db.table(Order), on=Line.orderkey == Order.orderkey)\n    .join(db.table(Customer), on=Order.custkey == Customer.custkey)\n    .join(db.table(Nation), on=Customer.nationkey == Nation.nationkey)\n    .join(db.table(Region), on=Nation.regionkey == Region.regionkey)\n    .join(db.table(Seller), on=Supplier.nationkey == Seller.nationkey)\n    .where(Region.name == \"AMERICA\", Order.orderdate.between(date(1995, 1, 1), date(1996, 12, 31)),\n           Part.type == \"ECONOMY ANODIZED STEEL\")\n    .select(Share)\n    .order_by(Share.year))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000009"},
+        "from": {"table": "00000000-0000-0000-0000-000000000009", "columns": ["partkey", "name", "mfgr", "brand", "type", "size", "container"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["eq", ["col", 21], ["col", 9]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 7], ["col", 28]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000008"}, "steps": []}, "on": ["eq", ["col", 29], ["col", 36]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 39], ["col", 44]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005"}, "steps": []}, "on": ["eq", ["col", 46], ["col", 47]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 24], ["col", 49]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]}, "steps": []}, "on": ["eq", ["col", 21], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 7], ["col", 28]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000008", "columns": ["custkey", "name", "address", "nationkey", "phone", "acctbal", "mktsegment", "comment"]}, "steps": []}, "on": ["eq", ["col", 29], ["col", 36]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 39], ["col", 44]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005", "columns": ["regionkey", "name"]}, "steps": []}, "on": ["eq", ["col", 46], ["col", 47]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 24], ["col", 49]], "how": "inner"},
           {"do": "where", "all": [["eq", ["col", 48], ["text", "AMERICA"]], ["between", ["col", 32], ["date", "1995-01-01"], ["date", "1996-12-31"]], ["eq", ["col", 4], ["text", "ECONOMY ANODIZED STEEL"]]]},
           {"do": "select", "columns": [["year", ["year", ["col", 32]]], ["share", ["div", ["sum", ["when", ["eq", ["col", 50], ["text", "BRAZIL"]], ["mul", ["col", 11], ["sub", ["decimal", "1"], ["col", 12]]], ["decimal", "0"]]], ["sum", ["mul", ["col", 11], ["sub", ["decimal", "1"], ["col", 12]]]]]]]},
           {"do": "sort", "by": [["asc", ["col", 0]]]}
@@ -850,13 +850,13 @@
       "python": "class Profit(Model):\n    nation = Nation.name\n    year = Order.orderdate.year()\n    profit = (net - PartSupp.supplycost * Line.quantity).sum()\n\nreturn (db.table(Part)\n    .join(db.table(Line), on=Part.partkey == Line.partkey)\n    .join(db.table(Supplier), on=Supplier.suppkey == Line.suppkey)\n    .join(db.table(PartSupp), on=(PartSupp.suppkey == Line.suppkey) & (PartSupp.partkey == Line.partkey))\n    .join(db.table(Order), on=Order.orderkey == Line.orderkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .where(Part.name.contains(\"green\"))\n    .select(Profit)\n    .order_by(Profit.nation, Profit.year.desc()))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000009"},
+        "from": {"table": "00000000-0000-0000-0000-000000000009", "columns": ["partkey", "name", "mfgr", "brand", "type", "size", "container"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["eq", ["col", 21], ["col", 9]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a"}, "steps": []}, "on": ["and", ["eq", ["col", 29], ["col", 9]], ["eq", ["col", 28], ["col", 8]]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 32], ["col", 7]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 24], ["col", 40]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]}, "steps": []}, "on": ["eq", ["col", 21], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a", "columns": ["partkey", "suppkey", "availqty", "supplycost"]}, "steps": []}, "on": ["and", ["eq", ["col", 29], ["col", 9]], ["eq", ["col", 28], ["col", 8]]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 32], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 24], ["col", 40]], "how": "inner"},
           {"do": "where", "all": [["contains", ["col", 1], ["text", "green"]]]},
           {"do": "select", "columns": [["nation", ["col", 41]], ["year", ["year", ["col", 36]]], ["profit", ["sum", ["sub", ["mul", ["col", 11], ["sub", ["decimal", "1"], ["col", 12]]], ["mul", ["col", 31], ["col", 10]]]]]]},
           {"do": "sort", "by": [["asc", ["col", 0]], ["desc", ["col", 1]]]}
@@ -869,11 +869,11 @@
       "python": "class Returned(Model):\n    custkey = Customer.custkey\n    name = Customer.name\n    revenue = net.sum()\n    acctbal = Customer.acctbal\n    nation = Nation.name\n    address = Customer.address\n    phone = Customer.phone\n    comment = Customer.comment\n\nreturn (db.table(Customer)\n    .join(db.table(Order), on=Customer.custkey == Order.custkey)\n    .join(db.table(Line), on=Line.orderkey == Order.orderkey)\n    .join(db.table(Nation), on=Customer.nationkey == Nation.nationkey)\n    .where(Order.orderdate >= date(1993, 10, 1), Order.orderdate < date(1994, 1, 1), Line.returnflag == \"R\")\n    .select(Returned)\n    .order_by(Returned.revenue.desc())\n    .limit(20))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "from": {"table": "00000000-0000-0000-0000-000000000008", "columns": ["custkey", "name", "address", "nationkey", "phone", "acctbal", "mktsegment", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 3], ["col", 30]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 3], ["col", 30]], "how": "inner"},
           {"do": "where", "all": [["ge", ["col", 12], ["date", "1993-10-01"]], ["lt", ["col", 12], ["date", "1994-01-01"]], ["eq", ["col", 23], ["text", "R"]]]},
           {"do": "select", "columns": [["custkey", ["col", 0]], ["name", ["col", 1]], ["revenue", ["sum", ["mul", ["col", 20], ["sub", ["decimal", "1"], ["col", 21]]]]], ["acctbal", ["col", 5]], ["nation", ["col", 31]], ["address", ["col", 2]], ["phone", ["col", 4]], ["comment", ["col", 7]]]},
           {"do": "sort", "by": [["desc", ["col", 2]]]},
@@ -887,10 +887,10 @@
       "python": "class Stock(Model):\n    partkey = PartSupp.partkey\n    value = (PartSupp.supplycost * PartSupp.availqty).sum()\n\nclass Compared(Model):\n    partkey = Stock.partkey\n    value = Stock.value\n    all_parts = Stock.value.sum().over()\n\nreturn (db.table(PartSupp)\n    .join(db.table(Supplier), on=PartSupp.suppkey == Supplier.suppkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .where(Nation.name == \"GERMANY\")\n    .select(Stock)\n    .select(Compared)\n    .where(Compared.value > Compared.all_parts * Decimal(\"0.0001\"))\n    .select(Compared.partkey, Compared.value)\n    .order_by(Compared.value.desc()))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000a"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000a", "columns": ["partkey", "suppkey", "availqty", "supplycost"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 4]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 7], ["col", 11]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]}, "steps": []}, "on": ["eq", ["col", 1], ["col", 4]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 7], ["col", 11]], "how": "inner"},
           {"do": "where", "all": [["eq", ["col", 12], ["text", "GERMANY"]]]},
           {"do": "select", "columns": [["partkey", ["col", 0]], ["value", ["sum", ["mul", ["col", 3], ["col", 2]]]]]},
           {"do": "select", "columns": [["partkey", ["col", 0]], ["value", ["col", 1]], ["all_parts", ["over", ["sum", ["col", 1]], {}]]]},
@@ -906,9 +906,9 @@
       "python": "urgent = Order.orderpriority.is_in([\"1-URGENT\", \"2-HIGH\"])\n\nclass Modes(Model):\n    shipmode = Line.shipmode\n    high = when(urgent, 1).otherwise(0).sum()\n    low = when(urgent, 0).otherwise(1).sum()\n\nreturn (db.table(Order)\n    .join(db.table(Line), on=Order.orderkey == Line.orderkey)\n    .where(Line.shipmode.is_in([\"MAIL\", \"SHIP\"]), Line.commitdate < Line.receiptdate,\n           Line.shipdate < Line.commitdate, Line.receiptdate >= date(1994, 1, 1),\n           Line.receiptdate < date(1995, 1, 1))\n    .select(Modes)\n    .order_by(Modes.shipmode))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000b"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
           {"do": "where", "all": [["is_in", ["col", 21], ["text", "MAIL"], ["text", "SHIP"]], ["lt", ["col", 18], ["col", 19]], ["lt", ["col", 17], ["col", 18]], ["ge", ["col", 19], ["date", "1994-01-01"]], ["lt", ["col", 19], ["date", "1995-01-01"]]]},
           {"do": "select", "columns": [["shipmode", ["col", 21]], ["high", ["sum", ["when", ["is_in", ["col", 5], ["text", "1-URGENT"], ["text", "2-HIGH"]], ["int", "1"], ["int", "0"]]]], ["low", ["sum", ["when", ["is_in", ["col", 5], ["text", "1-URGENT"], ["text", "2-HIGH"]], ["int", "0"], ["int", "1"]]]]]},
           {"do": "sort", "by": [["asc", ["col", 0]]]}
@@ -921,9 +921,9 @@
       "python": "class Placed(Model):\n    custkey = Customer.custkey\n    orders = Order.orderkey.count()\n\nclass Spread(Model):\n    orders = Placed.orders\n    customers = count()\n\nnormal = db.table(Order).where(~Order.comment.matches(\"special.*requests\"))\nreturn (db.table(Customer)\n    .join(normal, on=Customer.custkey == Order.custkey, how=\"left\")\n    .select(Placed)\n    .select(Spread)\n    .order_by(Spread.customers.desc(), Spread.orders.desc()))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "from": {"table": "00000000-0000-0000-0000-000000000008", "columns": ["custkey", "name", "address", "nationkey", "phone", "acctbal", "mktsegment", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": [{"do": "where", "all": [["not", ["matches", ["col", 7], "special.*requests"]]]}]}, "on": ["eq", ["col", 0], ["col", 9]], "how": "left"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": [{"do": "where", "all": [["not", ["matches", ["col", 7], "special.*requests"]]]}]}, "on": ["eq", ["col", 0], ["col", 9]], "how": "left"},
           {"do": "select", "columns": [["custkey", ["col", 0]], ["orders", ["count", ["col", 8]]]]},
           {"do": "select", "columns": [["orders", ["col", 1]], ["customers", ["count_rows"]]]},
           {"do": "sort", "by": [["desc", ["col", 1]], ["desc", ["col", 0]]]}
@@ -936,9 +936,9 @@
       "python": "promo = when(Part.type.starts_with(\"PROMO\"), net).otherwise(Decimal(0))\n\nclass Promo(Model):\n    percent = (100 * promo.sum() / net.sum()).optional()\n\nreturn (db.table(Line)\n    .join(db.table(Part), on=Line.partkey == Part.partkey)\n    .where(Line.shipdate >= date(1995, 9, 1), Line.shipdate < date(1995, 10, 1))\n    .select(Promo))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 14]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009", "columns": ["partkey", "name", "mfgr", "brand", "type", "size", "container"]}, "steps": []}, "on": ["eq", ["col", 1], ["col", 14]], "how": "inner"},
           {"do": "where", "all": [["ge", ["col", 9], ["date", "1995-09-01"]], ["lt", ["col", 9], ["date", "1995-10-01"]]]},
           {"do": "select", "columns": [["percent", ["div", ["mul", ["decimal", "100"], ["sum", ["when", ["starts_with", ["col", 18], ["text", "PROMO"]], ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]], ["decimal", "0"]]]], ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]]]]}
         ]
@@ -950,9 +950,9 @@
       "python": "class Sold(Model):\n    suppkey = Line.suppkey\n    revenue = net.sum()\n\nclass Best(Model):\n    suppkey = Sold.suppkey\n    revenue = Sold.revenue\n    highest = Sold.revenue.max().over()\n\nsold = (db.table(Line)\n    .where(Line.shipdate >= date(1996, 1, 1), Line.shipdate < date(1996, 4, 1))\n    .select(Sold)\n    .select(Best)\n    .where(Best.revenue == Best.highest))\nreturn (db.table(Supplier)\n    .join(sold, on=Supplier.suppkey == Best.suppkey)\n    .select(Supplier.suppkey, Supplier.name, Supplier.address, Supplier.phone, Best.revenue)\n    .order_by(Supplier.suppkey))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000007"},
+        "from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "where", "all": [["ge", ["col", 9], ["date", "1996-01-01"]], ["lt", ["col", 9], ["date", "1996-04-01"]]]}, {"do": "select", "columns": [["suppkey", ["col", 2]], ["revenue", ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]]]}, {"do": "select", "columns": [["suppkey", ["col", 0]], ["revenue", ["col", 1]], ["highest", ["over", ["max", ["col", 1]], {}]]]}, {"do": "where", "all": [["eq", ["col", 1], ["col", 2]]]}]}, "on": ["eq", ["col", 0], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": [{"do": "where", "all": [["ge", ["col", 9], ["date", "1996-01-01"]], ["lt", ["col", 9], ["date", "1996-04-01"]]]}, {"do": "select", "columns": [["suppkey", ["col", 2]], ["revenue", ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]]]}, {"do": "select", "columns": [["suppkey", ["col", 0]], ["revenue", ["col", 1]], ["highest", ["over", ["max", ["col", 1]], {}]]]}, {"do": "where", "all": [["eq", ["col", 1], ["col", 2]]]}]}, "on": ["eq", ["col", 0], ["col", 7]], "how": "inner"},
           {"do": "select", "columns": [["suppkey", ["col", 0]], ["name", ["col", 1]], ["address", ["col", 2]], ["phone", ["col", 4]], ["revenue", ["col", 8]]]},
           {"do": "sort", "by": [["asc", ["col", 0]]]}
         ]
@@ -964,11 +964,11 @@
       "python": "class Choice(Model):\n    brand = Part.brand\n    type = Part.type\n    size = Part.size\n    suppliers = PartSupp.suppkey.count_distinct()\n\ncomplaints = db.table(Supplier).where(Supplier.comment.matches(\"Customer.*Complaints\"))\nreturn (db.table(PartSupp)\n    .join(db.table(Part), on=Part.partkey == PartSupp.partkey)\n    .where(Part.brand != \"Brand#45\", ~Part.type.starts_with(\"MEDIUM POLISHED\"),\n           Part.size.is_in([49, 14, 23, 45, 19, 3, 36, 9]))\n    .join(complaints, on=PartSupp.suppkey == Supplier.suppkey, how=\"anti\")\n    .select(Choice)\n    .order_by(Choice.suppliers.desc(), Choice.brand, Choice.type, Choice.size))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000a"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000a", "columns": ["partkey", "suppkey", "availqty", "supplycost"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": []}, "on": ["eq", ["col", 4], ["col", 0]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009", "columns": ["partkey", "name", "mfgr", "brand", "type", "size", "container"]}, "steps": []}, "on": ["eq", ["col", 4], ["col", 0]], "how": "inner"},
           {"do": "where", "all": [["ne", ["col", 7], ["text", "Brand#45"]], ["not", ["starts_with", ["col", 8], ["text", "MEDIUM POLISHED"]]], ["is_in", ["col", 9], ["int", "49"], ["int", "14"], ["int", "23"], ["int", "45"], ["int", "19"], ["int", "3"], ["int", "36"], ["int", "9"]]]},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": [{"do": "where", "all": [["matches", ["col", 6], "Customer.*Complaints"]]}]}, "on": ["eq", ["col", 1], ["col", 11]], "how": "anti"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]}, "steps": [{"do": "where", "all": [["matches", ["col", 6], "Customer.*Complaints"]]}]}, "on": ["eq", ["col", 1], ["col", 11]], "how": "anti"},
           {"do": "select", "columns": [["brand", ["col", 7]], ["type", ["col", 8]], ["size", ["col", 9]], ["suppliers", ["count_distinct", ["col", 1]]]]},
           {"do": "sort", "by": [["desc", ["col", 3]], ["asc", ["col", 0]], ["asc", ["col", 1]], ["asc", ["col", 2]]]}
         ]
@@ -980,9 +980,9 @@
       "python": "class Small(Model):\n    price = Line.extendedprice\n    quantity = Line.quantity\n    usual = Line.quantity.avg().over(Line.partkey)\n\nreturn (db.table(Line)\n    .join(db.table(Part), on=Part.partkey == Line.partkey)\n    .where(Part.brand == \"Brand#23\", Part.container == \"MED BOX\")\n    .select(Small)\n    .where(Small.quantity < Small.usual * Decimal(\"0.2\"))\n    .select(yearly=(Small.price.sum() / 7).optional()))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": []}, "on": ["eq", ["col", 14], ["col", 1]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009", "columns": ["partkey", "name", "mfgr", "brand", "type", "size", "container"]}, "steps": []}, "on": ["eq", ["col", 14], ["col", 1]], "how": "inner"},
           {"do": "where", "all": [["eq", ["col", 17], ["text", "Brand#23"]], ["eq", ["col", 20], ["text", "MED BOX"]]]},
           {"do": "select", "columns": [["price", ["col", 4]], ["quantity", ["col", 3]], ["usual", ["over", ["avg", ["col", 3]], {"per": [["col", 1]]}]]]},
           {"do": "where", "all": [["lt", ["col", 1], ["mul", ["col", 2], ["decimal", "0.2"]]]]},
@@ -996,10 +996,10 @@
       "python": "class Size(Model):\n    orderkey = Line.orderkey\n    quantity = Line.quantity.sum()\n\nreturn (db.table(Customer)\n    .join(db.table(Order), on=Customer.custkey == Order.custkey)\n    .join(db.table(Line).select(Size).where(Size.quantity > 300), on=Order.orderkey == Size.orderkey)\n    .select(Customer.name, Customer.custkey, Order.orderkey, Order.orderdate, Order.totalprice, Size.quantity)\n    .order_by(Order.totalprice.desc(), Order.orderdate)\n    .limit(100))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "from": {"table": "00000000-0000-0000-0000-000000000008", "columns": ["custkey", "name", "address", "nationkey", "phone", "acctbal", "mktsegment", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "select", "columns": [["orderkey", ["col", 0]], ["quantity", ["sum", ["col", 3]]]]}, {"do": "where", "all": [["gt", ["col", 1], ["decimal", "300"]]]}]}, "on": ["eq", ["col", 8], ["col", 16]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": [{"do": "select", "columns": [["orderkey", ["col", 0]], ["quantity", ["sum", ["col", 3]]]]}, {"do": "where", "all": [["gt", ["col", 1], ["decimal", "300"]]]}]}, "on": ["eq", ["col", 8], ["col", 16]], "how": "inner"},
           {"do": "select", "columns": [["name", ["col", 1]], ["custkey", ["col", 0]], ["orderkey", ["col", 8]], ["orderdate", ["col", 12]], ["totalprice", ["col", 11]], ["quantity", ["col", 17]]]},
           {"do": "sort", "by": [["desc", ["col", 4]], ["asc", ["col", 3]]]},
           {"do": "limit", "rows": 100}
@@ -1012,9 +1012,9 @@
       "python": "def fits(brand: str, containers: list[str], low: int, size: int) -> Column[bool]:\n    return ((Part.brand == brand) & Part.container.is_in(containers)\n            & Line.quantity.between(Decimal(low), Decimal(low + 10)) & Part.size.between(1, size))\n\nreturn (db.table(Line)\n    .join(db.table(Part), on=Part.partkey == Line.partkey)\n    .where(Line.shipmode.is_in([\"AIR\", \"AIR REG\"]), Line.shipinstruct == \"DELIVER IN PERSON\",\n           fits(\"Brand#12\", [\"SM CASE\", \"SM BOX\", \"SM PACK\", \"SM PKG\"], 1, 5)\n           | fits(\"Brand#23\", [\"MED BAG\", \"MED BOX\", \"MED PKG\", \"MED PACK\"], 10, 10)\n           | fits(\"Brand#34\", [\"LG CASE\", \"LG BOX\", \"LG PACK\", \"LG PKG\"], 20, 15))\n    .select(revenue=net.sum().optional()))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": []}, "on": ["eq", ["col", 14], ["col", 1]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009", "columns": ["partkey", "name", "mfgr", "brand", "type", "size", "container"]}, "steps": []}, "on": ["eq", ["col", 14], ["col", 1]], "how": "inner"},
           {"do": "where", "all": [["is_in", ["col", 13], ["text", "AIR"], ["text", "AIR REG"]], ["eq", ["col", 12], ["text", "DELIVER IN PERSON"]], ["or", ["or", ["and", ["and", ["and", ["eq", ["col", 17], ["text", "Brand#12"]], ["is_in", ["col", 20], ["text", "SM CASE"], ["text", "SM BOX"], ["text", "SM PACK"], ["text", "SM PKG"]]], ["between", ["col", 3], ["decimal", "1"], ["decimal", "11"]]], ["between", ["col", 19], ["int", "1"], ["int", "5"]]], ["and", ["and", ["and", ["eq", ["col", 17], ["text", "Brand#23"]], ["is_in", ["col", 20], ["text", "MED BAG"], ["text", "MED BOX"], ["text", "MED PKG"], ["text", "MED PACK"]]], ["between", ["col", 3], ["decimal", "10"], ["decimal", "20"]]], ["between", ["col", 19], ["int", "1"], ["int", "10"]]]], ["and", ["and", ["and", ["eq", ["col", 17], ["text", "Brand#34"]], ["is_in", ["col", 20], ["text", "LG CASE"], ["text", "LG BOX"], ["text", "LG PACK"], ["text", "LG PKG"]]], ["between", ["col", 3], ["decimal", "20"], ["decimal", "30"]]], ["between", ["col", 19], ["int", "1"], ["int", "15"]]]]]},
           {"do": "select", "columns": [["revenue", ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]]]}
         ]
@@ -1026,11 +1026,11 @@
       "python": "class Shipped(Model):\n    partkey = Line.partkey\n    suppkey = Line.suppkey\n    quantity = Line.quantity.sum()\n\nshipped = (db.table(Line)\n    .where(Line.shipdate >= date(1994, 1, 1), Line.shipdate < date(1995, 1, 1))\n    .select(Shipped))\nsurplus = (db.table(PartSupp)\n    .join(db.table(Part).where(Part.name.starts_with(\"forest\")), on=PartSupp.partkey == Part.partkey, how=\"semi\")\n    .join(shipped, on=(PartSupp.partkey == Shipped.partkey) & (PartSupp.suppkey == Shipped.suppkey))\n    .where(PartSupp.availqty * Decimal(\"1.0\") > Shipped.quantity * Decimal(\"0.5\")))\nreturn (db.table(Supplier)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .where(Nation.name == \"CANADA\")\n    .join(surplus, on=Supplier.suppkey == PartSupp.suppkey, how=\"semi\")\n    .select(Supplier.name, Supplier.address)\n    .order_by(Supplier.name))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000007"},
+        "from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 3], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 3], ["col", 7]], "how": "inner"},
           {"do": "where", "all": [["eq", ["col", 8], ["text", "CANADA"]]]},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a"}, "steps": [{"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": [{"do": "where", "all": [["starts_with", ["col", 1], ["text", "forest"]]]}]}, "on": ["eq", ["col", 0], ["col", 4]], "how": "semi"}, {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "where", "all": [["ge", ["col", 9], ["date", "1994-01-01"]], ["lt", ["col", 9], ["date", "1995-01-01"]]]}, {"do": "select", "columns": [["partkey", ["col", 1]], ["suppkey", ["col", 2]], ["quantity", ["sum", ["col", 3]]]]}]}, "on": ["and", ["eq", ["col", 0], ["col", 4]], ["eq", ["col", 1], ["col", 5]]], "how": "inner"}, {"do": "where", "all": [["gt", ["mul", ["col", 2], ["decimal", "1.0"]], ["mul", ["col", 6], ["decimal", "0.5"]]]]}]}, "on": ["eq", ["col", 0], ["col", 11]], "how": "semi"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a", "columns": ["partkey", "suppkey", "availqty", "supplycost"]}, "steps": [{"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009", "columns": ["partkey", "name", "mfgr", "brand", "type", "size", "container"]}, "steps": [{"do": "where", "all": [["starts_with", ["col", 1], ["text", "forest"]]]}]}, "on": ["eq", ["col", 0], ["col", 4]], "how": "semi"}, {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": [{"do": "where", "all": [["ge", ["col", 9], ["date", "1994-01-01"]], ["lt", ["col", 9], ["date", "1995-01-01"]]]}, {"do": "select", "columns": [["partkey", ["col", 1]], ["suppkey", ["col", 2]], ["quantity", ["sum", ["col", 3]]]]}]}, "on": ["and", ["eq", ["col", 0], ["col", 4]], ["eq", ["col", 1], ["col", 5]]], "how": "inner"}, {"do": "where", "all": [["gt", ["mul", ["col", 2], ["decimal", "1.0"]], ["mul", ["col", 6], ["decimal", "0.5"]]]]}]}, "on": ["eq", ["col", 0], ["col", 11]], "how": "semi"},
           {"do": "select", "columns": [["name", ["col", 1]], ["address", ["col", 2]]]},
           {"do": "sort", "by": [["asc", ["col", 0]]]}
         ]
@@ -1042,14 +1042,14 @@
       "python": "Other, Late = Line.alias(), Line.alias()\nothers = db.table(Other)\nlate_others = db.table(Late).where(Late.receiptdate > Late.commitdate)\nreturn (db.table(Supplier)\n    .join(db.table(Line), on=Supplier.suppkey == Line.suppkey)\n    .join(db.table(Order), on=Order.orderkey == Line.orderkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .where(Order.orderstatus == \"F\", Line.receiptdate > Line.commitdate, Nation.name == \"SAUDI ARABIA\")\n    .join(others, on=(Other.orderkey == Line.orderkey) & (Other.suppkey != Line.suppkey), how=\"semi\")\n    .join(late_others, on=(Late.orderkey == Line.orderkey) & (Late.suppkey != Line.suppkey), how=\"anti\")\n    .select(supplier=Supplier.name, waiting=count())\n    .order_by(col.waiting.desc(), Supplier.name)\n    .limit(100))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000007"},
+        "from": {"table": "00000000-0000-0000-0000-000000000007", "columns": ["suppkey", "name", "address", "nationkey", "phone", "acctbal", "comment"]},
         "steps": [
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 21], ["col", 7]], "how": "inner"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 3], ["col", 29]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 21], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006", "columns": ["nationkey", "name", "regionkey"]}, "steps": []}, "on": ["eq", ["col", 3], ["col", 29]], "how": "inner"},
           {"do": "where", "all": [["eq", ["col", 23], ["text", "F"]], ["gt", ["col", 18], ["col", 17]], ["eq", ["col", 30], ["text", "SAUDI ARABIA"]]]},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["and", ["eq", ["col", 32], ["col", 7]], ["ne", ["col", 34], ["col", 9]]], "how": "semi"},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "where", "all": [["gt", ["col", 11], ["col", 10]]]}]}, "on": ["and", ["eq", ["col", 32], ["col", 7]], ["ne", ["col", 34], ["col", 9]]], "how": "anti"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": []}, "on": ["and", ["eq", ["col", 32], ["col", 7]], ["ne", ["col", 34], ["col", 9]]], "how": "semi"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c", "columns": ["orderkey", "partkey", "suppkey", "quantity", "extendedprice", "discount", "tax", "returnflag", "linestatus", "shipdate", "commitdate", "receiptdate", "shipinstruct", "shipmode"]}, "steps": [{"do": "where", "all": [["gt", ["col", 11], ["col", 10]]]}]}, "on": ["and", ["eq", ["col", 32], ["col", 7]], ["ne", ["col", 34], ["col", 9]]], "how": "anti"},
           {"do": "select", "columns": [["supplier", ["col", 1]], ["waiting", ["count_rows"]]]},
           {"do": "sort", "by": [["desc", ["col", 1]], ["asc", ["col", 0]]]},
           {"do": "limit", "rows": 100}
@@ -1062,12 +1062,12 @@
       "python": "prefix = Customer.phone.slice(0, 2)\n\nclass Caller(Model):\n    custkey = Customer.custkey\n    code = prefix\n    acctbal = Customer.acctbal\n    usual = when(Customer.acctbal > 0, Customer.acctbal).avg().over()\n\nclass Quiet(Model):\n    code = Caller.code\n    customers = count()\n    acctbal = Caller.acctbal.sum()\n\nreturn (db.table(Customer)\n    .where(prefix.is_in([\"13\", \"31\", \"23\", \"29\", \"30\", \"18\", \"17\"]))\n    .select(Caller)\n    .where(Caller.acctbal > Caller.usual.fill_null(Decimal(0)))\n    .join(db.table(Order), on=Caller.custkey == Order.custkey, how=\"anti\")\n    .select(Quiet)\n    .order_by(Quiet.code))",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "from": {"table": "00000000-0000-0000-0000-000000000008", "columns": ["custkey", "name", "address", "nationkey", "phone", "acctbal", "mktsegment", "comment"]},
         "steps": [
           {"do": "where", "all": [["is_in", ["slice", ["col", 4], ["int", "0"], ["int", "2"]], ["text", "13"], ["text", "31"], ["text", "23"], ["text", "29"], ["text", "30"], ["text", "18"], ["text", "17"]]]},
           {"do": "select", "columns": [["custkey", ["col", 0]], ["code", ["slice", ["col", 4], ["int", "0"], ["int", "2"]]], ["acctbal", ["col", 5]], ["usual", ["over", ["avg", ["when", ["gt", ["col", 5], ["decimal", "0"]], ["col", 5]]], {}]]]},
           {"do": "where", "all": [["gt", ["col", 2], ["fill_null", ["col", 3], ["decimal", "0"]]]]},
-          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 5]], "how": "anti"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b", "columns": ["orderkey", "custkey", "orderstatus", "totalprice", "orderdate", "orderpriority", "shippriority", "comment"]}, "steps": []}, "on": ["eq", ["col", 0], ["col", 5]], "how": "anti"},
           {"do": "select", "columns": [["code", ["col", 1]], ["customers", ["count_rows"]], ["acctbal", ["sum", ["col", 2]]]]},
           {"do": "sort", "by": [["asc", ["col", 0]]]}
         ]

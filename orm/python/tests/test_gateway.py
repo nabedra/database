@@ -168,10 +168,12 @@ class GatewayTests(unittest.TestCase):
             with self.subTest(name=name, value=str(value)[:200]):
                 self.assertEqual(send(name, value), 200)
                 self.assertEqual(forwarded[-1]['payload'], value)
-        source = {'table': TID}
+        source = {'table': TID, 'columns': ['id', 'n']}
         for name, value in (
                 ('query.collect', {'plan': {'version': 1, 'from': source, 'steps': []}}),
-                ('query.collect', {'plan': {'version': 2, 'from': {'table': 'orders'}, 'steps': []}}),
+                ('query.collect', {'plan': {'version': 2, 'from': {'table': 'orders', 'columns': ['id']}, 'steps': []}}),
+                ('query.collect', {'plan': {'version': 2, 'from': {'table': TID}, 'steps': []}}),
+                ('query.collect', {'plan': {'version': 2, 'from': {'table': TID, 'columns': ['id', 'id']}, 'steps': []}}),
                 ('query.collect', {'plan': {'version': 2, 'from': source, 'steps': [{'do': 'drop'}]}}),
                 ('query.collect', {'plan': {'version': 2, 'from': source, 'steps': [{'do': 'union', 'with': {'from': source}}]}}),
                 ('query.collect', {'plan': {'version': 2, 'from': source, 'steps': []}, 'format': 'csv'}),
@@ -188,7 +190,7 @@ class GatewayTests(unittest.TestCase):
         gateway = self.gateway(lambda request: httpx.Response(200, content=b'arrow bytes', headers={
             'content-type': arrow, 'x-nabedra-next': 'p2', 'x-nabedra-secret': 'no'}))
         gateway.middleware(storage)
-        plan = {'version': 2, 'from': {'table': TID}, 'steps': []}
+        plan = {'version': 2, 'from': {'table': TID, 'columns': ['id']}, 'steps': []}
         for name, payload, status in (('query.collect', {'plan': plan, 'format': 'arrow'}, 200), ('query.collect', {'next': 'p1'}, 200),
                                       ('query.collect', {'plan': plan}, 503), ('query.count', {'plan': plan}, 503)):
             answer = self.call(gateway, json.dumps({'request_id': RID, 'operation': name, 'payload': payload}).encode())

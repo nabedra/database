@@ -863,7 +863,7 @@ class Traffic:
                                      original_status=original, initial=initial, response=terminal)
             else:
                 failures.append(dict(original_status=original, receipt=terminal))
-        query = {'plan': {'version': 2, 'from': {'table': self.table},
+        query = {'plan': {'version': 2, 'from': {'table': self.table, 'columns': ['id', 'value']},
                           'steps': [{'do': 'sort', 'by': [['asc', ['col', 0]]]}]}}
         reply = success(*self.op(operation('query.collect', query)))
         assert reply['columns'] == [['id', 'int'], ['value', 'int']] and reply['next'] is None, reply

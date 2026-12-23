@@ -249,10 +249,12 @@ test("the gateway forwards plans and columns, and rejects other shapes", async t
     assert.equal((await post(name, payload)).status, 200, JSON.stringify(payload))
     assert.deepEqual(JSON.parse(received.at(-1).body).payload, payload)
   }
-  const from = { table: tableId }
+  const from = { table: tableId, columns: ["id", "n"] }
   for (const [name, payload] of [
     ["query.collect", { plan: { version: 1, from, steps: [] } }],
-    ["query.collect", { plan: { version: 2, from: { table: "orders" }, steps: [] } }],
+    ["query.collect", { plan: { version: 2, from: { table: "orders", columns: ["id"] }, steps: [] } }],
+    ["query.collect", { plan: { version: 2, from: { table: tableId }, steps: [] } }],
+    ["query.collect", { plan: { version: 2, from: { table: tableId, columns: ["id", "id"] }, steps: [] } }],
     ["query.collect", { plan: { version: 2, from, steps: [{ do: "drop" }] } }],
     ["query.collect", { plan: { version: 2, from, steps: [{ do: "union", with: { from } }] } }],
     ["query.collect", { plan: { version: 2, from, steps: [] }, format: "csv" }],
@@ -270,7 +272,7 @@ test("the gateway passes Arrow only when it was asked for", async t => {
     "content-type": arrow, "content-length": 11, "x-nabedra-next": "p2", "x-nabedra-secret": "no",
   }).end("arrow bytes"))
   gateway.middleware(authorize)
-  const plan = { version: 2, from: { table: tableId }, steps: [] }
+  const plan = { version: 2, from: { table: tableId, columns: ["id"] }, steps: [] }
   for (const [name, payload, status] of [
     ["query.collect", { plan, format: "arrow" }, 200], ["query.collect", { next: "p1" }, 200],
     ["query.collect", { plan }, 503], ["query.count", { plan }, 503],

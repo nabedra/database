@@ -9,6 +9,7 @@ use crate::{
         BadRows, Expression, FileFormat, Files, JoinKind, Last, MAX_PLAN_COLUMNS, Options, Order,
         Over, Plan, PlanError, Result, Source, Step, Value, in_column,
     },
+    protocol::TableDescriptor,
     types::{ColumnType, MAX_DECIMAL_DIGITS, Typed, shorten},
     values,
 };
@@ -30,19 +31,27 @@ impl Column {
     }
 }
 
-/// The columns of the tables a plan reads, in the order the table declares them.
+/// The tables a plan reads, as they are at its moment.
 pub trait Schemas {
-    fn columns(&self, table: Uuid) -> Option<Vec<Column>>;
+    fn table(&self, id: Uuid) -> Option<&TableDescriptor>;
 }
-impl Schemas for BTreeMap<Uuid, Vec<Column>> {
-    fn columns(&self, table: Uuid) -> Option<Vec<Column>> {
-        self.get(&table).cloned()
+impl Schemas for BTreeMap<Uuid, TableDescriptor> {
+    fn table(&self, id: Uuid) -> Option<&TableDescriptor> {
+        self.get(&id)
+    }
+}
+/// The one table of an OLTP plan.
+impl Schemas for TableDescriptor {
+    fn table(&self, id: Uuid) -> Option<&TableDescriptor> {
+        (self.id == id).then_some(self)
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedPlan {
     pub from: Source,
+    /// Where each of `columns` is in the source.
+    pub places: Vec<usize>,
     /// What the source gives.
     pub columns: Vec<Column>,
     pub steps: Vec<TypedStep>,
@@ -128,10 +137,20 @@ pub enum Kind {
 }
 
 pub(crate) fn check(plan: &Plan, tables: &impl Schemas) -> Result<TypedPlan> {
-    let columns = match &plan.from {
-        Source::Table(id) => tables
-            .columns(*id)
-            .ok_or_else(|| PlanError::new(format!("there is no table {id}")))?,
+    let mut places = None;
+    let columns: Vec<_> = match &plan.from {
+        Source::Table(known) => {
+            let table = tables
+                .table(known.id)
+                .ok_or_else(|| PlanError::new(format!("there is no table {}", known.id)))?;
+            places = Some(known.places(table)?);
+            let column = |name: &String| Column {
+                name: name.clone(),
+                ty: table.schema[name].clone(),
+                nullable: table.is_nullable(name),
+            };
+            known.columns.iter().map(column).collect()
+        }
         Source::Files(Files {
             columns,
             format,
@@ -166,6 +185,7 @@ pub(crate) fn check(plan: &Plan, tables: &impl Schemas) -> Result<TypedPlan> {
     };
     let mut typed = TypedPlan {
         from: plan.from.clone(),
+        places: places.unwrap_or_else(|| (0..columns.len()).collect()),
         columns,
         steps: Vec::with_capacity(plan.steps.len()),
     };

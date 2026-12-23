@@ -211,7 +211,8 @@ class ClientAPITests(unittest.TestCase):
                 self.reply(result)
                 self.assertEqual(getattr(query, method)(), result)
                 self.assertEqual(self.seen[-1]['operation'], 'query.' + method)
-                self.assertEqual(self.seen[-1]['payload'], {'plan': {'version': 2, 'from': {'table': TABLE_ID}, 'steps': [
+                self.assertEqual(self.seen[-1]['payload'], {'plan': {'version': 2, 'from': {'table': TABLE_ID, 'columns': ['id', 'age', 'active', 'score']},
+                                                                       'steps': [
                     {'do': 'where', 'all': [['col', 2]]}, {'do': 'select', 'columns': [['age', ['col', 1]]]},
                     {'do': 'limit', 'rows': 2}]}})
         self.assertEqual(len({request['request_id'] for request in self.seen}), len(self.seen))

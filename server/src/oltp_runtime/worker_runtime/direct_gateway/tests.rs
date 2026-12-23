@@ -311,7 +311,11 @@ async fn o07_q01_accepted_query_waits_for_catalog_storage_lane() {
         );
 
         let id = nabedra_rt::ids::uuid_v4();
-        let query = body(id, "query.collect", plan(&table, json!([])));
+        let query = body(
+            id,
+            "query.collect",
+            plan(&table, &["id", "value", "tag"], json!([])),
+        );
         let pinned = register_checkpoint(id, Checkpoint::ReadPin);
         let result = call(&app, query.clone(), false);
         tokio::pin!(result);

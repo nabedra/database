@@ -142,7 +142,7 @@ test('ST05 lazily opens leased streams, keeps one socket per lease and closes ea
     [snapCaps.path, snapshotOpen.path, streamCaps.path, streamOpen.path],
     ['/root/v1/streams/capabilities', '/root/v1/stream-snapshots', '/root/v1/streams/capabilities', '/root/v1/streams'],
   )
-  assert.deepEqual(streamOpen.data.plan, { version: 2, from: { table: tableId }, steps: [
+  assert.deepEqual(streamOpen.data.plan, { version: 2, from: { table: tableId, columns: ['id', 'score', 'visible'] }, steps: [
     { do: 'where', all: [['col', 2]] }, { do: 'select', columns: [['id', ['col', 0]]] },
   ] })
   assert.equal(streamOpen.data.snapshot_id, snapshotId)

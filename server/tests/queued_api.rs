@@ -600,7 +600,7 @@ async fn q06_large_rows_come_in_parts() {
     }
 
     let collect = |payload| json!({"request_id":Uuid::new_v4(),"operation":"query.collect","payload":payload});
-    let plan = json!({"plan":{"version":2,"from":{"table":table_id},"steps":[]}});
+    let plan = json!({"plan":{"version":2,"from":{"table":table_id,"columns":["id","payload"]},"steps":[]}});
     let (status, value) = send(app.clone(), receipts, Some(collect(plan.clone())), token).await;
     assert_eq!(status, 202, "{value}");
     let path = format!(

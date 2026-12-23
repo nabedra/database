@@ -270,7 +270,7 @@ mod tests {
         }))
         .unwrap();
         let plan = json!({
-            "version": 2, "from": {"table": id}, "steps": [{"do": "where", "all": all}],
+            "version": 2, "from": {"table": id, "columns": ["id"]}, "steps": [{"do": "where", "all": all}],
         });
         let plan = nabedra_protocol::plan::Plan::parse(plan.to_string().as_bytes()).unwrap();
         super::super::lower::lower(&plan, &table).unwrap()

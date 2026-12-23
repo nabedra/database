@@ -72,8 +72,9 @@ class Payload(Model, table=f"events_byte_limit_{RUN}", key="id"):
     payload: Column[str]
 
 
-def plan(table_id, *steps):
-    return {"plan": {"version": 2, "from": {"table": table_id}, "steps": list(steps)}}
+def plan(table, *steps):
+    known = {"table": table.id, "columns": list(table.columns)}
+    return {"plan": {"version": 2, "from": known, "steps": list(steps)}}
 
 
 def by_column(rows):
@@ -653,7 +654,7 @@ def demo_payload(key):
 def verify_shard_count(db, table, cluster, expected_rows, stage):
     operation_id = str(uuid.uuid4())
     with cluster.observe_shards(operation_id) as hits:
-        counted = db.submit("query.count", plan(table.describe().id), request_id=operation_id).wait(timeout=45)
+        counted = db.submit("query.count", plan(table.describe()), request_id=operation_id).wait(timeout=45)
     assert counted.state == "succeeded" and counted.result == expected_rows, counted
     shards = {}
     workers = []
@@ -835,7 +836,7 @@ EMPTY_PAYLOADS = {"columns": [["payload", "text"]], "values": [["", ""]], "next"
 def part_sizes(url, token, table):
     """The bytes of each part of the payloads of a table."""
     sizes = []
-    question = plan(table.describe().id, PAYLOADS)
+    question = plan(table.describe(), PAYLOADS)
     while question is not None:
         body = json.dumps({"request_id": str(uuid.uuid4()), "operation": "query.collect", "payload": question})
         request = Request(url + "/v1/operations", body.encode(),
@@ -924,7 +925,7 @@ def receipt_wire(db, url, token):
     assert sum(len(row.payload) for row in rows) + overhead == 8 << 20
     report("receipt-wire-sync", bytes=8 << 20, verdict="pass")
 
-    receipt = db.submit("query.collect", plan(table.describe().id, PAYLOADS))
+    receipt = db.submit("query.collect", plan(table.describe(), PAYLOADS))
     try:
         terminal = receipt.wait(timeout=20)
     except NabedraError as error:
@@ -997,7 +998,7 @@ def receipts(db):
     expected(ConflictError, lambda: db.submit(operation, payload | {"row": {"id": 18}},
                                               request_id=request_id), "receipt-id-conflict")
     assert table.collect() == [ReceiptEvent(id=17)]
-    counted = db.submit("query.count", plan(table.describe().id)).wait(timeout=30)
+    counted = db.submit("query.count", plan(table.describe())).wait(timeout=30)
     assert counted.state == "succeeded" and counted.result == 1, counted
     table.drop()
     report("receipt-summary", verdict="pass", request_id=request_id, replay=second.state)
@@ -1219,7 +1220,7 @@ def dashboard(db, url, token, cluster, args):
                 elif kind == "count":
                     assert query.count() == matching, (name, threshold, matching)
                 else:
-                    accepted = client.submit("query.count", plan(table.describe().id, {"do": "limit", "rows": 1}))
+                    accepted = client.submit("query.count", plan(table.describe(), {"do": "limit", "rows": 1}))
                     with metrics_lock:
                         recent_receipts.append(accepted)
                     receipt = accepted.wait(timeout=16, poll_interval=0.03)

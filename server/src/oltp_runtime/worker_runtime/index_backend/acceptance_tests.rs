@@ -493,6 +493,7 @@ impl Fixture {
     fn query(&self, category: i64) -> Value {
         plan(
             self.definition.table_id,
+            &["id", "category", "label"],
             json!([{"do":"where","all":[["eq",["col",1],["int",category.to_string()]]]}]),
         )
     }

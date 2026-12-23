@@ -794,9 +794,9 @@ pub(super) fn insert_many(table: &str, rows: &[Value]) -> Value {
     })
 }
 
-/// The payload of a query of one table.
+/// The payload of a query of one table of `id` and `value`.
 pub(super) fn plan(table: &str, steps: Value) -> Value {
-    json!({"plan": {"version": 2, "from": {"table": table}, "steps": steps}})
+    json!({"plan": {"version": 2, "from": {"table": table, "columns": ["id", "value"]}, "steps": steps}})
 }
 
 /// The rows of a whole result of `id` and `value`.

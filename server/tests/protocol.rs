@@ -14,7 +14,7 @@ fn table() -> TableDescriptor {
 }
 /// The payload of a query with these steps.
 fn plan(steps: Value) -> Value {
-    json!({"plan":{"version":2,"from":{"table":ID},"steps":steps}})
+    json!({"plan":{"version":2,"from":{"table":ID,"columns":["id","age","score","active"]},"steps":steps}})
 }
 #[test]
 fn operation_roundtrips_and_error_envelopes() {
@@ -108,7 +108,7 @@ fn strict_shapes_and_operation_classification() {
         ("query.collect", json!({"plan":"from t"})),
         (
             "query.collect",
-            json!({"plan":{"version":2,"from":{"table":ID}}}),
+            json!({"plan":{"version":2,"from":{"table":ID,"columns":["id","age","score","active"]}}}),
         ),
         (
             "query.collect",

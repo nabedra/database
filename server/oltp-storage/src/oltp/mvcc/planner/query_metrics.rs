@@ -294,7 +294,7 @@ mod tests {
             "columns": [["id", "int"], ["label", "text"]],
         }))
         .unwrap();
-        let plan = json!({"version": 2, "from": {"table": id}, "steps": [
+        let plan = json!({"version": 2, "from": {"table": id, "columns": ["id", "label"]}, "steps": [
             {"do": "where", "all": [["eq", ["col", 1], ["text", literal]]]},
             {"do": "select", "columns": [["id", ["col", 0]]]},
             {"do": "limit", "rows": limit},

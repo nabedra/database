@@ -4641,7 +4641,7 @@ mod join_tests {
         let point = rows[0].clone();
         let rows = serde_json::to_value(rows).unwrap();
         let query = serde_json::json!({
-            "plan": {"version": 2, "from": {"table": id(51)}, "steps": [{"do": "limit", "rows": 20}]},
+            "plan": {"version": 2, "from": {"table": id(51), "columns": ["day", "workspace", "requests"]}, "steps": [{"do": "limit", "rows": 20}]},
         });
         let get = serde_json::json!({"table_id": id(51), "key": 0});
         let count = serde_json::json!(100000);

@@ -1,10 +1,9 @@
 //! The server's reading of a query against `orm/contract/olap/`. Expected types come from PLAN.md, and
 //! where it says "PySpark 4's" from `DataFrame.schema` of PySpark 4.3 for the same expression.
 use nabedra_protocol::{
-    check::Column,
     functions::{Function, Section},
     plan::Plan,
-    types::Typed,
+    protocol::TableDescriptor,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +12,23 @@ use uuid::Uuid;
 const FUNCTIONS: &str = include_str!("../../../orm/contract/olap/functions.json");
 const TABLE: &str = "b75e3fa6-bcc0-4d7c-a875-2d5fa39ad188";
 const OTHER: &str = "b75e3fa6-bcc0-4d7c-a875-2d5fa39ad189";
+const COLUMNS: [(&str, &str); 15] = [
+    ("id", "int"),
+    ("name", "text"),
+    ("price", "decimal(10,2)"),
+    ("tax", "decimal(12,4)?"),
+    ("ratio", "float"),
+    ("small", "float32?"),
+    ("day", "date"),
+    ("at", "timestamp?"),
+    ("ok", "bool"),
+    ("raw", "bytes?"),
+    ("tags", "list(text)?"),
+    ("place", "record{city: text, zip: int32?}"),
+    ("tiny", "int8"),
+    ("big", "decimal(38,10)"),
+    ("whole", "decimal(38,0)"),
+];
 
 /// Names, signatures and sections are the same in the list and in the server, in the same order.
 #[test]
@@ -47,51 +63,29 @@ fn every_function_is_in_the_list_and_in_the_server() {
     assert!(Function::ALL.iter().any(|f| f.section() == Section::Totals));
 }
 
-fn columns(columns: &[(&str, &str)]) -> Vec<Column> {
-    columns
-        .iter()
-        .map(|(name, ty)| {
-            let typed = Typed::parse(ty).unwrap();
-            Column {
-                name: (*name).into(),
-                ty: typed.ty,
-                nullable: typed.nullable,
-            }
-        })
-        .collect()
+fn table(id: &str, name: &str, columns: &[(&str, &str)]) -> (Uuid, TableDescriptor) {
+    let table =
+        json!({"id": id, "name": name, "columns": columns, "key": "id", "format": "parquet"});
+    (id.parse().unwrap(), serde_json::from_value(table).unwrap())
 }
 
-fn tables() -> BTreeMap<Uuid, Vec<Column>> {
+fn tables() -> BTreeMap<Uuid, TableDescriptor> {
     BTreeMap::from([
-        (
-            TABLE.parse().unwrap(),
-            columns(&[
-                ("id", "int"),
-                ("name", "text"),
-                ("price", "decimal(10,2)"),
-                ("tax", "decimal(12,4)?"),
-                ("ratio", "float"),
-                ("small", "float32?"),
-                ("day", "date"),
-                ("at", "timestamp?"),
-                ("ok", "bool"),
-                ("raw", "bytes?"),
-                ("tags", "list(text)?"),
-                ("place", "record{city: text, zip: int32?}"),
-                ("tiny", "int8"),
-                ("big", "decimal(38,10)"),
-                ("whole", "decimal(38,0)"),
-            ]),
-        ),
-        (
-            OTHER.parse().unwrap(),
-            columns(&[("id", "int"), ("country", "text?")]),
-        ),
+        table(TABLE, "orders", &COLUMNS),
+        table(OTHER, "people", &[("id", "int"), ("country", "text?")]),
     ])
 }
 
+/// The whole table, as a program that knows all of it asks for it.
+fn whole() -> Value {
+    json!({"table": TABLE, "columns": COLUMNS.map(|(name, _)| name)})
+}
+fn other() -> Value {
+    json!({"table": OTHER, "columns": ["id", "country"]})
+}
+
 fn typed(steps: Value) -> Result<Vec<String>, String> {
-    let plan = json!({"version": 2, "from": {"table": TABLE}, "steps": steps});
+    let plan = json!({"version": 2, "from": whole(), "steps": steps});
     let plan = Plan::parse(&serde_json::to_vec(&plan).unwrap()).map_err(|e| e.to_string())?;
     let typed = plan.check(&tables()).map_err(|e| e.to_string())?;
     Ok(typed
@@ -161,7 +155,7 @@ fn steps_leave_the_columns_the_contract_says() {
     let join = |how: &str| {
         typed(json!([
             {"do": "select", "columns": [["id", ["col", 0]], ["price", ["col", 2]]]},
-            {"do": "join", "with": {"from": {"table": OTHER}, "steps": []}, "on": ["eq", ["col", 0], ["col", 2]], "how": how},
+            {"do": "join", "with": {"from": other(), "steps": []}, "on": ["eq", ["col", 0], ["col", 2]], "how": how},
         ]))
         .unwrap()
         .join(", ")
@@ -252,11 +246,11 @@ fn wrong_plans_say_what_would_be_right() {
         ),
         (json!([{"do": "filter"}]), &["step 1", "filter"]),
         (
-            json!([{"do": "union", "with": {"from": {"table": OTHER}, "steps": [{"do": "where", "all": [["col", 0]]}]}}]),
+            json!([{"do": "union", "with": {"from": other(), "steps": [{"do": "where", "all": [["col", 0]]}]}}]),
             &["step 1 (union)", "step 1 (where)", "\"id\""],
         ),
         (
-            json!([{"do": "union", "with": {"from": {"table": OTHER}, "steps": []}}]),
+            json!([{"do": "union", "with": {"from": other(), "steps": []}}]),
             &["step 1 (union)", "15", "2"],
         ),
         (
@@ -296,7 +290,7 @@ fn wrong_plans_say_what_would_be_right() {
 
 #[test]
 fn the_envelope_is_read_strictly() {
-    let from = json!({"table": TABLE});
+    let from = whole();
     let mut deep = json!(["col", 8]);
     for _ in 0..200 {
         deep = json!(["not", deep]);
@@ -307,7 +301,11 @@ fn the_envelope_is_read_strictly() {
         json!({"version": 2, "from": from}),
         json!({"version": 2, "from": from, "steps": [], "hint": 1}),
         json!({"version": 2, "from": {}, "steps": []}),
-        json!({"version": 2, "from": {"table": "orders"}, "steps": []}),
+        json!({"version": 2, "from": {"table": "orders", "columns": ["id"]}, "steps": []}),
+        json!({"version": 2, "from": {"table": TABLE}, "steps": []}),
+        json!({"version": 2, "from": {"table": TABLE, "columns": []}, "steps": []}),
+        json!({"version": 2, "from": {"table": TABLE, "columns": ["id", "id"]}, "steps": []}),
+        json!({"version": 2, "from": {"table": TABLE, "columns": ["id", 1]}, "steps": []}),
         json!({"version": 2, "from": from, "steps": {}}),
         json!({"version": 2, "from": from, "steps": [{"do": "where", "all": [deep]}]}),
         json!({"version": 2, "from": from, "steps": many}),
@@ -321,7 +319,9 @@ fn the_envelope_is_read_strictly() {
             &text[..text.len().min(200)]
         );
     }
-    let twice = format!(r#"{{"version":2,"from":{{"table":"{TABLE}"}},"steps":[],"steps":[]}}"#);
+    let twice = format!(
+        r#"{{"version":2,"from":{{"table":"{TABLE}","columns":["id"]}},"steps":[],"steps":[]}}"#
+    );
     assert!(Plan::parse(twice.as_bytes()).is_err());
 }
 
@@ -334,7 +334,7 @@ fn files_that_keep_bad_rows_have_their_text_last() {
             "steps": [],
         });
         Plan::parse(plan.to_string().as_bytes())
-            .and_then(|plan| plan.check(&BTreeMap::new()))
+            .and_then(|plan| plan.check(&BTreeMap::<Uuid, TableDescriptor>::new()))
             .map(|typed| {
                 typed
                     .result()
@@ -358,7 +358,7 @@ fn files_that_keep_bad_rows_have_their_text_last() {
 #[test]
 fn an_oltp_table_takes_a_part_of_the_plan() {
     let check = |steps: Value| {
-        let plan = json!({"version": 2, "from": {"table": TABLE}, "steps": steps});
+        let plan = json!({"version": 2, "from": whole(), "steps": steps});
         Plan::parse(plan.to_string().as_bytes())
             .unwrap()
             .check_oltp()

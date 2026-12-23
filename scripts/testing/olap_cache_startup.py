@@ -91,7 +91,7 @@ def verify_case(binary, env, label, endpoint, gets, memory, expect_hit):
         operation(port, "table.insert_many", {
             **identity, "columns": ["id", "text"], "values": [[1, 2], ["first", "second"]],
         })
-        projection = {"plan": {"version": 2, "from": {"table": table["id"]}, "steps": [
+        projection = {"plan": {"version": 2, "from": {"table": table["id"], "columns": ["id", "text"]}, "steps": [
             {"do": "where", "all": [["eq", ["col", 0], ["int", "1"]]]},
             {"do": "select", "columns": [["text", ["col", 1]]]},
         ]}}

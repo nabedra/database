@@ -28,7 +28,8 @@ server has accepted the work. Save both of its IDs:
 
 ```typescript
 const table = await orders.describe()
-const receipt = await db.submit("query.count", { plan: { version: 2, from: { table: table.id }, steps: [] } })
+const from = { table: table.id, columns: Object.keys(table.columns) }
+const receipt = await db.submit("query.count", { plan: { version: 2, from, steps: [] } })
 console.log(receipt.runId, receipt.requestId)
 const finished = await receipt.wait()
 console.log(finished.state, finished.result)

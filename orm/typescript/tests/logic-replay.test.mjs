@@ -164,6 +164,7 @@ export class Translator {
   constructor(prefix) {
     this.prefix = prefix
     this.tables = new Map()
+    this.columns = new Map()
     this.longNames = new Map()
   }
 
@@ -189,8 +190,10 @@ export class Translator {
     }
     if (op.startsWith("query.")) {
       if (Object.hasOwn(payload, "steps")) {
-        payload.plan = { version: 2, from: { table }, steps: payload.steps }
+        const { steps, columns = this.columns.get(table) ?? ["id"] } = payload
+        payload.plan = { version: 2, from: { table, columns }, steps }
         delete payload.steps
+        delete payload.columns
         delete payload.table_id
       }
       this.identify(payload.plan)
@@ -212,6 +215,7 @@ export class Translator {
   observe(op, data) {
     if (op === "table.create" && typeof data?.name === "string" && typeof data?.id === "string") {
       this.tables.set(this.logical(data.name), data.id)
+      this.columns.set(this.logical(data.name), data.columns.map(([column]) => column))
     }
   }
 

@@ -51,7 +51,7 @@ class Requests:
         """The rows where a column has this value."""
         names = [name for name, _ in COLUMNS]
         condition = ['eq', ['col', names.index(column)], ['int', str(value)]]
-        plan = {'version': 2, 'from': {'table': self.table}, 'steps': [{'do': 'where', 'all': [condition]}]}
+        plan = {'version': 2, 'from': {'table': self.table, 'columns': names}, 'steps': [{'do': 'where', 'all': [condition]}]}
         values = [[row[name] for row in expected] for name in names]
         return 'query.collect', dict(plan=plan), dict(columns=COLUMNS, values=values, next=None)
 

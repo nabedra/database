@@ -141,7 +141,7 @@ fn open(run: Uuid, table_id: Uuid, depth: u8) -> Open {
         request_id: nabedra_rt::ids::uuid_v4(),
         expected_run_id: run,
         plan: serde_json::from_value(
-            json!({"version": 2, "from": {"table": table_id}, "steps": []}),
+            json!({"version": 2, "from": {"table": table_id, "columns": ["id", "text"]}, "steps": []}),
         )
         .unwrap(),
         batch_rows: 3,

@@ -185,6 +185,7 @@ class Translator:
     def __init__(self, prefix):
         self.prefix = prefix
         self.tables = {}
+        self.columns = {}
         self.long_names = {}
 
     def translate(self, command):
@@ -204,7 +205,9 @@ class Translator:
             payload['name'] = self.physical(payload['name'])
         if op.startswith('query.'):
             if 'steps' in payload:
-                payload['plan'] = {'version': 2, 'from': {'table': table}, 'steps': payload.pop('steps')}
+                known = self.columns.get(table, ['id']) if isinstance(table, str) else ['id']
+                source = {'table': table, 'columns': payload.pop('columns', known)}
+                payload['plan'] = {'version': 2, 'from': source, 'steps': payload.pop('steps')}
                 payload.pop('table_id', None)
             self.identify(payload.get('plan'))
         return op, payload
@@ -226,6 +229,7 @@ class Translator:
             name, table_id = data.get('name'), data.get('id')
             if isinstance(name, str) and isinstance(table_id, str):
                 self.tables[self.logical(name)] = table_id
+                self.columns[self.logical(name)] = [column for column, _ in data['columns']]
 
     def physical(self, name):
         # Preserve invalid identifiers so the request tests server validation.

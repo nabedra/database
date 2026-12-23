@@ -224,7 +224,7 @@ fn oltp_takes_empty_values_and_its_four_types() {
         ),
         (
             "query.collect",
-            json!({"plan":{"version":2,"from":{"table":TABLE_ID},"steps":[
+            json!({"plan":{"version":2,"from":{"table":TABLE_ID,"columns":["id","quantity"]},"steps":[
                 {"do":"where","all":[["is_null",["col",1]]]}
             ]}}),
         ),

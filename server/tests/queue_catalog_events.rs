@@ -911,7 +911,7 @@ async fn malformed_ingress_while_cpu_saturated(
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let query = |request: Uuid| json!({"request_id":request,"operation":"query.count","payload":{"plan":{"version":2,"from":{"table":table},"steps":[]}}});
+    let query = |request: Uuid| json!({"request_id":request,"operation":"query.count","payload":{"plan":{"version":2,"from":{"table":table,"columns":["id","text"]},"steps":[]}}});
     let mut cases = Vec::<(&str, Uuid, Body, u16, &str)>::new();
     let request = id(102000);
     cases.push((
@@ -1168,7 +1168,7 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
         json!({
             "request_id":request,
             "operation":operation,
-            "payload":{"plan":{"version":2,"from":{"table":table},"steps":steps}},
+            "payload":{"plan":{"version":2,"from":{"table":table,"columns":["id","text"]},"steps":steps}},
         })
     };
     let admission = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {

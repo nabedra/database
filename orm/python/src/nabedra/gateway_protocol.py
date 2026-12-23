@@ -87,8 +87,9 @@ def source(value):
     start = value['from']
     require(type(start) is dict)
     if 'table' in start:
-        fields(start, {'table'})
+        fields(start, {'table', 'columns'})
         identity(start['table'])
+        names(start['columns'])
     else:
         fields(start, {'files', 'format', 'columns', 'bad_rows'})
         files(start, ('stop', 'skip', 'keep'))

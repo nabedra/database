@@ -13,13 +13,22 @@ statement error validation_error
 {"op":"query.collect","plan":[]}
 
 statement error validation_error
-{"op":"query.collect","plan":{"version":1,"from":{"table":"t"},"steps":[]}}
+{"op":"query.collect","plan":{"version":1,"from":{"table":"t","columns":["id","v"]},"steps":[]}}
 
 statement error validation_error
-{"op":"query.collect","plan":{"version":2,"from":{"table":"t"}}}
+{"op":"query.collect","plan":{"version":2,"from":{"table":"t","columns":["id","v"]}}}
 
 statement error validation_error
-{"op":"query.collect","plan":{"version":2,"from":{"table":"t"},"steps":[],"hint":1}}
+{"op":"query.collect","plan":{"version":2,"from":{"table":"t","columns":["id","v"]},"steps":[],"hint":1}}
+
+statement error "from" lacks "columns"
+{"op":"query.collect","plan":{"version":2,"from":{"table":"t"},"steps":[]}}
+
+statement error "columns" has "id" twice
+{"op":"query.count","table":"t","columns":["id","v","id"],"steps":[]}
+
+statement error "columns" has the 1 to 128 columns
+{"op":"query.count","table":"t","columns":[],"steps":[]}
 
 statement error validation_error
 {"op":"query.count","table":"t","steps":null}

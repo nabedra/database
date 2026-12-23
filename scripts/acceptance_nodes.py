@@ -190,7 +190,8 @@ ITEMS = [["id", "int"], ["text", "text"]]
 
 
 def plan(table, *steps):
-    return {"plan": {"version": 2, "from": {"table": table}, "steps": list(steps)}}
+    known = {"table": table, "columns": [name for name, _ in ITEMS]}
+    return {"plan": {"version": 2, "from": known, "steps": list(steps)}}
 
 
 def by_column(columns, rows):

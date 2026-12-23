@@ -125,8 +125,8 @@ pub(crate) fn decode(name: &str, raw: &RawValue) -> Result<Operation, ProtocolEr
 impl PlanPayload {
     /// The table of a plan that reads just one, as every OLTP plan does.
     pub fn table(&self) -> Option<Uuid> {
-        match self.plan.plan().from {
-            Source::Table(id) => Some(id),
+        match &self.plan.plan().from {
+            Source::Table(table) => Some(table.id),
             Source::Files(_) => None,
         }
     }

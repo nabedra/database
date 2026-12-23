@@ -108,14 +108,15 @@ def _known(model: type[Model], name: str, made: Column[object]) -> Type:
     return made._type
 
 
-def matched(model: type[Model], table: Described) -> list[object]:
-    """Check a model against the table. The step that brings its columns into the order of the model, if needed."""
+def matched(model: type[Model], table: Described) -> None:
+    """Check a model against the table. The table can have more columns, and in another order."""
     theirs, name = table.scope, model.__name__
     for slot in model_scope(model).slots:
         at = theirs.named.get(slot.name)
         if at is None:
             raise ValidationError(f'The table "{table.name}" has no column "{slot.name}", and {name} does. It has: '
-                                  f"{', '.join(theirs.named)}. Write db.table({name}).add_column({name}.{slot.name}) to add it.")
+                                  f"{', '.join(theirs.named)}. Take it out of {name}, or write "
+                                  f"db.table({name}).add_column({name}.{slot.name}) to add it.")
         there = theirs.slots[at]
         if there.type.kind != slot.type.kind:
             raise ValidationError(f'"{slot.name}" is {PHRASES[there.type.kind]} in the table "{table.name}", and '
@@ -123,9 +124,6 @@ def matched(model: type[Model], table: Described) -> list[object]:
         if there.empty is not None and slot.empty is None:
             raise ValidationError(f'"{slot.name}" can be empty in the table "{table.name}", and {name} says it can\'t. '
                                   f"Write {slot.name}: Column[... | None].")
-    if list(model.__columns__) == list(theirs.named):
-        return []
-    return [{"do": "select", "columns": [[each, ["col", theirs.named[each]]] for each in model.__columns__]}]
 
 
 def file_format(path: object, given: object) -> str:
@@ -182,17 +180,20 @@ class Table(Query[R], Generic[R]):
         if isinstance(source, Described):
             return self._db._send(operation, {"table_id": source.id, **payload}, decode)
         model = cast("type[Model]", source)
-        table, known = self._db._describe(cast(str, model.__table__))
+        name = cast(str, model.__table__)
+        table, known = self._db._describe(name)
         matched(model, table)
         try:
             return self._db._send(operation, {"table_id": table.id, **payload}, decode)
-        except NotFoundError:
-            self._db._forget()
+        except (NotFoundError, ValidationError, ProtocolError) as error:
             if not known:
                 raise
-        table, _ = self._db._describe(cast(str, model.__table__))
-        matched(model, table)
-        return self._db._send(operation, {"table_id": table.id, **payload}, decode)
+            # When the model no longer fits the table, that says so better than the server can.
+            now, _ = self._db._describe(name, fresh=True)
+            matched(model, now)
+            if now.id == table.id or isinstance(error, ProtocolError):
+                raise
+        return self._db._send(operation, {"table_id": now.id, **payload}, decode)
 
     def insert(self, *rows: R) -> None:
         """Add these rows. All of them are saved, or none."""
@@ -249,9 +250,10 @@ class Table(Query[R], Generic[R]):
         def row(data: object) -> object:
             if data is None:
                 return None
-            if type(data) is not dict or not {slot.name for slot in slots} >= data.keys():
-                raise ProtocolError("The server sent a row with other columns")
-            columns = [decoded(slot.type, slot.empty is not None, [data.get(slot.name)], slot.type) for slot in slots]
+            # Another program may have added columns, and those are not in the model.
+            if type(data) is not dict or not {slot.name for slot in slots} <= data.keys():
+                raise ProtocolError("The server sent a row without all the columns of the table")
+            columns = [decoded(slot.type, slot.empty is not None, [data[slot.name]], slot.type) for slot in slots]
             return objects(shape, [slot.name for slot in slots], columns, 1)[0]
 
         return cast("R | None", self._write("table.get", {"key": self._key(key)}, row))

@@ -7,7 +7,7 @@ with the exact JSON both ORMs must send, and the server's tests read the same fi
 
 ```json
 {"version": 2,
- "from": {"table": "6f1c…"},
+ "from": {"table": "6f1c…", "columns": ["id", "customer_id", "country", "price", "quantity"]},
  "steps": [
    {"do": "where", "all": [["gt", ["col", 3], ["decimal", "10.00"]]]},
    {"do": "select", "columns": [["country", ["col", 2]], ["revenue", ["sum", ["mul", ["col", 3], ["col", 4]]]]]},
@@ -37,8 +37,21 @@ didn't change.
 
 | `from` | Rows |
 | --- | --- |
-| `{"table": id}` | The newest version of the table when the query starts |
+| `{"table": id, "columns": [name…]}` | The newest version of the table when the query starts, with the columns that the program knows |
 | `{"files": path, "format": "parquet", "csv" or "json", "columns": {name: type}, "bad_rows": "stop", "skip" or "keep"}` | Files in the bucket. `files.describe` gives the ORM their columns first |
+
+**The columns of a table** are the names in the model, in the order of the model, or those of `table.describe` when
+there is no model. Positions count in this list and not in the table, so nothing that others do to a table moves a
+column of a program that is already running:
+
+- The server finds each column by its name, and reads only those.
+- More columns in the table, or another order, change nothing.
+- One that is missing is a `validation_error` with its name, also when no step uses it. The ORM then describes the
+  table again and says which model has the column, and what to change.
+- One that was dropped and added again is the new column, with its new type and without the old values. When a step or
+  a value of the plan doesn't fit the new type, the server refuses it. When only the result has the new type, the ORM
+  refuses it, because its model says another one.
+- The list is required, with 1 to 128 different names.
 
 All sources of one query are read at one moment. Files are listed when the query starts, and one that changes before
 it was read is an error that says to run the query again.
@@ -69,14 +82,12 @@ in the result and in messages, so two tables can have the same names.
 | `{"do": "explode", "column": n}` | One row for each item of a list |
 
 Each call in the ORM is one step, in the order it was written. Nothing is joined together or left out, and
-`steps` is there also when it is empty. Three calls are written with `select`:
+`steps` is there also when it is empty. Two calls are written with `select`:
 
 - `with_columns` names every column. A column with the name of another takes its place, and new ones go last.
 - A join `on` a name is a `join` with `eq`, then a `select` that keeps the column once, in its place on the
   left. Its value is the left one for `inner` and `left`, the right one for `right`, and
   `["fill_null", left, right]` for `full`. `semi` and `anti` need no `select`.
-- When the table has its columns in another order than the model, or more of them, the first step is a
-  `select` that puts them in the order of the model.
 
 What a step can hold:
 

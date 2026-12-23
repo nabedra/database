@@ -55,7 +55,7 @@ class Peer:
         self.db = Database(url, token, mode="olap", timeout=600)
         self.duck = duckdb.connect()
         self.duck.execute("SET TimeZone = 'UTC'")
-        self.tables: dict[str, tuple[str, list[str]]] = {}
+        self.tables: dict[str, str] = {}
 
     def make(self, model: type[Model], rows: list[dict[str, Any]]) -> None:
         table = self.db.create_table(model)
@@ -69,7 +69,7 @@ class Peer:
             marks = ", ".join("?" for _ in names)
             values = [[whole(row.get(name)) for name in names] for row in rows]
             self.duck.executemany(f'INSERT INTO "{model.__table__}" VALUES ({marks})', values)
-        self.tables[described.id] = (model.__table__, names)
+        self.tables[described.id] = model.__table__
 
     def drop(self, model: type[Model]) -> None:
         self.db.table(model).drop()

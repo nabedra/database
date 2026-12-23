@@ -23,9 +23,9 @@ pub(crate) fn insert_many(table: impl Serialize, rows: Value) -> Value {
     payload
 }
 
-/// The payload of a query of one table.
-pub(crate) fn plan(table: impl Serialize, steps: Value) -> Value {
-    json!({"plan": {"version": 2, "from": {"table": table}, "steps": steps}})
+/// The payload of a query of one table, whose positions count in `columns`.
+pub(crate) fn plan(table: impl Serialize, columns: &[&str], steps: Value) -> Value {
+    json!({"plan": {"version": 2, "from": {"table": table, "columns": columns}, "steps": steps}})
 }
 
 /// The rows of a result that fits in one part.

@@ -320,7 +320,7 @@ class Nabedra:
             client.close()
 
     def read(self, _keys):
-        plan = {'plan': {'version': 2, 'from': {'table': self.table_id}, 'steps': []}}
+        plan = {'plan': {'version': 2, 'from': {'table': self.table_id, 'columns': ['id', 'value']}, 'steps': []}}
         part = self.operation('query.collect', plan)
         parts = [part]
         while part['next'] is not None:

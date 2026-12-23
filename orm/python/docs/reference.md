@@ -251,7 +251,10 @@ To compare a table with itself, `Other = Order.alias()` gives a second name:
 sends anything, and refuses more than 10,000 rows or 8 MiB. The server saves the
 whole batch or nothing.
 
-A model may name fewer columns than the table has, in any order. When a table is
+A model may name fewer columns than the table has, in any order. Others can add
+columns while your program runs, and nothing changes for it. When they drop one
+that the model has, or add it again with another type, the next question raises a
+`ValidationError` that names the column and the model. When a table is
 deleted and created again, a model finds the new one. A table from `db.table("name")` or
 `table_by_id` stays with the old one and raises `NotFoundError`.
 
@@ -434,9 +437,9 @@ table from the first example and reads the bearer token from `NABEDRA_TOKEN`.
 from nabedra import Database
 
 client = Database("http://127.0.0.1:8000", mode="olap")
-table = client.table("guide_users")
+table = client.table("guide_users").describe()
 receipt = client.submit("query.count", {
-    "plan": {"version": 2, "from": {"table": table.describe().id}, "steps": []},
+    "plan": {"version": 2, "from": {"table": table.id, "columns": list(table.columns)}, "steps": []},
 })
 print(receipt.run_id, receipt.request_id, receipt.state)
 terminal = receipt.wait(timeout=30)

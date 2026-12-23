@@ -184,5 +184,9 @@ export function rowsAsText(columns: readonly ResultColumn[], rows: readonly Resu
 /** One row as an object of the wire, as table.get answers. */
 export function decodeRow(data: unknown, columns: readonly ResultColumn[]): ResultRow {
   if (!isJsonObject(data)) throw new ProtocolError("Expected a row")
-  return Object.fromEntries(columns.map(({ name, type }) => [name, optional(type)(data[name] ?? null)]))
+  return Object.fromEntries(columns.map(({ name, type }) => {
+    // Another program may have added columns, and those are not in the model.
+    if (!Object.hasOwn(data, name)) throw new ProtocolError("The server sent a row without all the columns of the table")
+    return [name, optional(type)(data[name])]
+  }))
 }

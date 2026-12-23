@@ -76,11 +76,11 @@ request the same way:
    Invalid names go to the server unchanged so the server validates them.
    The Rust runner uses one fresh engine per file and sends every name as written.
 4. For `query.collect`, `query.count` and `query.explain`, `table` and `steps` become `plan`, a plan
-   (`orm/contract/olap/PLAN.md`) of version 2 from that table. With a `plan` key the payload is sent as
-   written, which lets a file test malformed plans. In both, each table that `from` names is replaced by
+   (`orm/contract/olap/PLAN.md`) of version 2 from that table. The columns it knows are `columns`, or else
+   those the table was created with. With a `plan` key the payload is sent as written, which lets a file test malformed plans. In both, each table that `from` names is replaced by
    its ID, also in the plans of a `join` or a `union`.
 
-A successful `table.create` records the table ID under the logical name.
+A successful `table.create` records the table ID and the columns under the logical name.
 
 ## Result rendering
 
