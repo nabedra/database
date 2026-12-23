@@ -1,0 +1,14 @@
+id = "olap-016"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G01", "OLAP-G05"]
+tiers = ["T2"]
+# Record OLAP-016 of 1.0, "I can write the result of a query to a table". 3 servers in containers, a local S3
+# bucket, jobs from both ORMs that read 10,000,000 rows, kills, PySpark as the reference, and a negative control.
+# It waits more than an hour for the clean-up of the bucket.
+command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-016/run.sh"]
+cwd = "."
+timeout_s = 19000
+needs = ["docker", "node"]
+result_parser = "unittest"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
