@@ -1926,6 +1926,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "memchr",
  "mime",
  "nabedra-check",
  "nabedra-columnar",

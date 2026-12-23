@@ -7,7 +7,8 @@ use super::{
     MutationResult,
     mutation::Equal,
     open_accounted_index,
-    plan::{Asked, Change, Fit, Made, Others, Store, To, put_file, shards_of},
+    files::Outside,
+    plan::{Asked, Change, Fit, Made, Others, Store, To, outside_tables, put_file, shards_of},
     storage_failure,
 };
 use crate::{
@@ -15,13 +16,14 @@ use crate::{
     columns,
     partition_size::PartitionSize,
     protocol::{
-        ErrorCode, Key, Operation, Outcome, ProtocolError, Request, Row, SaveMode, SavePayload,
+        ErrorCode, Key, LoadPayload, Operation, Outcome, PlanText, ProtocolError, Request, Row,
+        SaveMode, SavePayload,
         Schema, SuccessResponse, TableDescriptor, TableFormat,
     },
     snapshot::FileWriter,
     storage::{
         CatalogFence, Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, ObjectKey,
-        ObjectStore, PreparedTablePublication, PublicationOutcome, RangeIndexHead, ReaderPin,
+        LoadedFiles, ObjectStore, PreparedTablePublication, PublicationOutcome, RangeIndexHead, ReaderPin,
         Storage, StorageError, TableHeadState, TableRequestBinding, TableSnapshot,
     },
     worker_pool::WorkerPool,
@@ -56,6 +58,29 @@ pub(crate) struct Save<'a, S> {
 #[derive(Serialize, Deserialize)]
 struct Saved {
     rows: u64,
+}
+
+/// What a request asks to write.
+#[derive(Clone, Copy)]
+pub(crate) enum Work<'a> {
+    Save(&'a SavePayload),
+    Load(&'a LoadPayload),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Answer {
+    Saved(Saved),
+    Loaded { files: u64, rows: u64, bad_rows: u64 },
+}
+
+/// What was made for an earlier attempt of a load.
+struct Loading {
+    ready: Ready,
+    /// The lists of the table when these files weren't in them.
+    loaded: Vec<LoadedFiles>,
+    files: Vec<[u8; 16]>,
+    bad_rows: u64,
 }
 
 /// What was made for an earlier attempt.
@@ -102,12 +127,13 @@ fn settled(decision: Decision) -> EncodedResponse {
 }
 
 impl<S> Save<'_, S> {
-    /// Answers `query.save`. The binding says whether the name had a table when it was asked for.
+    /// Answers `query.save` and `table.load`. The binding says whether the name had a table when it was
+    /// asked for.
     pub(crate) async fn save<B: ObjectStore + 'static>(
         &self,
         request: &Request,
         body: &[u8],
-        payload: &SavePayload,
+        work: Work<'_>,
         binding: &TableRequestBinding,
         pins: &[ReaderPin],
     ) -> Result<EncodedResponse, ProtocolError>
@@ -121,6 +147,7 @@ impl<S> Save<'_, S> {
             ordinal: Arc::new(AtomicU32::new(0)),
         };
         let mut ready = None;
+        let mut loading = None;
         for attempt in 1..=ATTEMPTS {
             if attempt > 1 {
                 nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt - 1)).await;
@@ -131,11 +158,28 @@ impl<S> Save<'_, S> {
             }
             (self.guard)().await?;
             let base = self.base(binding).await?;
-            let next = self
-                .next(payload, binding, base.as_ref(), pins, &to, &mut ready)
-                .await;
-            let next = next.map(|(snapshot, saved)| {
-                let encoded = response::encode_success(request.request_id, &saved, false);
+            let next = match work {
+                Work::Save(payload) => self
+                    .next(payload, binding, base.as_ref(), pins, &to, &mut ready)
+                    .await
+                    .map(|(snapshot, saved)| (snapshot, Answer::Saved(saved))),
+                Work::Load(payload) => match &base {
+                    Some(base) => {
+                        let base = base.snapshot();
+                        // Columns that changed since it was asked for could be others now.
+                        match binding.check_columns(&request.operation, &base.descriptor) {
+                            Ok(()) => self.load(payload, base, &to, &mut loading).await,
+                            Err(_) => Err(failed(
+                                ErrorCode::Conflict,
+                                "the columns of the table changed after the files were asked for",
+                            )),
+                        }
+                    }
+                    None => Err(unknown()),
+                },
+            };
+            let next = next.map(|(snapshot, answer)| {
+                let encoded = response::encode_success(request.request_id, &answer, false);
                 (snapshot, encoded)
             });
             if let Some(answer) = self.publish(request, body, binding, base, next).await? {
@@ -366,6 +410,87 @@ impl<S> Save<'_, S> {
         Ok((snapshot, Saved { rows }))
     }
 
+    /// The table with the rows of the files that it doesn't have yet.
+    async fn load<B: ObjectStore + 'static>(
+        &self,
+        payload: &LoadPayload,
+        base: &TableSnapshot,
+        to: &To,
+        loading: &mut Option<Loading>,
+    ) -> Result<(TableSnapshot, Answer), ProtocolError>
+    where
+        S: Store<B>,
+    {
+        let storage = self.store.storage();
+        let table = Arc::new(base.descriptor.clone());
+        let known = loading
+            .take()
+            .filter(|one| *one.ready.table == *table && one.loaded == base.loaded);
+        let loading = match known {
+            Some(known) => loading.insert(known),
+            None => {
+                let plan = load_plan(payload, &table)?;
+                let nabedra_protocol::plan::Source::Files(spec) = &plan.plan().from else {
+                    unreachable!("the plan reads files")
+                };
+                let outside = Outside::open(spec).await?;
+                let ids = outside.identities();
+                let there = storage
+                    .loaded_among(table.id, &base.loaded, &ids)
+                    .await
+                    .map_err(storage_failure)?;
+                let outside = outside.retain(|file| !there.contains(&file));
+                let files = outside.identities();
+                if files.is_empty() {
+                    let nothing = Answer::Loaded {
+                        files: 0,
+                        rows: 0,
+                        bad_rows: 0,
+                    };
+                    return Ok((base.clone(), nothing));
+                }
+                let (tables, outside) = outside_tables(self.pool, outside)?;
+                let asked = Asked {
+                    store: self.store.clone(),
+                    pool: self.pool.clone(),
+                    plan,
+                    tables,
+                    others: self.others,
+                };
+                let fit = Fit::new(Arc::clone(&table), &asked.columns()?)?;
+                let made = asked.store(fit, table.is_keyed(), to.clone()).await?;
+                loading.insert(Loading {
+                    ready: Ready {
+                        table,
+                        last_column_id: base.last_column_id,
+                        made,
+                    },
+                    loaded: base.loaded.clone(),
+                    files,
+                    bad_rows: outside.skipped(),
+                })
+            }
+        };
+        let made = &mut loading.ready.made;
+        let rows = made.rows();
+        let index = self.add(base, made, Equal::Refuse, to).await?;
+        let loaded = storage
+            .add_loaded(base.descriptor.id, &base.loaded, &loading.files)
+            .await
+            .map_err(storage_failure)?;
+        let snapshot = TableSnapshot {
+            index,
+            loaded,
+            ..base.clone()
+        };
+        let answer = Answer::Loaded {
+            files: loading.files.len() as u64,
+            rows,
+            bad_rows: loading.bad_rows,
+        };
+        Ok((snapshot, answer))
+    }
+
     /// The files of a table with new rows.
     async fn add<B: ObjectStore + 'static>(
         &self,
@@ -402,6 +527,29 @@ impl<S> Save<'_, S> {
         }
         Ok(index)
     }
+}
+
+/// A query of all the rows of some files, in the columns of a table.
+fn load_plan(payload: &LoadPayload, table: &TableDescriptor) -> Result<PlanText, ProtocolError> {
+    fn json(value: &(impl Serialize + ?Sized)) -> String {
+        serde_json::to_string(value).expect("texts are JSON")
+    }
+    // In the order of the table, by which the values of a file without names go.
+    let columns: Vec<_> = table
+        .schema
+        .iter()
+        .map(|(name, ty)| {
+            let typed = ty.clone().with(table.is_nullable(name));
+            format!("{}:{}", json(name), json(&typed.to_string()))
+        })
+        .collect();
+    PlanText::parse(&format!(
+        r#"{{"from":{{"files":{},"format":{},"columns":{{{}}},"bad_rows":{}}},"steps":[]}}"#,
+        json(&payload.files),
+        json(&payload.format),
+        columns.join(","),
+        json(&payload.bad_rows),
+    ))
 }
 
 /// The rows of an insert into a table without a key, as a file after its last row. The maintenance joins

@@ -281,7 +281,7 @@ impl Query {
             return None;
         };
         let files = &self.tables.0[table];
-        if files.part.is_some() {
+        if files.part.is_some() || files.outside.is_some() {
             return None;
         }
         let every = files.columns();
@@ -336,6 +336,7 @@ pub(crate) fn do_piece(
         descriptor: Arc::new(table.clone()),
         shards: Arc::new(files),
         part: None,
+        outside: None,
     };
     let runner = Runner {
         crew,

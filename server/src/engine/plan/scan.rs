@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     columns::pieces::Pieces,
+    engine::files::Outside,
     protocol::{ColumnType, ErrorCode, Outcome, ProtocolError, TableDescriptor},
     snapshot::{ColumnFile, Ending},
     storage::IndexedShard,
@@ -48,6 +49,9 @@ pub(crate) struct Table {
     pub shards: Arc<Vec<IndexedShard>>,
     /// The rows to read, by their place in the table. All of them without it.
     pub part: Option<Range<u64>>,
+    /// Files of other systems instead of those of a table. Their rows aren't known before they are read,
+    /// so a place is a number of bytes.
+    pub outside: Option<Arc<Outside>>,
 }
 
 impl Table {
@@ -65,6 +69,9 @@ impl Table {
     }
 
     pub(super) fn rows(&self) -> u64 {
+        if let Some(outside) = &self.outside {
+            return outside.expected_rows();
+        }
         match &self.part {
             Some(part) => part.end - part.start,
             None => self.shards.iter().map(|shard| shard.file.row_count).sum(),
@@ -94,19 +101,31 @@ impl Table {
 
     /// The same table, with only the rows of one of several equal parts, from a file on.
     pub(super) fn one_part(&self, part: u32, parts: u32, from_file: usize) -> Self {
-        let all: u64 = self.shards.iter().map(|shard| shard.file.row_count).sum();
+        let each: Vec<u64> = match &self.outside {
+            Some(outside) => outside.files.iter().map(|file| file.size.max(1)).collect(),
+            None => self.shards.iter().map(|shard| shard.file.row_count).collect(),
+        };
+        let all: u64 = each.iter().sum();
         let cut = |at: u32| (u128::from(all) * u128::from(at) / u128::from(parts)) as u64;
-        let before: u64 = self
-            .shards
-            .iter()
-            .take(from_file)
-            .map(|shard| shard.file.row_count)
-            .sum();
+        let before: u64 = each.iter().take(from_file).sum();
         let (start, end) = (cut(part), cut(part + 1));
         Self {
             part: Some(before.clamp(start, end)..end),
             ..self.clone()
         }
+    }
+
+    /// The files of other systems to read. A whole one belongs to the part where it starts.
+    pub(super) fn outside_files(&self, outside: &Outside) -> Vec<usize> {
+        let mut at = 0;
+        let mut found = Vec::new();
+        for (number, file) in outside.files.iter().enumerate() {
+            if self.part.as_ref().is_none_or(|part| part.contains(&at)) {
+                found.push(number);
+            }
+            at += file.size.max(1);
+        }
+        found
     }
 
     /// The place of the key, whose values never repeat.
@@ -337,6 +356,9 @@ pub(super) fn parts(
     threads: usize,
     read: impl Fn(usize) -> bool,
 ) -> Result<(Vec<Task<Rows>>, Vec<usize>)> {
+    if let Some(outside) = scan.table.outside.clone() {
+        return super::outside::parts(scan, &outside, files, stop, step, threads);
+    }
     let mut numbers = chosen(&scan.table, &scan.read, &scan.columns, &scan.all);
     numbers.retain(|number| !read(*number));
     let ranges = scan.table.ranges();
@@ -470,23 +492,7 @@ impl Reader {
 
     /// The rows of a batch that meet the conditions, with the columns to keep.
     fn met(&self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
-        let scan = &self.work.scan;
-        let columns = scan
-            .keep
-            .iter()
-            .map(|at| Arc::clone(batch.column(*at)))
-            .collect();
-        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-        let kept = RecordBatch::try_new_with_options(Arc::clone(&scan.schema), columns, &options)?;
-        let Some(condition) = &self.work.condition else {
-            return Ok(Some(kept));
-        };
-        let rows = condition.matches(batch)?;
-        Ok(match rows.true_count() {
-            0 => None,
-            all if all == batch.num_rows() => Some(kept),
-            _ => Some(filter(&kept, &rows)?),
-        })
+        met(&self.work.scan, self.work.condition.as_ref(), batch)
     }
 
     /// The bytes for these rows of a file, and for those after them when others will read them.
@@ -688,6 +694,30 @@ impl Reader {
             ahead.asked += 1;
         }
     }
+}
+
+/// The rows of a batch that meet the conditions, with the columns to keep.
+pub(super) fn met(
+    scan: &Scan,
+    condition: Option<&Condition>,
+    batch: &RecordBatch,
+) -> Result<Option<RecordBatch>> {
+    let columns = scan
+        .keep
+        .iter()
+        .map(|at| Arc::clone(batch.column(*at)))
+        .collect();
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    let kept = RecordBatch::try_new_with_options(Arc::clone(&scan.schema), columns, &options)?;
+    let Some(condition) = condition else {
+        return Ok(Some(kept));
+    };
+    let rows = condition.matches(batch)?;
+    Ok(match rows.true_count() {
+        0 => None,
+        all if all == batch.num_rows() => Some(kept),
+        _ => Some(filter(&kept, &rows)?),
+    })
 }
 
 impl Work {

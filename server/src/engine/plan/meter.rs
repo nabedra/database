@@ -1,10 +1,11 @@
 //! What each step of a query did, for `explain`.
 use super::budget::StepSpace;
+use crate::engine::files::Outside;
 use nabedra_columnar::{Result, operators::Rows};
 use std::{
     cell::Cell,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -38,6 +39,8 @@ pub(super) struct Counts {
     pub waited: AtomicU64,
     /// Bytes of temporary disk on other workers.
     pub away: AtomicU64,
+    /// The files of other systems that it reads.
+    pub outside: OnceLock<Arc<Outside>>,
 }
 
 impl Step {

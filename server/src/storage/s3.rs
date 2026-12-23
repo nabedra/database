@@ -70,6 +70,38 @@ pub struct S3Store {
     snapshot: Option<aws_sdk_s3::config::Credentials>,
     reservation: Option<std::sync::Arc<dyn Send + Sync>>,
 }
+/// A client with the identity and the region that the server itself has.
+pub(super) async fn own_client() -> Result<Client, StorageError> {
+    Ok(client(None).await?.0)
+}
+
+async fn client(region: Option<&str>) -> Result<(Client, Addressing), StorageError> {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .http_client(crate::aws_http::https_client());
+    if let Some(region) = region {
+        if !super::context::valid_region(region) {
+            return Err(StorageError::Configuration);
+        }
+        loader = loader.region(aws_sdk_s3::config::Region::new(region.to_owned()));
+    }
+    let config = loader.load().await;
+    if config.region().is_none() {
+        return Err(StorageError::Configuration);
+    }
+    let mut builder = aws_sdk_s3::config::Builder::from(&config)
+        .timeout_config(
+            aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .operation_timeout(std::time::Duration::from_secs(30))
+                .build(),
+        )
+        .retry_config(RetryConfig::disabled());
+    let addressing = Addressing::process(|| async { Addressing::load(&config) }).await?;
+    addressing.configure(&mut builder);
+    Ok((Client::from_conf(builder.build()), addressing))
+}
+
 impl S3Store {
     /// Uses the standard server-side credential and region provider chains.
     /// The caller supplies configuration explicitly; this never reads .env files.
@@ -93,30 +125,7 @@ impl S3Store {
         {
             return Err(StorageError::Configuration);
         }
-        let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .http_client(crate::aws_http::https_client());
-        if let Some(region) = region {
-            if !super::context::valid_region(region) {
-                return Err(StorageError::Configuration);
-            }
-            loader = loader.region(aws_sdk_s3::config::Region::new(region.to_owned()));
-        }
-        let config = loader.load().await;
-        if config.region().is_none() {
-            return Err(StorageError::Configuration);
-        }
-        let mut builder = aws_sdk_s3::config::Builder::from(&config)
-            .timeout_config(
-                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
-                    .connect_timeout(std::time::Duration::from_secs(5))
-                    .read_timeout(std::time::Duration::from_secs(30))
-                    .operation_timeout(std::time::Duration::from_secs(30))
-                    .build(),
-            )
-            .retry_config(RetryConfig::disabled());
-        let addressing = Addressing::process(|| async { Addressing::load(&config) }).await?;
-        addressing.configure(&mut builder);
-        let writes = Client::from_conf(builder.build());
+        let (writes, addressing) = client(region).await?;
         Ok(Self {
             #[cfg(test)]
             snapshot: None,

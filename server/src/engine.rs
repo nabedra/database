@@ -2,6 +2,7 @@
 //! Success values serialize directly as wire data; HTTP owns response envelopes.
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
+pub(crate) mod files;
 mod identified;
 mod job;
 mod kept_files;
@@ -29,7 +30,7 @@ pub(crate) use mutation::{
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
 use partition_cache::PartitionCache;
-pub(crate) use save::{Save, insert_after, named_table};
+pub(crate) use save::{Save, Work, insert_after, named_table};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -97,6 +98,23 @@ pub enum ExecuteResult {
     Mutation(MutationResult),
     Row(Option<Row>),
     Explain(String),
+    /// Names and types.
+    Columns {
+        columns: Vec<(String, String)>,
+    },
+}
+
+impl ExecuteResult {
+    /// Answers `files.describe`.
+    pub(crate) async fn files(
+        payload: protocol::DescribeFilesPayload,
+    ) -> Result<Self, ProtocolError> {
+        let found = files::describe(&payload.files, payload.format).await?;
+        let columns = found.into_iter().map(|(name, ty)| (name, ty.to_string()));
+        Ok(Self::Columns {
+            columns: columns.collect(),
+        })
+    }
 }
 
 /// Clones share the mutation coordinator and injected worker pool without requiring B: Clone.

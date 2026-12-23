@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     columns::pieces::Pieces,
-    engine::{Engine, kept_files::KeptFiles, open_accounted_index, storage_failure},
+    engine::{Engine, files::Outside, kept_files::KeptFiles, open_accounted_index, storage_failure},
     protocol::{ErrorCode, Key, Outcome, ProtocolError, Row, TableDescriptor},
     scheduling::MemoryCharge,
     snapshot::{ColumnFile, Ending},
@@ -16,6 +16,7 @@ use crate::{
     worker_pool::WorkerPool,
 };
 use bytes::Bytes;
+use nabedra_protocol::plan::Plan;
 use futures_util::{StreamExt, stream};
 use std::{
     collections::BTreeMap,
@@ -308,7 +309,14 @@ pub(crate) async fn tables<B: ObjectStore>(
     storage: &Storage<B>,
     pool: &WorkerPool,
     pins: &[ReaderPin],
+    plan: &Plan,
 ) -> Result<Tables, ProtocolError> {
+    let found = sources(plan).into_iter().map(|files| async move {
+        let outside = Outside::open(files).await?;
+        let memory = pool.scheduler().charge_memory(0, outside.memory())?;
+        Ok::<_, ProtocolError>((outside_table(outside)?, memory))
+    });
+    let found = futures_util::future::try_join_all(found).await?;
     let one = |pin: &ReaderPin| {
         let snapshot = pin.snapshot().clone();
         async move {
@@ -317,6 +325,7 @@ pub(crate) async fn tables<B: ObjectStore>(
                 descriptor: Arc::new(snapshot.descriptor),
                 shards: Arc::new(shards),
                 part: None,
+                outside: None,
             };
             Ok::<_, ProtocolError>((table.descriptor.id, table, memory))
         }
@@ -328,7 +337,52 @@ pub(crate) async fn tables<B: ObjectStore>(
         tables.insert(id, table);
         memory.extend(charge);
     }
+    for (table, charge) in found {
+        tables.insert(table.descriptor.id, table);
+        memory.push(charge);
+    }
     Ok(Tables::new(tables, memory))
+}
+
+/// The files of other systems that a plan reads, each once.
+fn sources(plan: &Plan) -> Vec<&nabedra_protocol::plan::Files> {
+    use nabedra_protocol::plan::{Source, Step};
+    let mut found = Vec::new();
+    let mut open = vec![plan];
+    while let Some(plan) = open.pop() {
+        if let Source::Files(files) = &plan.from
+            && !found.contains(&files)
+        {
+            found.push(files);
+        }
+        open.extend(plan.steps.iter().filter_map(|step| match step {
+            Step::Join { with, .. } | Step::Union(with) => Some(&**with),
+            _ => None,
+        }));
+    }
+    found
+}
+
+/// Some files as all the tables of a query.
+pub(crate) fn outside_tables(
+    pool: &WorkerPool,
+    outside: Outside,
+) -> Result<(Tables, Arc<Outside>), ProtocolError> {
+    let memory = pool.scheduler().charge_memory(0, outside.memory())?;
+    let table = outside_table(outside)?;
+    let outside = table.outside.clone().expect("it was made of files");
+    let tables = BTreeMap::from([(table.descriptor.id, table)]);
+    Ok((Tables::new(tables, vec![memory]), outside))
+}
+
+/// Files of other systems as a table of a query.
+fn outside_table(outside: Outside) -> Result<Table, ProtocolError> {
+    Ok(Table {
+        descriptor: Arc::new(outside.table()?),
+        shards: Arc::default(),
+        part: None,
+        outside: Some(Arc::new(outside)),
+    })
 }
 
 /// The files of a table in the order of their keys, with the memory that their list takes.

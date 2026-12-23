@@ -218,6 +218,21 @@ impl<S> Asked<'_, S> {
     where
         S: Store<B>,
     {
+        match self.store_once(fit.clone(), meets, to.clone()).await {
+            Err(_) if self.tables.again() => self.store_once(fit, meets, to).await,
+            done => done,
+        }
+    }
+
+    async fn store_once<B: ObjectStore + 'static>(
+        &self,
+        fit: Fit,
+        meets: bool,
+        to: To,
+    ) -> Result<Made, ProtocolError>
+    where
+        S: Store<B>,
+    {
         let query = Query::for_table(self.plan.plan(), &self.tables, &fit)?;
         let away = self.gather(&query).await?;
         let (store, handle) = (self.store.clone(), tokio::runtime::Handle::current());

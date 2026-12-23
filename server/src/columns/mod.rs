@@ -17,7 +17,7 @@ use std::sync::Arc;
 mod build;
 pub mod files;
 mod gzip;
-mod pages;
+pub(crate) mod pages;
 pub(crate) mod pieces;
 pub mod result;
 mod snappy;

@@ -26,6 +26,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                     .await
                     .map(ExecuteResult::Descriptor);
             }
+            Operation::DescribeFiles(payload) => return ExecuteResult::files(payload).await,
             Operation::List(_) => return self.list().await.map(ExecuteResult::Descriptors),
             Operation::ListPage(payload) => {
                 return self

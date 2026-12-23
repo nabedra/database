@@ -10,6 +10,8 @@ mod decision;
 mod decision_index;
 mod history;
 mod listing;
+#[cfg(feature = "olap")]
+mod loaded;
 mod publication;
 mod range_index;
 mod table_control;
@@ -28,6 +30,9 @@ pub use table_control::*;
 pub mod http;
 mod manifest;
 pub use http::HttpStore;
+#[cfg(feature = "olap")]
+#[cfg_attr(not(feature = "s3"), path = "storage/no_outside.rs")]
+pub(crate) mod outside;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub use manifest::*;

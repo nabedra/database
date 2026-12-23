@@ -365,7 +365,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             return Err(identity_conflict());
         }
 
-        if matches!(&request.operation, Operation::Save(_)) {
+        if matches!(&request.operation, Operation::Save(_) | Operation::Load(_)) {
             if let MutationAdmission::Queued(Some(captured)) = admission
                 && binding.admitted_schema() != Some(captured)
             {
@@ -514,15 +514,16 @@ impl<B: ObjectStore + 'static> Engine<B> {
             others: None,
             guard: &guard,
         };
-        let Operation::Save(payload) = &request.operation else {
-            return Err(unavailable());
+        let (work, tables) = match &request.operation {
+            Operation::Save(payload) => (Work::Save(payload), plan_tables(payload.plan.plan())),
+            Operation::Load(payload) => (Work::Load(payload), Vec::new()),
+            _ => return Err(unavailable()),
         };
-        let tables = plan_tables(payload.plan.plan());
         let pins = pin_at_one_moment(storage, &tables, |table| {
             storage.pin_table_reader(table, fence, nabedra_rt::ids::uuid_v4())
         })
         .await?;
-        let answer = Box::pin(save.save(request, body, payload, binding, &pins)).await;
+        let answer = Box::pin(save.save(request, body, work, binding, &pins)).await;
         for pin in &pins {
             self.release_operation_pin(Some(pin)).await.ok();
         }

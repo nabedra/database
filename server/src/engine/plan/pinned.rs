@@ -68,7 +68,7 @@ impl PinnedPlan {
         storage: &Storage<B>,
         pool: &WorkerPool,
     ) -> Result<bool, ProtocolError> {
-        let tables = tables(storage, pool, &self.pins).await?;
+        let tables = tables(storage, pool, &self.pins, self.plan.plan()).await?;
         Ok(Query::new(self.plan.plan(), &tables)?.row_by_row())
     }
 }

@@ -58,6 +58,32 @@ fn walk(
             let table = &tables[table];
             let every = table.columns();
             let columns: Vec<_> = read.iter().map(|at| every[*at].clone()).collect();
+            let names = columns.iter().map(|column| column.name.clone());
+            let names = listed("column", "columns", names);
+            let mut met = String::new();
+            if !all.is_empty() {
+                met = format!("; keep rows where {}", conditions(all, &columns));
+            }
+            if let Some(outside) = &table.outside {
+                let files = table.outside_files(outside);
+                let bytes = files.iter().map(|file| outside.files[*file].size).sum();
+                reads.files += files.len() as u64;
+                reads.of_files += outside.files.len() as u64;
+                reads.rows += expected as u64;
+                reads.bytes += bytes;
+                let text = format!(
+                    "read files \"{}\": {} of them, {}, {names}{met}",
+                    table.descriptor.name,
+                    number(files.len() as u64),
+                    size(bytes),
+                );
+                lines.push(Line {
+                    depth,
+                    text,
+                    expected,
+                });
+                return;
+            }
             let files = chosen(table, read, &columns, all);
             let (mut rows, mut bytes) = (0, 0);
             for file in &files {
@@ -69,23 +95,14 @@ fn walk(
             reads.rows += rows;
             reads.bytes += bytes;
             expected = expected.min(rows as f64);
-            let mut text = format!(
-                "read \"{}\": {} of {} files, {} rows, {}, {}",
+            format!(
+                "read \"{}\": {} of {} files, {} rows, {}, {names}{met}",
                 table.descriptor.name,
                 number(files.len() as u64),
                 number(table.shards.len() as u64),
                 number(rows),
                 size(bytes),
-                listed(
-                    "column",
-                    "columns",
-                    columns.iter().map(|column| column.name.clone())
-                ),
-            );
-            if !all.is_empty() {
-                let _ = write!(text, "; keep rows where {}", conditions(all, &columns));
-            }
-            text
+            )
         }
         Node::Filter { all, .. } => format!("keep rows where {}", conditions(all, &tree.columns)),
         Node::Project { .. } => {
@@ -328,6 +345,9 @@ impl Report {
                 );
             }
             text.push('\n');
+            if let Some(skipped) = seen.outside.get().and_then(|one| one.skipped_text()) {
+                let _ = writeln!(text, "     {}{skipped}", "  ".repeat(step.depth));
+            }
         }
         text.push_str("The time of a step is that of all its threads together.\n");
         if let Some(cause) = cause(steps) {

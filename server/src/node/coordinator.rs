@@ -604,6 +604,7 @@ async fn execute_inner(
         Operation::ListPage(p) => {
             ExecuteResult::TableListPage(engine::membership_page(&storage, &ns, p).await?)
         }
+        Operation::DescribeFiles(p) => ExecuteResult::files(p).await?,
         op @ (Operation::CollectPlan(_) | Operation::CountPlan(_) | Operation::ExplainPlan(_)) => {
             let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
             let scans = Scans {
@@ -821,8 +822,13 @@ async fn mutate(
     if let Operation::Create(payload) = &request.operation {
         return create(peers, storage, &request, bytes, &binding, budget, payload).await;
     }
-    if let Operation::Save(payload) = &request.operation {
-        return save(peers, storage, &request, bytes, lease, &binding, payload).await;
+    let work = match &request.operation {
+        Operation::Save(payload) => Some(engine::Work::Save(payload)),
+        Operation::Load(payload) => Some(engine::Work::Load(payload)),
+        _ => None,
+    };
+    if let Some(work) = work {
+        return save(peers, storage, &request, bytes, lease, &binding, work).await;
     }
     let id = binding.table_id();
     let operation = &request.operation;
@@ -883,10 +889,14 @@ async fn save(
     bytes: &[u8],
     lease: &mut PayloadLease,
     binding: &TableRequestBinding,
-    payload: &protocol::SavePayload,
+    work: engine::Work<'_>,
 ) -> Result<EncodedResponse> {
     use super::queue_runtime::{pin_at_one_moment, plan_tables, release_pin};
-    let pins = pin_at_one_moment(storage, &plan_tables(payload.plan.plan()), |table| {
+    let tables = match work {
+        engine::Work::Save(payload) => plan_tables(payload.plan.plan()),
+        engine::Work::Load(_) => Vec::new(),
+    };
+    let pins = pin_at_one_moment(storage, &tables, |table| {
         storage.pin_table_reader(table, peers.fence, nabedra_rt::ids::uuid_v4())
     })
     .await?;
@@ -911,7 +921,7 @@ async fn save(
             others: Some(&scans),
             guard: &guard,
         };
-        Box::pin(save.save(request, bytes, payload, binding, &pins)).await
+        Box::pin(save.save(request, bytes, work, binding, &pins)).await
     }
     .await;
     for pin in &pins {
