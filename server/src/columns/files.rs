@@ -2,7 +2,11 @@
 //!
 //! A file's own types decide: the machine's time zone is never asked, and a time without a zone is taken
 //! as UTC. What the contract has no type for is refused with the column's name before a value is read.
-use super::{ITEM, data_type, field, pages, too_large};
+use super::{
+    ITEM, data_type, field,
+    pages::{self, Pages, Source},
+    pieces::Pieces,
+};
 use crate::protocol::{ColumnType, ErrorCode, Outcome, ProtocolError, Typed};
 use arrow_array::{
     Array, ArrayRef, Date32Array, Decimal128Array, Int16Array, Int32Array, Int64Array, ListArray,
@@ -10,65 +14,83 @@ use arrow_array::{
     TimestampMillisecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use bytes::Bytes;
 use nabedra_protocol::{
     check::Column,
     values::{MAX_DATE, MAX_TIMESTAMP, MIN_DATE, MIN_TIMESTAMP},
 };
 use parquet::{
-    arrow::arrow_reader::{
-        ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
-        ParquetRecordBatchReaderBuilder,
+    arrow::{
+        ProjectionMask,
+        arrow_reader::{
+            ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader, RowGroups,
+            statistics::StatisticsConverter,
+        },
+        parquet_to_arrow_field_levels,
     },
     basic::{Compression, LogicalType, Type as Physical},
+    column::page::{PageIterator, PageReader},
+    errors::ParquetError,
     file::metadata::{
-        ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataBuilder, ParquetMetaDataReader,
-        RowGroupMetaData,
+        ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
     },
     schema::types::Type,
 };
-use std::sync::Arc;
+use std::{
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
-/// The rows of one file, in batches whose arrays are the ones a table's columns have.
-pub struct FileReader {
-    columns: Vec<Column>,
-    schema: Arc<Schema>,
-    reader: ParquetRecordBatchReader,
+/// What the end of a file says about it.
+pub struct Foreign {
+    metadata: Arc<ParquetMetaData>,
+    fields: Fields,
+    columns: Vec<Result<Column, ProtocolError>>,
 }
 
-impl FileReader {
-    /// `limit` is the most bytes the file can take without its compression.
-    pub fn open(bytes: Bytes, batch_rows: usize, limit: usize) -> Result<Self, ProtocolError> {
-        let metadata = ParquetMetaDataReader::new()
-            .parse_and_finish(&bytes)
-            .map_err(unreadable)?;
-        for column in metadata.file_metadata().schema().get_fields() {
-            refuse_logical_types(column, column.name())?;
+/// What is needed at the end of a file to know its columns and where they are.
+pub enum Footer {
+    /// More bytes, from this place on.
+    From(u64),
+    File(Box<Foreign>),
+}
+
+impl Foreign {
+    /// Reads the last bytes of a file with `length` bytes.
+    pub fn from_end(end: &Bytes, length: u64) -> Result<Footer, ProtocolError> {
+        guarded(|| Self::parse(end, length))
+    }
+
+    fn parse(end: &Bytes, length: u64) -> Result<Footer, ProtocolError> {
+        let mut reader = ParquetMetaDataReader::new();
+        match reader.try_parse_sized(end, length) {
+            Ok(()) => {}
+            Err(ParquetError::NeedMoreData(bytes))
+                if (end.len() as u64) < length && bytes > end.len() =>
+            {
+                return Ok(Footer::From(length.saturating_sub(bytes as u64)));
+            }
+            Err(error) => return Err(unreadable(error)),
         }
-        let (bytes, metadata) = uncompressed(bytes, metadata, limit)?;
-        let metadata = Arc::new(metadata);
+        let metadata = Arc::new(reader.finish().map_err(unreadable)?);
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let found =
-            ArrowReaderMetadata::try_new(metadata.clone(), options.clone()).map_err(unreadable)?;
+        let found = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(unreadable)?;
+        let root = metadata.file_metadata().schema();
         // 96 bits of a day and its nanoseconds: ask for microseconds, or years past 2262 wrap around.
-        let wanted: Vec<Field> = found
+        let fields: Vec<Field> = found
             .schema()
             .fields()
             .iter()
-            .zip(metadata.file_metadata().schema().get_fields())
+            .zip(root.get_fields())
             .map(|(field, column)| microseconds(field, column))
             .collect();
-        let found = ArrowReaderMetadata::try_new(
-            metadata,
-            options.with_schema(Arc::new(Schema::new(wanted))),
-        )
-        .map_err(unreadable)?;
-        let columns = found
-            .schema()
-            .fields()
+        let columns = fields
             .iter()
-            .map(|field| {
+            .zip(root.get_fields())
+            .map(|(field, column)| {
+                refuse_logical_types(column, column.name())?;
                 let typed = contract_type(field, field.name())?;
                 Ok(Column {
                     name: field.name().clone(),
@@ -76,26 +98,307 @@ impl FileReader {
                     nullable: typed.nullable,
                 })
             })
-            .collect::<Result<Vec<_>, ProtocolError>>()?;
-        let schema = Arc::new(Schema::new(
-            columns
-                .iter()
-                .map(|column| field(&column.name, &column.typed()))
-                .collect::<Vec<_>>(),
-        ));
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, found)
-            .with_batch_size(batch_rows)
-            .build()
-            .map_err(unreadable)?;
-        Ok(Self {
+            .collect();
+        Ok(Footer::File(Box::new(Self {
+            metadata,
+            fields: fields.into(),
             columns,
-            schema,
-            reader,
+        })))
+    }
+
+    /// Its columns, or why there is no type for one.
+    pub fn columns(&self) -> &[Result<Column, ProtocolError>] {
+        &self.columns
+    }
+
+    /// The place of a column, by its name.
+    pub fn place(&self, name: &str) -> Option<usize> {
+        self.fields.iter().position(|field| field.name() == name)
+    }
+
+    pub fn groups(&self) -> usize {
+        self.metadata.num_row_groups()
+    }
+
+    pub fn rows(&self, group: usize) -> usize {
+        self.metadata.row_group(group).num_rows().max(0) as usize
+    }
+
+    fn leaves(&self, columns: &[usize]) -> impl Iterator<Item = usize> {
+        let schema = self.metadata.file_metadata().schema_descr();
+        let mask = ProjectionMask::roots(schema, columns.iter().copied());
+        (0..schema.num_columns()).filter(move |leaf| mask.leaf_included(*leaf))
+    }
+
+    /// Where the bytes of a row group start.
+    pub fn start(&self, group: usize) -> u64 {
+        let chunks = self.metadata.row_group(group).columns().iter();
+        let starts = chunks.map(|chunk| first_page(chunk).max(0) as u64);
+        starts.min().unwrap_or_default()
+    }
+
+    /// Where the bytes of some columns of a row group are, and how many they are without compression.
+    pub fn ranges(
+        &self,
+        group: usize,
+        columns: &[usize],
+        length: u64,
+    ) -> Result<(Vec<Range<u64>>, u64), ProtocolError> {
+        let mut size = 0u64;
+        let group = self.metadata.row_group(group);
+        let ranges = self.leaves(columns).map(|leaf| {
+            let chunk = group.column(leaf);
+            if !pages::is_known(chunk.compression()) {
+                return Err(refused(&format!(
+                    "column \"{}\" is compressed with {}, and Parquet files are read with snappy, gzip \
+                     or zstd, or without compression",
+                    chunk.column_path().string(),
+                    codec(chunk.compression())
+                )));
+            }
+            size = size.saturating_add(chunk.uncompressed_size().max(0) as u64);
+            chunk_range(chunk, length).ok_or_else(damaged)
+        });
+        Ok((ranges.collect::<Result<_, _>>()?, size))
+    }
+
+    /// The smallest and the largest value of a column in a row group, when the file says them and they
+    /// mean the same everywhere.
+    pub fn bounds(&self, group: usize, column: usize) -> Option<(ArrayRef, ArrayRef)> {
+        guarded(|| Ok(self.read_bounds(group, column))).ok()?
+    }
+
+    fn read_bounds(&self, group: usize, column: usize) -> Option<(ArrayRef, ArrayRef)> {
+        let Column { name, ty, .. } = self.columns[column].as_ref().ok()?;
+        // Nobody says whether there is a NaN, and old files compare text by signed bytes.
+        if matches!(
+            ty,
+            ColumnType::Float32 | ColumnType::Float64 | ColumnType::List(_) | ColumnType::Record(_)
+        ) {
+            return None;
+        }
+        let leaf = self.leaves(&[column]).next()?;
+        let group = self.metadata.row_group(group);
+        let statistics = group.column(leaf).statistics()?;
+        if statistics.is_min_max_deprecated() && matches!(ty, ColumnType::Utf8 | ColumnType::Bytes)
+        {
+            return None;
+        }
+        let schema = Schema::new(self.fields.clone());
+        let root = self.metadata.file_metadata().schema_descr();
+        let converter = StatisticsConverter::try_new(name, &schema, root).ok()?;
+        let low = converter.row_group_mins([group]).ok()?;
+        let high = converter.row_group_maxes([group]).ok()?;
+        Some((
+            convert(&low, ty, name).ok()?,
+            convert(&high, ty, name).ok()?,
+        ))
+    }
+
+    /// Reads some columns of a row group, in this order. They need a type.
+    pub(crate) fn read(
+        &self,
+        group: usize,
+        columns: &[usize],
+        source: &Source,
+        batch_rows: usize,
+    ) -> Result<GroupRows, ProtocolError> {
+        let found: Vec<Column> = columns
+            .iter()
+            .map(|at| self.columns[*at].clone())
+            .collect::<Result<_, _>>()?;
+        let schema = found
+            .iter()
+            .map(|column| field(&column.name, &column.typed()))
+            .collect::<Vec<_>>();
+        let mask = ProjectionMask::roots(
+            self.metadata.file_metadata().schema_descr(),
+            columns.iter().copied(),
+        );
+        let root = self.metadata.file_metadata().schema_descr();
+        let levels =
+            parquet_to_arrow_field_levels(root, mask, Some(&self.fields)).map_err(unreadable)?;
+        let rows = Group {
+            metadata: Arc::clone(&self.metadata),
+            group,
+            source: source.clone(),
+        };
+        let reader = guarded(|| {
+            ParquetRecordBatchReader::try_new_with_row_groups(&levels, &rows, batch_rows, None)
+                .map_err(unreadable)
+        })?;
+        // The crate gives them in the order of the file.
+        let mut order: Vec<usize> = columns.to_vec();
+        order.sort_unstable();
+        let order = columns
+            .iter()
+            .map(|at| order.partition_point(|one| one < at))
+            .collect();
+        Ok(GroupRows {
+            columns: found,
+            order,
+            schema: Arc::new(Schema::new(schema)),
+            reader: Some(reader),
+            left: self.rows(group),
+        })
+    }
+}
+
+fn first_page(chunk: &ColumnChunkMetaData) -> i64 {
+    chunk
+        .dictionary_page_offset()
+        .filter(|offset| *offset > 0 && *offset < chunk.data_page_offset())
+        .unwrap_or(chunk.data_page_offset())
+}
+
+fn chunk_range(chunk: &ColumnChunkMetaData, length: u64) -> Option<Range<u64>> {
+    let start = u64::try_from(first_page(chunk)).ok()?;
+    let end = start.checked_add(u64::try_from(chunk.compressed_size()).ok()?)?;
+    (end <= length).then_some(start..end)
+}
+
+/// One row group, for the Parquet crate.
+struct Group {
+    metadata: Arc<ParquetMetaData>,
+    group: usize,
+    source: Source,
+}
+
+impl RowGroups for Group {
+    fn num_rows(&self) -> usize {
+        self.metadata.row_group(self.group).num_rows().max(0) as usize
+    }
+
+    fn column_chunks(&self, leaf: usize) -> parquet::errors::Result<Box<dyn PageIterator>> {
+        let wrong = || ParquetError::General("it is damaged".into());
+        let chunk = self.metadata.row_group(self.group).column(leaf);
+        let range = chunk_range(chunk, self.source.pieces.length()).ok_or_else(wrong)?;
+        let pages = Pages::new(self.source.clone(), range, chunk.compression());
+        Ok(Box::new(One(Some(pages.ok_or_else(wrong)?))))
+    }
+
+    fn row_groups(&self) -> Box<dyn Iterator<Item = &RowGroupMetaData> + '_> {
+        Box::new(std::iter::once(self.metadata.row_group(self.group)))
+    }
+
+    fn metadata(&self) -> &ParquetMetaData {
+        &self.metadata
+    }
+}
+
+struct One(Option<Pages>);
+
+impl Iterator for One {
+    type Item = parquet::errors::Result<Box<dyn PageReader>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.take().map(|pages| Ok(Box::new(pages) as _))
+    }
+}
+
+impl PageIterator for One {}
+
+/// The rows of a row group, in batches whose arrays are the ones a table's columns have.
+pub struct GroupRows {
+    columns: Vec<Column>,
+    /// Where each column is in what the crate gives.
+    order: Vec<usize>,
+    schema: Arc<Schema>,
+    /// Gone after an error.
+    reader: Option<ParquetRecordBatchReader>,
+    /// Rows that have to come yet.
+    left: usize,
+}
+
+impl GroupRows {
+    fn give(&mut self) -> Result<Option<RecordBatch>, ProtocolError> {
+        let Some(mut reader) = self.reader.take() else {
+            return Ok(None);
+        };
+        let next = guarded(|| Ok(reader.next().map(|batch| (batch, reader))))?;
+        let Some((batch, reader)) = next else {
+            return match self.left {
+                0 => Ok(None),
+                _ => Err(damaged()),
+            };
+        };
+        let batch = batch.map_err(unreadable)?;
+        self.left = self
+            .left
+            .checked_sub(batch.num_rows())
+            .ok_or_else(damaged)?;
+        let columns = self
+            .order
+            .iter()
+            .zip(&self.columns)
+            .map(|(at, column)| convert(batch.column(*at), &column.ty, &column.name))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.reader = Some(reader);
+        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+        RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)
+            .map(Some)
+            .map_err(unreadable)
+    }
+}
+
+impl Iterator for GroupRows {
+    type Item = Result<RecordBatch, ProtocolError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.give().transpose()
+    }
+}
+
+/// All the rows of a file that is in memory.
+pub struct FileReader {
+    file: Foreign,
+    columns: Vec<Column>,
+    source: Source,
+    batch_rows: usize,
+    group: usize,
+    rows: Option<GroupRows>,
+}
+
+impl FileReader {
+    pub fn open(bytes: Bytes, batch_rows: usize) -> Result<Self, ProtocolError> {
+        let Footer::File(file) = Foreign::from_end(&bytes, bytes.len() as u64)? else {
+            return Err(damaged());
+        };
+        let columns = file.columns().iter().cloned().collect::<Result<_, _>>()?;
+        Ok(Self {
+            file: *file,
+            columns,
+            source: Source {
+                pieces: Pieces::whole(bytes),
+                fetch: None,
+            },
+            batch_rows,
+            group: 0,
+            rows: None,
         })
     }
 
     pub fn columns(&self) -> &[Column] {
         &self.columns
+    }
+
+    fn open_group(&mut self) -> Result<Option<GroupRows>, ProtocolError> {
+        if self.group == self.file.groups() {
+            return Ok(None);
+        }
+        let every: Vec<_> = (0..self.columns.len()).collect();
+        // Says which codec it is when it can't be read.
+        let length = self.source.pieces.length();
+        self.file.ranges(self.group, &every, length)?;
+        // A query looks at these first.
+        for column in &every {
+            self.file.bounds(self.group, *column);
+        }
+        self.group += 1;
+        let rows = self
+            .file
+            .read(self.group - 1, &every, &self.source, self.batch_rows);
+        rows.map(Some)
     }
 }
 
@@ -103,22 +406,24 @@ impl Iterator for FileReader {
     type Item = Result<RecordBatch, ProtocolError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let batch = match self.reader.next()? {
-            Ok(batch) => batch,
-            Err(error) => return Some(Err(unreadable(error))),
-        };
-        let columns = batch
-            .columns()
-            .iter()
-            .zip(&self.columns)
-            .map(|(array, column)| convert(array, &column.ty, &column.name))
-            .collect::<Result<Vec<_>, _>>();
-        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-        Some(columns.and_then(|columns| {
-            RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)
-                .map_err(unreadable)
-        }))
+        loop {
+            if let Some(rows) = &mut self.rows
+                && let Some(batch) = rows.next()
+            {
+                return Some(batch);
+            }
+            self.rows = match self.open_group() {
+                Ok(Some(rows)) => Some(rows),
+                Ok(None) => return None,
+                Err(error) => return Some(Err(error)),
+            };
+        }
     }
+}
+
+/// The Parquet crate stops with a panic at some damaged files. For a query that is an error like others.
+fn guarded<T>(work: impl FnOnce() -> Result<T, ProtocolError>) -> Result<T, ProtocolError> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(damaged()))
 }
 
 fn unreadable(error: impl std::fmt::Display) -> ProtocolError {
@@ -355,96 +660,6 @@ fn timestamps(array: &ArrayRef, unit: TimeUnit, column: &str) -> Result<ArrayRef
     Ok(Arc::new(
         changed.with_data_type(data_type(&ColumnType::Timestamp)),
     ))
-}
-
-/// The file without compression, and metadata that says where its chunks are now.
-fn uncompressed(
-    bytes: Bytes,
-    metadata: ParquetMetaData,
-    limit: usize,
-) -> Result<(Bytes, ParquetMetaData), ProtocolError> {
-    let plain = |chunk: &ColumnChunkMetaData| chunk.compression() == Compression::UNCOMPRESSED;
-    let mut groups = metadata.row_groups().iter();
-    if groups.all(|group| group.columns().iter().all(plain)) {
-        if bytes.len() > limit {
-            return Err(over(limit));
-        }
-        return Ok((bytes, metadata));
-    }
-    let mut out = Vec::new();
-    let mut groups = Vec::with_capacity(metadata.num_row_groups());
-    for group in metadata.row_groups() {
-        let mut columns = Vec::with_capacity(group.num_columns());
-        for chunk in group.columns() {
-            let first = chunk
-                .dictionary_page_offset()
-                .filter(|offset| *offset > 0 && *offset < chunk.data_page_offset())
-                .unwrap_or(chunk.data_page_offset());
-            let start = usize::try_from(first).map_err(|_| damaged())?;
-            let length = usize::try_from(chunk.compressed_size()).map_err(|_| damaged())?;
-            let pages = start
-                .checked_add(length)
-                .and_then(|end| bytes.get(start..end))
-                .ok_or_else(damaged)?;
-            let name = chunk.column_path().string();
-            let pages = pages::uncompress(pages, chunk.compression(), limit.saturating_sub(out.len()))
-                .map_err(|refusal| match refusal {
-                    pages::Refusal::Damaged => damaged(),
-                    pages::Refusal::TooLarge => over(limit),
-                    pages::Refusal::Codec => refused(&format!(
-                        "column \"{name}\" is compressed with {}, and Parquet files are read with snappy \
-                         or without compression",
-                        codec(chunk.compression())
-                    )),
-                })?;
-            let at = out.len() as i64;
-            // The first page of the chunk is its dictionary, when it has one.
-            let data = if first == chunk.data_page_offset() {
-                at
-            } else {
-                at + dictionary_length(&pages).ok_or_else(damaged)? as i64
-            };
-            columns.push(
-                chunk
-                    .clone()
-                    .into_builder()
-                    .set_compression(Compression::UNCOMPRESSED)
-                    .set_total_compressed_size(pages.len() as i64)
-                    .set_total_uncompressed_size(pages.len() as i64)
-                    .set_dictionary_page_offset((data != at).then_some(at))
-                    .set_data_page_offset(data)
-                    .set_offset_index_offset(None)
-                    .set_offset_index_length(None)
-                    .set_column_index_offset(None)
-                    .set_column_index_length(None)
-                    .set_bloom_filter_offset(None)
-                    .set_bloom_filter_length(None)
-                    .build()
-                    .map_err(|_| damaged())?,
-            );
-            out.extend(pages);
-        }
-        groups.push(
-            RowGroupMetaData::builder(metadata.file_metadata().schema_descr_ptr())
-                .set_num_rows(group.num_rows())
-                .set_total_byte_size(group.total_byte_size())
-                .set_column_metadata(columns)
-                .build()
-                .map_err(|_| damaged())?,
-        );
-    }
-    let metadata = ParquetMetaDataBuilder::new(metadata.file_metadata().clone())
-        .set_row_groups(groups)
-        .build();
-    Ok((out.into(), metadata))
-}
-
-fn dictionary_length(pages: &[u8]) -> Option<usize> {
-    pages::first_page(pages)
-}
-
-fn over(limit: usize) -> ProtocolError {
-    too_large(&format!("the file takes more than {limit} bytes"))
 }
 
 fn codec(codec: Compression) -> String {

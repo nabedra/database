@@ -100,6 +100,18 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let store = self.storage();
         operation.validate_for_table(table)?;
         let pool = self.worker_pool();
+        if !table.is_keyed() {
+            let (index, result) = super::insert_after(
+                self,
+                pool,
+                base,
+                operation,
+                decision_id,
+                self.partition_size(),
+            )
+            .await?;
+            return Ok((result, index));
+        }
         let index = open_accounted_index(store, pool, table_id, &base.index, false).await?;
         let mut jobs: Vec<(RangeIndexPosition, Change)> = Vec::new();
         let mut prefetched = None;
@@ -206,7 +218,9 @@ impl<B: ObjectStore + 'static> Engine<B> {
                                 self.partition_size(),
                             )?
                             .min(task_budget);
-                            with_task_limit(budget, || check_task_memory(4 * file.byte_size))?;
+                            if !snapshot::is_large(table, file) {
+                                with_task_limit(budget, || check_task_memory(4 * file.byte_size))?;
+                            }
                             budget
                         }
                         None if empty => task_budget,

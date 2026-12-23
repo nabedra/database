@@ -1917,6 +1917,7 @@ dependencies = [
  "bytes",
  "clap",
  "clock-bound-client",
+ "crc32fast",
  "futures-util",
  "hashbrown",
  "http-body",
@@ -1925,6 +1926,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "memchr",
  "mime",
  "nabedra-check",
  "nabedra-columnar",
@@ -1955,6 +1957,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "twox-hash",
  "uuid",
 ]
 

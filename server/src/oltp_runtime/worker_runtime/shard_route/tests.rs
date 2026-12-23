@@ -118,9 +118,10 @@ fn placement(group: &GroupIdentity, local: WorkerIdentity) -> SplitSourcePlaceme
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn o03_o16_c02_scoped_point_route_preserves_pinned_table_and_exact_placement() {
     nabedra_rt::time::timeout(std::time::Duration::from_secs(90), async {
-        let directory = TestDirectory(
-            std::env::temp_dir().join(format!("nabedra-scoped-point-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let directory = TestDirectory(std::env::temp_dir().join(format!(
+            "nabedra-scoped-point-{}",
+            nabedra_rt::ids::uuid_v4()
+        )));
         let runtime = WorkerRuntime::open(
             &directory.0,
             "scoped_point",

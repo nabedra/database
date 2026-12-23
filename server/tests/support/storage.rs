@@ -150,7 +150,11 @@ impl ObjectStore for Fake {
         } else {
             None
         };
-        Ok(VersionPage { versions, next })
+        Ok(VersionPage {
+            versions,
+            modified_ms: Vec::new(),
+            next,
+        })
     }
 
     async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {

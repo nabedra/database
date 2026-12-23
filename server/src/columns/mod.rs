@@ -16,10 +16,14 @@ use std::sync::Arc;
 
 mod build;
 pub mod files;
-mod pages;
+mod gzip;
+pub(crate) mod pages;
+pub(crate) mod pieces;
 pub mod result;
 mod snappy;
+pub mod unpack;
 mod write;
+mod zstd;
 
 pub(crate) use build::{Builder, read_rows_by_column};
 pub(crate) use write::Cells;
@@ -115,7 +119,7 @@ pub(crate) fn value_bytes(array: &dyn Array, start: usize, end: usize) -> usize 
 }
 
 /// How many bytes Parquet takes for a decimal: the narrowest of its two integers, or just enough bytes.
-fn decimal_width(digits: u8) -> usize {
+pub(crate) fn decimal_width(digits: u8) -> usize {
     match digits {
         ..=9 => 4,
         10..=18 => 8,

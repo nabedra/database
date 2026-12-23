@@ -26,6 +26,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                     .await
                     .map(ExecuteResult::Descriptor);
             }
+            Operation::DescribeFiles(payload) => return ExecuteResult::files(payload).await,
             Operation::List(_) => return self.list().await.map(ExecuteResult::Descriptors),
             Operation::ListPage(payload) => {
                 return self
@@ -40,6 +41,19 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .snapshot();
         operation.validate_for_table(&snapshot.descriptor)?;
         match operation {
+            Operation::Export(payload) => {
+                let (pin, target) = (pin.expect("it was looked at above"), self.partition_size());
+                super::export(
+                    self.clone(),
+                    self.worker_pool(),
+                    &payload,
+                    pin,
+                    target,
+                    None,
+                )
+                .await
+                .map(ExecuteResult::Exported)
+            }
             Operation::Get(payload) => self
                 .read_get(snapshot, payload)
                 .await
@@ -81,6 +95,10 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let Some(located) = located else {
             return Ok(None);
         };
+        if crate::snapshot::is_large(table, &located.shard.file) {
+            let pool = self.worker_pool();
+            return super::plan::one_row(self, pool, table, &located.shard, payload.key).await;
+        }
         partition::read_row(
             self.worker_pool(),
             self.storage(),

@@ -36,7 +36,7 @@ use tokio_util::io::StreamReader;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_OBJECT: usize = 80 * 1024 * 1024;
+const MAX_OBJECT: usize = crate::partition_size::MAX_ENCODED_PARTITION_BYTES;
 const MAX_KEY: usize = 4096;
 const MAX_DELETE_BATCH_BODY: usize = 8 * 1024 * 1024;
 const MAINTENANCE_PATH: &str = "/v1/maintenance";

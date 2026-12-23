@@ -196,7 +196,10 @@ async fn o14_accepted_retry_waits_for_published_ready_view() {
     assert_eq!(version.request_id, id);
     for replica in [&*owner, &follower.0] {
         let replica = replica.lock().unwrap();
-        assert_eq!(replica.frame(id).unwrap().record_version().unwrap(), version);
+        assert_eq!(
+            replica.frame(id).unwrap().record_version().unwrap(),
+            version
+        );
         let record = replica.record(id).unwrap();
         assert_eq!(replica.authority(), next);
         assert_eq!(record.version, version.version);
@@ -432,7 +435,9 @@ fn o22_c04_r01_r03_r04_f03_live_read_grants_survive_copy_and_owner_loss() {
     let id = nabedra_rt::ids::uuid_v4();
     let body = fixture.body(id);
     let context = fixture.context(id, &body);
-    let pending = owner.propose(current, body.clone(), context.clone(), 0).unwrap();
+    let pending = owner
+        .propose(current, body.clone(), context.clone(), 0)
+        .unwrap();
     let accepted = copy(&mut owner, &mut survivors, &pending).unwrap();
     copy(&mut owner, &mut survivors, &accepted);
     let running = owner.start(current, id).unwrap();
@@ -451,53 +456,110 @@ fn o22_c04_r01_r03_r04_f03_live_read_grants_survive_copy_and_owner_loss() {
         read_ts: context.read.as_ref().unwrap().storage_pin.read_ts,
     };
     let template = ReadGrant {
-        scope, owner: current.owner, worker: fixture.members[2],
-        group: nabedra_rt::ids::uuid_v4(), node: 1, ticket: Uuid::nil(), input: hash(b"scan page"),
+        scope,
+        owner: current.owner,
+        worker: fixture.members[2],
+        group: nabedra_rt::ids::uuid_v4(),
+        node: 1,
+        ticket: Uuid::nil(),
+        input: hash(b"scan page"),
     };
     let baseline = target.scheduler().usage();
     let mut running = Vec::new();
     for _ in 0..MAX_READ_GRANTS {
         let grant = target.read_attempts.open(&target, template).unwrap();
         assert!(!survivors[1].knows_read_grant(grant));
-        let set = owner.update_read_grant(current, grant, true).unwrap().unwrap();
+        let set = owner
+            .update_read_grant(current, grant, true)
+            .unwrap()
+            .unwrap();
         for worker in &mut survivors {
-            worker.install_read_grants(current, current.owner, id, set.clone()).unwrap();
+            worker
+                .install_read_grants(current, current.owner, id, set.clone())
+                .unwrap();
             assert!(worker.knows_read_grant(grant));
         }
         owner.complete_read_grant_copy(current, id, &set).unwrap();
-        let (actual, lease) = target.read_attempts.claim(grant.ticket, current.owner, grant.group, grant.node).unwrap();
+        let (actual, lease) = target
+            .read_attempts
+            .claim(grant.ticket, current.owner, grant.group, grant.node)
+            .unwrap();
         assert_eq!(actual, grant);
         running.push((grant, lease));
     }
-    assert_eq!(owner.update_read_grant(current, ReadGrant { ticket: nabedra_rt::ids::uuid_v4(), ..template }, true),
-        Err(QueueError::Overloaded));
+    assert_eq!(
+        owner.update_read_grant(
+            current,
+            ReadGrant {
+                ticket: nabedra_rt::ids::uuid_v4(),
+                ..template
+            },
+            true
+        ),
+        Err(QueueError::Overloaded)
+    );
 
-    let joiner = WorkerIdentity { worker_id: nabedra_rt::ids::uuid_v4(), incarnation: nabedra_rt::ids::uuid_v4(), ..fixture.members[2] };
-    let ticket = JoinTicket { ticket_id: nabedra_rt::ids::uuid_v4(), target: joiner, source_ready: current.ready };
+    let joiner = WorkerIdentity {
+        worker_id: nabedra_rt::ids::uuid_v4(),
+        incarnation: nabedra_rt::ids::uuid_v4(),
+        ..fixture.members[2]
+    };
+    let ticket = JoinTicket {
+        ticket_id: nabedra_rt::ids::uuid_v4(),
+        target: joiner,
+        source_ready: current.ready,
+    };
     let snapshot = owner.begin_join(current, ticket).unwrap();
-    let page = owner.join_page(current, snapshot, JoinPhase::Snapshot, None).unwrap();
+    let page = owner
+        .join_page(current, snapshot, JoinPhase::Snapshot, None)
+        .unwrap();
     let frame_header = page.record.as_ref().unwrap().decode_header().unwrap();
     assert_eq!(frame_header.read_grants.grants.len(), MAX_READ_GRANTS);
     let copy_wire = QueueRequest::JoinPage {
-        scope: fixture.scope.clone(), view: current.ready.view, page: Box::new(page.header()),
+        scope: fixture.scope.clone(),
+        view: current.ready.view,
+        page: Box::new(page.header()),
         record: Some(frame_header),
     };
     assert!(serde_json::to_vec(&copy_wire).unwrap().len() < MAX_RECORD_HEADER_BYTES);
     let mut joining = WorkerReplica::new_joining(
-        WorkerSharedResources::new(91, WorkerResources::default(), SharedResourceConfig::default()).unwrap(),
-        fixture.scope.clone(), joiner, current, fixture.members.clone(), QueueLimits {
+        WorkerSharedResources::new(
+            91,
+            WorkerResources::default(),
+            SharedResourceConfig::default(),
+        )
+        .unwrap(),
+        fixture.scope.clone(),
+        joiner,
+        current,
+        fixture.members.clone(),
+        QueueLimits {
             max_pending_requests: 20,
             max_queue_bytes_per_replica: 4 << 20,
             max_retained_result_bytes_per_worker: 1 << 20,
             result_retention_ms: 100,
-        }, ticket,
-    ).unwrap();
-    joining.install_join_page(current, current.owner, &page).unwrap();
+        },
+        ticket,
+    )
+    .unwrap();
+    joining
+        .install_join_page(current, current.owner, &page)
+        .unwrap();
     owner.seal_join(current, snapshot).unwrap();
-    let delta = owner.join_page(current, snapshot, JoinPhase::Delta, None).unwrap();
-    joining.install_join_page(current, current.owner, &delta).unwrap();
-    assert_eq!(joining.join_statement(current).unwrap(), owner.join_statement(current).unwrap());
-    assert_eq!(joining.pending_read_grants(id), owner.pending_read_grants(id));
+    let delta = owner
+        .join_page(current, snapshot, JoinPhase::Delta, None)
+        .unwrap();
+    joining
+        .install_join_page(current, current.owner, &delta)
+        .unwrap();
+    assert_eq!(
+        joining.join_statement(current).unwrap(),
+        owner.join_statement(current).unwrap()
+    );
+    assert_eq!(
+        joining.pending_read_grants(id),
+        owner.pending_read_grants(id)
+    );
     drop(joining);
 
     // The previous owner exits before producing a result, while its exact
@@ -511,35 +573,66 @@ fn o22_c04_r01_r03_r04_f03_live_read_grants_survive_copy_and_owner_loss() {
     let next = QueueAuthority {
         owner: fixture.members[1],
         ready: ReadyMembership {
-            view: AuthorityView { owner_term: 2, membership_revision: 2, ..current.ready.view },
-            ready_root: ready.finish(), ready_count: ready.count(),
+            view: AuthorityView {
+                owner_term: 2,
+                membership_revision: 2,
+                ..current.ready.view
+            },
+            ready_root: ready.finish(),
+            ready_count: ready.count(),
         },
     };
     for survivor in &mut survivors {
-        survivor.fenced_takeover(current, next, members.clone()).unwrap();
+        survivor
+            .fenced_takeover(current, next, members.clone())
+            .unwrap();
         assert_eq!(survivor.pending_read_grants(id).len(), MAX_READ_GRANTS);
     }
-    assert_eq!(survivors[0].start(next, id).unwrap_err(), QueueError::Unavailable);
+    assert_eq!(
+        survivors[0].start(next, id).unwrap_err(),
+        QueueError::Unavailable
+    );
     for (grant, _) in &running {
         assert!(target.read_attempts.settle(*grant).is_err());
-        assert!(target.read_attempts.claim(grant.ticket, next.owner, grant.group, grant.node).is_err());
+        assert!(
+            target
+                .read_attempts
+                .claim(grant.ticket, next.owner, grant.group, grant.node)
+                .is_err()
+        );
     }
     for (grant, lease) in running {
-        let forged = ReadGrant { input: hash(b"different input"), ..grant };
+        let forged = ReadGrant {
+            input: hash(b"different input"),
+            ..grant
+        };
         assert!(target.read_attempts.settle(forged).is_err());
-        assert_eq!(survivors[0].update_read_grant(next, forged, false), Err(QueueError::Conflict));
+        assert_eq!(
+            survivors[0].update_read_grant(next, forged, false),
+            Err(QueueError::Conflict)
+        );
         drop(lease);
         target.read_attempts.settle(grant).unwrap();
-        let cleared = survivors[0].update_read_grant(next, grant, false).unwrap().unwrap();
-        survivors[1].install_read_grants(next, next.owner, id, cleared.clone()).unwrap();
+        let cleared = survivors[0]
+            .update_read_grant(next, grant, false)
+            .unwrap()
+            .unwrap();
+        survivors[1]
+            .install_read_grants(next, next.owner, id, cleared.clone())
+            .unwrap();
         assert!(survivors[0].has_read_grants(id));
-        survivors[0].complete_read_grant_copy(next, id, &cleared).unwrap();
+        survivors[0]
+            .complete_read_grant_copy(next, id, &cleared)
+            .unwrap();
     }
     assert_eq!(target.scheduler().usage()[0].2, baseline[0].2 - 256);
     assert!(!survivors[0].has_read_grants(id));
     assert!(!survivors[1].has_read_grants(id));
     assert_eq!(survivors[0].record(id).unwrap().sequence, sequence);
-    assert_eq!(survivors[0].record(id).unwrap().pinned_catalog.as_ref(), Some(&accepted_context));
+    assert_eq!(
+        survivors[0].record(id).unwrap().pinned_catalog.as_ref(),
+        Some(&accepted_context)
+    );
     let [mut owner, survivor] = survivors;
     let recovered = owner.resume(next, id).unwrap();
     copy(&mut owner, &mut [survivor], &recovered);
@@ -550,7 +643,10 @@ fn o22_c04_r01_r03_r04_f03_live_read_grants_survive_copy_and_owner_loss() {
     drop(target);
     let cold = Fixture::new(1);
     let restarted = cold.replica(0);
-    assert_ne!(restarted.authority().ready.view.run_id, current.ready.view.run_id);
+    assert_ne!(
+        restarted.authority().ready.view.run_id,
+        current.ready.view.run_id
+    );
     assert!(restarted.record(id).is_none());
     assert!(!restarted.has_read_grants(id));
 }
@@ -1009,9 +1105,13 @@ fn r01_r02_removal_copy_resumes_exact_ack_cursor_after_cancel_and_lost_reply() {
         if let Some(frame) = frame {
             let environment = source.install_environment(current, current.owner).unwrap();
             let prepared = PreparedInstall::prepare(environment, &frame).unwrap();
-            source.merge_removal_record(ticket, worker, after, prepared, None).unwrap();
+            source
+                .merge_removal_record(ticket, worker, after, prepared, None)
+                .unwrap();
         } else {
-            source.acknowledge_removal_inventory(ticket, worker, after).unwrap();
+            source
+                .acknowledge_removal_inventory(ticket, worker, after)
+                .unwrap();
         }
     }
     let root = source.begin_removal(current, ticket).unwrap();
@@ -1157,7 +1257,8 @@ fn b02_r01_queue_latency_consumes_the_first_dispatch_and_drops_fenced_waits() {
     let fixture = Fixture::new(3);
     let mut owner = fixture.replica(0);
     let mut replicas = [fixture.replica(1), fixture.replica(2)];
-    let stats = |replica: &WorkerReplica| serde_json::to_value(replica.queue_latency_stats()).unwrap();
+    let stats =
+        |replica: &WorkerReplica| serde_json::to_value(replica.queue_latency_stats()).unwrap();
     let samples = |replica: &WorkerReplica| {
         stats(replica)["bucket_counts"]
             .as_array()
@@ -1384,7 +1485,9 @@ fn q06_o14_o23_terminal_confirmation_requires_the_exact_ready_view_and_version()
     let running = owner.start(previous, id).unwrap();
     copy(&mut owner, &mut replicas, &running);
     let response = format!(r#"{{"request_id":"{id}","data":["exact"]}}"#).into_bytes();
-    let terminal = owner.finish(previous, id, 200, response.clone(), 2).unwrap();
+    let terminal = owner
+        .finish(previous, id, 200, response.clone(), 2)
+        .unwrap();
     let previous_version = terminal.record_version().unwrap();
     assert_eq!(
         owner.confirm_terminal_copy(previous, previous_version),
@@ -2030,25 +2133,39 @@ fn o13_q06_delayed_install_cannot_restore_retired_terminal_and_new_sequences_ski
     let (id, tentative) = propose(&mut owner);
     let accepted = copy(&mut owner, &mut peers, &tentative).unwrap();
     copy(&mut owner, &mut peers, &accepted);
-    let response = serde_json::to_vec(&serde_json::json!({ "request_id": id, "data": [] })).unwrap();
+    let response =
+        serde_json::to_vec(&serde_json::json!({ "request_id": id, "data": [] })).unwrap();
     let terminal = owner.finish(current, id, 200, response, 1).unwrap();
     copy(&mut owner, &mut peers, &terminal);
     let statement = owner.terminal_statement(id).unwrap();
     let [mut receiver] = peers;
     let prepare = |receiver: &WorkerReplica, frame: &RecordFrame| {
-        PreparedInstall::prepare(receiver.install_environment(current, current.owner).unwrap(), frame).unwrap()
+        PreparedInstall::prepare(
+            receiver
+                .install_environment(current, current.owner)
+                .unwrap(),
+            frame,
+        )
+        .unwrap()
     };
 
     let delayed = prepare(&receiver, &accepted);
     let header = accepted.decode_header().unwrap();
     assert_eq!(receiver.install_retirement_check(&header), None);
-    let proof = || VerifiedTerminalRetirement::test_certificate(statement.clone(), &fixture.members);
-    assert_eq!(receiver.retire(current, proof(), 100), Err(QueueError::Stale));
+    let proof =
+        || VerifiedTerminalRetirement::test_certificate(statement.clone(), &fixture.members);
+    assert_eq!(
+        receiver.retire(current, proof(), 100),
+        Err(QueueError::Stale)
+    );
     assert!(receiver.record(id).is_some());
     receiver.retire(current, proof(), 101).unwrap();
     assert_eq!(receiver.stats().charged_queue_bytes, 0);
     assert!(receiver.install_retirement_check(&header).is_some());
-    assert!(matches!(receiver.install_prepared_checked(delayed, None), Err(QueueError::Stale)));
+    assert!(matches!(
+        receiver.install_prepared_checked(delayed, None),
+        Err(QueueError::Stale)
+    ));
     assert!(receiver.record(id).is_none());
 
     // A slower earlier identity needs a strong negative certificate lookup.
@@ -2056,9 +2173,14 @@ fn o13_q06_delayed_install_cannot_restore_retired_terminal_and_new_sequences_ski
     let node_generation = receiver.install_retirement_check(&earlier.decode_header().unwrap());
     assert!(node_generation.is_some());
     let prepared = prepare(&receiver, &earlier);
-    receiver.install_prepared_checked(prepared, node_generation).unwrap();
+    receiver
+        .install_prepared_checked(prepared, node_generation)
+        .unwrap();
     let (new_id, newer) = propose(&mut owner);
-    assert_eq!(receiver.install_retirement_check(&newer.decode_header().unwrap()), None);
+    assert_eq!(
+        receiver.install_retirement_check(&newer.decode_header().unwrap()),
+        None
+    );
     let prepared = prepare(&receiver, &newer);
     receiver.install_prepared_checked(prepared, None).unwrap();
     assert!(receiver.record(new_id).is_some());
@@ -2102,7 +2224,10 @@ fn d05_live1_removed_replica_rejoins_in_place() {
         QueueAuthority {
             owner: fixture.members[0],
             ready: ReadyMembership {
-                view: AuthorityView { membership_revision: revision, ..current.ready.view },
+                view: AuthorityView {
+                    membership_revision: revision,
+                    ..current.ready.view
+                },
                 ready_root: ready.finish(),
                 ready_count: ready.count(),
             },
@@ -2110,9 +2235,13 @@ fn d05_live1_removed_replica_rejoins_in_place() {
     };
     let remaining = fixture.members[..2].to_vec();
     let next = authority(&remaining, 2);
-    owner.fenced_takeover(current, next, remaining.clone()).unwrap();
+    owner
+        .fenced_takeover(current, next, remaining.clone())
+        .unwrap();
     let mut survivor = survivor;
-    survivor.fenced_takeover(current, next, remaining.clone()).unwrap();
+    survivor
+        .fenced_takeover(current, next, remaining.clone())
+        .unwrap();
     assert_eq!(
         removed.fenced_takeover(current, next, remaining.clone()),
         Err(QueueError::Invalid)
@@ -2120,14 +2249,26 @@ fn d05_live1_removed_replica_rejoins_in_place() {
 
     // Its own Join ticket replaces the stale queue in place.
     let local = fixture.members[2];
-    let ticket = JoinTicket { ticket_id: nabedra_rt::ids::uuid_v4(), target: local, source_ready: next.ready };
-    let foreign = JoinTicket { target: fixture.members[1], ..ticket };
-    assert_eq!(removed.rejoin(next, remaining.clone(), limits, foreign), Err(QueueError::Invalid));
+    let ticket = JoinTicket {
+        ticket_id: nabedra_rt::ids::uuid_v4(),
+        target: local,
+        source_ready: next.ready,
+    };
+    let foreign = JoinTicket {
+        target: fixture.members[1],
+        ..ticket
+    };
+    assert_eq!(
+        removed.rejoin(next, remaining.clone(), limits, foreign),
+        Err(QueueError::Invalid)
+    );
     assert_eq!(
         removed.rejoin(next, fixture.members.clone(), limits, ticket),
         Err(QueueError::Invalid)
     );
-    removed.rejoin(next, remaining.clone(), limits, ticket).unwrap();
+    removed
+        .rejoin(next, remaining.clone(), limits, ticket)
+        .unwrap();
     assert_eq!(removed.authority(), next);
     assert!(removed.record(id).is_none());
     assert!(!removed.is_ready_member());
@@ -2136,14 +2277,23 @@ fn d05_live1_removed_replica_rejoins_in_place() {
     // The owner's join copy restores the accepted record, then the published
     // ready set includes the worker again.
     let snapshot = owner.begin_join(next, ticket).unwrap();
-    let page = owner.join_page(next, snapshot, JoinPhase::Snapshot, None).unwrap();
+    let page = owner
+        .join_page(next, snapshot, JoinPhase::Snapshot, None)
+        .unwrap();
     removed.install_join_page(next, next.owner, &page).unwrap();
     owner.seal_join(next, snapshot).unwrap();
-    let delta = owner.join_page(next, snapshot, JoinPhase::Delta, None).unwrap();
+    let delta = owner
+        .join_page(next, snapshot, JoinPhase::Delta, None)
+        .unwrap();
     removed.install_join_page(next, next.owner, &delta).unwrap();
-    assert_eq!(removed.join_statement(next).unwrap(), owner.join_statement(next).unwrap());
+    assert_eq!(
+        removed.join_statement(next).unwrap(),
+        owner.join_statement(next).unwrap()
+    );
     let joined = authority(&fixture.members, 3);
-    removed.fenced_takeover(next, joined, fixture.members.clone()).unwrap();
+    removed
+        .fenced_takeover(next, joined, fixture.members.clone())
+        .unwrap();
     assert!(removed.is_ready_member());
     assert_eq!(removed.record(id).unwrap().request_id, id);
 }

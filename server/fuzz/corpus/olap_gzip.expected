@@ -1,0 +1,6 @@
+cut.gz	reject
+damaged.gz	reject
+level1.gz	3797 bytes
+level9.gz	3797 bytes
+stored.gz	99 bytes
+two_members.gz	6 bytes

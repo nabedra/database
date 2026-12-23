@@ -639,6 +639,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1502,6 +1511,7 @@ dependencies = [
  "bytes",
  "clap",
  "clock-bound-client",
+ "crc32fast",
  "futures-util",
  "hashbrown",
  "http-body-util",
@@ -1509,6 +1519,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "memchr",
  "mime",
  "nabedra-columnar",
  "nabedra-protocol",
@@ -1531,6 +1542,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "twox-hash",
  "uuid",
 ]
 

@@ -58,6 +58,7 @@ fn shared() -> Result<&'static Shared, ProtocolError> {
 /// Called when a server starts: checks the settings for temporary files, and deletes the files that a
 /// killed server left.
 pub(crate) fn prepare() -> Result<(), ProtocolError> {
+    crate::engine::files::prepare()?;
     shared().map(drop)
 }
 
@@ -99,7 +100,7 @@ impl<'a, S> Asked<'a, S> {
     where
         S: Store<B>,
     {
-        let tables = tables(store.storage(), pool, pins).await?;
+        let tables = tables(store.storage(), pool, pins, plan.plan()).await?;
         Ok(Self {
             store,
             pool: pool.clone(),
@@ -109,7 +110,7 @@ impl<'a, S> Asked<'a, S> {
         })
     }
 
-    async fn gather(&self, query: &Query) -> Result<Away, ProtocolError> {
+    pub(super) async fn gather(&self, query: &Query) -> Result<Away, ProtocolError> {
         let leaves = match self.others {
             Some(_) => query.leaves(),
             None => Vec::new(),
@@ -121,7 +122,7 @@ impl<'a, S> Asked<'a, S> {
     }
 
     /// Runs `work` as a job of the pool. When the caller stops waiting, the job stops soon after.
-    async fn job<B: ObjectStore + 'static, T: Send + 'static>(
+    pub(super) async fn job<B: ObjectStore + 'static, T: Send + 'static>(
         &self,
         first: Vec<(Uuid, IndexedShard)>,
         work: impl FnOnce(&Site) -> Result<T, ProtocolError> + Send + 'static,
@@ -158,6 +159,20 @@ impl<'a, S> Asked<'a, S> {
     where
         S: Store<B>,
     {
+        match self.read_once(place.clone(), parts).await {
+            Err(_) if self.tables.again() => self.read_once(place, parts).await,
+            done => done,
+        }
+    }
+
+    async fn read_once<B: ObjectStore + 'static>(
+        &self,
+        place: Place,
+        parts: Parts,
+    ) -> Result<(Part, Option<Reader>), ProtocolError>
+    where
+        S: Store<B>,
+    {
         let query = Query::new(self.plan.plan(), &self.tables)?;
         let identity = identity(&self.plan);
         let away = self.gather(&query).await?;
@@ -179,6 +194,16 @@ impl<'a, S> Asked<'a, S> {
     }
 
     pub(crate) async fn count<B: ObjectStore + 'static>(&self) -> Result<u64, ProtocolError>
+    where
+        S: Store<B>,
+    {
+        match self.count_once().await {
+            Err(_) if self.tables.again() => self.count_once().await,
+            done => done,
+        }
+    }
+
+    async fn count_once<B: ObjectStore + 'static>(&self) -> Result<u64, ProtocolError>
     where
         S: Store<B>,
     {

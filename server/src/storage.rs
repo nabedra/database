@@ -10,6 +10,10 @@ mod decision;
 mod decision_index;
 mod history;
 mod listing;
+#[cfg(feature = "olap")]
+mod loaded;
+mod unused;
+pub(crate) use unused::{KEPT_MS, Unused};
 mod publication;
 mod range_index;
 mod table_control;
@@ -28,6 +32,9 @@ pub use table_control::*;
 pub mod http;
 mod manifest;
 pub use http::HttpStore;
+#[cfg(feature = "olap")]
+#[cfg_attr(not(feature = "s3"), path = "storage/no_outside.rs")]
+pub(crate) mod outside;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub use manifest::*;
@@ -149,6 +156,13 @@ impl ObjectKey {
     pub fn range_index_page(table: Uuid, hash: &[u8; 32]) -> Self {
         Self(format!(
             "tables/{table}/index/{}",
+            decision_index::hex(hash)
+        ))
+    }
+    /// A list of the files that were loaded into a table, named by the SHA-256 of its bytes.
+    pub fn loaded_files(table: Uuid, hash: &[u8; 32]) -> Self {
+        Self(format!(
+            "tables/{table}/loaded/{}",
             decision_index::hex(hash)
         ))
     }
@@ -289,6 +303,7 @@ impl ObjectKey {
         let key = match kind {
             "index" => Self::range_index_page(table, &hash),
             "index-keys" => Self::range_index_key(table, &hash),
+            "loaded" => Self::loaded_files(table, &hash),
             _ => return Err(StorageError::InvalidPath),
         };
         (key.as_str() == path)
@@ -381,6 +396,26 @@ impl From<StorageError> for ObjectAccessError {
 /// Storage additionally enforces immutable snapshots and namespace validation.
 pub trait ObjectStore: Send + Sync {
     fn get(&self, key: &str) -> impl Future<Output = Result<Download, StorageError>> + Send;
+    /// The same with only these bytes of the object. One that can't ask for them reads those before
+    /// and drops them.
+    fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> impl Future<Output = Result<Download, StorageError>> + Send {
+        async move {
+            let Download { mut body, etag } = self.get(key).await?;
+            let mut before = (&mut body).take(range.start);
+            let dropped = tokio::io::copy(&mut before, &mut tokio::io::sink())
+                .await
+                .map_err(|_| StorageError::Unavailable)?;
+            if dropped != range.start {
+                return Err(StorageError::Unavailable);
+            }
+            let body = Box::pin(body.take(range.end - range.start));
+            Ok(Download { body, etag })
+        }
+    }
     /// Establish GET permission by opening the object and dropping its body.
     /// Backends can report an explicit denial when they know the response status.
     fn authorize_get(
@@ -446,6 +481,42 @@ pub trait ObjectStore: Send + Sync {
     }
 }
 
+/// What is taken of a download at once.
+const READ_BYTES: usize = 64 << 10;
+
+/// The bytes of a download, up to a limit.
+pub(crate) async fn collect(
+    mut download: Download,
+    max_bytes: usize,
+) -> Result<Object, StorageError> {
+    let mut bytes = Vec::new();
+    // Keep the scratch buffer out of the future embedded in each caller.
+    let mut chunk = vec![0_u8; READ_BYTES.min(max_bytes.saturating_add(1))];
+    loop {
+        // Probe at most one byte beyond the remaining budget to detect excess
+        // without buffering an unbounded body, including when max_bytes is zero.
+        let capacity = chunk
+            .len()
+            .min(max_bytes.saturating_sub(bytes.len()).saturating_add(1));
+        let read = download
+            .body
+            .read(&mut chunk[..capacity])
+            .await
+            .map_err(|_| StorageError::Unavailable)?;
+        if read == 0 {
+            break;
+        }
+        if read > max_bytes.saturating_sub(bytes.len()) {
+            return Err(StorageError::LimitExceeded);
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(Object {
+        bytes,
+        etag: download.etag,
+    })
+}
+
 pub struct Storage<B> {
     backend: B,
     namespace: Namespace,
@@ -470,38 +541,28 @@ impl<B: ObjectStore> Storage<B> {
         &self.backend
     }
 
+    /// Exactly these bytes of an object.
+    pub async fn read_range(
+        &self,
+        key: &ObjectKey,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, StorageError> {
+        ObjectKey::parse_relative(key.as_str())?;
+        let key = format!("{}{}", self.namespace.as_str(), key.0);
+        let size =
+            usize::try_from(range.end - range.start).map_err(|_| StorageError::LimitExceeded)?;
+        let download = self.backend.get_range(&key, range).await?;
+        let bytes = collect(download, size).await?.bytes;
+        if bytes.len() != size {
+            return Err(StorageError::Unavailable);
+        }
+        Ok(bytes)
+    }
+
     pub async fn read(&self, key: &ObjectKey, max_bytes: usize) -> Result<Object, StorageError> {
         ObjectKey::parse_relative(key.as_str())?;
-        let mut download = self
-            .backend
-            .get(&format!("{}{}", self.namespace.as_str(), key.0))
-            .await?;
-        let mut bytes = Vec::new();
-        // Keep the scratch buffer out of the future embedded in each caller.
-        let mut chunk = vec![0_u8; 8192.min(max_bytes.saturating_add(1))];
-        loop {
-            // Probe at most one byte beyond the remaining budget to detect excess
-            // without buffering an unbounded body, including when max_bytes is zero.
-            let capacity = chunk
-                .len()
-                .min(max_bytes.saturating_sub(bytes.len()).saturating_add(1));
-            let read = download
-                .body
-                .read(&mut chunk[..capacity])
-                .await
-                .map_err(|_| StorageError::Unavailable)?;
-            if read == 0 {
-                break;
-            }
-            if read > max_bytes.saturating_sub(bytes.len()) {
-                return Err(StorageError::LimitExceeded);
-            }
-            bytes.extend_from_slice(&chunk[..read]);
-        }
-        Ok(Object {
-            bytes,
-            etag: download.etag,
-        })
+        let key = format!("{}{}", self.namespace.as_str(), key.0);
+        collect(self.backend.get(&key).await?, max_bytes).await
     }
     pub async fn put(
         &self,

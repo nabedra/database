@@ -207,6 +207,12 @@ const visits = await db.read("s3://raw/visits/*.json")
 await visits.select(s => ({ page: s.page, visits: count() })).show()
 ```
 
+`await orders.export("s3://shared/orders")` writes a table as Parquet files that pandas,
+DuckDB and Spark read. Whoever runs the server says which places it may use, with
+`NABEDRA_FILES=s3://raw,s3://shared`. The [reference of the Python
+ORM](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#files) says which files
+can be read, and what happens with bad rows. It is the same here.
+
 ## When something is wrong
 
 Mistakes are found while the query is built, before anything is sent, and the

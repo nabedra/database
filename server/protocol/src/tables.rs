@@ -90,7 +90,8 @@ struct Described<'a> {
     id: Option<Uuid>,
     name: &'a str,
     columns: Vec<(String, Typed)>,
-    key: &'a str,
+    /// Nothing for a table without one.
+    key: Option<&'a str>,
     format: TableFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     column_ids: Option<&'a BTreeMap<String, ColumnId>>,
@@ -102,7 +103,7 @@ impl Serialize for CreatePayload {
             id: None,
             name: &self.name,
             columns: columns_of(&self.schema, &self.nullable_columns),
-            key: &self.key,
+            key: Some(&self.key),
             format: self.format,
             column_ids: None,
         }
@@ -116,7 +117,7 @@ impl Serialize for TableDescriptor {
             id: Some(self.id),
             name: &self.name,
             columns: columns_of(&self.schema, &self.nullable_columns),
-            key: &self.key,
+            key: (!self.key.is_empty()).then_some(&*self.key),
             format: self.format,
             column_ids: (!self.column_ids.is_empty()).then_some(&self.column_ids),
         }
@@ -131,7 +132,7 @@ impl<'de> Deserialize<'de> for TableDescriptor {
             id: Uuid,
             name: String,
             columns: Columns,
-            key: String,
+            key: Option<String>,
             format: TableFormat,
             #[serde(default)]
             column_ids: BTreeMap<String, ColumnId>,
@@ -143,7 +144,7 @@ impl<'de> Deserialize<'de> for TableDescriptor {
             id: wire.id,
             name: wire.name,
             schema,
-            key: wire.key,
+            key: wire.key.unwrap_or_default(),
             format: wire.format,
             nullable_columns,
             column_ids: wire.column_ids,

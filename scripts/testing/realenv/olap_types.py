@@ -589,6 +589,10 @@ def foreign(args):
         duck.register("source", table)
         duck.execute(f"COPY (SELECT * FROM source ORDER BY id) TO '{directory}/duckdb.parquet' (FORMAT parquet)")
         answer(directory / "duckdb.json", columns, values)
+        for codec in ("gzip", "zstd"):
+            duck.execute(f"COPY (SELECT * FROM source ORDER BY id) TO '{directory}/duckdb_{codec}.parquet' "
+                         f"(FORMAT parquet, COMPRESSION {codec})")
+            answer(directory / f"duckdb_{codec}.json", columns, values)
         # Its second version keeps the steps from a value to the next. DuckDB writes one that doesn't fit in
         # the 32 bits of the column when neighbours are further apart than 2**31, and the parquet crate
         # refuses it, so these are half as far.
@@ -612,7 +616,7 @@ def foreign(args):
             "nanoseconds": "'2026-01-01 00:00:00.000000001'::TIMESTAMP_NS",
         }.items():
             duck.execute(f"COPY (SELECT 1 id, {sql} AS odd) TO '{directory}/refused_{name}.parquet' (FORMAT parquet)")
-        duck.execute(f"COPY (SELECT 1 id, 2 odd) TO '{directory}/refused_zstd.parquet' (FORMAT parquet, COMPRESSION zstd)")
+        duck.execute(f"COPY (SELECT 1 id, 2 odd) TO '{directory}/refused_brotli.parquet' (FORMAT parquet, COMPRESSION brotli)")
 
     frame = table.to_pandas(types_mapper=pandas.ArrowDtype)
     frame.to_parquet(directory / "pandas.parquet", index=False)

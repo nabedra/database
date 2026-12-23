@@ -184,18 +184,18 @@ compute threads unless a resources file overrides it. Concurrent requests share
 that ceiling, independently of storage partition count. Size inputs require
 a positive integer and a case-insensitive `B`, `KB`, `MB`, `KiB` or `MiB` unit,
 with optional whitespace. SI units use 1000; IEC units use 1024. `64kb`,
-`'64 Kb'` and `64KiB` are valid. The default target and hard maximum are 64 MiB,
-or 67,108,864 closed-file bytes including metadata; `64MiB` and `67108864B` are accepted.
+`'64 Kb'` and `64KiB` are valid. The default target is 128 MiB and the
+maximum 160 MiB, of the closed file with its metadata.
 A singleton may exceed a smaller target but never the hard cap. An impossible
 file fails the whole mutation. Empty tables have `files: []`. A new size applies
-to new or rewritten ranges; unchanged files are not automatically repacked.
+to new or rewritten ranges, and small files that lie together are joined up to it some seconds after a write.
 
 OLAP stores each table's Parquet shards under its UUID and publishes changes through a table-local head. A dropped generation's files are eligible for cleanup once its readers finish. See [storage behavior and limits](reference.md#storage-behavior-and-limits).
 
 An encoded JSON request or response can be at most 8 MiB, including its
 envelope. A result has to fit in the receipt envelope on both routes.
 Oversized results return HTTP 413 `limit_exceeded`. A batch can insert at most
-10,000 rows. A collect can return at most 10,000 rows or groups. A table grows across Parquet shards. Each shard has a 64 MiB decoded memory budget. Each touched partition
+10,000 rows. A collect can return at most 10,000 rows or groups. A table grows across Parquet shards. Each touched partition
 must fit a task's memory budget. A smaller projection and limit can reduce
 collect memory, and a selective filter reduces the number of matching rows.
 Direct OLAP connections support [row and snapshot streams](../../orm/python/docs/streaming.md).

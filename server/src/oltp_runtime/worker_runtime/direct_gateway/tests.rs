@@ -187,9 +187,10 @@ async fn o07_o13_q01_accepted_batch_waits_for_prepare_storage_lane() {
     };
 
     nabedra_rt::time::timeout(Duration::from_secs(90), async {
-        let directory = TestDirectory(
-            std::env::temp_dir().join(format!("nabedra-o07-prepare-lane-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let directory = TestDirectory(std::env::temp_dir().join(format!(
+            "nabedra-o07-prepare-lane-{}",
+            nabedra_rt::ids::uuid_v4()
+        )));
         let runtime = open(&directory.0, ExecutionConfig::default().direct_oltp).await;
         activated(&runtime).await;
         let app = runtime.application(TOKEN.into()).unwrap();
@@ -364,9 +365,10 @@ async fn o07_q01_accepted_query_waits_for_catalog_storage_lane() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn d03_q05_bug1_direct_retry_without_content_length_replays_original_result() {
     nabedra_rt::time::timeout(Duration::from_secs(90), async {
-        let directory = TestDirectory(
-            std::env::temp_dir().join(format!("nabedra-bug1-streamed-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let directory = TestDirectory(std::env::temp_dir().join(format!(
+            "nabedra-bug1-streamed-{}",
+            nabedra_rt::ids::uuid_v4()
+        )));
         let runtime = open(&directory.0, true).await;
         activated(&runtime).await;
         let app = runtime.application(TOKEN.into()).unwrap();
@@ -912,9 +914,10 @@ fn report(line: &str) {
 async fn o15_d03_m3_rollback_queued_gets_propose_no_data_entry() {
     const GETS: usize = 200;
     nabedra_rt::time::timeout(Duration::from_secs(240), async {
-        let directory = TestDirectory(
-            std::env::temp_dir().join(format!("nabedra-m3-rollback-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let directory = TestDirectory(std::env::temp_dir().join(format!(
+            "nabedra-m3-rollback-{}",
+            nabedra_rt::ids::uuid_v4()
+        )));
         let runtime = open(&directory.0, false).await;
         activated(&runtime).await;
         let app = runtime.application(TOKEN.into()).unwrap();

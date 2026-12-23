@@ -246,8 +246,9 @@ impl Wider {
 
 /// The tree of a plan, step by step as it was written.
 pub(super) fn grow(plan: &TypedPlan) -> Tree {
-    let Source::Table(table) = plan.from else {
-        unreachable!("files are refused before");
+    let table = match &plan.from {
+        Source::Table(table) => *table,
+        Source::Files(files) => crate::engine::files::id_of(files),
     };
     let everything: Vec<usize> = (0..plan.columns.len()).collect();
     let mut tree = Tree {

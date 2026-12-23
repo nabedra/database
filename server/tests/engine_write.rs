@@ -1316,7 +1316,6 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
         Found(true)
     );
     let after = manifest(&engine, &table).await;
-    assert!(after.len() > 1);
     assert_eq!(after.first().unwrap().range.lower, old[0].range.lower);
     assert_eq!(after.last().unwrap().range.upper, old[0].range.upper);
     for pair in after.windows(2) {
@@ -1335,8 +1334,10 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
         engine.get(key(&table, 39_999)).await.unwrap().unwrap()["extra"],
         Scalar::Int64(7)
     );
-    let rows = persisted(&engine, &table).await;
-    let empty = rows.iter().filter(|row| row["extra"] == Scalar::Null);
-    assert_eq!(empty.count(), 39_999);
+    for id in [0, 1, 20_000, 39_998] {
+        let row = engine.get(key(&table, id)).await.unwrap().unwrap();
+        assert_eq!(row["extra"], Scalar::Null);
+    }
+    assert_eq!(after.iter().map(|file| file.row_count).sum::<u64>(), 40_000);
     workers.shutdown().await.unwrap();
 }

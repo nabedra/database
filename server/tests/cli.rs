@@ -53,9 +53,9 @@ fn partition_size_cli_rejects_invalid_values_and_shows_alias() {
             "1.0 MB",
             "0.5 MiB",
             "1e3 B",
-            "81 MiB",
-            "83886081B",
-            "83886081 B",
+            "161 MiB",
+            "167772161B",
+            "167772161 B",
             "18446744073709551616 B",
             "18446744073709551615 MiB",
             "1 GB",
@@ -71,24 +71,24 @@ fn partition_size_cli_rejects_invalid_values_and_shows_alias() {
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ValueValidation, "{flag} {value}");
             assert!(
-                error.to_string().contains("83886080 B (80 MiB)"),
+                error.to_string().contains("167772160 B (160 MiB)"),
                 "{flag} {value}: {error}"
             );
         }
-        let Command::Serve(options) = Cli::try_parse_from(["nabedra-db", "serve", flag, "80 MiB"])
+        let Command::Serve(options) = Cli::try_parse_from(["nabedra-db", "serve", flag, "160 MiB"])
             .unwrap()
             .command
         else {
             panic!("expected serve")
         };
-        assert_eq!(options.partition_size.bytes(), 83_886_080);
+        assert_eq!(options.partition_size.bytes(), 167_772_160);
     }
     let help = Cli::try_parse_from(["nabedra-db", "serve", "--help"])
         .unwrap_err()
         .to_string();
     assert!(help.contains("--partition-size"));
     assert!(help.contains("--partition_size"));
-    assert!(help.contains("at most 80 MiB"));
+    assert!(help.contains("at most 160 MiB"));
 }
 
 #[test]

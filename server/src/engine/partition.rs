@@ -54,7 +54,7 @@ impl ReadFile {
 
     fn kept(&self, files: &KeptFiles) -> Option<Bytes> {
         match self {
-            Self::Indexed(located) => files.get(&located.shard),
+            Self::Indexed(located) => files.get(&located.shard, &(0..located.shard.file.byte_size)),
             _ => None,
         }
     }
@@ -175,7 +175,9 @@ fn download_shape(
             if cap > MAX_PARTITION_BYTES {
                 return Err(corrupt());
             }
-            with_task_limit(budget, || check_task_memory(4 * cap as u64))?;
+            // The rows of a large file are never all in memory one by one.
+            let copies = if snapshot::is_large(table, f) { 1 } else { 4 };
+            with_task_limit(budget, || check_task_memory(copies * cap as u64))?;
             (ObjectKey::parse_partition(&f.object, table.id), cap)
         }
     };

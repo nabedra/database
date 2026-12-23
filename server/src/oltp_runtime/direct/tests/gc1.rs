@@ -299,7 +299,10 @@ impl Measure {
                     (shared, pool, replicas, executor, stop)
                 }
             };
-            let (shared, pool, groups, executor, stop) = nabedra_rt::task::spawn_on(runtime.handle(), build).await.unwrap();
+            let (shared, pool, groups, executor, stop) =
+                nabedra_rt::task::spawn_on(runtime.handle(), build)
+                    .await
+                    .unwrap();
             let threads = tids().difference(&before).copied().collect();
             voters.push(MVoter {
                 node,

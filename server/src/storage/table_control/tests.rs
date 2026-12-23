@@ -303,6 +303,7 @@ async fn create_candidate(
         column_ids: [("id".into(), 1)].into(),
     };
     let snapshot = TableSnapshot {
+        loaded: Vec::new(),
         index: store
             .build_range_index(table, crate::protocol::KeyType::Int64, &[])
             .await

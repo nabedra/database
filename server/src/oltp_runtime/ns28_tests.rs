@@ -25,7 +25,10 @@ const ADMIN: &str = "ns28-admin";
 struct Directory(PathBuf);
 impl Directory {
     fn new(label: &str) -> Self {
-        Self(std::env::temp_dir().join(format!("nabedra-ns28-{label}-{}", nabedra_rt::ids::uuid_v4())))
+        Self(std::env::temp_dir().join(format!(
+            "nabedra-ns28-{label}-{}",
+            nabedra_rt::ids::uuid_v4()
+        )))
     }
 }
 impl Drop for Directory {

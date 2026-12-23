@@ -994,6 +994,7 @@ pub(crate) fn reader_tables(operation: &crate::protocol::Operation) -> Vec<Uuid>
     use crate::protocol::Operation;
     match operation {
         Operation::Get(payload) => vec![payload.table_id],
+        Operation::Export(payload) => vec![payload.table_id],
         Operation::Collect(payload) | Operation::Count(payload) | Operation::Explain(payload) => {
             plan_tables(payload.plan.plan())
         }
@@ -1140,6 +1141,14 @@ pub(crate) async fn capture_request<B: ObjectStore>(
                 )
                 .await
                 .map_err(map_binding)?
+        } else if let crate::protocol::Operation::Save(payload) = &request.operation {
+            let (table, head) = crate::engine::named_table(storage, &payload.name, fence)
+                .await
+                .map_err(|_| unavailable())?;
+            storage
+                .bind_table_request(request.request_id, table, bytes, fence, head.as_ref())
+                .await
+                .map_err(map_binding)?
         } else if let Some(table) = crate::engine::operation_table_id(&request.operation) {
             let head = match storage.load_table_head(table).await {
                 Ok(head) => head,
@@ -1254,7 +1263,7 @@ async fn authorize_retained_read(
     Ok(())
 }
 
-async fn release_pin<B: ObjectStore>(storage: &Storage<B>, table: Uuid, pin: Uuid) {
+pub(super) async fn release_pin<B: ObjectStore>(storage: &Storage<B>, table: Uuid, pin: Uuid) {
     if let Err(error) = storage.release_reader_pin(table, pin).await {
         eprintln!("nabedra-db: OLAP reader pin release for {table} will need recovery ({error})");
     }

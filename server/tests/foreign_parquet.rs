@@ -14,7 +14,7 @@ use std::{fs, path::Path, path::PathBuf};
 const LIMIT: usize = 1 << 30;
 
 fn read(path: &Path) -> Result<(Vec<Column>, Vec<RecordBatch>), ProtocolError> {
-    let reader = FileReader::open(fs::read(path).unwrap().into(), 1000, LIMIT)?;
+    let reader = FileReader::open(fs::read(path).unwrap().into(), 1000)?;
     let columns = reader.columns().to_vec();
     Ok((columns, reader.collect::<Result<_, _>>()?))
 }
@@ -114,7 +114,7 @@ fn files_of_duckdb_pandas_and_spark_give_the_values_they_were_given() {
         read_files += 1;
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    assert!(read_files >= 9, "only {read_files} files");
+    assert!(read_files >= 11, "only {read_files} files");
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn what_the_contract_has_no_type_for_is_refused_with_the_columns_name() {
         };
         let message = read(&path).expect_err(kind).message;
         let words: &[&str] = match kind {
-            "zstd" => &["ZSTD", "snappy"],
+            "brotli" => &["brotli", "snappy, gzip or zstd"],
             _ => &["\"odd\""],
         };
         for word in words {
@@ -153,8 +153,4 @@ fn a_result_stops_at_its_limit() {
     ] {
         assert!(failure.message.contains("500 bytes"), "{}", failure.message);
     }
-    let error = FileReader::open(fs::read(path).unwrap().into(), 1000, 500)
-        .err()
-        .expect("a file larger than the limit");
-    assert!(!error.message.is_empty());
 }

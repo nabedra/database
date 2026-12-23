@@ -209,6 +209,10 @@ Without a class, name the columns with `col`:
 db.read("s3://raw/visits/*.json").select(col.page, visits=count()).show()
 ```
 
+`orders.export("s3://shared/orders")` writes a table as Parquet files that pandas, DuckDB
+and Spark read. Whoever runs the server says which places it may use, with
+`NABEDRA_FILES=s3://raw,s3://shared`.
+
 ## When something is wrong
 
 Mistakes are found while the query is built, before anything is sent, and the

@@ -286,6 +286,19 @@ class Table(Query[R], Generic[R]):
 
         return cast(Loaded, self._write("table.load", payload, loaded))
 
+    def export(self, path: str) -> int:
+        """Write the rows, as they are at one moment, as Parquet files to an empty folder. Gives their number."""
+        self._olap("export()")
+        if not isinstance(path, str) or not path:
+            raise ValidationError('export() needs a folder. Write export("s3://bucket/folder").')
+
+        def exported(data: object) -> int:
+            if type(data) is not dict or data.keys() != {"files", "rows"}:
+                raise ProtocolError("The server didn't say what it exported")
+            return decode_count(data["rows"])
+
+        return cast(int, self._write("table.export", {"path": path}, exported))
+
     def drop(self) -> None:
         """Delete the table with all its rows."""
         self._db._send("table.drop", {"table_id": self._described().id}, _nothing)

@@ -22,10 +22,16 @@ with the exact JSON both ORMs must send, and the server's tests read the same fi
 | `query.explain` | `{"plan"}` | Text |
 | `query.save` | `{"plan", "name", "mode": "create", "append", "replace" or "merge", "job": text or null}` | `{"rows": n}` |
 | `files.describe` | `{"files", "format"}` | `{"columns": [[name, type]…]}` |
+| `table.export` | `{"table_id", "path"}` | `{"files": n, "rows": n}` |
 | `/v1/streams` and `/v1/stream-snapshots` | `"plan"` in place of `table_id` and `query` | Batches as `{"columns", "values"}`, or Arrow |
 
 `create` refuses a name that exists. `merge` replaces the rows with the same key and adds the others. A job
 that already finished changes nothing when it is sent again.
+
+`table.export` writes the table, as it is at one moment, to a folder that is empty or doesn't exist: ordinary Parquet
+files, and then `_delta_log/00000000000000000000.json`, the list of them in the form of Delta Lake. An export without
+that list was cut off. Repeating it completes it, and an export that finished answers the same as long as the table
+didn't change.
 
 ## Where rows come from
 
@@ -34,7 +40,17 @@ that already finished changes nothing when it is sent again.
 | `{"table": id}` | The newest version of the table when the query starts |
 | `{"files": path, "format": "parquet", "csv" or "json", "columns": {name: type}, "bad_rows": "stop", "skip" or "keep"}` | Files in the bucket. `files.describe` gives the ORM their columns first |
 
-All sources of one query are read at one moment.
+All sources of one query are read at one moment. Files are listed when the query starts, and one that changes before
+it was read is an error that says to run the query again.
+
+- **A path** is `s3://bucket/` and the key of a file, of a folder, or a pattern with `*`, `?`, `[a-c]`, `{a,b}` and
+  `**` for any folders. Files and folders whose names start with `_` or `.` are left out, unless the path names them.
+  Only the places that the server allows can be used.
+- **Compression** is known by the contents. CSV and JSON files can be gzip or zstd, and Parquet files snappy, gzip, zstd
+  or none.
+- **Columns** go by name, in any order. One that a file lacks is empty when its type ends with `?`, and an error
+  otherwise. Others that the file has are left out. `files.describe` puts the columns of all files together.
+- **CSV and JSON** follow DuckDB in what a value is. A row that doesn't fit the types of `columns` is a bad row.
 
 ## Steps
 
@@ -70,7 +86,8 @@ What a step can hold:
 - `union` goes by position and keeps the names of the left side. Numbers of different size become the wider.
 - `skip` leaves out the first rows, with `per` those of each value.
 - `"bad_rows": "keep"` adds a last column `bad_row`, `text?`, with the text of the row. The other columns are
-  empty in that row, so the ORM sends all their types with `?`.
+  empty in that row, so the ORM sends all their types with `?`. The text starts with where the row is, as in
+  `s3://raw/orders/a.csv:12: 7,ten,ES`.
 
 ## Expressions
 
@@ -156,7 +173,7 @@ keys, can be empty only when one of them could be before the join.
 | --- | --- |
 | `table.create` | `{"name", "columns": [[name, type]…], "key", "format": "parquet"}`. `table.describe` gives the same back, in the same order |
 | `table.insert_many` | `{"table_id", "columns": [name…], "values": [[…]…]}`, by column as in a result |
-| `table.load` | `{"table_id", "files", "format", "bad_rows": "stop" or "skip"}`. Gives `{"files": n, "rows": n, "bad_rows": n}`, of the files that weren't loaded before |
+| `table.load` | `{"table_id", "files", "format", "bad_rows": "stop" or "skip"}`. Gives `{"files": n, "rows": n, "bad_rows": n}`, of the files that weren't loaded before. A file is known by its name and its version, so one that changed is loaded again |
 | `table.add_column` | `{"table_id", "column": [name, type]}`. The type ends with `?`, because the old rows have no value |
 
 - A description is `{"id", "name", "columns", "key", "format"}`. `key` is null in a table that `query.save` made.

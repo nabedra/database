@@ -2,7 +2,9 @@
 //! Use the bounded parse/encode entry points at the future framing boundary.
 use crate::{
     engine::{Change, ChangeSize, plan::Did},
-    partition_size::{MAX_DECODED_PARTITION_BYTES, MAX_PARTITION_BYTES},
+    partition_size::{
+        MAX_DECODED_PARTITION_BYTES, MAX_PARTITION_BYTES, MAX_PARTITION_ROWS, MAX_PAYLOAD_BYTES,
+    },
     protocol::{
         self, ColumnsPayload, ErrorCode, Key, KeyPayload, MAX_BATCH_ROWS, MAX_BODY_BYTES,
         MAX_TABLE_ROWS, Operation, ProtocolError, Request, Row, RowPayload, TableDescriptor,
@@ -23,8 +25,6 @@ pub const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COLUMNS_PAYLOAD_BYTES: u64 = 4 * protocol::MAX_DECODED_PAYLOAD_BYTES as u64;
 /// Escaped JSON row-array bound; the public response cap belongs to the reducer.
 pub const MAX_INTERNAL_ROW_BYTES: usize = 6 * MAX_DECODED_PARTITION_BYTES + 2;
-// Every logical partition row costs at least eight bytes before column values.
-const MAX_PARTITION_ROWS: usize = MAX_DECODED_PARTITION_BYTES / 8;
 pub const MAX_PREPARATION_ROWS: usize = MAX_PARTITION_ROWS + MAX_BATCH_ROWS;
 pub const MAX_ERROR_BYTES: usize = 1024;
 pub const MAX_CATALOG_ETAG_BYTES: usize = 1024;
@@ -382,7 +382,7 @@ impl FileInput {
                         && *byte_size > 0
                         && *byte_size <= MAX_PARTITION_BYTES as u64
                         && *payload_bytes > 0
-                        && *payload_bytes <= MAX_DECODED_PARTITION_BYTES as u64,
+                        && *payload_bytes <= MAX_PAYLOAD_BYTES,
                 )?;
             }
         }
@@ -761,7 +761,7 @@ impl ResultEnvelope {
             })?;
             check(
                 rows <= MAX_PARTITION_ROWS as u64
-                    && bytes <= MAX_DECODED_PARTITION_BYTES as u64
+                    && bytes <= MAX_PAYLOAD_BYTES
                     && Some(rows) == j.file().map(FileInput::row_count),
             )?;
             if let Some(FileInput::Partition { payload_bytes, .. }) = j.file() {
@@ -917,7 +917,7 @@ impl PartMeta {
             self.row_count > 0
                 && self.row_count <= MAX_PARTITION_ROWS as u64
                 && self.payload_bytes > 0
-                && self.payload_bytes <= MAX_DECODED_PARTITION_BYTES as u64
+                && self.payload_bytes <= MAX_PAYLOAD_BYTES
                 && self.byte_size > 0
                 && self.byte_size <= MAX_PARTITION_BYTES as u64
                 && digest(&self.content_digest),

@@ -11,9 +11,11 @@ mod explain;
 mod expression;
 mod meter;
 mod optimize;
+mod outside;
 mod pages;
 mod pinned;
 mod run;
+mod save;
 mod scan;
 mod serve;
 mod skip;
@@ -26,10 +28,12 @@ pub(crate) use away::{Arrived, Away, Done, Leaf, Others, do_piece, read_piece};
 pub(crate) use explain::Report;
 pub(crate) use pages::{Part, Parts, Place, Reader, with_next};
 pub(crate) use pinned::PinnedPlan;
+pub(crate) use save::{Change, Fit, Made, To, put_file};
 pub(crate) use scan::{Bucket, Stop, Table};
 pub(crate) use serve::{Asked, ROW_BYTES, collected, expected_plan, go_on, prepare};
-pub(crate) use source::Store;
+pub(crate) use source::shards_of;
 use source::tables;
+pub(crate) use source::{Store, one_row, outside_tables};
 pub(crate) use temp::Temp;
 
 use crate::{
@@ -49,10 +53,11 @@ use nabedra_columnar::{
 };
 use nabedra_protocol::{
     check::{Column, Schemas, TypedPlan},
-    plan::{Plan, Source},
+    plan::Plan,
 };
 use optimize::Sizes;
 use run::{ByFile, Runner};
+use sha2::Digest;
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::AtomicUsize},
@@ -83,6 +88,29 @@ impl Schemas for Tables {
 }
 
 impl Tables {
+    /// Whether a query failed only because a file of another system was divided at a wrong place, so that
+    /// it can run again.
+    fn again(&self) -> bool {
+        let outside = self.0.values().filter_map(|table| table.outside.as_ref());
+        outside.fold(false, |again, one| one.again() || again)
+    }
+
+    /// Changes when a file of another system does.
+    fn outside(&self) -> [u8; 32] {
+        let mut digest = sha2::Sha256::new();
+        let outside = self.0.values().filter_map(|table| table.outside.as_ref());
+        let mut any = false;
+        for one in outside {
+            any = true;
+            digest.update(one.digest);
+        }
+        if any {
+            digest.finalize().into()
+        } else {
+            [0; 32]
+        }
+    }
+
     /// The same, with only the rows from a place of the result on.
     fn after(&self, place: &Place) -> Self {
         let mut tables = (*self.0).clone();
@@ -199,7 +227,9 @@ impl Query {
         fn rows(tree: &Tree, tables: &Tables) -> Option<u64> {
             match &tree.node {
                 tree::Node::Scan { table, all, .. } if all.is_empty() => {
-                    Some(tables.0[table].rows())
+                    let table = &tables.0[table];
+                    // The rows of files are known once they are read.
+                    table.outside.is_none().then(|| table.rows())
                 }
                 tree::Node::Project { from, .. } => rows(from, tables),
                 tree::Node::Limit {
@@ -249,8 +279,12 @@ impl Query {
                 let every = files.columns();
                 let columns: Vec<_> = read.iter().map(|at| every[*at].clone()).collect();
                 let numbers = scan::chosen(files, read, &columns, all);
+                // Of a large file only a part is read, which its end says.
+                let small =
+                    |number: &usize| files.shards[*number].file.byte_size <= scan::WHOLE_BYTES;
                 let mut one = numbers
                     .into_iter()
+                    .take_while(small)
                     .map(|number| (*table, files.shards[number].clone()));
                 first.extend(one.next());
                 rest.extend(one.take(FIRST_FILES));
@@ -375,23 +409,7 @@ fn numbered(tree: &Tree) -> Vec<Vec<usize>> {
 }
 
 fn checked(plan: &Plan, tables: &Tables) -> Result<TypedPlan, ProtocolError> {
-    if has_files(plan) {
-        return Err(ProtocolError::new(
-            ErrorCode::UnsupportedOperation,
-            "this version of the server doesn't read files in a query yet. Load them into a table first",
-            Outcome::NotApplied,
-        ));
-    }
     Ok(plan.check(tables)?)
-}
-
-fn has_files(plan: &Plan) -> bool {
-    use nabedra_protocol::plan::Step;
-    matches!(plan.from, Source::Files(_))
-        || plan.steps.iter().any(|step| match step {
-            Step::Join { with, .. } | Step::Union(with) => has_files(with),
-            _ => false,
-        })
 }
 
 /// The rows of a query while it runs. Dropping it stops the query and gives back all it held.

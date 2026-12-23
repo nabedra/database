@@ -163,7 +163,16 @@ fn verify_closed_file(
     payload: &SpoolPayload,
 ) -> Result<(), JobError> {
     check(payload.len() == meta.byte_size)?;
-    crate::scheduling::check_task_memory(4 * meta.byte_size).map_err(JobError::from)?;
+    let file = PartitionFile {
+        object: String::new(),
+        range: meta.range.clone(),
+        row_count: meta.row_count,
+        byte_size: meta.byte_size,
+        payload_bytes: meta.payload_bytes,
+    };
+    let large = snapshot::is_large(table, &file);
+    let copies = if large { 1 } else { 4 };
+    crate::scheduling::check_task_memory(copies * meta.byte_size).map_err(JobError::from)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(usize::try_from(meta.byte_size).map_err(|_| invalid())?)
@@ -175,13 +184,9 @@ fn verify_closed_file(
         .map_err(|_| invalid())?;
     check(bytes.len() as u64 == meta.byte_size)?;
     check(content_digest(&bytes) == meta.content_digest)?;
-    let file = PartitionFile {
-        object: String::new(),
-        range: meta.range.clone(),
-        row_count: meta.row_count,
-        byte_size: meta.byte_size,
-        payload_bytes: meta.payload_bytes,
-    };
+    if large {
+        return snapshot::check_large(table, Bytes::from(bytes), &file).map_err(|_| invalid());
+    }
     snapshot::scan_partition_batches(table, Bytes::from(bytes), &file, [], |_| Ok(())).map_err(
         |error| match error.code {
             ErrorCode::LimitExceeded => JobError::from(error),

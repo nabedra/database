@@ -604,6 +604,24 @@ async fn execute_inner(
         Operation::ListPage(p) => {
             ExecuteResult::TableListPage(engine::membership_page(&storage, &ns, p).await?)
         }
+        Operation::DescribeFiles(p) => ExecuteResult::files(p).await?,
+        Operation::Export(p) => {
+            let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
+            let source = peers.worker.owners.fork_source(lease);
+            let scans = Scans {
+                peers,
+                pins: &pins,
+                source: source.map_err(owner_error)?,
+            };
+            let (pin, target) = (
+                pins.first().ok_or_else(unavailable)?,
+                partition_size(peers)?,
+            );
+            let pool = &peers.worker.cpu;
+            let store = peers.data.storage();
+            let exported = engine::export(store, pool, &p, pin, target, Some(&scans));
+            ExecuteResult::Exported(Box::pin(exported).await?)
+        }
         op @ (Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_)) => {
             let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
             let scans = Scans {
@@ -735,6 +753,7 @@ async fn create(
             .await
             .map_err(storage_error)?;
         let snapshot = TableSnapshot {
+            loaded: Vec::new(),
             last_column_id: descriptor.schema.len() as u64,
             descriptor,
             index,
@@ -817,6 +836,14 @@ async fn mutate(
     if let Operation::Create(payload) = &request.operation {
         return create(peers, storage, &request, bytes, &binding, budget, payload).await;
     }
+    let work = match &request.operation {
+        Operation::Save(payload) => Some(engine::Work::Save(payload)),
+        Operation::Load(payload) => Some(engine::Work::Load(payload)),
+        _ => None,
+    };
+    if let Some(work) = work {
+        return save(peers, storage, &request, bytes, lease, &binding, work).await;
+    }
     let id = binding.table_id();
     let operation = &request.operation;
     for attempt in 1..=CAS_ATTEMPTS {
@@ -867,6 +894,59 @@ async fn mutate(
         }
     }
     Err(unknown())
+}
+
+async fn save(
+    peers: &Peers<'_>,
+    storage: &DataStorage,
+    request: &Request,
+    bytes: &[u8],
+    lease: &mut PayloadLease,
+    binding: &TableRequestBinding,
+    work: engine::Work<'_>,
+) -> Result<EncodedResponse> {
+    use super::queue_runtime::{pin_at_one_moment, plan_tables, release_pin};
+    let tables = match work {
+        engine::Work::Save(payload) => plan_tables(payload.plan.plan()),
+        engine::Work::Load(_) => Vec::new(),
+    };
+    let pins = pin_at_one_moment(storage, &tables, |table| {
+        storage.pin_table_reader(table, peers.fence, nabedra_rt::ids::uuid_v4())
+    })
+    .await?;
+    let answer = async {
+        let scans = Scans {
+            peers,
+            pins: &pins,
+            source: peers
+                .worker
+                .owners
+                .fork_source(lease)
+                .map_err(owner_error)?,
+        };
+        let guard = || -> std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> {
+            Box::pin(peers.current())
+        };
+        let save = engine::Save {
+            store: peers.data.storage(),
+            pool: &peers.worker.cpu,
+            target: partition_size(peers)?,
+            fence: peers.fence,
+            others: Some(&scans),
+            guard: &guard,
+        };
+        Box::pin(save.save(request, bytes, work, binding, &pins)).await
+    }
+    .await;
+    for pin in &pins {
+        release_pin(storage, pin.snapshot().descriptor.id, pin.pin_id()).await;
+    }
+    answer
+}
+
+fn partition_size(peers: &Peers<'_>) -> Result<crate::partition_size::PartitionSize> {
+    let template = &peers.worker.ready.prepared.input.value.template;
+    template.partition_size.parse().map_err(|_| invalid())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1034,15 +1114,15 @@ async fn get(
     payload: protocol::KeyPayload,
     lease: &mut PayloadLease,
 ) -> Result<EncodedResponse> {
-    let snapshot = pin.snapshot();
-    let table = &snapshot.descriptor;
+    let captured = pin.snapshot();
+    let table = &captured.descriptor;
     let operation = Operation::Get(payload);
     operation.validate_for_table(table)?;
     let Operation::Get(payload) = operation else {
         unreachable!("made above");
     };
     let index =
-        engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &snapshot.index, false)
+        engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &captured.index, false)
             .await?;
     let located = index.route(&payload.key).await.map_err(storage_error)?;
     let Some(located) = located else {
@@ -1053,13 +1133,22 @@ async fn get(
         ));
     };
     let (shard, _endpoint_memory) = located.into_parts();
+    if snapshot::is_large(table, &shard.file) {
+        let (store, pool) = (peers.data.storage(), &peers.worker.cpu);
+        let row = engine::plan::one_row(&store, pool, table, &shard, payload.key).await?;
+        return Ok(response::encode_success(
+            id,
+            &ExecuteResult::Row(row),
+            false,
+        ));
+    }
     let task = Task::Get {
         file: shard.file.into(),
         key: payload.key,
     };
     let job = envelope(
         peers,
-        snapshot,
+        captured,
         Some(pin.pin_id()),
         task,
         Some(shard.object_sha256),
@@ -1193,19 +1282,23 @@ async fn write_shards(
 ) -> Result<(RangeIndexHead, engine::MutationResult)> {
     let table = &snapshot.descriptor;
     operation.validate_for_table(table)?;
+    if !table.is_keyed() {
+        let pool = &peers.worker.cpu;
+        let target = partition_size(peers)?;
+        return engine::insert_after(
+            &peers.data.storage(),
+            pool,
+            snapshot,
+            &operation,
+            commit,
+            target,
+        )
+        .await;
+    }
     let index =
         engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &snapshot.index, false)
             .await?;
-    let target: crate::partition_size::PartitionSize = peers
-        .worker
-        .ready
-        .prepared
-        .input
-        .value
-        .template
-        .partition_size
-        .parse()
-        .map_err(|_| invalid())?;
+    let target = partition_size(peers)?;
     let (tasks, batch_len) = plan_write(&index, table, operation, target.bytes() as u64).await?;
     drop(index);
     if tasks.is_empty() {

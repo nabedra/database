@@ -31,6 +31,8 @@ pub(crate) struct Place {
     rows: u64,
     /// A digest of all the parts given.
     given: [u8; 32],
+    /// What the files of other systems were when it started.
+    files: [u8; 32],
     /// How many rows the next part tries to have.
     size: u32,
     /// Nothing is left.
@@ -45,6 +47,7 @@ impl Place {
             file: 0,
             rows: 0,
             given: [0; 32],
+            files: [0; 32],
             size: 0,
             end: false,
         }
@@ -96,6 +99,14 @@ impl Reader {
         parts: &Parts,
     ) -> Result<Self, ProtocolError> {
         let by_file = query.row_by_row();
+        let files = query.tables.outside();
+        if place.given != [0; 32] && place.files != files {
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                "the files that the query reads changed before all of its result was read. Run it again",
+                Outcome::NotApplied,
+            ));
+        }
         let mut reader = Self {
             running: query.start_at(site, away, place)?,
             columns: query.columns().to_vec(),
@@ -108,6 +119,7 @@ impl Reader {
             reader.place = place.clone();
             let mut left = place.rows;
             reader.place.rows = 0;
+            reader.place.files = files;
             while left > 0 {
                 if !reader.fill(1)? {
                     return Err(changed());
@@ -122,13 +134,18 @@ impl Reader {
             }
             return Ok(reader);
         }
+        reader.place.files = files;
         while reader.place.rows < place.rows {
             let part = reader.part(parts)?;
             if part.bytes.is_none() || part.next.end && !place.end {
                 return Err(changed());
             }
         }
-        if reader.place != *place {
+        let asked = Place {
+            files,
+            ..place.clone()
+        };
+        if reader.place != asked {
             return Err(changed());
         }
         Ok(reader)

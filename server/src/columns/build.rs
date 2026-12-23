@@ -444,6 +444,9 @@ pub(crate) fn read_rows_by_column(
         .collect();
     let batch = RecordBatch::try_new(schema, columns)
         .map_err(|_| super::internal("columns don't fit their table"))?;
+    if !table.is_keyed() {
+        return Ok(SortedInsert { batch, order: None });
+    }
     sorted_by_key(table, batch)
 }
 

@@ -83,11 +83,11 @@ const mutations = new Set([
 ])
 const reads = new Set([
   "table.describe", "table.describe_id", "table.list", "table.list_page",
-  "table.get", "files.describe", "query.collect", "query.count", "query.explain",
+  "table.get", "files.describe", "query.collect", "query.count", "query.explain", "table.export",
 ])
 const strictIntegers = new Set([
   "table.create", "table.describe", "table.describe_id", "table.list", "table.add_column", "table.drop_column",
-  "table.get", "query.collect", "query.count", "table.insert_many", "table.load", "query.save",
+  "table.get", "query.collect", "query.count", "table.insert_many", "table.load", "query.save", "table.export",
 ])
 
 export const errorMappings: ReadonlyMap<string, { status: number; type: typeof NabedraError }> = new Map([

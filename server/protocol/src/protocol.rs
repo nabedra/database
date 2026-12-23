@@ -8,6 +8,7 @@ pub use crate::{
     types::{ColumnType, KeyType, Typed},
 };
 use crate::{
+    plan::{BadRows, FileFormat},
     plan_query,
     tables::{AddColumnWire, CreateWire, too_many_rows},
     types::shorten,
@@ -217,6 +218,8 @@ pub struct TableDescriptor {
     pub id: Uuid,
     pub name: String,
     pub schema: Schema,
+    /// The column that identifies a row. Empty for a table without one, which is what `query.save` makes.
+    /// Its files are in the order of its rows, by their number.
     pub key: String,
     pub format: TableFormat,
     pub nullable_columns: BTreeSet<String>,
@@ -224,8 +227,11 @@ pub struct TableDescriptor {
     pub column_ids: BTreeMap<String, ColumnId>,
 }
 impl TableDescriptor {
-    /// The type of the key. Only a checked descriptor has one.
+    /// The type of what orders the rows: the key, or their number.
     pub fn key_type(&self) -> KeyType {
+        if !self.is_keyed() {
+            return KeyType::Int64;
+        }
         self.schema[&self.key]
             .key_type()
             .expect("a checked table has a text or int key")
@@ -235,6 +241,10 @@ impl TableDescriptor {
         self.nullable_columns.contains(column)
     }
 
+    pub fn is_keyed(&self) -> bool {
+        !self.key.is_empty()
+    }
+
     /// What a client gets: what created the table. The ids its files use stay inside.
     pub fn public(mut self) -> Self {
         self.column_ids.clear();
@@ -242,7 +252,10 @@ impl TableDescriptor {
     }
 
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        validate_schema(&self.name, &self.schema, &self.key)?;
+        validate_columns(&self.name, &self.schema)?;
+        if self.is_keyed() {
+            validate_key(&self.schema, &self.key)?;
+        }
         validate_nullable_columns(&self.schema, &self.key, &self.nullable_columns)?;
         if !self.column_ids.is_empty() {
             if self.column_ids.len() != self.schema.len()
@@ -345,6 +358,71 @@ pub struct UpdatePayload {
     pub key: Key,
     pub values: Row,
 }
+/// What `query.save` does with a table that is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveMode {
+    /// Refuses it.
+    Create,
+    Append,
+    Replace,
+    Merge,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavePayload {
+    pub plan: PlanText,
+    pub name: String,
+    pub mode: SaveMode,
+    /// The user's name for this run. One that finished changes nothing when it comes again.
+    #[serde(deserialize_with = "required_nullable")]
+    pub job: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadPayload {
+    pub table_id: Uuid,
+    pub files: String,
+    pub format: FileFormat,
+    pub bad_rows: BadRows,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeFilesPayload {
+    pub files: String,
+    pub format: FileFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPayload {
+    pub table_id: Uuid,
+    pub path: String,
+}
+
+/// Longer than anybody needs for the path of files, or for the name of a job.
+const MAX_PATH_BYTES: usize = 2048;
+const MAX_JOB_BYTES: usize = 256;
+
+// Keeps an Option required in the JSON, where null says there is none.
+fn required_nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(d)
+}
+
+fn validate_path(path: &str) -> Result<(), ProtocolError> {
+    if !(1..=MAX_PATH_BYTES).contains(&path.len()) {
+        return Err(invalid(format!(
+            "a path of files has 1 to {MAX_PATH_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "operation", content = "payload", deny_unknown_fields)]
 pub enum Operation {
@@ -388,6 +466,14 @@ pub enum Operation {
     Count(PlanPayload),
     #[serde(rename = "query.explain")]
     Explain(PlanPayload),
+    #[serde(rename = "query.save")]
+    Save(SavePayload),
+    #[serde(rename = "table.load")]
+    Load(LoadPayload),
+    #[serde(rename = "table.export")]
+    Export(ExportPayload),
+    #[serde(rename = "files.describe")]
+    DescribeFiles(DescribeFilesPayload),
 }
 impl<'de> Deserialize<'de> for Operation {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -492,6 +578,10 @@ fn decode_operation(name: &str, p: &RawValue) -> Result<Operation, ProtocolError
         "table.upsert" => Operation::Upsert(payload(p)?),
         "table.delete" => Operation::Delete(payload(p)?),
         "query.collect" | "query.count" | "query.explain" => plan_query::decode(name, p)?,
+        "query.save" => Operation::Save(payload(p)?),
+        "table.load" => Operation::Load(payload(p)?),
+        "table.export" => Operation::Export(payload(p)?),
+        "files.describe" => Operation::DescribeFiles(payload(p)?),
         _ => return Err(unsupported_operation()),
     };
     Ok(operation)
@@ -537,6 +627,10 @@ impl Operation {
             Self::Collect(_) | Self::Next(_) => "query.collect",
             Self::Count(_) => "query.count",
             Self::Explain(_) => "query.explain",
+            Self::Save(_) => "query.save",
+            Self::Load(_) => "table.load",
+            Self::Export(_) => "table.export",
+            Self::DescribeFiles(_) => "files.describe",
         }
     }
 
@@ -552,7 +646,9 @@ impl Operation {
             | Self::InsertRows(_)
             | Self::Update(_)
             | Self::Upsert(_)
-            | Self::Delete(_) => true,
+            | Self::Delete(_)
+            | Self::Save(_)
+            | Self::Load(_) => true,
             Self::Describe(_)
             | Self::List(_)
             | Self::ListPage(_)
@@ -561,7 +657,9 @@ impl Operation {
             | Self::Collect(_)
             | Self::Next(_)
             | Self::Count(_)
-            | Self::Explain(_) => false,
+            | Self::Explain(_)
+            | Self::Export(_)
+            | Self::DescribeFiles(_) => false,
         }
     }
 
@@ -592,9 +690,13 @@ impl Operation {
             ))),
         };
         match self {
-            Self::DropColumn(_) | Self::ListPage(_) | Self::DescribeId(_) => {
-                Err(unsupported_operation())
-            }
+            Self::DropColumn(_)
+            | Self::ListPage(_)
+            | Self::DescribeId(_)
+            | Self::Save(_)
+            | Self::Load(_)
+            | Self::Export(_)
+            | Self::DescribeFiles(_) => Err(unsupported_operation()),
             Self::Create(p) => p
                 .schema
                 .iter()
@@ -628,6 +730,21 @@ impl Operation {
             }
             Self::InsertMany(p) => p.validate(),
             Self::InsertRows(p) if p.rows.len() > MAX_BATCH_ROWS => Err(too_many_rows()),
+            Self::Save(p) => {
+                validate_identifier(&p.name)?;
+                match &p.job {
+                    Some(job) if !(1..=MAX_JOB_BYTES).contains(&job.len()) => Err(invalid(
+                        format!("the name of a job has 1 to {MAX_JOB_BYTES} bytes"),
+                    )),
+                    _ => Ok(()),
+                }
+            }
+            Self::Load(p) if p.bad_rows == BadRows::Keep => Err(invalid(
+                "a table can't keep bad rows. \"bad_rows\" is \"stop\" or \"skip\"",
+            )),
+            Self::Load(p) => validate_path(&p.files),
+            Self::Export(p) => validate_path(&p.path),
+            Self::DescribeFiles(p) => validate_path(&p.files),
             _ => Ok(()),
         }
     }
@@ -645,6 +762,8 @@ impl Operation {
             Self::InsertRows(p) => p.table_id,
             Self::Get(p) | Self::Delete(p) => p.table_id,
             Self::Update(p) => p.table_id,
+            Self::Load(p) => p.table_id,
+            Self::Export(p) => p.table_id,
             // The runner checks a plan against its tables, one or more.
             _ => return Ok(()),
         };
@@ -669,6 +788,14 @@ impl Operation {
                     return Err(invalid("unknown column to drop"));
                 }
                 Ok(())
+            }
+            Self::Upsert(_) | Self::Get(_) | Self::Delete(_) | Self::Update(_)
+                if !table.is_keyed() =>
+            {
+                Err(invalid(format!(
+                    "table \"{}\" has no key to find a row by. A query with a condition finds rows",
+                    table.name
+                )))
             }
             Self::Insert(p) | Self::Upsert(p) => validate_row(&p.row, table, RowMode::Complete),
             Self::InsertMany(p) => p.validate_for_table(table),
@@ -732,6 +859,10 @@ pub fn validate_identifier(name: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 pub fn validate_schema(name: &str, schema: &Schema, key: &str) -> Result<(), ProtocolError> {
+    validate_columns(name, schema)?;
+    validate_key(schema, key)
+}
+fn validate_columns(name: &str, schema: &Schema) -> Result<(), ProtocolError> {
     validate_identifier(name)?;
     if !(1..=MAX_SCHEMA_COLUMNS).contains(&schema.len()) {
         return Err(invalid("schema requires 1 to 128 columns"));
@@ -746,6 +877,9 @@ pub fn validate_schema(name: &str, schema: &Schema, key: &str) -> Result<(), Pro
              counted, and this one has {leaves}"
         )));
     }
+    Ok(())
+}
+fn validate_key(schema: &Schema, key: &str) -> Result<(), ProtocolError> {
     match schema.get(key) {
         Some(ty) if ty.key_type().is_some() => Ok(()),
         Some(ty) => Err(invalid(format!(

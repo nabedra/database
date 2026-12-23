@@ -200,7 +200,8 @@ fn span(start: Option<i64>, end: Option<i64>) -> KeySpan {
 impl Cluster {
     async fn new() -> Self {
         crate::oltp_runtime::direct::trace_for_test();
-        let dir = Dir(std::env::temp_dir().join(format!("t6-gateway-{}", nabedra_rt::ids::uuid_v4())));
+        let dir =
+            Dir(std::env::temp_dir().join(format!("t6-gateway-{}", nabedra_rt::ids::uuid_v4())));
         std::fs::create_dir_all(&dir.0).unwrap();
         let certificates = tls::certificates(&dir.0, 3);
         let cluster_id = nabedra_rt::ids::uuid_v4();
@@ -405,7 +406,8 @@ impl Cluster {
             replicas,
         });
         let group = self.groups.len() - 1;
-        let (transition, authority, catalog) = (nabedra_rt::ids::uuid_v4(), self.authority, self.catalog);
+        let (transition, authority, catalog) =
+            (nabedra_rt::ids::uuid_v4(), self.authority, self.catalog);
         watchdog(|| async {
             let leader = self.leader(group).await;
             self.groups[group].replicas[leader]
@@ -823,7 +825,9 @@ impl DirectTransport for BlackholedLeader {
             let reply = match (voter.node_id, disconnected) {
                 (1, Some(_)) => std::future::pending().await,
                 (1, None) => DirectResponse::Done(DirectData::from_json("null").unwrap()),
-                (2, Some(since)) if nabedra_rt::time::elapsed(since) >= Duration::from_millis(1_800) => {
+                (2, Some(since))
+                    if nabedra_rt::time::elapsed(since) >= Duration::from_millis(1_800) =>
+                {
                     assert_eq!(request.digest, digest(request.body.as_ref()));
                     DirectResponse::Done(DirectData::from_json("true").unwrap())
                 }
@@ -861,7 +865,8 @@ async fn o06_o18_cached_blackholed_data_leader_leaves_time_to_retry() {
         "table.update",
         json!({"key": 1, "values": {"value": 2}}),
     );
-    let result = nabedra_rt::time::timeout(Duration::from_secs(4), answer(&gateway, &update, id)).await;
+    let result =
+        nabedra_rt::time::timeout(Duration::from_secs(4), answer(&gateway, &update, id)).await;
     cluster.shutdown().await;
     assert_eq!(
         result.expect("blackholed voter used the entire client budget"),
@@ -910,7 +915,8 @@ async fn o06_o18_slow_live_leader_keeps_one_mutation_attempt() {
         "table.update",
         json!({"key": 1, "values": {"value": 2}}),
     );
-    let result = nabedra_rt::time::timeout(Duration::from_secs(4), answer(&gateway, &update, id)).await;
+    let result =
+        nabedra_rt::time::timeout(Duration::from_secs(4), answer(&gateway, &update, id)).await;
     cluster.shutdown().await;
     assert_eq!(result.unwrap(), Answer::Data(json!(true)));
     assert_eq!(transport.0.load(Ordering::Relaxed), 1);
@@ -1734,7 +1740,12 @@ async fn d07_o16_split_and_leader_move_under_load_give_one_outcome_per_request()
         ParticipantReply::DirectPaused { .. }
     ));
     let phase2: Vec<(i64, Uuid)> = (0..16)
-        .map(|i| (if i % 2 == 0 { 100 + i } else { 600 + i }, nabedra_rt::ids::uuid_v4()))
+        .map(|i| {
+            (
+                if i % 2 == 0 { 100 + i } else { 600 + i },
+                nabedra_rt::ids::uuid_v4(),
+            )
+        })
         .collect();
     let mut tasks = Vec::new();
     for (key, id) in phase2.iter().copied() {
@@ -1929,9 +1940,9 @@ async fn d08_direct_requests_fall_back_while_a_queued_intent_is_open() {
     let mut tasks = Vec::new();
     for (id, body) in blocked.iter().cloned() {
         let gateway = gateway.clone();
-        tasks.push(nabedra_rt::task::spawn(
-            async move { answer(&gateway, &body, id).await },
-        ));
+        tasks.push(nabedra_rt::task::spawn(async move {
+            answer(&gateway, &body, id).await
+        }));
     }
     let id = nabedra_rt::ids::uuid_v4();
     let other = cluster.body(

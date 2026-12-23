@@ -1,25 +1,48 @@
 use super::*;
-use crate::oltp_replication::authority::control::{DataWorkerIntent, EksReplacementAction, SignedEksReplacement, WorkerDrainIntent};
+use crate::oltp_replication::authority::control::{
+    DataWorkerIntent, EksReplacementAction, SignedEksReplacement, WorkerDrainIntent,
+};
 
 impl WorkerRuntime {
     pub(in crate::oltp_runtime) async fn read_eks_replacement_admin(
-        &self, id: Uuid,
+        &self,
+        id: Uuid,
     ) -> Result<EncodedResponse, ProtocolError> {
-        let record = self.services.control.eks_replacement_record(&self.services.operator, id).await?;
-        Ok(response::encode_success(id, &serde_json::json!({"replacement": record}), false))
+        let record = self
+            .services
+            .control
+            .eks_replacement_record(&self.services.operator, id)
+            .await?;
+        Ok(response::encode_success(
+            id,
+            &serde_json::json!({"replacement": record}),
+            false,
+        ))
     }
 
     pub(in crate::oltp_runtime) async fn challenge_eks_replacement_admin(
-        &self, id: Uuid, action: EksReplacementAction,
+        &self,
+        id: Uuid,
+        action: EksReplacementAction,
     ) -> Result<EncodedResponse, ProtocolError> {
-        let challenge = self.services.control.eks_replacement_challenge(&self.services.operator, id, action).await?;
+        let challenge = self
+            .services
+            .control
+            .eks_replacement_challenge(&self.services.operator, id, action)
+            .await?;
         Ok(response::encode_success(id, &challenge, false))
     }
 
     pub(in crate::oltp_runtime) async fn apply_eks_replacement_admin(
-        &self, id: Uuid, request: SignedEksReplacement,
+        &self,
+        id: Uuid,
+        request: SignedEksReplacement,
     ) -> Result<EncodedResponse, ProtocolError> {
-        let record = self.services.control.apply_eks_replacement(&self.services.operator, id, request).await?;
+        let record = self
+            .services
+            .control
+            .apply_eks_replacement(&self.services.operator, id, request)
+            .await?;
         Ok(response::encode_success(id, &record, true))
     }
     pub(in crate::oltp_runtime) async fn begin_worker_drain_admin(

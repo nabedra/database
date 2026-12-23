@@ -109,7 +109,7 @@ class Journey(unittest.TestCase):
         self.assertEqual((found, found.coupon, found.at), (ONE, None, NOW))
         self.assertEqual([operation for operation, _ in self.server.seen], ["table.describe", "table.get"])
         self.answers.update({"table.get": None, "table.update": True, "table.upsert": None, "table.delete": False,
-                             "table.load": {"files": 2, "rows": 90, "bad_rows": 1}, "table.drop": None})
+                             "table.load": {"files": 2, "rows": 90, "bad_rows": 1}, "table.export": {"files": 1, "rows": 90}, "table.drop": None})
         self.assertIsNone(orders.get("b"))
         self.assertTrue(orders.update("a", {"price": Decimal("7.25"), "coupon": None}))
         self.assertEqual(self.sent("table.update"), {"table_id": TABLE, "key": "a", "values": {"price": "7.25", "coupon": None}})
@@ -119,6 +119,8 @@ class Journey(unittest.TestCase):
         self.assertEqual(orders.load("s3://raw/*.csv", bad_rows="skip"), Loaded(files=2, rows=90, bad_rows=1))
         self.assertEqual(self.sent("table.load"),
                          {"table_id": TABLE, "files": "s3://raw/*.csv", "format": "csv", "bad_rows": "skip"})
+        self.assertEqual(orders.export("s3://lake/orders"), 90)
+        self.assertEqual(self.sent("table.export"), {"table_id": TABLE, "path": "s3://lake/orders"})
         self.answers["table.add_column"] = table("orders", COLUMNS)
         orders.add_column(Order.coupon)
         self.assertEqual(self.sent("table.add_column"), {"table_id": TABLE, "column": ["coupon", "text?"]})

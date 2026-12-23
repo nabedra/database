@@ -219,6 +219,7 @@ impl Decision {
             || !request.operation.is_mutation()
             || self.version == Self::TABLE_FORMAT
                 && self.parent.is_none() != matches!(&request.operation, Operation::Create(_))
+                && !matches!(&request.operation, Operation::Save(_))
         {
             return Err(invalid);
         }

@@ -116,8 +116,8 @@ still needs its ordinary task allowance. If the remaining memory cannot
 support the cache, ordinary reads continue without caching. See the
 [standalone warm-read benchmark](../../docs/benchmarks/olap-warm-reads.md).
 
-Queries and their streams read whole files, and the server keeps the last ones as they are in the bucket,
-so asking the same again reads nothing. A look-up by key finds them too. They take up to **64 MiB**, **one
+Queries and their streams read files of up to 8 MiB whole, and of larger ones the columns and the rows they
+need. The server keeps the last bytes it read as they are in the bucket, so asking the same again reads less. A look-up by key finds them too. They take up to **64 MiB**, **one
 eighth of the memory limit**, or what the partition cache leaves of that working memory, whichever is least.
 Workers of a cluster don't keep files.
 
@@ -252,7 +252,7 @@ Clap help/version options:
 | `--host` | `127.0.0.1` | An IPv4 or IPv6 address. Nonloopback binding must be explicit. |
 | `--port` | `8000` | Unsigned 16-bit port. |
 | `--workers` | `4` | Default local compute thread ceiling, in `1..256`; overridden by `resources.max_threads` when a resource file is supplied. |
-| `--partition-size`, alias `--partition_size` | `67108864 B` | Positive integer with a supported unit, at most 67,108,864 bytes. |
+| `--partition-size`, alias `--partition_size` | `134217728 B` | Positive integer with a supported unit, at most 160 MiB. Saving and loading write files of about this size, and small ones are joined up to it. |
 | `--queue-size` | `64` | Legacy additional pending-request default and ingress coordination backlog; zero is valid. An execution file supplies the request queue limit directly. |
 | `--execution-config` | Absent | Readable strict JSON execution limits, including request count, replica/result bytes, retention and partition size. |
 | `--resources-config` | Absent | Readable strict JSON compute and memory ceilings; `max_threads` overrides `--workers`. |
@@ -285,8 +285,8 @@ server/target/debug/nabedra-db serve --workers 4 --partition_size '64 KB'
 `B`, `KB`, `MB`, `KiB`, `MiB`. Whitespace is optional, so `64kb`, `'64 Kb'` and
 `64KiB` are accepted. SI units use powers of 1000; IEC units use powers of 1024.
 Only positive integer quantities are valid. Bare numbers, signs, decimal
-notation, zero, overflow and values above 64 MiB are rejected. The default and
-hard maximum are 64 MiB, exactly 67,108,864 bytes; `64MiB` and `67108864B` are accepted.
+notation, zero, overflow and values above 160 MiB are rejected. The default is
+128 MiB.
 
 `--workers N` supplies N persistent local compute threads unless the resource
 file overrides that ceiling. Partition, codec and reducer jobs from concurrent
@@ -405,6 +405,11 @@ doesn't fit. A question that needs more disk than there is fails with
 | --- | --- |
 | `NABEDRA_TEMP_DIR` | Where temporary files go. The system's temporary directory by default |
 | `NABEDRA_TEMP_BYTES` | The most bytes that one query has there. By default nine tenths of what is free on that disk when it starts |
+| `NABEDRA_FILES` | The places whose files queries may read, and to which tables may be exported: `s3://bucket` or `s3://bucket/folder`, separated by commas. None by default |
+
+The server reads and writes those files with its own credentials and in its own region, so **everybody who
+has the token can read what is in those places and add files to them**. A place can't hold the database
+itself, or be in it.
 
 Temporary files are gone when the query ends, fails or is cancelled, and when the
 server is killed. An OLTP server answers the same requests with fewer steps, and never as Arrow: [the
@@ -445,7 +450,7 @@ A table has 1 to 128 columns, in the order that `table.create` gave them. [The p
 | Table-head object | 1 MiB |
 | Range-index page | 64 KiB |
 | Columns per table | 128 |
-| Decoded working memory per Parquet shard | 64 MiB |
+| Parquet file of a table | 160 MiB, 128 MiB by default |
 
 Table rows and data grow across Parquet shards. Table names grow across
 namespace index pages. This layout supports growth past the former

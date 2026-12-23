@@ -54,6 +54,16 @@ fn replay_corpora_and_regressions() {
             nabedra_fuzz::fuzz_olap_catalog,
             &mut failures,
         );
+        replay("olap_csv", nabedra_fuzz::fuzz_olap_csv, &mut failures);
+        replay("olap_gzip", nabedra_fuzz::fuzz_olap_gzip, &mut failures);
+        replay("olap_json", nabedra_fuzz::fuzz_olap_json, &mut failures);
+        replay(
+            "olap_parquet",
+            nabedra_fuzz::fuzz_olap_parquet,
+            &mut failures,
+        );
+        replay("olap_snappy", nabedra_fuzz::fuzz_olap_snappy, &mut failures);
+        replay("olap_zstd", nabedra_fuzz::fuzz_olap_zstd, &mut failures);
     }
     assert!(
         failures.is_empty(),

@@ -232,10 +232,7 @@ async fn execute_request<B: ObjectStore + 'static>(
             ),
         );
     }
-    let _staging = match state.engine.worker_pool().scheduler().charge_memory(
-        0,
-        (3 * protocol::MAX_BODY_BYTES + protocol::MAX_DECODED_PAYLOAD_BYTES) as u64,
-    ) {
+    let _staging = match staging(&state, request.headers()).await {
         Ok(charge) => charge,
         Err(error) => return failure(None, None, started, error),
     };
@@ -301,7 +298,7 @@ async fn submit_request<B: ObjectStore + 'static>(
         Err(error) => return failure(None, None, started, error),
     };
     let operation=admitted.spawn(move||async move{
-        let _staging=state.engine.worker_pool().scheduler().charge_memory(0,(3*protocol::MAX_BODY_BYTES+protocol::MAX_DECODED_PAYLOAD_BYTES) as u64)?;
+        let _staging=staging(&state,request.headers()).await?;
         let bytes=read_body(request.into_body()).await?;let id=scan_request_id(&bytes);
         if let Err(error)=protocol::parse_request(&bytes){return Ok(failure(id,None,started,error));}
         Ok(match state.queue.submit(state.engine.clone(),bytes).await{
@@ -368,6 +365,33 @@ async fn receipt_request<B: ObjectStore + 'static>(
         ),
         Err(error) => failure(Some(id), None, started, error),
     }
+}
+
+/// Memory for a body and for what it is once it is parsed, by the length that it says it has. When the
+/// worker has none left it waits a little for the requests that run, and then says that it is busy.
+async fn staging<B: ObjectStore>(
+    state: &ApiState<B>,
+    headers: &HeaderMap,
+) -> Result<crate::scheduling::MemoryCharge, ProtocolError> {
+    /// A JSON value of two bytes takes less than this for each of them.
+    const PARSED: usize = 64;
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .unwrap_or(MAX_BODY_BYTES)
+        .min(MAX_BODY_BYTES);
+    let bytes = 3 * length + (PARSED * length).min(protocol::MAX_DECODED_PAYLOAD_BYTES);
+    let scheduler = state.engine.worker_pool().scheduler();
+    for _ in 0..100 {
+        if let Ok(charge) = scheduler.charge_memory(0, bytes as u64) {
+            return Ok(charge);
+        }
+        nabedra_rt::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Err(not_applied(
+        ErrorCode::Overloaded,
+        "the memory of this server is in use. Send the request again",
+    ))
 }
 
 async fn read_body(body: Body) -> Result<Vec<u8>, ProtocolError> {
