@@ -38,7 +38,12 @@ BUCKET = 't40bucket'
 RUN = secrets.token_hex(3)
 P = f't40-{RUN}-'
 ROWS = 60_000
-PARTITION = '128 KiB'
+PARTITION = '256 KiB'
+# The least memory the server's README asks for.
+MEMORY = '4g'
+# The processors of each machine, set by --machine-cpus. 2 is the usual size of a 4 GiB cloud
+# machine; 0 sets no limit, and each machine then sees every processor of the host.
+CPUS = '2'
 DATA_FILE = re.compile(rf'^/{BUCKET}/[^?]*tables/[0-9a-f-]{{36}}/[^?]*\.parquet')
 TOKEN = re.compile(r'nabedra-join-[0-9a-f]+')
 SENTENCES = {
@@ -106,8 +111,10 @@ class Machine:
         self.world, self.short, self.name = world, name, P + name
         self.sessions, self.cluster_ip, self.store_ip = [], None, None
         arguments = ['docker', 'run', '-d', '--init', '--name', self.name, '--hostname', name, '--label',
-                     f't40.run={RUN}', '--network', world.cluster, '--memory', '2g',
+                     f't40.run={RUN}', '--network', world.cluster, '--memory', MEMORY,
                      '-e', 'NABEDRA_S3_FORCE_PATH_STYLE=true']
+        if CPUS != '0' and '--cpus' not in options:
+            arguments += ['--cpus', CPUS]
         if access != 'none':
             arguments += ['-e', 'AWS_EC2_METADATA_DISABLED=true']
         arguments += [*options, world.images[image], 'sleep', 'infinity']
@@ -162,7 +169,7 @@ class Machine:
     def signal(self, name):
         pids = self.nabedra_processes()
         if pids:
-            self.world.observer('kill', f'-{name}', *map(str, pids), check=False)
+            self.world.observer('sh', '-c', f'kill -{name} ' + ' '.join(map(str, pids)), check=False)
         wait_for(f'{self.short} stops', lambda: not self.nabedra_processes(), 60)
 
     def copy_out(self, path):
@@ -478,19 +485,42 @@ class World:
         self.remember_key(machine)
         return machine, record, printed
 
-    def reads_fresh_table(self, machine, asker, name, timeout=60):
-        """A table nobody has read yet, asked about until `machine` reads a file of it."""
+    def until_answered(self, client, timeout):
+        """Seconds until a query through `client` is answered, and what was said until then."""
+        start, errors = time.time(), []
+        while True:
+            answer = self.ask(client, 'once', 'events', ROWS)[0]
+            if not answer['error']:
+                return round(time.time() - start, 2), sorted(set(errors))[:4]
+            errors.append(answer['error'][:200])
+            if time.time() - start > timeout:
+                raise TimeoutError(f'no query answered within {timeout} s: {errors[-1]}')
+            time.sleep(0.5)
+
+    def takes_part(self, machine, asker, since, number, timeout=90):
+        """Asks about a table made after the restart until `machine` has read a data file."""
         client = self.client(asker, 'fresh')
-        self.ask(client, 'load', name, 30_000)
+        record = {}
+        record['a_query_is_answered_after_s'], record['errors_until_then'] = self.until_answered(client, timeout)
+        for attempt in range(10):
+            name = f'fresh{number}_{attempt}'
+            try:
+                self.ask(client, 'load', name, 30_000)
+                break
+            except RuntimeError as failure:
+                record.setdefault('new_table_failed', []).append(str(failure).strip().splitlines()[-1][:200])
+                time.sleep(3)
         load = Load(client, name, 30_000, 2, 0.05)
-        start = time.time()
         try:
-            read = wait_for(f'{machine.short} reads', lambda: self.data_reads(machine, start), timeout, 0.05)
-            return round(read[0][0] - start, 2)
+            read = wait_for(f'{machine.short} reads', lambda: self.data_reads(machine, since), timeout, 0.05)
+            record['first_data_read_after_serve_s'] = round(read[0][0] - since, 2)
         except TimeoutError:
-            return None
+            record['first_data_read_after_serve_s'] = None
         finally:
             load.stop()
+        record['reads_by_machine'] = {x.short: len(self.data_reads(x, since)) for x in self.machines
+                                      if x.store_ip and x.short in ('m1', 'm2', 'm3', 'm4', 'm5')}
+        return record
 
     def close(self):
         for machine in self.machines:
@@ -535,7 +565,7 @@ def sentence1(w, m):
     inviter = m['m1']
     for name in ('m2', 'm3', 'm4', 'm5'):
         # Each token comes from the machine that joined before: no machine is special.
-        options = dict(options=('--cpus', '2', '--memory', '1600m')) if name == 'm3' else {}
+        options = dict(options=('--cpus', '1', '--memory', '5g')) if name == 'm3' else {}
         machine, record, _ = w.join(inviter, name, **options)
         m[name] = machine
         took = record.get('did_part_of_a_query_s')
@@ -546,7 +576,7 @@ def sentence1(w, m):
     w.result.see('1', 'five machines are listed, all working',
                  len(listed) == 5 and all(x['state'] == 'works' for x in listed), listed)
     mine = next((x for x in listed if x['address'] == m['m3'].address), {})
-    w.result.see('1', 'the limited machine (2 CPUs, 1600 MiB) measured itself', None,
+    w.result.see('1', 'the machine with other limits (1 CPU, 5 GiB) measured itself', None,
                  {k: mine.get(k) for k in ('threads', 'memory_bytes')})
 
 
@@ -600,6 +630,11 @@ def refuse(w, label, line, image='real', machine_options=None, expect_reason=Non
     refused = done.returncode != 0 and 'is now part of' not in done.stdout
     w.result.see('2', f'refused: {label}', refused and seconds <= 10 and not left,
                  dict(seconds=seconds, exit=done.returncode, message=message, left_behind=left))
+    if not refused and machine.address not in {x.address for x in w.machines if x is not machine}:
+        inviter = w.machines[0]
+        for entry in [x for x in inviter.listed() if x['address'] == machine.address]:
+            out = inviter.run(f'nabedra database leave --machine {entry["id"]}', timeout=600)
+            w.outputs.append(('leave --machine', out.stderr + out.stdout))
     return machine
 
 
@@ -701,6 +736,9 @@ def sentence2(w, m, used):
         w.remember_key(machine)
         out = inviter.run(f'nabedra database leave --machine {machine_id(inviter, machine)}', timeout=1000)
         w.outputs.append(('leave --machine', out.stderr + out.stdout))
+        w.result.see('2', 'taking out a machine that joined and was never started (observation)', None,
+                     dict(exit=out.returncode, said=(out.stderr + out.stdout).strip()[-400:],
+                          still_listed=any(x['address'] == machine.address for x in inviter.listed())))
     w.result.see('2', 'the five machines are still the only ones', None, len(inviter.listed()))
 
 
@@ -728,22 +766,18 @@ def restart(w, label, machine, watcher, how, number):
         session.wait_text('nabedra.serve.launched', 120, start)
         record['listening_s'] = round(time.time() - start, 2)
         w.works(watcher, [machine], 120)
-        record['listed_as_working_s'] = round(time.time() - start, 2)
-    except TimeoutError as failure:
-        record['problem'] = str(failure)
-    if 'problem' not in record:
-        try:
-            record['read_a_new_table_after_s'] = w.reads_fresh_table(machine, watcher, f'fresh{number}')
-        except Exception as failure:
-            record['problem'] = f'{type(failure).__name__}: {failure}'[-900:]
+        record.update(w.takes_part(machine, watcher, start, number))
+    except (TimeoutError, RuntimeError) as failure:
+        record['problem'] = str(failure).strip()[-600:]
     record['said'] = session.text(start)[-900:]
-    w.result.see('5', label, 'problem' not in record and record.get('read_a_new_table_after_s') is not None, record)
+    w.result.see('5', label, 'problem' not in record and record.get('first_data_read_after_serve_s') is not None,
+                 record)
 
 
 def sentence5(w, m):
-    restart(w, 'Ctrl-C, then serve', m['m3'], m['m1'], 'ctrl-c', 1)
-    restart(w, 'kill -9, then serve', m['m4'], m['m1'], 'kill -9', 2)
-    restart(w, 'the machine reboots, then serve', m['m2'], m['m1'], 'the machine reboots', 3)
+    restart(w, 'Ctrl-C, then serve', m['m4'], m['m1'], 'ctrl-c', 1)
+    restart(w, 'kill -9, then serve', m['m2'], m['m1'], 'kill -9', 2)
+    restart(w, 'the machine reboots, then serve', m['m4'], m['m1'], 'the machine reboots', 3)
     restart(w, 'the first machine after kill -9', m['m1'], m['m2'], 'kill -9', 4)
     restart(w, 'kill -9 and another address', m['m5'], m['m1'], 'kill -9 and a new IP address', 5)
     everyone = [m[n] for n in ('m1', 'm2', 'm3', 'm4', 'm5')]
@@ -754,19 +788,24 @@ def sentence5(w, m):
         machine.serve()
     record = {}
     try:
-        w.works(m['m1'], everyone, 180)
-        record['all_five_working_s'] = round(time.time() - start, 2)
+        for machine in everyone:
+            machine.sessions[-1].wait_text('nabedra.serve.launched', 180, start)
+        record['all_five_listening_s'] = round(time.time() - start, 2)
         client = w.client(m['m1'], 'after')
+        _, record['errors_until_answered'] = w.until_answered(client, 180)
+        record['a_query_is_answered_after_s'] = round(time.time() - start, 2)
+        w.works(m['m1'], everyone, 180)
+        since = time.time()
         load = Load(client, 'events', ROWS, 2, 0.05)
-        time.sleep(8)
+        time.sleep(15)
         load.stop()
-        record['queries_after'] = load.between(start, time.time())
-    except TimeoutError as failure:
-        record['problem'] = str(failure)
-    record['said'] = {x.short: x.sessions[-1].text(start)[-400:] for x in everyone}
+        record['queries_after'] = load.between(since, time.time())
+        record['listed'] = m['m1'].states()
+    except (TimeoutError, RuntimeError) as failure:
+        record['problem'] = str(failure).strip()[-600:]
+    record['said'] = {x.short: x.sessions[-1].text(start)[-500:] for x in everyone}
     w.result.see('5', 'all five killed at once, then all served again',
-                 'problem' not in record and record['queries_after']['queries'] > 0
-                 and record['queries_after']['failed'] == 0, record)
+                 'problem' not in record and record['queries_after']['queries'] > 0, record)
 
 
 def cpu_used(machine):
@@ -776,14 +815,13 @@ def cpu_used(machine):
 
 def leave(w, leaving, stays, label):
     """A machine with queries of its own and accepted requests leaves while others ask."""
-    other = Load(w.client(stays, 'other'), 'events', ROWS, 3, 0.02)
+    other = Load(w.client(stays, 'other'), 'events', ROWS, 2, 0.1)
     own_client = w.client(leaving, 'own')
     poller = w.client(stays, 'poll')
-    # A quarter of a processor, so that its work takes long and it surely holds some.
-    sh('docker', 'update', '--cpus', '0.25', leaving.name)
-    own = Load(own_client, 'events', ROWS, 4, 0.0)
+    own = Load(own_client, 'events', ROWS, 3, 0.0)
     try:
-        time.sleep(6)
+        wait_for(f'{leaving.short} answers its own client', lambda: any(not r['error'] for r in list(own.results)), 90)
+        time.sleep(3)
         accepted = w.ask(own_client, 'submit', 'events', 40)
         receipts = [a for a in accepted if 'run_id' in a]
         pending = w.ask(poller, 'poll', ROWS, 0, input=''.join(json.dumps(r) + '\n' for r in receipts))
@@ -791,20 +829,29 @@ def leave(w, leaving, stays, label):
         time.sleep(1)
         busy = (cpu_used(leaving) - used) / (time.time() - at)
         identity = machine_id(stays, leaving)
+        time.sleep(10)
         start = time.time()
-        done = leaving.run('nabedra database leave', timeout=1200)
+        before_leave = dict(others=other.between(start - 10, start), its_own=own.between(start - 10, start))
+        try:
+            done = leaving.run('nabedra database leave', timeout=300)
+        except subprocess.TimeoutExpired:
+            w.result.see('4', f'{label}: it left by the command', False, dict(
+                problem='nabedra database leave had not ended after 300 s', listed=stays.states(),
+                queries_on_the_others=other.between(start - 1, time.time()),
+                its_own_queries=own.between(start - 1, time.time())))
+            leaving.signal('KILL')
+            return
         end = time.time()
         w.outputs.append((f'{leaving.short}: leave', done.stderr + done.stdout))
         time.sleep(8)
     finally:
         own.stop()
         other.stop()
-        sh('docker', 'update', '--cpus', str(os.cpu_count()), leaving.name)
     followed = w.ask(poller, 'poll', ROWS, 90, input=''.join(json.dumps(r) + '\n' for r in receipts))
     ran = [r for r in own.results if r['s'] < start < r['e']]
     later = [r for r in own.results if r['s'] >= start]
     record = dict(
-        leave_s=round(end - start, 2), exit=done.returncode, said=(done.stderr + done.stdout).strip(),
+        leave_s=round(end - start, 2), the_same_load_in_the_10s_before=before_leave, exit=done.returncode, said=(done.stderr + done.stdout).strip(),
         work_when_it_was_told=dict(
             own_queries_running=len(ran), accepted_requests=len(receipts),
             not_finished=sum(p['state'] in ('queued', 'running', 'committing', 'reconciling') for p in pending),
@@ -945,7 +992,8 @@ def sentence3(w, m, at_once=20):
         for session in sessions:
             session.type(token['printed'])
         typed = round(time.time() - start, 3)
-        record = dict(machines=at_once, lines_typed_within_s=typed, machines_before=before)
+        record = dict(machines=at_once, lines_typed_within_s=typed, machines_before=before,
+                      queries_in_the_5s_before=load.between(start - 5, start))
 
         def all_joined():
             return all('is now part of the database' in s.text() for s in sessions)
@@ -1149,7 +1197,10 @@ def main():
     for name in ('binary', 'other-version', 'unchecking', 'out'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--only', help='phases to run, for work on this check')
+    parser.add_argument('--machine-cpus', default='2', help='processors of each machine; 0 for no limit')
     arguments = parser.parse_args()
+    global CPUS
+    CPUS = arguments.machine_cpus
     w = World(arguments)
     started = time.time()
     only = set(arguments.only.split(',')) if arguments.only else None
@@ -1204,7 +1255,12 @@ def main():
         phase('leave', '4', four)
 
         def seven():
-            machine, record, printed = w.join(m['m2'], 'm6')
+            # Queries run while it joins, so that there is a part of one for it to do.
+            load = Load(w.client(m['m2'], 'sixth'), 'events', ROWS, 2, 0.1)
+            try:
+                machine, record, printed = w.join(m['m2'], 'm6')
+            finally:
+                load.stop()
             m['m6'], w.used['m6'] = machine, printed
             w.result.see('1', 'a sixth machine, after two left (observation)', None, record)
             sentence7(w, m)

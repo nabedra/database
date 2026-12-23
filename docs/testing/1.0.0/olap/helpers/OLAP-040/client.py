@@ -82,6 +82,14 @@ def run(name, rows, threads, pause, stop):
         worker.join()
 
 
+def once(name, rows):
+    try:
+        Questions(name, rows).ask('group')
+        out(error=None)
+    except Exception as failure:
+        out(error=f'{type(failure).__name__}: {failure}'[:600])
+
+
 def submit(name, count):
     """Has the server accept queries, and says their receipts."""
     db = database()
@@ -125,6 +133,8 @@ if __name__ == '__main__':
         load(args[0], int(args[1]))
     elif command == 'run':
         run(args[0], int(args[1]), int(args[2]), float(args[3]), args[4])
+    elif command == 'once':
+        once(args[0], int(args[1]))
     elif command == 'submit':
         submit(args[0], int(args[1]))
     elif command == 'poll':
