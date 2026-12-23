@@ -405,11 +405,14 @@ class Cluster:
             return None
 
     def close(self, out):
+        self.save_logs(out)
+        self.proxy.kill()
+
+    def save_logs(self, out):
         for machine in self.machines:
             text = machine.log()
             text = re.sub(r'nabedra-join-[0-9a-f]+', 'nabedra-join-REDACTED', text)
-            (out / 'logs' / f'{self.name}-{machine.short}.log').write_text(text[-60_000:])
-        self.proxy.kill()
+            (out / 'logs' / f'{self.name}-{machine.short}.log').write_text(text[-20_000:])
 
 
 class World:
@@ -564,7 +567,10 @@ def compare(cluster, table, expected):
     def listed():
         return any('_delta_log/' in key for key in world.keys(folder + '/', 'outside'))
 
-    exported = patiently(cluster, lambda: cluster.db().table(table).export(f's3://outside/{folder}'), listed)
+    try:
+        exported = patiently(cluster, lambda: cluster.db().table(table).export(f's3://outside/{folder}'), listed)
+    except NotFoundError:
+        return dict(table='absent', equal=False)
     files = [key for key in world.keys(folder + '/', 'outside') if key.endswith('.parquet')]
     for at, key in enumerate(sorted(files)):
         world.s3.download_file('outside', key, str(local / f'{at:05}.parquet'))
@@ -685,17 +691,29 @@ def settled(cluster, quiet=12, timeout=180):
     return last
 
 
-def wait_after(cluster, said):
-    if said.get('error') == 'UnknownOutcomeError':
-        # It may still go on. Another program now would do the work twice.
-        settled(cluster, quiet=20, timeout=240)
-    else:
+def wait_after(cluster, said, table=None, before=None, patience=120):
+    """What a program does between an answer and the repeat of its job."""
+    if said.get('error') != 'UnknownOutcomeError':
         time.sleep(2)
+        return
+    if before is None:
+        settled(cluster, quiet=20, timeout=240)
+        return
+    # The server goes on with a job that it took, and a repeat while it runs does the work a second time next to
+    # it. So the program first looks whether the rows are there.
+    end = time.time() + patience
+    while time.time() < end:
+        try:
+            if checksum(cluster.db(timeout=60), table) != before:
+                return
+        except Exception:  # not now
+            pass
+        time.sleep(3)
 
 
-def repeat_until_done(cluster, rng, lang, job, table, mode, job_id, timeout=600):
-    """What a user does after an error: runs the program again, with the same job ID."""
-    said, end = [], time.time() + timeout
+def repeat_until_done(cluster, rng, lang, job, table, mode, job_id, before=None, timeout=600):
+    """What a user does after an error: runs the program again, with the same job ID, each time later."""
+    said, end, patience = [], time.time() + timeout, 120
     while True:
         entry = rng.choice([m for m in cluster.machines if m.alive()])
         one = Job(cluster, lang, entry, job, table, mode, job_id)
@@ -703,15 +721,16 @@ def repeat_until_done(cluster, rng, lang, job, table, mode, job_id, timeout=600)
         said.append(one.result())
         if said[-1]['ok'] or time.time() > end:
             return said
-        wait_after(cluster, said[-1])
+        wait_after(cluster, said[-1], table, before, patience)
+        patience *= 2
 
 
-def told(cluster, rng, lang, job, table, mode, job_id, first):
+def told(cluster, rng, lang, job, table, mode, job_id, first, before=None):
     """The answers of one job until it says that it was done."""
     if first['ok']:
         return [first]
-    wait_after(cluster, first)
-    return [first, *repeat_until_done(cluster, rng, lang, job, table, mode, job_id)]
+    wait_after(cluster, first, table, before)
+    return [first, *repeat_until_done(cluster, rng, lang, job, table, mode, job_id, before)]
 
 
 def patiently(cluster, call, done=None):
@@ -739,6 +758,14 @@ def sizes(rows):
     return [1, rows // 10_000, rows // 100, rows // 10, rows]
 
 
+def out_of_time(r, state, sentence, label):
+    """The clean-up and the control have to fit in the time of the run. A case not run is not observed."""
+    if time.time() < state['deadline']:
+        return False
+    r.see(sentence, f'{label}: not run, the time of the run was used up', False)
+    return True
+
+
 # --- the scenarios ------------------------------------------------------------------------------------
 
 def plain(world, cluster, state):
@@ -752,30 +779,71 @@ def plain(world, cluster, state):
             table, job_id = f'plain_{mode}_{size}', f'plain-{mode}-{size}'
             job = dict(kind='size', size=size)
             label = f'{mode}, {rows_of(world, size)} rows written, {lang}'
-            old = make_old(cluster, table, mode)
-            new = expected_sum(world, expected_name(mode, size))
-            readers = Readers(cluster, table, old, new)
-            one = Job(cluster, lang, cluster.machines[(m + s) % 3], job, table, mode, job_id)
-            one.go()
-            answers = told(cluster, state['rng'], lang, job, table, mode, job_id, one.result())
-            first = answers[-1]
-            seen = readers.stop()
-            if readers.new_at:
-                state['seconds'][mode, size] = round(readers.new_at - one.started, 2)
-            equal = compare(cluster, table, expected_name(mode, size))
-            r.see('1', f'{label}: the table equals PySpark',
-                  first['ok'] and first.get('rows') == rows_of(world, size) and equal['equal'],
-                  dict(answers=answers, new_after_seconds=state['seconds'].get((mode, size)), compared=equal))
-            r.see('2', f'{label}, no failure', readers.clean(seen), seen)
-            again = Job(cluster, 'python' if lang == 'typescript' else 'typescript', cluster.machines[(m + s + 1) % 3],
-                        job, table, mode, job_id)
-            again.go()
-            second = again.result()
-            same = checksum(cluster.db(), table) == new
-            r.see('3', f'{label}: repeated after it succeeded, in the other language',
-                  second['ok'] and second.get('rows') == first.get('rows') and same,
-                  dict(answer=second, table_unchanged=same))
-            state['done'][mode, size] = (table, job, job_id, lang)
+            if out_of_time(r, state, '1', label):
+                continue
+            try:
+                old = make_old(cluster, table, mode)
+                new = expected_sum(world, expected_name(mode, size))
+                readers = Readers(cluster, table, old, new)
+                one = Job(cluster, lang, cluster.machines[(m + s) % 3], job, table, mode, job_id)
+                one.go()
+                answers = told(cluster, state['rng'], lang, job, table, mode, job_id, one.result(), old)
+                first = answers[-1]
+                seen = readers.stop()
+                if readers.new_at:
+                    state['seconds'][mode, size] = round(readers.new_at - one.started, 2)
+                equal = compare(cluster, table, expected_name(mode, size))
+                r.see('1', f'{label}: the table equals PySpark',
+                      first['ok'] and first.get('rows') == rows_of(world, size) and equal['equal'],
+                      dict(answers=answers, new_after_seconds=state['seconds'].get((mode, size)), compared=equal))
+                r.see('2', f'{label}, no failure', readers.clean(seen), seen)
+                again = Job(cluster, 'python' if lang == 'typescript' else 'typescript', cluster.machines[(m + s + 1) % 3],
+                            job, table, mode, job_id)
+                again.go()
+                second = again.result()
+                same = checksum(cluster.db(), table) == new
+                r.see('3', f'{label}: repeated after it succeeded, in the other language',
+                      second['ok'] and second.get('rows') == first.get('rows') and same,
+                      dict(answer=second, table_unchanged=same))
+                state['done'][mode, size] = (table, job, job_id, lang)
+                if not first['ok']:
+                    cluster.restart()  # so that what may still run of it does not slow the next cases
+            except Exception as error:
+                traceback.print_exc()
+                r.see('1', f'{label}: the case finishes', False, f'{type(error).__name__}: {error}'[:900])
+                cluster.ensure()
+
+
+def alone(world, cluster, state):
+    """For diagnosis, not part of the record: a job with nothing else to do for the servers, which is not sent
+    again until its rows are there."""
+    r = world.result
+    rows = cluster.rows
+    for mode, size in (('create', 1), ('create', rows // 10_000), ('replace', rows // 100), ('merge', rows // 10),
+                       ('create', rows // 10), ('merge', rows), ('create', rows)):
+        if state['cases'] and (mode, size) not in state['cases']:
+            continue
+        cluster.restart()
+        table, job_id, job = f'alone_{mode}_{size}', f'alone-{mode}-{size}', dict(kind='size', size=size)
+        old = make_old(cluster, table, mode)
+        one = Job(cluster, 'python', cluster.machines[0], job, table, mode, job_id)
+        one.go()
+        said = one.result()
+        shown, load = None, []
+        while shown is None and time.time() - one.started < 600:
+            try:
+                if checksum(cluster.db(timeout=60), table) != old:
+                    shown = round(time.time() - one.started, 1)
+                    break
+            except Exception as error:
+                load.append(f'{type(error).__name__}: {error}'[:200])
+            load.append(sh('docker', 'stats', '--no-stream', '--format', '{{.Name}} {{.CPUPerc}} {{.MemUsage}}',
+                           *[m.name for m in cluster.machines], check=False).stdout.replace(P, '').strip())
+            time.sleep(20)
+        again = Job(cluster, 'python', cluster.machines[1], job, table, mode, job_id)
+        again.go()
+        r.see('1', f'{mode}, {rows_of(world, size)} rows written, alone', None,
+              dict(first=said, rows_there_after_seconds=shown, repeat=again.result(), load=load[::3][:8]))
 
 
 def killed(world, cluster, state):
@@ -790,6 +858,8 @@ def killed(world, cluster, state):
             lang = 'python' if (m + s) % 2 == 0 else 'typescript'
             table, job_id, job = f'kill_{number}', f'kill-{number}', dict(kind='size', size=size)
             label = f'run {number}: {mode}, {rows_of(world, size)} rows written, {lang}'
+            if out_of_time(r, state, '1', label):
+                continue
             try:
                 cluster.ensure()
                 old = make_old(cluster, table, mode)
@@ -818,7 +888,7 @@ def killed(world, cluster, state):
                 if restart_first:
                     victim.serve()
                     wait_for(f'{victim.short} is back', victim.ready, 180)
-                repeats = repeat_until_done(cluster, rng, lang, job, table, mode, job_id)
+                repeats = repeat_until_done(cluster, rng, lang, job, table, mode, job_id, old)
                 if not restart_first:
                     victim.serve()
                     wait_for(f'{victim.short} is back', victim.ready, 180)
@@ -844,6 +914,8 @@ def killed(world, cluster, state):
                 r.see('3', f'{label}: repeated once more', third['ok'] and third.get('rows') == rows_of(world, size)
                       and same and repeats[-1].get('rows') == rows_of(world, size),
                       dict(repeat=repeats[-1], again=third, table_unchanged=same))
+                if not repeats[-1]['ok']:
+                    cluster.restart()
             except Exception as error:
                 traceback.print_exc()
                 r.see('1', f'{label}: the run finishes', False, f'{type(error).__name__}: {error}'[:900])
@@ -889,6 +961,8 @@ def together(world, cluster, state):
         for trial, size in enumerate((rows // 100, rows // 100, rows // 10, rows)):
             table, job_id, job = f'two_{mode}_{trial}', f'two-{mode}-{trial}', dict(kind='size', size=size)
             label = f'{mode}, {rows_of(world, size)} rows written, trial {trial + 1}'
+            if out_of_time(r, state, '3', label):
+                continue
             try:
                 cluster.ensure()
                 old = make_old(cluster, table, mode)
@@ -903,7 +977,7 @@ def together(world, cluster, state):
                     program.go()
                 said = [program.result() for program in programs]
                 done = any(x['ok'] for x in said) or told(
-                    cluster, rng, 'python', job, table, mode, job_id, said[0])[-1]['ok']
+                    cluster, rng, 'python', job, table, mode, job_id, said[0], old)[-1]['ok']
                 settled(cluster)
                 seen = readers.stop()
                 once = checksum(cluster.db(), table) == new
@@ -931,6 +1005,8 @@ def client(world, cluster, state):
             lang, other = ('python', 'typescript') if number % 2 else ('typescript', 'python')
             table, job_id, job = f'client_{number}', f'client-{number}', dict(kind='size', size=size)
             label = f'{mode}, {rows_of(world, size)} rows written, the {lang} program killed'
+            if out_of_time(r, state, '3', label):
+                continue
             try:
                 cluster.ensure()
                 old = make_old(cluster, table, mode)
@@ -944,7 +1020,7 @@ def client(world, cluster, state):
                 answered = one.answered()
                 one.kill()
                 first = one.result()
-                repeats = repeat_until_done(cluster, rng, other, job, table, mode, job_id)
+                repeats = repeat_until_done(cluster, rng, other, job, table, mode, job_id, old)
                 # The server may still work on the job of the program that is gone.
                 settled(cluster)
                 seen = readers.stop()
@@ -1191,12 +1267,14 @@ def main():
     parser.add_argument('--cpus', default='2')
     parser.add_argument('--memory', default='4g')
     parser.add_argument('--cleanup-minutes', type=int, default=90)
+    parser.add_argument('--budget-minutes', type=int, default=220, help='no new case of 1 to 3 starts after it')
     options = parser.parse_args()
     began = time.time()
     world = World(options)
     r = world.result
     only = set(options.only.split(','))
     state = dict(rng=random.Random(options.seed), seconds={}, done={}, failed_files=[],
+                 deadline=began + options.budget_minutes * 60,
                  cases={(x.split(':')[0], int(x.split(':')[1])) for x in options.cases.split(',') if x})
     try:
         world.reference()
@@ -1206,8 +1284,8 @@ def main():
             world.put(f'raw/{path}', world.data / path)
         world.load_source(cluster, world.data / 'src', 'src')
         say(f'src loaded after {time.time() - began:.0f} s')
-        for name, phase in (('plain', plain), ('killed', killed), ('again', again), ('together', together),
-                            ('client', client), ('failed', failed)):
+        for name, phase in (('alone', alone), ('plain', plain), ('failed', failed), ('killed', killed),
+                            ('again', again), ('together', together), ('client', client)):
             if name in only:
                 say('=== ', name)
                 try:
@@ -1219,6 +1297,7 @@ def main():
                     r.see('1' if name in ('plain', 'killed') else '4' if name == 'failed' else '3',
                           f'the phase {name} finishes', False, f'{type(error).__name__}: {error}'[:900])
                 r.note(f'{name} done at minute {(time.time() - began) / 60:.0f}')
+                cluster.save_logs(world.out)
 
         def meanwhile():
             if 'control' not in only:
