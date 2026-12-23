@@ -381,6 +381,14 @@ impl View {
     fn liveness(&self, node: Uuid) -> Option<Liveness> {
         self.swim.lock().unwrap().liveness(node)
     }
+    /// Whether it gets offered work, as `Directory::answers` says it. To write a machine down as lost
+    /// takes more, see `Silence`.
+    fn gets_work(&self, machine: usize) -> bool {
+        matches!(
+            self.liveness(id(machine)),
+            Some(Liveness::Alive | Liveness::Suspect)
+        )
+    }
     fn hears_half(&self) -> bool {
         let swim = self.swim.lock().unwrap();
         let hears = (0..self.cluster.count)
@@ -741,7 +749,7 @@ impl Machine {
         let first = ids::random_u64() as usize % self.cluster.count;
         let others = (0..self.cluster.count).map(|n| (first + n) % self.cluster.count);
         for to in [who].into_iter().chain(others) {
-            if to != who && self.lead.others.looks_dead(id(to)) {
+            if to != who && !self.view.gets_work(to) {
                 continue;
             }
             let asked = self
@@ -785,7 +793,7 @@ impl Machine {
                 Err(_) => None,
             };
             if let Some(to) = (0..self.cluster.count).find(|n| Some(id(*n)) == coordinator)
-                && !self.lead.others.looks_dead(id(to))
+                && (to == self.n || self.view.gets_work(to))
             {
                 self.cluster.offers(self.n, to);
                 let work = body.clone();
@@ -817,7 +825,7 @@ impl Machine {
         F: Future<Output = T> + Send + 'static,
     {
         let dead = async {
-            while !self.lead.others.looks_dead(id(to)) {
+            while to == self.n || self.view.gets_work(to) {
                 time::sleep(ms(250)).await;
             }
         };
@@ -905,7 +913,7 @@ impl Machine {
                                 && node.state == NodeState::Ready
                                 && node.registration == Registration::Verified
                         });
-                        ready && !self.lead.others.looks_dead(id(*n))
+                        ready && (*n == self.n || self.view.gets_work(*n))
                     })
                     .collect();
                 if alive.is_empty() {
