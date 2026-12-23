@@ -222,21 +222,15 @@ impl NativePlanner {
         owner: Arc<crate::oltp::pool::ScratchLease>,
         point: Option<&PointCatalog>,
     ) -> Result<PlannedOperation, PlanError> {
-        let operation = self
+        let (operation, encoded) = self
             .cpu(owner.clone(), move || {
                 operation.validate_oltp()?;
                 operation.validate()?;
-                Ok(operation)
-            })
-            .await?;
-        let encoded_operation = self
-            .cpu(owner.clone(), move || {
                 let bytes =
                     crate::oltp::query::check_body(&operation, super::MAX_FIXED_COMMAND_BYTES)?;
                 Ok((operation, bytes))
             })
             .await?;
-        let (operation, encoded) = encoded_operation;
         let owner = self.catalog.resources().ensure_scratch_budget(
             owner,
             encoded

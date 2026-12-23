@@ -632,13 +632,18 @@ impl NativePlanner {
             let cap = wanted.min(protocol::MAX_RESULT_ROWS as u64) as usize;
             let pass = self.pass(walk, after.take(), cap, Some(wanted)).await?;
             let more = pass.cut.is_some() && (pass.heap.len() as u64) < wanted;
-            let mut rows = self
-                .cpu(walk.owner.clone(), move || {
-                    let mut rows = pass.heap.into_vec();
-                    rows.sort_unstable();
-                    Ok(rows)
-                })
-                .await?;
+            let few = pass.heap.len() <= 128;
+            let sorted = move || {
+                let mut rows = pass.heap.into_vec();
+                rows.sort_unstable();
+                Ok(rows)
+            };
+            // Moving a few rows to a query thread takes longer than sorting them.
+            let mut rows = if few {
+                sorted()?
+            } else {
+                self.cpu(walk.owner.clone(), sorted).await?
+            };
             if skip < rows.len() as u64 {
                 rows.drain(..skip as usize);
                 return Ok((rows, more));
