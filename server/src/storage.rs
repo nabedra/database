@@ -52,12 +52,12 @@ use uuid::Uuid;
 
 mod clock;
 mod common;
-pub(crate) use clock::CLOCK_MARGIN_MS;
 pub use clock::Clock;
 #[cfg(feature = "s3")]
 pub(crate) use clock::Sent;
 #[cfg(feature = "olap")]
 pub(crate) use clock::apart;
+pub(crate) use clock::{CLOCK_MARGIN_MS, common_now_ms};
 use common::safe_path;
 pub use common::{Namespace, StorageError};
 pub(crate) use common::{clock_wrong, is_final, pin_ended};

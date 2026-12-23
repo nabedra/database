@@ -125,6 +125,13 @@ impl Clock {
     }
 }
 
+/// The time that machines compare with each other. With a wrong clock it is the bucket's, so that the
+/// others still understand this machine and it holds copies of what they accept.
+pub(crate) fn common_now_ms() -> u64 {
+    let ahead = Clock::of_process().wrong_by_ms().unwrap_or(0);
+    crate::node::queue_runtime::now_ms().saturating_add_signed(-ahead)
+}
+
 /// `4.9 s ahead of`, for a sentence.
 pub(crate) fn apart(ahead_ms: i64) -> String {
     let side = if ahead_ms < 0 { "behind" } else { "ahead of" };

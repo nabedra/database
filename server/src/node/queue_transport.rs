@@ -129,7 +129,7 @@ fn claims(
         public_key: http::hex(&signer.public_key()),
         nonce,
         response,
-        expires_at_ms: super::queue_runtime::now_ms().saturating_add(CLAIM_TTL_MS),
+        expires_at_ms: crate::storage::common_now_ms().saturating_add(CLAIM_TTL_MS),
         digest: http::digest(bytes),
     })
 }
@@ -212,7 +212,7 @@ pub(super) fn preauthenticate(
     seen: &mut ReplayCache,
 ) -> Result<(Uuid, Option<Uuid>, String, String, String)> {
     let c = verify(headers, root, local, pinned, false)?;
-    admit_nonce(&c, seen, super::queue_runtime::now_ms())?;
+    admit_nonce(&c, seen, crate::storage::common_now_ms())?;
     Ok((c.nonce, c.sender_node, c.digest, c.command, c.class))
 }
 
@@ -233,7 +233,7 @@ pub(super) fn preauthenticate_stream(
     seen: &mut ReplayCache,
 ) -> Result<StreamAuthentication> {
     let c = verify(headers, root, local, pinned, true)?;
-    admit_nonce(&c, seen, super::queue_runtime::now_ms())?;
+    admit_nonce(&c, seen, crate::storage::common_now_ms())?;
     Ok(StreamAuthentication {
         nonce: c.nonce,
         sender: c.sender_node,
@@ -258,6 +258,8 @@ pub(crate) const MAX_LIVE_NONCES: usize = 65_536;
 pub(crate) struct ReplayCache {
     by_nonce: BTreeMap<Uuid, u64>,
     by_expiry: std::collections::BTreeSet<(u64, Uuid)>,
+    /// Until when nonces were forgotten. A clock that is set back does not make them new again.
+    forgotten_ms: u64,
 }
 
 impl ReplayCache {
@@ -277,6 +279,10 @@ impl ReplayCache {
             }
             self.by_expiry.pop_first();
             self.by_nonce.remove(&old);
+            self.forgotten_ms = expiry;
+        }
+        if expires_at_ms <= self.forgotten_ms {
+            return Err(invalid());
         }
         if self.by_nonce.contains_key(&nonce) {
             return Err(http::failure(ErrorCode::Conflict));
@@ -664,7 +670,7 @@ fn signed_reply(
         public_key: http::hex(&signer.public_key()),
         nonce,
         response: true,
-        expires_at_ms: super::queue_runtime::now_ms().saturating_add(CLAIM_TTL_MS),
+        expires_at_ms: crate::storage::common_now_ms().saturating_add(CLAIM_TTL_MS),
         digest,
     };
     let (a, s) = signed(signer, &c)?;

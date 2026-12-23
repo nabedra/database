@@ -883,7 +883,8 @@ class Journey:
             # Another machine takes over the changes. One that ran then is told that it was not applied.
             told = [row for row in rows if row['ends'] == 'refused']
             errors = [row['error'] for row in rows if row['error'] and row['ends'] != 'refused']
-            self.record(f'{what} and the others go on', len(rows) > 50 and not errors and len(told) <= (2 if number == 0 else 0),
+            self.record(f'{what} and the others go on', len(rows) > 50 and not errors and len(told) <= (2 if number == 0 else 0)
+                        and max(row['ms'] for row in rows) <= 10_000,
                         asked=len(rows), errors=errors[:5], told_not_applied=[round(row['at'] - began, 1) for row in told],
                         slowest_ms=max(row['ms'] for row in rows))
         self.first.shell('rm -f /tmp/stop-queries')
