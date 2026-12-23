@@ -31,12 +31,14 @@ class T(Model, table="t", key="id"):
     n: Column[Decimal] = column(digits=7, scale=4)
     s: Column[str]
     tags: Column[list[str | None] | None]
+    raw: Column[bytes]
 
 
-ROWS = [dict(id=1, h=0.1, g=1.0, e=100, n=Decimal("999.9999"), s="١٢", tags=None),
-        dict(id=2, h=2334.0, g=2.0, e=-128, n=Decimal("1.2345"), s="straße", tags=["x"])]
+ROWS = [dict(id=1, h=0.1, g=1.0, e=100, n=Decimal("999.9999"), s="١٢", tags=None, raw=b"abc"),
+        dict(id=2, h=2334.0, g=2.0, e=-128, n=Decimal("1.2345"), s="straße", tags=["x"], raw=b"\xff")]
 SCHEMA = pa.schema([("id", pa.int64()), ("h", pa.float32()), ("g", pa.float64()), ("e", pa.int8()),
-                    ("n", pa.decimal128(7, 4)), ("s", pa.string()), ("tags", pa.list_(pa.string()))])
+                    ("n", pa.decimal128(7, 4)), ("s", pa.string()), ("tags", pa.list_(pa.string())),
+                    ("raw", pa.binary())])
 
 
 def told(work):
@@ -76,6 +78,8 @@ def cases(t, df, con):
            "SELECT try_cast(s AS DECIMAL(10, 2)) FROM t ORDER BY id", spark(F.expr("try_cast(s AS DECIMAL(10, 2))")))
     yield ("lower-of-upper", "col.s.upper().lower()", ours(col.s.upper().lower()),
            "SELECT lower(upper(s)) FROM t ORDER BY id", spark(F.lower(F.upper("s"))))
+    yield ("bytes-to-text", "col.raw.to_text()", ours(col.raw.to_text()), "SELECT CAST(raw AS VARCHAR) FROM t ORDER BY id",
+           spark(F.col("raw").cast("string")))
     yield ("list-nullability", "col.tags.fill_null(col.s.split(' '))", ours(col.tags.fill_null(col.s.split(" "))),
            "SELECT coalesce(tags, string_split(s, ' ')) FROM t ORDER BY id",
            spark(F.coalesce("tags", F.split("s", " "))))
@@ -98,6 +102,25 @@ def writes(db, where):
         said = told(lambda: table.insert(W(id=at, v=None)) and None)
         print(f"  {where}: write {at + 1} of an empty record: {said or 'written'} ({time.time() - began:.0f} s)",
               flush=True)
+
+
+class S(Model, table="slow", key="id"):
+    id: Column[int]
+    k: Column[int]
+
+
+def slow(store, db, where, rows=400_000):
+    """A count that takes a minute: the pairs of rows with the same one of two keys."""
+    schema = pa.schema([pa.field("id", pa.int64(), False), pa.field("k", pa.int64(), False)])
+    with store.fs.open_output_stream("files/slow/part-0.parquet") as sink:
+        pq.write_table(pa.table({"id": pa.array(range(rows), pa.int64()),
+                                 "k": pa.array([at % 2 for at in range(rows)], pa.int64())}, schema=schema), sink)
+    table = db.create_table(S)
+    table.load("s3://files/slow/*.parquet")
+    query = db.table(S).join(db.table(S).select(j_id=col.id, j_k=col.k), on=col.k == col.j_k)
+    began = time.time()
+    said = told(query.count)
+    print(f"  {where}: {said} ({time.time() - began:.0f} s)", flush=True)
 
 
 def main():
@@ -126,6 +149,9 @@ def main():
                 if where == "1 worker":
                     print(f"  duck  {told(lambda: [row[0] for row in con.execute(duck).fetchall()])}")
                     print(f"  spark {told(sparks)}", flush=True)
+        print("time-limit: a count that takes a minute, the same on 3 workers and on 1")
+        slow(store, cluster.db, "3 workers")
+        slow(store, alone.db, "1 worker")
         if "--no-write" not in sys.argv:
             print("record-second-write: insert() of a row whose record is empty, three times")
             writes(cluster.db, "3 workers")

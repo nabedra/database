@@ -190,9 +190,7 @@ def exactly(how, values, ours):
         exact = [Fraction(v) for v in numbers]
         mean = sum(exact) / len(exact)
         variance = sum((v - mean) ** 2 for v in exact) / (len(exact) - 1)
-        expected = to_float(variance)
-        if how == "stddev":
-            expected = math.sqrt(expected) if expected != math.inf else math.inf
+        expected = root(variance) if how == "stddev" else to_float(variance)
         return same(ours, expected)
     if how == "correlation":
         pairs = [(dict_get(v, 0), dict_get(v, 1)) for v in listed]
@@ -219,6 +217,16 @@ def dict_get(value, at):
     if isinstance(value, tuple) and value and isinstance(value[0], tuple):
         return value[at][1]
     return value[at]
+
+
+def root(fraction):
+    """The square root of a fraction as a float, also when the fraction itself is too large for one."""
+    half = (fraction.numerator.bit_length() - fraction.denominator.bit_length()) // 2 if fraction else 0
+    small = math.sqrt(float(fraction / Fraction(4) ** half))
+    try:
+        return math.ldexp(small, half)
+    except OverflowError:
+        return math.inf
 
 
 def to_float(fraction):
