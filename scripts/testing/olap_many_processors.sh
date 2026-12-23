@@ -9,10 +9,12 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/server/target}
 
-# What Rust asks for the number of processors. The source of the server stays as it is.
+# What Rust asks for the number of processors. The source of the server stays as it is. The table of the
+# record is small, and a small table is read by one machine unless a build with test-hooks is told otherwise.
 cat > "$work/processors.c" <<'C'
 #define _GNU_SOURCE
 #include <sched.h>
+#include <stdlib.h>
 #include <string.h>
 int sched_getaffinity(pid_t process, size_t size, cpu_set_t *set) {
     (void)process;
@@ -20,9 +22,12 @@ int sched_getaffinity(pid_t process, size_t size, cpu_set_t *set) {
     for (int n = 0; n < PROCESSORS; n++) CPU_SET_S(n, size, set);
     return 0;
 }
+__attribute__((constructor)) static void send_small_tables(void) {
+    setenv("NABEDRA_TEST_OLAP_PIECE_BYTES", "1", 0);
+}
 C
 cc -O1 -DPROCESSORS="$processors" -c -o "$work/processors.o" "$work/processors.c"
-cargo rustc --locked --release --manifest-path "$root/server/Cargo.toml" --bin nabedra-db -- \
+cargo rustc --locked --release --manifest-path "$root/server/Cargo.toml" --features test-hooks --bin nabedra-db -- \
   -C link-arg="$work/processors.o"
 cp "$CARGO_TARGET_DIR/release/nabedra-db" "$work/nabedra-db"
 out="$root/evidence/olap-many-processors"
