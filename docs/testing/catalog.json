@@ -1409,7 +1409,7 @@
 {"file":"server/protocol/src/migration_interchange.rs","hash":"618d193cda17c42a","id":"server/protocol/src/migration_interchange.rs::migration_interchange_roundtrip_order_and_corruption","lang":"rust"},
 {"file":"server/protocol/tests/olap_wire.rs","hash":"fe83ccbd350f4451","id":"server/protocol/tests/olap_wire.rs::a_descriptor_keeps_its_columns_in_order_and_its_ids_inside","lang":"rust"},
 {"file":"server/protocol/tests/olap_wire.rs","hash":"20aa08f533ce63b3","id":"server/protocol/tests/olap_wire.rs::both_engines_name_the_form_a_removed_one_has_now","lang":"rust"},
-{"file":"server/protocol/tests/olap_wire.rs","hash":"98cf2ff3a0e7bf54","id":"server/protocol/tests/olap_wire.rs::column_mutations_round_trip_and_check_the_resolved_schema","lang":"rust"},
+{"file":"server/protocol/tests/olap_wire.rs","hash":"fcb32e80b7d31eeb","id":"server/protocol/tests/olap_wire.rs::column_mutations_round_trip_and_check_the_resolved_schema","lang":"rust"},
 {"file":"server/protocol/tests/olap_wire.rs","hash":"5bc884ba703db6e7","id":"server/protocol/tests/olap_wire.rs::namespace_page_and_generation_lookup_are_olap_only","lang":"rust"},
 {"file":"server/protocol/tests/olap_wire.rs","hash":"445bb9cd6b3a65d8","id":"server/protocol/tests/olap_wire.rs::oltp_takes_empty_values_and_its_four_types","lang":"rust"},
 {"file":"server/protocol/tests/olap_wire.rs","hash":"1641d2d49775887a","id":"server/protocol/tests/olap_wire.rs::sparse_rows_allow_only_nullable_values_to_be_absent_or_null","lang":"rust"},
