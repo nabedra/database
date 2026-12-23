@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import nabedra
 from nabedra import col, count, row_number
 
@@ -760,7 +761,8 @@ def prepare(ctx):
     ctx.results['generate_s'] = round(time.monotonic() - began)
     parquet = sum(f.stat().st_size for f in (ctx.work / 'data').rglob('*.parquet'))
     log('made the data in', ctx.results['generate_s'], 's:', parquet, 'bytes of Parquet')
-    con = data.connect(ctx.work)
+    # No server runs yet, so DuckDB may use most of the machine.
+    con = data.connect(ctx.work, '12GB')
     data.views(con, ctx.work)
     big = con.execute('SELECT sum(strlen(big)) / count(*) FROM t').fetchone()[0]
     ctx.results['data'] = {'decoded_bytes': int(data.decoded_bytes(con)), 'parquet_bytes_all_tables': parquet,
@@ -773,7 +775,13 @@ def prepare(ctx):
         if query.expect:
             rows = query.expect()
         else:
-            rows = con.execute(query.sql).fetchall()
+            try:
+                rows = con.execute(query.sql).fetchall()
+            except duckdb.OutOfMemoryException:
+                log('duckdb', query.id, 'again with one thread')
+                con.execute('SET threads=1')
+                rows = con.execute(query.sql).fetchall()
+                con.execute('RESET threads')
         ctx.expected[query.id] = [[plain(v) for v in row] for row in rows]
         ctx.results['duckdb_s'][query.id] = round(time.monotonic() - began, 1)
         log('duckdb', query.id, ctx.results['duckdb_s'][query.id], 's', len(rows), 'rows')

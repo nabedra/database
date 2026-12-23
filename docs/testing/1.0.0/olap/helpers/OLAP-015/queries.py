@@ -5,6 +5,7 @@ files. Every answer is small and has one right order, so the two are compared ro
 `wide` marks a query whose state is many gigabytes: at most one of them runs in a group of 4.
 `expect` replaces DuckDB where the answer follows from how the data is made.
 """
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -50,6 +51,10 @@ class S(Model, table="s", key="id"):
 
 O = T.alias()
 
+# What orders the same as `pad` and `big` and tells them apart, for DuckDB to keep less in memory.
+PAD = "left(pad, 32)"
+BIG = "CASE WHEN length(big) > 1000 THEN id::VARCHAR || ':' ELSE big END"
+
 
 @dataclass
 class Q:
@@ -75,7 +80,10 @@ def queries(kind, rows, huge):
             if where is not None:
                 q = q.where(where)
             return q.select(*columns).order_by(*keys).limit(10, skip=skip)
-        sql = f"SELECT {sql_columns} FROM t {sql_where} ORDER BY {sql_keys} LIMIT 10 OFFSET {skip}"
+        cheap = re.sub(r'\b(pad|big)\b', lambda found: {'pad': PAD, 'big': BIG}[found[1]], sql_keys)
+        # First the 10 ids by the keys alone, then the other columns of those rows.
+        sql = (f"SELECT {sql_columns} FROM t WHERE id IN (SELECT id FROM t {sql_where} ORDER BY {cheap} "
+               f"LIMIT 10 OFFSET {skip}) ORDER BY {cheap}")
         return Q(qid, text, orm, sql, **more)
 
     def computed(qid, text, made, keys, sql_select, sql_keys, skip, **more):
@@ -192,7 +200,8 @@ def queries(kind, rows, huge):
                 "SELECT g, length(min(big)) a, length(max(big)) FROM t GROUP BY g ORDER BY a DESC, g LIMIT 20"),
         grouped("g17", "the huge texts as keys",
                 lambda db: db["t"].select(T.big, k=count()).order_by(col.big).limit(10),
-                "SELECT big, count(*) FROM t GROUP BY big ORDER BY big LIMIT 10", wide=True),
+                "SELECT big, count(*) FROM t WHERE id IN (SELECT id FROM t WHERE length(big) > 1000 "
+                "ORDER BY id::VARCHAR || ':' LIMIT 10) GROUP BY big ORDER BY big", wide=True),
         grouped("g18", "two keys, about 20 million groups",
                 lambda db: db["t"].select(T.g, T.hot, k=count(), total=T.amount.sum())
                 .select(groups=count(), rows=col.k.sum(), total=col.total.sum(), most=col.k.max()),
@@ -200,10 +209,11 @@ def queries(kind, rows, huge):
                 "FROM t GROUP BY g, hot)"),
         grouped("g19", "the text of the last row of each group",
                 lambda db: db["t"].select(T.u, p=T.pad.max_by(T.id)).order_by(col.u.desc()).limit(20),
-                "SELECT u, max_by(pad, id) FROM t GROUP BY u ORDER BY u DESC LIMIT 20", wide=True),
+                "SELECT u, pad FROM t WHERE id IN (SELECT max(id) FROM t GROUP BY u ORDER BY u DESC LIMIT 20) "
+                "ORDER BY u DESC", wide=True),
         grouped("g20", "distinct count of long texts",
                 lambda db: db["t"].select(d=T.pad.count_distinct(), k=count()),
-                "SELECT count(DISTINCT pad), count(*) FROM t", wide=True),
+                f"SELECT count(DISTINCT {PAD}), count(*) FROM t", wide=True),
     ]
 
     def evens(db):
@@ -238,13 +248,14 @@ def queries(kind, rows, huge):
         Q("j07", "with itself, long texts on both sides",
           lambda db: db["t"].join(db["o"], on=T.id == O.id)
           .select(k=count(), same=when(T.pad == O.pad, 1).otherwise(0).sum()),
-          "SELECT count(*), sum(CASE WHEN a.pad = b.pad THEN 1 ELSE 0 END) FROM t a JOIN t b ON a.id = b.id",
+          "SELECT count(*), sum(CASE WHEN a.p = b.p THEN 1 ELSE 0 END) FROM "
+          f"(SELECT id, {PAD} p FROM t) a JOIN (SELECT id, {PAD} p FROM t) b ON a.id = b.id",
           wide=True),
         Q("j08", "with itself, then sorted",
           lambda db: db["t"].join(db["o"], on=T.id == O.id).select(T.id, T.name, O.pad)
           .order_by(col.name, col.id).limit(10, skip=half),
-          f"SELECT a.id, a.name, b.pad FROM t a JOIN t b ON a.id = b.id ORDER BY a.name, a.id "
-          f"LIMIT 10 OFFSET {half}", wide=True),
+          f"SELECT a.id, a.name, t.pad FROM (SELECT id, name FROM t ORDER BY name, id LIMIT 10 OFFSET {half}) a "
+          f"JOIN t ON t.id = a.id ORDER BY a.name, a.id", wide=True),
         Q("j09", "by a text with 20 million rows",
           lambda db: db["t"].join(db["n"], on=T.name == Names.name).select(k=count(), s=Names.score.sum()),
           "SELECT count(*), sum(score) FROM t JOIN n USING (name)"),
@@ -278,7 +289,7 @@ def queries(kind, rows, huge):
         Q("j16", "the huge texts joined back",
           lambda db: db["o"].join(db["t"], on=O.id == T.id)
           .select(k=count(), s=T.big.length().sum(), p=(O.price + T.price).max()),
-          "SELECT count(*), sum(length(a.big)), max(a.price + b.price) FROM t a JOIN t b ON a.id = b.id",
+          "SELECT count(*), sum(length(big)), max(price + price) FROM t",
           wide=True),
         Q("j17", "three tables",
           lambda db: db["t"].join(db["d"], on=T.u == D.u).join(db["h"], on=T.hot == H.hot)
@@ -360,14 +371,14 @@ def queries(kind, rows, huge):
         Q("w15", "the long text before",
           lambda db: db["t"].with_columns(x=T.pad.previous().over(T.hot, order_by=T.id))
           .select(k=col.x.count(), less=when(col.x < T.pad, 1).otherwise(0).sum()),
-          "SELECT count(x), sum(CASE WHEN x < pad THEN 1 ELSE 0 END) FROM (SELECT pad, lag(pad) OVER "
+          f"SELECT count(x), sum(CASE WHEN x < p THEN 1 ELSE 0 END) FROM (SELECT {PAD} p, lag({PAD}) OVER "
           "(PARTITION BY hot ORDER BY id) x FROM t)", wide=True),
         totals(lambda: T.amount.sum().over(T.u), "w16", "a total on every row of its group",
                over("sum(amount) OVER (PARTITION BY u)")),
         Q("w17", "the huge text before",
           lambda db: db["t"].with_columns(x=T.big.previous().over(T.g, order_by=T.id))
           .select(k=col.x.count(), s=col.x.length().sum()),
-          "SELECT count(x), sum(length(x)) FROM (SELECT lag(big) OVER (PARTITION BY g ORDER BY id) x FROM t)",
+          "SELECT count(x), sum(x) FROM (SELECT lag(length(big)) OVER (PARTITION BY g ORDER BY id) x FROM t)",
           wide=True),
         Q("w18", "largest long text of the last rows",
           lambda db: db["t"].with_columns(x=T.pad.max().over(order_by=[T.pad, T.id], last=frame))
