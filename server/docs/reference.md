@@ -71,12 +71,9 @@ reports bounded job coordination/prefetch capacity. `resources.max_threads` is t
 compute ceiling. A worker reserves at least two job actors per compute thread
 plus progress capacity, independently of its legacy partition-slot hint.
 
-Each request exposes a frontier of twice the compute capacity of its allowed
-workers. The coordinator validates enough outgoing stream capacity for three
-such frontiers plus progress slots before accepting a worker enrollment or
-scaling policy. An unsupported topology reports the minimum required
-`control_memory_reserve_bytes`; it does not silently restrict the advertised CPU
-capacity. The supervised public `POST /v1/requests` executor has 16 slots.
+A write is calculated on other workers in up to 16 parts at the same time: two for
+each processor of the cluster, and at most a third of the outgoing streams that the
+coordinator has. More workers or processors never make a request fail. The supervised public `POST /v1/requests` executor has 16 slots.
 Worker listeners reserve separate connection classes for job data, 8
 submissions, 8 receipts, 8 ordinary replicas, 4 bootstrap transfers, 8
 control requests, and 24 unclassified header handshakes. Signed queue metadata

@@ -463,11 +463,6 @@ impl Api {
                 )
                 .map_err(|_| unavailable())?
                 {
-                    crate::node::queue_runtime::validate_coordination_capacity(
-                        root,
-                        None,
-                        Some(root.policy.max_nodes),
-                    )?;
                     exact(self.provision_publish(loaded, candidate).await?)?;
                     return Ok(());
                 }
@@ -475,11 +470,6 @@ impl Api {
         }
         let capacity = provision::managed_capacity(root).map_err(|_| unavailable())?;
         if capacity < root.policy.desired {
-            crate::node::queue_runtime::validate_coordination_capacity(
-                root,
-                None,
-                Some(root.policy.max_nodes),
-            )?;
             let candidate = provision::allocate_start(
                 root,
                 owner,
@@ -1005,20 +995,6 @@ fn admit_control(bytes: &[u8]) -> Result<ControlRequest> {
     }
     Ok(request)
 }
-fn requested_capacity(request: &ControlRequest) -> Result<Option<u64>> {
-    Ok(match request.operation.as_str() {
-        "cluster.scale" => {
-            let p: ScaleControl = control_object(request.payload.get().as_bytes())?;
-            (p.nodes <= 1024).then_some(p.nodes)
-        }
-        "cluster.autoscale" => {
-            let p: AutoscaleControl = control_object(request.payload.get().as_bytes())?;
-            (p.min_nodes >= 1 && p.min_nodes <= p.max_nodes && p.max_nodes <= 1024)
-                .then_some(p.max_nodes)
-        }
-        _ => None,
-    })
-}
 impl Api {
     /// What a worker says of itself. `None` if it does not answer.
     async fn occupancy(&self, root: &Control, node: &Node) -> Option<Occupancy> {
@@ -1124,15 +1100,6 @@ impl Api {
                 }
                 AdminLookup::IdentityConflict => return Err(failure(ErrorCode::Conflict)),
                 AdminLookup::Absent => {}
-            }
-            if loaded.root().provisioning == Provisioning::Managed {
-                if let Some(desired) = requested_capacity(&request)? {
-                    crate::node::queue_runtime::validate_coordination_capacity(
-                        loaded.root(),
-                        None,
-                        Some(desired),
-                    )?;
-                }
             }
             let prepared =
                 PreparedAdmin::prepare(loaded, request.request_id, &bytes, ids::uuid_v4())

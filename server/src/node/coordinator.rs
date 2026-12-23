@@ -56,7 +56,8 @@ struct Peers<'a> {
 impl Peers<'_> {
     async fn frontier(&self) -> Result<usize> {
         let root = self.worker.root().await?;
-        super::queue_runtime::validate_coordination_capacity(&root, None, None)
+        let own = &self.worker.ready.prepared.input.value.template;
+        Ok(super::queue_runtime::write_width(&root, own)?.clamp(1, SCAN_WINDOW))
     }
     async fn current(&self) -> Result<()> {
         let root = self.worker.root().await?;
@@ -1324,7 +1325,7 @@ async fn write_shards(
         .map_err(owner_error)?;
     let mut pending = tasks.into_iter().enumerate();
     let mut running = FuturesUnordered::new();
-    let frontier = peers.frontier().await?.clamp(1, SCAN_WINDOW);
+    let frontier = peers.frontier().await?;
     let mut replacements = BTreeMap::new();
     let mut upload_ordinal = 0u32;
     let mut result = engine::MutationResult::Null;

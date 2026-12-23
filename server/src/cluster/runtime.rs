@@ -172,11 +172,6 @@ impl Api {
         {
             return Err(invalid());
         }
-        crate::node::queue_runtime::validate_coordination_capacity(
-            &root,
-            Some((node_id, resource)),
-            None,
-        )?;
         let replaces = root.nodes.iter().any(|n| {
             n.node_id == node_id
                 && n.incarnation.is_some_and(|before| before != incarnation)

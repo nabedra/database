@@ -1750,63 +1750,19 @@ pub(crate) fn coordination_bytes(
     }
     Ok(bytes)
 }
-pub(crate) fn validate_coordination_capacity(
+/// The parts of one write that other machines calculate at the same time: two for each processor of the
+/// cluster, as far as this machine has streams for them. A machine that joins never makes a request
+/// fail, however many processors the others have.
+pub(crate) fn write_width(
     root: &Control,
-    joining: Option<(Uuid, crate::config::WorkerResources)>,
-    desired: Option<u64>,
+    own: &crate::cluster::configuration::Template,
 ) -> Result<usize> {
-    let coordinator = root
-        .scheduler
-        .coordinator_node
-        .and_then(|id| root.nodes.iter().find(|n| n.node_id == id))
-        .and_then(|n| n.resources)
-        .or_else(|| {
-            root.nodes
-                .iter()
-                .find(|n| n.state == NodeState::Ready)
-                .and_then(|n| n.resources)
-        })
-        .or_else(|| joining.map(|(_, r)| r))
-        .unwrap_or(root.template.worker_resources());
-    let outgoing = (coordinator.control_memory_reserve_bytes / 8 / (32 << 10)).min(8192) as usize;
-    let cap = root.template.execution.max_workers_per_request as usize;
-    let mut threads = root
-        .nodes
-        .iter()
-        .filter(|n| n.state == NodeState::Ready && joining.is_none_or(|(id, _)| id != n.node_id))
-        .map(|n| n.resources.map_or(n.partition_slots, |r| r.max_threads) as usize)
-        .collect::<Vec<_>>();
-    if let Some((_, resource)) = joining {
-        threads.push(resource.max_threads as usize);
-    }
-    if let Some(desired) = desired {
-        while threads.len() < (desired as usize).min(cap) {
-            threads.push(root.template.worker_resources().max_threads as usize);
-        }
-    }
-    threads.sort_unstable_by(|a, b| b.cmp(a));
-    let cpu = threads
-        .into_iter()
-        .take(cap)
-        .try_fold(0usize, |sum, n| sum.checked_add(n))
-        .ok_or_else(invalid)?;
-    let frontier = cpu.checked_mul(2).ok_or_else(invalid)?;
-    if frontier > outgoing.saturating_sub(2) / 3 {
-        let minimum = cpu
-            .checked_mul(6)
-            .and_then(|n| n.checked_add(2))
-            .and_then(|n| n.checked_mul(32 << 10))
-            .and_then(|n| n.checked_mul(8))
-            .ok_or_else(invalid)?;
-        return Err(crate::protocol::ProtocolError::new(
-            crate::protocol::ErrorCode::UnsupportedOperation,
-            format!(
-                "coordinator control_memory_reserve_bytes must be at least {minimum} for the advertised worker capacity"
-            ),
-            crate::protocol::Outcome::NotApplied,
-        ));
-    }
-    Ok(frontier.max(1))
+    let ready = root.nodes.iter().filter(|n| n.state == NodeState::Ready);
+    let threads = ready
+        .map(|n| n.resources.map_or(n.partition_slots, |r| r.max_threads))
+        .fold(0, u64::saturating_add);
+    let streams = outgoing_capacity(own)?.saturating_sub(2) / 3;
+    Ok(usize::try_from(threads.saturating_mul(2)).map_or(streams, |width| width.min(streams)))
 }
 pub(crate) fn progress_bytes(template: &crate::cluster::configuration::Template) -> u64 {
     (template.worker_resources().control_memory_reserve_bytes / 8).min(16 << 20)
@@ -4934,58 +4890,6 @@ mod join_tests {
             assert_eq!(copied, n);
             println!("join-copy n={n} snapshot_page={paged:?} sequence_order={ordered:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod capacity_tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn c01_c02_c07_coordination_budget_exposes_cpu_frontier_or_rejects_before_enrollment() {
-        let id = |n| Uuid::from_u128(n);
-        let template = json!({"api_urls":["http://api/"],"listen":"127.0.0.1:0","operation_slots":1,"partition_slots":1,"queue_size":16,"partition_size":"4 KiB","storage":{"driver":"http","options":{"base_url":"http://store/","namespace":"capacity/","token_file":"/token","ca_file":null}},"tls":null});
-        let template_typed: crate::cluster::configuration::Template =
-            crate::cluster::configuration::Template::decode(
-                &serde_json::to_vec(&template).unwrap(),
-            )
-            .unwrap();
-        let nodes=[1,2,4].into_iter().enumerate().map(|(index,threads)|{
-            let node=id(index as u128+10);let resources=crate::config::WorkerResources{max_threads:threads,..Default::default()};
-            json!({"node_id":node,"launch_id":null,"resource_id":format!("external:{node}"),"ownership":"external","state":"ready","incarnation":id(index as u128+100),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":256,"partition_slots":256,"resources":resources,"queue_size":16,"registration":"verified","session":{"id":id(index as u128+200),"verifier":"a".repeat(64)},"drain":null})
-        }).collect::<Vec<_>>();
-        let wire = json!({"version":2,"cluster_id":id(1),"name":"Capacity","config":{"generation":2,"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":template_typed.fingerprint().unwrap(),"lifecycle_fingerprint":"c".repeat(64),"worker_semantic_fingerprint":"d".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":crate::cluster::configuration::Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":3,"min_nodes":3,"max_nodes":3},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"coordinator_node":id(10),"scheduler_term":1,"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":nodes,"intents":[]});
-        let root = Control::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
-        assert_eq!(
-            validate_coordination_capacity(&root, None, None).unwrap(),
-            14
-        );
-        let error = validate_coordination_capacity(
-            &root,
-            Some((
-                id(400),
-                crate::config::WorkerResources {
-                    max_threads: 200,
-                    ..Default::default()
-                },
-            )),
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(error.code, crate::protocol::ErrorCode::UnsupportedOperation);
-        assert!(
-            error
-                .message
-                .contains("control_memory_reserve_bytes must be at least")
-        );
-        assert_eq!(root.nodes.len(), 3);
-        let mut independent = template_typed;
-        independent.resources = Some(crate::config::WorkerResources {
-            max_threads: 4,
-            ..Default::default()
-        });
-        assert!(independent.validate().is_ok());
-        assert!(job_coordination_capacity(&independent).unwrap() >= 10);
     }
 }
 
