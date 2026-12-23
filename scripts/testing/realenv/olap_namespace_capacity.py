@@ -28,7 +28,7 @@ NAME_COUNTS = {"quick": 8000, "dense": 12000}
 ID = [["id", "int"]]
 COLUMNS = ID + [
     [f"{field}_reported_for_customer_{period}", "int"]
-    for field in ("gross_sales", "net_sales", "units_shipped", "units_returned", "distinct_orders")
+    for field in ("gross_sales", "net_sales", "gross_margin", "units_shipped", "units_returned", "distinct_orders")
     for period in ("current_month", "prior_month", "prior_year")
 ]
 PAGE_SIZE = 257

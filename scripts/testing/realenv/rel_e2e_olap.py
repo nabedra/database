@@ -998,7 +998,7 @@ def receipts(db):
                                               request_id=request_id), "receipt-id-conflict")
     assert table.collect() == [ReceiptEvent(id=17)]
     counted = db.submit("query.count", plan(table.describe().id)).wait(timeout=30)
-    assert counted.state == "succeeded" and counted.result == "1", counted
+    assert counted.state == "succeeded" and counted.result == 1, counted
     table.drop()
     report("receipt-summary", verdict="pass", request_id=request_id, replay=second.state)
 
@@ -1226,7 +1226,7 @@ def dashboard(db, url, token, cluster, args):
                     if fault.is_set() and receipt.state == "abandoned":
                         report("dashboard-receipt-abandoned", request_id=receipt.request_id)
                     else:
-                        assert (receipt.state, receipt.result) == ("succeeded", "1"), receipt
+                        assert (receipt.state, receipt.result) == ("succeeded", 1), receipt
             except (NabedraError, AssertionError) as error:
                 fail(kind, error)
             else:
