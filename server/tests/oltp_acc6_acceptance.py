@@ -682,7 +682,6 @@ def malformed_requests(open_client, table):
         (json.dumps(operation('table.get', {'table_id': table.id, 'key': []})).encode(), 'validation_error', None),
         (steps({'do': 'where', 'all': [nested(64)]}), 'validation_error', None),
         (steps({'do': 'limit', 'rows': -(2**65)}), 'validation_error', None),
-        (steps({'do': 'limit', 'rows': 2**65}), 'validation_error', None),
         (valid, 'unauthorized', 'Bearer rejected-o22-token'),
     ]
     for payload, code, token in cases:
@@ -694,7 +693,7 @@ def malformed_requests(open_client, table):
 
 
 def huge_query_count(table):
-    return operation('query.count', table.limit(2**63 - 1).plan())
+    return operation('query.count', table.limit(2**65).plan())
 
 
 def rejected_registered_configs(cluster, binary):

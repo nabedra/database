@@ -479,12 +479,13 @@ export function wholeCount(data: unknown): bigint {
 async function ask<T>(
   state: State, operation: string, options: Record<string, unknown>, decode: (data: unknown) => T, parse?: (body: Buffer) => unknown,
 ): Promise<T> {
-  const { transport } = checked(state).connection
+  const { transport, known } = checked(state).connection
+  const before = [...state.plan.tables()].some(known)
   let changed = false
   const part = (data: unknown): T => {
     // A table with a column more than when this program asked for it answers with that column too.
     const heads = operation === "query.collect" ? (data as { columns?: unknown } | null)?.columns : undefined
-    changed = Array.isArray(heads) && heads.length !== state.step.columns.length
+    changed = before && Array.isArray(heads) && heads.length !== state.step.columns.length
     return decode(data)
   }
   return retryMissing(async again => transport.request(operation, { plan: await planOf(state, again), ...options }, part, parse), () => changed)

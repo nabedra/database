@@ -158,7 +158,11 @@ export class Database {
     this.#transport = new Transport(apiUrl ?? url, token ?? process.env.NABEDRA_TOKEN, {
       timeout, caFile, database, readRetries,
     })
-    this.#connection = { transport: this.#transport, mode, describe: (owner, again) => owner.pinned === undefined ? this.#describe(owner.table!, again) : Promise.resolve(owner.pinned) }
+    this.#connection = {
+      transport: this.#transport, mode,
+      describe: (owner, again) => owner.pinned === undefined ? this.#describe(owner.table!, again) : Promise.resolve(owner.pinned),
+      known: owner => owner.pinned === undefined && this.#descriptions.has(owner.table!),
+    }
   }
 
   get mode(): "olap" | "oltp" {

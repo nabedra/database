@@ -23,6 +23,8 @@ export interface Connection {
   readonly transport: Transport
   readonly mode: "olap" | "oltp"
   describe(table: Owner, again?: boolean): Promise<TableDescription>
+  /** Whether this program asked for the table before, so that it may have changed since. */
+  known(table: Owner): boolean
 }
 
 export type Source =
