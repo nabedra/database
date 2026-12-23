@@ -418,6 +418,8 @@ impl Api {
         } else {
             control.root().scheduler.scheduler_term
         };
+        // Before `changes` is free, so the next loss is not forgotten.
+        self.member_lost.store(false, Ordering::Release);
         let next = if cold {
             let mut pending = self.cold_fence.lock().unwrap();
             *pending.get_or_insert_with(|| CatalogFence {
@@ -467,9 +469,6 @@ impl Api {
             self.cold_start.store(false, Ordering::Release);
         }
         self.authority_epoch.store(owner.epoch, Ordering::Release);
-        if member_lost {
-            self.member_lost.store(false, Ordering::Release);
-        }
         Ok(control)
     }
     async fn recover_catalog(&self, fence: CatalogFence, owner: Owner) -> Result<()> {
@@ -842,12 +841,22 @@ impl Api {
             }
             let candidate = super::membership::loss_candidate(&root, owner, &input, ids::uuid_v4())
                 .map_err(|_| unavailable())?;
-            let ready = node.state == NodeState::Ready;
             self.publish(loaded, candidate).await?;
-            self.member_lost.fetch_or(ready, Ordering::AcqRel);
+            self.note_loss(&root, node.node_id);
             return Ok(Some(owner));
         }
         Ok(None)
+    }
+    /// `root` is the one before the loss. Without a coordinator nobody waits for the member.
+    fn note_loss(&self, root: &Control, node_id: Uuid) {
+        if root.scheduler.coordinator_node.is_some()
+            && root
+                .nodes
+                .iter()
+                .any(|n| n.node_id == node_id && n.state == NodeState::Ready)
+        {
+            self.member_lost.store(true, Ordering::Release);
+        }
     }
     /// Reads the heartbeat of a member. `Some` if it is overdue.
     async fn look_at(

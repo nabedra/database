@@ -1,7 +1,7 @@
 //! What a machine tells the API that leads the cluster: that it is about to leave, and that a
 //! worker has stopped. The leader writes it down; everybody else refuses.
 use super::{
-    Api, Arc, NodeState, Ordering, Registration, Request, Response, Result, failure, http, ids,
+    Api, Arc, NodeState, Registration, Request, Response, Result, failure, http, ids,
     invalid, response, time, unavailable,
 };
 use crate::{
@@ -103,17 +103,12 @@ impl Api {
         {
             let _serial = self.changes.lock().await;
             let loaded = self.load().await?;
-            let ready = loaded
-                .root()
-                .nodes
-                .iter()
-                .any(|n| n.node_id == node_id && n.state == NodeState::Ready);
-            let gone =
-                departed_candidate(loaded.root(), owner, node_id, incarnation, ids::uuid_v4())
-                    .map_err(|_| unavailable())?;
+            let root = loaded.root().clone();
+            let gone = departed_candidate(&root, owner, node_id, incarnation, ids::uuid_v4())
+                .map_err(|_| unavailable())?;
             let Some(gone) = gone else { return Ok(()) };
             self.publish(loaded, gone).await?;
-            self.member_lost.fetch_or(ready, Ordering::AcqRel);
+            self.note_loss(&root, node_id);
         }
         self.ensure_catalog_fence(owner).await.map(|_| ())
     }
