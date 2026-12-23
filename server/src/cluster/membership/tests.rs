@@ -190,6 +190,7 @@ fn expiry(c: &Control) -> ExpiryInput {
         last_sequence: Some(8),
         last_advance: Some(t),
         sampled_at: t + std::time::Duration::from_millis(c.timing.expiry_ms),
+        advised: false,
     }
 }
 #[test]
@@ -202,7 +203,7 @@ fn unassigned_election_keeps_term_and_retires_only_the_proved_old_run() {
     };
     unassigned.scheduler.scheduler_term = fence.scheduler_term;
     // A prior API may publish readiness and crash before assigning the term.
-    let incumbent = ready_candidate(&unassigned, owner(), &readiness(&unassigned), id(11))
+    let incumbent = ready_candidate(&unassigned, owner(), &[readiness(&unassigned)], id(11))
         .unwrap()
         .result;
     let mut joining = claims(None);
@@ -421,10 +422,10 @@ fn external_admission_replacement_and_permanent_retirement() {
 #[test]
 fn readiness_binds_initialized_challenge_resource_and_complete_root() {
     let mut c = registered();
-    assert!(ready_candidate(&c, owner(), &readiness(&c), id(11)).is_err());
+    assert!(ready_candidate(&c, owner(), &[readiness(&c)], id(11)).is_err());
     c.nodes[0].resource_id = Some("resource".into());
     c.validate().unwrap();
-    let out = ready_candidate(&c, owner(), &readiness(&c), id(11))
+    let out = ready_candidate(&c, owner(), &[readiness(&c)], id(11))
         .unwrap()
         .result;
     assert_eq!(out.nodes[0].state, NodeState::Ready);
@@ -447,12 +448,12 @@ fn readiness_binds_initialized_challenge_resource_and_complete_root() {
                 e.observation = OwnershipObservation::new(&other).unwrap();
             }
         }
-        assert!(ready_candidate(&c, owner(), &e, id(11)).is_err());
+        assert!(ready_candidate(&c, owner(), std::slice::from_ref(&e), id(11)).is_err());
     }
     for state in [NodeState::Draining, NodeState::Lost, NodeState::Stopped] {
         c.nodes[0].state = state;
         c.validate().unwrap();
-        assert!(ready_candidate(&c, owner(), &readiness(&c), id(11)).is_err());
+        assert!(ready_candidate(&c, owner(), &[readiness(&c)], id(11)).is_err());
     }
 }
 #[test]
@@ -516,7 +517,7 @@ fn owner_proposal_and_revision_exhaustion() {
     ));
     c.nodes[0].resource_id = Some("resource".into());
     assert!(matches!(
-        ready_candidate(&c, owner(), &readiness(&c), id(11)),
+        ready_candidate(&c, owner(), &[readiness(&c)], id(11)),
         Err(StorageError::LimitExceeded)
     ));
     let mut base = managed();

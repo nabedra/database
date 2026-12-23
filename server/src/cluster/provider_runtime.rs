@@ -530,7 +530,7 @@ impl Api {
             return Err(unavailable());
         };
         let changed = self.drain_now(loaded, owner, node_id).await;
-        // Unseal only after every survivor acknowledged its complete copy.
+        // The survivors keep the copies that they have. The queue goes on without the other one.
         let unsealed = self.queue_call(Command::Unseal { token }).await;
         changed?;
         unsealed.map(|_| ())

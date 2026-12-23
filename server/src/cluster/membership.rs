@@ -242,6 +242,22 @@ pub(crate) struct ExpiryInput {
     pub(crate) last_sequence: Option<u64>,
     pub(crate) last_advance: Option<Instant>,
     pub(crate) sampled_at: Instant,
+    /// SWIM holds the member for dead, so it had less time to write a heartbeat.
+    pub(crate) advised: bool,
+}
+/// How long a member may go without a new heartbeat in the bucket. What SWIM says only shortens
+/// the wait: whoever still writes its heartbeat stays, also when no other machine reaches it.
+pub(crate) fn patience(
+    timing: &super::configuration::Timing,
+    advised: bool,
+) -> std::time::Duration {
+    std::time::Duration::from_millis(if advised {
+        timing
+            .expiry_ms
+            .min(timing.heartbeat_ms.saturating_mul(3) / 2)
+    } else {
+        timing.expiry_ms
+    })
 }
 /// Fence a possible readiness write without changing the current membership.
 pub(crate) fn fence_readiness(
@@ -276,18 +292,21 @@ fn check_readiness(
 pub(crate) fn ready_candidate(
     root: &Control,
     owner: Owner,
-    input: &ReadinessInput,
+    inputs: &[ReadinessInput],
     proposal: Uuid,
 ) -> Result<MembershipCandidate, StorageError> {
-    let (i, observation) = check_readiness(root, owner, input)?;
-    require(
-        input.member.state == NodeState::Starting
-            && input.member.registration == Registration::Registered,
-    )?;
+    require(!inputs.is_empty())?;
     let mut result = root.clone();
-    result.nodes[i].state = NodeState::Ready;
-    result.nodes[i].registration = Registration::Verified;
-    candidate(root, owner, observation, proposal, result)
+    for input in inputs {
+        let (i, _) = check_readiness(root, owner, input)?;
+        require(
+            input.member.state == NodeState::Starting
+                && input.member.registration == Registration::Registered,
+        )?;
+        result.nodes[i].state = NodeState::Ready;
+        result.nodes[i].registration = Registration::Verified;
+    }
+    candidate(root, owner, base(root, owner)?, proposal, result)
 }
 /// Use a fresh, authenticated observation of the exact member's queue run
 /// under an already thawed, unassigned term. The caller rechecks that fence
@@ -354,7 +373,7 @@ pub(crate) fn loss_candidate(
             && matches!(n.state, NodeState::Starting | NodeState::Ready)
             && n.registration != Registration::Unregistered,
     )?;
-    let expiry = std::time::Duration::from_millis(root.timing.expiry_ms);
+    let expiry = patience(&root.timing, input.advised);
     let grace_end = input
         .grace_anchor
         .checked_add(expiry)

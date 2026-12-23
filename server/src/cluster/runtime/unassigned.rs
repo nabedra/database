@@ -82,51 +82,37 @@ impl Api {
         .await;
     }
 
-    pub(super) async fn probe_starting_workers(
+    pub(super) async fn join_starting(
         &self,
         base: LoadedControl,
         stop: &tokio::sync::watch::Receiver<bool>,
     ) {
+        let root = base.root();
+        if root.scheduler.coordinator_node.is_some() {
+            let _ = self.join_waiting(&base).await;
+            return;
+        }
+        // Existing Ready holders may own this run's queue. The vacant
+        // repair task first authenticates those copies or retires stale
+        // registrations. A Starting worker cannot skip the join seal.
+        if !crate::node::queue_runtime::members(root).is_empty() {
+            return;
+        }
         let _ = probe_member_groups(
             base,
             ProbeMembers::StartingRegistrations,
             || *stop.borrow(),
             || self.load(),
             |base, member| async move {
-                self.probe(&base, member).await?;
-                self.after_join(stop.clone()).await;
-                Ok(())
+                if base.root().scheduler.coordinator_node.is_some() {
+                    return Err(unavailable());
+                }
+                self.probe_unassigned(&base, member).await
             },
         )
         .await;
     }
-
-    /// Requests that run while a worker joins begin again with the new members. When many
-    /// workers join one after the other, a request would begin again each time and never end. So
-    /// the next one joins when those that waited for this one are done.
-    async fn after_join(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
-        let joined = time::now();
-        let done = async {
-            loop {
-                let stats = self
-                    .queue_call(crate::node::queue_runtime::Command::Stats)
-                    .await;
-                if let Ok(crate::node::queue_runtime::Reply::Stats { oldest_wait_ms, .. }) = stats
-                    && u128::from(oldest_wait_ms) <= (time::now() - joined).as_millis()
-                {
-                    return;
-                }
-                time::sleep(Duration::from_millis(100)).await;
-            }
-        };
-        tokio::select! {
-            _ = stop.wait_for(|stop| *stop) => {}
-            _ = time::timeout(BETWEEN_JOINS, done) => {}
-        }
-    }
 }
-
-const BETWEEN_JOINS: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeMembers {
@@ -153,8 +139,7 @@ impl ProbeMembers {
     fn width(self) -> usize {
         match self {
             Self::VacantHolders => 4,
-            // A warm registration may briefly seal the live scheduler's
-            // queue while copying it. Keep those probes serialized.
+            // Only one of them can fill the vacancy. The others then copy its queue.
             Self::StartingRegistrations => 1,
         }
     }

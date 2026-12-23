@@ -38,6 +38,11 @@ const READ_AGAIN: Duration = Duration::from_secs(1);
 /// SWIM brings the news of a change. This is for a machine that SWIM does not reach.
 const READ_ANYWAY: Duration = Duration::from_secs(60);
 const CONNECT: Duration = Duration::from_secs(3);
+/// A machine that crashed closes no connection. One that has nothing to say for this long is
+/// asked, and the connection ends when three questions, a second apart, get no answer.
+const QUIET: Duration = Duration::from_secs(2);
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+const ASK: u32 = 3;
 
 pub(crate) struct Directory {
     pub(crate) identity: Identity,
@@ -168,7 +173,7 @@ impl Directory {
         self.gossip.answers(id)
     }
 
-    pub(super) fn liveness(&self, id: Uuid) -> Option<Liveness> {
+    pub(crate) fn liveness(&self, id: Uuid) -> Option<Liveness> {
         self.gossip.liveness(id)
     }
 
@@ -230,12 +235,27 @@ pub(super) async fn connect(
     time::timeout(CONNECT, async {
         let stream = TcpStream::connect(to).await?;
         stream.set_nodelay(true)?;
+        notice_a_crash(&stream)?;
         TlsConnector::from(Arc::new(config))
             .connect(ServerName::IpAddress(to.ip().into()), stream)
             .await
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+fn notice_a_crash(stream: &TcpStream) -> io::Result<()> {
+    let socket = socket2::SockRef::from(stream);
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(QUIET)
+            .with_interval(ASK_AGAIN)
+            .with_retries(ASK),
+    )?;
+    // Bytes on their way that nobody confirms stop the questions, so they have a limit too.
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(QUIET + ASK_AGAIN * ASK))?;
+    Ok(())
 }
 
 /// The connections of an HTTP client to one kind of server on the other machines.

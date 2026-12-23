@@ -174,6 +174,10 @@ struct Api {
     seat: Option<Seat>,
     authority_epoch: AtomicU64,
     new_run: AtomicBool,
+    /// A member was written down as lost, and the scheduler term from before goes on.
+    member_lost: AtomicBool,
+    /// The end of the lease that was read last, in Unix milliseconds.
+    lease_ends: AtomicU64,
     /// Latest readiness sample and when it was taken.
     readiness: Mutex<Option<(Instant, bool)>>,
 }
@@ -200,6 +204,10 @@ impl Api {
         let _serial = self.changes.lock().await;
         let loaded = self.load().await?;
         let root = loaded.root().clone();
+        self.lease_ends.store(
+            root.controller.lease_until_ms.unwrap_or(0),
+            Ordering::Release,
+        );
         let observation = cpu(&self.pool, {
             let root = root.clone();
             move |_| OwnershipObservation::new(&root).map_err(|_| unavailable())
@@ -235,6 +243,19 @@ impl Api {
         }
         let mut guard = self.guard.lock().unwrap();
         guard.check(sample()).map_err(|_| unavailable())
+    }
+
+    /// When to look at the lease again: whoever does not lead tries as soon as it ends.
+    fn next_lease_look(&self, renewal: Duration) -> Duration {
+        let ends = self.lease_ends.load(Ordering::Acquire);
+        if self.leads() || ends == 0 {
+            return renewal;
+        }
+        match ends.saturating_sub(crate::node::queue_runtime::now_ms()) {
+            0 => renewal.min(Duration::from_secs(1)),
+            // Not all of them in the same moment.
+            left => renewal.min(Duration::from_millis(left + ids::random_u64() % 250)),
+        }
     }
 
     /// Lets another API lead at once instead of when the lease ends.
@@ -359,16 +380,23 @@ impl Api {
                 .filter(|node| {
                     node.state == NodeState::Ready && node.registration == Registration::Verified
                 })
-                .min_by_key(|node| (Some(node.node_id) != previous, node.node_id))
+                .min_by_key(|node| {
+                    // Two machines may have crashed together, and one is still to be found out.
+                    let silent = self.looks_dead(node.node_id);
+                    (Some(node.node_id) != previous, silent, node.node_id)
+                })
                 .map(|node| node.node_id)
         };
         let newly_owned = self.authority_epoch.load(Ordering::Acquire) != owner.epoch;
         // A pending older transition with a retained assignment cannot open
         // the explicit cold run. Supersede it with an unassigned term.
         let cold_displaces_incumbent = cold && pending_cold.is_none() && previous.is_some();
+        // A read that waits for a job of a lost member settles once its term is over. A pending
+        // newer term is over already, and a new owner begins one anyway.
+        let member_lost = self.member_lost.load(Ordering::Acquire);
         let advance = cold_displaces_incumbent
             || (!pending
-                && ((newly_owned && current_term > 0)
+                && (((newly_owned || member_lost) && current_term > 0)
                     || cold
                     || (previous.is_some() && previous != coordinator)));
         let changed = cold_displaces_incumbent
@@ -439,6 +467,9 @@ impl Api {
             self.cold_start.store(false, Ordering::Release);
         }
         self.authority_epoch.store(owner.epoch, Ordering::Release);
+        if member_lost {
+            self.member_lost.store(false, Ordering::Release);
+        }
         Ok(control)
     }
     async fn recover_catalog(&self, fence: CatalogFence, owner: Owner) -> Result<()> {
@@ -642,19 +673,36 @@ impl Api {
         })
     }
 
-    async fn probe(&self, loaded: &LoadedControl, node: Node) -> Result<()> {
-        let root = loaded.root();
-        if root.scheduler.coordinator_node.is_none() {
-            // Existing Ready holders may own this run's queue. The vacant
-            // repair task first authenticates those copies or retires stale
-            // registrations. A Starting worker cannot skip the join seal.
-            if !crate::node::queue_runtime::members(root).is_empty() {
-                return Err(unavailable());
-            }
-            return self.probe_unassigned(loaded, node).await;
+    /// Those of `nodes` that prove they are initialized, under exactly this control root.
+    async fn ready_to_join(&self, root: &Control, nodes: Vec<Node>) -> Vec<ReadinessInput> {
+        futures_util::future::join_all(
+            nodes.into_iter().map(|node| {
+                time::timeout(READINESS_LIMIT, self.probe_readiness(root.clone(), node))
+            }),
+        )
+        .await
+        .into_iter()
+        .filter_map(|answer| answer.ok()?.ok())
+        .collect()
+    }
+
+    /// Lets every machine in that waits, with one change of the control root. A machine that joins
+    /// while this runs is in the next change.
+    async fn join_waiting(&self, loaded: &LoadedControl) -> Result<()> {
+        let waiting = starting(loaded.root());
+        if waiting.is_empty() {
+            return Ok(());
         }
-        let node_id = node.node_id;
-        let input = self.probe_readiness(root.clone(), node).await?;
+        // Ask first without the lock, so a machine that does not answer holds up nobody.
+        let answering = self
+            .ready_to_join(loaded.root(), waiting)
+            .await
+            .into_iter()
+            .map(|input| input.member.node_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        if answering.is_empty() {
+            return Err(unavailable());
+        }
         let serial = self.changes.lock().await;
         let loaded = self.load().await?;
         let owner = self
@@ -664,18 +712,16 @@ impl Api {
             .check(sample())
             .map_err(|_| unavailable())?;
         let root = loaded.root().clone();
+        let mut waiting = starting(&root);
+        waiting.retain(|node| answering.contains(&node.node_id));
         use crate::node::queue_runtime::{Command, JoinBase, Reply};
-        let candidate = cpu(&self.pool, {
-            let root = root.clone();
-            move |_| {
-                ready_candidate(&root, owner, &input, ids::uuid_v4()).map_err(|_| unavailable())
-            }
-        })
-        .await?;
-
         let scheduler = match join_requirement(&root) {
             Ok(JoinRequirement::Copy(scheduler)) => Some(scheduler),
-            Ok(JoinRequirement::FirstEnrollment) => None,
+            Ok(JoinRequirement::FirstEnrollment) => {
+                // The first one has the queue that the others copy.
+                waiting.truncate(1);
+                None
+            }
             Err(error) => {
                 // Ready holders exist but no Ready scheduler can copy their
                 // queue (SCHED-1). Repair the assignment; a later probe joins.
@@ -684,42 +730,59 @@ impl Api {
                 return Err(error);
             }
         };
-        let sealed = if let Some(scheduler) = scheduler {
+        let mut inputs = self.ready_to_join(&root, waiting).await;
+        if inputs.is_empty() {
+            return Err(unavailable());
+        }
+        if let Some(scheduler) = scheduler {
             let base = JoinBase::of(&root);
+            let node_ids = inputs.iter().map(|input| input.member.node_id).collect();
             let result = async {
-                let bytes = serde_json::to_vec(&Command::FencedJoin { node_id, base })
+                let bytes = serde_json::to_vec(&Command::FencedJoin { node_ids, base })
                     .map_err(|_| invalid())?;
-                let result = crate::node::queue_transport::exchange(
-                    &self.client,
-                    &self.signer,
-                    &root,
-                    scheduler,
-                    bytes,
+                let result = time::timeout(
+                    HELD_EXCHANGE,
+                    crate::node::queue_transport::exchange(
+                        &self.client,
+                        &self.signer,
+                        &root,
+                        scheduler,
+                        bytes,
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| unavailable())??;
                 match serde_json::from_slice::<Reply>(&result).map_err(|_| invalid())? {
-                    Reply::FencedJoined { base: copied } if copied == base => Ok(()),
+                    Reply::FencedJoined {
+                        base: sealed,
+                        copied,
+                    } if sealed == base => Ok(copied),
                     Reply::Error { error } => Err(error),
                     // Only the reply bound to this base authorizes readiness.
                     _ => Err(unavailable()),
                 }
             }
             .await;
-            if let Err(error) = result {
-                // A lost reply may hide a sealed copy. Change the old base
-                // even when we did not receive proof of that seal.
-                self.abort_readiness(loaded, owner).await;
-                return Err(error);
+            match result {
+                Ok(copied) => inputs.retain(|input| copied.contains(&input.member.node_id)),
+                Err(error) => {
+                    // A lost reply may hide a sealed copy. Change the old base
+                    // even when we did not receive proof of that seal.
+                    self.abort_readiness(loaded, owner).await;
+                    return Err(error);
+                }
             }
-            true
-        } else {
-            false
+        }
+        let candidate = cpu(&self.pool, move |_| {
+            ready_candidate(&root, owner, &inputs, ids::uuid_v4()).map_err(|_| unavailable())
+        })
+        .await;
+        let published = match candidate {
+            Ok(candidate) => self.publish(loaded.clone(), candidate).await.map(|_| ()),
+            Err(error) => Err(error),
         };
-
-        if let Err(error) = self.publish(loaded.clone(), candidate).await {
-            if sealed {
-                self.abort_readiness(loaded, owner).await;
-            }
+        if let Err(error) = published {
+            self.abort_readiness(loaded, owner).await;
             return Err(error);
         }
         drop(serial);
@@ -728,7 +791,18 @@ impl Api {
         Ok(())
     }
     async fn observe_losses(&self) -> Result<()> {
-        let serial = self.changes.lock().await;
+        // Machines that fail together are one takeover, not one after another.
+        let mut lost = None;
+        while let Some(owner) = self.publish_loss().await? {
+            lost = Some(owner);
+        }
+        if let Some(owner) = lost {
+            self.ensure_catalog_fence(owner).await?;
+        }
+        Ok(())
+    }
+    async fn publish_loss(&self) -> Result<Option<Owner>> {
+        let _serial = self.changes.lock().await;
         let loaded = self.load().await?;
         let root = loaded.root().clone();
         let owner = self
@@ -747,59 +821,97 @@ impl Api {
             .unwrap()
             .reconcile_members(&root, time::now())
             .map_err(|_| unavailable())?;
-        for node in root.nodes.iter().filter(|n| {
-            matches!(n.state, NodeState::Ready | NodeState::Starting)
-                && n.registration != Registration::Unregistered
-        }) {
-            let binding = heartbeat_binding(&root, node)?;
-            let heartbeat = load_heartbeat(&self.storage, &binding, deadline()).await;
-            let input = {
-                let mut observed = self.observations.lock().unwrap();
-                match heartbeat {
-                    Ok(Some(h)) => {
-                        observed
-                            .observe(&binding, h.heartbeat(), time::now())
-                            .map_err(|_| unavailable())?;
-                    }
-                    _ => {
-                        observed
-                            .read_failed(&binding, time::now())
-                            .map_err(|_| unavailable())?;
-                    }
-                }
-                observed
-                    .expiry_input(
-                        &binding,
-                        time::now(),
-                        Duration::from_millis(root.timing.expiry_ms),
-                    )
-                    .map_err(|_| unavailable())?
+        for node in counted_on(&root) {
+            let Some(input) = self.look_at(&root, node).await? else {
+                continue;
             };
-            if let Some(input) = input {
-                if !self
-                    .observations
-                    .lock()
-                    .unwrap()
-                    .matches_expiry(
-                        &binding,
-                        &input,
-                        time::now(),
-                        Duration::from_millis(root.timing.expiry_ms),
-                    )
-                    .map_err(|_| unavailable())?
-                {
-                    continue;
-                }
-                let candidate =
-                    super::membership::loss_candidate(&root, owner, &input, ids::uuid_v4())
-                        .map_err(|_| unavailable())?;
-                self.publish(loaded, candidate).await?;
-                drop(serial);
-                self.ensure_catalog_fence(owner).await?;
-                return Ok(());
+            let binding = heartbeat_binding(&root, node)?;
+            if !self
+                .observations
+                .lock()
+                .unwrap()
+                .matches_expiry(
+                    &binding,
+                    &input,
+                    time::now(),
+                    super::membership::patience(&root.timing, input.advised),
+                )
+                .map_err(|_| unavailable())?
+            {
+                continue;
+            }
+            let candidate = super::membership::loss_candidate(&root, owner, &input, ids::uuid_v4())
+                .map_err(|_| unavailable())?;
+            let ready = node.state == NodeState::Ready;
+            self.publish(loaded, candidate).await?;
+            self.member_lost.fetch_or(ready, Ordering::AcqRel);
+            return Ok(Some(owner));
+        }
+        Ok(None)
+    }
+    /// Reads the heartbeat of a member. `Some` if it is overdue.
+    async fn look_at(
+        &self,
+        root: &Control,
+        node: &Node,
+    ) -> Result<Option<super::membership::ExpiryInput>> {
+        let binding = heartbeat_binding(root, node)?;
+        let heartbeat = load_heartbeat(&self.storage, &binding, deadline()).await;
+        let mut observed = self.observations.lock().unwrap();
+        let now = time::now();
+        let read = heartbeat.is_ok();
+        match heartbeat {
+            Ok(Some(h)) => observed.observe(&binding, h.heartbeat(), now),
+            _ => observed.read_failed(&binding, now),
+        }
+        .map_err(|_| unavailable())?;
+        let advised = if read && self.looks_dead(node.node_id) {
+            let patience = super::membership::patience(&root.timing, true);
+            observed.advised_expiry_input(&binding, now, patience)
+        } else {
+            Ok(None)
+        }
+        .map_err(|_| unavailable())?;
+        if advised.is_some() {
+            return Ok(advised);
+        }
+        let patience = super::membership::patience(&root.timing, false);
+        observed
+            .expiry_input(&binding, now, patience)
+            .map_err(|_| unavailable())
+    }
+    /// What SWIM says. It decides nothing.
+    fn looks_dead(&self, id: Uuid) -> bool {
+        self.seat
+            .as_ref()
+            .is_some_and(|seat| seat.directory.liveness(id) == Some(nabedra_swim::Liveness::Dead))
+    }
+    /// An API that does not lead looks at the members that SWIM holds for dead. If the one that
+    /// leads is among them, the next one knows already since when the others are silent. Returns
+    /// whether there was one.
+    async fn look_ahead(&self) -> Result<bool> {
+        let Some(seat) = &self.seat else {
+            return Ok(false);
+        };
+        let list = seat.directory.members();
+        if !list.machines.iter().any(|m| self.looks_dead(m.id)) {
+            return Ok(false);
+        }
+        let loaded = self.load().await?;
+        let root = loaded.root();
+        self.observations
+            .lock()
+            .unwrap()
+            .reconcile_members(root, time::now())
+            .map_err(|_| unavailable())?;
+        let mut any = false;
+        for node in counted_on(root) {
+            if self.looks_dead(node.node_id) {
+                self.look_at(root, node).await?;
+                any = true;
             }
         }
-        Ok(())
+        Ok(any)
     }
     async fn queue_call(
         &self,
@@ -813,17 +925,41 @@ impl Api {
         let bytes = serde_json::to_vec(&command).map_err(|_| invalid())?;
         // Lookup replies carry receipt results that need aggregate-aware decoding.
         let lookup = matches!(command, Command::Lookup { .. });
-        let bytes =
-            crate::node::queue_transport::exchange(&self.client, &self.signer, root, node, bytes)
-                .await
-                .map_err(|error| {
-                    // A worker transport 429 is issued before executing Submit.
-                    if submission && error.code != ErrorCode::Overloaded {
-                        unknown()
-                    } else {
-                        error
-                    }
-                })?;
+        // A machine that is gone may never close its connections. The caller asks the next
+        // scheduler as soon as there is one. The other commands run while the lock on changes is
+        // held, so there cannot be one.
+        let replaced = async {
+            if !submission && !lookup {
+                return time::sleep(HELD_EXCHANGE).await;
+            }
+            loop {
+                time::sleep(SCHEDULER_CHECK).await;
+                if let Ok(current) = self.load().await
+                    && !same_scheduler(root, current.root())
+                {
+                    return;
+                }
+            }
+        };
+        let answered = tokio::select! {
+            biased;
+            answered = crate::node::queue_transport::exchange(
+                &self.client,
+                &self.signer,
+                root,
+                node,
+                bytes,
+            ) => answered,
+            _ = replaced => Err(unavailable()),
+        };
+        let bytes = answered.map_err(|error| {
+            // A worker transport 429 is issued before executing Submit.
+            if submission && error.code != ErrorCode::Overloaded {
+                unknown()
+            } else {
+                error
+            }
+        })?;
         let reply = crate::node::queue_runtime::Reply::decode(&bytes, lookup)
             .map_err(|error| if submission { unknown() } else { error })?;
         match reply {
@@ -1017,6 +1153,35 @@ impl receipt_observation::QueueAccess for Api {
         Api::lookup(self, run_id, request_id, context).await
     }
 }
+/// How long a machine that wants to join may take to prove that it is initialized.
+const READINESS_LIMIT: Duration = Duration::from_secs(3);
+/// The longest wait for the scheduler while the lock on changes is held. The lease is renewed
+/// under the same lock, and a scheduler that is gone does not answer.
+const HELD_EXCHANGE: Duration = Duration::from_secs(10);
+/// How often a wait for the scheduler looks whether it is still the scheduler.
+const SCHEDULER_CHECK: Duration = Duration::from_millis(500);
+
+fn starting(root: &Control) -> Vec<Node> {
+    root.nodes
+        .iter()
+        .filter(|node| {
+            node.state == NodeState::Starting && node.registration == Registration::Registered
+        })
+        .cloned()
+        .collect()
+}
+
+fn same_scheduler(then: &Control, now: &Control) -> bool {
+    use crate::node::queue_runtime::scheduler;
+    now.scheduler.scheduler_term == then.scheduler.scheduler_term
+        && scheduler(now)
+            .ok()
+            .map(|node| (node.node_id, node.incarnation))
+            == scheduler(then)
+                .ok()
+                .map(|node| (node.node_id, node.incarnation))
+}
+
 /// How the controller may publish a Starting worker Ready (R03).
 enum JoinRequirement<'a> {
     /// Copy the queue and stream registry from this Ready scheduler first.
@@ -1040,6 +1205,13 @@ fn join_requirement(root: &Control) -> Result<JoinRequirement<'_>> {
     }
 }
 
+/// The members that owe a heartbeat.
+fn counted_on(root: &Control) -> impl Iterator<Item = &Node> {
+    root.nodes.iter().filter(|n| {
+        matches!(n.state, NodeState::Ready | NodeState::Starting)
+            && n.registration != Registration::Unregistered
+    })
+}
 pub(crate) fn heartbeat_binding(root: &Control, node: &Node) -> Result<HeartbeatBinding> {
     let session = node.session.as_ref().ok_or_else(unavailable)?;
     Ok(HeartbeatBinding {
@@ -1741,6 +1913,8 @@ async fn api_process(
         seat,
         authority_epoch: AtomicU64::new(0),
         new_run: AtomicBool::new(initialization_new),
+        member_lost: AtomicBool::new(false),
+        lease_ends: AtomicU64::new(0),
         readiness: Mutex::new(None),
     });
     let authorizer = if api.bridge.is_some() {
@@ -1770,7 +1944,8 @@ async fn api_process(
     let renewal = task::spawn(async move {
         loop {
             let _ = owner.ownership_lease().await;
-            tokio::select! { _ = renew_stop.changed() => break, _ = time::sleep(renewal_interval) => {} }
+            let pause = owner.next_lease_look(renewal_interval);
+            tokio::select! { _ = renew_stop.changed() => break, _ = time::sleep(pause) => {} }
         }
     });
     let startup = await_catalog_startup(&api, channel, initialization_new, startup_end).await;
@@ -1862,9 +2037,7 @@ async fn api_process(
             if owner.leads()
                 && let Ok(loaded) = owner.load().await
             {
-                owner
-                    .probe_starting_workers(loaded, &registration_stop)
-                    .await;
+                owner.join_starting(loaded, &registration_stop).await;
             }
             // Let an active warm queue copy publish or abort its seal before
             // stopping, while preventing another probe or retry on shutdown.
@@ -1874,10 +2047,14 @@ async fn api_process(
     let owner = api.clone();
     let mut observation_stop = stop.subscribe();
     let observations = task::spawn(async move {
+        let mut look_ahead = time::now();
         loop {
             if owner.leads() {
                 let _ = owner.observe_losses().await;
                 let _ = owner.provider_tick().await;
+            } else if time::now() >= look_ahead {
+                let seen = owner.look_ahead().await.unwrap_or(false);
+                look_ahead = time::now() + Duration::from_secs(if seen { 1 } else { 5 });
             }
             tokio::select! { _ = observation_stop.changed() => break, _ = time::sleep(Duration::from_millis(250)) => {} }
         }
@@ -2427,6 +2604,8 @@ mod queue_response_tests {
             seat: None,
             authority_epoch: AtomicU64::new(0),
             new_run: AtomicBool::new(false),
+            member_lost: AtomicBool::new(false),
+            lease_ends: AtomicU64::new(0),
             readiness: Mutex::new(None),
         });
         let request = |body: Body, length: usize| {

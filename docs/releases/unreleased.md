@@ -8,6 +8,10 @@ Changes on `main` that the next release names.
 database. `machines` shows the machines, and `leave` takes one out after its work is finished. See
 [more machines](../../server/docs/cli-and-serverless.md#more-machines).
 
+Many machines can join at the same time, with one token and while queries run: they are let in
+together, and a query that runs goes on. When machines crash, reads wait for the others to take over
+instead of failing. That takes up to 20 seconds when the crashed machine led the others.
+
 Changes that break what worked before:
 
 - `nabedra database serve` runs one machine in one process. `--local-workers`, `--mode`,
