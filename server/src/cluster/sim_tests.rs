@@ -42,7 +42,7 @@ use crate::{
         IndexedShard, KeyRange, Namespace, ObjectHash, ObjectKey, ObjectStore, PartitionFile,
         PreparedTablePublication, PublicationOutcome, ReaderPin, Storage, StorageError,
         TableHeadState, TableSnapshot, WriteCondition,
-        sim::{Fault, SimObjectStore},
+        sim::{Applied, Fault, SimObjectStore},
     },
 };
 use nabedra_check::rng::SplitMix64;
@@ -2163,6 +2163,25 @@ async fn settled(cluster: &Arc<Cluster>, direct: &Storage<Bucket>) {
     }
 }
 
+/// What was written, and who led and who was lost by then.
+fn told(writes: &[Applied]) -> String {
+    let each = writes.iter().map(|write| {
+        let key = write.key.trim_start_matches(NAMESPACE);
+        let Ok(root) = serde_json::from_slice::<Value>(&write.bytes) else {
+            return key.to_owned();
+        };
+        let lead = &root["controller"];
+        let nodes = root["nodes"].as_array().into_iter().flatten();
+        let others = nodes.filter(|node| node["state"] != "ready");
+        let others: Vec<_> = others.map(|node| node["state"].to_string()).collect();
+        format!(
+            "{key} {} by {} {others:?}",
+            lead["lease_state"], lead["machine"]
+        )
+    });
+    each.take(16).collect::<Vec<_>>().join(", ")
+}
+
 /// Nobody asks for anything. Returns how often the busiest machine asked the bucket in an hour, and
 /// how often the cluster wrote while messages still got lost.
 ///
@@ -2180,11 +2199,10 @@ async fn idle(cluster: &Arc<Cluster>) -> (u64, usize) {
     let doubts = cluster.store.applied().split_off(writes);
     if doubts.len() > cluster.count {
         cluster.problem(format!(
-            "(7) {} machines without work wrote {} times in 10 min, first {}, because {:?}",
+            "(7) {} machines without work wrote {} times in 10 min: {}",
             cluster.count,
             doubts.len(),
-            doubts[0].key,
-            cluster.reasons()
+            told(&doubts)
         ));
     }
     let writes = writes + doubts.len();
@@ -2198,12 +2216,12 @@ async fn idle(cluster: &Arc<Cluster>) -> (u64, usize) {
     let before = count(cluster);
     time::sleep(IDLE).await;
     let written = cluster.store.applied().split_off(writes);
-    if let Some(first) = written.first() {
+    if !written.is_empty() {
         cluster.problem(format!(
-            "(7) an idle cluster wrote {} times, first {}, because {:?}",
+            "(7) an idle cluster wrote {} times, because {:?}: {}",
             written.len(),
-            first.key,
-            cluster.reasons()
+            cluster.reasons(),
+            told(&written)
         ));
     }
     let after = count(cluster);
