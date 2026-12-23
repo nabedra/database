@@ -16,8 +16,10 @@ within both revisions' namespace limits.
 
 Both sides use release binaries, one closed-loop client through
 `POST /v1/operations`, two external fixed workers, and one coordinator on the
-same Linux runner. The same driver uses the numeric COUNT response on the
-pinned base and the canonical decimal string on head. Each trial uses a new
+same Linux runner. The two
+revisions answer COUNT differently: a number on the pinned base and a decimal string on
+head. They also came before the query plan that the current driver sends, so each side
+runs the driver of its own revision, with `ab_drivers=side`. Each trial uses a new
 loopback conditional HTTP object store, a SQLite rollback journal with
 `synchronous=FULL`, and the ordinary acknowledgement path. The layout uses
 16 KiB Parquet partitions, four operation and partition slots and a queue
@@ -68,7 +70,7 @@ for one client using the loopback object store.
 gh workflow run nabedra-build.yml --repo nabedra/database --ref <ref-with-this-spec> \
   -f sha=<full-head-sha> -f ab_base=1489baea10e618b6f4c543e07088ca0d00f643b5 \
   -f request_id=olap-scale-ab-<head7> -f base=false -f jobs=ab \
-  -f ab_specs=olap/namespace -f ab_drivers=harness
+  -f ab_specs=olap/namespace -f ab_drivers=side
 ```
 
 The job summary and `ab-olap-namespace` artifact contain the paired metrics

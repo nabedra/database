@@ -30,15 +30,19 @@ def default_credentials(profile=None):
 
     Construction imports no SDK and resolves no credentials. Each call obtains
     one frozen SDK snapshot, including its session token and known expiration.
+    This needs Boto3. Run pip install 'nabedra[aws]' first.
     """
     lock = threading.Lock()
     session = None
     def provider():
         nonlocal session
         try:
+            import boto3
+        except ImportError:
+            raise ValueError("Finding AWS credentials needs one more package. Run: pip install 'nabedra[aws]'") from None
+        try:
             with lock:
                 if session is None:
-                    import boto3
                     session = boto3.Session(profile_name=profile)
                 credentials = session.get_credentials()
                 if credentials is None:

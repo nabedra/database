@@ -45,9 +45,11 @@ export class AwsCredentials {
   }
 }
 
+const missingPackage = "Finding AWS credentials needs one more package. Run: npm install @aws-sdk/credential-provider-node"
+
 /**
- * Find credentials the way the AWS tools do: the environment, the profile, or the role of the machine. It uses
- * `@aws-sdk/credential-provider-node`, which this package doesn't install.
+ * Find credentials the way the AWS tools do: the environment, the profile, or the role of the machine. This needs a
+ * package that `nabedra` doesn't install. Run `npm install @aws-sdk/credential-provider-node` first.
  */
 export function defaultCredentials(profile?: string | null): () => Promise<AwsCredentials> {
   type Provider = ReturnType<typeof import("@aws-sdk/credential-provider-node").defaultProvider>
@@ -59,7 +61,7 @@ export function defaultCredentials(profile?: string | null): () => Promise<AwsCr
         defaultProvider(profile == null ? {} : { profile }))
       await provider
     } catch {
-      throw new TypeError("AWS credential discovery needs one more package. Run: npm install @aws-sdk/credential-provider-node")
+      throw new TypeError(missingPackage)
     }
     try {
       const resolve = await provider

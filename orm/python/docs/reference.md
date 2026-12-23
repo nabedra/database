@@ -205,8 +205,8 @@ orders = db.table(Order)
 | Annotation | Holds |
 | --- | --- |
 | `Column[str]` | Text |
-| `Column[int]` | A whole number of 64 bits |
-| `Column[float]` | A number of 64 bits, `nan` and `inf` included |
+| `Column[int]` | A whole number of 64 bits. `column(bits=32)`, `16` or `8` takes less room |
+| `Column[float]` | A number of 64 bits, `nan` and `inf` included, or `column(bits=32)` |
 | `Column[Decimal]` | An exact number. `column(digits=12, scale=2)` has 12 digits, 2 after the point. Without it, 18 and 4 |
 | `Column[bool]` | `True` or `False` |
 | `Column[date]`, `Column[datetime]` | A day, or a moment with its time zone, to the microsecond |
@@ -242,7 +242,8 @@ To compare a table with itself, `Other = Order.alias()` gives a second name:
 | `table.add_column(Order.note)` | Adds a column that the model already has. It must accept empty values, because the old rows have none |
 | `table.drop_column("note")` | Deletes a column with its values |
 | `table.drop()` | Deletes the table |
-| `table.name`, `id`, `key`, `types` | What the server says about it |
+| `table.name` | Its name |
+| `table.describe()` | What the server says about it: `id`, `name`, `key` and `columns`, a dict such as `{"price": "decimal(12,2)"}` |
 
 `insert_many` takes any iterable, also a generator. It checks one batch before it
 sends anything, and refuses more than 10,000 rows or 8 MiB. The server saves the

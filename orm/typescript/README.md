@@ -1,10 +1,9 @@
 # Nabedra TypeScript ORM
 
 This is the TypeScript client for a running Nabedra Database server. You describe
-a table once, and your editor then knows every column, every calculation and
-every row that comes back. It needs Node.js 22.13 or newer and nothing else. The
-package also ships the `nabedra` CLI, the application gateway and the
-deployment adapters.
+a table once as a model, and your editor then knows every column, every
+calculation and every row that comes back. It needs Node.js 22.13 or newer and
+nothing else.
 
 ## Get started
 
@@ -22,27 +21,33 @@ A whole program:
 ```typescript
 import { Database, count, date, decimal, model, text } from "nabedra"
 
-const orders = model("orders", {
+const Order = model("orders", {
   id: text(),
+  customer: text(),
   country: text(),
   price: decimal(),
   day: date(),
 }, { key: "id" })
 
 const db = new Database("http://127.0.0.1:8000", { mode: "olap" })
-const table = await db.createTable(orders)
-await table.insert(
-  { id: "a", country: "ES", price: "25.00", day: "2026-12-01" },
-  { id: "b", country: "PT", price: "20.00", day: "2026-12-02" },
+const orders = await db.createTable(Order)
+await orders.insert(
+  { id: "a", customer: "ana", country: "ES", price: "25.00", day: "2026-12-01" },
+  { id: "b", customer: "rui", country: "PT", price: "20.00", day: "2026-12-02" },
 )
 
-for await (const order of table.where(orders.price.gt(22))) {
+for await (const order of orders.where(Order.price.gt(22))) {
   console.log(order.id, order.price)
 }
 ```
 
-`createTable` makes the table the first time. In later programs write
-`const table = db.table(orders)`.
+`key` names the column that is different in every row. `createTable` makes the
+table the first time. In later programs write `const orders = db.table(Order)`.
+
+A server is one of two kinds, and `mode` says which one yours is. `"olap"`
+answers questions over many rows, as here. `"oltp"`, the default, is for reading
+and changing single rows, and takes only the simple steps:
+`where`, `select` of plain columns, `orderBy` and `limit`.
 
 ## Ask questions
 
@@ -50,9 +55,9 @@ A query is a list of steps, read from top to bottom. Each step sees the columns
 that the step before it left.
 
 ```typescript
-const best = table
-  .where(orders.day.ge("2026-01-01"))
-  .select({ country: orders.country, revenue: orders.price.sum(), orders: count() })
+const best = orders
+  .where(Order.day.ge("2026-01-01"))
+  .select({ country: Order.country, revenue: Order.price.sum(), orders: count() })
 await best.show()
 ```
 
@@ -76,79 +81,126 @@ Building a query sends nothing. It runs when you ask for rows:
 | `await query.count()` | How many rows |
 | `await query.show()` | A printed table of the first 20 |
 | `await query.save("name")` | A new table in the database |
-| `await query.toArrow()` | The bytes of an Arrow stream, which other libraries read |
+| `await query.toArrow()` | The bytes of an Arrow stream, a format that DuckDB and many libraries read |
 | `await query.explain()` | What the server will do |
 
-## Name the columns of an answer
+If you know PySpark:
 
-With `shape` the answer has columns of its own, and the next step can use them:
+| PySpark | Here |
+| --- | --- |
+| `F.col("price")` | `Order.price` |
+| `df.filter(...)` | `orders.where(...)` |
+| `df.groupBy("country").agg(F.sum("price").alias("revenue"))` | `orders.select({ country: Order.country, revenue: Order.price.sum() })` |
+| `df.withColumn("double", ...)` | `orders.withColumns({ double: ... })` |
+| `df.orderBy(F.desc("price"))` | `orders.orderBy(Order.price.desc())` |
+| `F.rank().over(Window.partitionBy("country").orderBy("price"))` | `rank().over({ per: Order.country, orderBy: Order.price })` |
+| `df.write.mode("overwrite").saveAsTable("best")` | `await query.save("best", "replace")` |
 
-```typescript
-import { rank, shape } from "nabedra"
-
-const Sales = shape({
-  country: orders.country,
-  month: orders.day.trunc("month"),
-  revenue: orders.price.sum(),
-})
-
-const winners = table
-  .select(Sales)
-  .select({
-    month: Sales.month,
-    country: Sales.country,
-    place: rank().over({ per: Sales.month, orderBy: Sales.revenue.desc() }),
-  })
-  .where(s => s.place.le(3))
-for await (const row of winners) {
-  console.log(row.month, row.place, row.country) // string, bigint, string
-}
-```
-
-`over` computes a total or a rank next to each row and keeps every row. `per`
-says which rows belong together. `s => s.place` is a column of the step before,
-for when it has no other name.
-
-## Join tables
-
-```typescript
-const customers = model("customers", { id: text(), country: text(), name: text() }, { key: "id" })
-
-const named = table
-  .join(db.table(customers), orders.country.eq(customers.country))
-  .select({ name: customers.name, price: orders.price })
-```
-
-A third argument can be `"inner"`, `"left"`, `"right"`, `"full"`, `"semi"` or
-`"anti"`. When both sides have the column under one name, `join(other, "country")`
-is enough.
+When you write a name of PySpark or pandas, the error says the name here.
 
 ## Calculate
 
-Everything is a method of the column, and your editor lists what each one has:
+Everything is a method of the column, such as `add`, `sub`, `mul` and `div`. Your
+editor lists what each one has:
 
 ```typescript
 import { value, when } from "nabedra"
 
-table.withColumns({
-  withTax: orders.price.mul("1.21"),
-  rest: value(100).sub(orders.price),
-  size: when(orders.price.gt(100), "big").otherwise("small"),
+orders.withColumns({
+  withTax: Order.price.mul("1.21"),
+  rest: value(100).sub(Order.price),
+  size: when(Order.price.gt(100), "big").otherwise("small"),
 })
 ```
 
-`value(100)` is a value that starts a calculation.
+`withColumns` keeps the columns there are and adds these. `value(100)` is a value
+that starts a calculation.
+
+## Name the columns of an answer
+
+A `shape` describes an answer. Your editor then knows its columns too, and the
+next step can use them:
+
+```typescript
+import { shape } from "nabedra"
+
+const Sales = shape({
+  country: Order.country,
+  month: Order.day.trunc("month"),
+  revenue: Order.price.sum(),
+})
+
+const sales = orders.select(Sales).where(Sales.revenue.gt(10))
+for await (const row of sales) {
+  console.log(row.country, row.month, row.revenue) // string, string, string
+}
+```
+
+## Compare a row with others
+
+`over` puts a total or a rank next to each row and keeps every row. This finds the
+three best countries of each month:
+
+```typescript
+import { rank } from "nabedra"
+
+const winners = orders
+  .select(Sales)
+  .withColumns({ place: rank().over({ per: Sales.month, orderBy: Sales.revenue.desc() }) })
+  .where(s => s.place.le(3))
+```
+
+`per` says which rows belong together. `s => s.place` is a column of the step
+before, for one that no shape has.
+
+## Join tables
+
+```typescript
+const Customer = model("customers", { id: text(), name: text() }, { key: "id" })
+
+const customers = db.table(Customer)
+const named = orders.join(customers, Order.customer.eq(Customer.id)).select({ name: Customer.name, price: Order.price })
+```
+
+A third argument says which rows stay when there is no match:
+
+| Third argument | Keeps |
+| --- | --- |
+| `"inner"`, the default | Only the pairs that match |
+| `"left"`, `"right"`, `"full"` | Also the rows of that side, or of both, without a match |
+| `"semi"`, `"anti"` | Only the left rows that have a match, or that have none |
+
+When both sides have the column under one name, `join(other, "country")` is enough.
+
+## Change rows and tables
+
+```typescript
+await orders.update("a", { price: "26.00" })
+await orders.upsert({ id: "c", customer: "eva", country: "FR", price: "7.50", day: "2026-12-03" })
+const found = await orders.get("a") // the row, or null
+await orders.delete("b")
+```
+
+`upsert` adds the row, or replaces the one with its key. `insertMany(rows)` adds a
+list of up to 10,000 rows, all or none.
+
+A table can get a new column. Add it to the model as `text().optional()`, then call
+`orders.addColumn(Order.note)`. `orders.drop()` deletes the whole table, and in an
+OLAP one `orders.dropColumn("note")` deletes a column. `orders.describe()` says what the server knows
+about it: its ID, its key and its columns.
 
 ## Files
 
-```typescript
-const raw = db.read("s3://raw/orders/*.parquet", orders)
-await raw.where(orders.price.gt(0)).save("clean_orders", "replace")
+The server reads Parquet, CSV and JSON files from its bucket:
 
-await table.load("s3://raw/2026-12-22.csv") // adds the rows of a file to a table
+```typescript
+const raw = db.read("s3://raw/orders/*.parquet", Order)
+await raw.where(Order.price.gt(0)).save("clean_orders", "replace")
+
+await orders.load("s3://raw/2026-12-22.csv") // adds the rows of a file to a table
 ```
 
-Without a model, ask the server for the columns and name them yourself:
+Without a model, name the columns with `s`:
 
 ```typescript
 const visits = await db.read("s3://raw/visits/*.json")
@@ -157,12 +209,11 @@ await visits.select(s => ({ page: s.page, visits: count() })).show()
 
 ## When something is wrong
 
-tsc and your editor refuse most mistakes before the program runs. The rest are
-found while the query is built, before anything is sent, and the error points at
-your line. In JavaScript this finds all of them:
+Mistakes are found while the query is built, before anything is sent, and the
+error points at your line:
 
 ```javascript
-table.where(orders.contry.eq("ES"))
+orders.where(Order.contry.eq("ES"))
 ```
 
 ```text
@@ -170,112 +221,43 @@ QueryError: orders has no column "contry". Did you mean "country"?
     at report.js:12:20
 ```
 
-A column that can be empty is `text().optional()`, and its values are
-`string | null`. A column of a left join can be empty too, and so can a total
-without groups, which may have no rows to add up. In `select` write `.optional()` or
-`.fillNull(0)` there. The error says when.
+In TypeScript, the compiler and your editor find most of them before you run the
+program.
 
-## Values
+A column that can be empty is `text().optional()`. A column of a left join can be
+empty too, and so can a total without groups, which may have no rows to add up. In
+`select` write `.optional()` or `.fillNull(0)` there. The error says when.
+
+## Types
 
 | Column | In your program |
 | --- | --- |
 | `text()` | `string` |
-| `int()` | `bigint`. A `number` is fine to compare and insert |
-| `int(8)`, `int(16)`, `int(32)`, `float()`, `float(32)` | `number` |
-| `decimal(12, 2)` | `string`, such as `"12.50"`, with every digit |
+| `int()` | `bigint` of 64 bits. A `number` is fine to compare and insert |
+| `int(32)`, `int(16)`, `int(8)` | `number`. They take less room |
+| `float()`, `float(32)` | `number` |
+| `decimal(12, 2)` | `string`, such as `"12.50"`, with every digit. It has 12 digits, 2 after the point |
 | `bool()` | `boolean` |
 | `date()` | `string`, such as `"2026-12-22"` |
 | `timestamp()` | `string` in UTC. A `Date` is fine to compare and insert |
 | `bytes()` | `Uint8Array` |
-| `list(text())`, `record({ city: text() })` | A list, an object |
+| `list(text())`, `record({ city: text() })` | A list, and an object |
 
-`type Order = RowOf<typeof orders>` is the type of a row, and `NewRow<typeof orders>`
-of one to insert.
-
-## Change rows and tables
-
-```typescript
-await table.update("a", { price: "26.00" })
-await table.upsert({ id: "c", country: "FR", price: "7.50", day: "2026-12-03" })
-const found = await table.get("a") // the row, or null
-await table.delete("b")
-```
-
-A table can get a new column. Add it to the model with `.optional()`, then call
-`table.addColumn(orders.note)`. `table.drop()` deletes the whole table, and in an
-OLAP one `table.dropColumn("note")` deletes a column.
+`RowOf<typeof Order>` is the type of a row, and `NewRow<typeof Order>` of one to
+insert.
 
 ## Connect
 
 The client reads the token from `NABEDRA_TOKEN` unless you pass `token`. Use HTTPS
 for any server that isn't on your machine. The client checks the certificate and
-the name of the host, and `caFile` lets you trust a private CA. Timeouts are in
-seconds.
+the name of the host, and `caFile` names the file of a certificate authority of
+your own. AWS credentials stay on the server.
 
-`mode: "olap"` is for questions over many rows. `mode: "oltp"` is the default, for
-reading and changing rows by key. An OLTP table uses the same models, with
-`where`, `select` of plain columns, `orderBy` and `limit`. The rest is refused with
-a message that says it needs an OLAP table. The server at the URL must be of the
-same kind.
-
-## Retries and uncertain writes
-
-The client never retries a write. When it can't authenticate or validate a
-write's response, it throws `UnknownOutcomeError`, which carries the request
-identity so you can find out what happened. Reads never throw
-`UnknownOutcomeError`: a read whose response is lost, or that the server could
-not finish (HTTP 503 with code `outcome_unknown`), throws `TransportError`. A
-read changes nothing, so you can retry it. With `readRetries` (0 to 10, default
-0) the client sends table discovery, `get`, `collect`, `count` and `explain`
-again after `TransportError`, `OverloadedError` or `StorageError`, each time
-as a new request with a new ID and after a random backoff. All attempts share
-one deadline, `timeout` seconds after the first one starts; then the last
-error is thrown. It never resends a write. `submit`, `receipt` and
-`RequestReceipt.poll`/`wait` make their own exchanges without these retries,
-and streams keep their own retries of the same stream request. A
-`not_applied` outcome on a failed receipt poll describes that observation
-only. Poll or wait again with the same run and request ID to learn what
-happened to the original operation. `RequestReceipt.wait` starts polls within
-its timeout budget and uses the remaining time as a socket timeout. A
-response that keeps arriving can finish later. To track accepted work, use
-`submit` and save both IDs for later calls to `receipt`. HTTP 429 on submission is retryable and means
-the operation was not applied.
-
-## List tables
-
-`db.tables()` gives the tables that exist. When there are many, an OLAP server lists
-their names and IDs a page at a time, from one moment:
-
-```typescript
-import { NotFoundError } from "nabedra"
-
-for await (const member of db.tableMemberships(200)) {
-  try {
-    const found = await db.tableById(member.tableId)
-    console.log(member.name, (await found.describe()).columns)
-  } catch (error) {
-    if (!(error instanceof NotFoundError)) throw error
-  }
-}
-```
-
-A page has 1 to 1,000 entries, 100 without a number. A name that is dropped and
-created again meanwhile keeps the ID it had. The list expires after 15 minutes
-without use, with a `NotFoundError`.
-
-## Batches for training
-
-`stream` gives batches of one size, as rows or as Arrow bytes with
-`format: "arrow"`:
-
-```typescript
-await using batches = table.select({ id: orders.id, price: orders.price }).stream({ batchRows: 64 })
-for await (const batch of batches) {
-  console.log(batch.length)
-}
-```
-
-`streamSnapshot({ shards })` fixes one moment that several streams read parts of.
+The client sends each write once. If its answer is lost you get an
+`UnknownOutcomeError`, because the server may have saved it, and
+[the reference](https://github.com/nabedra/database/blob/main/orm/typescript/docs/reference.md#uncertain-writes)
+says how to find out. A read changes nothing, and `readRetries: 3` sends it again
+for you.
 
 ## Cache
 
@@ -307,65 +289,12 @@ cluster nodes have different hostnames from the seeds, list them in
 [shared Cache contract](https://github.com/nabedra/database/tree/main/orm/cache-contract)
 describes deadlines, routing and errors.
 
-## Other entry points
+## More documentation
 
-Besides `Database`, the package root exports `Cluster`, `serve`,
-`KubernetesProvider` and the application gateway. The Events producer and
-subscription client live in `nabedra/events`, and the OLAP sink lives in
-`nabedra/events/sink`. To run the sink, save this as `sink.mjs` and start it
-with `node sink.mjs --config sink.json`:
-
-```javascript
-import { main } from "nabedra/events/sink"
-
-await main()
-```
-
-`nabedra/deployment` has the growth and drain adapters, and the Docker, EC2
-and EKS adapters. The `nabedra database` CLI runs an installed `nabedra-db`
-binary with the same major and minor version. For a new fixed database,
-run `nabedra database init --mode fixed --storage s3://... --region ...` once.
-Keep the config and auth files and start with
-`nabedra database serve --config nabedra-database.json`. See the
-[CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
-for restarts and tokens.
-
-### EC2 client settings
-
-The EC2 adapters take an AWS SDK `EC2` client that you configure yourself,
-plus a `meta` object that states its retry and timeout settings. The adapter
-checks that metadata before it makes any call. Note the units: the SDK takes
-milliseconds, while the Nabedra metadata is in seconds. See the
-[EC2 client reference](https://docs.aws.amazon.com/AWSJavaScriptSDK/v3/latest/client/ec2)
-for the SDK options.
-
-```typescript
-import { EC2 } from "@aws-sdk/client-ec2"
-import { NodeHttpHandler } from "@smithy/node-http-handler"
-import type { Ec2Client } from "nabedra/deployment"
-
-const region = "us-east-1"
-const connectTimeout = 2
-const readTimeout = 5
-const metadata = { connectTimeout, readTimeout, retries: { mode: "standard", totalMaxAttempts: 1 } } as const
-const client: Ec2Client = Object.assign(new EC2({
-  region,
-  maxAttempts: metadata.retries.totalMaxAttempts,
-  retryMode: metadata.retries.mode,
-  requestHandler: new NodeHttpHandler({
-    connectionTimeout: connectTimeout * 1_000,
-    socketTimeout: readTimeout * 1_000,
-    requestTimeout: (connectTimeout + readTimeout) * 1_000,
-    throwOnRequestTimeout: true,
-  }),
-}), { meta: { config: metadata, regionName: region } })
-```
-
-Pass `client` in the constructor options as `Ec2Provider.client`,
-`EksProvider.stagingEc2Client` or `EksReplacementVerifier.ec2Client`. Adapters
-that accept a deadline want an absolute monotonic time in seconds, for example
-`{ deadline: performance.now() / 1_000 + 30 }`. Docker and Kubernetes worker
-images keep using the bootstrap commands configured inside their containers.
+- [Retries, receipts, lists of tables, batches for training and AWS](https://github.com/nabedra/database/blob/main/orm/typescript/docs/reference.md)
+- [A tutorial that builds a task tracker, in Python](https://github.com/nabedra/database/blob/main/server/TUTORIAL.md)
+- [The command line, and an endpoint of your application in front of the database](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
+- [Contribution guide](https://github.com/nabedra/database/blob/main/CONTRIBUTING.md)
 
 ## Tests
 

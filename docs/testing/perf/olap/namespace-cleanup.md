@@ -40,7 +40,7 @@ gh workflow run nabedra-build.yml --repo nabedra/database --ref <ref-with-this-s
   -f ab_base=e8d80dd5191ca58e163c632cbed418ca0b4bdeac \
   -f sha=0e6c63ba2c86257d706589ee647ad39dc83ca846 \
   -f request_id=olap-active-cleanup -f base=false -f jobs=ab \
-  -f ab_specs=olap/namespace-cleanup -f ab_drivers=harness
+  -f ab_specs=olap/namespace-cleanup -f ab_drivers=side
 ```
 
 The job summary and `ab-olap-namespace-cleanup` artifact contain the
