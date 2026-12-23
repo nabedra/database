@@ -8,11 +8,11 @@ export function quoted(value: unknown): string {
   return typeof value === "string" ? `"${value}"` : String(value)
 }
 
-/** Throw a QueryError whose stack starts at the caller's own line. */
-export function refuse(message: string): never {
+/** Throw an error whose stack starts at the caller's own line: a QueryError, or another one that isn't about a query. */
+export function refuse(message: string, Kind: new (message: string) => Error = QueryError): never {
   const limit = Error.stackTraceLimit
   try { Error.stackTraceLimit = 50 } catch { /* Frozen by the runtime. The stack is then shorter. */ }
-  const error = new QueryError(message)
+  const error = new Kind(message)
   try { Error.stackTraceLimit = limit } catch { /* As above. */ }
   const [, ...frames] = (error.stack ?? "").split("\n    at ")
   const outside = frames.filter(frame => !ownFiles.some(file => frame.includes(file)))

@@ -1,6 +1,6 @@
 /** A table of the database: a query over all its rows, and the ways to change them. */
 import type { Flat, KindOf, NewRow, RowOf, Shape, Typed } from "./column.js"
-import { LimitExceededError, ProtocolError } from "./errors.js"
+import { LimitExceededError, ProtocolError, ValidationError } from "./errors.js"
 import { Expression, type Owner } from "./expression.js"
 import { checkName, encodeOptional, encodeValue, example, inWords, isInteger, parseType, shown, typeText, withEmpty, type InputOf, type Kind, type Type } from "./kinds.js"
 import { quoted, refuse, suggest } from "./mistakes.js"
@@ -70,21 +70,26 @@ function changed(data: unknown): boolean {
   return data
 }
 
+/** Refuse a row before it is sent, as the server would. A wrong query is a QueryError. */
+function refuseRow(message: string): never {
+  return refuse(message, ValidationError)
+}
+
 /** The value as the wire has it, or an error that names the column and the row. */
 function encoded(name: string, type: Type, value: unknown, row: number | null): unknown {
   const result = encodeOptional(value, type)
   if (result !== undefined) return result
   const where = row === null ? "" : ` in row ${row + 1}`
   if (value === undefined || value === null) {
-    return refuse(`${quoted(name)} can't be empty${where}. Give it ${inWords(type)}, such as ${example(type)}, or add .optional() to it in the model.`)
+    return refuseRow(`${quoted(name)} can't be empty${where}. Give it ${inWords(type)}, such as ${example(type)}, or add .optional() to it in the model.`)
   }
   if (type.name === "decimal" && encodeValue(value, { ...type, digits: 1000, scale: 500 }) !== undefined) {
-    return refuse(`${quoted(name)} is ${typeText(withEmpty(type, false))}, and ${String(value)}${where} doesn't fit. Round it, or give the column more digits before you create the table.`)
+    return refuseRow(`${quoted(name)} is ${typeText(withEmpty(type, false))}, and ${String(value)}${where} doesn't fit. Round it, or give the column more digits before you create the table.`)
   }
   if (isInteger(type) && (typeof value === "bigint" || Number.isSafeInteger(value))) {
-    return refuse(`${quoted(name)} is an int of ${type.name === "int" ? "64" : type.name.slice(3)} bits, and ${String(value)}${where} doesn't fit.`)
+    return refuseRow(`${quoted(name)} is an int of ${type.name === "int" ? "64" : type.name.slice(3)} bits, and ${String(value)}${where} doesn't fit.`)
   }
-  return refuse(`${quoted(name)} is ${inWords(type)}, and row${row === null ? "" : ` ${row + 1}`} has ${shown(value)}. Write ${example(type)}.`)
+  return refuseRow(`${quoted(name)} is ${inWords(type)}, and row${row === null ? "" : ` ${row + 1}`} has ${shown(value)}. Write ${example(type)}.`)
 }
 
 /** A table of the database. It is a query over all its rows, and it can change them. */
@@ -113,15 +118,15 @@ export class Table<S extends Shape> extends Query<S> {
 
   /** Add these rows. All of them are saved, or none. */
   async insert(...rows: Flat<NewRow<S>>[]): Promise<void> {
-    if (rows.length === 0) refuse("insert() needs a row. Write insert({ ... }).")
-    if (rows.length === 1 && Array.isArray(rows[0])) refuse("insert() takes rows, not a list. Write insertMany(rows).")
+    if (rows.length === 0) refuseRow("insert() needs a row. Write insert({ ... }).")
+    if (rows.length === 1 && Array.isArray(rows[0])) refuseRow("insert() takes rows, not a list. Write insertMany(rows).")
     await this.insertMany(rows)
   }
 
   /** Add up to 10,000 rows in one step, and return how many. All of them are saved, or none. */
   async insertMany(given: Iterable<Flat<NewRow<S>>>): Promise<number> {
     if (typeof (given as Iterable<unknown> | null | undefined)?.[Symbol.iterator] !== "function" || typeof given === "string") {
-      refuse("insertMany() takes a list of rows. Write insert(row) for one.")
+      refuseRow("insertMany() takes a list of rows. Write insert(row) for one.")
     }
     const rows: Flat<NewRow<S>>[] = []
     for (const row of given) {
@@ -153,8 +158,8 @@ export class Table<S extends Shape> extends Query<S> {
     const id = this.#key(key, "update()")
     this.#checkNames(changes, null)
     const { key: keyName, columns } = this.#owner
-    if (Object.hasOwn(changes, keyName!)) refuse(`update() can't change the key ${quoted(keyName)}. Delete the row and insert another.`)
-    if (Object.keys(changes).length === 0) refuse("update() needs a column to change. Write update(id, { price: \"5.00\" }).")
+    if (Object.hasOwn(changes, keyName!)) refuseRow(`update() can't change the key ${quoted(keyName)}. Delete the row and insert another.`)
+    if (Object.keys(changes).length === 0) refuseRow("update() needs a column to change. Write update(id, { price: \"5.00\" }).")
     const given = columns.filter(([name]) => Object.hasOwn(changes, name))
     const values = Object.fromEntries(given.map(([name, type]) =>
       [name, encoded(name, type, (changes as Record<string, unknown>)[name], null)]))
@@ -217,20 +222,20 @@ export class Table<S extends Shape> extends Query<S> {
 
   #key(value: unknown, method: string | null): unknown {
     const { key, label, columns } = this.#owner
-    if (key === null) return refuse(`${label} has no key to find a row by. Write model(${quoted(label)}, { ... }, { key: "id" }).`)
+    if (key === null) return refuseRow(`${label} has no key to find a row by. Write model(${quoted(label)}, { ... }, { key: "id" }).`)
     if (method === null) return null
     const type = columns.find(([name]) => name === key)![1]
-    return encodeValue(value, type) ?? refuse(`${method} needs the key ${quoted(key)}, which is ${inWords(type)}, not ${shown(value)}. Write ${example(type)}.`)
+    return encodeValue(value, type) ?? refuseRow(`${method} needs the key ${quoted(key)}, which is ${inWords(type)}, not ${shown(value)}. Write ${example(type)}.`)
   }
 
   #checkNames(row: unknown, index: number | null): void {
     const { label, columns } = this.#owner
     if (typeof row !== "object" || row === null || Array.isArray(row)) {
-      refuse(`${label} takes rows as objects, not ${shown(row)}. Write { ${columns[0][0]}: ${example(columns[0][1])}, ... }.`)
+      refuseRow(`${label} takes rows as objects, not ${shown(row)}. Write { ${columns[0][0]}: ${example(columns[0][1])}, ... }.`)
     }
     for (const name of Object.keys(row as object)) {
       if (columns.some(([each]) => each === name)) continue
-      refuse(`${label} has no column ${quoted(name)}${index === null ? "" : `, which row ${index + 1} has`}. ${suggest(name, columns.map(([each]) => each))}`)
+      refuseRow(`${label} has no column ${quoted(name)}${index === null ? "" : `, which row ${index + 1} has`}. ${suggest(name, columns.map(([each]) => each))}`)
     }
   }
 
