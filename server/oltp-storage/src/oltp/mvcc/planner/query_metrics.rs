@@ -1,9 +1,10 @@
 //! Bounded, worker-local observations of successful collect and count executions.
 //! Retain a fingerprint of the query structure and at most one schema column
 //! recommendation per entry. Scalar literals and row data never enter the hash.
+use super::query::lower::{Comparison, Node, RowQuery, SortKey, TailStep};
 use crate::{
     oltp::pool::WorkerSharedResources,
-    protocol::{ComparisonOp, LogicalPredicate, Predicate, ProtocolError, Query, TableDescriptor},
+    protocol::{ProtocolError, TableDescriptor},
     scheduling::MemoryCharge,
 };
 use nabedra_oltp_types::types::{Digest, Text};
@@ -99,7 +100,7 @@ impl QueryMetrics {
     pub(super) fn record(
         &self,
         table: &TableDescriptor,
-        query: &Query,
+        query: &RowQuery,
         count: bool,
         access: AccessKind,
         shards: u64,
@@ -171,33 +172,47 @@ struct QueryShape<'a> {
 }
 
 impl<'a> QueryShape<'a> {
-    fn new(query: &'a Query, primary: &str, count: bool) -> Self {
+    fn new(query: &'a RowQuery, primary: &str, count: bool) -> Self {
         let mut digest = Sha256::new();
-        digest.update(b"nabedra/query-shape/v1\0");
-        digest.update([match &query.limit {
-            None => 0,
-            Some(limit) if limit.is_zero() => 1,
-            Some(_) => 2,
-        }]);
+        digest.update(b"nabedra/query-shape/v2\0");
+        digest.update([
+            match query.limit {
+                None => 0,
+                Some(0) => 1,
+                Some(_) => 2,
+            },
+            u8::from(query.skip > 0),
+        ]);
         if !count {
-            if let Some(select) = &query.select {
-                digest.update(b"select\0");
-                for column in select {
-                    identifier(column, &mut digest);
-                }
-                digest.update([0]);
+            digest.update(b"select\0");
+            for output in &query.output {
+                identifier(&output.column, &mut digest);
             }
-            if let Some(order) = &query.order_by {
-                digest.update(b"order\0");
-                identifier(&order.column, &mut digest);
-                digest.update([u8::from(order.desc)]);
-            }
+            digest.update([0]);
+            hash_order(&query.order, &mut digest);
         }
-        let mut candidate = None;
-        if let Some(predicate) = &query.filter {
+        if let Some(filter) = &query.filter {
             digest.update(b"filter\0");
-            hash_predicate(predicate, &mut digest, primary, true, &mut candidate);
+            hash_node(filter, &mut digest);
         }
+        for step in &query.tail {
+            match step {
+                TailStep::Where(condition) => {
+                    digest.update(b"then\0");
+                    hash_node(condition, &mut digest);
+                }
+                TailStep::Sort(order) => hash_order(order, &mut digest),
+                TailStep::Limit { .. } => digest.update(b"limit\0"),
+            }
+        }
+        // An index helps an equality more than a range.
+        let index_column = query
+            .tests
+            .iter()
+            .filter(|test| test.column != primary)
+            .map(|test| (test.comparison != Comparison::Eq, test.column.as_str()))
+            .min()
+            .map(|(_, column)| column);
         Self {
             operation: if count {
                 QueryKind::Count
@@ -205,7 +220,7 @@ impl<'a> QueryShape<'a> {
                 QueryKind::Collect
             },
             fingerprint: Digest::from_bytes(digest.finalize().into()),
-            index_column: candidate.map(|(_, column)| column),
+            index_column,
         }
     }
 }
@@ -215,52 +230,54 @@ fn identifier(column: &str, digest: &mut Sha256) {
     digest.update([0]);
 }
 
-fn hash_predicate<'a>(
-    predicate: &'a Predicate,
-    digest: &mut Sha256,
-    primary: &str,
-    conjunctive: bool,
-    candidate: &mut Option<(bool, &'a str)>,
-) {
-    match predicate {
-        Predicate::Comparison(comparison) => {
-            digest.update([b'p', comparison.op as u8]);
-            identifier(&comparison.column, digest);
-            if conjunctive && comparison.column != primary && comparison.op != ComparisonOp::Ne {
-                let next = (
-                    comparison.op != ComparisonOp::Eq,
-                    comparison.column.as_str(),
-                );
-                if candidate.is_none_or(|current| next < current) {
-                    *candidate = Some(next);
-                }
-            }
+fn hash_order(order: &[SortKey], digest: &mut Sha256) {
+    digest.update(b"order\0");
+    for key in order {
+        identifier(&key.column, digest);
+        digest.update([u8::from(key.descending), u8::from(key.empty_first)]);
+    }
+    digest.update([0]);
+}
+
+/// The structure of a condition. A value is only that there is one.
+fn hash_node(node: &Node, digest: &mut Sha256) {
+    match node {
+        Node::Column(column) => {
+            digest.update(b"c");
+            identifier(column, digest);
         }
-        Predicate::Null(test) => {
-            let tag = match test {
-                crate::protocol::NullPredicate::IsNull { .. } => b"z",
-                crate::protocol::NullPredicate::IsNotNull { .. } => b"Z",
-            };
-            digest.update(tag);
-            identifier(test.column(), digest);
+        Node::Value(_) => digest.update(b"v"),
+        Node::Float(inner) => {
+            digest.update(b"f");
+            hash_node(inner, digest);
         }
-        Predicate::Logical(LogicalPredicate::And { args }) => {
-            digest.update(b"a");
-            for predicate in args {
-                hash_predicate(predicate, digest, primary, conjunctive, candidate);
-            }
-            digest.update([0]);
+        Node::Compare(comparison, a, b) => {
+            digest.update([b'p', *comparison as u8]);
+            hash_node(a, digest);
+            hash_node(b, digest);
         }
-        Predicate::Logical(LogicalPredicate::Or { args }) => {
-            digest.update(b"o");
-            for predicate in args {
-                hash_predicate(predicate, digest, primary, false, candidate);
-            }
-            digest.update([0]);
+        Node::IsIn(item, _) => {
+            digest.update(b"i");
+            hash_node(item, digest);
         }
-        Predicate::Logical(LogicalPredicate::Not { arg }) => {
+        Node::IsNull(inner) => {
+            digest.update(b"z");
+            hash_node(inner, digest);
+        }
+        Node::Not(inner) => {
             digest.update(b"n");
-            hash_predicate(arg, digest, primary, false, candidate);
+            hash_node(inner, digest);
+        }
+        Node::And(nodes) | Node::Or(nodes) => {
+            digest.update(if matches!(node, Node::And(_)) {
+                b"a"
+            } else {
+                b"o"
+            });
+            for node in nodes {
+                hash_node(node, digest);
+            }
+            digest.update([0]);
         }
     }
 }
@@ -270,12 +287,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn query(column: &str, literal: &str, limit: u64) -> Query {
-        serde_json::from_value(json!({
-            "filter":{"column":column,"op":"eq","value":literal},
-            "select":["id"],"group_by":null,"aggregates":null,"order_by":null,"limit":limit,
+    fn query(literal: &str, limit: u64) -> RowQuery {
+        let id = Uuid::from_u128(1);
+        let table = serde_json::from_value(json!({
+            "id": id, "name": "labels", "key": "id", "format": "parquet",
+            "columns": [["id", "int"], ["label", "text"]],
         }))
-        .unwrap()
+        .unwrap();
+        let plan = json!({"version": 2, "from": {"table": id}, "steps": [
+            {"do": "where", "all": [["eq", ["col", 1], ["text", literal]]]},
+            {"do": "select", "columns": [["id", ["col", 0]]]},
+            {"do": "limit", "rows": limit},
+        ]});
+        let plan = nabedra_protocol::plan::Plan::parse(plan.to_string().as_bytes()).unwrap();
+        super::super::query::lower::lower(&plan, &table).unwrap()
     }
 
     #[test]
@@ -286,8 +311,8 @@ mod tests {
             ..Default::default()
         };
         let table = Uuid::from_u128(1);
-        let a = query("label", "first-private-literal", 123456789);
-        let b = query("label", "second-private-literal", 987654321);
+        let a = query("first-private-literal", 123456789);
+        let b = query("second-private-literal", 987654321);
         assert_eq!(
             QueryShape::new(&a, "id", false).fingerprint,
             QueryShape::new(&b, "id", false).fingerprint

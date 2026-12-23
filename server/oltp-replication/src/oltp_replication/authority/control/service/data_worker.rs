@@ -47,10 +47,7 @@ impl ControlHandle {
     }
 
     #[doc(hidden)]
-    pub async fn data_worker(
-        &self,
-        worker: WorkerIdentity,
-    ) -> Result<Option<Uuid>, ProtocolError> {
+    pub async fn data_worker(&self, worker: WorkerIdentity) -> Result<Option<Uuid>, ProtocolError> {
         let raw = self
             .read(move |view| {
                 let registration: Option<super::super::data_worker::DataWorkerRegistration> = load(

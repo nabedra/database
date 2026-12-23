@@ -23,10 +23,7 @@ struct MemberPage {
 
 impl ControlHandle {
     #[doc(hidden)]
-    pub async fn pool_drain(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<PoolDrainRecord>, ProtocolError> {
+    pub async fn pool_drain(&self, id: Uuid) -> Result<Option<PoolDrainRecord>, ProtocolError> {
         let raw = self
             .read(move |view| {
                 let record = load::<PoolDrainRecord>(view, &record_key(id))?;
@@ -179,7 +176,8 @@ impl ControlHandle {
                             .last_key
                             .as_ref()
                             .map(|bytes| {
-                                Uuid::from_slice(&bytes.as_ref()[prefix.len()..]).map_err(|_| stale())
+                                Uuid::from_slice(&bytes.as_ref()[prefix.len()..])
+                                    .map_err(|_| stale())
                             })
                             .transpose()?;
                         view.encode(&PlacementPage {

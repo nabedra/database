@@ -22,19 +22,23 @@ mod participant;
 mod participant_full;
 mod read_attempt;
 pub(crate) use metadata::AuthenticatedMetadataReply;
-#[doc(hidden)]
-pub use metadata::{AdmissionTicketIssuer, BackupPublicationReader};
-#[doc(hidden)]
-pub use metadata::{OwnerAdmissionObservation, OwnerAdmissionReader, OwnerAdmissionTicket, StatusClient, StatusEndpoint, TimestampClient, TimestampEndpoint};
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use metadata::VerifiedTimestampPointDecision;
+#[doc(hidden)]
+pub use metadata::{AdmissionTicketIssuer, BackupPublicationReader};
+#[doc(hidden)]
+pub use metadata::{
+    OwnerAdmissionObservation, OwnerAdmissionReader, OwnerAdmissionTicket, StatusClient,
+    StatusEndpoint, TimestampClient, TimestampEndpoint,
+};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use read_attempt::fixture as read_fixture;
 #[doc(hidden)]
-pub use read_attempt::{QueueReadSlot, QueueReadSource, ReplicaReadSlot, ReplicaReadSource,
-    ReadGrant, ReadScope, ScheduledReadError, UnsettledRead,
+pub use read_attempt::{
+    QueueReadSlot, QueueReadSource, ReadGrant, ReadScope, ReplicaReadSlot, ReplicaReadSource,
+    ScheduledReadError, UnsettledRead,
 };
 mod status;
 pub(crate) use participant::{
@@ -57,12 +61,12 @@ use super::{
     },
 };
 use crate::oltp::pool::{ByteClass, ChargedBytes, ExecutionClass, WorkerSharedResources};
+use nabedra_rt::time::{Instant, sleep_until, timeout_at};
 use serde::Deserialize;
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use nabedra_rt::time::{Instant, sleep_until, timeout_at};
 
 // Registered election timeouts reach three seconds. Leave time to refresh
 // routes and reach the new leader without using the full public wait budget.
@@ -673,9 +677,7 @@ impl Client {
                     client.direct.warming.store(false, Ordering::Release);
                     // A call that saw `warming` set just before the store
                     // started no task: take over if it is recent.
-                    if client.direct.idle()
-                        || client.direct.warming.swap(true, Ordering::AcqRel)
-                    {
+                    if client.direct.idle() || client.direct.warming.swap(true, Ordering::AcqRel) {
                         return;
                     }
                 }

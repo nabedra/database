@@ -25,6 +25,10 @@ pub enum ScanDomain {
 pub struct ScanRequest {
     pub domain: ScanDomain,
     pub read_ts: ReadTs,
+    /// An earlier moment to read, for a later part of a result. `read_ts` stays the one the
+    /// request holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<ReadTs>,
     pub after: Option<MvccKey>,
     #[serde(skip)]
     pub after_owner: Option<Arc<ScratchLease>>,
@@ -78,6 +82,10 @@ impl ParticipantMachine {
         {
             return Err(invalid());
         }
+        let read_ts = request.as_of.unwrap_or(request.read_ts);
+        if read_ts > request.read_ts {
+            return Err(invalid());
+        }
         self.observe_snapshot(request.read_ts).await?;
         let bytes = request
             .max_bytes
@@ -110,9 +118,9 @@ impl ParticipantMachine {
                     }
                     let config: Config =
                         serde_json::from_slice(&raw).map_err(|_| recovery_unknown())?;
-                    lineage::validate_read(&config, request.read_ts)?;
+                    lineage::validate_read(&config, read_ts)?;
                     #[cfg(feature = "sim")]
-                    super::snapshot_probe(&group, request.read_ts);
+                    super::snapshot_probe(&group, read_ts);
                     if let (
                         GroupKind::Data { table_id, .. },
                         ScanDomain::Rows { table_id: target }
@@ -263,12 +271,12 @@ impl ParticipantMachine {
                                 if intent.txn != txn {
                                     return Err(recovery_unknown());
                                 }
-                                if intent.read_ts < request.read_ts {
+                                if intent.read_ts < read_ts {
                                     return Ok(Some(Err((txn, intent.manifest))));
                                 }
                             }
                             buffer[0] = VALUE;
-                            buffer[end..].copy_from_slice(&(!request.read_ts.get()).to_be_bytes());
+                            buffer[end..].copy_from_slice(&(!read_ts.get()).to_be_bytes());
                             let version = view.first_from(&buffer[..end], buffer)?;
                             #[derive(Deserialize)]
                             struct Version<'a> {
@@ -374,8 +382,7 @@ impl ParticipantHandle {
         &self,
         scope: nabedra_oltp_types::authority::ReadScope,
         request: ScanRequest,
-    ) -> Result<OwnedCommand<ScanPage>, crate::oltp::read_attempt::ScheduledReadError>
-    {
+    ) -> Result<OwnedCommand<ScanPage>, crate::oltp::read_attempt::ScheduledReadError> {
         if let Some(remote) = &self.remote {
             return remote.scheduled_scan_page(scope, request).await;
         }

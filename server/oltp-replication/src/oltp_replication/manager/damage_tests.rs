@@ -5,7 +5,6 @@
 //! evidence is that fault model, not a physical power cut.
 #[path = "../../../../tests/support/tls.rs"]
 mod tls;
-use nabedra_resources::config::WorkerResources;
 use super::*;
 use crate::{
     oltp::pool::{OltpPool, PoolIdentity, ReleaseOutcome, SharedResourceConfig, TransactionBudget},
@@ -16,8 +15,9 @@ use crate::{
     },
 };
 use nabedra_kv::fs::{FaultFs, Fs};
-use std::{path::PathBuf, time::Duration};
+use nabedra_resources::config::WorkerResources;
 use nabedra_rt::time::timeout;
+use std::{path::PathBuf, time::Duration};
 use tokio::{net::TcpListener, sync::oneshot};
 use uuid::Uuid;
 
@@ -91,7 +91,8 @@ impl Cluster {
     }
     /// [`Self::new`], with every worker's journal syncs behind a gate.
     async fn new_with(count: usize, voters: usize, gated: bool) -> Self {
-        let dir = Temporary(std::env::temp_dir().join(format!("ns23-{}", nabedra_rt::ids::uuid_v4())));
+        let dir =
+            Temporary(std::env::temp_dir().join(format!("ns23-{}", nabedra_rt::ids::uuid_v4())));
         std::fs::create_dir(&dir.0).unwrap();
         let tls = tls::certificates(&dir.0, count as u64);
         let cluster = nabedra_rt::ids::uuid_v4();

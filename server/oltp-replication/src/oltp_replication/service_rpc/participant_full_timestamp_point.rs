@@ -146,8 +146,8 @@ impl ParticipantClient {
             return Err(invalid());
         }
         let deadline = nabedra_rt::time::now() + SERVICE_CONVERGENCE;
-        let peer_deadline = matches!(client.action, ServiceAction::ScopedQueueExecute(_))
-            .then_some(deadline);
+        let peer_deadline =
+            matches!(client.action, ServiceAction::ScopedQueueExecute(_)).then_some(deadline);
         timeout_at(deadline, async {
             let method = Method::ParticipantResolveTimestampPoint;
             let mut result = Err(unavailable());
@@ -196,7 +196,13 @@ impl ParticipantClient {
             ) {
                 return Err(unavailable());
             }
-            Ok(crate::oltp_replication::authority::consensus::owned_applied(value.position, value.reply, owner))
+            Ok(
+                crate::oltp_replication::authority::consensus::owned_applied(
+                    value.position,
+                    value.reply,
+                    owner,
+                ),
+            )
         })
         .await
         .map_err(|_| unavailable())?

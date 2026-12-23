@@ -12,7 +12,7 @@ use crate::{
     oltp::{
         mvcc::{
             CanonicalJson, MAX_FIXED_COMMAND_BYTES, MvccKey,
-            planner::{index_entry_changes, primary_key_of, updated_row},
+            planner::{index_entry_changes, primary_key_of, updated_row, whole_row},
             store::{
                 Fault, LatestRead, ParticipantCommand, ParticipantEpochs, ParticipantHandle,
                 ParticipantReply, compare_keys,
@@ -37,7 +37,7 @@ use crate::{
         },
         types::{CommitTs, Digest, GroupKind},
     },
-    protocol::{self, ErrorCode, Key, Operation, Outcome, ProtocolError, Row},
+    protocol::{self, ErrorCode, Key, Operation, Outcome, ProtocolError, Row, TableDescriptor},
 };
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
@@ -561,11 +561,12 @@ impl DirectExecutor {
         handle: &Arc<ParticipantHandle>,
         clock: &RangeClock,
         request: &DirectRequest,
-        operation: &Operation,
+        operation: &mut Operation,
         deadline: Instant,
     ) -> Result<(Option<GroupSchema>, Arc<DirectTable>), DirectResponse> {
+        let mut settle = |table: &TableDescriptor| operation.validate_for_oltp_table(table);
         if let Some(epochs) = self.known_epochs(handle)
-            && let Ok(table) = self.table(request, &epochs, operation, deadline).await
+            && let Ok(table) = self.table(request, &epochs, &mut settle, deadline).await
         {
             return Ok((epochs.direct_schema, table));
         }
@@ -575,7 +576,7 @@ impl DirectExecutor {
             self.epochs(handle, clock, request, deadline),
         )
         .await?;
-        let table = self.table(request, &epochs, operation, deadline).await?;
+        let table = self.table(request, &epochs, settle, deadline).await?;
         Ok((epochs.direct_schema, table))
     }
 
@@ -583,7 +584,7 @@ impl DirectExecutor {
         &self,
         request: &DirectRequest,
         epochs: &ParticipantEpochs,
-        operation: &Operation,
+        check: impl FnOnce(&TableDescriptor) -> Result<(), protocol::ProtocolError>,
         deadline: Instant,
     ) -> Result<Arc<DirectTable>, DirectResponse> {
         let lookup = catalog_read(
@@ -612,9 +613,7 @@ impl DirectExecutor {
                 )));
             }
         };
-        operation
-            .validate_for_oltp_table(&table.descriptor)
-            .map_err(failed)?;
+        check(&table.descriptor).map_err(failed)?;
         Ok(table)
     }
 
@@ -741,9 +740,14 @@ impl DirectExecutor {
                 )
                 .await?;
                 self.learn_epochs(handle, epochs);
-                timed(
+                let table = timed(
                     perf_stage!("leader.get.table"),
-                    self.table(request, &epochs, &parsed.operation, deadline),
+                    self.table(
+                        request,
+                        &epochs,
+                        |table| parsed.operation.validate_for_table(table),
+                        deadline,
+                    ),
                 )
                 .await?;
                 match snapshot.latest {
@@ -771,10 +775,10 @@ impl DirectExecutor {
                             }
                             Err(error) => return Err(failed(error)),
                             Ok(Some(found)) => return self.settled(found, request.digest),
-                            Ok(None) => return self.get_result(read, &epochs),
+                            Ok(None) => return self.get_result(read, &epochs, &table),
                         }
                     }
-                    Ok(read) => return self.get_result(read, &epochs),
+                    Ok(read) => return self.get_result(read, &epochs, &table),
                 }
             }
         }
@@ -786,6 +790,7 @@ impl DirectExecutor {
         &self,
         read: LatestRead,
         epochs: &ParticipantEpochs,
+        table: &DirectTable,
     ) -> Result<DirectResponse, DirectResponse> {
         match read {
             LatestRead::Blocked => Err(DirectResponse::Fallback {
@@ -803,7 +808,8 @@ impl DirectExecutor {
             } => {
                 // Re-encode the decoded row exactly as the queued path does.
                 let row: Row = serde_json::from_str(raw.get()).map_err(|_| failed(corrupt()))?;
-                let encoded = serde_json::to_string(&row).map_err(|_| failed(corrupt()))?;
+                let encoded = serde_json::to_string(&*whole_row(&table.descriptor, &row))
+                    .map_err(|_| failed(corrupt()))?;
                 Ok(DirectResponse::Done(
                     DirectData::from_json(&encoded).map_err(failed)?,
                 ))
@@ -862,7 +868,7 @@ impl DirectExecutor {
         &self,
         handle: &Arc<ParticipantHandle>,
         request: &DirectRequest,
-        parsed: Parsed,
+        mut parsed: Parsed,
         deadline: Instant,
     ) -> DirectResponse {
         let result = async {
@@ -877,7 +883,7 @@ impl DirectExecutor {
             loop {
                 let (table_schema, table) = timed(
                     perf_stage!("leader.mutation.table"),
-                    self.mutation_table(handle, clock, request, &parsed.operation, deadline),
+                    self.mutation_table(handle, clock, request, &mut parsed.operation, deadline),
                 )
                 .await?;
                 let keys = self.row_keys(&table, &parsed.operation)?;

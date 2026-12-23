@@ -242,7 +242,14 @@ impl StatusHandle {
                         transaction::verify_terminal_in_read(view, decision, outcome)
                     })?;
                     if let Some(home) = &home {
-                        projection::verify_in_read(view, &scope, record, home, authority, Some(barrier.applied))?;
+                        projection::verify_in_read(
+                            view,
+                            &scope,
+                            record,
+                            home,
+                            authority,
+                            Some(barrier.applied),
+                        )?;
                     }
                 } else if home.is_some() {
                     return Err(unknown());
@@ -308,7 +315,15 @@ impl StatusHandle {
                         || statement.request != binding.request
                         || (statement.epoch != binding.original_epoch
                             && !statement.epoch.advances(binding.original_epoch))
-                        || projection::verify_in_read(view, &scope, &record, &home, current, Some(barrier.applied))?.is_none()
+                        || projection::verify_in_read(
+                            view,
+                            &scope,
+                            &record,
+                            &home,
+                            current,
+                            Some(barrier.applied),
+                        )?
+                        .is_none()
                     {
                         return Err(unknown());
                     }

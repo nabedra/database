@@ -647,10 +647,9 @@ impl Fixture {
         let id = nabedra_rt::ids::uuid_v4();
         let hold = index_holds::register_checkpoint(id, Checkpoint::ReadPin);
         let (app, query) = (self.app.clone(), self.query(7));
-        let task =
-            nabedra_rt::task::spawn(
-                async move { post(&app, "/v1/operations", TOKEN, id, operation, query).await },
-            );
+        let task = nabedra_rt::task::spawn(async move {
+            post(&app, "/v1/operations", TOKEN, id, operation, query).await
+        });
         let hold = reached(hold).await;
         let replica = self.runtime.services.replica.lock().unwrap();
         assert!(replica.record(id).is_some_and(|record| record.accepted));
@@ -703,6 +702,7 @@ impl Fixture {
                     upper: None,
                 },
                 read_ts,
+                as_of: None,
                 after: None,
                 after_owner: None,
                 lower: None,
@@ -829,7 +829,11 @@ async fn backfill_and_retirement() -> (usize, usize) {
         assert_eq!(entries, *changed(category).as_array().unwrap());
     }
     let (status, retired) = fixture
-        .admin(nabedra_rt::ids::uuid_v4(), "storage.index.retire", fixture.selector(1))
+        .admin(
+            nabedra_rt::ids::uuid_v4(),
+            "storage.index.retire",
+            fixture.selector(1),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{retired}");
     fixture.assert_status(1, "retired", false).await;
@@ -1007,7 +1011,11 @@ async fn interrupt_publication() {
     drop(decided);
     index_holds::unregister(catalog_id);
     let (status, body) = fixture
-        .admin(nabedra_rt::ids::uuid_v4(), "storage.index.resume", fixture.selector(1))
+        .admin(
+            nabedra_rt::ids::uuid_v4(),
+            "storage.index.resume",
+            fixture.selector(1),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["state"], "ready");

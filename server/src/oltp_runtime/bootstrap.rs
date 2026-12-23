@@ -227,7 +227,11 @@ impl LocalServices {
             if initial.is_none() {
                 accepted(
                     control
-                        .initialize_local(&operator, nabedra_rt::ids::uuid_v4(), nabedra_rt::ids::uuid_v4())
+                        .initialize_local(
+                            &operator,
+                            nabedra_rt::ids::uuid_v4(),
+                            nabedra_rt::ids::uuid_v4(),
+                        )
                         .await?
                         .reply,
                 )?;
@@ -523,8 +527,11 @@ impl LocalServices {
                 }
                 if let Some(worker) = fence.extra_exclusion {
                     if !control.excluded(fence.transition_id, worker).await? {
-                        let proof =
-                            control.exclude_local_previous(&operator, nabedra_rt::ids::uuid_v4(), worker)?;
+                        let proof = control.exclude_local_previous(
+                            &operator,
+                            nabedra_rt::ids::uuid_v4(),
+                            worker,
+                        )?;
                         accepted(
                             control
                                 .excluded_local_page(
@@ -540,7 +547,11 @@ impl LocalServices {
                 }
                 accepted(
                     control
-                        .publish_fence_local(&operator, nabedra_rt::ids::uuid_v4(), fence.transition_id)
+                        .publish_fence_local(
+                            &operator,
+                            nabedra_rt::ids::uuid_v4(),
+                            fence.transition_id,
+                        )
                         .await?
                         .reply,
                 )?;
@@ -598,7 +609,12 @@ impl LocalServices {
                     .reply,
             )?;
             let proof = VerifiedQueueCopy::from_empty_worker(ticket, &replica)?;
-            accepted(control.publish_ready(nabedra_rt::ids::uuid_v4(), proof).await?.reply)?;
+            accepted(
+                control
+                    .publish_ready(nabedra_rt::ids::uuid_v4(), proof)
+                    .await?
+                    .reply,
+            )?;
             use super::worker_endpoint::AuthorityReader;
             replica
                 .activate_empty_bootstrap(control.current(&scope).await?)

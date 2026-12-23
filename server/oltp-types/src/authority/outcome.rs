@@ -36,6 +36,9 @@ pub struct OutcomeColumn {
         deserialize_with = "bounded_column_type"
     )]
     ty: ColumnType,
+    /// Whether it can be empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    nullable: bool,
 }
 fn column_type_name<S: serde::Serializer>(
     ty: &ColumnType,
@@ -133,7 +136,7 @@ impl MutationOutcome {
             }
             Some(b'{') => {
                 let table: TableDescriptor = serde_json::from_str(input).map_err(|_| invalid())?;
-                if !table.nullable_columns.is_empty() || !table.column_ids.is_empty() {
+                if !table.column_ids.is_empty() {
                     return Err(invalid());
                 }
                 table.validate()?;
@@ -151,6 +154,7 @@ impl MutationOutcome {
                                 Ok(OutcomeColumn {
                                     name: Text::new(name.clone()).map_err(|_| invalid())?,
                                     ty: ty.clone(),
+                                    nullable: table.nullable_columns.contains(name),
                                 })
                             })
                             .collect::<Result<_, ProtocolError>>()?,
@@ -230,7 +234,12 @@ impl OutcomeTable {
             key: self.key.as_str().to_owned(),
             format: TableFormat::Parquet,
             schema,
-            nullable_columns: Default::default(),
+            nullable_columns: self
+                .schema
+                .iter()
+                .filter(|column| column.nullable)
+                .map(|column| column.name.as_str().to_owned())
+                .collect(),
             column_ids: BTreeMap::new(),
         };
         descriptor.validate()?;

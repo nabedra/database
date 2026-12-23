@@ -20,9 +20,15 @@ mod worker_drain;
 pub(crate) use data_worker::DataWorkerGrowthProof;
 #[doc(hidden)]
 pub use data_worker::DataWorkerIntent;
-pub(crate) use direct::{ClusterFeatureState, DirectActivation, DirectFeatures, FeatureActivation, cluster_feature, feature_operation_id};
 #[doc(hidden)]
-pub use direct::{CLUSTER_FEATURES, DIRECT_BATCH_FEATURE, DIRECT_VERSION, DirectCapability, DirectCapabilityOperation, INDEX_RECLAIM_FEATURE, QUEUED_SNAPSHOT_RETRY_FEATURE};
+pub use direct::{
+    CLUSTER_FEATURES, DIRECT_BATCH_FEATURE, DIRECT_VERSION, DirectCapability,
+    DirectCapabilityOperation, INDEX_RECLAIM_FEATURE, QUEUED_SNAPSHOT_RETRY_FEATURE,
+};
+pub(crate) use direct::{
+    ClusterFeatureState, DirectActivation, DirectFeatures, FeatureActivation, cluster_feature,
+    feature_operation_id,
+};
 pub(crate) use endpoint::ReplicaRoutes;
 #[doc(hidden)]
 pub use endpoint::{ControlClient, ControlEndpoint, ControlRoutes, PublishedControlRoutes};
@@ -30,20 +36,22 @@ pub use endpoint::{ControlClient, ControlEndpoint, ControlRoutes, PublishedContr
 pub use features::{EnabledFeatures, spawn_watch as watch_cluster_features};
 #[doc(hidden)]
 pub use forwarding::{DataWorkerClient, ForwardedControl, HostedControlEndpoint};
-pub(crate) use group_damage::{GroupDamageReason, GroupDamageRecord, GroupDamageReplacement, GroupDamageReplacementPlan, GroupDamageReport, PoolRefusal, MAX_ACTIVE_REPLACEMENTS as MAX_ACTIVE_DAMAGE_REPLACEMENTS};
 #[doc(hidden)]
 pub use group_damage::DirectCapabilityDamageGate;
 #[allow(unused_imports)]
 pub(crate) use group_damage::{GroupDamageGate, GroupDamagePhase};
+pub(crate) use group_damage::{
+    GroupDamageReason, GroupDamageRecord, GroupDamageReplacement, GroupDamageReplacementPlan,
+    GroupDamageReport, MAX_ACTIVE_REPLACEMENTS as MAX_ACTIVE_DAMAGE_REPLACEMENTS, PoolRefusal,
+};
 #[doc(hidden)]
 pub use machine::ControlMachine;
 #[doc(hidden)]
 pub use machine::{group_root, group_seed, group_step};
-pub(crate) use model::*;
-#[doc(hidden)]
-pub use model::ControlCommand;
 #[doc(hidden)]
 pub use model::ApiEnrollment;
+#[doc(hidden)]
+pub use model::ControlCommand;
 #[doc(hidden)]
 pub use model::ControlReply;
 #[doc(hidden)]
@@ -66,34 +74,50 @@ pub use model::ScopedCatalogRead;
 pub use model::ServiceAction;
 #[doc(hidden)]
 pub use model::State;
-pub(crate) use placement::{RemoteActivationAttestation, RemoteMoveView, RemotePlacementReply, RemoteRetirementAttestation, RemoteSourceBinding, ReplicaActivationEvidence, ReplicaMoveLineage, VerifiedRemoteActivation, VerifiedRemoteRetirement, decode_reply as decode_remote_placement_reply};
+pub(crate) use model::*;
+pub(crate) use placement::{
+    RemoteActivationAttestation, RemoteMoveView, RemotePlacementReply, RemoteRetirementAttestation,
+    RemoteSourceBinding, ReplicaActivationEvidence, ReplicaMoveLineage, VerifiedRemoteActivation,
+    VerifiedRemoteRetirement, decode_reply as decode_remote_placement_reply,
+};
 #[doc(hidden)]
 pub use placement::{ReplicaMove, ReplicaMovePhase, ReplicaMoveRequest};
-pub(crate) use pool_drain::{DrainMount, PoolDrainRecord, RetainedPoolDetachPermit};
 #[doc(hidden)]
 pub use pool_drain::PoolDrainPhase;
-pub(crate) use worker_drain::{WorkerCloseAttestation, WorkerDrainRecord};
-#[doc(hidden)]
-pub use worker_drain::{WorkerDrainIntent, WorkerDrainPhase};
-#[doc(hidden)]
-pub use worker_drain::{EksReplacementAction, EksReplacementPermit, SignedEksReplacement};
+pub(crate) use pool_drain::{DrainMount, PoolDrainRecord, RetainedPoolDetachPermit};
 pub(crate) use restart::RestartPreparation;
 #[doc(hidden)]
 pub use restart::{RestartIntent, RestartMountKey};
 pub(crate) use scoped_queue::SCOPED_QUEUE_VERSION;
-#[doc(hidden)]
-pub use scoped_queue::{ScopedQueueCapability, ScopedQueuePlacement, ScopedQueueTransferReport, ScopedQueueTransition};
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use scoped_queue::ScopedQueueInventory;
-pub(crate) use service::VerifiedExclusion;
 #[doc(hidden)]
-pub use service::{ControlHandle, InventoryPage, LocalOperatorPermit, OperatorPolicy, ReplicaInventoryPage, VerifiedMembership, VerifiedQueueCopy};
+pub use scoped_queue::{
+    ScopedQueueCapability, ScopedQueuePlacement, ScopedQueueTransferReport, ScopedQueueTransition,
+};
 #[doc(hidden)]
 pub use service::IdlePasses;
-pub(crate) use system_recovery::{EXECUTION_CAPABILITY as SYSTEM_REPLACEMENT_EXECUTION, HARDENING_CAPABILITY as SYSTEM_REPLACEMENT_HARDENING, ReplacementRecord, SystemRecoveryCommand};
+pub(crate) use service::VerifiedExclusion;
 #[doc(hidden)]
-pub use system_recovery::{CAPABILITY as SYSTEM_REPLACEMENT_CAPABILITY, MAX_GROUPS as MAX_SYSTEM_REPLACEMENT_GROUPS, ReplacementGroup, ReplacementIntent, ReplacementMountProof};
+pub use service::{
+    ControlHandle, InventoryPage, LocalOperatorPermit, OperatorPolicy, ReplicaInventoryPage,
+    VerifiedMembership, VerifiedQueueCopy,
+};
+#[doc(hidden)]
+pub use system_recovery::{
+    CAPABILITY as SYSTEM_REPLACEMENT_CAPABILITY, MAX_GROUPS as MAX_SYSTEM_REPLACEMENT_GROUPS,
+    ReplacementGroup, ReplacementIntent, ReplacementMountProof,
+};
+pub(crate) use system_recovery::{
+    EXECUTION_CAPABILITY as SYSTEM_REPLACEMENT_EXECUTION,
+    HARDENING_CAPABILITY as SYSTEM_REPLACEMENT_HARDENING, ReplacementRecord, SystemRecoveryCommand,
+};
+#[doc(hidden)]
+pub use worker_drain::{EksReplacementAction, EksReplacementPermit, SignedEksReplacement};
+pub(crate) use worker_drain::{WorkerCloseAttestation, WorkerDrainRecord};
+#[doc(hidden)]
+pub use worker_drain::{WorkerDrainIntent, WorkerDrainPhase};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod tests;

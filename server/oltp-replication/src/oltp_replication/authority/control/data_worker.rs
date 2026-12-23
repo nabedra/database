@@ -1,6 +1,5 @@
 //! A fresh data worker is prepared by an operator against an exact durable
 //! growth claim. Its mounted key is provisioned out of band with that volume.
-use nabedra_oltp_types::queue::QueueAuthority;
 use super::{
     restart::{RestartMountKey, RestartMountProof},
     worker_drain::NativeWorkerTarget,
@@ -15,6 +14,7 @@ use crate::{
     oltp_replication::{owned::serialized_digest, types::*},
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
+use nabedra_oltp_types::queue::QueueAuthority;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -189,10 +189,13 @@ impl DataWorkerRegistration {
                     && matches!(claim.intent.action, Action::AddWorker { .. })
                     && claim.intent.claim_id == self.intent.claim_id
                     && claim.intent.worker.worker_id == self.intent.worker().worker_id
-                    && claim.intent.worker.enrollment_revision < self.intent.worker().enrollment_revision
+                    && claim.intent.worker.enrollment_revision
+                        < self.intent.worker().enrollment_revision
                     && claim.intent.pool_id == self.mount.pool_id
-                    && claim.intent.pool_generation.checked_add(1) == Some(self.mount.pool_generation)
-                    && claim.provider_resource.as_deref() == Some(self.mount.provider_volume_id.as_str()))
+                    && claim.intent.pool_generation.checked_add(1)
+                        == Some(self.mount.pool_generation)
+                    && claim.provider_resource.as_deref()
+                        == Some(self.mount.provider_volume_id.as_str()))
             && self.mount.worker == self.intent.worker()
             && self.mount.pool_id == self.intent.mount.identity.pool_id
             && self.mount.pool_generation == self.intent.mount.generation
@@ -205,8 +208,13 @@ impl DataWorkerRegistration {
     }
 
     pub(super) fn mounted_pool(&self, pool: Uuid) -> Option<&MountedGrowthStamp> {
-        if self.mount.pool_id == pool { Some(&self.mount) }
-        else { self.replacement.as_ref().filter(|added| added.pool_id == pool) }
+        if self.mount.pool_id == pool {
+            Some(&self.mount)
+        } else {
+            self.replacement
+                .as_ref()
+                .filter(|added| added.pool_id == pool)
+        }
     }
 }
 

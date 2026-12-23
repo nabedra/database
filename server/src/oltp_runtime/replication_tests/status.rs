@@ -1,6 +1,8 @@
 use super::*;
 use crate::oltp::mvcc::CanonicalJson;
-use crate::oltp_replication::service_rpc::metadata::status_service::{INSTALL_POINT_MANIFEST, Request};
+use crate::oltp_replication::service_rpc::metadata::status_service::{
+    INSTALL_POINT_MANIFEST, Request,
+};
 use crate::{
     config::{ExecutionConfig, WorkerResources},
     oltp_runtime::{bootstrap::LocalServices, worker_endpoint::AuthorityReader},
@@ -74,8 +76,9 @@ impl Endpoint for StaleReadHint {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn o07_o10_o11_point_manifest_replays_legacy_prefixes_and_rejects_changed_plan() {
     nabedra_rt::time::timeout(Duration::from_secs(40), async {
-        let directory =
-            Directory(std::env::temp_dir().join(format!("point-status-{}", nabedra_rt::ids::uuid_v4())));
+        let directory = Directory(
+            std::env::temp_dir().join(format!("point-status-{}", nabedra_rt::ids::uuid_v4())),
+        );
         let services = LocalServices::open(
             &directory.0,
             "point_manifest",
@@ -216,8 +219,7 @@ async fn o07_o10_o11_point_manifest_replays_legacy_prefixes_and_rejects_changed_
                         .unwrap();
                 }
                 if prefix == 3 {
-                    previous_manifest =
-                        Some(client.seal_manifest(authority, txn).await.unwrap());
+                    previous_manifest = Some(client.seal_manifest(authority, txn).await.unwrap());
                 }
             }
 

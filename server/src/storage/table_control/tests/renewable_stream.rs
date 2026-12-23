@@ -143,5 +143,8 @@ async fn renewable_stream_holds_retired_snapshot_until_all_owner_reads_drain() {
         store.sweep_retired_table(table, 16).await.unwrap(),
         SweepOutcome::Deleted(count) if count > 0
     ));
-    assert!(matches!(store.read(&file, 1).await, Err(StorageError::NotFound)));
+    assert!(matches!(
+        store.read(&file, 1).await,
+        Err(StorageError::NotFound)
+    ));
 }

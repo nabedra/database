@@ -81,7 +81,9 @@ impl ReplicaMove {
     }
 
     pub(crate) fn source_worker(&self) -> WorkerIdentity {
-        self.remote_source.as_ref().map_or(self.owner, |source| source.worker)
+        self.remote_source
+            .as_ref()
+            .map_or(self.owner, |source| source.worker)
     }
 
     pub(crate) fn removed(&self) -> Option<&ReplicaMember> {
@@ -192,9 +194,14 @@ pub(crate) struct ReplicaMovePublication {
 mod remote;
 pub(in crate::oltp_replication::authority::control) use remote::failure_domains;
 mod source;
-pub(crate) use remote::{RemoteActivationAttestation, RemoteMoveView, RemotePlacementReply, VerifiedRemoteActivation, decode_reply};
+pub(crate) use remote::{
+    RemoteActivationAttestation, RemoteMoveView, RemotePlacementReply, VerifiedRemoteActivation,
+    decode_reply,
+};
 pub(super) use remote::{RemoteTargetBinding, target_binding, verify as verify_remote_activation};
-pub(crate) use source::{RemoteRetirementAttestation, RemoteSourceBinding, VerifiedRemoteRetirement};
+pub(crate) use source::{
+    RemoteRetirementAttestation, RemoteSourceBinding, VerifiedRemoteRetirement,
+};
 pub(super) use source::{source_binding, verify as verify_remote_retirement};
 
 #[derive(Clone, Copy)]

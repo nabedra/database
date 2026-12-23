@@ -342,8 +342,7 @@ fn initial_read_reservation(
         | protocol::Operation::ExplainPlan(_) => Some(SMALL_RESULT_BYTES),
         // The same estimate for a plan. The next part of a result has no size of its own.
         protocol::Operation::CollectPlan(payload) => {
-            let unlimited =
-                estimate_unlimited_collects.then_some(ESTIMATED_UNLIMITED_COLLECT_ROWS);
+            let unlimited = estimate_unlimited_collects.then_some(ESTIMATED_UNLIMITED_COLLECT_ROWS);
             let (rows, columns) = match payload {
                 protocol::PlanPayload::Plan(query) => planned_size(&query.plan),
                 protocol::PlanPayload::Next(_) => (None, None),
@@ -402,7 +401,9 @@ fn planned_size(plan: &nabedra_protocol::plan::Plan) -> (Option<u64>, Option<u64
     let (mut rows, mut columns) = (None, None);
     for step in &plan.steps {
         match step {
-            Step::Limit { rows: most, per, .. } if per.is_empty() => {
+            Step::Limit {
+                rows: most, per, ..
+            } if per.is_empty() => {
                 rows = Some(rows.map_or(*most, |rows: u64| rows.min(*most)));
             }
             Step::Select(selected) => columns = Some(selected.len() as u64),

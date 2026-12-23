@@ -53,7 +53,7 @@ impl PlanQuery {
         Ok(URL_SAFE_NO_PAD.encode(json))
     }
 
-    /// Bytes of a `next`, apart from the values in it.
+    /// Bytes of a `next`, apart from the key in it.
     pub fn next_bytes(&self) -> usize {
         self.json.get().len().saturating_add(256) / 3 * 4
     }
@@ -108,8 +108,8 @@ pub struct Part {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Place {
-    /// After the row with these values in the columns of the order, the key last.
-    After(Vec<Scalar>),
+    /// After the row with this key.
+    After(Scalar),
     /// After this many rows, when the result was made in memory.
     Rows(u64),
 }

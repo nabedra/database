@@ -263,12 +263,14 @@ impl DirectWindows {
         }
     }
     fn served(&self) {
-        let ms = u64::try_from(nabedra_rt::time::elapsed(self.served_epoch).as_millis()).unwrap_or(u64::MAX);
+        let ms = u64::try_from(nabedra_rt::time::elapsed(self.served_epoch).as_millis())
+            .unwrap_or(u64::MAX);
         self.served_ms.store(ms.max(1), Ordering::Relaxed);
     }
     fn recently_served(&self) -> bool {
         let served = self.served_ms.load(Ordering::Relaxed);
-        let now = u64::try_from(nabedra_rt::time::elapsed(self.served_epoch).as_millis()).unwrap_or(u64::MAX);
+        let now = u64::try_from(nabedra_rt::time::elapsed(self.served_epoch).as_millis())
+            .unwrap_or(u64::MAX);
         served != 0 && now.saturating_sub(served) <= PREFILL_IDLE.as_millis() as u64
     }
     /// A window reserved by `leader` is installed.
@@ -473,8 +475,7 @@ impl TimestampHandle {
         if let Some(range) = direct.take(leader, count) {
             return Ok(range);
         }
-        let _refill_timer =
-            nabedra_resources::perf_stage!("ts.allocate.refill").timer();
+        let _refill_timer = nabedra_resources::perf_stage!("ts.allocate.refill").timer();
         let _refill = direct.refill.lock().await;
         if let Some(range) = direct.take(leader, count) {
             return Ok(range);
@@ -574,17 +575,20 @@ impl TimestampHandle {
                     return;
                 };
                 let started = nabedra_rt::time::now_std();
-                match nabedra_rt::time::timeout(PREFILL_DEADLINE, handle.prefill_direct_window()).await {
+                match nabedra_rt::time::timeout(PREFILL_DEADLINE, handle.prefill_direct_window())
+                    .await
+                {
                     Ok(Ok(true)) => {
-                        nabedra_resources::perf_stage!("ts.window.prefilled")
-                            .since(started);
+                        nabedra_resources::perf_stage!("ts.window.prefilled").since(started);
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(error)) => {
                         tracing::debug!(target: "nabedra_database_server::oltp_replication::authority::timestamp::direct", code = ?error.code, message = %error.message,
                             "direct timestamp window prefill failed");
                     }
-                    Err(_) => tracing::debug!(target: "nabedra_database_server::oltp_replication::authority::timestamp::direct", "direct timestamp window prefill timed out"),
+                    Err(_) => {
+                        tracing::debug!(target: "nabedra_database_server::oltp_replication::authority::timestamp::direct", "direct timestamp window prefill timed out")
+                    }
                 }
             }
         })

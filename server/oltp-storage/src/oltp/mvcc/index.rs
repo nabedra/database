@@ -18,6 +18,8 @@ pub enum IndexValue {
     FloatBits(u64),
     Bool(bool),
     Utf8(String),
+    /// An empty value, after every other one.
+    Null,
 }
 impl IndexValue {
     pub fn from_scalar(value: &Scalar) -> Result<Self, ProtocolError> {
@@ -29,7 +31,7 @@ impl IndexValue {
                 Self::FloatBits(if *v == 0.0 { 0 } else { v.to_bits() })
             }
             Scalar::Float64(_) => return Err(invalid("nonfinite index scalar")),
-            Scalar::Null => return Err(invalid("null index scalar")),
+            Scalar::Null => Self::Null,
             Scalar::Nested(_) => return Err(invalid("nested index scalar")),
         })
     }
@@ -51,6 +53,7 @@ impl IndexValue {
         match self {
             Self::Int64(_) | Self::FloatBits(_) => 9,
             Self::Bool(_) => 2,
+            Self::Null => 1,
             Self::Utf8(s) => 1 + s.len() + s.bytes().filter(|b| *b == 0).count() + 2,
         }
     }
@@ -85,6 +88,10 @@ impl IndexValue {
                 out[i..i + 2].copy_from_slice(&[0, 0]);
                 i + 2
             }
+            Self::Null => {
+                out[0] = 5;
+                1
+            }
         }
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<(Self, usize), ProtocolError> {
@@ -110,6 +117,7 @@ impl IndexValue {
                 Ok((value, 9))
             }
             Some(3) if bytes.len() >= 2 && bytes[1] <= 1 => Ok((Self::Bool(bytes[1] != 0), 2)),
+            Some(5) => Ok((Self::Null, 1)),
             Some(4) => {
                 let mut end = 1;
                 while end < bytes.len() {
@@ -191,6 +199,7 @@ fn tag(v: &IndexValue) -> u8 {
         IndexValue::FloatBits(_) => 2,
         IndexValue::Bool(_) => 3,
         IndexValue::Utf8(_) => 4,
+        IndexValue::Null => 5,
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +251,8 @@ impl IndexDefinition {
         Page::new(
             self.physical_columns(table)
                 .iter()
-                .map(|c| IndexValue::from_scalar(&row[c.as_str()]))
+                // A column that a row lacks is empty in it.
+                .map(|c| IndexValue::from_scalar(row.get(c.as_str()).unwrap_or(&Scalar::Null)))
                 .collect::<Result<Vec<_>, _>>()?,
         )
         .map_err(|_| invalid("index tuple width"))

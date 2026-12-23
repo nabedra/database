@@ -18,7 +18,9 @@ mod scoped_payload;
 mod scoped_retirement;
 
 pub use crate::oltp_replication::queue_access::AuthorityReader;
-use crate::oltp_replication::queue_access::{JoinObservation, RemovalObservation, TerminalObservation};
+use crate::oltp_replication::queue_access::{
+    JoinObservation, RemovalObservation, TerminalObservation,
+};
 
 pub type QueueReply = nabedra_oltp_types::queue::QueueReply<RequestState>;
 pub type QueueRequest = nabedra_oltp_types::queue::QueueRequest<RequestState>;
@@ -58,9 +60,17 @@ impl QueuePeerClient {
         set: ReadGrantSet,
     ) -> Result<(), ProtocolError> {
         let digest = serialized_digest(&(request_id, &set))?;
-        self.read_grant_call(target, QueueRequest::ReadGrantCopy {
-            scope, view, request_id, set,
-        }, digest).await
+        self.read_grant_call(
+            target,
+            QueueRequest::ReadGrantCopy {
+                scope,
+                view,
+                request_id,
+                set,
+            },
+            digest,
+        )
+        .await
     }
 
     pub(crate) async fn settle_read_grant(
@@ -69,9 +79,16 @@ impl QueuePeerClient {
         view: AuthorityView,
         grant: ReadGrant,
     ) -> Result<(), ProtocolError> {
-        self.read_grant_call(grant.worker, QueueRequest::ReadGrantSettle {
-            scope, view, grant: Box::new(grant),
-        }, serialized_digest(&grant)?).await
+        self.read_grant_call(
+            grant.worker,
+            QueueRequest::ReadGrantSettle {
+                scope,
+                view,
+                grant: Box::new(grant),
+            },
+            serialized_digest(&grant)?,
+        )
+        .await
     }
 
     async fn read_grant_call(
@@ -190,11 +207,11 @@ impl QueuePeerClient {
             return PeerReachability::Indeterminate;
         };
         match &*decoded {
-            QueueReply::Ping {
-                worker,
-                nonce,
-                ..
-            } if *worker == target && *nonce == reply.nonce() => PeerReachability::Reachable,
+            QueueReply::Ping { worker, nonce, .. }
+                if *worker == target && *nonce == reply.nonce() =>
+            {
+                PeerReachability::Reachable
+            }
             _ => PeerReachability::Indeterminate,
         }
     }
@@ -678,7 +695,8 @@ impl crate::oltp_replication::queue_access::TerminalQueueReader for QueuePeerCli
         placement: &'a crate::oltp_replication::authority::control::ScopedQueuePlacement,
         statement: &'a nabedra_oltp_types::queue::ScopedTerminalStatement,
         source_group: Uuid,
-    ) -> EndpointFuture<'a, crate::oltp_replication::authority::timestamp::ScopedTerminalWitness> {
+    ) -> EndpointFuture<'a, crate::oltp_replication::authority::timestamp::ScopedTerminalWitness>
+    {
         Box::pin(self.scoped_terminal_state(worker, placement, statement, source_group))
     }
 }
@@ -739,7 +757,9 @@ impl QueueEndpoint {
         &self,
         mounts: [Option<(crate::oltp::pool::OltpPool, u64)>; 2],
     ) -> Result<(), ProtocolError> {
-        self.join_mount.set(Mutex::new(mounts)).map_err(|_| unavailable())
+        self.join_mount
+            .set(Mutex::new(mounts))
+            .map_err(|_| unavailable())
     }
     pub(crate) fn release_join_mount(&self) -> Result<(), ProtocolError> {
         let mount = self.join_mount.get().ok_or_else(unavailable)?;
@@ -872,7 +892,10 @@ impl QueueEndpoint {
             return Ok(self.replica.lock().map_err(|_| unavailable())?.authority());
         }
         if let QueueRequest::RemovalRecord { ticket, .. } = request {
-            return self.authority.removal_view(&self.scope, session.remote(), *ticket).await;
+            return self
+                .authority
+                .removal_view(&self.scope, session.remote(), *ticket)
+                .await;
         }
         // No queue lock, scheduler CPU grant or payload permit from this module
         // is held while the independent Control authority lookup waits.
@@ -905,9 +928,12 @@ impl QueueEndpoint {
         if request.view() != current.ready.view {
             return Err(QueueError::Stale.protocol());
         }
-        if matches!(request, QueueRequest::RemovalStatement { .. }
-            | QueueRequest::ReadGrantCopy { .. } | QueueRequest::ReadGrantSettle { .. })
-            && session.remote() != current.owner
+        if matches!(
+            request,
+            QueueRequest::RemovalStatement { .. }
+                | QueueRequest::ReadGrantCopy { .. }
+                | QueueRequest::ReadGrantSettle { .. }
+        ) && session.remote() != current.owner
         {
             return Err(QueueError::Stale.protocol());
         }
@@ -970,9 +996,7 @@ impl QueueEndpoint {
             .install_environment(current, session.remote())
             .map_err(QueueError::protocol)?;
         let frame = RecordFrame {
-            header: self
-                .shared
-                .encode(record, MAX_RECORD_HEADER_BYTES)?,
+            header: self.shared.encode(record, MAX_RECORD_HEADER_BYTES)?,
             sections: std::array::from_fn(|index| sections.section(index).cloned()),
         };
         let held = Arc::new(sections.retain_decoded(frame));
@@ -1299,7 +1323,9 @@ impl Endpoint for QueueEndpoint {
                     .await;
             }
             if let QueueRequest::ScopedTerminalStateV2 {
-                source_group, statement, ..
+                source_group,
+                statement,
+                ..
             } = &request
             {
                 if (0..3).any(|index| sections.section(index).is_some()) {
@@ -1355,8 +1381,14 @@ impl Endpoint for QueueEndpoint {
             };
             let confirm = |digest| {
                 Ok(ChargedReply {
-                    header: self.shared.encode_in(ByteClass::Progress,
-                        &QueueReply::ReadGrantConfirmed { digest, nonce: session.nonce() }, 1024)?,
+                    header: self.shared.encode_in(
+                        ByteClass::Progress,
+                        &QueueReply::ReadGrantConfirmed {
+                            digest,
+                            nonce: session.nonce(),
+                        },
+                        1024,
+                    )?,
                     sections: [None, None, None],
                 })
             };
@@ -1369,9 +1401,13 @@ impl Endpoint for QueueEndpoint {
                 | QueueRequest::ScopedSurvivorV2 { .. }
                 | QueueRequest::ScopedTerminalV2 { .. } => Err(unavailable()),
                 QueueRequest::ScopedTerminalRepairV2 { .. } => Err(unavailable()),
-                QueueRequest::ReadGrantCopy { request_id, set, .. } => {
+                QueueRequest::ReadGrantCopy {
+                    request_id, set, ..
+                } => {
                     let digest = serialized_digest(&(request_id, &set))?;
-                    self.replica.lock().map_err(|_| unavailable())?
+                    self.replica
+                        .lock()
+                        .map_err(|_| unavailable())?
                         .install_read_grants(current, session.remote(), request_id, set)
                         .map_err(QueueError::protocol)?;
                     confirm(digest)
@@ -1383,7 +1419,11 @@ impl Endpoint for QueueEndpoint {
                         && current.ready.view.owner_term > grant.scope.authority.owner_term
                     {
                         crate::oltp_replication::service_rpc::read_fixture::record(
-                            grant.scope, grant.group, "takeover-settlement-waiting", grant.ticket, grant.worker,
+                            grant.scope,
+                            grant.group,
+                            "takeover-settlement-waiting",
+                            grant.ticket,
+                            grant.worker,
                         );
                     }
                     settled?;
@@ -1495,7 +1535,9 @@ impl Endpoint for QueueEndpoint {
                     }
                     let statement = {
                         let replica = self.replica.lock().map_err(|_| unavailable())?;
-                        let statement = replica.join_statement(current).map_err(QueueError::protocol)?;
+                        let statement = replica
+                            .join_statement(current)
+                            .map_err(QueueError::protocol)?;
                         #[cfg(test)]
                         super::recovery_tests::observe_rolling_copy(&replica, &statement);
                         statement
@@ -1508,20 +1550,34 @@ impl Endpoint for QueueEndpoint {
                     }
                     #[cfg(test)]
                     super::recovery_tests::pause_rolling_copy().await;
-                    let mount = self.join_mount.get().map(|mount| {
-                        mount.lock().map(|mount| mount.clone()).map_err(|_| unavailable())
-                    }).transpose()?;
+                    let mount = self
+                        .join_mount
+                        .get()
+                        .map(|mount| {
+                            mount
+                                .lock()
+                                .map(|mount| mount.clone())
+                                .map_err(|_| unavailable())
+                        })
+                        .transpose()?;
                     if let Some(mounts) = mount {
-                        self.shared.execute(
-                            crate::oltp::pool::ExecutionClass::Control, 0, 0, move || {
-                                for (pool, expected_bytes) in mounts.into_iter().flatten() {
-                                    if pool.observe_registered_mount()?.total_bytes < expected_bytes {
-                                        return Err(unavailable());
+                        self.shared
+                            .execute(
+                                crate::oltp::pool::ExecutionClass::Control,
+                                0,
+                                0,
+                                move || {
+                                    for (pool, expected_bytes) in mounts.into_iter().flatten() {
+                                        if pool.observe_registered_mount()?.total_bytes
+                                            < expected_bytes
+                                        {
+                                            return Err(unavailable());
+                                        }
                                     }
-                                }
-                                Ok(())
-                            }
-                        ).await?;
+                                    Ok(())
+                                },
+                            )
+                            .await?;
                     }
                     Ok(ChargedReply {
                         header: self.shared.encode_in(
@@ -1669,7 +1725,9 @@ impl Endpoint for QueueEndpoint {
                         return Err(QueueError::Unavailable.protocol());
                     }
                     let copies_complete = if record.state.terminal() {
-                        replica.terminal_copy_confirmation(current, record).is_some()
+                        replica
+                            .terminal_copy_confirmation(current, record)
+                            .is_some()
                     } else {
                         replica.copies_complete(request_id)
                     };
@@ -1727,7 +1785,10 @@ impl Endpoint for QueueEndpoint {
                     let record = replica
                         .retained_record(request_id, now_ms())
                         .map_err(QueueError::protocol)?;
-                    if replica.terminal_copy_confirmation(current, record).is_none() {
+                    if replica
+                        .terminal_copy_confirmation(current, record)
+                        .is_none()
+                    {
                         return Err(QueueError::Unavailable.protocol());
                     }
                     if record.version != version {

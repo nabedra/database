@@ -349,7 +349,9 @@ impl WorkerRuntime {
             write_locator(&destination, &recorded)?;
             return Ok(recorded);
         }
-        let staging = TemporaryArchiveFile(destination.join(format!(".stage-{}", nabedra_rt::ids::uuid_v4())));
+        let staging = TemporaryArchiveFile(
+            destination.join(format!(".stage-{}", nabedra_rt::ids::uuid_v4())),
+        );
         let file = OpenOptions::new()
             .create_new(true)
             .mode(0o600)
@@ -800,6 +802,7 @@ impl WorkerRuntime {
                 .scan_page(ScanRequest {
                     domain: ScanDomain::CatalogNames,
                     read_ts: pin.read_ts,
+                    as_of: None,
                     after: after.clone(),
                     after_owner: after_owner.clone(),
                     lower: None,
@@ -1089,7 +1092,8 @@ fn write_local_record(
     limit: usize,
 ) -> Result<(), ProtocolError> {
     let path = directory.join(name);
-    let temporary = TemporaryArchiveFile(directory.join(format!(".record-{}", nabedra_rt::ids::uuid_v4())));
+    let temporary =
+        TemporaryArchiveFile(directory.join(format!(".record-{}", nabedra_rt::ids::uuid_v4())));
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
