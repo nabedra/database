@@ -12,7 +12,8 @@ use super::{
 use crate::{
     cluster::{
         heartbeat::{HeartbeatSample, HeartbeatWriteResult, HeartbeatWriter},
-        startup_material::composition::{BootstrapReady, prepare_bootstrap},
+        machine::{door::Streams, serve::Seat, tls::Service},
+        startup_material::composition::{self, BootstrapReady, StartupError, prepare_bootstrap},
     },
     executor::Executor,
     protocol::{ErrorCode, ProtocolError},
@@ -54,7 +55,12 @@ pub(super) struct Worker {
     pub(super) progress_budget: crate::scheduling::ResourceScheduler,
     pub(super) coordination_slots: usize,
     pub(super) signer: Arc<http::Signer>,
+    /// To the other workers.
     pub(super) client: http::HttpClient,
+    /// To the APIs.
+    pub(super) api_client: http::HttpClient,
+    /// Set when the worker runs on a machine that joined the database by itself.
+    pub(super) seat: Option<Seat>,
     pub(super) owners: Arc<PayloadOwners>,
     pub(super) receiver: Arc<Mutex<ReceiverState>>,
     pub(super) pin: [u8; 32],
@@ -159,6 +165,9 @@ impl Worker {
     }
     pub(super) async fn root(&self) -> Result<crate::cluster::state::Control> {
         http::load_root(&self.storage, &self.control_cpu).await
+    }
+    pub(super) fn api_urls(&self) -> Vec<String> {
+        api_urls(self.seat.as_ref(), &self.ready)
     }
     async fn start(&self, subject: admission::StartSubject) -> Result<admission::Binding> {
         let binding = subject.binding().map_err(|_| unavailable())?;
@@ -646,14 +655,31 @@ impl WorkerStartup {
     }
 }
 
+fn api_urls(seat: Option<&Seat>, ready: &BootstrapReady) -> Vec<String> {
+    match seat {
+        Some(seat) => seat.directory.api_urls(),
+        None => ready.prepared.input.value.template.api_urls.clone(),
+    }
+}
+
 pub async fn run_worker(path: PathBuf) -> std::result::Result<(), &'static str> {
+    run_worker_on(path, None).await
+}
+/// The worker of a machine. `path` is the configuration of the machine.
+pub(crate) async fn run_machine_worker(
+    path: PathBuf,
+    seat: Seat,
+) -> std::result::Result<(), &'static str> {
+    run_worker_on(path, Some(seat)).await
+}
+async fn run_worker_on(path: PathBuf, seat: Option<Seat>) -> std::result::Result<(), &'static str> {
     let (cpu, threads) = WorkerPool::start(
         NonZeroUsize::new(2).unwrap(),
         tokio::runtime::Handle::current(),
     )
     .map_err(|_| "worker initialization failed")?;
     let mut startup = WorkerStartup::new(nabedra_rt::time::now());
-    let result = worker_process(path, cpu, &mut startup)
+    let result = worker_process(path, cpu, &mut startup, seat)
         .await
         .map_err(|error| {
             startup.log_failure(error.code);
@@ -669,11 +695,22 @@ async fn worker_process(
     path: PathBuf,
     cpu_pool: WorkerPool,
     startup: &mut WorkerStartup,
+    seat: Option<Seat>,
 ) -> Result<()> {
     let deadline = startup.started + Duration::from_secs(30);
+    let on_machine = seat.clone();
     let ready = Arc::new(
         cpu(&cpu_pool, move |runtime| {
-            prepare_bootstrap(&path, deadline.into_std())
+            let prepared = match on_machine {
+                Some(seat) => std::fs::read(&path)
+                    .map_err(|_| StartupError::InvalidConfig)
+                    .and_then(|bytes| composition::machine(&path, &bytes, deadline.into_std()))
+                    .map(|(machine, _)| {
+                        machine.worker(seat.id(), seat.endpoint.clone(), seat.resources)
+                    }),
+                None => prepare_bootstrap(&path, deadline.into_std()),
+            };
+            prepared
                 .and_then(|p| runtime.block_on(p.connect_async()))
                 .map_err(|_| invalid())
         })
@@ -724,7 +761,13 @@ async fn worker_process(
         control_key,
     )
     .map_err(|_| invalid())?;
-    let client = http::HttpClient::new(ready.prepared.tls.as_ref())?;
+    let (client, api_client) = match &seat {
+        Some(seat) => (seat.client(Service::Worker), seat.client(Service::Api)),
+        None => {
+            let client = http::HttpClient::new(ready.prepared.tls.as_ref())?;
+            (client.clone(), client)
+        }
+    };
     let key = Arc::new(auth::WorkerSigningKey::new().map_err(|_| invalid())?);
     let incarnation = nabedra_rt::ids::uuid_v4();
     let session = nabedra_rt::ids::uuid_v4();
@@ -743,13 +786,26 @@ async fn worker_process(
         (*sender).clone(),
         key.clone(),
     )?);
-    let listener = tokio::net::TcpListener::bind(&input.template.listen)
-        .await
-        .map_err(|_| unavailable())?;
-    println!(
-        "{}",
-        serde_json::json!({"bound_url":format!("{}://{}",if ready.prepared.tls.is_some(){"https"}else{"http"},listener.local_addr().map_err(|_|unavailable())?),"resources":input.template.worker_resources(),"coordination_slots":super::queue_runtime::coordination_capacity(&input.template)?,"job_coordination_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"data_connection_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"queue_ingress_connection_slots":16,"queue_receipt_connection_slots":8,"queue_replica_connection_slots":8,"queue_bootstrap_connection_slots":4,"control_connection_slots":8,"header_connection_slots":24,"outgoing_stream_slots":super::queue_runtime::outgoing_capacity(&input.template)?,"control_threads":2,"network_threads":2,"blocking_threads":4,"control_transport_slots":8})
-    );
+    enum Ingress {
+        Own(tokio::net::TcpListener),
+        Door(Streams),
+    }
+    let listener = match &seat {
+        Some(seat) => {
+            *seat.worker.lock().unwrap() = Some(incarnation);
+            Ingress::Door(seat.rooms.open(Service::Worker))
+        }
+        None => {
+            let listener = tokio::net::TcpListener::bind(&input.template.listen)
+                .await
+                .map_err(|_| unavailable())?;
+            println!(
+                "{}",
+                serde_json::json!({"bound_url":format!("{}://{}",if ready.prepared.tls.is_some(){"https"}else{"http"},listener.local_addr().map_err(|_|unavailable())?),"resources":input.template.worker_resources(),"coordination_slots":super::queue_runtime::coordination_capacity(&input.template)?,"job_coordination_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"data_connection_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"queue_ingress_connection_slots":16,"queue_receipt_connection_slots":8,"queue_replica_connection_slots":8,"queue_bootstrap_connection_slots":4,"control_connection_slots":8,"header_connection_slots":24,"outgoing_stream_slots":super::queue_runtime::outgoing_capacity(&input.template)?,"control_threads":2,"network_threads":2,"blocking_threads":4,"control_transport_slots":8})
+            );
+            Ingress::Own(listener)
+        }
+    };
     startup.set_stage("enrollment");
     let coordination_slots = super::queue_runtime::coordination_capacity(&input.template)?;
     let enrollment=serde_json::to_vec(&serde_json::json!({"version":1,"cluster_id":input.cluster_id,"node_id":input.node_id,"request_id":input.request_id,"incarnation":incarnation,"session_id":session,"public_key":http::hex(&key.public_key()),"endpoint":input.advertise_url,"operation_slots":coordination_slots,"partition_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"queue_size":input.template.queue_size,"resources":input.template.worker_resources()})).map_err(|_|invalid())?;
@@ -761,7 +817,7 @@ async fn worker_process(
         .map_err(|_| invalid())?;
     let mut pin = None;
     while nabedra_rt::time::now() < deadline && pin.is_none() {
-        for endpoint in &input.template.api_urls {
+        for endpoint in api_urls(seat.as_ref(), &ready) {
             let request = Request::builder()
                 .method("POST")
                 .uri(format!(
@@ -778,7 +834,7 @@ async fn worker_process(
                 .body(Body::from(enrollment.clone()))
                 .map_err(|_| invalid())?;
             let request_started = nabedra_rt::time::now();
-            let response = client.request(request, deadline).await;
+            let response = api_client.request(request, deadline).await;
             startup.enrollment_max_request_ms = startup.enrollment_max_request_ms.max(
                 nabedra_rt::time::now()
                     .saturating_duration_since(request_started)
@@ -897,7 +953,7 @@ async fn worker_process(
         receiver.lock().unwrap().complete_initialization(process_ready,configured).map_err(|_|invalid())?;
         let tls=crate::runtime::retained_tls(ready.prepared.tls.as_ref())?;
         crate::engine::plan::prepare()?;
-        let worker=Arc::new(Worker{#[cfg(test)] test_job_barrier:Mutex::new(None),#[cfg(test)] test_terminal_replication_barrier:Mutex::new(None),ready,storage,registry,cpu:partition_pool.clone(),control_cpu:cpu_pool.clone(),control_budget,progress_budget,coordination_slots,signer,client,initialization,owners:owners.clone(),receiver,pin,process:Arc::new(process),operations:Executor::new(coordination_slots,0)?,partitions:Executor::new(partition_slots,0)?,controls:Executor::new(8,0)?,sending:Executor::new(partition_slots,0)?,operation_transport:Arc::new(Semaphore::new(coordination_slots)),partition_transport:Arc::new(Semaphore::new(partition_slots)),control_transport:Arc::new(Semaphore::new(8)),accepting:AtomicBool::new(true),queue:super::queue_runtime::QueueRuntime::new(),remote_scheduler:super::coordinator::RemoteScheduler::new()});
+        let worker=Arc::new(Worker{#[cfg(test)] test_job_barrier:Mutex::new(None),#[cfg(test)] test_terminal_replication_barrier:Mutex::new(None),ready,storage,registry,cpu:partition_pool.clone(),control_cpu:cpu_pool.clone(),control_budget,progress_budget,coordination_slots,signer,client,api_client,seat:seat.clone(),initialization,owners:owners.clone(),receiver,pin,process:Arc::new(process),operations:Executor::new(coordination_slots,0)?,partitions:Executor::new(partition_slots,0)?,controls:Executor::new(8,0)?,sending:Executor::new(partition_slots,0)?,operation_transport:Arc::new(Semaphore::new(coordination_slots)),partition_transport:Arc::new(Semaphore::new(partition_slots)),control_transport:Arc::new(Semaphore::new(8)),accepting:AtomicBool::new(true),queue:super::queue_runtime::QueueRuntime::new(),remote_scheduler:super::coordinator::RemoteScheduler::new()});
         startup.set_stage("initialize_queue");
         worker.initialize_queue().await.inspect_err(|error| {
             eprintln!("nabedra-db: worker queue initialization failed: {error}");
@@ -923,7 +979,8 @@ async fn worker_process(
         let mut app=Router::new();for path in ["operations","jobs","readiness","dependencies/open","dependencies/close","drain"]{app=app.route(&format!("/internal/v1/{path}"),post(internal));}
         let app=app.route(super::queue_transport::PATH,post(super::queue_runtime::handler)).route(super::stream::PATH,post(super::stream::handler)).route("/health/live",get(||async{"true"})).with_state(worker.clone());
         startup.set_stage("serve");
-        let served=crate::runtime::serve_router_with_budget(listener,app,tls,partition_slots,async{crate::runtime::shutdown_signal().await;worker.accepting.store(false,Ordering::Release);worker.operations.stop_accepting();worker.partitions.stop_accepting();worker.controls.stop_accepting();}).await.map_err(|_|unavailable());
+        let stop_serving=async{match &seat{Some(seat)=>seat.stopped().await,None=>crate::runtime::shutdown_signal().await}worker.accepting.store(false,Ordering::Release);worker.operations.stop_accepting();worker.partitions.stop_accepting();worker.controls.stop_accepting();};
+        let served=match listener{Ingress::Own(listener)=>crate::runtime::serve_router_with_budget(listener,app,tls,partition_slots,stop_serving).await,Ingress::Door(streams)=>crate::network::serve_streams(streams,app,partition_slots,stop_serving).await}.map_err(|_|unavailable());
         worker.operations.drain().await;worker.partitions.drain().await;worker.controls.drain().await;worker.sending.drain().await;
         worker.queue.streams.stop();
         stop.send_replace(true);queue_task.await.map_err(|_|unavailable())??;heartbeat.await.map_err(|_|unavailable())??;

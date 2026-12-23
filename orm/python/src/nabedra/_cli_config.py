@@ -99,7 +99,7 @@ def url(value):
     return parsed
 
 
-def listen(value, tls):
+def listen(value, tls, plain=False):
     text(value)
     host, port = value.rsplit(':', 1)
     integer(int(port), 0, 65535)
@@ -107,7 +107,7 @@ def listen(value, tls):
         local = ipaddress.ip_address(host.strip('[]')).is_loopback
     except ValueError:
         local = host == 'localhost'
-    if not tls and not local:
+    if not tls and not local and not plain:
         raise ConfigError('External listeners require TLS')
 
 
@@ -126,9 +126,12 @@ def s3_storage(uri, region):
     prefix = parsed.path.lstrip('/')
     if any(p in ('.', '..', '') for p in prefix.rstrip('/').split('/')) and prefix:
         raise ConfigError('Invalid storage prefix')
-    if not re.fullmatch(r'[a-z]{2}(?:-[a-z0-9]+)+-\d+', region or ''):
+    if region is not None and not re.fullmatch(r'[a-z]{2}(?:-[a-z0-9]+)+-\d+', region):
         raise ConfigError('A valid AWS region is required')
-    return dict(driver='s3', options=dict(bucket=bucket, namespace=prefix, region=region))
+    options = dict(bucket=bucket, namespace=prefix)
+    if region is not None:
+        options['region'] = region
+    return dict(driver='s3', options=options)
 
 
 def _validate_oltp(config):
@@ -229,7 +232,8 @@ def _validate_worker_limits(worker, minimum_threads=1, oltp=False):
 def validate(config):
     if type(config) is dict and config.get('engine') == 'oltp':
         return _validate_oltp(config)
-    fields(config, 'version cluster_id bind advertise_url api_urls storage auth_file tls worker'.split(), ('mode', 'lifecycle'))
+    fields(config, 'version cluster_id bind advertise_url api_urls storage auth_file tls worker'.split(),
+           ('mode', 'lifecycle', 'address', 'cluster_name'))
     integer(config['version'], 1, 2)
     if config['version'] == 2:
         if config.get('mode') not in ('fixed', 'serverless'):
@@ -243,7 +247,14 @@ def validate(config):
         fields(tls, ('cert_file', 'key_file', 'ca_file'))
         for path in tls.values():
             text(path)
-    listen(config['bind'], tls)
+    # Without a certificate only programs on the machine itself can send requests, wherever it
+    # listens: other machines of the database come in with their keys.
+    listen(config['bind'], tls, plain=True)
+    if 'address' in config:
+        listen(config['address'], tls, plain=True)
+    if 'cluster_name' in config:
+        from .validation import validate_identifier
+        validate_identifier(config['cluster_name'])
     url(config['advertise_url'])
     if type(config['api_urls']) is not list or not 1 <= len(config['api_urls']) <= 64:
         raise ConfigError('Invalid API URL list')
@@ -286,6 +297,9 @@ def load(path):
         return validate(read_json(path))
     except SetupError:
         raise
+    except FileNotFoundError:
+        raise SetupError('There is no ' + str(path) + ' here. Run this where the database was made or '
+                         'joined, or make a database with nabedra database init.') from None
     except (KeyError, TypeError, ValueError, AttributeError):
         raise ConfigError('Invalid API configuration; see nabedra database init --help') from None
 
@@ -321,16 +335,25 @@ def _validate_worker_memory(worker):
                          + str(needed) + '. Raise memory_limit_bytes or lower the other limits.')
 
 
-def default_resources(threads=4):
-    """The 0.3.0 standalone server defaults: 3 GiB per worker, 1 GiB per task."""
-    return dict(max_threads=threads, memory_limit_bytes=3 << 30, task_memory_limit_bytes=1 << 30,
-                control_memory_reserve_bytes=256 << 20)
-
-
-def example(mode, storage, auth_file, threads=4, bind='127.0.0.1:8000'):
-    return dict(version=2, mode=mode, cluster_id=str(uuid4()), bind=bind,
-                advertise_url='http://' + bind, api_urls=['http://' + bind],
-                storage=storage, auth_file=str(auth_file), tls=None,
-                worker=dict(listen='127.0.0.1:0', operation_slots=4, partition_slots=threads,
-                            queue_size=64, partition_size='64 MiB',
-                            resources=default_resources(threads)))
+def example(mode, storage, auth_file, threads=None, bind='0.0.0.0:8000'):
+    """The settings of a new database. Every machine gets them from the one that lets it in."""
+    here = 'http://127.0.0.1:' + bind.rpartition(':')[2]
+    worker = dict(listen='127.0.0.1:0', operation_slots=4, partition_slots=256, queue_size=64,
+                  partition_size='64 MiB',
+                  execution=dict(max_workers_per_request=1024, max_pending_requests=1024,
+                                 max_queue_bytes_per_replica=256 << 20,
+                                 max_retained_result_bytes_per_worker=512 << 20,
+                                 result_retention_ms=300000, queue_replication='all_ready_workers',
+                                 queue_lifetime='live_cluster', partition_size='64 MiB'))
+    if mode == 'serverless':
+        # The size that a provider makes its machines for.
+        worker['resources'] = dict(max_threads=threads or 4, memory_limit_bytes=3 << 30,
+                                   task_memory_limit_bytes=1 << 30,
+                                   control_memory_reserve_bytes=256 << 20)
+    elif threads is not None:
+        # More memory than a machine has, so that only the threads are a limit.
+        worker['resources'] = dict(max_threads=threads, memory_limit_bytes=1 << 50,
+                                   task_memory_limit_bytes=1 << 30,
+                                   control_memory_reserve_bytes=256 << 20)
+    return dict(version=2, mode=mode, cluster_id=str(uuid4()), bind=bind, advertise_url=here,
+                api_urls=[here], storage=storage, auth_file=str(auth_file), tls=None, worker=worker)

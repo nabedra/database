@@ -96,6 +96,10 @@ async fn run_cli() -> ExitCode {
         #[cfg(feature = "oltp")]
         Command::GrowthPlan => nabedra_database_server::oltp_deployment::live::run_planner(),
         #[cfg(feature = "olap")]
+        Command::Machine { command } => {
+            return nabedra_database_server::cluster::machine::run(command).await;
+        }
+        #[cfg(feature = "olap")]
         Command::Doctor { config, json } => {
             nabedra_database_server::maintenance::doctor(&config, json).await
         }

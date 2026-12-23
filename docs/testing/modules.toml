@@ -152,6 +152,7 @@ paths = [
   # Shared crates of the phase 8 split: every OLAP build links them.
   "server/protocol/**",
   "server/resources/**",
+  "server/swim/**",
   "server/src/node/**",
   "server/src/cluster/**",
   # Shared server entry points: both engines link them.

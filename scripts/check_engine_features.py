@@ -15,10 +15,12 @@ EVENTS_MANIFEST = ROOT / 'server' / 'events' / 'Cargo.toml'
 FORBIDDEN_NATIVE = frozenset({'rocksdb', 'librocksdb-sys', 'bindgen', 'clang-sys',
                               'libz-sys', 'bzip2-sys', 'aws-lc-rs', 'aws-lc-sys',
                               'aws-lc-fips-sys', 'cmake'})
-# The phase 8 crate split. OLAP links the two shared crates; Cache links none of them.
+# The phase 8 crate split. OLAP links the two shared crates and its own membership; Cache links
+# none of them.
 SHARED_SPLIT_CRATES = frozenset({'nabedra-protocol', 'nabedra-resources'})
 OLTP_SPLIT_CRATES = SHARED_SPLIT_CRATES | {'nabedra-oltp-types', 'nabedra-transport',
                                            'nabedra-oltp-storage', 'nabedra-oltp-replication'}
+OLAP_SPLIT_CRATES = SHARED_SPLIT_CRATES | {'nabedra-swim'}
 CASES = (
     ('default', 'olap', True, []),
     ('olap', 'olap', False, ['--no-default-features', '--features', 'olap']),
@@ -85,8 +87,8 @@ def assert_split_crates(name, engine, s3, tree):
     features = {}
     for package, enabled in package_features(tree):
         features.setdefault(package, set()).update(enabled)
-    linked = OLTP_SPLIT_CRATES & set(features)
-    expected = {'oltp': OLTP_SPLIT_CRATES, 'olap': SHARED_SPLIT_CRATES, 'cache': frozenset()}[engine]
+    linked = (OLTP_SPLIT_CRATES | OLAP_SPLIT_CRATES) & set(features)
+    expected = {'oltp': OLTP_SPLIT_CRATES, 'olap': OLAP_SPLIT_CRATES, 'cache': frozenset()}[engine]
     assert linked == expected, (name, 'split crates', sorted(linked), 'expected', sorted(expected))
     if engine == 'oltp':
         backup_s3 = 's3' in features['nabedra-oltp-replication']

@@ -23,9 +23,10 @@ const CLAIM_TTL_MS: u64 = 30_000;
 const MAX_CLOCK_SKEW_MS: u64 = 2_000;
 /// Signed queue and stream message format. Version 2 (fx-sched, 2026-11-27)
 /// binds join copy resets to their control-root base, drops the unfenced
-/// `join` command and pages snapshots by bytes. A peer of another version is
-/// refused, never misread.
-pub(crate) const PROTOCOL_VERSION: u8 = 2;
+/// `join` command and pages snapshots by bytes. Version 3 joins several
+/// machines at once and copies only the records a joiner lacks. A peer of
+/// another version is refused, never misread.
+pub(crate) const PROTOCOL_VERSION: u8 = 3;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claims {
@@ -156,25 +157,12 @@ fn verify(
     {
         return Err(invalid());
     }
-    let stale_stream =
-        stream && c.scheduler_term > 0 && c.scheduler_term < root.scheduler.scheduler_term;
     if c.version != PROTOCOL_VERSION
         || c.cluster != root.cluster_id
         || (stream && !c.command.starts_with("stream_"))
-        || (c.scheduler_term != root.scheduler.scheduler_term && !stale_stream)
-        || c.membership_revision > root.revision
         || c.response
     {
         return Err(invalid());
-    }
-    if Some(c.receiver) != local.node_id()
-        || Some(c.receiver_incarnation) != local.incarnation()
-        || Some(c.receiver_session) != local.session_id()
-    {
-        return Err(invalid());
-    }
-    if !stale_stream {
-        auth::checked_worker(root, local).map_err(|_| http::failure(ErrorCode::Unauthorized))?;
     }
     let key = unhex::<32>(&c.public_key)?;
     let signature = unhex::<64>(http::one(headers, "x-nabedra-queue-signature")?)?;
@@ -197,6 +185,19 @@ fn verify(
         auth::checked_worker(root, &sender).map_err(|_| http::failure(ErrorCode::Unauthorized))?;
     } else if c.sender_incarnation.is_some() || c.sender_session.is_some() || &key != pinned {
         return Err(http::failure(ErrorCode::Unauthorized));
+    }
+    // The sender is who it says, but it read the control root at another moment, or it means the
+    // process that ran here before this one. It reads the root again and finds the right one.
+    let stale_stream =
+        stream && c.scheduler_term > 0 && c.scheduler_term < root.scheduler.scheduler_term;
+    if (c.scheduler_term != root.scheduler.scheduler_term && !stale_stream)
+        || c.membership_revision > root.revision
+        || Some(c.receiver) != local.node_id()
+        || Some(c.receiver_incarnation) != local.incarnation()
+        || Some(c.receiver_session) != local.session_id()
+        || (!stale_stream && auth::checked_worker(root, local).is_err())
+    {
+        return Err(unavailable());
     }
     Ok(c)
 }
@@ -535,7 +536,6 @@ pub(super) async fn exchange_accounted<T>(
     }
     if c.version != PROTOCOL_VERSION
         || c.cluster != root.cluster_id
-        || c.scheduler_term != root.scheduler.scheduler_term
         || c.membership_revision > root.revision
         || !c.response
         || c.nonce != nonce
@@ -569,6 +569,10 @@ pub(super) async fn exchange_accounted<T>(
     UnparsedPublicKey::new(&ED25519, key)
         .verify(&input, &signature)
         .map_err(|_| invalid())?;
+    if c.scheduler_term != root.scheduler.scheduler_term {
+        // The term changed between the request and its answer.
+        return Err(unavailable());
+    }
     Ok((bytes, reservation))
 }
 /// Echo receiver identity for API replies without exposing a reusable credential.

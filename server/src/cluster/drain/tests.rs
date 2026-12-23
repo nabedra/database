@@ -158,10 +158,15 @@ fn begin_preserves_full_root_and_credits_for_retained_phases() {
         observation: OwnershipObservation::new(&ready_base).unwrap(),
         ..evidence
     };
-    let ready = ready_candidate(&ready_base, owner(), &ready_evidence, id(11))
-        .unwrap()
-        .into_parts()
-        .2;
+    let ready = ready_candidate(
+        &ready_base,
+        owner(),
+        std::slice::from_ref(&ready_evidence),
+        id(11),
+    )
+    .unwrap()
+    .into_parts()
+    .2;
     for base in [managed(), starting, ready] {
         let result = changed(begin_drain(&base, owner(), id(3), id(77), 123, id(12)).unwrap());
         let mut expected = base.clone();

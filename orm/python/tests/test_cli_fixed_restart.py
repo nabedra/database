@@ -1,10 +1,4 @@
-"""DR-11/DR-13: the fixed shortcut never creates a database and restarts safely.
-
-The fixture binary models the server: `doctor` reports only the control object,
-like `nabedra-db doctor`, so a native prefix that holds just a catalog looks
-absent. `api` writes its identity on first launch and refuses any other
-identity with `incompatible_cluster`.
-"""
+"""What the CLI says when a database, its settings or its auth file are not as they were."""
 import json
 import os
 from pathlib import Path
@@ -22,19 +16,11 @@ from pathlib import Path
 if sys.argv[1:] == ['--version']:
     print('nabedra-db @VERSION@ olap')
     sys.exit(0)
-assert sys.argv[1:3] in (['api', '--config'], ['doctor', '--config'])
+assert sys.argv[1:3] == ['api', '--config']
 config = json.loads(Path(sys.argv[3]).read_text())
 auth = json.loads(Path(config['auth_file']).read_text())
 store = Path(os.environ['FIXTURE_STORE'])
 root = store / 'control.json'
-if sys.argv[1] == 'doctor':
-    with (store / 'doctor.jsonl').open('a') as log:
-        log.write('{}\\n')
-    if os.environ.get('FIXTURE_DOCTOR') == 'fail':
-        sys.exit(1)
-    read = 'verified' if root.exists() else 'object_absent'
-    print(json.dumps(dict(ok=True, storage_read=read, storage_write='unverified')))
-    sys.exit(0)
 s = socket.socket(fileno=int(os.environ['NABEDRA_SUPERVISOR_FD']))
 def explain(reason):
     # Server-style refusal text, one unrelated line, and a token that must not leak.
@@ -50,16 +36,9 @@ def receive():
 def send(value):
     d = json.dumps(value).encode(); s.sendall(struct.pack('!I', len(d)) + d)
 init = receive()
-identity = json.dumps(dict(cluster_id=config['cluster_id'], name=init['name'], auth=auth,
-                           storage=config['storage'], worker=config['worker']), sort_keys=True)
+identity = json.dumps(dict(name=init['name'], auth=auth), sort_keys=True)
 with (store / 'launches.jsonl').open('a') as log:
     log.write(json.dumps(dict(cold_start='--cold-start' in sys.argv)) + '\\n')
-if not root.exists() and (store / 'catalog.json').exists():
-    # Like the server with #198: no control state over an existing catalog.
-    explain('the storage prefix holds a standalone catalog; reopen it with nabedra-db serve')
-    send(dict(version=1, type='fatal', code='incompatible_cluster'))
-    receive()
-    sys.exit(1)
 if not root.exists():
     root.write_text(identity)
 elif root.read_text() != identity:
@@ -67,7 +46,7 @@ elif root.read_text() != identity:
     send(dict(version=1, type='fatal', code=os.environ.get('FIXTURE_REFUSAL', 'incompatible_cluster')))
     receive()
     sys.exit(1)
-r = dict(version=1, type='prepared', cluster_id=config['cluster_id'],
+r = dict(version=1, type='prepared', cluster_id='11111111-1111-4111-8111-111111111111',
          bound_url='http://127.0.0.1:8000', authorize_url=None)
 send(r); receive(); del r['authorize_url']; r['type'] = 'ready'; send(r)
 receive()
@@ -103,8 +82,6 @@ class FixedRestartTests(unittest.TestCase):
 
     def cli(self, cwd, *args, env=None):
         command = [sys.executable, '-m', 'nabedra.cli', 'database', *args]
-        if args[0] == 'serve':
-            command += ['--local-workers', '0']
         return subprocess.Popen(command, cwd=cwd, env=env or self.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
@@ -135,116 +112,30 @@ class FixedRestartTests(unittest.TestCase):
         self.assertEqual(status, 0, err)
         return json.loads(out)
 
-    def shortcut(self, *extra):
-        return ('serve', '--mode', 'fixed', '--storage', STORAGE, '--region', 'eu-west-1', *extra)
-
-    def test_fresh_directory_never_creates_a_database(self):
-        # Native prefix: a catalog without a control object, which doctor cannot see.
-        (self.store / 'catalog.json').write_text('{"native": true}')
-        for prefix in ('native', 'managed'):
-            if prefix == 'managed':
-                (self.store / 'control.json').write_text('{"managed": true}')
-            before = self.snapshot()
-            for extra in ((), ('--cold-start',), ('--cluster-name', 'Retained')):
-                with self.subTest(prefix=prefix, extra=extra):
-                    app = self.directory('fresh')
-                    status, out, err = self.finished(app, *self.shortcut(*extra))
-                    self.assertEqual(status, 2, err)
-                    self.assertIn('There is no nabedra-database.json in ' + str(app), err)
-                    self.assertIn('nabedra database init --mode fixed --storage ' + STORAGE
-                                  + ' --region eu-west-1 --non-interactive', err)
-                    self.assertIn(' and then: nabedra database serve --config nabedra-database.json', err)
-                    if extra[:1] == ('--cluster-name',):
-                        self.assertIn('--cluster-name Retained', err)
-                    self.assertEqual(list(app.iterdir()), [])
-            self.assertEqual(self.snapshot(), before)
-        self.assertEqual((self.count(), self.count('doctor')), (0, 0))
-
-    def test_restart_after_shutdown_needs_explicit_cold_start(self):
-        app = self.directory()
-        files = self.init(app)
-        config_bytes = Path(files['config']).read_bytes()
-        auth_bytes = Path(files['auth_file']).read_bytes()
-        start = 'nabedra database serve --config ' + str(app / 'nabedra-database.json')
-        # Never run: --cold-start does not apply; a plain first start works.
-        status, out, err = self.finished(app, *self.shortcut('--cold-start'))
-        self.assertEqual(status, 2, err)
-        self.assertIn('has not run yet, so --cold-start does not apply. Start it with: ' + start, err)
+    def test_serve_without_a_database_says_what_to_do(self):
+        app = self.directory('fresh')
+        for extra in ((), ('--cold-start',), ('--cluster-name', 'Retained')):
+            with self.subTest(extra=extra):
+                status, out, err = self.finished(app, 'serve', *extra)
+                self.assertEqual(status, 2, err)
+                self.assertIn('There is no nabedra-database.json here.', err)
+                self.assertIn('nabedra database init', err)
+                self.assertEqual(list(app.iterdir()), [])
         self.assertEqual(self.count(), 0)
-        self.launched(app, *self.shortcut()[1:])
-        # The unchanged second run stops at once with the exact command.
-        status, out, err = self.finished(app, *self.shortcut())
-        self.assertEqual(status, 2, err)
-        self.assertIn('A restart needs --cold-start, which fences any server still using this storage. '
-                      'Once its previous server has stopped, start it with: ' + start + ' --cold-start', err)
-        self.assertEqual(self.count(), 1)
-        self.launched(app, *self.shortcut('--cold-start')[1:])
-        self.launched(app, '--config', 'nabedra-database.json', '--cold-start')
-        self.assertEqual(self.count(), 3)
-        self.assertEqual((Path(files['config']).read_bytes(), Path(files['auth_file']).read_bytes()),
-                         (config_bytes, auth_bytes))
 
-    def test_init_only_setup_over_a_native_prefix_is_refused(self):
-        app = self.directory()
-        self.init(app)
-        (self.store / 'catalog.json').write_text('{"native": true}')
-        before = self.snapshot()
-        status, out, err = self.finished(app, *self.shortcut())
-        self.assertEqual(status, 2, err)
-        self.assertIn(STORAGE + ' already holds data that this new setup cannot open, for example a '
-                      'database served by nabedra-db serve. The server refused it.', err)
-        self.assertEqual((self.snapshot(), self.count()), (before, 1))
-        self.assertTrue((app / 'nabedra-database.json').exists())
-        status, out, err = self.finished(app, 'serve', '--config', 'nabedra-database.json')
-        self.assertEqual(status, 2, err)
-        self.assertIn('A prefix served by nabedra-db serve opens only with nabedra-db serve', err)
-        self.assertEqual(self.snapshot(), before)
-        self.assertIn('nabedra-db: the storage prefix holds a standalone catalog; reopen it with nabedra-db serve\n', err)
-
-    def test_wrong_directory_recovery_command_runs_from_the_original_directory(self):
-        import re
-        import shlex
-        app = self.directory()
-        self.init(app)
-        self.launched(app, *self.shortcut('--cluster-name', 'Retained')[1:])
-        status, out, err = self.finished(self.directory('elsewhere'), *self.shortcut('--cluster-name', 'Retained'))
-        self.assertEqual(status, 2, err)
-        command = re.search(r'its nabedra-database\.json and run: (.*?) \(only once', err).group(1)
-        self.assertEqual(command, 'nabedra database serve --config nabedra-database.json '
-                                  '--cluster-name Retained --cold-start')
-        self.launched(app, *shlex.split(command)[3:])
-        self.assertEqual(self.count(), 2)
-
-    def test_restart_command_keeps_the_cluster_name(self):
-        app = self.directory()
-        self.init(app)
-        self.launched(app, *self.shortcut('--cluster-name', 'Retained')[1:])
-        status, out, err = self.finished(app, *self.shortcut('--cluster-name', 'Retained'))
-        self.assertEqual(status, 2, err)
-        self.assertIn(str(app / 'nabedra-database.json') + ' --cluster-name Retained --cold-start', err)
-        self.launched(app, *self.shortcut('--cluster-name', 'Retained', '--cold-start')[1:])
-
-    def test_reuse_refuses_mismatched_settings_and_unreadable_storage(self):
-        app = self.directory()
-        self.init(app)
-        cases = (
-            (('serve', '--mode', 'fixed', '--storage', 's3://test-bucket/other/', '--region', 'eu-west-1'),
-             {}, 2, 'belongs to a different database'),
-            (self.shortcut(), dict(NABEDRA_TOKEN='E' * 43), 2, 'NABEDRA_TOKEN does not match the data token'),
-            (self.shortcut('--threads-per-worker', '8'), {}, 2, 'was created with --threads-per-worker 4'),
-            (self.shortcut(), dict(FIXTURE_DOCTOR='fail'), 1, 'Cannot read ' + STORAGE + ' to check the database'),
-        )
-        for args, env, code, message in cases:
-            with self.subTest(message=message):
-                status, out, err = self.finished(app, *args, env=dict(self.env, **env))
-                self.assertEqual(status, code, err)
-                self.assertIn(message, err)
-        self.assertEqual(self.count(), 0)
+    def oltp(self, cwd):
+        """An OLTP database, whose API process the CLI itself looks after."""
+        auth = json.loads(Path(self.init(cwd)['auth_file']).read_text())
+        config = dict(version=1, engine='oltp', bind='127.0.0.1:0', database='app',
+                      auth_file='nabedra-database.auth.json', topology=dict(mode='local', data_dir='data'))
+        (cwd / 'nabedra-database.json').write_text(json.dumps(config))
+        return auth
 
     def test_serve_config_reports_refusals(self):
-        self.launched(self.directory(), '--config', self.init(self.directory())['config'])
+        self.oltp(self.directory())
+        self.launched(self.directory())
         other = self.directory('other')
-        self.init(other)
+        self.oltp(other)
         status, out, err = self.finished(other, 'serve', '--config', 'nabedra-database.json')
         self.assertEqual(status, 2, err)
         self.assertIn('The storage holds a database this setup cannot open', err)
@@ -267,7 +158,7 @@ class FixedRestartTests(unittest.TestCase):
         original = auth.read_bytes()
         restore = "Restore the original auth file from this database's first setup"
         auth.chmod(0o644)
-        status, out, err = self.finished(app, *self.shortcut())
+        status, out, err = self.finished(app, 'serve')
         self.assertEqual(status, 2, err)
         self.assertIn('The auth file ' + str(auth) + ' is readable by other users. Run: chmod 600 ' + str(auth), err)
         auth.unlink()

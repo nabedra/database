@@ -93,10 +93,10 @@ await main()
 
 `nabedra/deployment` has the growth and drain adapters, and the Docker, EC2
 and EKS adapters. The `nabedra database` CLI runs an installed `nabedra-db`
-binary with the same major and minor version. For a new fixed database,
-run `nabedra database init --mode fixed --storage s3://... --region ...` once.
-Keep the config and auth files and start with
-`nabedra database serve --config nabedra-database.json`. See the
+binary with the same major and minor version. For a new database, run
+`nabedra database init --storage s3://...` once, keep the files that it writes, and
+start with `nabedra database serve`. To add a machine, run `nabedra database invite`
+and then the two lines that it prints on the new one. See the
 [CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
 for restarts and tokens.
 

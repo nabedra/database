@@ -17,6 +17,9 @@ pub(crate) struct ApiConfig {
     pub(crate) auth_file: String,
     pub(crate) template: Template,
     pub(crate) lifecycle: Timing,
+    /// Where other machines reach this one, when it cannot find out itself.
+    pub(crate) address: Option<std::net::SocketAddr>,
+    pub(crate) cluster_name: Option<String>,
 }
 pub(crate) struct Bootstrap {
     pub(crate) cluster_id: Uuid,
@@ -81,6 +84,10 @@ wire!(ApiWire {
     worker: Worker,
     #[serde(default, deserialize_with="lifecycle")]
     lifecycle: Timing,
+    #[serde(default)]
+    address: Option<std::net::SocketAddr>,
+    #[serde(default)]
+    cluster_name: Option<String>,
 });
 wire!(BootstrapWire {
     #[serde(default)]
@@ -193,6 +200,10 @@ pub(crate) fn decode_api(bytes: &[u8]) -> Result<ApiConfig, ConfigurationError> 
         ((wire.version == 1 && wire.mode.is_none_or(|mode| mode.is_fixed()))
             || (wire.version == 2 && wire.mode.is_some()))
             && configuration::listen(&wire.bind)
+            && wire
+                .cluster_name
+                .as_deref()
+                .is_none_or(|name| crate::protocol::validate_identifier(name).is_ok())
             && literal_path(&wire.auth_file),
     )?;
     let template = Template {
@@ -216,6 +227,8 @@ pub(crate) fn decode_api(bytes: &[u8]) -> Result<ApiConfig, ConfigurationError> 
         auth_file: wire.auth_file,
         template,
         lifecycle: wire.lifecycle,
+        address: wire.address,
+        cluster_name: wire.cluster_name,
     })
 }
 pub(crate) fn decode_bootstrap(bytes: &[u8]) -> Result<Bootstrap, ConfigurationError> {

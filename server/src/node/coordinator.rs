@@ -362,7 +362,7 @@ impl Peers<'_> {
         let view = self
             .worker
             .remote_scheduler
-            .view(&root)
+            .view(&root, self.worker.seat.as_ref())
             .inspect_err(|error| {
                 job.count_failure("coordinator_placement_view", error.code);
             })?;
@@ -1104,7 +1104,8 @@ impl Scans<'_> {
         let peers = self.peers;
         let mut away = Away::default();
         let root = peers.worker.root().await?;
-        let nodes = peers.worker.remote_scheduler.view(&root)?.nodes;
+        let seat = peers.worker.seat.as_ref();
+        let nodes = peers.worker.remote_scheduler.view(&root, seat)?.nodes;
         if nodes.len() < 2 {
             return Ok(away);
         }
