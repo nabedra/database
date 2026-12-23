@@ -296,6 +296,9 @@ def plain(value):
     return value
 
 
+ROWS_BY_ROW = 20_000
+
+
 class Dataset:
     """One set of data: its rows in memory, and as Parquet files here and in the bucket."""
 
@@ -327,7 +330,9 @@ class Dataset:
                 with store.fs.open_output_stream(f"files/{self.tag}/{name}/{part.name}") as sink:
                     sink.write(part.read_bytes())
             self.paths[name] = f"s3://files/{self.tag}/{name}/*.parquet"
-        self.rows = {"fact": facts, "dim": dim, "look": look}
+        # Only what is written a row at a time is kept: a million rows as Python objects are over a gigabyte.
+        self.rows = {name: columns if self.tables[name].num_rows <= ROWS_BY_ROW else None
+                     for name, columns in (("fact", facts), ("dim", dim), ("look", look))}
         self.slow_loads = 0
 
     def load(self, db):
@@ -341,7 +346,7 @@ class Dataset:
             table = db.create_table(model)
             columns = self.rows[name]
             total = self.tables[name].num_rows
-            if total and self.number % 4 == 1 and total <= 20_000:
+            if total and self.number % 4 == 1 and total <= ROWS_BY_ROW:
                 names = list(columns)
                 table.insert_many([model(**{n: _given(n, columns[n][i]) for n in names}) for i in range(total)])
             elif total:
@@ -359,7 +364,7 @@ class Dataset:
                         except NabedraError as error:
                             said_last = said(error)
                         assert time.monotonic() < deadline, f"{name} was never loaded: {said_last}"
-                        time.sleep(2)
+                        time.sleep(20)
                     self.slow_loads += 1
         return {"Fact": fact, "Dim": dim, "Look": look, "FILES": self.paths}
 

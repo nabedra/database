@@ -69,6 +69,15 @@ def order(value):
     return (4, repr(value))
 
 
+def exact_order(value):
+    """The order of the values of a list: floats by all their digits, so that close ones don't swap."""
+    if isinstance(value, float) and value == value:
+        return (2, "", value)
+    if isinstance(value, tuple):
+        return (3, tuple(exact_order(v) for v in value))
+    return order(value)
+
+
 def row_order(row):
     return tuple(order(v) for v in row)
 
@@ -89,7 +98,7 @@ def loosened(value, flags):
             return tuple(a_float(v) for v in value[1:-1].split(", ") if v)
         return a_float(value)
     if "unordered" in flags and isinstance(value, tuple):
-        return tuple(sorted(value, key=order))
+        return tuple(sorted(value, key=exact_order))
     return value
 
 
@@ -186,7 +195,8 @@ def exactly(how, values, ours):
             expected = math.sqrt(expected) if expected != math.inf else math.inf
         return same(ours, expected)
     if how == "correlation":
-        pairs = [(float(dict_get(v, 0)), float(dict_get(v, 1))) for v in listed]
+        pairs = [(dict_get(v, 0), dict_get(v, 1)) for v in listed]
+        pairs = [(float(a), float(b)) for a, b in pairs if a is not None and b is not None]
         if len(pairs) < 2:
             return ours is None
         if not all(math.isfinite(x) and math.isfinite(y) for x, y in pairs):

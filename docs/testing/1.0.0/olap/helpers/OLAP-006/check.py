@@ -27,6 +27,7 @@ from shrink import Shrinker
 
 QUERIES = 50_000
 SHARDS = 1
+LARGE = 200_000           # rows from which a set gets a cluster of its own
 UNSHRUNK = 3_000          # failures like one that was shrunk, each kept with its query
 OURS = ("1-cold", "1-warm", "3-first", "3-again")
 
@@ -59,6 +60,12 @@ class Judge:
         self.duck = duck
 
     def references(self, query, ours, duck, spark):
+        try:
+            return self.compare(query, ours, duck, spark)
+        except Exception:  # noqa: BLE001 - counted as a failure, with what broke
+            return "wrong_check_could_not_judge", {"trace": traceback.format_exc()[-600:]}
+
+    def compare(self, query, ours, duck, spark):
         """(verdict, detail). A verdict that starts with "wrong" is a difference that is not on the list."""
         if spark.error and spark.error.startswith("SparkDied"):
             # Not compared with PySpark, which is said in the counts. DuckDB still has to agree.
@@ -221,11 +228,13 @@ class Run:
         rng_size = engines.SIZES[number % len(engines.SIZES)]
         self.alone.partition_size = rng_size
         self.alone.restart()
-        if not self.cluster.alive():
+        # A worker keeps the memory of a large load, so it gets new processes before the next one.
+        if not self.cluster.alive() or dataset.size > LARGE:
             self.cluster.stop()
             self.cluster = engines.Cluster(self.binary, self.store, self.work / f"cluster-{number}",
                                            self.cluster.partition_size)
-        names = {"alone": dataset.load(self.alone.db), "cluster": dataset.load(self.cluster.db)}
+        names = {"cluster": dataset.load(self.cluster.db), "alone": dataset.load(self.alone.db)}
+        self.alone.restart()
         duck = engines.Duck(dataset)
         self.spark.register(dataset)
         self.spent["prepare"] += time.time() - began
