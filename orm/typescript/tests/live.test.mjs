@@ -145,6 +145,8 @@ test("O01/T06 live ORM and Q04–Q06 receipt identity", { skip: !binary, timeout
   assert.equal(await noted.update("alice", { note: "first" }), true)
   assert.equal((await noted.get("alice")).note, "first")
   assert.equal(await noted.where(Noted.note.eq("first")).count(), 1n)
+  // The first Database still knows the table without its new column.
+  assert.deepEqual((await users.orderBy(User.id).collect())[0], { ...alice, age: 25n })
 
   const perBatch = []
   for (const size of [1, 100, 1_000]) {

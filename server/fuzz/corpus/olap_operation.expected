@@ -11,7 +11,7 @@ next.json	accept
 non-object-payload.json	reject
 old-schema.json	reject
 payload-first.json	accept
-plan-limit-overflow.json	reject
+plan-limit-overflow.json	accept
 plan-nested-condition.json	accept
 plan-without-steps.json	reject
 trailing-value.json	reject

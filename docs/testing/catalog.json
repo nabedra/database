@@ -236,7 +236,7 @@
 {"file":"orm/typescript/tests/journey.test.mjs","hash":"f17192f80b7ecb8d","id":"orm/typescript/tests/journey.test.mjs::the list of tables is lazy and keeps each table's ID across changes","lang":"node"},
 {"file":"orm/typescript/tests/journey.test.mjs","hash":"7019bb64dbf09ae0","id":"orm/typescript/tests/journey.test.mjs::values that don't fit are refused before anything is sent","lang":"node"},
 {"file":"orm/typescript/tests/live.test.mjs","hash":"9b1cc58b9cea1dac","id":"orm/typescript/tests/live.test.mjs::O01 PERF2e a full listener evicts the oldest idle connection and the ORM replaces it","lang":"node"},
-{"file":"orm/typescript/tests/live.test.mjs","hash":"e54e210246951ef2","id":"orm/typescript/tests/live.test.mjs::O01/T06 live ORM and Q04\u2013Q06 receipt identity","lang":"node"},
+{"file":"orm/typescript/tests/live.test.mjs","hash":"8d84f9fb6529827f","id":"orm/typescript/tests/live.test.mjs::O01/T06 live ORM and Q04\u2013Q06 receipt identity","lang":"node"},
 {"file":"orm/typescript/tests/liveStream.test.mjs","hash":"980037f310f9fc37","id":"orm/typescript/tests/liveStream.test.mjs::ST03/ST05 live OLAP row and Arrow streams over a shared sharded snapshot","lang":"node"},
 {"file":"orm/typescript/tests/logic-replay.test.mjs","hash":"e392d3d756b441e1","id":"orm/typescript/tests/logic-replay.test.mjs::replay corpus over HTTP","lang":"node"},
 {"file":"orm/typescript/tests/plan.test.mjs","hash":"bfcbb90a1ec2676c","id":"orm/typescript/tests/plan.test.mjs::each mistake is found before anything is sent, on the line that has it","lang":"node"},

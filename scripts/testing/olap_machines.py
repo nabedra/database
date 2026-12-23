@@ -2,7 +2,8 @@
 """One machine becomes five with the commands it prints, in real containers with a local S3 bucket.
 
 Each container has the server binary, the CLI and access to the bucket, and nothing else. Queries
-run all the time from the first machine, and none may fail. Needs Docker and a built nabedra-db.
+run all the time from the first machine, and none may fail. Needs Docker and a nabedra-db built with
+the feature test-hooks.
 Containers and the network are called ndb-1e-* and are gone at the end.
 """
 import argparse
@@ -38,20 +39,24 @@ PART_BYTES = 500_000
 # Runs in the first machine. It never retries, so a query that fails is seen.
 QUERIES = r'''
 import json, os, sys, time
-from nabedra import Database, agg, col
+from nabedra import Column, Database, Model, count
 token = json.load(open('nabedra-database.auth.json'))['data_token']
 db = Database(url='http://127.0.0.1:8000', token=token, mode='olap')
+class Part(Model, table='rows', key='id'):
+    id: Column[int]
+    part: Column[int]
+    text: Column[str]
 if sys.argv[1] == 'load':
     import random
-    table = db.create_table('rows', {'id': int, 'part': int, 'text': str}, key='id')
+    table = db.create_table(Part)
     for part in range(16):
-        rows = [{'id': part * 3_000 + n, 'part': part, 'text': random.randbytes(192).hex()} for n in range(3_000)]
+        rows = [Part(id=part * 3_000 + n, part=part, text=random.randbytes(192).hex()) for n in range(3_000)]
         began = time.time()
         table.insert_many(rows)
         print(part, round(time.time() - began, 1), file=sys.stderr, flush=True)
     print('loaded')
     sys.exit()
-table = db.table('rows')
+table = db.table(Part)
 expected = {'rows': 48_000, 'parts': sum(range(16)) * 3_000}
 number = 0
 stop = sys.argv[2] if len(sys.argv) > 2 else '/tmp/stop-queries'
@@ -60,7 +65,7 @@ while not os.path.exists(stop):
     # A new filter each time, so that no result can be a stored one.
     number += 1
     try:
-        got = table.where(col('text') > '!' + str(number)).aggregate(rows=agg.count(), parts=agg.sum('part')).collect()
+        got = [vars(row) for row in table.where(Part.text > '!' + str(number)).select(rows=count(), parts=Part.part.sum()).collect()]
         error = None if got == [expected] else 'wrong answer: ' + repr(got)
     except Exception as failure:
         error = type(failure).__name__ + ': ' + str(failure)
@@ -145,6 +150,8 @@ class Machine:
             '-w', '/root', '-e', 'PYTHONPATH=/opt/nabedra', '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', f'AWS_ENDPOINT_URL=http://{PREFIX}store:9000', '-e', 'AWS_REGION=us-east-1',
             '-e', f'AWS_ACCESS_KEY_ID={STORE_KEY}', '-e', f'AWS_SECRET_ACCESS_KEY={secret}',
+            # Only the test-hooks build sends a table this small to other machines, each file by itself.
+            '-e', 'NABEDRA_TEST_OLAP_PIECE_BYTES=1',
             *(part for name, value in dict(tells).items() for part in ('-e', f'{name}={value}')),
             '-e', 'AWS_EC2_METADATA_DISABLED=true', '-e', 'NABEDRA_S3_FORCE_PATH_STYLE=true', IMAGE, 'sleep', 'infinity')
         run('docker', 'network', 'connect', BUCKET_NETWORK, self.name)
@@ -191,8 +198,8 @@ class Journey:
             self.failures.append(name)
         print(('PASS ' if passed else 'FAIL ') + name, json.dumps(facts), flush=True)
 
-    def machine(self, name, binary=None, **kwargs):
-        return Machine(name, binary or self.options.binary.resolve(), **kwargs)
+    def machine(self, name, **kwargs):
+        return Machine(name, self.options.binary.resolve(), **kwargs)
 
     def share_secrets(self, *machines):
         for machine in machines:
@@ -291,14 +298,13 @@ class Journey:
         self.record('five machines work', states == ['works'] * 5, states=states)
 
     def impostor(self):
-        """The negative control: a build that does not check who it talks to joins the wrong machine."""
+        """The negative control: a server that does not check who it talks to joins the wrong machine."""
         lines, token, _ = self.invite()
         lines[0] = lines[0].replace(token, changed(token, 34, 37))
         for trusts in (False, True):
-            machine = self.machine(f'i{int(trusts)}', self.options.trusting.resolve(),
-                                   tells={'NABEDRA_TEST_TRUST_ANY_MACHINE': 1} if trusts else {})
+            machine = self.machine(f'i{int(trusts)}', tells={'NABEDRA_TEST_TRUST_ANY_MACHINE': 1} if trusts else {})
             joined, _ = self.enter(machine, lines)
-            name = 'a build that trusts any machine is caught' if trusts else 'the same build that checks is refused'
+            name = 'a server that trusts any machine is caught' if trusts else 'the same server that checks is refused'
             self.record(name, (joined.returncode == 0) == trusts, said=(joined.stdout + joined.stderr).strip()[:300])
 
     def refuse(self):
@@ -321,10 +327,8 @@ class Journey:
             'the address of another machine': (line(token, self.machines[1].address + ':8000'), 'not the one', {}),
             'an address where nobody is': (line(token, self.first.address.rpartition('.')[0] + '.250:8000'), 'answers', {}),
             'a machine without access to the bucket': (fresh, 'may not|access', {'access': False}),
+            'another version': (fresh, 'has 0.0.1. Install', {'tells': {'NABEDRA_TEST_VERSION': '0.0.1'}}),
         }
-        if self.options.trusting:
-            cases['another version'] = (fresh, 'has 0.0.1. Install', {
-                'binary': self.options.trusting.resolve(), 'tells': {'NABEDRA_TEST_VERSION': '0.0.1'}})
         time.sleep(4)
         before = set(self.members())
 
@@ -524,8 +528,7 @@ class Journey:
     def run(self):
         self.start()
         steps = self.options.steps.split(',')
-        if self.options.trusting:
-            steps.insert(steps.index('many') if 'many' in steps else len(steps), 'impostor')
+        steps.insert(steps.index('many') if 'many' in steps else len(steps), 'impostor')
         for step in steps:
             if step == 'many':
                 self.many(self.options.many)
@@ -557,8 +560,8 @@ def clean():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', type=Path, default=ROOT / 'server/target/release/nabedra-db')
-    parser.add_argument('--trusting', type=Path, help='a nabedra-db with the feature test-hooks, for the negative control and another version')
+    parser.add_argument('--binary', type=Path, default=ROOT / 'server/target/release/nabedra-db',
+                        help='a nabedra-db with the feature test-hooks')
     parser.add_argument('--steps', default='grow,refuse,restart,crashes,leave,many,secrets_stay,first_leaves')
     parser.add_argument('--many', type=int, default=20)
     parser.add_argument('--crashes', type=int, default=20, help='how often two machines crash')
