@@ -43,6 +43,8 @@ pub(crate) struct FileWriter<'a, F> {
     open: Option<Open>,
     /// The last rows that came.
     held: Option<RecordBatch>,
+    /// The files are for other systems.
+    plain: bool,
     emit: F,
 }
 
@@ -76,13 +78,24 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> FileWriter<'a,
             range,
             open: None,
             held: None,
+            plain: false,
             emit,
+        }
+    }
+
+    /// Files that need nothing of this server to be read, with the columns under their own names.
+    pub fn plain(table: &'a TableDescriptor, range: KeyRange, target: usize, emit: F) -> Self {
+        Self {
+            schema: Arc::new(crate::columns::table_schema(table)),
+            plain: true,
+            ..Self::new(table, range, target, emit)
         }
     }
 
     /// Rows in the table's order of columns, sorted by the key and after all the ones before.
     pub fn push(&mut self, batch: &RecordBatch) -> Result<(), ProtocolError> {
-        if self.range.upper.is_some() || !self.table.is_keyed() || batch.num_rows() == 0 {
+        let as_one = self.range.upper.is_some() || !self.table.is_keyed() || self.plain;
+        if as_one || batch.num_rows() == 0 {
             return self.write(batch);
         }
         if let Some(held) = self.held.take() {
@@ -119,7 +132,7 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> FileWriter<'a,
             let open = match &mut self.open {
                 Some(open) => open,
                 None => self.open.insert(Open {
-                    writer: writer(Arc::clone(&self.schema))?,
+                    writer: writer(Arc::clone(&self.schema), self.plain)?,
                     rows: 0,
                     payload: 0,
                 }),
@@ -165,7 +178,10 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> FileWriter<'a,
         let Some(open) = self.open.take() else {
             return Ok(());
         };
-        let bytes = seal(open.writer).ok_or_else(stored)?;
+        let bytes = match self.plain {
+            true => open.writer.into_inner().map_err(|_| stored())?,
+            false => seal(open.writer).ok_or_else(stored)?,
+        };
         if bytes.len() > super::MAX_ENCODED_PARTITION_BYTES {
             return Err(limit());
         }
@@ -376,11 +392,11 @@ impl ColumnFile {
     }
 }
 
-fn writer(schema: Arc<Schema>) -> Result<ArrowWriter<Vec<u8>>, ProtocolError> {
+fn writer(schema: Arc<Schema>, plain: bool) -> Result<ArrowWriter<Vec<u8>>, ProtocolError> {
     let properties = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_1_0)
         .set_compression(Compression::UNCOMPRESSED)
-        .set_dictionary_enabled(false)
+        .set_dictionary_enabled(plain)
         .set_encoding(Encoding::PLAIN)
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_data_page_row_count_limit(PAGE_ROWS)

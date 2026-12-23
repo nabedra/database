@@ -605,6 +605,23 @@ async fn execute_inner(
             ExecuteResult::TableListPage(engine::membership_page(&storage, &ns, p).await?)
         }
         Operation::DescribeFiles(p) => ExecuteResult::files(p).await?,
+        Operation::Export(p) => {
+            let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
+            let source = peers.worker.owners.fork_source(lease);
+            let scans = Scans {
+                peers,
+                pins: &pins,
+                source: source.map_err(owner_error)?,
+            };
+            let (pin, target) = (
+                pins.first().ok_or_else(unavailable)?,
+                partition_size(peers)?,
+            );
+            let pool = &peers.worker.cpu;
+            let store = peers.data.storage();
+            let exported = engine::export(store, pool, &p, pin, target, Some(&scans));
+            ExecuteResult::Exported(Box::pin(exported).await?)
+        }
         op @ (Operation::CollectPlan(_) | Operation::CountPlan(_) | Operation::ExplainPlan(_)) => {
             let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
             let scans = Scans {

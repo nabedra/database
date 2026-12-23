@@ -240,6 +240,7 @@ test("the gateway forwards plans and columns, and rejects other shapes", async t
     ["query.save", { plan, name: "sales", mode: "merge", job: null }],
     ["files.describe", { files: "s3://raw/*.csv", format: "csv" }],
     ["table.load", { table_id: tableId, files: "s3://raw/*.csv", format: "csv", bad_rows: "skip" }],
+    ["table.export", { table_id: tableId, path: "s3://lake/orders" }],
     ["table.create", { name: "t", columns: [["id", "text"], ["price", "decimal(12,2)?"]], key: "id", format: "parquet" }],
     ["table.insert_many", { table_id: tableId, columns: ["id", "tags"], values: [["a", "b"], [null, ["x", { y: 1 }]]] }],
     ["table.add_column", { table_id: tableId, column: ["note", "text?"] }],

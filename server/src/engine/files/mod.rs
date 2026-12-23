@@ -5,6 +5,7 @@
 //! sees half of a change: it fails instead.
 mod csv;
 mod describe;
+mod folder;
 mod json;
 mod lines;
 mod paths;
@@ -12,6 +13,7 @@ mod text;
 mod texts;
 
 pub(crate) use describe::{describe, wider};
+pub(crate) use folder::Folder;
 pub(crate) use lines::{Ask, Chunks, Packed, Part, READING_BYTES, Wait, beginning, lines_before};
 pub(crate) use paths::{Path, prepare};
 pub(crate) use text::{TextFile, TextSource};

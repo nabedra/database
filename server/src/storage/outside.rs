@@ -142,7 +142,16 @@ impl Outside {
         .await
     }
 
-    /// Writes an object that isn't there yet.
+    pub async fn delete(&self, bucket: &str, key: &str) -> Result<(), Failure> {
+        retry_reads(
+            || async { sent!(self.0.delete_object().bucket(bucket).key(key).send()).map(drop) },
+            again,
+        )
+        .await
+    }
+
+    /// Writes an object that isn't there yet. `Changed` can also mean that an earlier try of this wrote
+    /// it, when the bucket didn't answer that one.
     pub async fn create(&self, bucket: &str, key: &str, bytes: Bytes) -> Result<(), Failure> {
         retry_reads(
             || async {

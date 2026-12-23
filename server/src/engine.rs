@@ -2,6 +2,7 @@
 //! Success values serialize directly as wire data; HTTP owns response envelopes.
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
+mod export;
 pub(crate) mod files;
 mod identified;
 mod job;
@@ -21,6 +22,7 @@ mod save;
 mod write;
 pub(crate) use write::splice_shard;
 
+pub(crate) use export::export;
 pub(crate) use identified::operation_table_id;
 pub(crate) use kept_files::KeptFiles;
 pub use mutation::MutationResult;
@@ -99,6 +101,7 @@ pub enum ExecuteResult {
     Mutation(MutationResult),
     Row(Option<Row>),
     Explain(String),
+    Exported(export::Exported),
     /// Names and types.
     Columns {
         columns: Vec<(String, String)>,

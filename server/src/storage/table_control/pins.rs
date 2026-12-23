@@ -281,7 +281,11 @@ impl<B: ObjectStore> Storage<B> {
         }
         let key = ObjectKey::table_pin(table, pin_id);
         let closed = ObjectKey::table_pin_release(table, pin_id);
-        for _ in 0..CAS_ATTEMPTS {
+        let mut made: Option<ReaderPin> = None;
+        for attempt in 0..CAS_ATTEMPTS {
+            if attempt > 1 {
+                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt as u32 - 1)).await;
+            }
             let base = self.load_table_head(table).await?;
             // Read the release marker after capturing the ETag. Release also
             // advances the ETag if no active entry exists, fencing delayed PUTs.
@@ -314,16 +318,24 @@ impl<B: ObjectStore> Storage<B> {
             if base.head.pins.len() >= MAX_READER_PINS {
                 return Err(StorageError::LimitExceeded);
             }
-            let pin = ReaderPin {
-                format_version: CONTROL_FORMAT,
-                pin_id,
-                fence: expected,
-                snapshot: snapshot.clone(),
-                hard_expires_at,
-                renewable_version,
+            // The record of a pin never changes, so when the table does before the pin is in its head,
+            // the reader gets the table as it was a moment ago. Its files stay for much longer.
+            let pin = match &made {
+                Some(pin) => pin.clone(),
+                None => {
+                    let pin = ReaderPin {
+                        format_version: CONTROL_FORMAT,
+                        pin_id,
+                        fence: expected,
+                        snapshot: snapshot.clone(),
+                        hard_expires_at,
+                        renewable_version,
+                    };
+                    let bytes = bounded(&pin, MAX_CATALOG_BYTES)?;
+                    self.write_immutable(&key, bytes, MAX_CATALOG_BYTES).await?;
+                    made.insert(pin).clone()
+                }
             };
-            self.write_immutable(&key, bounded(&pin, MAX_CATALOG_BYTES)?, MAX_CATALOG_BYTES)
-                .await?;
             if hard_expires_at.is_some_and(|expiry| crate::node::queue_runtime::now_ms() >= expiry)
             {
                 return Err(StorageError::Conflict);

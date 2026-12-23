@@ -41,6 +41,19 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .snapshot();
         operation.validate_for_table(&snapshot.descriptor)?;
         match operation {
+            Operation::Export(payload) => {
+                let (pin, target) = (pin.expect("it was looked at above"), self.partition_size());
+                super::export(
+                    self.clone(),
+                    self.worker_pool(),
+                    &payload,
+                    pin,
+                    target,
+                    None,
+                )
+                .await
+                .map(ExecuteResult::Exported)
+            }
             Operation::Get(payload) => self
                 .read_get(snapshot, payload)
                 .await

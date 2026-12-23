@@ -48,7 +48,8 @@ class Docs(unittest.TestCase):
             "table.describe_id": table("orders", [["id", "text"]]), "files.describe": {"columns": [["page", "text"]]},
             "table.list_page": {"entries": [{"name": "orders", "table_id": TABLE}], "next": None},
             "query.count": 2, "query.explain": "reads 1 file", "query.save": {"rows": 1}, "table.get": None, "table.upsert": None,
-            "table.update": True, "table.delete": True, "table.load": {"files": 1, "rows": 1, "bad_rows": 0}}[operation]
+            "table.update": True, "table.delete": True, "table.load": {"files": 1, "rows": 1, "bad_rows": 0},
+            "table.export": {"files": 1, "rows": 1}}[operation]
 
     def programs(self, name):
         text = (DOCS / name).read_text(encoding="utf-8")

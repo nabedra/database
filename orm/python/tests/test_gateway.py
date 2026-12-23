@@ -160,6 +160,7 @@ class GatewayTests(unittest.TestCase):
             ('query.save', {'plan': plans[0], 'name': 'sales', 'mode': 'merge', 'job': None}),
             ('files.describe', {'files': 's3://raw/*.csv', 'format': 'csv'}),
             ('table.load', {'table_id': TID, 'files': 's3://raw/*.csv', 'format': 'csv', 'bad_rows': 'skip'}),
+            ('table.export', {'table_id': TID, 'path': 's3://lake/orders'}),
             ('table.create', {'name': 't', 'columns': [['id', 'text'], ['price', 'decimal(12,2)?']], 'key': 'id', 'format': 'parquet'}),
             ('table.insert_many', {'table_id': TID, 'columns': ['id', 'tags'], 'values': [['a', 'b'], [None, ['x', {'y': 1}]]]}),
             ('table.add_column', {'table_id': TID, 'column': ['note', 'text?']})]

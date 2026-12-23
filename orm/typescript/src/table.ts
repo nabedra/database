@@ -185,6 +185,16 @@ export class Table<S extends Shape> extends Query<S> {
     })
   }
 
+  /** Write the rows, as they are at one moment, as Parquet files to an empty folder. Gives their number. */
+  async export(path: string): Promise<bigint> {
+    if (this.#connection.mode === "oltp") refuse('export() needs an OLAP table. Write new Database(url, { mode: "olap" }).')
+    if (typeof path !== "string" || path === "") refuse('export() needs a folder. Write export("s3://bucket/folder").')
+    return this.#send("table.export", { path }, data => {
+      if (!hasFields(data, "files", "rows")) throw new ProtocolError("The server didn't say what it exported")
+      return wholeCount(data.rows)
+    })
+  }
+
   /** Delete the table and all its rows. */
   async drop(): Promise<void> {
     // Not #send: a table made again since then is not the one this program knows.

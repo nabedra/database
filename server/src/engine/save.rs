@@ -150,6 +150,7 @@ impl<S> Save<'_, S> {
             target: self.target,
             commit: nabedra_rt::ids::uuid_v4(),
             ordinal: Arc::new(AtomicU32::new(0)),
+            folder: None,
         };
         let mut ready = None;
         let mut loading = None;

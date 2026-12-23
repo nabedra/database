@@ -22,6 +22,7 @@ const fieldsByOperation: ReadonlyMap<string, readonly string[]> = new Map([
   ["table.delete", ["table_id", "key"]],
   ["table.load", ["table_id", "files", "format", "bad_rows"]],
   ["files.describe", ["files", "format"]],
+  ["table.export", ["table_id", "path"]],
   ["query.collect", ["plan"]],
   ["query.count", ["plan"]],
   ["query.explain", ["plan"]],
@@ -178,6 +179,8 @@ export function operationPayload(name: unknown, value: unknown): asserts value i
     if (value.job !== null) text(value.job)
   } else if (name === "table.load") {
     files(value, ["stop", "skip"])
+  } else if (name === "table.export") {
+    text(value.path)
   } else if (name === "files.describe") {
     files(value, [undefined])
   } else if (Object.hasOwn(value, "key")) {

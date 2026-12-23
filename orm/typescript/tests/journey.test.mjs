@@ -93,7 +93,7 @@ test("rows by key, files and columns", async t => {
   assert.deepEqual(seen.map(([operation]) => operation), ["table.describe", "table.get"])
   Object.assign(answers, {
     "table.get": null, "table.update": true, "table.upsert": null, "table.delete": false, "table.drop": null,
-    "table.load": { files: 2n, rows: 90n, bad_rows: 1n }, "table.add_column": { ...answers["table.describe"], columns },
+    "table.load": { files: 2n, rows: 90n, bad_rows: 1n }, "table.export": { files: 1n, rows: 90n }, "table.add_column": { ...answers["table.describe"], columns },
   })
   assert.equal(await table.get("b"), null)
   assert.equal(await table.update("a", { price: "7.25", coupon: null }), true)
@@ -103,6 +103,8 @@ test("rows by key, files and columns", async t => {
   assert.equal(await table.delete("b"), false)
   assert.deepEqual(await table.load("s3://raw/*.csv", { badRows: "skip" }), { files: 2n, rows: 90n, badRows: 1n })
   assert.deepEqual(sent("table.load"), { table_id: TABLE, files: "s3://raw/*.csv", format: "csv", bad_rows: "skip" })
+  assert.equal(await table.export("s3://lake/orders"), 90n)
+  assert.deepEqual(sent("table.export"), { table_id: TABLE, path: "s3://lake/orders" })
   await table.addColumn(orders.coupon)
   assert.deepEqual(seen.at(-2), ["table.add_column", { table_id: TABLE, column: ["coupon", "text?"] }])
   await table.drop()

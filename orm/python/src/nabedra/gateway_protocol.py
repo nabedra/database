@@ -17,6 +17,7 @@ FIELDS = {
     'table.get': {'table_id', 'key'}, 'table.update': {'table_id', 'key', 'values'},
     'table.upsert': {'table_id', 'row'}, 'table.delete': {'table_id', 'key'},
     'table.load': {'table_id', 'files', 'format', 'bad_rows'}, 'files.describe': {'files', 'format'},
+    'table.export': {'table_id', 'path'},
     'query.collect': {'plan'}, 'query.count': {'plan'}, 'query.explain': {'plan'},
     'query.save': {'plan', 'name', 'mode', 'job'},
 }
@@ -150,6 +151,8 @@ def payload(name, p):
             text(p['job'])
     elif 'files' in p:
         files(p, ('stop', 'skip'))
+    elif 'path' in p:
+        text(p['path'])
     elif 'key' in p:
         require(type(p['key']) in (str, int))
         scalar(p['key'])

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     columns,
-    engine::{Equal, Merged},
+    engine::{Equal, Merged, export::file_name, files::Folder},
     partition_size::PartitionSize,
     protocol::{ErrorCode, Outcome, ProtocolError, TableDescriptor},
     snapshot::{self, ColumnFile, EncodedPartition, FileWriter},
@@ -201,6 +201,8 @@ pub(crate) struct To {
     /// The name of the files in the bucket.
     pub commit: Uuid,
     pub ordinal: Arc<AtomicU32>,
+    /// Where files that other systems read go. All others go to the table.
+    pub folder: Option<Arc<Folder>>,
 }
 
 impl<S> Asked<'_, S> {
@@ -253,7 +255,12 @@ impl<S> Asked<'_, S> {
                 sender.target,
             );
             let mut rows = 0;
-            let mut writer = FileWriter::new(&fit.table, every, target, |part| sender.send(part));
+            let plain = sender.to.folder.is_some();
+            let emit = |part| sender.send(part);
+            let mut writer = match plain {
+                true => FileWriter::plain(&fit.table, every, target, emit),
+                false => FileWriter::new(&fit.table, every, target, emit),
+            };
             for batch in checked_rows(&mut running, &fit) {
                 let batch = batch?;
                 rows += batch.num_rows() as u64;
@@ -431,14 +438,20 @@ impl<B: ObjectStore + 'static, S: Store<B>> Sender<B, S> {
                 n.checked_add(1)
             })
             .map_err(|_| too_many_files())?;
-        let key = ObjectKey::partition(self.table, self.to.commit, ordinal);
         while self.going.len() >= UPLOADS {
             self.receive()?;
         }
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let store = self.store.clone();
+        let (store, table, to) = (self.store.clone(), self.table, self.to.clone());
         let work = async move {
-            let _ = sender.send(put_file(store.storage(), key, part).await);
+            let sent = match to.folder {
+                Some(folder) => put_plain(&folder, file_name(to.commit, ordinal), part).await,
+                None => {
+                    let key = ObjectKey::partition(table, to.commit, ordinal);
+                    put_file(store.storage(), key, part).await
+                }
+            };
+            let _ = sender.send(sent);
         };
         #[cfg(feature = "sim")]
         if nabedra_rt::sim::world().is_some() {
@@ -487,6 +500,27 @@ fn too_many_files() -> ProtocolError {
         "the result has too many files",
         Outcome::NotApplied,
     )
+}
+
+/// A file of an export, whose place is only its name.
+async fn put_plain(
+    folder: &Folder,
+    name: String,
+    part: EncodedPartition,
+) -> Result<IndexedShard, ProtocolError> {
+    let shard = IndexedShard {
+        file: PartitionFile {
+            object: name.as_str().into(),
+            range: part.range,
+            row_count: part.row_count,
+            byte_size: part.bytes.len() as u64,
+            payload_bytes: part.payload_bytes,
+        },
+        object_sha256: ObjectHash::digest(&part.bytes),
+    };
+    // Nobody else uses the name, so a file that is there is this one.
+    folder.create(&name, part.bytes.into()).await?;
+    Ok(shard)
 }
 
 /// A file with a name of its own, so sending it again changes nothing.

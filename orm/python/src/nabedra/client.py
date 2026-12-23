@@ -39,7 +39,7 @@ _MUTATIONS = frozenset({
 })
 _READS = frozenset({
     'table.describe', 'table.describe_id', 'table.list', 'table.list_page', 'table.get',
-    'query.collect', 'query.count', 'query.explain', 'files.describe',
+    'query.collect', 'query.count', 'query.explain', 'files.describe', 'table.export',
 })
 _TABLE_PAGE_SIZE = 100
 _MAX_TABLE_PAGE_SIZE = 1000
