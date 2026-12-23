@@ -785,6 +785,20 @@ impl QueueRuntime {
         .try_acquire_owned()
         .map_err(|_| http::failure(crate::protocol::ErrorCode::Overloaded))
     }
+    /// Whether one more failure settles the read.
+    fn last_attempt(&self, key: &RequestKey) -> bool {
+        self.retries
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|(failed, _)| failed + 1 >= READ_SETTLE_ATTEMPTS)
+    }
+    /// Takes back one failure, unless a change of the members took back all of them.
+    fn grant_attempt(&self, key: &RequestKey) {
+        if let Some((failed, _)) = self.retries.lock().unwrap().get_mut(key) {
+            *failed = READ_SETTLE_ATTEMPTS - 2;
+        }
+    }
     /// Whether every member has this version, or the record has moved on.
     fn holds(&self, key: &RequestKey, version: u64) -> bool {
         self.queue.lock().unwrap().as_ref().is_none_or(|q| {
@@ -1206,7 +1220,13 @@ fn retry_backoff(attempts: u32) -> Duration {
 /// store or network interruption does not fail a dashboard read, and a
 /// persistent fault still settles well inside the 25 s synchronous deadline
 /// (DR-3). Mutations never settle here: their failed attempts reconcile.
+///
+/// While a member does not answer, no read settles. Every attempt fails at once
+/// until the control root stops counting on that member, and that says nothing
+/// about the read.
 const READ_SETTLE_ATTEMPTS: u32 = 6;
+/// How long a member may take to show that it answers.
+const MEMBER_ANSWER: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AttemptScope {
@@ -1954,6 +1974,33 @@ impl Worker {
             reply = self.queue_exchange_unwatched(root, node, command, class) => reply,
             _ = gone => Err(unavailable()),
         }
+    }
+    /// Whether a machine that the control root counts on does not answer.
+    async fn member_is_silent(&self, root: &Control) -> bool {
+        let own = self.signer.sender().node_id();
+        let ready = members(root);
+        let ask = Command::Snapshot {
+            after: Some(u64::MAX),
+        };
+        let ask = &ask;
+        let answers = root
+            .nodes
+            .iter()
+            .filter(|n| ready.contains(&n.node_id) && Some(n.node_id) != own)
+            .map(|node| async move {
+                let asked = self.queue_exchange(root, node, ask);
+                match nabedra_rt::time::timeout(MEMBER_ANSWER, asked).await {
+                    Ok(Ok(Reply::Error { error }) | Err(error)) => {
+                        error.code != crate::protocol::ErrorCode::StorageUnavailable
+                    }
+                    Ok(Ok(_)) => true,
+                    Err(_) => false,
+                }
+            })
+            .collect::<Vec<_>>();
+        futures_util::future::join_all(answers)
+            .await
+            .contains(&false)
     }
     async fn queue_exchange_unwatched(
         &self,
@@ -3378,6 +3425,12 @@ impl Worker {
                                 return Ok(());
                             }
                             error = reconcile_attempt_error(mutation, error);
+                            if !mutation
+                                && owner.queue.last_attempt(&id)
+                                && owner.member_is_silent(&fresh).await
+                            {
+                                owner.queue.grant_attempt(&id);
+                            }
                             let record = {
                                 let mut lock = owner.queue.queue.lock().unwrap();
                                 let q = lock.as_mut().ok_or_else(unavailable)?;
