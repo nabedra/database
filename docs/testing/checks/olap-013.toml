@@ -1,0 +1,13 @@
+id = "olap-013"
+module = "olap"
+kinds = ["D", "R"]
+guarantees = []
+tiers = ["T2"]
+# Record OLAP-013 of 1.0, "It has the types analysis needs": every type through both ORMs, Arrow,
+# Parquet and a restart, against DuckDB, and files of Spark, pandas and DuckDB, with a local S3 bucket.
+command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-013/run.sh"]
+cwd = "."
+timeout_s = 14400
+needs = ["docker", "node"]
+result_parser = "unittest"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
