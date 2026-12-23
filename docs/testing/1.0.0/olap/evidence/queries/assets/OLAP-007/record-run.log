@@ -1,0 +1,104 @@
+64e60779bc9de3c5fc940020dcfbcf1836571118bee91508a56910be8ca66ed9  real
+5493f013e93b21b0c45f63f595125c88af2e0728bb0021ad0aa1ef7f23cfd265  hooks
+0d14b995898cde2311315fbf79f8de7e10512fd3d4c6a0c58a43cb8add515e68  control
+
+[notice] A new release of pip is available: 24.0 -> 26.3.1
+[notice] To update, run: python3 -m pip install --upgrade pip
+== counts
+== sets
+loaded 1000 data sets in 695.8 s
+1 machines: 148.5 s {}
+{"tables": 1391, "with_several_files": 609, "read_by_two_machines_or_more": 0, "read_by_a_machine_that_was_not_asked": 0, "most_files": 256}
+2 machines: 464.7 s {}
+NOT 2 an overflow without the column or with another error {"road": "saved to a table", "workers": 2, "column": "total_v", "error": "UnknownOutcomeError: logical request outcome unavailable"}
+{"tables": 1391, "with_several_files": 609, "read_by_two_machines_or_more": 599, "read_by_a_machine_that_was_not_asked": 605, "most_files": 256}
+3 machines: 511.7 s {'2: an overflow without the column or with another error': 1}
+NOT 2 an overflow without the column or with another error {"road": "saved to a table", "workers": 3, "column": "total_v", "error": "UnknownOutcomeError: logical request outcome unavailable"}
+{"tables": 1391, "with_several_files": 609, "read_by_two_machines_or_more": 605, "read_by_a_machine_that_was_not_asked": 609, "most_files": 256}
+== large
+large tables loaded {'rows': 10000000, 'load_and_reference_s': 263.0}
+large on 1 132.4 s {'2: an overflow without the column or with another error': 2}
+NOT 2 save() of a total that does not fit: no error that names the column {"table": "large_numbers", "rows": 10000000, "workers": 2, "road": "save()", "column": "over_s", "outcome": "UnknownOutcomeError: logical request outcome unavailable"}
+NOT also a total that fits cannot be saved {"table": "large_numbers", "rows": 10000000, "workers": 2, "road": "save()", "column": "edge_s", "error": "UnknownOutcomeError: logical request outcome unavailable"}
+large on 2 215.0 s {'2: an overflow without the column or with another error': 2, '2: save() of a total that does not fit: no error that names the column': 1, 'also: a total that fits cannot be saved': 1}
+NOT 2 save() of a total that does not fit: no error that names the column {"table": "large_numbers", "rows": 10000000, "workers": 3, "road": "save()", "column": "over_s", "outcome": "UnknownOutcomeError: logical request outcome unavailable"}
+NOT also a total that fits cannot be saved {"table": "large_numbers", "rows": 10000000, "workers": 3, "road": "save()", "column": "edge_s", "error": "UnknownOutcomeError: logical request outcome unavailable"}
+large on 3 201.3 s {'2: an overflow without the column or with another error': 2, '2: save() of a total that does not fit: no error that names the column': 2, 'also: a total that fits cannot be saved': 2}
+== control
+NOT rule s is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": true, "group": 0, "values": 13778, "got": "0x1.1e1a507706f68p+104", "want": "0x1.1e1a507706f69p+104", "type": "float64"}
+NOT rule a is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": true, "group": 0, "values": 13778, "got": "0x1.5437852ded010p+90", "want": "0x1.5437852ded011p+90", "type": "float64"}
+NOT rule a is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": true, "group": 1, "values": 984, "got": "-0x1.a2979bc99dd59p+92", "want": "-0x1.a2979bc99dd5ap+92", "type": "float64"}
+NOT rule s is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": true, "group": 2, "values": 887, "got": "0x1.4cd11fe17139cp+102", "want": "0x1.4cd11fe17139bp+102", "type": "float64"}
+NOT rule s is not the exact value rounded once {"data_set": 561, "table": "d561", "how": "mixed", "rows": 2224, "workers": 1, "groups": true, "group": 0, "values": 1608, "got": "0x1.445a445c1bc89p+1022", "want": "0x1.445a445c1bc8ap+1022", "type": "float64"}
+NOT rule a is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": true, "group": 2, "values": 887, "got": "0x1.8038b6440bce1p+92", "want": "0x1.8038b6440bce0p+92", "type": "float64"}
+NOT rule s is not the exact value rounded once {"data_set": 585, "table": "d585", "how": "lose", "rows": 2261, "workers": 1, "groups": true, "group": 0, "values": 1534, "got": "0x1.000000000017ep+54", "want": "0x1.000000000017fp+54", "type": "float64"}
+NOT rule s is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": true, "group": 3, "values": 881, "got": "-0x1.287b25a395831p+102", "want": "-0x1.287b25a395832p+102", "type": "float64"}
+NOT rule a is not the exact value rounded once {"data_set": 585, "table": "d585", "how": "lose", "rows": 2261, "workers": 1, "groups": true, "group": 0, "values": 1534, "got": "0x1.55c7426b79484p+43", "want": "0x1.55c7426b79486p+43", "type": "float64"}
+NOT rule a is not the exact value rounded once {"data_set": 561, "table": "d561", "how": "mixed", "rows": 2224, "workers": 1, "groups": true, "group": 0, "values": 1608, "got": "0x1.9d1b161c287b0p+1011", "want": "0x1.9d1b161c287b1p+1011", "type": "float64"}
+NOT rule a is not the exact value rounded once {"data_set": 561, "table": "d561", "how": "mixed", "rows": 2224, "workers": 1, "groups": true, "group": 1, "values": 97, "got": "-0x1.5dee7f1d74349p+1010", "want": "-0x1.5dee7f1d74348p+1010", "type": "float64"}
+NOT rule a is not the exact value rounded once {"data_set": 561, "table": "d561", "how": "mixed", "rows": 2224, "workers": 1, "groups": true, "group": 4, "values": 105, "got": "0x1.7705bc02722cdp+1007", "want": "0x1.7705bc02722ccp+1007", "type": "float64"}
+NOT rule a is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": true, "group": 3, "values": 881, "got": "-0x1.589ac244ac9e2p+92", "want": "-0x1.589ac244ac9e4p+92", "type": "float64"}
+NOT rule s is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": true, "group": null, "values": 913, "got": "-0x1.05d0213ea2583p+99", "want": "-0x1.05d0213ea2581p+99", "type": "float64"}
+NOT rule s is not the exact value rounded once {"data_set": 583, "table": "d583", "how": "lose", "rows": 1427, "workers": 1, "groups": true, "group": 0, "values": 1155, "got": "-0x1.ffffffffffdbep+53", "want": "-0x1.ffffffffffdbfp+53", "type": "float64"}
+NOT rule s is not the exact value rounded once {"data_set": 573, "table": "d573", "how": "cancel", "rows": 19614, "workers": 1, "groups": false, "group": "all", "values": 18430, "got": "0x1.ef2eae853fb5cp+102", "want": "0x1.ef2eae853fb5ep+102", "type": "float64"}
+NOT 3 s is off by more than 1 part in 10^12 {"data_set": 583, "table": "d583b", "how": "lose", "rows": 1427, "workers": 1, "groups": false, "group": "all", "values": 1341, "got": "0x1.4e00000000000p+10", "want": "0x1.4ec0000000000p+10", "type": "float64"}
+NOT 3 a is off by more than 1 part in 10^12 {"data_set": 583, "table": "d583b", "how": "lose", "rows": 1427, "workers": 1, "groups": false, "group": "all", "values": 1341, "got": "0x1.fe174a42d0d8ep-1", "want": "0x1.ff3c841ab9f06p-1", "type": "float64"}
+NOT 3 s is off by more than 1 part in 10^12 {"data_set": 651, "table": "d651", "how": "lose", "rows": 1289, "workers": 1, "groups": false, "group": "all", "values": 1208, "got": "0x1.2e00000000000p+10", "want": "0x1.2d80000000000p+10", "type": "float64"}
+NOT 3 a is off by more than 1 part in 10^12 {"data_set": 651, "table": "d651", "how": "lose", "rows": 1289, "workers": 1, "groups": false, "group": "all", "values": 1208, "got": "0x1.0000000000000p+0", "want": "0x1.ff26fe4dfc9c0p-1", "type": "float64"}
+NOT 3 s is off by more than 1 part in 10^12 {"data_set": 651, "table": "d651b", "how": "lose", "rows": 1289, "workers": 1, "groups": true, "group": 0, "values": 942, "got": "0x1.d680000000000p+9", "want": "0x1.d600000000000p+9", "type": "float64"}
+NOT 3 a is off by more than 1 part in 10^12 {"data_set": 651, "table": "d651b", "how": "lose", "rows": 1289, "workers": 1, "groups": true, "group": 0, "values": 942, "got": "0x1.ff74db95781e7p-1", "want": "0x1.fee9b72af03cep-1", "type": "float64"}
+NOT 3 s is off by more than 1 part in 10^12 {"data_set": 676, "table": "d676", "how": "wide", "rows": 2161, "workers": 1, "groups": true, "group": 1, "values": 31, "got": "0x0.0p+0", "want": "0x1.4c00000000000p+4", "type": "float64"}
+NOT 3 a is off by more than 1 part in 10^12 {"data_set": 676, "table": "d676", "how": "wide", "rows": 2161, "workers": 1, "groups": true, "group": 1, "values": 31, "got": "0x0.0p+0", "want": "0x1.56b5ad6b5ad6bp-1", "type": "float64"}
+NOT 3 s is off by more than 1 part in 10^12 {"data_set": 676, "table": "d676b", "how": "wide", "rows": 2161, "workers": 1, "groups": true, "group": 1, "values": 31, "got": "0x1.0000000000000p+0", "want": "0x1.4c00000000000p+4", "type": "float64"}
+NOT 3 a is off by more than 1 part in 10^12 {"data_set": 676, "table": "d676b", "how": "wide", "rows": 2161, "workers": 1, "groups": true, "group": 1, "values": 31, "got": "0x1.0842108421084p-5", "want": "0x1.56b5ad6b5ad6bp-1", "type": "float64"}
+NOT 3 s is off by more than 1 part in 10^12 {"data_set": 763, "table": "d763", "how": "wide", "rows": 2196, "workers": 1, "groups": true, "group": 1, "values": 107, "got": "0x0.0p+0", "want": "0x1.ba00000000000p+6", "type": "float64"}
+NOT 3 a is off by more than 1 part in 10^12 {"data_set": 763, "table": "d763", "how": "wide", "rows": 2196, "workers": 1, "groups": true, "group": 1, "values": 107, "got": "0x0.0p+0", "want": "0x1.085fb37072d75p+0", "type": "float64"}
+NOT 3 s is off by more than 1 part in 10^12 {"data_set": 763, "table": "d763", "how": "wide", "rows": 2196, "workers": 1, "groups": true, "group": 4, "values": 100, "got": "0x0.0p+0", "want": "0x1.2600000000000p+6", "type": "float64"}
+NOT 3 a is off by more than 1 part in 10^12 {"data_set": 763, "table": "d763", "how": "wide", "rows": 2196, "workers": 1, "groups": true, "group": 4, "values": 100, "got": "0x0.0p+0", "want": "0x1.7851eb851eb85p-1", "type": "float64"}
+NOT 3 s is off by more than 1 part in 10^12 {"data_set": 763, "table": "d763b", "how": "wide", "rows": 2196, "workers": 1, "groups": true, "group": 1, "values": 107, "got": "0x0.0p+0", "want": "0x1.ba00000000000p+6", "type": "float64"}
+NOT 3 a is off by more than 1 part in 10^12 {"data_set": 763, "table": "d763b", "how": "wide", "rows": 2196, "workers": 1, "groups": true, "group": 1, "values": 107, "got": "0x0.0p+0", "want": "0x1.085fb37072d75p+0", "type": "float64"}
+NOT 3 different answers between runs {"data_set": 561, "key": [false, "grouped:0:s"], "type": "float64", "values": {"1 0 d561": "7fd445a445c1bc89", "1 0 d561b": "7fd445a445c1bc8a", "3 0 d561": "7fd445a445c1bc89", "3 0 d561b": "7fd445a445c1bc8a", "3 1 d561": "7fd445a445c1bc89", "3 1 d561b": "7fd445a445c1bc8a", "3 2 d561": "7fd445a445c1bc8a", "3 2 d561b": "7fd445a445c1bc8a", "3 3 d561": "7fd445a445c1bc89", "3 3 d561b": "7fd445a445c1bc8a", "3 4 d561": "7fd445a445c1bc8a", "3 4 d561b": "7fd445a445c1bc8a", "3 5 d561": "7fd445a445c1bc8a", "3 5 d561b": "7fd445a445c1bc8a"}}
+NOT 3 different answers between runs {"data_set": 573, "key": [false, "grouped:0:s"], "type": "float64", "values": {"1 0 d573": "4671e1a507706f68", "1 0 d573b": "4671e1a507706f68", "3 0 d573": "4671e1a507706f69", "3 0 d573b": "4671e1a507706f6a", "3 1 d573": "4671e1a507706f67", "3 1 d573b": "4671e1a507706f68", "3 2 d573": "4671e1a507706f68", "3 2 d573b": "4671e1a507706f6b", "3 3 d573": "4671e1a507706f69", "3 3 d573b": "4671e1a507706f68", "3 4 d573": "4671e1a507706f6c", "3 4 d573b": "4671e1a507706f6a", "3 5 d573": "4671e1a507706f69", "3 5 d573b": "4671e1a507706f6a"}}
+NOT 3 different answers between runs {"data_set": 583, "key": [false, "grouped:0:s"], "type": "float64", "values": {"1 0 d583": "c34ffffffffffdbe", "1 0 d583b": "c34ffffffffffdc0", "3 0 d583": "c34ffffffffffdbf", "3 0 d583b": "c34ffffffffffdc0", "3 1 d583": "c34ffffffffffdbe", "3 1 d583b": "c34ffffffffffdc0", "3 2 d583": "c34ffffffffffdbf", "3 2 d583b": "c34ffffffffffdc0", "3 3 d583": "c34ffffffffffdbe", "3 3 d583b": "c34ffffffffffdc0", "3 4 d583": "c34ffffffffffdbe", "3 4 d583b": "c34ffffffffffdc0", "3 5 d583": "c34ffffffffffdbe", "3 5 d583b": "c34ffffffffffdc0"}}
+NOT 3 different answers between runs {"data_set": 585, "key": [false, "grouped:0:s"], "type": "float64", "values": {"1 0 d585": "435000000000017e", "1 0 d585b": "4350000000000183", "3 0 d585": "435000000000017e", "3 0 d585b": "4350000000000183", "3 1 d585": "435000000000017e", "3 1 d585b": "435000000000017e", "3 2 d585": "435000000000017e", "3 2 d585b": "4350000000000181", "3 3 d585": "435000000000017e", "3 3 d585b": "435000000000017f", "3 4 d585": "435000000000017e", "3 4 d585b": "435000000000017e", "3 5 d585": "435000000000017e", "3 5 d585b": "4350000000000181"}}
+NOT 3 different answers between runs {"data_set": 590, "key": [false, "grouped:0:s"], "type": "float64", "values": {"1 0 d590": "43c7a909b9f0eaaa", "1 0 d590b": "43c7a909b9f0eaab", "3 0 d590": "43c7a909b9f0eaaa", "3 0 d590b": "43c7a909b9f0eaab", "3 1 d590": "43c7a909b9f0eaaa", "3 1 d590b": "43c7a909b9f0eaac", "3 2 d590": "43c7a909b9f0eaa9", "3 2 d590b": "43c7a909b9f0eaab", "3 3 d590": "43c7a909b9f0eaaa", "3 3 d590b": "43c7a909b9f0eaad", "3 4 d590": "43c7a909b9f0eaaa", "3 4 d590b": "43c7a909b9f0eaab", "3 5 d590": "43c7a909b9f0eaa9", "3 5 d590b": "43c7a909b9f0eaab"}}
+NOT 3 different answers between runs {"data_set": 594, "key": [false, "grouped:0:s"], "type": "float64", "values": {"1 0 d594": "cc6c0fab4267d9e4", "1 0 d594b": "cc6c0fab4267d9e0", "3 0 d594": "cc6c0fab4267d9e4", "3 0 d594b": "cc6c0fab4267d9e0", "3 1 d594": "cc6c0fab4267d9e4", "3 1 d594b": "cc6c0fab4267d9e2", "3 2 d594": "cc6c0fab4267d9e4", "3 2 d594b": "cc6c0fab4267d9de", "3 3 d594": "cc6c0fab4267d9e4", "3 3 d594b": "cc6c0fab4267d9e0", "3 4 d594": "cc6c0fab4267d9e4", "3 4 d594b": "cc6c0fab4267d9e0", "3 5 d594": "cc6c0fab4267d9e4", "3 5 d594b": "cc6c0fab4267d9e0"}}
+NOT 3 different answers between runs {"data_set": 602, "key": [false, "grouped:0:s"], "type": "float64", "values": {"1 0 d602": "45e773a81ef16d80", "1 0 d602b": "45e773a81ef16d40", "3 0 d602": "45e773a81ef16d80", "3 0 d602b": "45e773a81ef16d40", "3 1 d602": "45e773a81ef16d80", "3 1 d602b": "45e773a81ef16d40", "3 2 d602": "45e773a81ef16d80", "3 2 d602b": "45e773a81ef16d40", "3 3 d602": "45e773a81ef16d80", "3 3 d602b": "45e773a81ef16d80", "3 4 d602": "45e773a81ef16d80", "3 4 d602b": "45e773a81ef16d80", "3 5 d602": "45e773a81ef16d80", "3 5 d602b": "45e773a81ef16d40"}}
+NOT 3 different answers between runs {"data_set": 606, "key": [false, "grouped:0:s"], "type": "float64", "values": {"1 0 d606": "c658fbaf98f41785", "1 0 d606b": "c658fbaf98f41786", "3 0 d606": "c658fbaf98f41785", "3 0 d606b": "c658fbaf98f41786", "3 1 d606": "c658fbaf98f41785", "3 1 d606b": "c658fbaf98f41785", "3 2 d606": "c658fbaf98f41785", "3 2 d606b": "c658fbaf98f41786", "3 3 d606": "c658fbaf98f41785", "3 3 d606b": "c658fbaf98f41785", "3 4 d606": "c658fbaf98f41785", "3 4 d606b": "c658fbaf98f41786", "3 5 d606": "c658fbaf98f41785", "3 5 d606b": "c658fbaf98f41786"}}
+{
+ "verdicts": {
+  "1": "held",
+  "2": "FAILED",
+  "3": "held",
+  "4": "held",
+  "control": "held"
+ },
+ "counts": {
+  "counts above 2^53 compared": 112,
+  "rows inserted": 1236192,
+  "data sets loaded": 1000,
+  "integer and decimal results compared": 334560,
+  "float results compared": 496410,
+  "counts compared": 631029,
+  "data sets asked on 1": 1000,
+  "overflow errors that name the column": 4355,
+  "roads to an overflow that ended in an error": 79,
+  "totals at the very end of their type that answered": 3,
+  "data sets asked on 2": 1000,
+  "data sets asked on 3": 1000,
+  "data sets asked on 3 again": 1179,
+  "values compared between runs": 444608,
+  "large rounds on 1": 3,
+  "large rounds on 2": 3,
+  "large rounds on 3": 3
+ },
+ "problems": {
+  "2: an overflow without the column or with another error": 2,
+  "2: save() of a total that does not fit: no error that names the column": 2,
+  "also: a total that fits cannot be saved": 2
+ },
+ "errors": []
+}
+Ran 5 tests in 5001.3s
+
+FAILED (failures=1)
