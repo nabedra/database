@@ -25,6 +25,8 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from oltp_terminal_copy_acceptance import CHILD, read_json, wait_for
+from oltp_tables import create_table, plain
+from nabedra import col
 
 
 BARRIERS = Path('/scoped-acceptance')
@@ -239,8 +241,8 @@ class Driver:
         deadline = time.monotonic() + timeout
         while True:
             status, reply = self.receipt(client, request_id)
-            if status == 200 and reply == expected:
-                assert type(reply['result']) is type(result), reply
+            if status == 200 and dict(reply, result=plain(reply.get('result'))) == expected:
+                assert type(plain(reply['result'])) is type(result), reply
                 return reply
             if status == 200:
                 assert reply.get('state') in ('queued', 'running', 'committing', 'reconciling'), reply
@@ -275,10 +277,10 @@ class Driver:
 
         db = Database(PRIMARY, self.auth['data_token'], timeout=HTTP_TIMEOUT,
                       ca_file=str(self.fixture / 'ca.pem'), database=self.module.DATABASE)
-        self.table = db.create_table('scoped_acceptance', {'id': int, 'value': int}, 'id')
+        self.table = create_table(db, 'scoped_acceptance', {'id': int, 'value': int}, 'id')
         assert self.table.insert_many([{'id': key, 'value': 0} for key in range(6)]) == 6
-        assert db.table(self.table.name).id == self.table.id
-        assert [table.id for table in db.tables()] == [self.table.id]
+        assert db.table(self.table.name).describe().id == self.table.id
+        assert [table.describe().id for table in db.tables()] == [self.table.id]
         self.database.table_id = self.table.id
         self.placement = self.database.data_placement()
         group_id = UUID(self.placement['record']['identity']['group_id'])
@@ -331,8 +333,8 @@ class Driver:
         assert self.table.get(100) is None
         assert self.table.update(100, {'value': 17}) is False
         assert self.table.get(100) is None
-        assert self.table.query().where(id=0).collect() == [{'id': 0, 'value': 17}]
-        assert self.table.query().count() == 6
+        assert self.table.where(col.id == 0).collect() == [{'id': 0, 'value': 17}]
+        assert self.table.count() == 6
         try:
             self.table.insert({'id': 0, 'value': 100})
         except ConflictError as error:
@@ -508,16 +510,14 @@ class Driver:
         receipt = self.terminal(secondary, legacy_id, None, before_acceptance=not self.instrumented)
         writer.close()
         assert self.module.require_data(*primary.exchange('/v1/operations', legacy), legacy_id) is None
-        assert self.table.where(id=10).collect() == [{'id': 10, 'value': 62}]
+        assert self.table.where(col.id == 10).collect() == [{'id': 10, 'value': 62}]
         report('Q06 legacy mutation', receipt=receipt,
                transport='closed with final legacy copy held' if self.instrumented else 'synchronous reply left unread')
         return request_id, legacy_id
 
     def query_expiration(self, primary, secondary, mutation_ids):
         point = self.point('table.get', 0)
-        scan = envelope('query.collect', {'table_id': self.table.id,
-                        'query': {'select': None, 'filter': {'op': 'eq', 'column': 'id', 'value': 0},
-                                  'group_by': None, 'aggregates': None, 'order_by': None, 'limit': 1}})
+        scan = envelope('query.collect', self.table.where(col.id == 0).limit(1).plan())
         expected = {'id': 0, 'value': 17}
         for request, result in ((point, expected), (scan, [expected])):
             request_id = request['request_id']
@@ -537,8 +537,8 @@ class Driver:
                     report('Q06 query expiration', operation=request['operation'], request_id=request_id,
                            retention_ms=RETENTION_MS, error=error)
                     break
-                assert reply == (200, pending_receipt(self.run_id, request_id, 'succeeded')
-                                 | {'result': result}), reply
+                assert reply[0] == 200 and dict(reply[1], result=plain(reply[1]['result'])) == (
+                    pending_receipt(self.run_id, request_id, 'succeeded') | {'result': result}), reply
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f'read receipt did not expire: {request_id}')
                 time.sleep(0.5)
@@ -586,7 +586,7 @@ class Driver:
                 assert_uncertain(legacy_reply, legacy['request_id'])
         self.accepted(self.submit(primary, legacy), legacy['request_id'])
         legacy_receipt = self.terminal(primary, legacy['request_id'], None)
-        assert self.table.where(id=11).collect() == [{'id': 11, 'value': 83}]
+        assert self.table.where(col.id == 11).collect() == [{'id': 11, 'value': 83}]
         report('O30/Q03 release binary', paused=self.worker_identity(follower), scoped_receipt=terminal,
                admission_attempts_before_202=admission_attempts,
                ready_members_during_pause=health['ready_workers'],

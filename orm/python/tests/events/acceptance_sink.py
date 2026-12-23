@@ -25,7 +25,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from nabedra import Database
+from nabedra import Column, Database, Model
 from nabedra.errors import OverloadedError, StorageError, TransportError
 from nabedra.events import Events
 
@@ -36,7 +36,25 @@ from acceptance_nodes import write
 
 TOPIC = "orders"
 SUBSCRIPTION = "warehouse"
-SCHEMA = {"event_key": str, "partition": int, "offset": str, "published_at": str, "data": str}
+
+
+class OrderEvent(Model, table="order_events", key="event_key"):
+    event_key: Column[str]
+    partition: Column[int]
+    offset: Column[str]
+    published_at: Column[str]
+    data: Column[str]
+
+
+class OtherColumns(Model, table="different_schema", key="event_key"):
+    event_key: Column[str]
+    data: Column[str]
+
+
+class Collision(OrderEvent, table="collision_events", key="event_key"):
+    pass
+
+
 PRECISE = "1.2345678901234567890123456789"
 HTTP_BODY_LIMIT = 8 * 1024 * 1024
 
@@ -341,7 +359,7 @@ def start_sink(stack, directory, *, events_url, db_url, db_token, sub=SUBSCRIPTI
         },
         "olap": {
             "url": db_url, "token_env": "SINK_DESTINATION",
-            "table": table.name, "table_id": table.id, "allow_insecure": True, "timeout": 22,
+            "table": table.name, "table_id": table.describe().id, "allow_insecure": True, "timeout": 22,
         },
         "partitions": {"start": start, "stop": stop},
         "workers": stop - start, "max_in_flight": in_flight, "batch_size": 8,
@@ -372,9 +390,9 @@ def publish_expected(producer, partition, data, expected):
 
 
 def assert_rows(table, expected):
-    rows = table.query().collect()
+    rows = table.collect()
     assert len(rows) == len(expected)
-    assert {row["event_key"]: row for row in rows} == expected
+    assert {row.event_key: vars(row) for row in rows} == expected
 
 
 def outcome(db, receipt, expected, timeout=45):
@@ -403,7 +421,7 @@ def run(olap, events, directory, record):
             cluster.start_worker(identity, 1)
         database = Database(cluster.api_door.url, cluster.auth["data_token"],
                             mode="olap", timeout=10)
-        table = database.create_table("order_events", SCHEMA, key="event_key")
+        table = database.create_table(OrderEvent)
         broker = Broker(events, directory, stack)
         broker.admin({"type": "create_topic", "topic": TOPIC, "partitions": 2,
                       "replication_factor": 1, "retention_seconds": 3600})
@@ -559,20 +577,19 @@ def run(olap, events, directory, record):
             "operation": "read", "topic": TOPIC, "subscription": "stale",
         })
         table.drop()
-        replaced = database.create_table(table.name, SCHEMA, key="event_key")
-        assert replaced.id != table.id
+        replaced = database.create_table(OrderEvent)
+        assert replaced.describe().id != table.describe().id
         publish_expected(producer, 1, {"after": "replacement"}, expected)
         stale_sink, log = sink(sub="stale", grant=stale_grant, events_url=broker.url, start=1, stop=2, in_flight=1)
         assert stale_sink.wait(20) == 1 and "Destination table UUID changed" in log.read_text()
-        assert broker.checkpoint(1, "stale") == 3 and replaced.query().count() == 0
+        assert broker.checkpoint(1, "stale") == 3 and replaced.count() == 0
         record("EV04/T06 stale-table case: a same-name replacement received no rows and its source checkpoint stayed put")
 
-        incompatible = database.create_table("different_schema", {"event_key": str, "data": str},
-                                             key="event_key")
+        incompatible = database.create_table(OtherColumns)
         bad_schema_sink, log = sink(table=incompatible, sub="stale", grant=stale_grant,
                                    events_url=broker.url, start=1, stop=2, in_flight=1)
         assert bad_schema_sink.wait(20) == 1 and "Destination table key or schema changed" in log.read_text()
-        assert broker.checkpoint(1, "stale") == 3 and incompatible.query().count() == 0
+        assert broker.checkpoint(1, "stale") == 3 and incompatible.count() == 0
         record("EV04: the configured table UUID with an incompatible schema paused before ingestion")
 
         broker.admin({"type": "create_subscription", "topic": TOPIC,
@@ -580,11 +597,11 @@ def run(olap, events, directory, record):
         collision_grant = broker.grant("collision", {
             "operation": "read", "topic": TOPIC, "subscription": "collision",
         })
-        conflicting_table = database.create_table("collision_events", SCHEMA, key="event_key")
+        conflicting_table = database.create_table(Collision)
         collision_row = {}
         collision = publish_expected(producer, 0, {"after": "collision"}, collision_row)
         original = dict(next(iter(collision_row.values())), data='{"different":true}')
-        conflicting_table.insert(original)
+        conflicting_table.insert(Collision(**original))
         collision_sink, log = sink(table=conflicting_table, sub="collision", grant=collision_grant,
                                    events_url=broker.url, start=0, stop=1, in_flight=1)
         assert collision_sink.wait(20) == 1 and "different data for this event identity" in log.read_text()

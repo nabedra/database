@@ -60,10 +60,37 @@ function addMember(module, owner, node) {
   }
 }
 
+const unwrap = node => ts.isParenthesizedTypeNode(node) ? unwrap(node.type) : node
+
+// A type such as Column is made of parts, one for each kind of value. Its members are those of all the parts. A part that is
+// exported has rows of its own.
+function* partsOf(node, exported, seen = new Set()) {
+  node = unwrap(node)
+  if (ts.isIntersectionTypeNode(node)) for (const type of node.types) yield* partsOf(type, exported, seen)
+  else if (ts.isConditionalTypeNode(node)) for (const type of [node.trueType, node.falseType]) yield* partsOf(type, exported, seen)
+  else if (ts.isTypeLiteralNode(node)) yield* node.members
+  else if (ts.isTypeReferenceNode(node) || ts.isExpressionWithTypeArguments(node)) {
+    let symbol = checker.getSymbolAtLocation(node.typeName ?? node.expression)
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol)
+    if (!symbol || exported.has(symbol) || seen.has(symbol)) return
+    seen.add(symbol)
+    for (const declaration of symbol.declarations ?? []) {
+      if (ts.isInterfaceDeclaration(declaration)) {
+        yield* declaration.members
+        for (const clause of declaration.heritageClauses ?? []) for (const type of clause.types) yield* partsOf(type, exported, seen)
+      } else if (ts.isTypeAliasDeclaration(declaration)) yield* partsOf(declaration.type, exported, seen)
+    }
+  }
+}
+// [kind] and the like only tell types apart. Nobody can write them.
+const isMark = node => node.name !== undefined && ts.isComputedPropertyName(node.name) && ts.isIdentifier(node.name.expression)
+
 for (const [module, path] of entryPoints) {
   const source = program.getSourceFile(path)
   if (!source) throw new Error(`Missing declaration for ${module}: ${path}`)
-  for (const exported of checker.getExportsOfModule(checker.getSymbolAtLocation(source))) {
+  const all = checker.getExportsOfModule(checker.getSymbolAtLocation(source))
+  const known = new Set(all.map(each => each.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(each) : each))
+  for (const exported of all) {
     const name = exported.name
     if (module === "nabedra" && exclude.has(name)) continue
     const symbol = exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported
@@ -75,6 +102,9 @@ for (const [module, path] of entryPoints) {
         for (const member of node.members) addMember(module, name, member)
       } else if (ts.isFunctionDeclaration(node) || ts.isTypeAliasDeclaration(node)) {
         add(module, name, ts.isFunctionDeclaration(node) ? "function" : "type", node)
+        if (ts.isTypeAliasDeclaration(node) && (ts.isIntersectionTypeNode(unwrap(node.type)) || ts.isConditionalTypeNode(unwrap(node.type)))) {
+          for (const member of partsOf(node.type, known)) if (!isMark(member)) addMember(module, name, member)
+        }
       } else if (ts.isSourceFile(node)) {
         // export * as name from "...": a namespace of another manifest module.
         const target = entryPoints.find(([, path]) => resolve(path) === resolve(node.fileName))

@@ -4,7 +4,7 @@ use nabedra_database_server::{
     partition_size::PartitionSize,
     worker_pool::{WorkerPool, WorkerThreads},
 };
-use std::num::NonZeroUsize;
+use std::{collections::BTreeSet, num::NonZeroUsize};
 #[path = "support/sharded.rs"]
 mod sharded;
 #[path = "support/storage.rs"]
@@ -42,6 +42,11 @@ async fn engine() -> (Engine<Fake>, WorkerThreads) {
     (engine, workers)
 }
 
+async fn create(engine: &Engine<Fake>, name: &str) -> protocol::TableDescriptor {
+    let table = engine.create(payload(name)).await.unwrap();
+    sharded::stored(engine, &table).await
+}
+
 #[tokio::test]
 async fn creation_publishes_a_namespace_binding_and_an_empty_table_head() {
     let (engine, workers) = engine().await;
@@ -50,7 +55,7 @@ async fn creation_publishes_a_namespace_binding_and_an_empty_table_head() {
         engine.coordinator(),
         clone.coordinator()
     ));
-    let table = clone.create(payload("mixed")).await.unwrap();
+    let table = create(&clone, "mixed").await;
     let store = engine.storage();
     let namespace = store.load_table_namespace().await.unwrap();
     let head = store.load_table_head(table.id).await.unwrap();
@@ -65,8 +70,8 @@ async fn creation_publishes_a_namespace_binding_and_an_empty_table_head() {
     assert_ne!(head.decision_head(), Some(table.id));
     assert!(head.snapshot().index.is_empty());
     assert_eq!(
-        table.column_ids.keys().collect::<Vec<_>>(),
-        table.schema.keys().collect::<Vec<_>>()
+        table.column_ids.keys().collect::<BTreeSet<_>>(),
+        table.schema.keys().collect::<BTreeSet<_>>()
     );
     assert_eq!(head.snapshot().last_column_id, 4);
     assert!(sharded::shards(store, &table).await.is_empty());
@@ -100,8 +105,8 @@ async fn creation_publishes_a_namespace_binding_and_an_empty_table_head() {
 #[tokio::test]
 async fn fresh_sorted_reads_and_rejected_creates_preserve_catalog() {
     let (engine, workers) = engine().await;
-    let z = engine.create(payload("zebra")).await.unwrap();
-    let a = engine.clone().create(payload("alpha")).await.unwrap();
+    let z = create(&engine, "zebra").await;
+    let a = create(&engine.clone(), "alpha").await;
     let gets = engine.storage().backend().state.lock().unwrap().gets;
     assert_eq!(engine.list().await.unwrap(), vec![a.clone(), z.clone()]);
     assert_eq!(engine.describe("alpha".into()).await.unwrap(), a);
@@ -195,7 +200,7 @@ async fn drop_replays_by_uuid_and_reclaims_only_the_unpinned_retired_prefix() {
     let (engine, workers) = engine().await;
     let store = engine.storage();
     let fence = store.load_table_namespace().await.unwrap().fence();
-    let old = engine.create(payload("same")).await.unwrap();
+    let old = create(&engine, "same").await;
     let row: protocol::Row = [
         ("id".into(), Scalar::Int64(1)),
         ("text".into(), Scalar::Utf8("one".into())),
@@ -251,7 +256,7 @@ async fn drop_replays_by_uuid_and_reclaims_only_the_unpinned_retired_prefix() {
         ErrorCode::NotFound
     );
 
-    let new = engine.create(payload("same")).await.unwrap();
+    let new = create(&engine, "same").await;
     assert_ne!(old.id, new.id);
     let mut ids = [old.id, new.id];
     ids.sort_unstable();
@@ -352,7 +357,7 @@ async fn drop_replays_by_uuid_and_reclaims_only_the_unpinned_retired_prefix() {
 #[tokio::test]
 async fn namespace_read_failures_never_reset_serving_state() {
     let (engine, workers) = engine().await;
-    let new = engine.create(payload("same")).await.unwrap();
+    let new = create(&engine, "same").await;
     let store = engine.storage();
     let puts = store.backend().state.lock().unwrap().puts;
     store.backend().state.lock().unwrap().read_failure = true;

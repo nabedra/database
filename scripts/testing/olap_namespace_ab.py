@@ -29,13 +29,11 @@ sys.path.insert(0, str(ROOT / "orm/python/src"))
 import local_store
 from acceptance_nodes import announcement, call
 from acceptance_scheduler import wait_for
-from realenv.rel_e2e_olap import LocalCluster, QUERY, STORE_TOKEN, TOKEN
+from realenv.rel_e2e_olap import LocalCluster, STORE_TOKEN, TOKEN, by_column, by_row, plan
 
 
-LEGACY_SHA = "1489baea10e618b6f4c543e07088ca0d00f643b5"
 SEED = 20261202
-SCHEMA = {"id": "int64", "value": "utf8"}
-TABLE = {"schema": SCHEMA, "key": "id", "format": "parquet"}
+TABLE = {"columns": [["id", "int"], ["value", "text"]], "key": "id", "format": "parquet"}
 PARTITION_SIZE = "16 KiB"
 WORKER_RESOURCES = {
     "max_threads": 2, "memory_limit_bytes": 3 << 30,
@@ -147,9 +145,8 @@ class Cluster(LocalCluster):
 
 
 class Wire:
-    def __init__(self, cluster, count_wire):
+    def __init__(self, cluster):
         self.cluster = cluster
-        self.count_wire = count_wire
         self.ids = random.Random(SEED)
 
     def __call__(self, operation, payload):
@@ -169,9 +166,8 @@ class Wire:
         return elapsed, table_id
 
     def count(self, table, expected):
-        elapsed, count = self("query.count", {"table_id": table, "query": QUERY})
-        value = expected if self.count_wire == "number" else str(expected)
-        assert type(count) is type(value) and count == value, (count, value)
+        elapsed, count = self("query.count", plan(table))
+        assert count == expected, (count, expected)
         return elapsed
 
     def get(self, table, row):
@@ -186,7 +182,11 @@ class Wire:
 
     def rows(self, table, count):
         self.count(table, count)
-        _, actual = self("query.collect", {"table_id": table, "query": QUERY})
+        actual, question = [], plan(table)
+        while question:
+            _, result = self("query.collect", question)
+            actual += by_row(result)
+            question = result["next"] and {"next": result["next"]}
         assert sorted(actual, key=lambda row: row["id"]) == [sample_row(i) for i in range(count)]
 
 
@@ -296,15 +296,15 @@ def seed_namespace(wire, namespace_size):
         _, members[name] = wire.create(name)
     table = next(iter(members.values()))
     rows = [sample_row(i) for i in range(SEED_ROWS)]
-    _, inserted = wire("table.insert_many", {"table_id": table, "rows": rows})
+    _, inserted = wire("table.insert_many", {"table_id": table, **by_column(rows)})
     assert type(inserted) is int and inserted == SEED_ROWS, inserted
     wire.membership(members)
     wire.rows(table, SEED_ROWS)
     return members, table, rows
 
 
-def benchmark(cluster, stages, namespace_size, count_wire):
-    wire = Wire(cluster, count_wire)
+def benchmark(cluster, stages, namespace_size):
+    wire = Wire(cluster)
     with phase(cluster, stages, "cold_start"):
         cluster.start()
     with phase(cluster, stages, "seed"):
@@ -398,8 +398,7 @@ def run(args):
         raise ValueError("the two-worker benchmark requires Linux and procfs")
     if args.revision and not re.fullmatch(r"[a-f0-9]{40}", args.revision):
         raise ValueError("the benchmark revision must be a full Git SHA")
-    count_wire = args.count_wire or ("number" if args.revision == LEGACY_SHA else "decimal")
-    evidence = {"side": args.side, "revision": args.revision, "count_wire": count_wire,
+    evidence = {"side": args.side, "revision": args.revision,
                 "harness_revision": os.environ.get("NABEDRA_PERF_FIXTURE_SHA"),
                 "python": platform.python_version(),
                 "started_monotonic_ns": time.monotonic_ns(),
@@ -421,8 +420,8 @@ def run(args):
             evidence["namespaces"][name] = {"tables": namespace_size, "stages": stages}
             cluster = Cluster(args.binary, args.work / name)
             try:
-                print(f"{args.side} {name}: {namespace_size} tables, {count_wire} COUNT wire", flush=True)
-                benchmark(cluster, stages, namespace_size, count_wire)
+                print(f"{args.side} {name}: {namespace_size} tables", flush=True)
+                benchmark(cluster, stages, namespace_size)
             except Exception:
                 if archive and cluster.root.exists():
                     for log in cluster.root.glob("*.log"):
@@ -539,7 +538,6 @@ def main():
     trial.add_argument("--work", required=True, type=Path)
     trial.add_argument("--side", required=True, choices=["base", "head"])
     trial.add_argument("--revision", required=True)
-    trial.add_argument("--count-wire", choices=["number", "decimal"])
     trial.add_argument("--archive", default=os.environ.get("NABEDRA_PERF_EVIDENCE"))
     report = commands.add_parser("summary")
     report.add_argument("output", type=Path)

@@ -14,11 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-#[allow(
-    dead_code,
-    reason = "Internal join storage API awaits its runtime caller"
-)]
-pub(crate) mod join_pins;
 mod namespace;
 mod namespace_index;
 mod namespace_snapshot;
@@ -61,7 +56,7 @@ impl TableSnapshot {
         {
             return Err(StorageError::InvalidCatalog);
         }
-        self.index.validate(table.schema[&table.key])
+        self.index.validate(table.key_type())
     }
 
     fn validate_change(&self, next: &Self, operation: &Operation) -> Result<(), StorageError> {
@@ -75,7 +70,7 @@ impl TableSnapshot {
                     .ok_or(StorageError::LimitExceeded)?;
                 if descriptor
                     .schema
-                    .insert(payload.column.clone(), payload.column_type)
+                    .insert(payload.column.clone(), payload.column_type.clone())
                     .is_some()
                 {
                     return Err(StorageError::InvalidCatalog);
@@ -280,13 +275,7 @@ impl TableRequestBinding {
                 Operation::Insert(p) | Operation::Upsert(p) => {
                     complete() && p.row.keys().all(|name| same(name))
                 }
-                Operation::InsertMany(p) => {
-                    complete()
-                        && p.rows
-                            .iter()
-                            .flat_map(|row| row.keys())
-                            .all(|name| same(name))
-                }
+                Operation::InsertMany(p) => complete() && p.columns.iter().all(|name| same(name)),
                 _ => true,
             };
         if stable { Ok(()) } else { Err(conflict) }

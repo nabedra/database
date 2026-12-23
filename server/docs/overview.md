@@ -35,16 +35,16 @@ Follow the [getting-started guide](../README.md#get-started) to install the
 Grant bucket-level `s3:ListBucket` plus object reads and conditional writes
 under the prefix. See [S3 permissions](reference.md#s3-permissions).
 
-Set up a fixed database once. Replace the storage URL and region with yours.
+Set up a database once. Replace the storage URL with yours.
 
 ```sh
-nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
-  --region eu-west-1 --output nabedra-database.json --non-interactive
-nabedra database serve --config nabedra-database.json
+nabedra database init --storage s3://your-bucket/nabedra
+nabedra database serve
 ```
 
-`init` sets each worker to four threads, a 3 GiB memory budget and a 1 GiB
-task ceiling, so use a host with at least 4 GiB of RAM.
+The machine measures its processors and memory. Use one with at least 4 GiB
+of RAM. To add another, run `nabedra database invite` and then the two lines
+that it prints on the new machine.
 
 Keep the config and protected auth file. Set `NABEDRA_TOKEN` to the auth
 file's `data_token` in a second terminal. Wait for `/health/ready` to
@@ -68,9 +68,7 @@ its coordinator answers a readiness sample. See the
 [readiness details](reference.md#health-requests-and-shutdown).
 
 Stop with Ctrl-C or SIGTERM. The server stops admitting work and attempts
-to drain. After every API and worker process from the previous run stops,
-start the same config with `--cold-start`. That fences the old run and opens
-committed data with a fresh queue. See the [CLI guide](cli-and-serverless.md#configure-and-run)
+to drain. Start it again with the same command. See the [CLI guide](cli-and-serverless.md#configure-and-run)
 for startup and recovery.
 
 For a native server with a worker in the same process, follow the
@@ -90,25 +88,22 @@ orm/python/.venv/bin/python -m pip install 'nabedra[database]==0.3.0'
 ```
 
 With the server at `http://127.0.0.1:8000`, supply its bearer token privately in
-`NABEDRA_TOKEN` and run this example with `orm/python/.venv/bin/python`. It uses a fresh
-table name on each run and retains the table:
+`NABEDRA_TOKEN` and run this example with `orm/python/.venv/bin/python`. It creates
+a table and keeps it:
 
 ```python
-import uuid
-from nabedra import Database, col
+from nabedra import Column, Database, Model
 
-db = Database(url="http://127.0.0.1:8000", mode="olap")
-users = db.create_table(
-    "guide_users_" + uuid.uuid4().hex,
-    {"id": str, "age": int, "active": bool},
-    key="id",
-)
-users.insert_many([
-    {"id": "alice", "age": 24, "active": True},
-    {"id": "bob", "age": 17, "active": False},
-])
-rows = users.where(col("age") >= 18).select("id", "age").collect()
-assert rows == [{"id": "alice", "age": 24}]
+class User(Model, table="guide_users", key="id"):
+    id: Column[str]
+    age: Column[int]
+    active: Column[bool]
+
+db = Database("http://127.0.0.1:8000", mode="olap")
+users = db.create_table(User)
+users.insert(User(id="alice", age=24, active=True), User(id="bob", age=17, active=False))
+for user in users.where(User.age >= 18):
+    print(user.id, user.age)
 ```
 
 The Python distribution is `nabedra`; import it as `nabedra`. The `database`
@@ -130,8 +125,7 @@ connection while work runs, submit an operation and retain its receipt:
 
 ```python
 receipt = db.submit("query.count", {
-    "table_id": users.id,
-    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None},
+    "plan": {"version": 2, "from": {"table": users.id}, "steps": []},
 })
 print(receipt.run_id, receipt.request_id)
 terminal = receipt.wait(timeout=30)

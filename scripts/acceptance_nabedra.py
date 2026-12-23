@@ -32,7 +32,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from nabedra import AuthenticationError, Database, ValidationError, col
+from nabedra import AuthenticationError, Column, Database, Model, ValidationError
 import nabedra
 
 url, token, phase = sys.argv[1:]
@@ -42,21 +42,30 @@ if installed:
     assert version
     assert Path(nabedra.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
 db = Database(url=url, mode='oltp', token=token, timeout=10)
-rows_by_size = {size: [{'id': i, 'value': 'row-' + str(i)} for i in range(size)]
-                for size in (10, 100, 1000)}
+
+def smoke(size):
+    class Smoke(Model, table='smoke_' + str(size), key='id'):
+        id: Column[int]
+        value: Column[str]
+    return Smoke
+
+models = {size: smoke(size) for size in (10, 100, 1000)}
+rows_by_size = {size: [Smoke(id=i, value='row-' + str(i)) for i in range(size)]
+                for size, Smoke in models.items()}
 if phase == 'create':
     for size, rows in rows_by_size.items():
-        table = db.create_table('smoke_' + str(size), {'id': int, 'value': str}, key='id')
+        Smoke = models[size]
+        table = db.create_table(Smoke)
         assert table.insert_many(rows) == size
         assert table.get(size - 1) == rows[-1]
-        assert table.where(col('id') >= size - 3).collect() == rows[-3:]
+        assert table.where(Smoke.id >= size - 3).collect() == rows[-3:]
     try:
         Database(url=url, mode='invalid', token=token)
     except ValidationError:
         pass
     else:
         raise AssertionError('invalid mode accepted')
-    assert Database(url=url, mode='oltp').table('smoke_10').get(9) == rows_by_size[10][-1]
+    assert vars(Database(url=url, mode='oltp').table('smoke_10').get(9)) == vars(rows_by_size[10][-1])
     del os.environ['NABEDRA_TOKEN']
     missing = Database(url=url, mode='oltp')
     try:
@@ -67,7 +76,7 @@ if phase == 'create':
         raise AssertionError('missing token operation accepted')
 olap = Database(url=url, mode='olap', token=token, timeout=10)
 for size, rows in rows_by_size.items():
-    assert olap.table('smoke_' + str(size)).query().collect() == rows
+    assert olap.table(models[size]).collect() == rows
 print(json.dumps({'phase': phase, 'distribution': 'nabedra',
                   'import': 'nabedra', 'package_version': version,
                   'python_version': sys.version.split()[0],
@@ -151,7 +160,7 @@ def run(args, report):
             try:
                 current.wait(timeout=15)
                 if validate:
-                    check(current.returncode == -signal.SIGTERM, 'CLI did not preserve graceful SIGTERM')
+                    check(current.returncode == 0, 'the server did not end well after SIGTERM')
                     check(reaped(owned), 'CLI left an owned child behind')
                 if reaped(owned):
                     owned = []
@@ -186,8 +195,7 @@ def run(args, report):
                 owned = []
                 report['phase'] = 'cold-start' if cold else 'startup'
                 process = subprocess.Popen([*cli, 'database', 'serve', '--config',
-                    str(root / 'nabedra-database.json'), '--local-workers', '1',
-                    '--threads-per-worker', '2', *(['--cold-start'] if cold else [])],
+                    str(root / 'nabedra-database.json'), *(['--cold-start'] if cold else [])],
                     env=env, stdout=subprocess.PIPE, stderr=diagnostics)
                 message = announcement(process)
                 check(message.get('event') == 'nabedra.serve.launched', 'incorrect startup event')
@@ -199,13 +207,13 @@ def run(args, report):
                         deadline=min(deadline, time.monotonic() + 5))
                     ready = [n for n in status['nodes'] if n['state'] == 'ready']
                     report['enrollment'] = dict(ready=len(ready),
-                        newly_enrolled=sum(n['node_id'] not in seen_workers for n in ready))
-                    if len(ready) == 1 and ready[0]['node_id'] not in seen_workers:
+                        newly_enrolled=sum(n['incarnation'] not in seen_workers for n in ready))
+                    if len(ready) == 1 and ready[0]['incarnation'] not in seen_workers:
                         check(len(ready) == 1 and ready[0]['resources']['max_threads'] == 2,
                               'worker did not advertise two compute threads')
-                        seen_workers.add(ready[0]['node_id'])
+                        seen_workers.add(ready[0]['incarnation'])
                         owned = child_pids(process.pid)
-                        check(len(owned) == 2, 'expected exactly one API and one worker')
+                        check(not owned, 'the server must be one process')
                         # Membership can precede fresh API routing observations. Probe
                         # only a read before the once-only data assertions begin.
                         probe = Database(url=url, token=auth['data_token'], timeout=2)

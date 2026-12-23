@@ -13,13 +13,28 @@ import uuid
 
 from nabedra import (
     AuthenticationError,
+    Column,
     Database,
+    Model,
     ProtocolError,
     StreamAbandonedError,
     StreamExpiredError,
     StreamUnsupportedError,
-    col,
 )
+
+
+class Example(Model, table='examples', key='id'):
+    id: Column[int]
+    score: Column[float]
+    active: Column[bool]
+
+
+def rows(*ids, name='id', kind='int'):
+    return {'columns': [[name, kind]], 'values': [list(ids)]}
+
+
+def ids(batch):
+    return [row.id for row in batch]
 
 
 @dataclass
@@ -90,8 +105,8 @@ class StreamFixture:
 
     def query(self):
         url = f'http://127.0.0.1:{self.server.server_port}'
-        db = Database(url, 'streams-test-token', database='training', timeout=3)
-        return db.table('examples').where((col('active') == True) & (col('id') >= 0))
+        db = Database(url, 'streams-test-token', mode='olap', database='training', timeout=3)
+        return db.table(Example).where(Example.active, Example.id >= 0)
 
     def close(self):
         self.server.shutdown()
@@ -102,7 +117,7 @@ class StreamFixture:
         if path == '/v1/operations':
             return Reply.json(200, {'request_id': value['request_id'], 'data': {
                 'id': self.table_id, 'name': 'examples', 'key': 'id', 'format': 'parquet',
-                'schema': {'id': 'int64', 'score': 'float64', 'active': 'bool'},
+                'columns': [['id', 'int'], ['score', 'float'], ['active', 'bool']],
             }})
         if path == '/v1/streams/capabilities':
             if self.capability_failure:
@@ -132,15 +147,15 @@ class StreamingTests(unittest.TestCase):
     def setUp(self):
         self.fixture = StreamFixture()
         self.addCleanup(self.fixture.close)
-        self.query = self.fixture.query().select('id')
+        self.query = self.fixture.query().select(Example.id)
 
     def test_st05_snapshot_scope_keep_alive_early_close(self):
         fixture = self.fixture
-        fixture.batches.append(Reply.json(200, {'rows': [{'id': 3}, {'id': 7}]}))
+        fixture.batches.append(Reply.json(200, rows(3, 7)))
         with self.query.stream_snapshot(shards=2) as snapshot:
             self.assertEqual(snapshot.id, fixture.snapshot_id)
             with self.query.stream(batch_rows=2, snapshot=snapshot.id, shard=1) as stream:
-                self.assertEqual(next(stream), [{'id': 3}, {'id': 7}])
+                self.assertEqual(ids(next(stream)), [3, 7])
             self.assertEqual(list(stream), [])
             stream.close()
 
@@ -153,11 +168,11 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(snapshot[2], caps[2])
         self.assertEqual({event[2] for event in (stream_caps, open_call, batch, close)}, {close[2]})
         self.assertEqual(close_snapshot[2], snapshot[2])
-        self.assertEqual(open_call[-1]['table_id'], fixture.table_id)
+        self.assertEqual(open_call[-1]['plan']['from'], {'table': fixture.table_id})
         self.assertEqual(open_call[-1]['snapshot_id'], fixture.snapshot_id)
         self.assertEqual(open_call[-1]['shard'], 1)
         self.assertEqual(open_call[-1]['expected_run_id'], fixture.run_id)
-        self.assertEqual(open_call[-1]['query'], snapshot[-1]['query'])
+        self.assertEqual(open_call[-1]['plan'], snapshot[-1]['plan'])
         self.assertEqual(batch[1], f'/v1/streams/{fixture.run_id}/{fixture.stream_id}/batches/0')
         self.assertEqual(close[:2], ('DELETE', f'/v1/streams/{fixture.run_id}/{fixture.stream_id}'))
         self.assertEqual(close_snapshot[:2],
@@ -170,16 +185,16 @@ class StreamingTests(unittest.TestCase):
         error = {'request_id': None, 'error': {
             'code': 'storage_unavailable', 'message': 'owner unavailable', 'outcome': 'not_applied',
         }}
-        full = {'rows': [{'id': 4}, {'id': 8}]}
+        full = rows(4, 8)
         self.fixture.batches.extend([
             Reply.json(503, error),
             Reply.json(200, full, 'chunk-close'),
             Reply.json(200, full),
-            Reply(200, b'{"rows":[{"id":12}]}', framing='truncated'),
-            Reply.json(200, {'rows': [{'id': 12}]}),
+            Reply(200, json.dumps(rows(12)).encode(), framing='truncated'),
+            Reply.json(200, rows(12)),
         ])
         actual = list(self.query.stream(batch_rows=2))
-        self.assertEqual(actual, [[{'id': 4}, {'id': 8}], [{'id': 12}]])
+        self.assertEqual(list(map(ids, actual)), [[4, 8], [12]])
         calls = self.fixture.stream_calls()
         opens = [call for call in calls if call[1] == '/v1/streams']
         self.assertEqual(len(opens), 2)
@@ -192,11 +207,11 @@ class StreamingTests(unittest.TestCase):
 
     def test_st02_rejects_invalid_rows_and_closes_without_ack(self):
         bad_frames = [
-            Reply(200, b'{"rows":[{"id":3,"id":4}]}'),
-            Reply.json(200, {'rows': [{'id': False}]}),
-            Reply.json(200, {'rows': [{'id': 3, 'active': True}]}),
-            Reply.json(200, {'rows': [{'id': 3}, {'id': 4}, {'id': 5}]}),
-            Reply.json(200, {'rows': [{'id': 3}]}),
+            Reply(200, b'{"columns":[["id","int"]],"values":[[3,4]],"values":[[3,4]]}'),
+            Reply.json(200, rows(False, True)),
+            Reply.json(200, rows(3, 4, name='other')),
+            Reply.json(200, rows(3, 4, 5)),
+            Reply.json(200, rows(3)),
             Reply(200, b' ' * 2049),
         ]
         for frame in bad_frames:
@@ -213,7 +228,7 @@ class StreamingTests(unittest.TestCase):
     def test_st05_typed_stream_errors_and_no_arrow_install_io(self):
         with patch.dict('sys.modules', {'pyarrow': None}):
             with self.assertRaises(StreamUnsupportedError):
-                self.query.stream(format='arrow')
+                self.query.stream_arrow()
         self.assertEqual(self.fixture.stream_calls(), [])
 
         cases = [
@@ -259,11 +274,11 @@ class StreamingTests(unittest.TestCase):
 
         good = ipc(pa.int64(), [9, 14])
         self.fixture.batches.append(Reply(200, good, mime))
-        (batch,) = list(self.query.stream(format='arrow', batch_rows=2))
+        (batch,) = list(self.query.stream_arrow(batch_rows=2))
         self.assertEqual(batch.to_pylist(), [{'id': 9}, {'id': 14}])
         for name, frame in (
             ('missing_end_marker', good[:-8]),
-            ('wrong_schema', ipc(pa.int32(), [9, 14])),
+            ('wrong_schema', ipc(pa.string(), ['9', '14'])),
             ('two_batches', ipc(pa.int64(), [9, 14], copies=2)),
             ('trailing_frame', good + good),
         ):
@@ -271,7 +286,7 @@ class StreamingTests(unittest.TestCase):
                 start = len(self.fixture.stream_calls())
                 self.fixture.batches.append(Reply(200, frame, mime))
                 with self.assertRaises(ProtocolError):
-                    list(self.query.stream(format='arrow', batch_rows=2))
+                    list(self.query.stream_arrow(batch_rows=2))
                 calls = self.fixture.stream_calls()[start:]
                 self.assertEqual(sum('/batches/' in call[1] for call in calls), 1)
                 self.assertEqual(calls[-1][0], 'DELETE')

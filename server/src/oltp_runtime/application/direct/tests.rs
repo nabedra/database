@@ -44,7 +44,7 @@ use crate::{
         },
     },
     oltp_runtime::direct::{DirectConfig, DirectExecutor, DirectGate, DirectTable, StaticSchema},
-    protocol::{TableDescriptor, TableFormat},
+    protocol::{ColumnType, Schema, TableDescriptor, TableFormat},
 };
 use nabedra_check::{
     checker::direct,
@@ -179,7 +179,7 @@ fn descriptor(table: Uuid) -> TableDescriptor {
     TableDescriptor {
         id: table,
         name: "items".into(),
-        schema: BTreeMap::from([
+        schema: Schema::from([
             ("id".to_string(), ColumnType::Int64),
             ("value".to_string(), ColumnType::Int64),
         ]),
@@ -245,7 +245,7 @@ impl Cluster {
                 dir.0.join(format!("pool{id}")),
                 PoolIdentity {
                     engine: "oltp".into(),
-                    pool_format_version: 2,
+                    pool_format_version: crate::oltp::pool::POOL_FORMAT_VERSION,
                     cluster_id,
                     worker_id: worker.worker_id,
                     pool_id,
@@ -455,7 +455,7 @@ impl Cluster {
         TableFill {
             table_id: self.table,
             key_column: "id".into(),
-            key_type: ColumnType::Int64,
+            key_type: KeyType::Int64,
             schema_epoch: 1,
             shards: groups.iter().map(|g| self.shard(*g)).collect(),
         }
@@ -959,7 +959,7 @@ async fn o03_d01_gateway_routes_eligible_operations_with_zero_topology_reads_per
         ),
         (
             "table.insert_many",
-            json!({"rows": [{"id": 5, "value": 5}, {"id": 3, "value": 3}, {"id": 4, "value": 4}]}),
+            json!({"columns": ["id", "value"], "values": [[5, 3, 4], [5, 3, 4]]}),
             json!(3),
         ),
         ("table.delete", json!({"key": 3}), json!(true)),
@@ -1016,7 +1016,7 @@ async fn o03_d01_gateway_routes_eligible_operations_with_zero_topology_reads_per
     // Ineligible operations and malformed bodies: queued, no topology read.
     for (operation, payload) in [
         ("table.describe", json!({"name": "items"})),
-        ("query.count", json!({"query": {}})),
+        ("query.count", json!({"plan": {}})),
         ("table.drop", json!({})),
     ] {
         let id = nabedra_rt::ids::uuid_v4();
@@ -1148,14 +1148,14 @@ async fn o03_d01_gateway_routes_eligible_operations_with_zero_topology_reads_per
     // An oversized batch is settled at its anchor (its smallest key) and queued.
     // Whitespace pads the body past 1 MiB with few rows.
     let pad = " ".repeat(300);
-    let rows: Vec<String> = (0..4000)
-        .map(|i| format!("{{\"id\":{}{pad},\"value\":{i}}}", 100_000 + i))
-        .collect();
+    let keys: Vec<String> = (0..4000).map(|i| format!("{}{pad}", 100_000 + i)).collect();
+    let values: Vec<String> = (0..4000).map(|i| i.to_string()).collect();
     let id = nabedra_rt::ids::uuid_v4();
     let body = format!(
-        r#"{{"request_id":"{id}","operation":"table.insert_many","payload":{{"table_id":"{}","rows":[{}]}}}}"#,
+        r#"{{"request_id":"{id}","operation":"table.insert_many","payload":{{"table_id":"{}","columns":["id","value"],"values":[[{}],[{}]]}}}}"#,
         cluster.table,
-        rows.join(",")
+        keys.join(","),
+        values.join(",")
     )
     .into_bytes();
     assert!(body.len() > MAX_DIRECT_BATCH_BODY);
@@ -1637,7 +1637,7 @@ async fn d07_o07_route_refresh_reclassifies_cross_range_batch() {
     let body = cluster.body(
         request_id,
         "table.insert_many",
-        json!({"rows": [{"id": 600, "value": 60}, {"id": 100, "value": 10}]}),
+        json!({"columns": ["id", "value"], "values": [[600, 100], [60, 10]]}),
     );
 
     assert_eq!(answer(&gateway, &body, request_id).await, Answer::Queued);
@@ -2078,7 +2078,7 @@ fn o03_scan_and_route_keys_follow_the_route_key_column() {
     let route = TableRoute {
         table_id: table,
         key_column: "id".into(),
-        key_type: ColumnType::Int64,
+        key_type: KeyType::Int64,
         schema_epoch: 1,
         range: Arc::new(RangeRoute::new(group(None, Some(10)))),
         unavailable: AtomicBool::new(false),
@@ -2097,7 +2097,7 @@ fn o03_scan_and_route_keys_follow_the_route_key_column() {
     };
     let many = body(
         "table.insert_many",
-        json!({"rows": [{"value": 1, "id": 7}, {"id": 3}, {"id": 9, "value": [1, {"id": 0}]}]}),
+        json!({"columns": ["value", "id"], "values": [[1, 2, [1, {"id": 0}]], [7, 3, 9]]}),
     );
     assert_eq!(
         keys(&many),
@@ -2106,7 +2106,7 @@ fn o03_scan_and_route_keys_follow_the_route_key_column() {
     );
     let across = body(
         "table.insert_many",
-        json!({"rows": [{"id": 12}, {"id": -1}]}),
+        json!({"columns": ["id"], "values": [[12, -1]]}),
     );
     assert_eq!(keys(&across), Some((Key::Int64(-1), Key::Int64(12))));
     let upsert = body("table.upsert", json!({"row": {"value": 2, "id": 11}}));
@@ -2120,7 +2120,19 @@ fn o03_scan_and_route_keys_follow_the_route_key_column() {
         body("table.update", json!({"key": 1})),
         body(
             "table.insert_many",
-            json!({"rows": [{"id": 1}, {"id": 1.5}]}),
+            json!({"columns": ["id"], "values": [[1, 1.5]]}),
+        ),
+        body(
+            "table.insert_many",
+            json!({"columns": ["value"], "values": [[1]]}),
+        ),
+        body(
+            "table.insert_many",
+            json!({"columns": ["id", "id"], "values": [[1], [2]]}),
+        ),
+        body(
+            "table.insert_many",
+            json!({"columns": ["id", "value"], "values": [[1]]}),
         ),
     ] {
         assert!(keys(&bad).is_none(), "{}", String::from_utf8_lossy(&bad));
@@ -2169,7 +2181,7 @@ fn o28_topology_cache_is_a_byte_bounded_range_lru() {
         Arc::new(TableRoute {
             table_id,
             key_column: "id".into(),
-            key_type: ColumnType::Int64,
+            key_type: KeyType::Int64,
             schema_epoch: 1,
             range: Arc::new(RangeRoute::new(shard)),
             unavailable: AtomicBool::new(false),

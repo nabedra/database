@@ -1,7 +1,8 @@
 # Nabedra Database Python ORM
 
 Nabedra Database's synchronous Python client creates tables, reads and writes rows, and
-builds queries for a separately running Nabedra Database server. It requires Python
+builds queries for a separately running Nabedra Database server. Start with the
+[README](../README.md), which shows it step by step. It requires Python
 3.11+ and has no runtime dependencies beyond the standard library. The client
 does not start the server or need AWS credentials; the server owns S3 access.
 
@@ -46,32 +47,31 @@ URL if different. Start with an unused table name; creating an existing name
 raises `ConflictError`.
 
 ```python
-from nabedra import Database, col
+from nabedra import Column, Database, Model, column
 
-db = Database(url="http://127.0.0.1:8000", mode="olap")
-users = db.create_table(
-    "guide_users", {"id": str, "age": int, "active": bool}, key="id"
-)
-users.insert({"id": "alice", "age": 24, "active": True})
-inserted = users.insert_many(
-    {"id": name, "age": age, "active": True}
-    for name, age in [("bob", 17), ("carol", 30)]
-)  # 2
-alice = users.get("alice")  # complete row, or None if missing
-updated = users.update("alice", {"age": 25})  # True
-users.upsert({"id": "carol", "age": 31, "active": False})
+class User(Model, table="guide_users", key="id"):
+    id: Column[str]
+    age: Column[int]
+    active: Column[bool]
+    note: Column[str | None] = column(default=None)
 
-adults = users.where(
-    (col("age") >= 18) & ((col("active") == True) | ~(col("id") == "carol"))
-)
-query = adults.select("id", "age").order_by("age", desc=True).limit(100)
-rows = query.collect()  # [{"id": "alice", "age": 25}]
-count = query.count()  # 1, including the limit
-plan = query.explain()  # textual plan from metadata, without a row scan
+db = Database("http://127.0.0.1:8000", mode="olap")
+users = db.create_table(User)
+users.insert(User(id="alice", age=24, active=True))
+users.insert_many(User(id=name, age=age, active=True) for name, age in [("bob", 17), ("carol", 30)])  # 2
 
-same_table = db.table("guide_users")  # discover by name, retaining its ID
-tables = db.tables()  # handles sorted by name
-deleted = users.delete("bob")  # True; a second delete returns False
+alice = users.get("alice")  # a User, or None if missing
+users.update("alice", {"age": 25})  # True
+users.upsert(User(id="carol", age=31, active=False))
+
+adults = users.where(User.age >= 18, User.active | (User.id == "carol")).order_by(User.age.desc())
+rows = adults.collect()  # [User(id='carol', ...), User(id='alice', ...)]
+count = adults.count()  # 2
+plan = adults.explain()  # what the server will do, without reading rows
+
+same_table = db.table(User)  # sends nothing until it is used
+tables = db.tables()  # all of them, sorted by name
+users.delete("bob")  # True; a second delete returns False
 ```
 
 `Database(url, token=None, *, mode="oltp", timeout=30.0, ca_file=None, database=None, read_retries=0)` validates configuration
@@ -92,8 +92,8 @@ The application gateway treats it as untrusted input and authorizes access;
 the selector itself grants no storage permissions.
 
 `read_retries` (0 to 10, default 0) lets the client send a failed read again.
-It covers table discovery, including each membership page, `get`, and a
-query's `collect`, `count` and `explain`. It
+It covers table discovery, including each membership page, `get`, and what a
+query asks for: rows, `count` and `explain`. It
 retries them only after `TransportError`, `OverloadedError` or `StorageError`.
 Each retry is a new request with a new request ID, after a random backoff that
 doubles up to 2 seconds. The client starts each attempt within the shared
@@ -132,34 +132,36 @@ The installed console command groups database administration under `database`:
 
 ```sh
 nabedra database init --help
-nabedra database serve --config nabedra-database.json
-nabedra database doctor --config nabedra-database.json
+nabedra database serve
+nabedra database invite
+nabedra database join 10.0.0.1:8000 --token-stdin
+nabedra database machines
+nabedra database leave
+nabedra database doctor
 nabedra database cluster --help
 nabedra --version
 ```
 
 `python -m nabedra database <command>` uses the same command parser.
 
-For a new fixed database, run `init` once with an empty S3 prefix.
+For a new database, run `init` once with an empty S3 prefix.
 
 ```sh
-nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
-  --region eu-west-1 --output nabedra-database.json --non-interactive
-nabedra database serve --config nabedra-database.json
+nabedra database init --storage s3://your-bucket/nabedra
+nabedra database serve
 ```
 
-Keep `nabedra-database.json` and the protected `nabedra-database.auth.json`.
-`init` gives each worker four threads, a 3 GiB memory budget and a 1 GiB task
-ceiling; use a host with at least 4 GiB of RAM.
+Keep `nabedra-database.json`, the protected `nabedra-database.auth.json` and
+`nabedra-database.key`. Use a host with at least 4 GiB of RAM.
 Set `NABEDRA_TOKEN` to the auth file's `data_token` for client requests.
-After every process from the previous run has stopped, restart with
-`nabedra database serve --config nabedra-database.json --cold-start`.
+After a stop, start it again with the same command. To add a machine, run
+`nabedra database invite` and then the two lines that it prints on the new one.
 See the [CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
-for S3 setup and supervised restarts.
+for S3 setup, more machines and restarts.
 
 The CLI uses `Nabedra` as the persisted cluster identifier for new clusters.
 To attach to a cluster created by the earlier CLI, preserve its existing name
-with `nabedra database serve --config nabedra-database.json --cluster-name MeshDB`.
+with `nabedra database serve --cluster-name MeshDB`.
 Use `--cluster-name` for any other existing identifier too. Names must match
 `[A-Za-z_][A-Za-z0-9_]{0,63}`. This flag selects the expected durable identity;
 it does not rename or migrate stored cluster records. Keep the existing cluster
@@ -174,165 +176,203 @@ Pod UID. Mixed identity namespaces and duplicate launch identities fail rather
 than report an empty inventory. Keep retained Secrets until the original workers
 have completed their lifecycle.
 
-## Tables and rows
+## Models and tables
 
-Table and column names must match `[A-Za-z_][A-Za-z0-9_]{0,63}`. A schema has
-1 to 128 columns and accepts exactly these Python types:
-
-| Python type | Stored type | Accepted values |
-| --- | --- | --- |
-| `str` | UTF-8 string | Exact `str` values |
-| `int` | Signed int64 | Integers from `-(2**63)` through `2**63 - 1` |
-| `float` | Float64 | Finite floats; no NaN or infinity |
-| `bool` | Boolean | Exact `True` or `False` |
-
-Values must have the exact declared type. A boolean is not an integer here,
-an integer does not fill a float column, and subclasses are not accepted.
-Columns are required by default. On OLAP tables, pass `nullable_columns` at
-creation to declare nullable non-key columns. Inserts and upserts may omit those
-fields or supply `None`. In an update, omitting a field leaves it alone, and
-passing `None` clears a nullable field. The primary key must name a unique,
-nonnullable `str` or `int` column. Only `format="parquet"` is supported.
-
-Obtain `Table` handles through `Database`, rather than constructing them directly.
-Each handle has immutable `id`, `name`, `key` and `format` metadata and retains
-its original schema. Input mappings are copied, and each access to
-`table.schema` returns a fresh dictionary. `table.nullable_columns` is an
-immutable set. `table.column_ids` returns a copy of the server's stable
-column IDs, or an empty dictionary for a legacy descriptor. Row and query
-operations use the table ID.
-
-A dataclass schema derives its columns and nullability from field annotations.
-A table bound to a model accepts model instances and dictionary rows in
-`insert`, `insert_many`, and `upsert`. Reads return dictionaries. The
-`table.columns` namespace supplies bound columns for filters, projections,
-grouping, ordering, and aggregates. For a full example and optional mypy setup,
-see [Dataclass rows and table columns](../README.md#dataclass-rows-and-table-columns).
-
-| Method | Result and behavior |
-| --- | --- |
-| `db.create_table(name, schema, key, *, format="parquet", nullable_columns=())` | Create a `Table` from a mapping or a dataclass type. An existing name raises `ConflictError`. |
-| `db.table(name, *, model=None)` | Discover a `Table` by name and optionally bind a matching dataclass type. A missing name raises `NotFoundError`. |
-| `db.table_memberships(*, page_size=100)` | Incremental OLAP iterator of `TableMembership` values with `name` and `table_id`. |
-| `db.table_by_id(table_id, *, model=None)` | Discover the exact OLAP table generation and optionally bind a matching dataclass type. A dropped generation raises `NotFoundError`. |
-| `db.tables()` | `list[Table]` sorted by name; `[]` if none exist. |
-| `table.insert(row)` | `None`; an existing key raises `ConflictError`. |
-| `table.insert_many(rows)` | Inserted `int` count from one atomic request. |
-| `table.get(key)` | Complete row dictionary, or `None` for a missing row. |
-| `table.update(key, values)` | `bool` indicating whether the row exists; accepts partial values, including `{}`, but forbids the key field even if unchanged. |
-| `table.upsert(row)` | `None`; inserts a new row or replaces the entire existing row. |
-| `table.delete(key)` | `True` if deleted, `False` for a missing row. |
-| `table.query()` | New unfiltered `Query`, without network I/O. |
-| `table.where(expr=None, **filters)` | New filtered `Query`, without network I/O. |
-| `table.add_column(column, column_type)` | Add a nullable OLAP column and return a new `Table`. |
-| `table.drop_column(column)` | Drop a non-key OLAP column and return a new `Table`. |
-| `table.drop()` | `None`; removes the table from the server catalog. |
+A model is a class with one annotation for each column. `table=` is the name of
+the table and `key=` its key, a `str` or `int` column. A model without them is the
+shape of an answer. Table and column names are letters, digits and `_`, up to 64.
 
 ```python
-sales = db.create_table("sales", {"id": str, "region": str}, "id", nullable_columns=["region"])
-sales.insert({"id": "s1"})
-sales = sales.add_column("amount", float)
-sales.update("s1", {"amount": 12.5})
-sales.update("s1", {"amount": None})
-missing_amount = sales.where(col("amount").is_null()).select("id").collect()
-sales = sales.drop_column("amount")
+from datetime import date, datetime
+from decimal import Decimal
+from nabedra import Column, Model, column
+
+class Address(Model):
+    city: Column[str]
+    zip: Column[str | None]
+
+class Order(Model, table="orders", key="id"):
+    id: Column[str]
+    country: Column[str]
+    price: Column[Decimal] = column(digits=12, scale=2)
+    quantity: Column[int]
+    day: Column[date]
+    paid_at: Column[datetime | None] = column(default=None)
+    tags: Column[list[str]] = column(default=[])
+    address: Column[Address | None] = column(default=None)
+
+orders = db.table(Order)
 ```
 
-`insert_many` accepts an iterable, including a generator. It consumes and
-validates one bounded batch before sending anything, stopping if it exceeds
-10,000 rows or an 8 MiB encoded request. It never splits a batch or sends a
-validated prefix. The server applies the whole batch atomically; duplicate keys
-within the batch or against existing rows reject the batch. An empty iterable
-still sends one request to validate table existence, then returns `0`.
+| Annotation | Holds |
+| --- | --- |
+| `Column[str]` | Text |
+| `Column[int]` | A whole number of 64 bits. `column(bits=32)`, `16` or `8` takes less room |
+| `Column[float]` | A number of 64 bits, `nan` and `inf` included, or `column(bits=32)` |
+| `Column[Decimal]` | An exact number. `column(digits=12, scale=2)` has 12 digits, 2 after the point. Without it, 18 and 4 |
+| `Column[bool]` | `True` or `False` |
+| `Column[date]`, `Column[datetime]` | A day, or a moment with its time zone, to the microsecond |
+| `Column[bytes]` | Bytes |
+| `Column[list[str]]` | A list of any of these |
+| `Column[Address]` | A record: another model without `table=` |
 
-Missing tables raise `NotFoundError`, including through old handles after a
-drop. Recreating the same name gives a new ID; existing handles and their queries
-remain stale. Obtain a new handle with `db.table(name)`. Dropping a table does
-not delete retained S3 snapshots.
+`Column[str | None]` can be empty. `column(default=...)` is the value of a row
+that doesn't give one. An OLTP table takes `str`, `int`, `float` and `bool`.
 
-On OLAP, `table_memberships()` reads names in ascending order from a snapshot
-captured when iteration starts. Set `page_size` from 1 to 1,000 to bound the
-number of entries per request. A cursor expires after 15 minutes of inactivity.
-An expired cursor raises `NotFoundError` and ends the iterator. A new iterator
-captures a fresh snapshot.
+A value must have the type of its column. A `float` isn't accepted for a
+`Decimal`, and a `datetime` needs `tzinfo`. The error names the column and the row.
 
-Membership stays fixed while you iterate. A name dropped and recreated during
-the scan keeps its captured ID in the iterator. Use `table_by_id()` to resolve
-that generation's current schema.
+To compare a table with itself, `Other = Order.alias()` gives a second name:
+`db.table(Order).join(db.table(Other), on=...)`.
+
+| Method | Result |
+| --- | --- |
+| `db.create_table(Order)` | The new table. An existing name raises `ConflictError` |
+| `db.table(Order)` | The table of a model. The first request compares the model with the table |
+| `db.table("orders")` | The table by name, asking the server for its columns. Its rows are `Row`: `row.price` or `row["price"]` |
+| `db.table_by_id(table_id)` | Exactly this table, also when its name is used again |
+| `db.tables()` | All tables, sorted by name |
+| `db.table_memberships(page_size=100)` | Names and ids of an OLAP database, a page at a time |
+| `db.read(path, Order)` | A query over files in a bucket. See [Files](#files) |
+| `table.insert(row, ...)` | Adds rows, all or none. An existing key raises `ConflictError` |
+| `table.insert_many(rows)` | The same for up to 10,000 rows, and returns how many |
+| `table.get(key)` | The row, or `None` |
+| `table.update(key, {"price": ...})` | Changes these columns. `False` when there is no such row |
+| `table.upsert(row)` | Adds the row, or replaces the one with its key |
+| `table.delete(key)` | `False` when there is no such row |
+| `table.load(path)` | Adds the rows of files. See [Files](#files) |
+| `table.add_column(Order.note)` | Adds a column that the model already has. It must accept empty values, because the old rows have none |
+| `table.drop_column("note")` | Deletes a column with its values |
+| `table.drop()` | Deletes the table |
+| `table.name` | Its name |
+| `table.describe()` | What the server says about it: `id`, `name`, `key` and `columns`, a dict such as `{"price": "decimal(12,2)"}` |
+
+`insert_many` takes any iterable, also a generator. It checks one batch before it
+sends anything, and refuses more than 10,000 rows or 8 MiB. The server saves the
+whole batch or nothing.
+
+A model may name fewer columns than the table has, in any order. When a table is
+deleted and created again, a model finds the new one. A table from `db.table("name")` or
+`table_by_id` stays with the old one and raises `NotFoundError`.
+
+`table_memberships()` reads names in order from one moment, taken when iteration
+starts. A cursor expires after 15 minutes without use and raises `NotFoundError`.
+A name dropped and created again during the scan keeps the id it had, and
+`table_by_id()` finds that exact one:
 
 ```python
 from nabedra import NotFoundError
 
 for member in db.table_memberships(page_size=200):
     try:
-        table = db.table_by_id(member.table_id)
+        found = db.table_by_id(member.table_id)
     except NotFoundError:
-        continue  # This generation was dropped.
-    print(member.name, table.schema)
+        continue  # It was dropped meanwhile.
+    print(member.name, found.describe().columns)
 ```
 
-`tables()` collects current descriptors by captured ID and skips dropped
-generations. On servers that do not support membership pages, including OLTP,
-it uses the existing descriptor-list endpoint.
+## Queries
 
-## Queries and expressions
+Each step returns a new query and sends nothing, so one query can start several
+others. A step sees the columns that the step before it left: a `where` after a
+`select` with totals looks at the totals.
 
-Build scalar comparisons with `col(name)` and `==`, `!=`, `>`, `>=`, `<` or
-`<=`. Boolean columns support only `==` and `!=`. Comparisons must use a scalar
-of the column's exact type; column-to-column comparisons and callbacks are
-unsupported. Combine complete comparisons with `&`, `|` and `~`, and put
-parentheses around each comparison. Python `and`, `or`, `not` and chained
-comparisons raise `TypeError` when they attempt to convert an expression to a
-boolean. Predicate nesting is limited to 32 levels, including levels introduced
-by repeated `where` calls.
+| Step | Leaves |
+| --- | --- |
+| `where(condition, ...)` | The rows for which all are true |
+| `select(Sales)` or `select(Order.country, total=...)` | These columns. With a total, the others are the groups |
+| `with_columns(total=...)` | All columns and these. One with the name of another takes its place |
+| `join(other, on=..., how="inner")` | The columns of both. `"semi"` and `"anti"` keep only this side |
+| `order_by(Order.price.desc(), Order.id)` | Sorted. Empty values are last, or first with `desc(nulls_first=True)` |
+| `limit(10, per=Order.country, skip=0)` | The first rows, or the first of each value of `per` |
+| `distinct()` | Each different row once |
+| `union(other)` | The rows of both, repeated ones too. Columns go by position |
+| `explode(Order.tags)` | One row for each item of a list |
 
-On OLAP tables, use `col(name).is_null()` and `col(name).is_not_null()` to
-filter on missing or present values. These predicates compose with the same
-logical operators. Reads and JSON row streams materialize missing nullable
-fields as `None`. Arrow streams retain Arrow validity bitmaps.
+Combine conditions with `&`, `|` and `~`, with each comparison in parentheses:
+`(Order.price > 10) | (Order.country == "ES")`. Python's `and`, `or`, `not`, `if` and `in`
+raise an error that says what to write.
 
-Queries and expressions are immutable. Builders make no network requests and
-return new queries, so a base query can be reused:
+After a join, the columns of the side that can be missing can be empty.
+`fill_null(0)` gives them a value.
+
+### Rows
+
+`collect()`, `for row in query` and `first()` give objects of the model of the last
+`select`, or of the table. After `select(name=...)`, `with_columns`, a join or
+`explode` they are `Row`, with `row.price` and `row["price"]`. `vars(row)` is a dict of
+either.
+
+A result comes in parts, all from the moment the query started. `collect()` puts
+them in one list. `for` reads one part at a time, so memory doesn't grow. For batches
+of one size, and for training, see
+[streaming](https://github.com/nabedra/database/blob/main/orm/python/docs/streaming.md).
+
+`to_pandas()`, `to_polars()` and `to_arrow()` import pandas, Polars or pyarrow when
+you call them, and say what to install when it is missing.
+
+### Save an answer
 
 ```python
-base = users.where(active=True)
-adults = base.where(col("age") >= 18)
-youngest = adults.order_by("age").limit(5)
-oldest = adults.order_by("age", desc=True).limit(5)
+report = orders.select(Order.country, revenue=Order.price.sum())
+report.save("report")                                      # a new table
+report.save("report", mode="replace")                      # its new content
+report.save("report", mode="append", job="2026-12-22")     # add, once for this job
 ```
 
-Repeated `where(expr=None, **filters)` calls combine the existing predicate,
-the expression and keyword equalities with AND. `where()` with no arguments
-returns an equivalent query. Repeated `select`, `group_by`, `aggregate`,
-`order_by` and `limit` calls replace their respective settings.
+`mode="merge"` replaces the rows with the same key and adds the others. All of it
+is one commit. A `job` that already finished changes nothing when it is repeated.
 
-| Query method | Result and behavior |
+### Files
+
+```python
+raw = db.read("s3://raw/orders/*.csv", Order, bad_rows="skip")
+orders.load("s3://raw/orders/*.csv")
+```
+
+The name says if it is Parquet, CSV or JSON, or write `format="csv"`. Without a model
+the server looks at the files for their columns. `bad_rows="stop"` is the default,
+`"skip"` leaves bad rows out, and `"keep"` gives them in the column `bad_row`, with
+the others empty. `load` remembers the files it loaded and leaves them out the next
+time. It returns how many files, rows and bad rows there were.
+
+## Functions
+
+Most are methods of a column. The names of PySpark and pandas give the name here.
+
+| For | Write |
 | --- | --- |
-| `select(*columns)` | New query projecting nonempty, unique, existing columns. The key need not be selected. |
-| `where(expr=None, **filters)` | New query with additional AND conditions. |
-| `order_by(column, desc=False)` | New query ordering by one column; `desc` must be an exact `bool`. An unknown column raises `ValidationError` at the terminal call. |
-| `limit(n)` | New query with a nonnegative exact `int` limit. `bool` is invalid. The server treats values above `2**64 - 1` as that maximum. |
-| `collect()` | `list[Row]` containing exactly the selected columns, or all columns by default; `[]` for no matches. |
-| `count()` | Exact Python `int` count of matching rows after the explicit limit. |
-| `explain()` | Textual plan using metadata only; no data scan or timing measurements. |
+| Numbers | `+ - * / % // **`, `abs` `round` `floor` `ceil` `sign` `sqrt` `pow` `exp` `ln` `log10` `log2` `sin` `cos` `tan` `atan2` |
+| Comparisons | `== != < <= > >=`, `between` `is_in` `is_null` `same_as` |
+| Several columns | `when(condition, a).otherwise(b)`, `greatest(a, b)`, `least(a, b)`, `concat(a, "-", b)` |
+| Empty values | `fill_null(0)`, `null_if(0)`, `optional()` |
+| Text | `lower` `upper` `title` `trim` `trim_start` `trim_end` `length` `slice` `replace` `split` `contains` `starts_with` `ends_with` `find` `matches` `extract` `replace_matches` `pad_start` `pad_end` `repeat` `reverse` `sha256` |
+| Dates | `trunc("month")` `trunc_time("hour")` `year` `quarter` `month` `week` `day` `weekday` `day_of_year` `hour` `minute` `second` `last_day` `add_days` `add_months` `add_seconds` `days_until` `months_until` `seconds_until` `in_zone` `format`, and `+ timedelta(days=7)` |
+| Other types | `to_text` `to_int` `to_float` `to_decimal(12, 2)` `to_bool` `to_date` `to_timestamp`. `errors="null"` gives an empty value for one that can't be converted |
+| Lists and records | `list_length` `list_contains` `list_get(0)` `field(Address.city)` |
+| Totals | `count()`, and `sum` `avg` `min` `max` `count` `count_distinct` `percentile(0.5)` `stddev` `variance` `correlation` `any` `all` `min_by` `max_by` `to_list` |
+| Other rows, with `over` | `rank()` `dense_rank()` `row_number()` `buckets(4)` `previous` `next` `first` `last`, and any total |
 
-`group_by` and `aggregate` are described in [Aggregates](#aggregates).
+```python
+from datetime import timedelta
 
-Each terminal call sends a fresh request. `collect` and `count` observe a fresh
-committed snapshot each time; a query does not pin data across calls. The server
-filters, orders, limits, then projects. Default ordering is primary-key ascending.
-Explicit ordering always uses primary-key ascending to break ties, even for
-descending order. `limit(0).collect()` returns `[]` and `limit(0).count()` returns
-`0`. Projection does not change the count.
+with_history = orders.with_columns(
+    before=Order.price.previous().over(Order.country, order_by=Order.day),
+    week=Order.price.sum().over(Order.country, order_by=Order.day, last=timedelta(days=7)),
+    share=Order.price / Order.price.sum().over(Order.country),
+)
+```
 
-`collect()` may return at most 10,000 rows within an 8 MiB response. There is no
-implicit limit or automatic truncation. An oversized result returns HTTP 413
-`limit_exceeded`, which raises `LimitExceededError`. Use a smaller limit or
-projection to reduce the result and a selective filter to reduce working
-memory. The server still reads whole touched partitions. `count()` returns a
-scalar and can count more than 10,000 matches. `collect()` has no cursor.
-Use [OLAP query streaming](https://github.com/nabedra/database/blob/main/orm/python/docs/streaming.md)
-on a direct server connection to read larger results in primary-key order.
+`over(per, order_by=..., last=...)` says which rows count: those with the same `per`,
+up to this one when there is an order, and only the last days or rows with `last`.
+
+- Sums of decimals and ints are exact. One that doesn't fit is an error.
+- `/` of ints gives a float. `//` gives a whole number.
+- A division by zero is an error. `a / b.null_if(0)` gives an empty value.
+- `sum`, `avg`, `min` and `max` of no rows are empty, and counts are 0. Without a group, an
+  answer in a model needs `.fill_null(0)` or `.optional()` on them.
+- `count_distinct(error=0.01)` and `percentile(0.5, error=0.01)` are quicker and within 1%.
+- Text sorts by its UTF-8 bytes, so `"Z"` is before `"a"`.
 
 ## Errors and uncertain writes
 
@@ -340,6 +380,7 @@ All client errors below derive from `NabedraError`, exported by `nabedra`.
 
 | Exception | Meaning |
 | --- | --- |
+| `QueryError` | A mistake in a query or a model, found before anything is sent. A `ValidationError` with `filename` and `lineno`, the line that has it. |
 | `ValidationError` | Invalid local input or server validation failure (code `validation_error`). |
 | `AuthenticationError` | Credentials are missing locally or the server rejected authentication. |
 | `NotFoundError` | Table does not exist, including a stale table ID. |
@@ -379,12 +420,10 @@ table from the first example and reads the bearer token from `NABEDRA_TOKEN`.
 ```python
 from nabedra import Database
 
-client = Database(url="http://127.0.0.1:8000", mode="olap")
+client = Database("http://127.0.0.1:8000", mode="olap")
 table = client.table("guide_users")
 receipt = client.submit("query.count", {
-    "table_id": table.id,
-    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None,
-              "order_by": None, "limit": None},
+    "plan": {"version": 2, "from": {"table": table.describe().id}, "steps": []},
 })
 print(receipt.run_id, receipt.request_id, receipt.state)
 terminal = receipt.wait(timeout=30)
@@ -421,138 +460,26 @@ a durable success or failure, or report abandonment once the server can prove
 there was no publication. A storage outage can make that check fail temporarily.
 Losing the only worker loses its in-memory queue.
 
-## Aggregates
-
-Aggregates compute dashboard numbers on the server, such as revenue by country,
-orders per status or the average basket, without collecting the rows. They run
-on the OLAP engine only. An OLTP server rejects an aggregate query with
-`ValidationError`.
-
-This example uses an existing `orders` table with string columns `country`
-and `status`, and a float column `amount`.
-
-```python
-from nabedra import Database, agg, col
-
-db = Database(url="http://127.0.0.1:8000", mode="olap")
-orders = db.table("orders")
-
-top_markets = (
-    orders.where(col("amount") > 0.0)
-    .group_by("country", "status")
-    .aggregate(
-        revenue=agg.sum("amount"),
-        orders=agg.count(),
-        avg_amount=agg.avg("amount"),
-    )
-    .order_by("revenue", desc=True)
-    .limit(20)
-    .collect()
-)
-# [{"country": "ES", "status": "paid", "revenue": 1234.5, "orders": 10, "avg_amount": 123.45}, ...]
-
-totals = orders.aggregate(orders=agg.count(), revenue=agg.sum("amount")).collect()[0]
-```
-
-Import `agg` from `nabedra`. Each keyword of `aggregate()` names one output
-column. The functions build immutable `agg.Aggregate` values and make no
-requests:
-
-| Function | Column types | Result type | No matching rows, without `group_by` |
-| --- | --- | --- | --- |
-| `agg.count()` | none | `int` | `0` |
-| `agg.count(column)` | any | `int` | `0` |
-| `agg.sum(column)` | `int`, `float` | the column's type | `None` |
-| `agg.avg(column)` | `int`, `float` | `float` | `None` |
-| `agg.min(column)` | `int`, `float`, `str` | the column's type | `None` |
-| `agg.max(column)` | `int`, `float`, `str` | the column's type | `None` |
-
-An `int` sum is exact. If a group's sum leaves the signed 64-bit range, the
-query fails with `LimitExceededError` ("sum exceeds int64"). An `int` average
-divides the exact sum by the count of non-null values and rounds once. A
-`float` sum or average that overflows to infinity fails with
-`LimitExceededError`. `bool` columns can be grouped or passed to
-`agg.count(column)`.
-
-| Query method | Result and behavior |
-| --- | --- |
-| `group_by(*columns)` | New query grouping by 1 to 16 unique, existing columns of any type. It needs `aggregate()`. |
-| `aggregate(**aggregates)` | New query with 1 to 64 named aggregates: per group with `group_by`, otherwise over all matching rows. |
-
-`Table.group_by()` and `Table.aggregate()` start a query the same way
-`Table.where()` does. Like the other builders, the two calls can come in any
-order, and a repeated call replaces the previous setting.
-
-- `where` filters rows before grouping. `limit` and `order_by` apply to groups.
-- Each result row is a `dict` with the group columns first, then the
-  aggregates, in the order you passed them.
-- Without `group_by`, the result is one row before applying `limit`, even when
-  no row matches. A nullable group key may be `None`. `agg.count()` counts
-  rows and `agg.count(column)` counts non-null values. The other aggregates
-  return `None` when they have no non-null inputs. The SDK also accepts zero sums
-  returned by older OLAP servers.
-- Without `order_by`, groups come in ascending order of the group columns, in
-  `group_by` order. With `order_by`, ties break by that same ascending order,
-  also when `desc=True`. Strings compare by Unicode code point, so `"Z"` sorts
-  before `"a"` and `"é"` after `"z"`; `False` sorts before `True`.
-- Rows with equal group values form one group. `-0.0` and `0.0` are one group,
-  returned as `0.0`.
-- A float sum or average is reproducible for the same data and partition
-  layout. Another summation order can differ in the last bits.
-- `count()` returns the number of groups after `limit`. `explain()` shows the
-  aggregate step. `stream()` and `stream_snapshot()` raise `ValidationError` for
-  an aggregate query; use `collect()`.
-
-The collect limits apply to the aggregated result: at most 10,000 groups within
-an 8 MiB response. A query with more groups fails with `LimitExceededError`;
-add a smaller `limit` or group by fewer columns. The group table counts towards
-the request's memory budget on the server.
-
-The client checks the query before sending it. Misuse raises
-`ValidationError` with code `validation_error` and a message that names the problem.
-
-| Mistake | When it is raised |
-| --- | --- |
-| Unknown column, duplicate group column, more than 16 group columns | `group_by()` |
-| No aggregate, more than 64, a value that isn't from `agg`, an invalid name | `aggregate()` |
-| `sum` or `avg` of a `str` or `bool` column, `min` or `max` of a `bool` column | `aggregate()` |
-| `group_by` without `aggregate`, `select` together with `aggregate` | `collect()`, `count()` or `explain()` |
-| An aggregate name that is also a group column | `collect()`, `count()` or `explain()` |
-| `order_by` naming a column that is neither a group column nor an aggregate name | `collect()`, `count()` or `explain()` |
-
-Checks that involve two builders wait for the terminal call, because builders
-can come in any order. The server repeats every check. It reports its own
-validation failures with the code `validation_error`, which the client
-raises as `ValidationError`.
-
-Joins, `HAVING`, expressions inside aggregates, distinct counts and time
-bucketing are not available. For a per-day chart, store the day in its own
-column, such as `"2026-12-01"`, and group by it.
-
 ## Limits and scope
 
-Requests and responses are capped at 8 MiB of encoded JSON, including envelopes.
-Batches and collected results are capped at 10,000 rows and schemas at 128 columns. OLAP tables grow across shards, each with a 64 MiB decoded memory budget. A result must fit the receipt envelope on
-both routes. Byte and memory limits can be reached before row limits. The server remains authoritative for
-stored data and commit validation. OLAP sends `count()` and `agg.count()` results
-as decimal strings. The query API decodes them to Python `int` values, including
-counts above `2**64 - 1`. The receipt result for a low-level `submit()` call
-keeps the decimal string.
+Requests and each part of a result are capped at 8 MiB of encoded JSON. A batch
+of `insert_many` has up to 10,000 rows, and a table up to 128 columns. An answer
+can have any number of rows, because it comes in parts. The server remains
+authoritative for stored data and commit validation, and checks each query again.
 
-The table/query methods remain synchronous; receipt submission and polling let
+The table and query methods are synchronous. Receipt submission and polling let
 clients release their connections while work runs. Keyed operations route to one
-primary-key-range partition, and changed mutations rewrite only affected files.
-Queries scan partitions on persistent local OS worker threads and combine
-results with global ordering, ascending-primary-key ties, limit, projection and
-count semantics. Worker count is independent of partition count and can change
-on restart. A fenced worker scheduler shares compute and memory across requests.
-Mutation preparation writes immutable shard and index objects. A conditional update to the table head publishes the operation and its durable decision.
+primary-key-range partition, and mutations rewrite only affected files.
+Queries scan partitions on persistent local OS worker threads. Worker count is
+independent of partition count and can change on restart. A fenced worker
+scheduler shares compute and memory across requests. Mutation preparation writes
+immutable shard and index objects. A conditional update to the table head
+publishes the operation and its durable decision.
 
 Each Parquet shard has a decoded memory budget of 64 MiB. The writer splits rows by primary-key range to fit the budget. A single row that exceeds it fails the mutation. Dropping a table retires its UUID. Cleanup reclaims that generation's data after its readers finish.
 
-The API provides atomic batches, basic aggregates and direct OLAP row
-and Arrow snapshot streaming. General transactions across calls, joins,
-model decorators, relationships and indexes are unavailable.
+General transactions across calls, relationships between models and secondary
+indexes are unavailable.
 
 See the [server guide](https://github.com/nabedra/database/blob/main/server/docs/reference.md#configuration)
 for size syntax and worker configuration, and the

@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     cluster::{
+        machine::serve::Seat,
         member::{Node, NodeState, Registration},
         state::Control,
     },
@@ -35,18 +36,23 @@ impl RemoteScheduler {
             }),
         }
     }
-    pub(super) fn view(&self, root: &Control) -> Result<RemoteView> {
+    /// On a machine that joined, SWIM says who gets offered work. It may be wrong, so it cannot
+    /// leave nobody.
+    pub(super) fn view(&self, root: &Control, seat: Option<&Seat>) -> Result<RemoteView> {
         let mut registry = self.registry.lock().map_err(|_| unavailable())?;
         if root.revision < registry.revision {
             return Err(unavailable());
         }
         let mut nodes = BTreeMap::new();
         let mut limits = Vec::new();
-        for node in root
+        let ready: Vec<_> = root
             .nodes
             .iter()
             .filter(|n| n.state == NodeState::Ready && n.registration == Registration::Verified)
-        {
+            .collect();
+        let answers = |id| seat.is_none_or(|seat| seat.directory.answers(id));
+        let anybody = ready.iter().any(|n| answers(n.node_id));
+        for node in ready.into_iter().filter(|n| !anybody || answers(n.node_id)) {
             let key = (node.node_id, node.incarnation.ok_or_else(unavailable)?);
             let number = if let Some(number) = registry.ids.get(&key) {
                 *number
@@ -110,13 +116,13 @@ mod tests {
         let job=job::parse_job(&serde_json::to_vec(&serde_json::json!({"version":1,
             "cluster_id":Uuid::from_u128(3),"operation_id":Uuid::from_u128(4),"job_id":Uuid::from_u128(5),"attempt_id":Uuid::from_u128(6),"request_digest":"a".repeat(64),
             "snapshot":{"catalog_revision":1,"catalog_commit_id":snapshot,"catalog_etag":"token"},"ordinal":0,
-            "table":{"id":table,"name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"},
+            "table":{"id":table,"name":"items","columns":[["id", "int"]],"key":"id","format":"parquet"},
             "task":{"kind":"get","payload":{"file":{"kind":"legacy","payload":{"object":object,"row_count":1}},"key":1}}})).unwrap()).unwrap();
         assert!(task_bytes(&job).unwrap() <= WorkerResources::default().task_memory_limit_bytes);
-        let storage = Storage::new(
+        let storage = std::sync::Arc::new(Storage::new(
             crate::test_storage::Fake::default(),
             Namespace::new("legacy-resource/").unwrap(),
-        );
+        ));
         let rows = vec![[("id".into(), crate::protocol::Scalar::Int64(1))].into()];
         let bytes = crate::snapshot::encode(&job.table, &rows).unwrap();
         storage
@@ -164,8 +170,8 @@ mod tests {
         job::parse_job(&serde_json::to_vec(&serde_json::json!({"version":1,
             "cluster_id":Uuid::from_u128(3),"operation_id":Uuid::from_u128(4),"job_id":Uuid::from_u128(5),"attempt_id":Uuid::from_u128(6),"request_digest":"a".repeat(64),
             "snapshot":{"catalog_revision":1,"catalog_commit_id":Uuid::from_u128(2),"catalog_etag":"token"},"ordinal":0,
-            "table":{"id":table,"name":"items","schema":{"id":"int64","payload":"utf8"},"key":"id","format":"parquet"},
-            "task":{"kind":"collect","payload":{"file":file,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}}})).unwrap()).unwrap()
+            "table":{"id":table,"name":"items","columns":[["id", "int"], ["payload", "text"]],"key":"id","format":"parquet"},
+            "task":{"kind":"get","payload":{"file":file,"key":1}}})).unwrap()).unwrap()
     }
 
     /// The bench's one-thread worker: before the fix every partition read
@@ -179,10 +185,10 @@ mod tests {
             worker_pool::WorkerPool,
         };
         let table = Uuid::from_u128(1);
-        let storage = Storage::new(
+        let storage = std::sync::Arc::new(Storage::new(
             crate::test_storage::Fake::default(),
             Namespace::new("small-partitions/").unwrap(),
-        );
+        ));
         let rows: Vec<crate::protocol::Row> = (0..16)
             .map(|id| {
                 [
@@ -197,7 +203,7 @@ mod tests {
             .collect();
         let key = ObjectKey::partition(table, Uuid::from_u128(9), 0);
         let descriptor: TableDescriptor = serde_json::from_value(serde_json::json!({
-            "id": table, "name": "items", "schema": {"id": "int64", "payload": "utf8"},
+            "id": table, "name": "items", "columns": [["id", "int"], ["payload", "text"]],
             "key": "id", "format": "parquet"
         }))
         .unwrap();
@@ -256,55 +262,6 @@ mod tests {
         assert_eq!(
             crate::node::runtime::job_command_error(OwnerError::Invalid).code,
             ErrorCode::StorageUnavailable
-        );
-    }
-
-    /// OLAP-7: a filtered collect over a 100,000-row, 7-column table retains
-    /// only its matched rows; charging every scanned row (537.6 MB at 768 B a
-    /// cell) exceeded the 512 MiB default task limit.
-    #[test]
-    fn olap_7_collect_charges_retained_rows_not_scanned_rows() {
-        let schema: serde_json::Map<String, serde_json::Value> = (0..7)
-            .map(|c| {
-                if c == 0 {
-                    ("id".to_string(), serde_json::json!("int64"))
-                } else {
-                    (format!("c{c}"), serde_json::json!("utf8"))
-                }
-            })
-            .collect();
-        let table: TableDescriptor = serde_json::from_value(serde_json::json!({
-            "id": Uuid::from_u128(1), "name": "wide", "schema": schema, "key": "id", "format": "parquet"
-        }))
-        .unwrap();
-        let limit = WorkerResources::default().task_memory_limit_bytes;
-        let scanned = crate::snapshot::memory_shape(&table, 100_000, 100_000 * 6 * 8, 0).unwrap();
-        assert!(scanned > limit, "{scanned} against {limit}");
-        let matched: Vec<crate::protocol::Row> = (0..1_000)
-            .map(|id| {
-                (0..7)
-                    .map(|c| {
-                        if c == 0 {
-                            ("id".to_string(), crate::protocol::Scalar::Int64(id))
-                        } else {
-                            (
-                                format!("c{c}"),
-                                crate::protocol::Scalar::Utf8("v".repeat(8)),
-                            )
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        let retained = retained_charge(&table, &matched).unwrap();
-        assert!(retained < limit / 64, "{retained}");
-        let payload = matched
-            .iter()
-            .map(crate::snapshot::row_payload)
-            .sum::<usize>();
-        assert_eq!(
-            retained,
-            crate::snapshot::memory_shape(&table, 1_000, payload, 0).unwrap()
         );
     }
 }

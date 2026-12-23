@@ -4,7 +4,7 @@ use super::{
     wire::{self, Error, Format, Opened, SnapshotOpened},
 };
 use crate::{
-    engine::stream::{Cursor, PinnedScan, ScanReader},
+    engine::plan::{Parts, PinnedPlan, Place, Reader},
     protocol::{ErrorCode, ProtocolError},
     scheduling::{MemoryCharge, ResourceScheduler},
     storage::{
@@ -30,13 +30,17 @@ const MAX_PIN_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PIN_BYTES_PER_DATABASE: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_IDENTITIES: usize = 384;
 const MAX_PER_SCOPE: usize = 96;
-const MAX_ACTIVE: usize = 32;
-const MAX_ACTIVE_PER_SCOPE: usize = 16;
+const MAX_ACTIVE: usize = 64;
+const MAX_ACTIVE_PER_SCOPE: usize = 32;
 const MAX_SNAPSHOTS: usize = 16;
 const MAX_SNAPSHOTS_PER_SCOPE: usize = 8;
-const MAX_OUTPUT_SLOTS: usize = 48;
+const MAX_OUTPUT_SLOTS: usize = 96;
 const MAX_SPECULATIVE_SLOTS: usize = 8;
 pub(super) const IDLE_MS: u64 = 120_000;
+/// How long the last part of a collected result can be asked for again.
+const LAST_PART_MS: u64 = 20_000;
+/// A result that nobody went on with for this long makes room for a new one.
+const FORGOTTEN_MS: u64 = 60_000;
 const RETRY_MS: u64 = 120_000;
 const DELIVERY_MS: u64 = 1_500;
 const DELIVERY_LIFETIME_MS: u64 = 30_000;
@@ -93,14 +97,10 @@ fn pin_key(scope: &Scope, pin: &ReaderPin) -> PinKey {
 
 fn matches_pin(entry: &Entry, scope: &Scope, pin: &ReaderPin) -> bool {
     entry.key.scope.storage == scope.storage
-        && entry
-            .scan
-            .as_ref()
-            .and_then(|scan| scan.durable_pin())
-            .is_some_and(|active| {
-                active.pin_id() == pin.pin_id()
-                    && active.snapshot().descriptor.id == pin.snapshot().descriptor.id
-            })
+        && entry.pins().iter().any(|active| {
+            active.pin_id() == pin.pin_id()
+                && active.snapshot().descriptor.id == pin.snapshot().descriptor.id
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -144,10 +144,26 @@ pub(super) struct Entry {
         serialize_with = "serialize_scan",
         deserialize_with = "deserialize_scan"
     )]
-    pub scan: Option<Arc<PinnedScan>>,
+    pub scan: Option<Arc<PinnedPlan>>,
     pub kind: Kind,
 }
 impl Entry {
+    /// The pins that keep its files. There are none after they were released.
+    pub(super) fn pins(&self) -> &[ReaderPin] {
+        self.scan.as_ref().map_or(&[], |scan| &scan.pins)
+    }
+
+    /// The rest of a collected result, which nobody closes.
+    fn continued(&self) -> bool {
+        matches!(&self.kind, Kind::Stream(stream) if stream.continued)
+    }
+
+    /// Whether everything was given.
+    fn finished(&self) -> bool {
+        matches!(&self.kind, Kind::Stream(stream)
+            if stream.checkpoint.as_ref().is_some_and(|checkpoint| checkpoint.next.end))
+    }
+
     fn configured_idle_ms(&self) -> Option<u64> {
         match &self.kind {
             Kind::Stream(stream) => stream.configured_idle_ms.map(std::num::NonZeroU64::get),
@@ -182,7 +198,8 @@ impl Entry {
     }
 
     pub(super) fn retained(&self, now: u64) -> bool {
-        now < self.active_until().saturating_add(RETRY_MS)
+        let after = if self.continued() { 0 } else { RETRY_MS };
+        now < self.active_until().saturating_add(after)
     }
 
     pub(super) fn compact(&mut self, now: u64) {
@@ -217,15 +234,15 @@ fn deserialize_request<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(decoder).map(|request| request.map(Arc::from))
 }
 fn serialize_scan<S: serde::Serializer>(
-    scan: &Option<Arc<PinnedScan>>,
+    scan: &Option<Arc<PinnedPlan>>,
     encoder: S,
 ) -> Result<S::Ok, S::Error> {
     scan.as_deref().serialize(encoder)
 }
 fn deserialize_scan<'de, D: serde::Deserializer<'de>>(
     decoder: D,
-) -> Result<Option<Arc<PinnedScan>>, D::Error> {
-    Option::<PinnedScan>::deserialize(decoder).map(|scan| scan.map(Arc::new))
+) -> Result<Option<Arc<PinnedPlan>>, D::Error> {
+    Option::<PinnedPlan>::deserialize(decoder).map(|scan| scan.map(Arc::new))
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -248,27 +265,35 @@ pub(super) struct Stream {
     pub batch_rows: usize,
     pub format: Format,
     pub drop_last: bool,
-    pub first: Cursor,
+    pub first: Place,
     pub checkpoint: Option<Checkpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_idle_ms: Option<std::num::NonZeroU64>,
+    /// It is the rest of a collected result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continued: bool,
 }
 impl Stream {
     pub(super) fn idle_deadline(&self, now: u64) -> Result<u64, ProtocolError> {
+        if self.continued && self.checkpoint.as_ref().is_some_and(|last| last.next.end) {
+            return now.checked_add(LAST_PART_MS).ok_or_else(wire::unavailable);
+        }
         let duration = self
             .configured_idle_ms
             .map_or(IDLE_MS, std::num::NonZeroU64::get);
         now.checked_add(duration).ok_or_else(wire::unavailable)
     }
 
-    pub(super) fn options(&self) -> crate::engine::stream::BatchOptions {
-        crate::engine::stream::BatchOptions {
-            batch_rows: self.batch_rows,
-            max_batch_bytes: wire::MAX_BATCH_BYTES,
-            format: match self.format {
-                Format::Rows => crate::engine::stream::BatchFormat::Rows,
-                Format::Arrow => crate::engine::stream::BatchFormat::Arrow,
-            },
+    pub(super) fn parts(&self) -> Parts {
+        if self.continued {
+            return crate::engine::plan::collected(self.format.into());
+        }
+        Parts {
+            format: self.format.into(),
+            rows: self.batch_rows,
+            bytes: wire::MAX_BATCH_BYTES,
+            row_bytes: wire::MAX_BATCH_BYTES,
+            exact: true,
             drop_last: self.drop_last,
         }
     }
@@ -277,8 +302,8 @@ impl Stream {
 #[serde(deny_unknown_fields)]
 pub(super) struct Checkpoint {
     pub sequence: u64,
-    pub first: Cursor,
-    pub next: Cursor,
+    pub first: Place,
+    pub next: Place,
     pub outcome: Frame,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,7 +402,9 @@ pub(super) struct Activity {
     pub speculative: AtomicU8,
     pub cache: Mutex<Cache>,
     pub scanning: tokio::sync::Mutex<()>,
-    pub reader: Mutex<Option<ScanReader>>,
+    pub reader: Mutex<Option<Reader>>,
+    /// Whether another reader would have to run its whole query again.
+    pub costly: AtomicBool,
 }
 pub(super) struct Delivery(pub Arc<Activity>);
 impl Drop for Delivery {
@@ -413,6 +440,8 @@ impl Activity {
 #[derive(Default)]
 pub(super) struct Cache {
     pub term: u64,
+    /// The newest frame that a demand has, before its checkpoint is written too, so that nobody makes it
+    /// twice.
     pub last: Option<(u64, Arc<Output>)>,
     pub ahead: BTreeMap<u64, Ahead>,
 }
@@ -450,7 +479,7 @@ impl Cache {
         self.ahead.clear();
     }
 
-    pub(super) fn take(&mut self, term: u64, sequence: u64, first: &Cursor) -> Option<Arc<Output>> {
+    pub(super) fn take(&mut self, term: u64, sequence: u64, first: &Place) -> Option<Arc<Output>> {
         self.check_term(term);
         let output = if let Some((_, output)) =
             self.last.as_ref().filter(|(cached, _)| *cached == sequence)
@@ -459,7 +488,9 @@ impl Cache {
         } else {
             // The prior frame remains reproducible from its checkpoint.
             self.last.take();
-            self.ahead.remove(&sequence).map(|ahead| ahead.output)
+            let output = self.ahead.remove(&sequence).map(|ahead| ahead.output);
+            self.last = output.clone().map(|output| (sequence, output));
+            output
         };
         output.filter(|output| output.checkpoint.first == *first)
     }
@@ -617,6 +648,9 @@ impl Registry {
         self.eviction.fetch_add(1, Ordering::AcqRel);
         let state = self.state.lock().unwrap();
         for record in state.entries.values() {
+            if record.activity.costly.load(Ordering::Acquire) {
+                continue;
+            }
             record.activity.cache.lock().unwrap().ahead.clear();
             record.activity.reader.lock().unwrap().take();
         }
@@ -651,12 +685,7 @@ impl Registry {
             .find(|record| {
                 after.is_none_or(|key| record.entry.key > *key)
                     && !record.entry.active(now)
-                    && record
-                        .entry
-                        .scan
-                        .as_ref()
-                        .and_then(|scan| scan.durable_pin())
-                        .is_some()
+                    && !record.entry.pins().is_empty()
             })
             .cloned()
     }
@@ -682,6 +711,23 @@ impl Registry {
                 && closing != Some(&record.entry.key)
                 && matches_pin(&record.entry, scope, pin)
         })
+    }
+
+    /// The collected result to give up when a new one needs its place.
+    pub(super) fn oldest_continued(&self, scope: &Scope, now: u64) -> Option<Key> {
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .values()
+            .map(|record| &record.entry)
+            .filter(|entry| {
+                entry.continued()
+                    && entry.active(now)
+                    && entry.key.scope == *scope
+                    && (entry.finished() || entry.idle_at < now + IDLE_MS - FORGOTTEN_MS)
+            })
+            .min_by_key(|entry| (!entry.finished(), entry.idle_at))
+            .map(|entry| entry.key.clone())
     }
 
     pub(super) fn get(&self, key: &Key) -> Option<Arc<Stored>> {
@@ -787,21 +833,16 @@ impl State {
             return Err(wire::unavailable());
         }
         self.reap(now);
-        let durable = entry
-            .scan
-            .as_ref()
-            .and_then(|scan| scan.durable_pin())
-            .is_some();
+        let durable = !entry.pins().is_empty();
         if !durable {
             entry.compact(now);
         }
         let previous = self.entries.get(&entry.key);
-        if let Some(expiry) = entry
-            .scan
-            .as_ref()
-            .and_then(|scan| scan.durable_pin())
-            .and_then(ReaderPin::hard_expires_at)
-            && expiry != entry.hard_expires_at()
+        if entry
+            .pins()
+            .iter()
+            .filter_map(ReaderPin::hard_expires_at)
+            .any(|expiry| expiry != entry.hard_expires_at())
         {
             return Err(wire::conflict());
         }
@@ -898,12 +939,7 @@ impl State {
     fn reap(&mut self, now: u64) {
         self.deliveries.retain(|_, hold| hold.idle_at > now);
         self.entries.retain(|_, record| {
-            let durable = record
-                .entry
-                .scan
-                .as_ref()
-                .and_then(|scan| scan.durable_pin())
-                .is_some();
+            let durable = !record.entry.pins().is_empty();
             if !record.entry.retained(now) && !durable {
                 record.activity.clear();
                 return false;
@@ -913,12 +949,7 @@ impl State {
                 // Keep the charged descriptor until the I/O owner has
                 // durably sealed the pin. A surviving holder can retry cleanup
                 // even if scheduler recovery outlasts the receipt lifetime.
-                if record
-                    .entry
-                    .scan
-                    .as_ref()
-                    .is_some_and(|scan| scan.durable_pin().is_none())
-                {
+                if !durable && record.entry.scan.is_some() {
                     *record = compact_record(record, now);
                 }
             }
@@ -975,11 +1006,7 @@ pub(super) fn retryable(error: &ProtocolError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::WorkerResources,
-        protocol::{ColumnType, Query, TableFormat},
-        storage::{Catalog, CatalogEntry, TableData},
-    };
+    use crate::config::WorkerResources;
 
     #[test]
     fn r05_q03_stream_page_fences_delayed_replica_writes() {
@@ -1056,16 +1083,9 @@ mod tests {
     }
 
     #[test]
-    fn replicated_stream_entry_round_trips_a_wide_checkpoint_limit() {
+    fn replicated_stream_entry_round_trips() {
         let run = Uuid::from_u128(1);
-        let cursor: Cursor = serde_json::from_str(
-            r#"{
-                "position":{"file":{"legacy":0},"offset":1},
-                "end":{"file":"end","offset":0},
-                "matches_remaining":18446744073709551616
-            }"#,
-        )
-        .unwrap();
+        let cursor = Place::start(1, 4);
         let entry = Entry {
             key: Key {
                 scope: Scope::from_context(None).unwrap(),
@@ -1097,6 +1117,7 @@ mod tests {
                     outcome: Frame::Bytes([8; 32]),
                 }),
                 configured_idle_ms: None,
+                continued: false,
             }),
         };
         let encoded = serde_json::to_vec(&entry).unwrap();
@@ -1104,46 +1125,18 @@ mod tests {
         assert!(restored == entry);
         let wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(wire["kind"].get("configured_idle_ms").is_none());
-        assert_eq!(
-            wire["kind"]["checkpoint"]["next"]["matches_remaining"].to_string(),
-            "18446744073709551616",
-        );
     }
 
     #[test]
     fn st04_recovery_restores_a_complete_record_missing_from_the_new_owner() {
         let run = nabedra_rt::ids::uuid_v4();
-        let table = nabedra_rt::ids::uuid_v4();
-        let mut catalog = Catalog::empty();
-        catalog.tables.insert(
-            "examples".into(),
-            CatalogEntry {
-                id: table,
-                schema: BTreeMap::from([("id".into(), ColumnType::Int64)]),
-                key: "id".into(),
-                format: TableFormat::Parquet,
-                data: TableData::Legacy {
-                    snapshot: "fixture".into(),
-                },
-                row_count: 8,
-            },
-        );
-        let scan = Arc::new(
-            PinnedScan::capture(
-                &catalog,
-                table,
-                Query {
-                    select: None,
-                    filter: None,
-                    group_by: None,
-                    aggregates: None,
-                    order_by: None,
-                    limit: None,
-                },
-            )
-            .unwrap(),
-        );
-        let first = scan.cursor(0, 1).unwrap();
+        let plan =
+            r#"{"version":2,"from":{"table":"00000000-0000-0000-0000-000000000009"},"steps":[]}"#;
+        let scan = Arc::new(PinnedPlan {
+            plan: crate::protocol::PlanText::parse(plan).unwrap(),
+            pins: Vec::new(),
+        });
+        let first = Place::start(0, 1);
         let key = Key {
             scope: Scope::from_context(None).unwrap(),
             id: nabedra_rt::ids::uuid_v4(),
@@ -1172,6 +1165,7 @@ mod tests {
                 first: first.clone(),
                 checkpoint: None,
                 configured_idle_ms: std::num::NonZeroU64::new(1_200_000),
+                continued: false,
             }),
         };
         let mut latest = initial.clone();
@@ -1183,7 +1177,7 @@ mod tests {
         let checkpoint = Checkpoint {
             sequence: 0,
             first,
-            next: scan.cursor(1, 2).unwrap(),
+            next: Place::start(1, 2),
             outcome: Frame::Bytes([8; 32]),
         };
         stream.checkpoint = Some(checkpoint.clone());

@@ -13,6 +13,7 @@ import time
 from oltp_direct_acceptance import Database, admin_owner, col, dump
 from oltp_direct_cluster import DATABASE, WORKERS, Rf3Cluster, call, operation, uid, write_json
 from oltp_terminal_copy_acceptance import read_json, wait_for
+from oltp_tables import by_column, create_table, plain
 
 OPERATIONS = '/v1/operations'
 REQUESTS = '/v1/requests'
@@ -62,8 +63,9 @@ class Transactions:
         while True:
             status, response = self.receipt(request_id, api, timeout=12)
             if status == 200 and response['state'] == 'succeeded':
-                assert response == dict(request_id=request_id, run_id=self.cluster.run_id,
-                                        state='succeeded', result=result, error=None), response
+                assert dict(response, result=plain(response['result'])) == dict(
+                    request_id=request_id, run_id=self.cluster.run_id, state='succeeded',
+                    result=result, error=None), response
                 return response
             assert status in (200, 404, 503) and response.get('state') != 'failed', (status, response)
             assert time.monotonic() < deadline, (request_id, status, response)
@@ -72,7 +74,7 @@ class Transactions:
     def data(self, body, api='api1'):
         status, response = self.api(api, OPERATIONS, body)
         assert status == 200 and response['request_id'] == body['request_id'], (status, response)
-        return response['data']
+        return plain(response['data'])
 
     def select(self, request_id, stages):
         self.stages.setdefault(request_id, {}).update(stages)
@@ -115,8 +117,8 @@ class Transactions:
         return result
 
     def query(self, table, category=None):
-        query = table.query() if category is None else table.where(col('category') == category)
-        return operation('query.collect', {'table_id': table.id, 'query': query._to_wire()})
+        query = table if category is None else table.where(col.category == category)
+        return operation('query.collect', query.plan())
 
     def make_index(self, table, owner, *, index_id=None):
         index_id, build_id = index_id or uid(), uid()
@@ -143,7 +145,7 @@ class Transactions:
                 created = result['data']
             if created['state'] != 'ready':
                 time.sleep(.1)
-        assert 'by_category' in table.where(category=7).explain()
+        assert 'by_category' in table.where(col.category == 7).explain()
 
     def release_all(self):
         for request_id, stages in self.stages.items():
@@ -160,7 +162,7 @@ def rows(*keys, category):
 
 
 def batch(table, items):
-    return operation('table.insert_many', {'table_id': table.id, 'rows': items})
+    return operation('table.insert_many', {'table_id': table.id, **by_column(items)})
 
 
 def assert_binding(statement, facade, body):
@@ -334,7 +336,7 @@ def run_batch(facade, table, groups, items, category, pool, *, race=False):
 
 
 def o07(facade):
-    table = facade.db.create_table('atomic_batches', {'id': int, 'category': int, 'value': int}, key='id')
+    table = create_table(facade.db, 'atomic_batches', {'id': int, 'category': int, 'value': int}, key='id')
     seed = batch(table, rows(-5, 5, category=0))
     facade.select(seed['request_id'], {'participants': False})
     facade.admit(seed)
@@ -358,7 +360,7 @@ def o07(facade):
             break
         assert split['state'] == 'importing', split
     assert split['state'] == 'published' and len(split['children']) == 2, split
-    assert 'by_category' in table.where(category=8).explain()
+    assert 'by_category' in table.where(col.category == 8).explain()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         try:
@@ -384,7 +386,7 @@ def o07(facade):
 
 
 def o10(facade):
-    table = facade.db.create_table('decision_recovery', {'id': int, 'category': int, 'value': int}, key='id')
+    table = create_table(facade.db, 'decision_recovery', {'id': int, 'category': int, 'value': int}, key='id')
     table.insert({'id': 1, 'category': 0, 'value': 10})
     update = operation('table.update', {'table_id': table.id, 'key': 1, 'values': {'value': 20}})
     request_id = update['request_id']
@@ -464,7 +466,7 @@ def o10(facade):
     for name, record in survivors.items():
         assert record['terminal']['request'] == binding, (name, record)
         assert record['context'] == accepted[name]['context'], (name, record)
-    changed = {**body, 'payload': {**body['payload'], 'rows': rows(2, 4, category=6)}}
+    changed = {**body, 'payload': {**body['payload'], **by_column(rows(2, 4, category=6))}}
     status, conflict = facade.api('api2', REQUESTS, changed)
     assert status == 409 and conflict['error']['code'] == 'conflict', conflict
     assert facade.data(facade.query(table), 'api2') == [

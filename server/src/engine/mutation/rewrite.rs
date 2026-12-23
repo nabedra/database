@@ -1,11 +1,11 @@
 //! Bounded replacement of one captured partition.
 use super::{
-    MutationResult, RowKey, apply, cell, error, row_key, same_scalar, validate_row_mutation,
+    Change, ChangeSize, MutationResult, RowKey, apply, cell, error, merge, row_key, same_scalar,
 };
 use crate::{
-    engine::{partition, query::parquet::BatchRow},
+    engine::{partition, point::BatchRow},
     partition_size::{MAX_DECODED_PARTITION_BYTES, PartitionSize},
-    protocol::{ColumnType, ErrorCode, Key, Operation, ProtocolError, Row, TableDescriptor},
+    protocol::{ErrorCode, Key, KeyType, Operation, ProtocolError, Row, TableDescriptor},
     scheduling::{check_task_memory, task_memory_limit, with_task_limit},
     snapshot::{self, EncodedPartition},
     storage::{KeyRange, PartitionFile},
@@ -17,7 +17,7 @@ const IO_BYTES: u64 = 64 * 1024;
 const PART_BYTES: u64 = 1024;
 const SEGMENT_BYTES: u64 = 16 << 20;
 
-fn limit() -> ProtocolError {
+pub(super) fn limit() -> ProtocolError {
     error(
         ErrorCode::LimitExceeded,
         "shard rewrite exceeds task memory",
@@ -35,28 +35,16 @@ fn key_bytes(key: Option<&Key>) -> u64 {
     }
 }
 
-pub(in crate::engine) fn rewrite_inputs(operation: &Operation) -> (&[Row], Option<&Key>) {
-    match operation {
-        Operation::Insert(p) | Operation::Upsert(p) => (std::slice::from_ref(&p.row), None),
-        Operation::InsertMany(p) => (p.rows.as_slice(), None),
-        Operation::Update(p) => (std::slice::from_ref(&p.values), Some(&p.key)),
-        Operation::Delete(p) => (&[][..], Some(&p.key)),
-        _ => unreachable!("row mutation"),
-    }
+/// How a task's memory is shared out.
+pub(super) struct Grants {
+    pub(super) reader: u64,
+    pub(super) writer: u64,
+    pub(super) metadata: u64,
+    /// The reader's and the writer's, for whoever runs without the other.
+    pub(super) both: u64,
 }
 
-fn input_memory((rows, key): (&[Row], Option<&Key>)) -> (u64, u64, u64) {
-    let payload = rows
-        .iter()
-        .map(|row| snapshot::row_payload(row) as u64)
-        .sum::<u64>();
-    let cells = rows.iter().map(|row| row.len() as u64).sum::<u64>();
-    // The operation, job copies and sorted references may coexist.
-    let bytes = 3 * (256 * rows.len() as u64 + 768 * cells + 4 * payload + key_bytes(key));
-    (rows.len() as u64, payload, bytes)
-}
-
-struct Memory {
+pub(super) struct Memory {
     reader: u64,
     writer: u64,
     metadata: u64,
@@ -64,13 +52,17 @@ struct Memory {
 }
 
 impl Memory {
-    fn estimate(
+    pub(super) fn estimate(
         table: &TableDescriptor,
         file: &PartitionFile,
-        inputs: (&[Row], Option<&Key>),
+        change: ChangeSize,
         target: PartitionSize,
     ) -> Result<Self, ProtocolError> {
-        let (edits, edit_payload, inputs) = input_memory(inputs);
+        let ChangeSize {
+            rows: edits,
+            payload: edit_payload,
+            memory: inputs,
+        } = change;
         let rows = file.row_count.checked_add(edits).ok_or_else(limit)?;
         let payload = file
             .payload_bytes
@@ -86,7 +78,7 @@ impl Memory {
             // single row. The retained path can reuse the decoder's grant.
             writer: (32 << 20) + 2 * working.min(2 * SEGMENT_BYTES) + 4 * encoded,
             metadata: PART_BYTES * rows
-                + if matches!(table.schema[&table.key], ColumnType::Utf8) {
+                + if table.key_type() == KeyType::Utf8 {
                     8 * payload
                 } else {
                     0
@@ -99,32 +91,57 @@ impl Memory {
     fn total(&self) -> u64 {
         self.reader + self.writer + self.metadata + self.inputs
     }
+
+    /// Shares of the task, or of all of it that the estimate asks for.
+    pub(super) fn grants(&self, task: Option<u64>) -> Result<Grants, ProtocolError> {
+        let available = task
+            .unwrap_or_else(|| self.total())
+            .checked_sub(self.inputs)
+            .ok_or_else(limit)?;
+        let metadata = self.metadata.min(available / 4);
+        let both = available - metadata;
+        let (reader, writer) = partition::split_read_memory(self.reader, self.writer, both);
+        Ok(Grants {
+            reader,
+            writer,
+            metadata,
+            both,
+        })
+    }
 }
 
 pub(in crate::engine) fn rewrite_memory(
     table: &TableDescriptor,
     file: &PartitionFile,
-    inputs: (&[Row], Option<&Key>),
+    change: ChangeSize,
     target: PartitionSize,
 ) -> Result<u64, ProtocolError> {
-    Ok(Memory::estimate(table, file, inputs, target)?.total())
+    Ok(Memory::estimate(table, file, change, target)?.total())
 }
 
 pub(in crate::engine) fn rewrite<P>(
     table: &TableDescriptor,
     file: &PartitionFile,
     bytes: Bytes,
-    operation: &Operation,
+    change: &Change,
     target: PartitionSize,
     begin: impl FnOnce(MutationResult, bool) -> Result<P, ProtocolError>,
     mut emit: impl FnMut(&mut P, EncodedPartition) -> Result<(), ProtocolError>,
 ) -> Result<P, ProtocolError> {
-    let memory = Memory::estimate(table, file, rewrite_inputs(operation), target)?;
-    let task = task_memory_limit().unwrap_or_else(|| memory.total());
-    let available = task.checked_sub(memory.inputs).ok_or_else(limit)?;
-    let metadata = memory.metadata.min(available / 4);
-    let available = available - metadata;
-    let (reader, writer) = partition::split_read_memory(memory.reader, memory.writer, available);
+    let operation = match change {
+        Change::Rows(operation) => operation,
+        Change::Columns(new) => {
+            return merge::rewrite_columns(table, file, bytes, new, target, begin, emit);
+        }
+    };
+    let size = ChangeSize::of(table, change)?;
+    let memory = Memory::estimate(table, file, size, target)?;
+    let Grants {
+        reader,
+        writer,
+        metadata,
+        both: available,
+    } = memory.grants(task_memory_limit())?;
 
     // Keep an ordinary shard rewrite on the existing path. Only a genuine
     // retained-decode limit switches to incremental replay of the same bytes.
@@ -181,18 +198,13 @@ fn edits<'a>(
     operation: &'a Operation,
     point: impl FnOnce(&Key) -> Result<Option<Row>, ProtocolError>,
 ) -> Result<(MutationResult, Vec<Edit<'a>>), ProtocolError> {
-    validate_row_mutation(table, operation)?;
+    operation.validate_for_table(table)?;
     let insert = |row: &'a Row| Edit {
         key: row_key(table, row),
         value: EditValue::Insert(row),
     };
     let result = match operation {
         Operation::Insert(p) => (MutationResult::Null, vec![insert(&p.row)]),
-        Operation::InsertMany(p) => {
-            let mut edits: Vec<_> = p.rows.iter().map(insert).collect();
-            edits.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-            (MutationResult::Count(edits.len()), edits)
-        }
         Operation::Upsert(p) => {
             let key = partition::row_key(table, &p.row);
             let unchanged = point(&key)?.is_some_and(|row| {
@@ -282,20 +294,19 @@ fn rewrite_bounded<P>(
         snapshot::scan_partition_batches(table, bytes, file, 0..table.schema.len(), |batch| {
             let keys = batch.column(key_index);
             for index in 0..batch.num_rows() {
-                let key = match table.schema[&table.key] {
-                    ColumnType::Int64 => RowKey::Int64(
+                let key = match table.key_type() {
+                    KeyType::Int64 => RowKey::Int64(
                         keys.as_any()
                             .downcast_ref::<Int64Array>()
                             .expect("validated int64 key")
                             .value(index),
                     ),
-                    ColumnType::Utf8 => RowKey::Utf8(
+                    KeyType::Utf8 => RowKey::Utf8(
                         keys.as_any()
                             .downcast_ref::<StringArray>()
                             .expect("validated utf8 key")
                             .value(index),
                     ),
-                    _ => unreachable!("validated primary key type"),
                 };
                 while edits.peek().is_some_and(|edit| edit.key < key) {
                     let edit = edits.next().expect("pending edit");

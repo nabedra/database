@@ -298,10 +298,6 @@ pub(super) struct PartitionBorrow {
 }
 
 impl PartitionBorrow {
-    pub(super) fn batches(&self) -> &[RecordBatch] {
-        self.entry.decoded.batches()
-    }
-
     pub(super) fn find(&self, key: &Key) -> Option<(&RecordBatch, usize)> {
         self.entry.decoded.find(key)
     }

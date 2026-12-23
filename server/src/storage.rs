@@ -24,7 +24,6 @@ pub use range_index::*;
     unused_imports,
     reason = "Internal join storage API awaits its runtime caller"
 )]
-pub(crate) use table_control::join_pins;
 pub use table_control::*;
 pub mod http;
 mod manifest;
@@ -81,6 +80,10 @@ impl ObjectKey {
     pub fn bootstrap() -> Self {
         Self("cluster/bootstrap.json".into())
     }
+    /// The machines of a database and the tokens that let new ones in.
+    pub fn machines() -> Self {
+        Self("cluster/machines.json".into())
+    }
     pub fn heartbeat(incarnation: Uuid) -> Self {
         Self(format!("cluster/heartbeats/{incarnation}.json"))
     }
@@ -116,12 +119,6 @@ impl ObjectKey {
     }
     pub fn table_head(table: Uuid) -> Self {
         Self(format!("table-control/heads/{table}.json"))
-    }
-    pub(super) fn join_pin_intent(attempt: Uuid) -> Self {
-        Self(format!(
-            "{}{attempt}.json",
-            listing::JOIN_PIN_INTENTS_PREFIX
-        ))
     }
     pub fn table_request(request: Uuid) -> Self {
         Self(format!("table-control/requests/{request}.json"))
@@ -165,6 +162,7 @@ impl ObjectKey {
         self.0 == "catalog.json"
             || self.0 == "cluster/control.json"
             || self.0 == "cluster/bootstrap.json"
+            || self.0 == "cluster/machines.json"
             || self.0.starts_with("cluster/heartbeats/")
             || self.0.starts_with("table-control/heads/")
             || self.0.starts_with("table-control/stream-pin-activity/")
@@ -204,6 +202,9 @@ impl ObjectKey {
         if path == "cluster/bootstrap.json" {
             return Ok(Self::bootstrap());
         }
+        if path == "cluster/machines.json" {
+            return Ok(Self::machines());
+        }
         if let Some(hash) = path
             .strip_prefix("decision-index/")
             .and_then(|s| s.strip_suffix(".bin"))
@@ -224,7 +225,6 @@ impl ObjectKey {
             ("table-control/requests/", Self::table_request),
             ("table-control/creates/", Self::table_create),
             (listing::NAMESPACE_PINS_PREFIX, Self::namespace_pin),
-            (listing::JOIN_PIN_INTENTS_PREFIX, Self::join_pin_intent),
             (listing::NAMESPACE_CURSORS_PREFIX, Self::namespace_cursor),
         ] {
             if let Some(id) = path
@@ -421,16 +421,6 @@ pub trait ObjectStore: Send + Sync {
         async { Err(StorageError::Unavailable) }
     }
 
-    /// Adapters with separately deployed maintenance allowlists can check
-    /// join-intent discovery and exact-version lookup before admission.
-    fn preflight_join_cleanup(
-        &self,
-        _prefix: &str,
-        _fresh_key: &str,
-    ) -> impl Future<Output = Result<(), StorageError>> + Send {
-        async { Ok(()) }
-    }
-
     /// Idempotent removal of the exact key/version, without making a delete marker.
     fn delete_version(
         &self,
@@ -463,46 +453,6 @@ pub struct Storage<B> {
     name_stage_witnesses: table_control::NameStageWitnesses,
 }
 
-struct CheckedReads<'a, B, F> {
-    backend: &'a B,
-    check: F,
-}
-
-impl<B, F, Fut> ObjectStore for CheckedReads<'_, B, F>
-where
-    B: ObjectStore,
-    F: Fn() -> Fut + Send + Sync,
-    Fut: Future<Output = Result<(), StorageError>> + Send,
-{
-    async fn get(&self, key: &str) -> Result<Download, StorageError> {
-        (self.check)().await?;
-        self.backend.get(key).await
-    }
-
-    async fn authorize_get(&self, key: &str) -> Result<(), ObjectAccessError> {
-        (self.check)().await.map_err(ObjectAccessError::Storage)?;
-        self.backend.authorize_get(key).await
-    }
-
-    async fn preflight_join_cleanup(
-        &self,
-        prefix: &str,
-        fresh_key: &str,
-    ) -> Result<(), StorageError> {
-        (self.check)().await?;
-        self.backend.preflight_join_cleanup(prefix, fresh_key).await
-    }
-
-    async fn put(
-        &self,
-        _key: &str,
-        _bytes: Vec<u8>,
-        _condition: WriteCondition<'_>,
-    ) -> Result<String, StorageError> {
-        Err(StorageError::Unavailable)
-    }
-}
-
 impl<B: ObjectStore> Storage<B> {
     pub fn new(backend: B, namespace: Namespace) -> Self {
         Self {
@@ -518,20 +468,6 @@ impl<B: ObjectStore> Storage<B> {
     }
     pub fn backend(&self) -> &B {
         &self.backend
-    }
-
-    pub(crate) fn checked_reads<'a, F, Fut>(&'a self, check: F) -> Storage<impl ObjectStore + 'a>
-    where
-        F: Fn() -> Fut + Send + Sync + 'a,
-        Fut: Future<Output = Result<(), StorageError>> + Send,
-    {
-        Storage::new(
-            CheckedReads {
-                backend: &self.backend,
-                check,
-            },
-            self.namespace.clone(),
-        )
     }
 
     pub async fn read(&self, key: &ObjectKey, max_bytes: usize) -> Result<Object, StorageError> {
@@ -597,7 +533,7 @@ impl<B: ObjectStore> Storage<B> {
                 format_version: u32,
             }
             if decision::object::<Version>(&object.bytes, MAX_CATALOG_BYTES)
-                .is_ok_and(|version| matches!(version.format_version, 7 | TABLE_NAMESPACE_FORMAT))
+                .is_ok_and(|version| (7..=TABLE_NAMESPACE_FORMAT).contains(&version.format_version))
             {
                 Err(StorageError::UnsupportedCatalog)
             } else {

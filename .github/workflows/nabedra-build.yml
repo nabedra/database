@@ -11,10 +11,8 @@
 #   o02         O01 ORM parity and O02 engine identity with an OLAP server and the engine matrix, per mode (+ T02), and OLAP aggregates through the Python ORM
 #   growth      O16 and O26 on the shared build, O21 and O28 on one opt-level-1 build, per mode
 #   rep1        REP1-REP5 process suites: scale, rollback, restart, replacement check, abandon, wipe, data trust
-#   rep4-mixed  builds the pre-execution worker and tests mixed-version enrollment
 #   o22         adds O22 to `scenarios` (focused O22, per mode)
 #   blackhole   AZ1/AZ2 RF3 packet-drop failover fixture (O06/O18)
-#   migrate     MIG1/MIG2 RocksDB-era RF3 archive export and restore
 #   live3, live3-fixture  LIVE3 Linux release binaries per engine; the library test executable
 #   campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1  long, image and measurement jobs
 #   ab, insn    paired docs/testing/perf specs (ab_specs, default all) and Callgrind counts of ab_base
@@ -56,12 +54,8 @@ on:
         description: Run broad base jobs in addition to the selected checks
         type: boolean
         default: false
-      live3_join_preview:
-        description: With jobs=live3, build only the opt-in OLAP join preview for three-node qualification
-        type: boolean
-        default: false
       jobs:
-        description: "Comma-separated opt-in jobs: direct, acceptance, o02, growth, rep1, rep4-mixed, o22, blackhole, migrate, live3, live3-fixture, campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1, ab, insn, engine-tests, check-tests, features, clippy, quarantine, fuzz, mutants"
+        description: "Comma-separated opt-in jobs: direct, acceptance, o02, growth, rep1, o22, blackhole, live3, live3-fixture, campaign, docker, memory, bench, perf, g7, gc1, perf1, snap1, ab, insn, engine-tests, check-tests, features, clippy, quarantine, fuzz, mutants"
         type: string
         default: ""
       ab_base:
@@ -182,7 +176,7 @@ jobs:
             [[ "$REPEAT" =~ ^[0-9]+$ ]] && [ "$REPEAT" -ge 1 ] && [ "$REPEAT" -le 200 ] || fail "repeat must be 1-200"
             [[ "$FUZZ_SECONDS" =~ ^[0-9]+$ ]] && [ "$FUZZ_SECONDS" -ge 1 ] || fail "fuzz_seconds must be a positive integer"
           fi
-          known=",direct,acceptance,o02,growth,rep1,rep4-mixed,o22,blackhole,migrate,live3,live3-fixture,campaign,docker,memory,bench,perf,g7,gc1,perf1,snap1,ab,insn,engine-tests,check-tests,features,clippy,quarantine,fuzz,mutants,"
+          known=",direct,acceptance,o02,growth,rep1,o22,blackhole,live3,live3-fixture,campaign,docker,memory,bench,perf,g7,gc1,perf1,snap1,ab,insn,engine-tests,check-tests,features,clippy,quarantine,fuzz,mutants,"
           selected=","
           add() { [[ "$selected" == *",$1,"* ]] || selected+="$1,"; }
           has() { [[ "$selected" == *",$1,"* ]]; }
@@ -228,7 +222,7 @@ jobs:
           fi
           pr_has() { [[ "$pr_jobs" == *",$1,"* ]]; }
           build=false
-          for job in direct acceptance o02 growth rep1 rep4-mixed blackhole live3-fixture quarantine; do
+          for job in direct acceptance o02 growth rep1 blackhole live3-fixture quarantine; do
             has "$job" && build=true
           done
           if [ "$BASE" = true ] || pr_has oltp || [ "$has_scenarios" = true ]; then build=true; fi
@@ -290,7 +284,8 @@ jobs:
           [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ab_base must be a full 40-character commit, got '$base'"; exit 1; }
           # spec:target, one leg each; ab_specs selects a subset (default all).
           all="cache/get-hit:cache events/publish:events olap/streaming:olap olap/streaming-sparse:olap olap/namespace:olap"
-          all+=" oltp/point-update:oltp oltp/queued-update:oltp kv/store:kv sim/oltp-seeds:sim"
+          all+=" oltp/point-update:oltp oltp/queued-update:oltp oltp/requests:oltp oltp/requests-queued:oltp"
+          all+=" kv/store:kv sim/oltp-seeds:sim"
           if [[ ",$AB_SPECS," == *",olap/namespace-cleanup,"* ]]; then
             all+=" olap/namespace-cleanup:olap"
           fi
@@ -902,7 +897,7 @@ jobs:
           lint -p nabedra-database --all-targets --no-default-features --features cache
           lint -p nabedra-database --all-targets --no-default-features --features cache,test-hooks
           lint -p nabedra-rt --all-targets
-          for crate in protocol resources oltp-types transport oltp-storage; do
+          for crate in protocol resources swim oltp-types transport oltp-storage; do
             if [ -f "$crate/Cargo.toml" ]; then
               lint -p "nabedra-$crate" --all-targets
             fi
@@ -1925,7 +1920,7 @@ jobs:
 
   # REP1-REP5 worker recovery process suites on the shared build, one invocation each: SCALE1's scale,
   # direct-mode rollback, retained restart, system replacement and REP5's abandon, wipe and data-trust
-  # replacement variants. replacement-mixed needs the pre-execution binary and runs in rep4-mixed.
+  # replacement variants.
   rep1:
     name: REP1 worker recovery, rollback, restart and replacement
     needs: [revision, build]
@@ -1961,74 +1956,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: oltp-rep1-process-logs
-          path: oltp-rep1-*.log
-          if-no-files-found: ignore
-          retention-days: 14
-
-  # REP4: mixed-version enrollment. Builds the pre-execution worker (3b77bce) in its own target,
-  # enrolls it next to this commit's server from the shared build, and runs clippy on both sides.
-  rep4-mixed:
-    name: REP4 mixed-version enrollment (pre-execution worker)
-    needs: [revision, build]
-    if: contains(needs.revision.outputs.jobs, ',rep4-mixed,')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      LEGACY_BASE: 3b77bced7c8d6aa5decb25e58e5f428b7dc18ce2
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TESTED_SHA }}
-      - name: Toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c clippy && rustup default "$RUST_TOOLCHAIN"
-          test "$(rustc --version | cut -d' ' -f2)" = "$RUST_TOOLCHAIN" || { echo "rust-toolchain.toml disagrees with RUST_TOOLCHAIN" >&2; exit 1; }
-      # Restore only: the OLTP dependency cache, for this commit's clippy.
-      - name: Restore Cargo cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/cargo-cache
-          key: oltp-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('server/Cargo.lock', 'server/Cargo.toml', 'server/kv/Cargo.toml') }}
-          restore-keys: oltp-${{ env.RUST_TOOLCHAIN }}-
-      - name: Use restored target
-        run: if [ -d ~/cargo-cache/target ]; then mv ~/cargo-cache/target server/target; fi
-      - uses: actions/download-artifact@v4
-        with:
-          name: oltp-bins
-      - name: Unpack the shared build
-        run: |
-          tar -I zstd -xf oltp-bins.tar.zst && rm oltp-bins.tar.zst
-          grep -qx "source=$TESTED_SHA" bins-source.txt || { echo "::error::the shared build is not $TESTED_SHA"; exit 1; }
-          lib=$(awk -F'\t' '$1 == "lib" {print $3}' bins.tsv)
-          echo "NABEDRA_TEST_EXE=$GITHUB_WORKSPACE/$lib" >> "$GITHUB_ENV"
-          echo "NABEDRA_BIN=$GITHUB_WORKSPACE/server/target/debug/nabedra-db" >> "$GITHUB_ENV"
-      - name: Build the pre-execution worker
-        run: |
-          git fetch --no-tags --depth=1 origin "$LEGACY_BASE"
-          mkdir -p "$RUNNER_TEMP/rep4/source"
-          git archive "$LEGACY_BASE" | tar -x -C "$RUNNER_TEMP/rep4/source"
-          CARGO_TARGET_DIR="$RUNNER_TEMP/rep4/target" cargo build --manifest-path "$RUNNER_TEMP/rep4/source/server/Cargo.toml" \
-            --locked --no-default-features --features oltp --bin nabedra-db
-      - name: Mixed-version enrollment and clippy on both sides
-        run: |
-          set -o pipefail
-          status=0
-          cp "$NABEDRA_BIN" "$RUNNER_TEMP/rep4/current-nabedra-db"
-          python3 server/tests/oltp_recovery_operations.py --suite replacement-mixed \
-            --binary "$RUNNER_TEMP/rep4/current-nabedra-db" --test-executable "$NABEDRA_TEST_EXE" \
-            --legacy-binary "$RUNNER_TEMP/rep4/target/debug/nabedra-db" 2>&1 | tee oltp-rep1-replacement-mixed.log || status=1
-          CARGO_TARGET_DIR="$RUNNER_TEMP/rep4/target" cargo clippy --manifest-path "$RUNNER_TEMP/rep4/source/server/Cargo.toml" \
-            --locked --no-default-features --features oltp --lib 2>&1 | tee oltp-rep1-replacement-baseline-clippy.log || status=1
-          cargo clippy --manifest-path server/Cargo.toml --locked --no-default-features --features oltp --lib \
-            2>&1 | tee oltp-rep1-replacement-clippy.log || status=1
-          exit "$status"
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: oltp-rep4-mixed-logs
           path: oltp-rep1-*.log
           if-no-files-found: ignore
           retention-days: 14
@@ -2073,68 +2000,6 @@ jobs:
           name: az1-failover
           path: az1-evidence
           if-no-files-found: ignore
-          retention-days: 14
-
-  # MIG1/MIG2: export a RocksDB-era RF3 cluster (b29a178, built in its own checkout) with the
-  # unmodified ORMs and restore it on this commit's native release server.
-  migrate:
-    name: RocksDB-era OLTP archive upgrade (MIG2)
-    needs: revision
-    if: contains(needs.revision.outputs.jobs, ',migrate,')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TESTED_SHA }}
-      - uses: actions/checkout@v4
-        with:
-          ref: b29a17847d6861040234d767396e6cceb10187f4
-          path: legacy-release
-          persist-credentials: false
-      - name: Toolchain
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
-          test "$(rustc --version | cut -d' ' -f2)" = "$RUST_TOOLCHAIN" || { echo "rust-toolchain.toml disagrees with RUST_TOOLCHAIN" >&2; exit 1; }
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Legacy export retry regression
-        run: python server/tests/test_oltp_upgrade_export.py -v
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Build the native OLTP binary
-        run: cargo build --manifest-path server/Cargo.toml --locked --release --no-default-features --features oltp --bin nabedra-db
-      - name: Build the pinned old OLTP binary in its own checkout
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang libclang-dev cmake
-          cd legacy-release
-          git rev-parse HEAD
-          cargo build --manifest-path server/Cargo.toml --locked --release --no-default-features --features oltp --bin nabedra-db
-      - name: Build the unmodified ORMs
-        run: |
-          python -m pip install --quiet 'httpx>=0.27,<1'
-          cd orm/typescript
-          npm ci --no-audit --no-fund
-          npm run build
-      - name: Export and restore the RF3 cluster
-        timeout-minutes: 80
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          set -o pipefail
-          mkdir -p artifacts/migration
-          python server/tests/oltp_upgrade_acceptance.py \
-            --old-binary legacy-release/server/target/release/nabedra-db \
-            --new-binary server/target/release/nabedra-db --output artifacts/migration \
-            2>&1 | tee artifacts/migration/run.log
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: mig2-evidence
-          path: artifacts/migration
           retention-days: 14
 
   # Selected OLTP acceptance scenarios on the shared build, one job per scenario and mode.
@@ -2702,7 +2567,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: ${{ fromJSON(inputs.live3_join_preview && '["olap"]' || '["oltp","olap","cache"]') }}
+        engine: [oltp, olap, cache]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -2710,26 +2575,22 @@ jobs:
       - name: Build and identify the release binary
         env:
           ENGINE: ${{ matrix.engine }}
-          JOIN_PREVIEW: ${{ inputs.live3_join_preview || false }}
         run: |
           test "$(rustc --version | cut -d' ' -f2)" = "$RUST_TOOLCHAIN"
-          features="$ENGINE"
-          if [ "$JOIN_PREVIEW" = true ]; then features="olap,olap-join-preview"; fi
-          cargo build --locked --manifest-path server/Cargo.toml --release --no-default-features --features "$features" --bin nabedra-db
+          cargo build --locked --manifest-path server/Cargo.toml --release --no-default-features --features "$ENGINE" --bin nabedra-db
           mkdir live3-bin
           cp server/target/release/nabedra-db live3-bin/
           cd live3-bin
           sha256sum nabedra-db > SHA256SUMS
           {
             printf 'source=%s\nengine=%s\n' "$TESTED_SHA" "$ENGINE"
-            printf 'features=%s\n' "$features"
             rustc --version
             ./nabedra-db --version
             ldd nabedra-db
           } | tee build.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: live3-${{ matrix.engine }}${{ inputs.live3_join_preview && '-join-preview' || '' }}
+          name: live3-${{ matrix.engine }}
           path: live3-bin
           retention-days: 7
 

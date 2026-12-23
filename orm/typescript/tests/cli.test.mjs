@@ -33,10 +33,9 @@ test("CLI preserves grouped commands, version output and protected init", async 
     "--region", "us-east-1", "--non-interactive", "--threads-per-worker", "3"]
   const { config, auth_file: auth } = JSON.parse((await launch(...args)).stdout)
   const configBytes = await readFile(config)
-  // The 0.3.0 server defaults, which fit a 4 GiB host and a 64 MiB table; threads override.
-  assert.deepEqual(JSON.parse(configBytes).worker.resources, { max_threads: 3, memory_limit_bytes: 3 * 2 ** 30,
+  // Only the threads are a limit: more memory than a machine has.
+  assert.deepEqual(JSON.parse(configBytes).worker.resources, { max_threads: 3, memory_limit_bytes: 2 ** 50,
     task_memory_limit_bytes: 2 ** 30, control_memory_reserve_bytes: 256 * 2 ** 20 })
-  assert.equal(JSON.parse(configBytes).worker.partition_slots, 3)
   assert.notEqual(JSON.parse(configBytes).auth_file, "")
   const credentials = Object.values(JSON.parse(await readFile(auth)))
   assert.equal(new Set(credentials).size, 3)
@@ -75,10 +74,13 @@ test("serve resource overrides always give a valid config", async t => {
     enrollment_token: "C".repeat(43) }), { mode: 0o600 })
   const base = example("fixed", s3Storage("s3://test-bucket/db/", "eu-west-1"), auth)
   // A valid config with a 2 GiB queue and no resources block (PR #203 review).
-  delete base.worker.resources
-  base.worker.execution = { max_workers_per_request: 4, max_pending_requests: 64, max_queue_bytes_per_replica: 2 * 2 ** 30,
+  const execution = { max_workers_per_request: 4, max_pending_requests: 64, max_queue_bytes_per_replica: 2 * 2 ** 30,
     max_retained_result_bytes_per_worker: 64 * 2 ** 20, result_retention_ms: 60000,
     queue_replication: "all_ready_workers", queue_lifetime: "live_cluster", partition_size: "64 MiB" }
+  base.worker.execution = execution
+  // The server runs a machine of OLAP from the file itself, so that only an OLTP config changes.
+  const oltp = { version: 1, engine: "oltp", bind: "127.0.0.1:0", database: "app", auth_file: auth,
+    topology: { mode: "local", data_dir: join(directory, "data") }, worker: { execution } }
   const memory = { max_threads: 2, memory_limit_bytes: 4 * 2 ** 30, task_memory_limit_bytes: 2 ** 30,
     control_memory_reserve_bytes: 256 * 2 ** 20 }
   const fallback = { memory_limit_bytes: 8 * 2 ** 30, task_memory_limit_bytes: 512 * 2 ** 20,
@@ -88,18 +90,17 @@ test("serve resource overrides always give a valid config", async t => {
     ["memory only", memory, [], memory],
     ["both", memory, ["--threads-per-worker", "6"], { ...memory, max_threads: 6 }]]
   for (const [name, resources, flags, expected] of cases) {
-    const config = structuredClone(base)
+    const config = structuredClone(oltp)
     if (resources) config.worker.resources = { ...resources }
     validate(config)
     const path = join(directory, name.replace(" ", "-") + ".json")
     const capture = join(directory, name.replace(" ", "-") + ".api.json")
     await writeFile(path, JSON.stringify(config))
-    await run(process.execPath, [cli, "database", "serve", "--config", path, "--local-workers", "0", ...flags],
+    await run(process.execPath, [cli, "database", "serve", "--config", path, ...flags],
       { cwd: directory, env: { ...process.env, NABEDRA_SERVER_BINARY: binary, CAPTURE: capture } }).catch(() => {})
     const actual = JSON.parse(await readFile(capture, "utf8"))
     validate(actual)
     assert.deepEqual(actual.worker.resources, expected, name)
-    if (flags.length) assert.equal(actual.worker.partition_slots, Number(flags[1]), name)
   }
   // The CLI applies the server's memory rule and says what to change.
   const small = structuredClone(base)
@@ -111,4 +112,17 @@ test("serve resource overrides always give a valid config", async t => {
     { cwd: directory, env: { ...process.env, NABEDRA_SERVER_BINARY: binary, CAPTURE: capture } }),
   error => error.code === 2 && error.stderr.includes("nabedra: worker.resources.memory_limit_bytes is 3221225472"))
   assert(!existsSync(capture))
+  // The same words in both languages: the server has these commands.
+  await writeFile(binary, `#!/bin/sh\n[ "$1" = --version ] && { printf 'nabedra-db ${server} olap\\n'; exit 0; }\n`
+    + "echo \"$@\"\nexit 23\n", { mode: 0o700 })
+  await writeFile(join(directory, "nabedra-database.json"), JSON.stringify(base))
+  const config = join(directory, "nabedra-database.json")
+  for (const [given, expected] of [
+    [["serve", "--cold-start", "--cluster-name", "MeshDB"], `serve --config ${config} --cluster-name MeshDB --cold-start`],
+    [["invite", "--reusable", "--until", "2030-01-31"]], [["join", "10.0.0.1:8000", "--token-stdin"]],
+    [["machines", "--json"]], [["leave"]]]) {
+    await assert.rejects(run(process.execPath, [cli, "database", ...given],
+      { cwd: directory, env: { ...process.env, NABEDRA_SERVER_BINARY: binary } }),
+    error => error.code === 23 && error.stdout === `machine ${expected ?? given.join(" ")}\n`, given[0])
+  }
 })

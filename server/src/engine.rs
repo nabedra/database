@@ -2,20 +2,9 @@
 //! Success values serialize directly as wire data; HTTP owns response envelopes.
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
-pub(crate) mod aggregate;
-// The admitted join caller will use this internal operator after cursor qualification.
-#[allow(dead_code)]
-pub(crate) mod equijoin;
-// This internal spill operator is separate from durable cursor admission.
-#[allow(dead_code)]
-pub(crate) mod external_join;
 mod identified;
 mod job;
-#[allow(
-    dead_code,
-    reason = "Internal join executor is gated on cursor qualification"
-)]
-pub(crate) mod join_execution;
+mod kept_files;
 pub(crate) use job::{
     CapturedInput, job_memory_bytes, prepare_captured, prepared_control_memory, run_captured,
     run_prepared,
@@ -23,28 +12,21 @@ pub(crate) use job::{
 mod mutation;
 mod partition;
 mod partition_cache;
-mod query;
+pub(crate) mod plan;
+mod point;
 mod read;
-pub(crate) mod stream;
 mod write;
 pub(crate) use write::splice_shard;
 
-pub use aggregate::AggregateRow;
 pub(crate) use identified::operation_table_id;
+pub(crate) use kept_files::KeptFiles;
 pub use mutation::MutationResult;
 pub(crate) use mutation::{
-    create_descriptor, evolve_snapshot, staged_part_memory, validate_row_mutation,
+    Change, ChangeSize, create_descriptor, evolve_snapshot, staged_part_memory,
 };
-use nabedra_protocol::ExactCount;
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
 use partition_cache::PartitionCache;
-pub(crate) use query::{
-    collect_candidate_limit, explain as explain_query, limit_count, merge_collect_candidates,
-    reduce_collect, retained_collect_table,
-};
-pub(crate) use query::{compare_rows, matches_filter};
-pub(crate) use read::index_count;
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -76,27 +58,41 @@ impl Engine<crate::storage::S3Store> {
         let mut engine = Self::new(storage, worker_pool, partition_size);
         if engine.storage().backend().is_worker_owned() {
             engine.install_standalone_partition_cache(execution)?;
+            engine.install_kept_files(execution)?;
         }
         Ok(engine)
     }
 }
 
+fn public_descriptor<S: serde::Serializer>(
+    table: &TableDescriptor,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    table.clone().public().serialize(serializer)
+}
+
+fn public_descriptors<S: serde::Serializer>(
+    tables: &[TableDescriptor],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(tables.iter().map(|table| table.clone().public()))
+}
+
 /// Owned success data without an operation tag or response envelope.
 /// Descriptors serve create/describe, descriptors arrays serve list, and Null
 /// serves drop. Mutation preserves insert/upsert null, batch count and found bool.
-/// Row serves get, Rows and AggregateRows serve collect, Count serves count, and Explain serves explain.
+/// Row serves get and Explain serves explain. The rows of a query are written elsewhere.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ExecuteResult {
+    #[serde(serialize_with = "public_descriptor")]
     Descriptor(TableDescriptor),
+    #[serde(serialize_with = "public_descriptors")]
     Descriptors(Vec<TableDescriptor>),
     TableListPage(TableListPage),
     Null,
     Mutation(MutationResult),
     Row(Option<Row>),
-    Rows(Vec<Row>),
-    AggregateRows(Vec<AggregateRow>),
-    Count(ExactCount),
     Explain(String),
 }
 
@@ -106,6 +102,7 @@ pub struct Engine<B: ObjectStore> {
     worker_pool: WorkerPool,
     partition_size: PartitionSize,
     partition_cache: Option<Arc<PartitionCache>>,
+    kept_files: Option<Arc<KeptFiles>>,
 }
 
 impl<B: ObjectStore> Clone for Engine<B> {
@@ -115,6 +112,7 @@ impl<B: ObjectStore> Clone for Engine<B> {
             worker_pool: self.worker_pool.clone(),
             partition_size: self.partition_size,
             partition_cache: self.partition_cache.clone(),
+            kept_files: self.kept_files.clone(),
         }
     }
 }
@@ -132,6 +130,7 @@ impl<B: ObjectStore> Engine<B> {
             worker_pool,
             partition_size,
             partition_cache: None,
+            kept_files: None,
         }
     }
 
@@ -159,11 +158,35 @@ impl<B: ObjectStore> Engine<B> {
         Ok(bytes)
     }
 
-    pub(crate) fn partition_cache_reserved_bytes(&self) -> u64 {
-        match &self.partition_cache {
-            Some(cache) => cache.reserved_bytes(),
-            _ => 0,
+    /// Keeps the files that queries read, in the memory that the partition cache leaves.
+    #[cfg(feature = "s3")]
+    fn install_kept_files(
+        &mut self,
+        execution: &crate::config::ExecutionConfig,
+    ) -> Result<(), ProtocolError> {
+        let resources = self.worker_pool.resources();
+        let budget = crate::config::StandaloneQueueBudget::new(execution, resources)?;
+        let left = budget
+            .cache_headroom(resources)
+            .saturating_sub(self.cache_reserved_bytes());
+        let bytes = KeptFiles::envelope(resources.memory_limit_bytes, left);
+        if bytes > 0
+            && let Ok(charge) = self.worker_pool.scheduler().charge_memory(0, bytes)
+        {
+            self.kept_files = Some(KeptFiles::new(charge));
         }
+        Ok(())
+    }
+
+    pub(crate) fn cache_reserved_bytes(&self) -> u64 {
+        let partitions = self.partition_cache.as_ref();
+        let files = self.kept_files.as_ref();
+        partitions.map_or(0, |cache| cache.reserved_bytes())
+            + files.map_or(0, |files| files.reserved_bytes())
+    }
+
+    fn kept_files(&self) -> Option<&Arc<KeptFiles>> {
+        self.kept_files.as_ref()
     }
 
     fn partition_cache(&self) -> Option<&Arc<PartitionCache>> {
@@ -400,7 +423,7 @@ pub(crate) async fn list_descriptors<B: ObjectStore>(
             }
             check_descriptor_fence(&head, fence)?;
             let descriptor = &head.snapshot().descriptor;
-            let entry_bytes = query::body_size(descriptor)?;
+            let entry_bytes = body_size(descriptor)?;
             bytes = bytes
                 .checked_add(entry_bytes + usize::from(!result.is_empty()))
                 .filter(|bytes| *bytes <= protocol::MAX_BODY_BYTES - 128)
@@ -430,6 +453,24 @@ pub(crate) async fn open_accounted_index<'a, B: ObjectStore>(
         .open_range_index_charged(table, head, head.key_type, scratch)
         .await
         .map_err(partition::storage_failure)
+}
+
+/// The bytes of a value as JSON, without keeping them.
+fn body_size(value: &impl Serialize) -> Result<usize, ProtocolError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)
+        .map_err(|_| failure(ErrorCode::InternalError, "result serialization failed"))?;
+    Ok(count.0)
 }
 
 fn failure(code: ErrorCode, message: &str) -> ProtocolError {

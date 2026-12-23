@@ -43,7 +43,9 @@ use crate::{
             WorkerEnrollment, WorkerIdentity,
         },
     },
-    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError, TableDescriptor, TableFormat},
+    protocol::{
+        ColumnType, ErrorCode, Key, Outcome, ProtocolError, Schema, TableDescriptor, TableFormat,
+    },
 };
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use sha2::{Digest as _, Sha256};
@@ -213,7 +215,7 @@ fn descriptor(table: Uuid) -> TableDescriptor {
     TableDescriptor {
         id: table,
         name: "items".into(),
-        schema: BTreeMap::from([
+        schema: Schema::from_iter(vec![
             ("id".to_string(), ColumnType::Int64),
             ("value".to_string(), ColumnType::Int64),
             ("tag".to_string(), ColumnType::Utf8),
@@ -312,7 +314,7 @@ impl Cluster {
                 dir.0.join(format!("pool{node}")),
                 PoolIdentity {
                     engine: "oltp".into(),
-                    pool_format_version: 2,
+                    pool_format_version: crate::oltp::pool::POOL_FORMAT_VERSION,
                     cluster_id,
                     worker_id: worker.worker_id,
                     pool_id: members[&node].pool_id,
@@ -540,7 +542,8 @@ impl Cluster {
         operation: &str,
         payload: serde_json::Value,
     ) -> DirectResponse {
-        self.run(voter, nabedra_rt::ids::uuid_v4(), operation, payload).await
+        self.run(voter, nabedra_rt::ids::uuid_v4(), operation, payload)
+            .await
     }
     fn row_key(&self, id: i64) -> MvccKey {
         MvccKey::Row {
@@ -681,7 +684,7 @@ async fn direct_admission_rejects_null_updates() {
     assert_eq!(error.outcome, Outcome::NotApplied);
     assert_eq!(
         error.message.as_str(),
-        "null row values are only supported by the OLAP engine"
+        "column \"value\": its type int can't be empty"
     );
 }
 
@@ -775,10 +778,8 @@ async fn o03_d01_point_operations_commit_one_entry_each_and_match_queued_results
         ),
         (
             "table.insert_many",
-            serde_json::json!({"rows": [
-            {"id": 7, "value": 70, "tag": "x", "score": 1.0},
-            {"id": -3, "value": -30, "tag": "y", "score": 2.0},
-            {"id": i64::MAX, "value": 0, "tag": "z", "score": 3.0}]}),
+            serde_json::json!({"columns": ["id", "value", "tag", "score"], "values": [
+                [7, -3, i64::MAX], [70, -30, 0], ["x", "y", "z"], [1.0, 2.0, 3.0]]}),
             "3",
             true,
         ),
@@ -2744,7 +2745,8 @@ async fn o06_d05_rd1_a_leader_without_a_quorum_serves_no_read() {
     }
     assert!(
         !matches!(
-            nabedra_rt::time::timeout(Duration::from_secs(5), consensus.lease_read_position()).await,
+            nabedra_rt::time::timeout(Duration::from_secs(5), consensus.lease_read_position())
+                .await,
             Ok(Ok(_))
         ),
         "no lease position without a quorum"

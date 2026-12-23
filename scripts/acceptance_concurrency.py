@@ -4,8 +4,6 @@
 Import and --help are inert. Live execution requires bootstrap, the public ORM,
 a built server and AWS CLI. All remote fixtures remain in the allocated prefix.
 """
-from __future__ import annotations
-
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -211,7 +209,7 @@ class _SnapshotReader:
                 'last_magic': 'PAR1', 'footer_length_sane': True}
 
 
-def _concurrent_insert(server, table, c, record):
+def _concurrent_insert(server, model, table_id, c, record):
     from nabedra import Database
 
     barrier = Barrier(_CLIENTS, timeout=_BARRIER_TIMEOUT)
@@ -226,9 +224,9 @@ def _concurrent_insert(server, table, c, record):
     def worker(index):
         try:
             client = Database(url=server.api_url, token=server.private_token, timeout=30)
-            own_table = client.table(table.name)
-            require(own_table.id == table.id)
-            rows = [{'id': f'client_{index}_{i}', 'value': index * _BATCH + i}
+            own_table = client.table(model)
+            require(own_table.describe().id == table_id)
+            rows = [model(id=f'client_{index}_{i}', value=index * _BATCH + i)
                     for i in range(_BATCH)]
             barrier.wait()
             if cancelled.is_set() or failed.is_set():
@@ -269,50 +267,59 @@ def _concurrent_insert(server, table, c, record):
 
 
 def _scenario(server, reader, c, record):
-    from nabedra import Database, NotFoundError
+    from nabedra import Column, Database, Model, NotFoundError, Row, col
+
+    class ConcurrentRow(Model, table='concurrent_rows', key='id'):
+        id: Column[str]
+        value: Column[int]
+
+    class ReplaceableRow(ConcurrentRow, table='replaceable_rows'):
+        pass
 
     db = Database(url=server.api_url, token=server.private_token)
-    schema = {'id': str, 'value': int}
-    main = c.table(db, 'concurrent_rows', schema, 'id')
-    seed = {'id': 'seed', 'value': -1}
+    main = c.table(db, ConcurrentRow)
+    main_id = main.describe().id
+    seed = ConcurrentRow(id='seed', value=-1)
     c.equal('seed_main', lambda: main.insert(seed), None)
     c.count(main, 1)
-    old = c.table(db, 'replaceable_rows', schema, 'id')
-    old_row = {'id': 'retained', 'value': 7}
-    c.equal('seed_disposable', lambda: old.insert(old_row), None)
-    c.count(old, 1)
-    old_query = old.query()
-    old_id = old.id
-    c.equal('old_query_before_drop', old_query.collect, [old_row])
+    replaceable = c.table(db, ReplaceableRow)
+    c.equal('seed_disposable', lambda: replaceable.insert(ReplaceableRow(id='retained', value=7)), None)
+    c.count(replaceable, 1)
+    old_id = replaceable.describe().id
+    # By its id, a handle stays with this table. By its model it finds the newest one.
+    old = db.table_by_id(old_id)
+    old_query = old.order_by(col.id)
+    c.equal('old_query_before_drop', old_query.collect, [Row({'id': 'retained', 'value': 7})])
     baseline_revision, baseline_objects, baseline_refs = c.call('capture_populated_snapshots',
-        lambda: reader.catalog({main.name: (main.id, 1), old.name: (old.id, 1)}))
-    _concurrent_insert(server, main, c, record)
-    expected = [seed] + [{'id': f'client_{index}_{i}', 'value': index * _BATCH + i}
+        lambda: reader.catalog({main.name: (main_id, 1), old.name: (old_id, 1)}))
+    _concurrent_insert(server, ConcurrentRow, main_id, c, record)
+    expected = [seed] + [ConcurrentRow(id=f'client_{index}_{i}', value=index * _BATCH + i)
                         for index in range(_CLIENTS) for i in range(_BATCH)]
-    expected.sort(key=lambda row: row['id'])
-    c.equal('concurrent_exact_rows', lambda: main.query().order_by('id').collect(), expected)
-    c.equal('concurrent_exact_keys', lambda: main.query().select('id').order_by('id').collect(),
-            [{'id': row['id']} for row in expected])
+    expected.sort(key=lambda row: row.id)
+    c.equal('concurrent_exact_rows', main.order_by(ConcurrentRow.id).collect, expected)
+    c.equal('concurrent_exact_keys', main.select(ConcurrentRow.id).order_by(ConcurrentRow.id).collect,
+            [Row({'id': row.id}) for row in expected])
     c.count(main, len(expected))
     c.equal('drop_disposable', old.drop, None)
     c.fixture(old)['state'] = 'dropped_snapshot_retained'
-    new = c.table(db, old.name, schema, 'id')
-    c.call('new_immutable_id', lambda: require(new.id != old_id))
-    new_row = {'id': 'retained', 'value': 99}
+    new = c.table(db, ReplaceableRow)
+    new_id = new.describe().id
+    c.call('new_immutable_id', lambda: require(new_id != old_id))
+    new_row = ReplaceableRow(id='retained', value=99)
     c.equal('seed_recreated', lambda: new.insert(new_row), None)
-    c.equal('old_handle_keeps_id', lambda: old.id, old_id)
+    c.equal('old_handle_keeps_id', lambda: old.describe().id, old_id)
     c.error('old_get_not_found', lambda: old.get('retained'), NotFoundError, 'not_found', 404)
     c.error('old_query_not_found', old_query.collect, NotFoundError, 'not_found', 404)
     c.error('old_mutation_not_found', lambda: old.update('retained', {'value': 100}),
             NotFoundError, 'not_found', 404)
-    c.equal('recreated_data_unchanged', lambda: new.query().collect(), [new_row])
+    c.equal('recreated_data_unchanged', new.collect, [new_row])
     c.count(new, 1)
-    c.equal('live_table_ids', lambda: [(t.name, t.id) for t in db.tables()],
-            [(main.name, main.id), (new.name, new.id)])
+    c.equal('live_table_ids', lambda: [(t.name, t.describe().id) for t in db.tables()],
+            [(main.name, main_id), (new.name, new_id)])
 
     def inspect_retention():
-        revision, objects, refs = reader.catalog({main.name: (main.id, len(expected)),
-                                                new.name: (new.id, 1)})
+        revision, objects, refs = reader.catalog({main.name: (main_id, len(expected)),
+                                                new.name: (new_id, 1)})
         require(revision > baseline_revision)
         snapshots = {key for key in objects if key != 'catalog.json'}
         previous = {key for key in baseline_objects if key != 'catalog.json'}
@@ -322,7 +329,7 @@ def _scenario(server, reader, c, record):
         current = {ref for group in refs.values() for ref in group}
         historical = snapshots - current
         require(set(baseline_refs[main.name]) <= historical and set(baseline_refs[old.name]) <= historical)
-        require(sum(key.startswith(f'tables/{main.id}/') for key in snapshots) >= _CLIENTS + 1)
+        require(sum(key.startswith(f'tables/{main_id}/') for key in snapshots) >= _CLIENTS + 1)
         record['storage'] = {'catalog_revision': revision, 'object_count': len(objects),
                              'current_reference_count': len(current), 'historical_count': len(historical),
                              'inspected_snapshots': []}

@@ -9,16 +9,24 @@ from pathlib import Path
 import secrets
 import shlex
 import signal
-import subprocess
 import sys
 
 from ._binary import (BINARY_FAILURE, CLI_VERSION, CONFIG_VERSION, PROTOCOL_VERSION,
                       binary_version, resolve_server_binary)
-from ._cli_config import (TOKEN_FORMAT, ConfigError, IncompatibleCluster, SetupError, fallback_resources,
-                          example, fields, load, protected_write, read_file, read_json,
-                          s3_storage, url, valid_token, validate)
+from ._cli_config import (TOKEN_FORMAT, ConfigError, SetupError, example, fallback_resources, fields,
+                          load, protected_write, read_file, read_json, s3_storage, url, valid_token,
+                          validate)
 from .errors import ValidationError
 from .validation import validate_identifier
+
+
+# The server binary has these commands, so they are the same in every language.
+_MACHINE = {
+    'invite': 'print the two lines that add a new machine',
+    'join': 'add this machine to a database',
+    'machines': 'show the machines of the database',
+    'leave': 'finish the work of this machine and take it out of the database',
+}
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -64,27 +72,26 @@ def _parser():
     worker = commands.add_parser('worker', allow_abbrev=False)
     worker.add_argument('--bootstrap', required=True)
     init = commands.add_parser('init', allow_abbrev=False)
-    init.add_argument('--mode', choices=('fixed', 'serverless'))
+    init.add_argument('--mode', choices=('fixed', 'serverless'), default='fixed')
     init.add_argument('--storage')
     init.add_argument('--control-storage')
-    init.add_argument('--region')
+    init.add_argument('--region', help='needed only if the AWS settings of the machines do not have it')
     init.add_argument('--data-token-file')
     init.add_argument('--admin-token-file')
     init.add_argument('--enrollment-token-file')
     init.add_argument('--auth-file', help='existing protected admin/data/enrollment JSON')
     init.add_argument('--output', default='nabedra-database.json')
     init.add_argument('--non-interactive', action='store_true')
-    init.add_argument('--threads-per-worker', type=_threads, default=4)
+    init.add_argument('--threads-per-worker', type=_threads,
+                      help='the most threads each machine uses for queries; without it, all it has')
     serve = commands.add_parser('serve', allow_abbrev=False)
-    serve.add_argument('--cluster-name', type=_cluster_name, default='Nabedra',
+    serve.add_argument('--cluster-name', type=_cluster_name,
                        help='persisted cluster identifier; use the existing name when attaching')
-    serve.add_argument('--config')
-    serve.add_argument('--mode', choices=('fixed', 'serverless'))
-    serve.add_argument('--storage')
-    serve.add_argument('--region')
-    serve.add_argument('--local-workers', type=_count, default=1)
-    serve.add_argument('--threads-per-worker', type=_threads)
+    serve.add_argument('--config', default='nabedra-database.json')
+    serve.add_argument('--threads-per-worker', type=_threads, help='OLTP only')
     serve.add_argument('--cold-start', action='store_true')
+    for name, text in _MACHINE.items():
+        commands.add_parser(name, help=text, add_help=False)
     doctor = commands.add_parser('doctor', allow_abbrev=False)
     doctor.add_argument('--config', default='nabedra-database.json')
     doctor.add_argument('--json', action='store_true')
@@ -160,14 +167,13 @@ def _init(args):
         if value:
             return value
         if args.non_interactive or not sys.stdin.isatty():
-            raise ConfigError('Missing settings; supply mode, storage and region flags')
+            raise SetupError('Say where the database is: ' + ('--storage' if mode == 'fixed' else
+                             '--control-storage') + ' s3://bucket/prefix')
         return input(prompt + ': ').strip()
-    mode = required(args.mode, 'Mode (fixed/serverless)')
-    if mode not in ('fixed', 'serverless'):
-        raise ConfigError('Mode must be fixed or serverless')
+    mode = args.mode
     if (mode == 'fixed' and args.control_storage) or (mode == 'serverless' and args.storage):
         raise ConfigError('Use storage for fixed mode and control-storage for serverless mode')
-    storage = s3_storage(required(args.storage if mode == 'fixed' else args.control_storage, 'S3 storage URI'), required(args.region, 'AWS region'))
+    storage = s3_storage(required(args.storage if mode == 'fixed' else args.control_storage, 'S3 storage URI'), args.region)
     output = Path(args.output).absolute()
     auth_path = Path(args.auth_file).absolute() if args.auth_file else output.with_suffix('.auth.json')
     if output.exists() or (not args.auth_file and auth_path.exists()):
@@ -211,123 +217,38 @@ def _absolute_config(config, source):
     return result
 
 
-def _same_storage(configured, requested):
-    def key(storage):
-        options = storage['options']
-        return (storage['driver'], options.get('bucket'), options['namespace'].strip('/'),
-                options.get('region'))
-    return key(configured) == key(requested)
-
-
-class _StorageCheckError(SetupError):
-    """The storage could not be read before a launch; a runtime failure."""
-    status = 1
-
-
-def _control_state(binary, config_path, uri):
-    """Ask the read-only doctor whether this database's control object exists.
-
-    The doctor reads the saved config and auth file in place and writes nothing.
-    """
-    state = None
-    try:
-        result = subprocess.run([binary, 'doctor', '--config', str(config_path), '--json'],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=60)
-        if result.returncode == 0:
-            record = json.loads(result.stdout.splitlines()[0])
-            if record.get('ok') is True:
-                state = record.get('storage_read')
-    except (subprocess.TimeoutExpired, ValueError, IndexError, AttributeError):
-        pass
-    if state not in ('verified', 'object_absent'):
-        raise _StorageCheckError('Cannot read ' + uri + ' to check the database. Check the AWS '
-                                 'credentials, region and bucket. Nothing was started.')
-    return state
-
-
-def _serve_fixed(args, binary):
-    """Serve the fixed database whose setup `init` saved in the working directory.
-
-    The shortcut never creates a database: an empty or unknown prefix may hold
-    data it cannot see, so new databases come only from `init`.
-    """
-    from ._cli_supervise import supervise
-    if args.config or args.mode not in (None, 'fixed'):
-        raise ConfigError('Direct storage requires fixed mode and no config')
-    storage = s3_storage(args.storage, args.region)
-    output = Path('nabedra-database.json').absolute()
-    auth_path = output.with_suffix('.auth.json')
-    name = [] if args.cluster_name == 'Nabedra' else ['--cluster-name', args.cluster_name]
-    start = ' '.join(['nabedra database serve --config', shlex.quote(str(output)), *name])
-    if not output.exists():
-        # Relative --config works both here after init and in the original directory.
-        here = ' '.join(['nabedra database serve --config nabedra-database.json', *name])
-        init = ' '.join(['nabedra database init --mode fixed --storage', shlex.quote(args.storage),
-                         '--region', shlex.quote(args.region), '--non-interactive'])
-        raise SetupError('There is no nabedra-database.json in ' + str(output.parent) + '. For a new '
-                         'database on an empty prefix, run here: ' + init + ' and then: ' + here
-                         + '. For a database that already exists, change to the directory that holds '
-                         'its nabedra-database.json and run: ' + here + ' --cold-start (only once its '
-                         'previous server has stopped; leave out --cold-start if it has never run).')
-    config = _absolute_config(load(output), output)
-    if config.get('mode') != 'fixed' or not _same_storage(config['storage'], storage):
-        raise SetupError(str(output) + ' belongs to a different database. Start it with: ' + start
-                         + '. Run this command in another directory for other storage.')
-    auth = _auth(config)
-    token = os.environ.get('NABEDRA_TOKEN')
-    if token and token != auth['data_token']:
-        raise SetupError('NABEDRA_TOKEN does not match the data token in ' + str(config['auth_file'])
-                         + '. Unset NABEDRA_TOKEN or set it to that token.')
-    threads = config['worker'].get('resources', {}).get('max_threads')
-    if args.threads_per_worker and args.threads_per_worker != threads:
-        raise SetupError(str(output) + ' was created with --threads-per-worker ' + str(threads)
-                         + '. Pass the same value or leave the flag out.')
-    state = _control_state(binary, output, args.storage)
-    if state == 'object_absent' and args.cold_start:
-        raise SetupError('This database has not run yet, so --cold-start does not apply. Start it with: '
-                         + start)
-    if state == 'verified' and not args.cold_start:
-        raise SetupError('This database has run before. A restart needs --cold-start, which fences '
-                         'any server still using this storage. Once its previous server has stopped, '
-                         'start it with: ' + start + ' --cold-start')
-    try:
-        return supervise(binary, config, args.local_workers, cold_start=args.cold_start,
-                         cluster_name=args.cluster_name)
-    except IncompatibleCluster:
-        if state != 'object_absent':
-            raise
-        raise SetupError(args.storage + ' already holds data that this new setup cannot open, for '
-                         'example a database served by nabedra-db serve. The server refused it. Reopen '
-                         'that database the way it was created, or create a new one on an empty prefix: '
-                         'move ' + output.name + ' and ' + auth_path.name + ' away, then run init with '
-                         'the new prefix.') from None
-
-
 def _serve(args, binary):
-    from ._cli_supervise import supervise
-    if args.storage:
-        return _serve_fixed(args, binary)
-    if args.mode or args.region:
-        raise ConfigError('Mode and region require storage; otherwise use config')
-    source = args.config or 'nabedra-database.json'
-    config = _absolute_config(load(source), source)
+    config = _absolute_config(load(args.config), args.config)
     _auth(config)
+    if config.get('engine') != 'oltp':
+        if args.threads_per_worker:
+            raise SetupError('A machine uses all its processors. To use fewer, make the database with '
+                             'nabedra database init --threads-per-worker.')
+        command = ['machine', 'serve', '--config', os.path.abspath(args.config)]
+        if args.cluster_name:
+            command += ['--cluster-name', args.cluster_name]
+        if args.cold_start:
+            command.append('--cold-start')
+        os.execv(binary, [binary, *command])
+    from ._cli_supervise import supervise
     if args.threads_per_worker:
         # Without a resources block the server uses its own defaults; keep them and change only threads.
         resources = config.setdefault('worker', {}).setdefault('resources', fallback_resources(args.threads_per_worker))
         resources['max_threads'] = args.threads_per_worker
-        if config.get('engine') != 'oltp':
-            config['worker']['partition_slots'] = args.threads_per_worker
         validate(config)
-    return supervise(binary, config, args.local_workers, cold_start=args.cold_start,
-                     cluster_name=args.cluster_name)
+    return supervise(binary, config, cold_start=args.cold_start,
+                     cluster_name=args.cluster_name or 'Nabedra')
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
     parser = _parser()
-    args = parser.parse_args(argv)
+    machine = argv[1:2] and argv[0] == 'database' and argv[1] in _MACHINE
+    args = parser.parse_args(argv[:2] if machine else argv)
     try:
+        if machine:
+            binary = resolve_server_binary(check=True)
+            os.execv(binary, [binary, 'machine', *argv[1:]])
         if args.version:
             if getattr(args, 'command', None):
                 raise ConfigError('Version does not accept a command')
@@ -353,8 +274,8 @@ def main(argv=None):
             _auth(config)
             for path in (config['tls'] or {}).values():
                 read_file(path, secret=path == (config['tls'] or {}).get('key_file'))
-        if args.command == 'serve' and not args.storage:
-            _auth(_absolute_config(load(args.config or 'nabedra-database.json'), args.config or 'nabedra-database.json'))
+        if args.command == 'serve':
+            _auth(_absolute_config(load(args.config), args.config))
         binary = resolve_server_binary(check=True)
         if args.command == 'serve':
             status = _serve(args, binary)
@@ -375,7 +296,7 @@ def main(argv=None):
         os.execv(binary, [binary, *command])
     except SetupError as error:
         print('nabedra: ' + str(error), file=sys.stderr)
-        return getattr(error, 'status', 2)
+        return 2
     except (ConfigError, ValueError, TypeError, KeyError, FileNotFoundError):
         print('nabedra: invalid configuration or arguments; see --help', file=sys.stderr)
         return 2

@@ -44,6 +44,12 @@ pub enum Command {
         #[command(subcommand)]
         command: CacheCommand,
     },
+    /// Run and connect the machines of a database.
+    #[cfg(feature = "olap")]
+    Machine {
+        #[command(subcommand)]
+        command: crate::cluster::machine::Command,
+    },
     #[cfg(not(feature = "cache"))]
     /// Run the supervised cluster API.
     Api {

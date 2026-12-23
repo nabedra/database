@@ -10,12 +10,13 @@ import signal
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 
-from nabedra import TransportError
+from nabedra import Column, Database, Model, TransportError
 from olap_namespace_capacity import members, typescript_membership, verify_membership
-from rel_e2e_olap import Database, LocalCluster, QUERY, STORE_TOKEN, TOKEN, report, scheduler_state
+from rel_e2e_olap import LocalCluster, STORE_TOKEN, TOKEN, by_column, by_row, plan, report, scheduler_state
 from acceptance_nodes import target
 from acceptance_scheduler import JobGate, WorkerDoor, wait_for
 import local_store
@@ -26,6 +27,23 @@ CATALOG = "catalog.json"
 HEADS = "table-control/heads/"
 PROBE_AFTER = (1 << 64) - 1
 COLD_HEAD_HOLD_SECONDS = 6.5
+
+
+class Alpha(Model, table="alpha", key="id"):
+    id: Column[int]
+    sample: Column[str]
+
+
+class Beta(Model, table="beta", key="id"):
+    id: Column[int]
+
+
+class Gamma(Beta, table="gamma"):
+    pass
+
+
+class Retired(Beta, table="retired"):
+    pass
 
 
 def node(control, identity):
@@ -41,9 +59,24 @@ def kill(process):
     assert process.wait(10) == -signal.SIGKILL
 
 
+class StoreGate:
+    """Hold every read of a table's files."""
+
+    def __init__(self):
+        self.entered, self.release = threading.Event(), threading.Event()
+
+
 class HeldStoreRead(local_store.Handler):
     def do_GET(self):
         server = self.server
+        with server.read_lock:
+            gate = next((gate for prefix, gate in server.table_gates.items()
+                         if self.path.startswith(prefix) and self.path.endswith(".parquet")), None)
+        if gate is not None:
+            gate.entered.set()
+            if not gate.release.wait(60):
+                self.reply(503)
+                return
         with server.read_lock:
             held = server.held_reads.pop(self.path, None)
         if held is not None:
@@ -64,12 +97,15 @@ class ElectionCluster(LocalCluster):
         return WorkerDoor()
 
     def start_store(self):
+        # Only the test-hooks build sends a table this small to other workers.
+        self.env["NABEDRA_TEST_OLAP_PIECE_BYTES"] = "4096"
         local_store.initialize(self.database)
         self.store_server = local_store.StoreServer(
             ("127.0.0.1", 0), self.database, STORE_TOKEN, namespace="customer/"
         )
         self.store_server.RequestHandlerClass = HeldStoreRead
         self.store_server.held_reads = {}
+        self.store_server.table_gates = {}
         self.store_server.read_lock = threading.Lock()
         self.store_thread = threading.Thread(target=self.store_server.serve_forever)
         self.store_thread.start()
@@ -149,19 +185,29 @@ class ElectionCluster(LocalCluster):
 
     @contextmanager
     def pending_collect(self, db, table, run, *, gate=None):
-        identity = str(uuid.uuid4())
-        gate = gate or JobGate()
-        for door in self.worker_doors:
-            door.gates[identity] = gate
+        """Hold a read at the jobs it sends with a gate for jobs, and at the files it reads without."""
+        identity, table_id = str(uuid.uuid4()), table.describe().id
+        files = f"/v1/objects/{self.namespace}tables/{table_id}/"
+        steps = []
+        if gate is None:
+            gate = StoreGate()
+            with self.store_server.read_lock:
+                self.store_server.table_gates[files] = gate
+        else:
+            # Others are asked for the first rows in an order, not for all the rows as they are.
+            steps = [{"do": "sort", "by": [["asc", ["col", 0]]]}, {"do": "limit", "rows": 10_000}]
+            for door in self.worker_doors:
+                door.gates[identity] = gate
         try:
-            accepted = db.submit("query.collect", {"table_id": table.id, "query": QUERY},
-                                 request_id=identity)
+            accepted = db.submit("query.collect", plan(table_id, *steps), request_id=identity)
             assert accepted.run_id == run and accepted.request_id == identity
             assert gate.entered.wait(15), "accepted read never attempted real shard work"
             require_pending(accepted)
             yield accepted, gate
         finally:
             gate.release.set()
+            with self.store_server.read_lock:
+                self.store_server.table_gates.pop(files, None)
             for door in self.worker_doors:
                 door.gates.pop(identity, None)
 
@@ -257,19 +303,19 @@ class TracedJobGate(JobGate):
             "sender": auth["sender"]["node_id"], "sender_incarnation": auth["sender"]["incarnation"],
             "target": auth["receiver"]["node_id"], "target_incarnation": auth["receiver"]["incarnation"],
             "job_id": auth["job_id"], "attempt_id": auth["attempt_id"], "permit_id": auth["dependency_id"],
-            "request_digest": auth["request_digest"],
+            "request_digest": auth["request_digest"], "sent": time.monotonic(),
         }
         with self.lock:
             self.attempts.append(attempt)
 
-    def attempt(self, sender, target, *, retry_of=None):
+    def attempt(self, sender, target):
         with self.lock:
             return next((attempt for attempt in self.attempts
-                         if (attempt["sender"], attempt["target"]) == (sender, target)
-                         and (retry_of is None or (
-                             attempt["job_id"] == retry_of["job_id"]
-                             and attempt["attempt_id"] != retry_of["attempt_id"]
-                         ))), None)
+                         if (attempt["sender"], attempt["target"]) == (sender, target)), None)
+
+    def last_sent(self, target):
+        with self.lock:
+            return max(attempt["sent"] for attempt in self.attempts if attempt["target"] == target)
 
 
 def require_pending(receipt):
@@ -279,10 +325,11 @@ def require_pending(receipt):
 
 
 def seed(db, *, sharded=False):
-    table = db.create_table("alpha", {"id": int, "sample": str}, key="id")
-    db.create_table("beta", {"id": int}, key="id")
-    db.create_table("gamma", {"id": int}, key="id")
-    deleted = db.create_table("retired", {"id": int}, key="id")
+    table = db.create_table(Alpha)
+    db.create_table(Beta)
+    db.create_table(Gamma)
+    deleted = db.create_table(Retired)
+    retired = deleted.describe().id
     deleted.drop()
     expected = [(entry.name, entry.table_id) for entry in db.table_memberships(page_size=1)]
     assert [name for name, _ in expected] == ["alpha", "beta", "gamma"]
@@ -291,9 +338,9 @@ def seed(db, *, sharded=False):
         # Fill several 4 KiB partitions so blocked jobs occupy both workers.
         rows = [{"id": key, "sample": hashlib.shake_256(str(key).encode()).hexdigest(256)}
                 for key in range(256)]
-    commit = db.submit("table.insert_many", {"table_id": table.id, "rows": rows}).wait(timeout=30)
+    commit = db.submit("table.insert_many", {"table_id": table.describe().id, **by_column(rows)}).wait(timeout=30)
     assert commit.state == "succeeded" and commit.result == len(rows), commit
-    return table, deleted.id, expected, rows, commit
+    return table, retired, expected, rows, commit
 
 
 def check_sdk_lists(cluster, db, membership, retired, stage):
@@ -426,7 +473,7 @@ def cold_slow(cluster, db):
         abandoned = pending.wait(timeout=25)
         assert (abandoned.state, abandoned.run_id, abandoned.result) == ("abandoned", run, None)
         assert committed.poll() == committed
-        assert table.query().order_by("id").collect() == rows
+        assert [vars(row) for row in table.order_by(Alpha.id)] == rows
         check_sdk_lists(cluster, db, membership, retired, "slow-cold-election")
         report("cold-election", old_term=term, ready_term=term + 1, first_holder_term=term + 1,
                adopted_heads=len(membership), held_read_seconds=len(membership) * COLD_HEAD_HOLD_SECONDS,
@@ -478,7 +525,7 @@ def cold_reachable_stale_holder(cluster, db):
         abandoned = pending.wait(timeout=25)
         assert (abandoned.state, abandoned.run_id, abandoned.result) == ("abandoned", run, None)
         assert committed.poll() == committed
-        assert table.query().order_by("id").collect() == rows
+        assert [vars(row) for row in table.order_by(Alpha.id)] == rows
         check_sdk_lists(cluster, db, membership, retired, "reachable-stale-run")
         report("cold-stale-holder", old_run=run, held_term=term, proof_term=term + 1,
                retired_incarnation=former["incarnation"], verdict="pass")
@@ -506,10 +553,10 @@ def warm_takeover(cluster, db):
         assert original_attempt["sender_incarnation"] == initial[incumbent]
         assert original_attempt["target_incarnation"] == initial[standby]
         assert all(original_attempt[key] for key in ("job_id", "attempt_id", "permit_id"))
-        head_key = f"{HEADS}{table.id}.json"
+        head_key = f"{HEADS}{table.describe().id}.json"
         captured = cluster.read_object(head_key)
         pin_id, = captured["pins"]
-        pin_key = f"table-control/pins/{table.id}/{pin_id}.json"
+        pin_key = f"table-control/pins/{table.describe().id}/{pin_id}.json"
         pin = cluster.read_object(pin_key)
         assert pin["pin_id"] == pin_id and pin["snapshot"] == captured["snapshot"]
         assert pin["fence"] == before["fence"]
@@ -583,6 +630,7 @@ def warm_takeover(cluster, db):
             return control
 
         takeover = wait_for(newer, "live peer did not take over the original run", 50)
+        takeover_seen = time.monotonic()
         assert original_process.poll() is None
         assert pin_id in cluster.read_object(head_key)["pins"]
         assert cluster.read_object(pin_key) == pin
@@ -596,21 +644,19 @@ def warm_takeover(cluster, db):
                 closes = sum(path == "/internal/v1/dependencies/close" and operation == pending.request_id
                              and sender == incumbent
                              for path, operation, sender, _ in standby_door.requests)
-            report("warm-election-receipt-timeout", pending=pending.request_id, closes_to_lost_worker=closes,
-                   replay=gate.attempt(incumbent, incumbent, retry_of=original_attempt))
+            report("warm-election-receipt-timeout", pending=pending.request_id, closes_to_lost_worker=closes)
             raise
-        assert (terminal.state, terminal.run_id, terminal.result) == ("succeeded", run, rows), terminal
+        assert (terminal.state, terminal.run_id) == ("succeeded", run), terminal
+        assert by_row(terminal.result) == rows and terminal.result["next"] is None, terminal
         assert terminal.request_id == pending.request_id and terminal.poll() == terminal
         assert pin_id in cluster.read_object(head_key)["pins"]
         assert cluster.read_object(pin_key) == pin
-        replayed = gate.attempt(incumbent, incumbent, retry_of=original_attempt)
-        assert replayed and replayed["request_digest"] == original_attempt["request_digest"], replayed
-        assert replayed["permit_id"] != original_attempt["permit_id"] and replayed["permit_id"]
-        assert replayed["sender_incarnation"] == replayed["target_incarnation"] == initial[incumbent]
+        # The only worker left reads the files itself, and nothing more goes to the lost one.
+        assert gate.last_sent(standby) < takeover_seen, gate.attempts
         report("warm-election-read-replayed", run_id=run, term=term + 1, pending=pending.request_id,
-               state=terminal.state, rows=len(terminal.result), attempt=replayed)
+               state=terminal.state, rows=len(rows))
         assert committed.poll() == committed
-        assert table.query().order_by("id").collect() == rows
+        assert [vars(row) for row in table.order_by(Alpha.id)] == rows
         check_sdk_lists(cluster, db, membership, retired, "warm-election")
         report("warm-election", vacant_term=term, repaired_term=term, takeover_term=term + 1,
                run_id=run, vacancy_fixture=True, pending=pending.request_id,

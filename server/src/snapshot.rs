@@ -1,11 +1,8 @@
 //! Synchronous Parquet shard codec. Run on a blocking worker.
 use std::{collections::BTreeSet, sync::Arc};
 
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
-    builder::StringBuilder,
-};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{Field, Schema};
 use bytes::Bytes;
 use parquet::{
     arrow::{ArrowWriter, arrow_writer::ArrowWriterOptions},
@@ -14,6 +11,7 @@ use parquet::{
 };
 
 use crate::{
+    columns,
     partition_size::{MAX_DECODED_PARTITION_BYTES, MAX_ENCODED_PARTITION_BYTES},
     protocol::{
         self, ColumnType, ErrorCode, Key, Outcome, ProtocolError, Row, RowMode, Scalar,
@@ -28,9 +26,9 @@ mod partition;
 mod read;
 pub(crate) mod stream;
 
-pub(crate) use partition::encode_partition_range_each;
 pub use partition::{EncodedPartition, encode_partition_range};
-pub(crate) use read::partition_batches;
+pub(crate) use partition::{batch_key, encode_batch_range_each, encode_partition_range_each};
+pub(crate) use read::{ColumnFile, partition_batches};
 pub(crate) use stream::{read_partition_key, scan_partition_batches};
 
 /// Storage and transport callers cap the closed object before collecting it.
@@ -60,14 +58,14 @@ fn stored_validation(e: ProtocolError) -> ProtocolError {
 fn value_bytes(value: &Scalar) -> usize {
     match value {
         Scalar::Null => 0,
-        Scalar::Utf8(s) => s.len(),
+        Scalar::Utf8(s) | Scalar::Nested(s) => s.len(),
         Scalar::Int64(_) | Scalar::Float64(_) => 8,
         Scalar::Bool(_) => 1,
     }
 }
 
-/// Logical payload accounting for in-flight rows. File metadata uses the
-/// complete physical schema, so an omitted nullable field costs the same as NULL.
+/// Logical payload estimate for in-flight rows, whose values are the text of the wire. A file counts
+/// the bytes of its values instead, and its whole schema, so an omitted field costs the same as NULL.
 pub(crate) fn row_payload(row: &Row) -> usize {
     8 + row
         .iter()
@@ -79,11 +77,38 @@ fn row_base<'a>(names: impl Iterator<Item = &'a str>) -> usize {
     8 + names.map(|name| 8 + name.len()).sum::<usize>()
 }
 
-fn row_values_bytes(mut sum: usize, row: &Row) -> Result<usize, ProtocolError> {
-    for value in row.values() {
-        sum = sum.checked_add(value_bytes(value)).ok_or_else(limit)?;
+fn row_values_bytes(
+    table: &TableDescriptor,
+    mut sum: usize,
+    row: &Row,
+) -> Result<usize, ProtocolError> {
+    for (name, value) in row {
+        let bytes = columns::scalar_bytes(&table.schema[name], value);
+        sum = sum.checked_add(bytes).ok_or_else(limit)?;
     }
     Ok(sum)
+}
+
+/// The same for rows `start..end` of a batch in the table's order.
+pub(crate) fn batch_payload(
+    table: &TableDescriptor,
+    batch: &RecordBatch,
+    start: usize,
+    end: usize,
+) -> Result<usize, ProtocolError> {
+    let base = row_base(table.schema.keys().map(String::as_str));
+    batch
+        .columns()
+        .iter()
+        .map(|array| columns::value_bytes(array, start, end))
+        .try_fold(
+            base.checked_mul(end - start).ok_or_else(limit)?,
+            |sum, bytes| sum.checked_add(bytes).ok_or_else(limit),
+        )
+}
+
+pub(crate) fn leaves(table: &TableDescriptor) -> usize {
+    table.schema.values().map(ColumnType::leaves).sum()
 }
 
 fn key_ref<'a>(table: &TableDescriptor, row: &'a Row) -> (Option<&'a str>, i64) {
@@ -123,7 +148,7 @@ pub fn validate_rows(table: &TableDescriptor, rows: &[Row]) -> Result<usize, Pro
         if !keys.insert(key_ref(table, row)) {
             return Err(duplicate_key());
         }
-        payload = row_values_bytes(payload, row)?;
+        payload = row_values_bytes(table, payload, row)?;
     }
     Ok(payload)
 }
@@ -135,12 +160,12 @@ pub(crate) fn memory_shape(
     payload: usize,
     encoded: usize,
 ) -> Result<u64, ProtocolError> {
-    let columns = table.schema.len();
+    let columns = leaves(table);
     let cells = count.checked_mul(columns).ok_or_else(limit)?;
     let (metadata, copies) = if encoded == 0 {
         (0, 4)
     } else {
-        (budget::writer_metadata(columns, count != 0)?, 8)
+        (budget::writer_metadata(table, count != 0)?, 8)
     };
     let bytes = cells
         .checked_mul(768)
@@ -150,6 +175,12 @@ pub(crate) fn memory_shape(
         .and_then(|n| encoded.checked_mul(4).and_then(|v| n.checked_add(v)))
         .ok_or_else(limit)?;
     Ok(bytes as u64)
+}
+
+/// The same for rows of a batch: their values with offsets and validity, as they came and in the order
+/// they are written.
+pub(crate) fn batch_memory(table: &TableDescriptor, count: usize, payload: usize) -> u64 {
+    2 * (payload as u64 + 16 * count as u64 * leaves(table) as u64)
 }
 
 pub(crate) fn check_memory_shape(
@@ -172,17 +203,8 @@ pub(crate) fn check_rows_memory(
     check_memory_shape(table, rows.len(), payload, encoded)
 }
 
-fn data_type(ty: ColumnType) -> DataType {
-    match ty {
-        ColumnType::Utf8 => DataType::Utf8,
-        ColumnType::Int64 => DataType::Int64,
-        ColumnType::Float64 => DataType::Float64,
-        ColumnType::Bool => DataType::Boolean,
-    }
-}
-
-fn logical_field(table: &TableDescriptor, name: &str, ty: ColumnType) -> Field {
-    Field::new(name, data_type(ty), table.nullable_columns.contains(name))
+fn logical_field(table: &TableDescriptor, name: &str, ty: &ColumnType) -> Field {
+    Field::new(name, columns::data_type(ty), table.is_nullable(name))
 }
 
 /// The prefix is outside the logical identifier grammar. Keep the write-time
@@ -198,74 +220,36 @@ fn physical_name_for_id(id: protocol::ColumnId, name: &str) -> String {
     format!("#{id}:{name}")
 }
 
-fn array(name: &str, ty: ColumnType, rows: &[Row]) -> ArrayRef {
-    let values = rows.iter().map(|row| row.get(name));
-    match ty {
-        ColumnType::Utf8 => {
-            let bytes = values
-                .clone()
-                .map(|value| match value {
-                    Some(Scalar::Utf8(v)) => v.len(),
-                    _ => 0,
-                })
-                .sum();
-            let mut builder = StringBuilder::with_capacity(rows.len(), bytes);
-            for value in values {
-                match value {
-                    Some(Scalar::Utf8(v)) => builder.append_value(v),
-                    _ => builder.append_null(),
-                }
-            }
-            Arc::new(builder.finish())
-        }
-        ColumnType::Int64 => Arc::new(Int64Array::from_iter(values.map(|value| match value {
-            Some(Scalar::Int64(v)) => Some(*v),
-            _ => None,
-        }))),
-        ColumnType::Float64 => Arc::new(Float64Array::from_iter(values.map(|value| match value {
-            Some(Scalar::Float64(v)) => Some(*v),
-            _ => None,
-        }))),
-        ColumnType::Bool => Arc::new(BooleanArray::from_iter(values.map(|value| match value {
-            Some(Scalar::Bool(v)) => Some(*v),
-            _ => None,
-        }))),
-    }
-}
-
 /// Encode one shard. Range input that might require splitting goes through
 /// `encode_partition_range_each`.
 pub fn encode(table: &TableDescriptor, rows: &[Row]) -> Result<Vec<u8>, ProtocolError> {
     table.validate()?;
     let decoded = budget::for_write(table, rows)?.bytes()?;
     validate_rows(table, rows)?;
-    partition::encode_bounded(table, rows, decoded as u64, MAX_ENCODED_SNAPSHOT_BYTES)
+    let batch = columns::rows_batch(table, Arc::new(columns::table_schema(table)), rows)?;
+    partition::encode_bounded(table, &batch, decoded as u64, MAX_ENCODED_SNAPSHOT_BYTES)
 }
 
 fn encode_into<W: std::io::Write + Send>(
     table: &TableDescriptor,
-    rows: &[Row],
+    batch: &RecordBatch,
     sink: W,
 ) -> Result<(), ProtocolError> {
     let schema = Arc::new(Schema::new(
         table
             .schema
             .iter()
-            .map(|(name, ty)| logical_field(table, name, *ty).with_name(physical_name(table, name)))
+            .map(|(name, ty)| logical_field(table, name, ty).with_name(physical_name(table, name)))
             .collect::<Vec<_>>(),
     ));
-    let arrays = table
-        .schema
-        .iter()
-        .map(|(name, ty)| array(name, *ty, rows))
-        .collect();
-    let batch = RecordBatch::try_new(schema.clone(), arrays).map_err(|_| stored())?;
+    let batch =
+        RecordBatch::try_new(schema.clone(), batch.columns().to_vec()).map_err(|_| stored())?;
     let props = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_1_0)
         .set_compression(Compression::UNCOMPRESSED)
         .set_dictionary_enabled(false)
         .set_encoding(Encoding::PLAIN)
-        .set_statistics_enabled(EnabledStatistics::None)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
         .set_offset_index_disabled(true)
         .set_max_row_group_row_count(None)
         .set_max_row_group_bytes(None)
@@ -316,41 +300,8 @@ fn check_envelope(bytes: &[u8]) -> Result<&[u8], ProtocolError> {
     Ok(&bytes[bytes.len() - 8 - footer..bytes.len() - 8])
 }
 
-pub(crate) fn scalar(arr: &ArrayRef, ty: ColumnType, i: usize) -> Result<Scalar, ProtocolError> {
-    if arr.is_null(i) {
-        return Ok(Scalar::Null);
-    }
-    Ok(match ty {
-        ColumnType::Utf8 => {
-            let value = arr
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(stored)?
-                .value(i);
-            let mut owned = String::new();
-            owned.try_reserve_exact(value.len()).map_err(|_| limit())?;
-            owned.push_str(value);
-            Scalar::Utf8(owned)
-        }
-        ColumnType::Int64 => Scalar::Int64(
-            arr.as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(stored)?
-                .value(i),
-        ),
-        ColumnType::Float64 => Scalar::Float64(
-            arr.as_any()
-                .downcast_ref::<Float64Array>()
-                .ok_or_else(stored)?
-                .value(i),
-        ),
-        ColumnType::Bool => Scalar::Bool(
-            arr.as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(stored)?
-                .value(i),
-        ),
-    })
+pub(crate) fn scalar(arr: &ArrayRef, ty: &ColumnType, i: usize) -> Result<Scalar, ProtocolError> {
+    columns::scalar(arr, ty, i).ok_or_else(stored)
 }
 
 #[cfg(test)]

@@ -161,6 +161,12 @@ _STATUS = {'validation_error': 400, 'unauthorized': 401, 'not_found': 404,
            'limit_exceeded': 413, 'overloaded': 429, 'storage_unavailable': 503,
            'outcome_unknown': 503}
 
+_ARROW = 'application/vnd.apache.arrow.stream'
+
+def _wants_arrow(ctx):
+    # The next part of an Arrow result is asked for with its "next" alone.
+    return ctx.operation is not None and ctx.operation.name == 'query.collect' and ctx.operation.payload.keys() & {'format', 'next'}
+
 def _error(request_id, code, message, unknown=False):
     body = json.dumps({'request_id': request_id, 'error': {'code': code, 'message': message,
                       'outcome': 'unknown' if unknown else 'not_applied'}}, separators=(',', ':')).encode()
@@ -277,15 +283,21 @@ class Gateway:
             raise _Rejected('unauthorized', 'Middleware must authorize identity and storage')
         return ctx.storage._header()
 
-    def _headers(self, storage):
+    def _headers(self, storage, arrow=False):
+        accept = 'application/json, ' + _ARROW if arrow else 'application/json'
         return {'Authorization': 'Bearer ' + self._token, 'X-Nabedra-Storage': storage,
-                'Content-Type': 'application/json', 'Accept': 'application/json', 'Accept-Encoding': 'identity'}
+                'Content-Type': 'application/json', 'Accept': accept, 'Accept-Encoding': 'identity'}
 
     def _response(self, ctx, status, headers, raw):
-        wire.require(headers.get('content-type', '').split(';')[0].strip().lower() == 'application/json')
+        kind = headers.get('content-type', '').split(';')[0].strip().lower()
         wire.require(headers.get('content-encoding', 'identity') == 'identity')
         length = headers.get('content-length')
         wire.require(length is None or length.isascii() and length.isdecimal() and int(length) == len(raw))
+        if kind == _ARROW and status == 200 and _wants_arrow(ctx):
+            after = headers.get('x-nabedra-next')
+            return HTTPResponse(200, (('content-type', _ARROW), ('cache-control', 'no-store'),
+                                      *([('x-nabedra-next', after)] if after else [])), raw)
+        wire.require(kind == 'application/json')
         value = wire.loads(raw)
         rid = (ctx.operation or ctx.receipt).request_id
         wire.require(type(value) is dict and (value.get('request_id') in (rid, None) if 400 <= status <= 599 else value.get('request_id') == rid))
@@ -376,7 +388,7 @@ class Gateway:
 
     def _exchange(self, ctx, storage, deadline):
         wire.require(not self._closed and time.monotonic() < deadline)
-        with self._client.stream(ctx.method, self._url + ctx.path, headers=self._headers(storage),
+        with self._client.stream(ctx.method, self._url + ctx.path, headers=self._headers(storage, _wants_arrow(ctx)),
                                  content=ctx.raw_body, timeout=max(.001, deadline - time.monotonic())) as response:
             wire.require(response.headers.get('content-encoding', 'identity') == 'identity')
             raw = bytearray()
@@ -411,7 +423,7 @@ class Gateway:
             wire.require(not self._closed)
             sent = True
             async with asyncio.timeout(self._timeout):
-                async with self._async_client.stream(ctx.method, self._url + ctx.path, headers=self._headers(storage), content=ctx.raw_body) as response:
+                async with self._async_client.stream(ctx.method, self._url + ctx.path, headers=self._headers(storage, _wants_arrow(ctx)), content=ctx.raw_body) as response:
                     wire.require(response.headers.get("content-encoding", "identity") == "identity")
                     raw = bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=65536):

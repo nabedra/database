@@ -28,7 +28,7 @@ fn create_body(id: Uuid, name: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "request_id": id,
         "operation": "table.create",
-        "payload": {"name": name, "schema": {"id": "utf8"}, "key": "id", "format": "parquet"},
+        "payload": {"name": name, "columns":[["id","text"]], "key": "id", "format": "parquet"},
     }))
     .unwrap()
 }

@@ -18,14 +18,18 @@ pub(crate) fn operation_table_id(operation: &Operation) -> Option<Uuid> {
         Operation::DropColumn(p) => p.table_id,
         Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
         Operation::InsertMany(p) => p.table_id,
+        Operation::InsertRows(p) => p.table_id,
         Operation::Get(p) | Operation::Delete(p) => p.table_id,
         Operation::Update(p) => p.table_id,
-        Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table_id,
         Operation::Create(_)
         | Operation::Describe(_)
         | Operation::DescribeId(_)
         | Operation::List(_)
-        | Operation::ListPage(_) => return None,
+        | Operation::ListPage(_)
+        | Operation::Collect(_)
+        | Operation::Count(_)
+        | Operation::Explain(_)
+        | Operation::Next(_) => return None,
     })
 }
 
@@ -104,7 +108,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .map_err(|error| match error {
                 StorageError::UnsupportedCatalog => failure(
                     ErrorCode::StorageUnavailable,
-                    "standalone OLAP requires the paged OLAP namespace",
+                    "this prefix was written by an older version of the database, and this one can't read it; load its tables into a new prefix",
                 ),
                 StorageError::Conflict => failure(
                     ErrorCode::Conflict,
@@ -468,7 +472,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let storage = self.storage();
         let descriptor = create_descriptor(table_id, payload)?;
         let index = storage
-            .build_range_index(table_id, descriptor.schema[&descriptor.key], &[])
+            .build_range_index(table_id, descriptor.key_type(), &[])
             .await
             .map_err(storage_failure)?;
         let snapshot = TableSnapshot {
@@ -476,7 +480,11 @@ impl<B: ObjectStore + 'static> Engine<B> {
             index,
             descriptor,
         };
-        let encoded = response::encode_success(request.request_id, &snapshot.descriptor, false);
+        let encoded = response::encode_success(
+            request.request_id,
+            &ExecuteResult::Descriptor(snapshot.descriptor.clone()),
+            false,
+        );
         if encoded.status != 200 {
             return Err(response_error(&encoded)?);
         }
@@ -619,8 +627,8 @@ mod tests {
             request(
                 "table.create",
                 json!({
-                    "name":"t", "schema":{"id":"int64", "value":"utf8"}, "key":"id",
-                    "format":"parquet", "nullable_columns":["value"],
+                    "name":"t", "columns":[["id", "int"], ["value", "text?"]], "key":"id",
+                    "format":"parquet",
                 }),
             )
         };
@@ -630,7 +638,8 @@ mod tests {
         let insert = request(
             "table.insert_many",
             json!({
-                "table_id":table_id, "rows":[{"id":1},{"id":2,"value":"old"},{"id":3}],
+                "table_id":table_id, "columns":["id", "value"],
+                "values":[[1, 2, 3], [null, "old", null]],
             }),
         );
         let head_key = format!("sharded/{}", ObjectKey::table_head(table_id).as_str());
@@ -647,7 +656,7 @@ mod tests {
             .range_index_totals(table_id, &head.snapshot().index)
             .await
             .unwrap();
-        assert!(totals.shard_count > ExactCount::ONE);
+        assert!(totals.shard_count > nabedra_protocol::ExactCount::ONE);
         assert_eq!(execute(&engine, fence, &insert, None).await, 3);
         let namespace_writes = || {
             storage
@@ -673,35 +682,6 @@ mod tests {
             execute(&engine, fence, &get, Some(&old_pin)).await,
             json!({"id":2, "value":"old"})
         );
-        let count = |table, filter, limit| {
-            request(
-                "query.count",
-                json!({
-                    "table_id":table, "query":{
-                        "select":null, "filter":filter, "order_by":null, "limit":limit,
-                        "group_by":null, "aggregates":null,
-                    },
-                }),
-            )
-        };
-        let old_count = count(table_id, Value::Null, Value::Null);
-        let count_op = protocol::parse_request(&old_count).unwrap().operation;
-        let old_count_pin = engine
-            .pin_operation(&count_op, fence, nabedra_rt::ids::uuid_v4())
-            .await
-            .unwrap()
-            .unwrap();
-        let shard_gets = || {
-            storage
-                .backend()
-                .state
-                .lock()
-                .unwrap()
-                .get_keys
-                .iter()
-                .filter(|key| key.ends_with(".parquet"))
-                .count()
-        };
         let stale_update = request(
             "table.update",
             json!({"table_id":table_id, "key":2, "values":{"value":"stale"}}),
@@ -722,14 +702,15 @@ mod tests {
             "table.drop_column",
             json!({"table_id":table_id, "column":"value"}),
         );
-        let old_id = descriptor["column_ids"]["value"].as_u64().unwrap();
+        let old_id = admitted_head.snapshot().descriptor.column_ids["value"];
         execute(&engine, fence, &drop_column, None).await;
         let add_column = request(
             "table.add_column",
-            json!({"table_id":table_id, "column":"value", "type":"utf8"}),
+            json!({"table_id":table_id, "column": ["value", "text?"]}),
         );
-        let evolved = execute(&engine, fence, &add_column, None).await;
-        assert!(evolved["column_ids"]["value"].as_u64().unwrap() > old_id);
+        execute(&engine, fence, &add_column, None).await;
+        let evolved = storage.load_table_head(table_id).await.unwrap();
+        assert!(evolved.snapshot().descriptor.column_ids["value"] > old_id);
         let new_pin = engine
             .pin_operation(&get_op, fence, nabedra_rt::ids::uuid_v4())
             .await
@@ -757,97 +738,6 @@ mod tests {
 
         let delete = request("table.delete", json!({"table_id":table_id, "key":3}));
         assert_eq!(execute(&engine, fence, &delete, None).await, true);
-        let present_count_pin = engine
-            .pin_operation(&count_op, fence, nabedra_rt::ids::uuid_v4())
-            .await
-            .unwrap()
-            .unwrap();
-        let before = shard_gets();
-        for (limit, expected) in [(Value::Null, "2"), (json!(1), "1"), (json!(0), "0")] {
-            let request = count(table_id, Value::Null, limit);
-            assert_eq!(
-                execute(&engine, fence, &request, Some(&present_count_pin)).await,
-                expected
-            );
-        }
-        assert_eq!(shard_gets(), before, "plain count downloaded a shard");
-        let captured = present_count_pin.snapshot();
-        let root_key = format!(
-            "sharded/{}",
-            ObjectKey::range_index_page(table_id, captured.index.root.as_bytes()).as_str()
-        );
-        let root = storage
-            .backend()
-            .state
-            .lock()
-            .unwrap()
-            .objects
-            .remove(&root_key)
-            .unwrap();
-        for damaged in [None, Some((vec![0], root.1.clone()))] {
-            if let Some(damaged) = damaged {
-                storage
-                    .backend()
-                    .state
-                    .lock()
-                    .unwrap()
-                    .objects
-                    .insert(root_key.clone(), damaged);
-            }
-            let response = engine
-                .execute_table_request(&old_count, fence, Some(&present_count_pin))
-                .await
-                .unwrap();
-            let body: Value = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(response.status, 503, "{body}");
-            assert_eq!(body["error"]["code"], "storage_unavailable");
-        }
-        storage
-            .backend()
-            .state
-            .lock()
-            .unwrap()
-            .objects
-            .insert(root_key, root);
-        assert_eq!(
-            shard_gets(),
-            before,
-            "root faults still must avoid shard reads"
-        );
-        let filtered = count(
-            table_id,
-            json!({"op":"eq","column":"id","value":2}),
-            Value::Null,
-        );
-        assert_eq!(
-            execute(&engine, fence, &filtered, Some(&present_count_pin)).await,
-            "1"
-        );
-        assert!(shard_gets() > before, "filtered count did not scan");
-        engine
-            .release_operation_pin(Some(&present_count_pin))
-            .await
-            .unwrap();
-        let collect = request(
-            "query.collect",
-            json!({
-                "table_id":table_id, "query":{
-                    "select":["id", "value"], "filter":{"op":"is_null", "column":"value"},
-                    "order_by":null, "limit":null, "group_by":null, "aggregates":null,
-                },
-            }),
-        );
-        let collect_op = protocol::parse_request(&collect).unwrap().operation;
-        let pin = engine
-            .pin_operation(&collect_op, fence, nabedra_rt::ids::uuid_v4())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            execute(&engine, fence, &collect, Some(&pin)).await,
-            json!([{"id":1,"value":null},{"id":2,"value":null}])
-        );
-        engine.release_operation_pin(Some(&pin)).await.unwrap();
         assert_eq!(namespace_writes(), name_writes);
 
         let conflicting_create = create();
@@ -868,31 +758,6 @@ mod tests {
         engine.release_operation_pin(Some(&old_pin)).await.unwrap();
 
         let replacement_id: Uuid = serde_json::from_value(replacement["id"].clone()).unwrap();
-        let empty_count = count(replacement_id, Value::Null, Value::Null);
-        let empty_op = protocol::parse_request(&empty_count).unwrap().operation;
-        let empty_pin = engine
-            .pin_operation(&empty_op, fence, nabedra_rt::ids::uuid_v4())
-            .await
-            .unwrap()
-            .unwrap();
-        let before = shard_gets();
-        assert_eq!(
-            execute(&engine, fence, &old_count, Some(&old_count_pin)).await,
-            "3"
-        );
-        assert_eq!(
-            execute(&engine, fence, &empty_count, Some(&empty_pin)).await,
-            "0"
-        );
-        assert_eq!(shard_gets(), before);
-        engine
-            .release_operation_pin(Some(&empty_pin))
-            .await
-            .unwrap();
-        engine
-            .release_operation_pin(Some(&old_count_pin))
-            .await
-            .unwrap();
         let abandoned = request(
             "table.insert",
             json!({

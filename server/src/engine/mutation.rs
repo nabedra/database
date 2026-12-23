@@ -6,12 +6,82 @@ use crate::{
     },
     storage::TableSnapshot,
 };
-use std::collections::BTreeSet;
+use arrow_array::RecordBatch;
 use uuid::Uuid;
 
+mod merge;
 mod rewrite;
+pub(crate) use merge::{Merge, old_rows};
 pub(crate) use rewrite::staged_part_memory;
-pub(super) use rewrite::{rewrite, rewrite_inputs, rewrite_memory};
+pub(super) use rewrite::{rewrite, rewrite_memory};
+
+/// What one shard has to take. Rows that came by column stay arrays all the way to the file.
+#[derive(Debug, Clone)]
+pub(crate) enum Change {
+    Rows(Operation),
+    /// In the table's order, sorted by key.
+    Columns(RecordBatch),
+}
+
+/// What a change adds, for memory estimates that are made before it runs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChangeSize {
+    pub(crate) rows: u64,
+    pub(crate) payload: u64,
+    /// All the copies of it that may be there at once.
+    pub(crate) memory: u64,
+}
+
+impl ChangeSize {
+    pub(crate) fn of_rows(rows: &[Row], key: Option<&Key>) -> Self {
+        let payload = rows
+            .iter()
+            .map(|row| crate::snapshot::row_payload(row) as u64)
+            .sum::<u64>();
+        let cells = rows.iter().map(|row| row.len() as u64).sum::<u64>();
+        let key = match key {
+            Some(Key::Utf8(key)) => key.len() as u64,
+            _ => 0,
+        };
+        Self {
+            rows: rows.len() as u64,
+            payload,
+            // The operation, job copies and sorted references may coexist.
+            memory: 3 * (256 * rows.len() as u64 + 768 * cells + 4 * payload + key),
+        }
+    }
+
+    pub(crate) fn of_columns(table: &TableDescriptor, rows: usize, payload: usize) -> Self {
+        Self {
+            rows: rows as u64,
+            payload: payload as u64,
+            memory: crate::snapshot::batch_memory(table, rows, payload),
+        }
+    }
+
+    pub(crate) fn of_batch(
+        table: &TableDescriptor,
+        batch: &RecordBatch,
+    ) -> Result<Self, ProtocolError> {
+        let rows = batch.num_rows();
+        let payload = crate::snapshot::batch_payload(table, batch, 0, rows)?;
+        Ok(Self::of_columns(table, rows, payload))
+    }
+
+    pub(crate) fn of(table: &TableDescriptor, change: &Change) -> Result<Self, ProtocolError> {
+        Ok(match change {
+            Change::Columns(batch) => return Self::of_batch(table, batch),
+            Change::Rows(Operation::Insert(p) | Operation::Upsert(p)) => {
+                Self::of_rows(std::slice::from_ref(&p.row), None)
+            }
+            Change::Rows(Operation::Update(p)) => {
+                Self::of_rows(std::slice::from_ref(&p.values), Some(&p.key))
+            }
+            Change::Rows(Operation::Delete(p)) => Self::of_rows(&[], Some(&p.key)),
+            Change::Rows(_) => unreachable!("row mutation"),
+        })
+    }
+}
 
 pub(crate) fn create_descriptor(
     id: Uuid,
@@ -49,7 +119,7 @@ pub(crate) fn evolve_snapshot(
                 .ok_or_else(|| error(ErrorCode::LimitExceeded, "column identity exhausted"))?;
             next.descriptor
                 .schema
-                .insert(payload.column.clone(), payload.column_type);
+                .insert(payload.column.clone(), payload.column_type.clone());
             next.descriptor
                 .column_ids
                 .insert(payload.column.clone(), next.last_column_id);
@@ -70,24 +140,6 @@ pub(crate) fn evolve_snapshot(
         }
     }
     Ok(next)
-}
-
-pub(crate) fn validate_row_mutation(
-    table: &TableDescriptor,
-    operation: &Operation,
-) -> Result<(), ProtocolError> {
-    operation.validate_for_table(table)?;
-    if let Operation::InsertMany(payload) = operation {
-        let mut keys = BTreeSet::new();
-        if payload
-            .rows
-            .iter()
-            .any(|row| !keys.insert(row_key(table, row)))
-        {
-            return Err(error(ErrorCode::Conflict, "duplicate primary key"));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -119,7 +171,6 @@ pub fn apply(
     operation.validate_for_table(table)?;
     crate::snapshot::check_rows_memory(table, &rows, 0)?;
     let added = match operation {
-        Operation::InsertMany(p) => p.rows.as_slice(),
         Operation::Insert(p) => std::slice::from_ref(&p.row),
         Operation::Upsert(p) => std::slice::from_ref(&p.row),
         Operation::Update(p) => std::slice::from_ref(&p.values),
@@ -152,18 +203,6 @@ pub fn apply(
             }
             rows.push(p.row.clone());
             (MutationResult::Null, true)
-        }
-        Operation::InsertMany(p) => {
-            // Transient uniqueness check only; no persistent index. All checks
-            // finish before extending the candidate, even for a late conflict.
-            let mut keys: BTreeSet<_> = rows.iter().map(|row| row_key(table, row)).collect();
-            for row in &p.rows {
-                if !keys.insert(row_key(table, row)) {
-                    return Err(error(ErrorCode::Conflict, "duplicate primary key"));
-                }
-            }
-            rows.extend(p.rows.iter().cloned());
-            (MutationResult::Count(p.rows.len()), !p.rows.is_empty())
         }
         Operation::Upsert(p) => {
             let changed = match rows

@@ -45,7 +45,7 @@ impl NativePlanner {
             .descriptor
             .schema
             .get(&table.descriptor.key)
-            .copied()
+            .and_then(|ty| ty.key_type())
             .ok_or_else(invalid_route)?;
         key.validate(key_type)?;
 

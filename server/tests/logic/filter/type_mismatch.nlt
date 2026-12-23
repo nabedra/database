@@ -1,31 +1,35 @@
 # name: filter/type_mismatch
 
 statement ok
-{"op":"table.create","name":"n","schema":{"id":"int64","x":"int64","s":"utf8","f":"float64","b":"bool"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"n","columns":[["id","int"],["x","int"],["s","text"],["f","float"],["b","bool"]],"key":"id","format":"parquet"}
 
 statement ok
-{"op":"table.insert_many","table":"n","rows":[{"id":1,"x":-5,"s":"apple","f":-0.0,"b":true},{"id":2,"x":0,"s":"Banana","f":0.0,"b":false},{"id":3,"x":5,"s":"cherry","f":2.5,"b":true},{"id":4,"x":5,"s":"apple pie","f":-3.75,"b":false},{"id":5,"x":9223372036854775807,"s":"","f":1e-7,"b":true},{"id":6,"x":-9223372036854775808,"s":"Ünïcode","f":1e300,"b":false}]}
+{"op":"table.insert_many","table":"n","columns":["id","x","s","f","b"],"values":[[1,2,3,4,5,6],[-5,0,5,5,9223372036854775807,-9223372036854775808],["apple","Banana","cherry","apple pie","","Ünïcode"],[-0.0,0.0,2.5,-3.75,1e-7,1e300],[true,false,true,false,true,false]]}
 
-statement error scalar must match exact column type
-{"op":"query.collect","table":"n","filter":{"op":"eq","column":"x","value":5.0}}
-
-statement error scalar must match exact column type
-{"op":"query.collect","table":"n","filter":{"op":"eq","column":"x","value":"5"}}
-
-statement error scalar must match exact column type
-{"op":"query.collect","table":"n","filter":{"op":"eq","column":"s","value":5}}
-
-statement error scalar must match exact column type
-{"op":"query.count","table":"n","filter":{"op":"lt","column":"f","value":"1.0"}}
+# An int and a float compare as numbers. Nothing else of two types does.
+query nosort
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["eq",["col",1],["float",5.0]]]},{"do":"sort","by":[["asc",["col",0]]]},{"do":"select","columns":[["id",["col",0]]]}]}
+----
+3
+4
 
 statement error validation_error
-{"op":"query.collect","table":"n","filter":{"op":"eq","column":"x","value":[5]}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["eq",["col",1],["text","5"]]]}]}
 
 statement error validation_error
-{"op":"query.collect","table":"n","filter":{"op":"eq","column":"x","value":{"v":5}}}
-
-statement error unknown query column
-{"op":"query.collect","table":"n","filter":{"op":"eq","column":"missing","value":5}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["eq",["col",2],["int","5"]]]}]}
 
 statement error validation_error
-{"op":"query.collect","table":"n","filter":{"op":"like","column":"s","value":"a"}}
+{"op":"query.count","table":"n","steps":[{"do":"where","all":[["lt",["col",3],["text","1.0"]]]}]}
+
+statement error validation_error
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["eq",["col",1],[5]]]}]}
+
+statement error validation_error
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["eq",["col",1],{"v":5}]]}]}
+
+statement error validation_error
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["eq",["col",5],["int","5"]]]}]}
+
+statement error validation_error
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["glob",["col",2],["text","a"]]]}]}

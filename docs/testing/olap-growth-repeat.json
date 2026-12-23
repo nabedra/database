@@ -2,7 +2,7 @@
   "schema": "nabedra.olap-growth-repeat/1",
   "base": "1489baea10e618b6f4c543e07088ca0d00f643b5",
   "selection": "fb75a9da06714ef4245ae5cc10c2a8c8cc9d6bc6",
-  "count": 132,
+  "count": 92,
   "follow_up": {
     "server/src/storage/table_control/tests.rs": [
       "ddl_fast_paths_save_object_requests_with_identical_durable_receipts",
@@ -43,10 +43,6 @@
     ]
   },
   "files": {
-    "orm/python/tests/test_aggregate.py": [
-      "AggregateTests::test_grouped_rows_decode_with_exact_types",
-      "AggregateTests::test_single_row_without_group_by"
-    ],
     "orm/python/tests/test_client_api.py": [
       "ClientAPITests::test_environment_auth_and_explicit_override_reach_the_peer",
       "ClientAPITests::test_create_discover_list_and_fixed_handles",
@@ -59,36 +55,18 @@
     "orm/python/tests/test_gateway.py": [
       "GatewayTests::test_membership_payloads"
     ],
-    "orm/python/tests/test_gateway_host.py": [
-      "HostTests::test_gateway_forwards_valid_aggregate_queries_and_rejects_malformed_ones"
-    ],
-    "orm/python/tests/test_olap_schema.py": [
-      "OlapSchemaTests::test_null_predicates_aggregates_and_descriptor_errors"
-    ],
     "orm/python/tests/test_receipts.py": [
       "ReceiptsTests::test_client_selector_reaches_submission_and_poll"
-    ],
-    "orm/typescript/tests/aggregate.test.mjs": [
-      "grouped rows decode with exact types in request order",
-      "the single row without groupBy may hold null avg, min and max"
     ],
     "orm/typescript/tests/api.test.mjs": [
       "package has the Python ORM and Events exports with camelCase public members"
     ],
     "orm/typescript/tests/gateway.test.mjs": [
-      "the gateway forwards membership reads and rejects invalid page inputs",
-      "the gateway forwards valid aggregate queries and rejects malformed ones"
+      "the gateway forwards membership reads and rejects invalid page inputs"
     ],
     "orm/typescript/tests/live.test.mjs": [
       "O01/T06 live ORM and Q04–Q06 receipt identity",
       "O01 PERF2e a full listener evicts the oldest idle connection and the ORM replaces it"
-    ],
-    "orm/typescript/tests/olapSchema.test.mjs": [
-      "null predicates and COUNT(column) encode correctly and nullable aggregate responses keep their types"
-    ],
-    "orm/typescript/tests/query.test.mjs": [
-      "T06/U02 ORM wire contract, validation and batch bounds",
-      "membership remains lazy and preserves exact table generations across changes"
     ],
     "orm/typescript/tests/readOutcomes.test.mjs": [
       "readRetries resend reads only"
@@ -101,14 +79,6 @@
     ],
     "scripts/test_local_store.py": [
       "MaintenanceTests::test_scoped_pagination_and_exact_deletion"
-    ],
-    "server/protocol/src/exact_count.rs": [
-      "widens_and_round_trips_units_across_integer_boundaries",
-      "rejects_noncanonical_decimal_wire_values"
-    ],
-    "server/protocol/src/protocol/query_limit.rs": [
-      "wide_limit_is_round_tripped_as_an_integer_and_compared_exactly",
-      "wide_limits_borrow_digits_and_recover_the_small_representation"
     ],
     "server/protocol/tests/olap_wire.rs": [
       "namespace_page_and_generation_lookup_are_olap_only"
@@ -124,49 +94,19 @@
     "server/src/cluster/runtime.rs": [
       "u02_q02_preadmission_overload_is_definite_on_api_and_worker"
     ],
-    "server/src/engine/aggregate/tests.rs": [
-      "empty_global_and_grouped_queries",
-      "float_and_bool_keys_use_signed_zero_and_tie_breaks",
-      "aggregate_body_group_and_memory_limits",
-      "nullable_group_keys_and_partials_survive_worker_transport",
-      "count_partials_widen_and_sort_numerically"
-    ],
     "server/src/engine/identified.rs": [
       "standalone_replays_dropped_generation_and_keeps_old_pins"
     ],
     "server/src/engine/partition_cache/tests.rs": [
       "u01_u02_captured_get_bypasses_object_read_and_isolates_replacement"
     ],
-    "server/src/engine/query/parquet/tests.rs": [
-      "partition_get_and_collect_match_row_evaluation",
-      "old_wide_shard_supports_get_count_collect_and_aggregate",
-      "identified_collect_and_aggregate_share_cache_while_direct_counts_bypass"
-    ],
-    "server/src/engine/query/tests.rs": [
-      "composed_typed_query_filters_orders_limits_then_projects",
-      "result_boundary_and_count_limits_do_not_truncate",
-      "count_limits_distinguish_machine_word_bounds_and_absence"
-    ],
-    "server/src/engine/stream/tests.rs": [
-      "st01_partition_and_group_replay_matches_serial_query",
-      "st04_stream_authorization_checks_only_examined_files",
-      "st02_oversize_or_dropped_tail_returns_charges_and_preserves_cursor",
-      "stream_checkpoint_preserves_limits_above_one_word"
-    ],
-    "server/src/node/coordinator.rs": [
-      "distributed_count_response_uses_the_original_integer_limit"
-    ],
     "server/src/node/job.rs": [
       "indexed_job_binds_file_bytes_and_requires_the_captured_job_version"
-    ],
-    "server/src/node/payload_owner/local_tests.rs": [
-      "captured_aggregate_transfers_groups_with_their_memory_charge"
     ],
     "server/src/node/queue_runtime.rs": [
       "q02_default_result_cap_admits_forty_eight_small_dashboard_charts_per_refresh"
     ],
     "server/src/node/stream/state.rs": [
-      "replicated_stream_entry_round_trips_a_wide_checkpoint_limit",
       "st04_recovery_restores_a_complete_record_missing_from_the_new_owner"
     ],
     "server/src/storage/range_index/count.rs": [
@@ -216,14 +156,7 @@
       "fresh_sorted_reads_and_rejected_creates_preserve_catalog"
     ],
     "server/tests/engine_dispatch.rs": [
-      "parsed_workflow_dispatches_all_fifteen_wire_shapes"
-    ],
-    "server/tests/engine_read.rs": [
-      "constrained_scan_releases_index_scratch_and_resumes_at_the_next_key",
-      "mixed_get_composed_query_count_and_metadata_explain",
-      "fresh_reads_validate_before_data_and_explain_needs_no_snapshot",
-      "grouped_aggregates_match_a_reference_across_partitions",
-      "dr10_top_n_across_shards_above_the_old_table_row_limit"
+      "parsed_workflow_dispatches_every_table_operation"
     ],
     "server/tests/engine_write.rs": [
       "one_worker_rewrites_multiple_shards_without_holding_pending_fences",
@@ -244,13 +177,6 @@
     ],
     "server/tests/node_job.rs": [
       "captured_shard_job_binds_the_table_schema_pin_and_digest"
-    ],
-    "server/tests/node_rows.rs": [
-      "collect_checks_local_order_filter_keys_counts_and_constructed_controls"
-    ],
-    "server/tests/protocol.rs": [
-      "query_limit_accepts_unbounded_integer_wire_syntax",
-      "count_requests_and_results_have_no_legacy_table_ceiling"
     ],
     "server/tests/queue_catalog_events.rs": [
       "u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query"

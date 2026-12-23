@@ -48,11 +48,7 @@ fn replay_corpora_and_regressions() {
             nabedra_fuzz::fuzz_olap_operation,
             &mut failures,
         );
-        replay(
-            "olap_predicate",
-            nabedra_fuzz::fuzz_olap_predicate,
-            &mut failures,
-        );
+        replay("olap_plan", nabedra_fuzz::fuzz_olap_plan, &mut failures);
         replay(
             "olap_catalog",
             nabedra_fuzz::fuzz_olap_catalog,

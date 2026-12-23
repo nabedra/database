@@ -1,4 +1,4 @@
-//! Allocation-free compact-Thrift preflight for this codec's flat schema.
+//! Allocation-free compact-Thrift preflight for this codec's schema.
 //! Full metadata semantics remain the pinned Parquet reader's responsibility.
 use super::{ProtocolError, limit, stored};
 
@@ -6,6 +6,7 @@ const MAX_DEPTH: usize = 32;
 
 #[derive(Debug)]
 pub(super) struct Shape {
+    /// Columns of plain values, with each field of a record counted.
     pub(super) columns: usize,
     pub(super) groups: usize,
 }
@@ -21,13 +22,28 @@ pub(super) fn validate(bytes: &[u8], max_columns: usize) -> Result<Shape, Protoc
                 return Err(stored());
             }
             let (element, count) = scan.list()?;
-            if element != 12 || count < 2 || count - 1 > max_columns {
+            if element != 12 || count < 2 {
                 return Err(stored());
             }
+            let mut leaves = 0;
+            // Elements that groups have announced and that haven't come yet. Each group comes right
+            // before what is in it, so the tree is whole when none are left at the end.
+            let mut open = 1usize;
             for i in 0..count {
-                scan.schema_element(i == 0, count - 1)?;
+                let children = scan.schema_element(i == 0)?;
+                open = open
+                    .checked_sub(1)
+                    .and_then(|open| open.checked_add(children.unwrap_or(0)))
+                    .ok_or_else(stored)?;
+                leaves += usize::from(children.is_none());
+                if open == 0 && i + 1 != count {
+                    return Err(stored());
+                }
             }
-            columns = Some(count - 1);
+            if open != 0 || leaves == 0 || leaves > max_columns {
+                return Err(stored());
+            }
+            columns = Some(leaves);
         } else if id == 4 {
             if ty != 9 {
                 return Err(stored());
@@ -66,7 +82,7 @@ pub(super) fn validate(bytes: &[u8], max_columns: usize) -> Result<Shape, Protoc
     })
 }
 
-/// Read a flat V1 PLAIN data page header without asking Parquet to allocate.
+/// Read a V1 PLAIN data page header without asking Parquet to allocate.
 /// Compression and dictionary modes are excluded by the storage profile.
 /// The lengths are still checked against the actual immutable chunk bytes.
 pub(super) fn data_page(chunk: &[u8]) -> Result<(usize, &[u8], &[u8]), ProtocolError> {
@@ -198,7 +214,8 @@ impl Scanner<'_> {
         rows.ok_or_else(stored)
     }
 
-    fn schema_element(&mut self, root: bool, columns: usize) -> Result<(), ProtocolError> {
+    /// How many elements a group holds, and None for a column of values.
+    fn schema_element(&mut self, root: bool) -> Result<Option<usize>, ProtocolError> {
         let mut last = 0;
         let (mut physical, mut repetition, mut children, mut name) = (None, None, None, false);
         while let Some((id, ty)) = self.field(&mut last)? {
@@ -229,17 +246,15 @@ impl Scanner<'_> {
                 }
             }
         }
-        let valid = if root {
-            physical.is_none() && children == Some(columns as i32)
-        } else {
-            matches!(physical, Some(0 | 2 | 5 | 6))
-                && matches!(repetition, Some(0 | 1))
-                && matches!(children, None | Some(0))
-        };
-        if !name || !valid {
+        let known = root || matches!(repetition, Some(0..=2));
+        if !name || !known {
             return Err(stored());
         }
-        Ok(())
+        match (physical, children) {
+            (Some(0..=2 | 4..=7), None | Some(0)) if !root => Ok(None),
+            (None, Some(children @ 1..)) => Ok(Some(children as usize)),
+            _ => Err(stored()),
+        }
     }
     fn skip(&mut self, ty: u8, depth: usize, field: bool) -> Result<(), ProtocolError> {
         if depth > MAX_DEPTH {

@@ -15,6 +15,7 @@ from oltp_direct_cluster import DATABASE, WORKERS, Http, Rf3Cluster, call, opera
 from oltp_recovery_operations import initial_range
 
 from nabedra import Database
+from oltp_tables import create_table
 
 PRINT_LOCK = Lock()
 
@@ -246,7 +247,7 @@ def main():
         groups = {label: placements[label]['identity']['group_id'] for label in ('control', 'timestamps')}
         for i in range(2):
             label = f'az1_{i}'
-            table = db.create_table(label, {'id': int, 'value': int}, key='id')
+            table = create_table(db, label, {'id': int, 'value': int}, key='id')
             table.insert({'id': 0, 'value': 100})
             tables.append((label, table.id))
             groups[label] = initial_range(cluster, table.id)['group_id']

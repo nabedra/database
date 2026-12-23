@@ -96,6 +96,10 @@ async fn run_cli() -> ExitCode {
         #[cfg(feature = "oltp")]
         Command::GrowthPlan => nabedra_database_server::oltp_deployment::live::run_planner(),
         #[cfg(feature = "olap")]
+        Command::Machine { command } => {
+            return nabedra_database_server::cluster::machine::run(command).await;
+        }
+        #[cfg(feature = "olap")]
         Command::Doctor { config, json } => {
             nabedra_database_server::maintenance::doctor(&config, json).await
         }
@@ -315,7 +319,10 @@ async fn run(options: nabedra_database_server::config::ServeOptions) -> Result<(
             config.options().cold_start,
         )
         .await
-        .map_err(|_| "listener failed")
+        .map_err(|error| {
+            eprintln!("nabedra-db: {error}");
+            "serve stopped"
+        })
     }
     .await;
     // runtime::serve drains admitted requests before returning. The bind failure

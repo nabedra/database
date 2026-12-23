@@ -5,7 +5,7 @@ use crate::{
     engine::Engine,
     executor::Executor,
     node::queue_runtime::{QueueCapture, capture_request, queue_capture, release_capture},
-    protocol::{ErrorCode, Outcome, ProtocolError},
+    protocol::{ErrorCode, Operation, Outcome, ProtocolError},
     request_queue::{QueueError, QueueLimits, Receipt, RequestQueue, RequestRecord, RequestState},
     storage::{CatalogFence, ObjectStore, StorageError},
 };
@@ -28,8 +28,7 @@ pub(crate) struct LocalQueue {
     active: Mutex<std::collections::BTreeSet<Uuid>>,
     tasks: Executor,
     read_slots: Semaphore,
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    join_cleanup: Arc<super::join::JoinCleanup>,
+    pub(super) streams: crate::node::stream::Local,
     config: crate::config::ExecutionConfig,
     cold_start: bool,
     execution_headroom: u64,
@@ -44,7 +43,7 @@ impl LocalQueue {
         let resources = engine.worker_pool().resources();
         let budget = StandaloneQueueBudget::new(&config, resources)?;
         let read_slots = budget
-            .read_slots(resources, engine.partition_cache_reserved_bytes())
+            .read_slots(resources, engine.cache_reserved_bytes())
             .ok_or_else(|| {
                 ProtocolError::new(
                     ErrorCode::ValidationError,
@@ -71,8 +70,7 @@ impl LocalQueue {
             active: Mutex::new(std::collections::BTreeSet::new()),
             tasks: Executor::new(config.max_pending_requests as usize, 0)?,
             read_slots: Semaphore::new(read_slots),
-            #[cfg(any(test, feature = "olap-join-preview"))]
-            join_cleanup: super::join::JoinCleanup::new(),
+            streams: crate::node::stream::Local::new(),
             config,
             cold_start,
             execution_headroom: budget.execution_headroom,
@@ -132,31 +130,7 @@ impl LocalQueue {
                 }
             });
         }
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        super::join::spawn_recovery(
-            engine.clone(),
-            self.maintenance_stop.subscribe(),
-            fence,
-            cold_start,
-            self.member,
-            self.join_cleanup.clone(),
-        );
         Ok(fence)
-    }
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) fn join_cleanup(&self) -> &super::join::JoinCleanup {
-        &self.join_cleanup
-    }
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) fn join_incarnation(&self) -> Uuid {
-        self.member
-    }
-
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) async fn join_read_slot(
-        &self,
-    ) -> Result<tokio::sync::SemaphorePermit<'_>, ProtocolError> {
-        self.read_slots.acquire().await.map_err(|_| unavailable())
     }
     pub(super) async fn submit<B: ObjectStore + 'static>(
         self: &Arc<Self>,
@@ -324,17 +298,13 @@ impl LocalQueue {
             )
             .await?;
         let result = async {
-            let pinned = if let Some(QueueCapture::Reader { table, pin, .. }) = &capture {
-                Some(
-                    engine
-                        .storage()
-                        .load_reader_pin(*table, *pin)
-                        .await
-                        .map_err(|_| unavailable())?,
-                )
-            } else {
-                None
-            };
+            let mut pins = Vec::new();
+            if let Some(QueueCapture::Reader { tables }) = &capture {
+                for one in tables {
+                    let pin = engine.storage().load_reader_pin(one.table, one.pin).await;
+                    pins.push(pin.map_err(|_| unavailable())?);
+                }
+            }
             {
                 let mut state = self.state.lock().unwrap();
                 let q = state.as_mut().ok_or_else(unavailable)?;
@@ -350,7 +320,22 @@ impl LocalQueue {
                 self.settle_mutation(&engine, bytes, fence, id, schema)
                     .await?
             } else {
-                retry_read(|| engine.execute_table_request(&bytes, fence, pinned.as_ref())).await?
+                match crate::protocol::parse_request(&bytes)?.operation {
+                    operation @ (Operation::Collect(_)
+                    | Operation::Count(_)
+                    | Operation::Explain(_)) => {
+                        let answer = || {
+                            let operation = operation.clone();
+                            self.streams
+                                .answer(&engine, fence.run_id, id, operation, &pins)
+                        };
+                        retry_read(answer).await?
+                    }
+                    _ => {
+                        let answer = || engine.execute_table_request(&bytes, fence, pins.first());
+                        retry_read(answer).await?
+                    }
+                }
             };
             if !mutation {
                 let current = engine
@@ -813,7 +798,7 @@ mod tests {
                     "table.create",
                     json!({
                         "name": "events", "key": "id", "format": "parquet",
-                        "schema": {"id": "int64", "country": "utf8"}
+                        "columns": [["id", "int"], ["country", "text"]]
                     }),
                 ),
                 fence,
@@ -831,7 +816,7 @@ mod tests {
                     "table.insert_many",
                     json!({
                         "table_id": table_id,
-                        "rows": [{"id": 1, "country": "ES"}, {"id": 2, "country": "ES"}]
+                        "columns": ["id", "country"], "values": [[1, 2], ["ES", "ES"]]
                     }),
                 ),
                 fence,
@@ -841,28 +826,23 @@ mod tests {
             .unwrap();
         assert_eq!(inserted.status, 200);
 
-        let projection = json!({
-            "select": ["id"], "filter": null, "limit": null,
-            "group_by": null, "aggregates": null,
-            "order_by": {"column": "id", "desc": false}
-        });
-        let grouped = json!({
-            "select": null, "filter": null, "limit": null, "order_by": null,
-            "group_by": ["country"],
-            "aggregates": [{"name": "events", "fn": "count", "column": null}]
-        });
+        let plan = |steps| json!({"version": 2, "from": {"table": table_id}, "steps": steps});
+        let projection = plan(json!([
+            {"do": "select", "columns": [["id", ["col", 0]]]},
+            {"do": "sort", "by": [["asc", ["col", 0]]]}
+        ]));
+        let grouped = plan(json!([
+            {"do": "select", "columns": [["country", ["col", 1]], ["events", ["count_rows"]]]}
+        ]));
         // All admissions complete on this runtime turn, before the queued
         // actors can start and release their initial receipt reservations.
         let admitted = futures_util::future::join_all((0..32).map(|client| {
-            let query = if client % 2 == 0 {
+            let plan = if client % 2 == 0 {
                 &grouped
             } else {
                 &projection
             };
-            let body = request(
-                "query.collect",
-                json!({"table_id": table_id, "query": query}),
-            );
+            let body = request("query.collect", json!({"plan": plan}));
             queue.submit(engine.clone(), body)
         }))
         .await;
@@ -888,12 +868,28 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(response.status, 200, "{body}");
             let expected = if client % 2 == 0 {
-                json!([{"country": "ES", "events": "2"}])
+                json!([["ES"], [2]])
             } else {
-                json!([{"id": 1}, {"id": 2}])
+                json!([[1, 2]])
             };
-            assert_eq!(body["data"], expected);
+            assert_eq!(body["data"]["values"], expected);
         }
+        // Counting the rows of a table takes the index alone.
+        let reads = || {
+            let state = engine.storage().backend().state.lock().unwrap();
+            let files = state
+                .get_keys
+                .iter()
+                .filter(|key| key.ends_with(".parquet"));
+            files.count()
+        };
+        let before = reads();
+        let count = request("query.count", json!({"plan": plan(json!([]))}));
+        let record = queue.submit(engine.clone(), count).await.unwrap();
+        let counted = queue.wait(&engine, &record).await.unwrap();
+        let counted: serde_json::Value = serde_json::from_slice(&counted.body).unwrap();
+        assert_eq!(counted["data"], 2);
+        assert_eq!(reads(), before);
         threads.shutdown().await.unwrap();
     }
     #[tokio::test(start_paused = true)]
@@ -1163,7 +1159,7 @@ mod tests {
         let create = |request_id, name| {
             serde_json::to_vec(&serde_json::json!({
                 "request_id": request_id, "operation": "table.create",
-                "payload": {"name": name, "schema": {"id": "int64"}, "key": "id", "format": "parquet"}
+                "payload": {"name": name, "columns": [["id", "int"]], "key": "id", "format": "parquet"}
             }))
             .unwrap()
         };
@@ -1250,7 +1246,7 @@ mod tests {
         let create = engine.execute_table_request(
             &request(
                 nabedra_rt::ids::uuid_v4(), "table.create",
-                serde_json::json!({"name":"retired", "key":"id", "format":"parquet", "schema":{"id":"int64"}}),
+                serde_json::json!({"name":"retired", "key":"id", "format":"parquet", "columns":[["id", "int"]]}),
             ), fence, None,
         ).await.unwrap();
         assert_eq!(create.status, 200);

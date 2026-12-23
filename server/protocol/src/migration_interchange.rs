@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::io::{Read, Write};
 use uuid::Uuid;
-const MAGIC: &[u8; 8] = b"NABMIG1\n";
+const MAGIC: &[u8; 8] = b"NABMIG2\n";
 pub const MAX_RECORD_BYTES: usize = 32 << 20;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -403,7 +403,7 @@ mod tests {
         let table = TableDescriptor {
             id: Uuid::from_u128(1),
             name: "typed".into(),
-            schema: std::collections::BTreeMap::from([
+            schema: crate::protocol::Schema::from([
                 ("id".into(), crate::protocol::ColumnType::Int64),
                 ("text".into(), crate::protocol::ColumnType::Utf8),
             ]),

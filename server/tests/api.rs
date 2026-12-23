@@ -108,7 +108,7 @@ async fn aggregate_wire_example_filters_groups_and_orders_over_http() {
             "table.create",
             json!({
                 "name": "orders", "key": "id", "format": "parquet",
-                "schema": {"id": "int64", "country": "utf8", "status": "utf8", "amount": "float64"}
+                "columns": [["id", "int"], ["country", "text"], ["status", "text"], ["amount", "float"]]
             }),
         ),
     )
@@ -120,71 +120,53 @@ async fn aggregate_wire_example_filters_groups_and_orders_over_http() {
         wire_with_id(
             &uuid::Uuid::new_v4().to_string(),
             "table.insert_many",
-            json!({"table_id": table_id, "rows": [
-                {"id": 1, "country": "ES", "status": "paid", "amount": 3.0},
-                {"id": 2, "country": "US", "status": "open", "amount": 4.0},
-                {"id": 3, "country": "ES", "status": "paid", "amount": 5.0},
-                {"id": 4, "country": "ES", "status": "open", "amount": 4.0},
-                {"id": 5, "country": "US", "status": "paid", "amount": -2.0}
-            ]}),
+            json!({"table_id": table_id, "columns": ["id", "country", "status", "amount"], "values": [[1, 2, 3, 4, 5], ["ES", "US", "ES", "ES", "US"], ["paid", "open", "paid", "open", "paid"], [3.0, 4.0, 5.0, 4.0, -2.0]]}),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{inserted}");
     assert_eq!(inserted["data"], 5);
 
-    let mut query = json!({
-        "select": null,
-        "filter": {"op": "gt", "column": "amount", "value": 0.0},
-        "group_by": ["country", "status"],
-        "aggregates": [
-            {"name": "revenue", "fn": "sum", "column": "amount"},
-            {"name": "orders", "fn": "count", "column": null},
-            {"name": "avg_amount", "fn": "avg", "column": "amount"}
-        ],
-        "order_by": {"column": "revenue", "desc": true},
-        "limit": 20
-    });
-    let response = app
-        .clone()
-        .oneshot(request(
-            Body::from(wire(
-                "query.collect",
-                json!({"table_id": table_id, "query": query}),
-            )),
-            Some("Bearer test-token"),
-            Some("application/json"),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let text = std::str::from_utf8(&bytes).unwrap();
-    assert!(text.contains(
-        r#"{"country":"ES","status":"paid","revenue":8.0,"orders":"2","avg_amount":4.0}"#
-    ));
-    let result: Value = serde_json::from_str(text).unwrap();
+    let mut plan = json!({"version": 2, "from": {"table": table_id}, "steps": [
+        {"do": "where", "all": [["gt", ["col", 3], ["float", 0.0]]]},
+        {"do": "select", "columns": [
+            ["country", ["col", 1]],
+            ["status", ["col", 2]],
+            ["revenue", ["sum", ["col", 3]]],
+            ["orders", ["count_rows"]],
+            ["avg_amount", ["avg", ["col", 3]]]
+        ]},
+        {"do": "sort", "by": [["desc", ["col", 2]], ["asc", ["col", 0]]]},
+        {"do": "limit", "rows": 20}
+    ]});
+    let (status, result) =
+        json_request(app.clone(), wire("query.collect", json!({"plan": plan}))).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(
         result,
-        json!({"request_id": ID, "data": [
-            {"country": "ES", "status": "paid", "revenue": 8.0, "orders": "2", "avg_amount": 4.0},
-            {"country": "ES", "status": "open", "revenue": 4.0, "orders": "1", "avg_amount": 4.0},
-            {"country": "US", "status": "open", "revenue": 4.0, "orders": "1", "avg_amount": 4.0}
-        ]})
+        json!({"request_id": ID, "data": {
+            "columns": [
+                ["country", "text"], ["status", "text"], ["revenue", "float"], ["orders", "int"], ["avg_amount", "float"]
+            ],
+            "values": [
+                ["ES", "ES", "US"], ["paid", "open", "open"], [8.0, 4.0, 4.0], [2, 1, 1], [4.0, 4.0, 4.0]
+            ],
+            "next": null
+        }})
     );
 
-    query["limit"] = json!(2);
+    plan["steps"][3]["rows"] = json!(2);
     let (status, result) = json_request(
         app,
         wire_with_id(
             &uuid::Uuid::new_v4().to_string(),
             "query.count",
-            json!({"table_id": table_id, "query": query}),
+            json!({"plan": plan}),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["data"], "2");
+    assert_eq!(result["data"], 2);
 
     workers.shutdown().await.unwrap();
 }
@@ -207,7 +189,7 @@ async fn framing_protocol_errors_and_strict_request_ids() {
             wire_with_id(
                 &schema_id,
                 "table.create",
-                json!({"name":"items","schema":{"id":"int64"},"key":"missing","format":"parquet"}),
+                json!({"name":"items","columns":[["id", "int"]],"key":"missing","format":"parquet"}),
             ),
             "validation_error",
             json!(schema_id),
@@ -421,7 +403,7 @@ async fn cancelled_handler_retains_mutation_and_drain_until_completion() {
         engine.storage().backend().state.lock().unwrap().read_gate = Some(gate.clone());
         let create = wire(
             "table.create",
-            json!({"name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"}),
+            json!({"name":"items","columns":[["id", "int"]],"key":"id","format":"parquet"}),
         );
         let handler = tokio::spawn(app.oneshot(request(
             Body::from(create),

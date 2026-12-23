@@ -49,7 +49,7 @@ def success(status, reply):
 
 def create(send_op, name):
     return success(*send_op(operation('table.create',
-        dict(name=name, schema={'id': 'int64', 'value': 'int64'}, key='id', format='parquet'))))['id']
+        dict(name=name, columns=[['id', 'int'], ['value', 'int']], key='id', format='parquet'))))['id']
 
 
 def insert(table, key, value):
@@ -883,51 +883,6 @@ def o17_check_second_control_replacement(
         probe.stop()
 
 
-def o17_mixed_binary_retained_enrollment_refused(binary, test_executable, legacy_binary, root):
-    cluster = Rf3Cluster(binary, root, mounts=True, test_executable=test_executable, api_direct=())
-    try:
-        cluster.start()
-        for name in WORKERS:
-            (cluster.barrier_dir(name) / 'inspect-control-leader').touch()
-
-        def enable():
-            for name in WORKERS:
-                cluster.stats(name)
-                if json.loads((cluster.barrier_dir(name) / 'control-leader.json').read_text()):
-                    return cluster.admin('worker.system_replacement.enable', {}, worker=name)
-            return None
-
-        activation = wait_for(enable, 'activate system replacement', PROBE_WINDOW)
-        assert activation['capability'] == 'control.system-replacement.v1'
-        target = WORKERS[-1]
-        # The old process should reach enrollment with the on-disk activation
-        # already applied. Prove that before replacing the current process.
-        assert cluster.admin('worker.system_replacement.enable', {}, worker=target) == activation
-        survivors = [name for name in WORKERS if name != target]
-        original = cluster.enrollments[target]
-        cluster.workers[target].kill()
-        cluster.workers[target].stop()
-        wait_for(lambda: two_ready(cluster, survivors), 'survivors removed the stopped worker')
-        retained = retained_config(cluster, target, survivors)
-        config = root / 'legacy.json'
-        write_json(config, retained)
-        env = {key: value for key, value in os.environ.items() if not key.startswith(('AWS_', 'NABEDRA_S3_'))}
-        legacy = Process('legacy', [str(legacy_binary), 'worker', '--bootstrap', str(config)],
-                         env, root / 'legacy.log')
-        try:
-            assert legacy.popen.wait(timeout=PROBE_WINDOW) != 0, (root / 'legacy.log').read_text()
-            log = (root / 'legacy.log').read_text()
-            assert 'UnsupportedOperation' in log and 'must advertise control.system-replacement' in log, log
-            assert two_ready(cluster, survivors)
-            peers = cluster.admin('cluster.connection', {}, worker=survivors[0])['control_peers']
-            assert original in peers and retained['node']['enrollment'] not in peers, peers
-        finally:
-            legacy.stop()
-        report('O17 mixed-binary retained startup', refused_legacy_binary=True, ready_workers=2)
-    finally:
-        cluster.close()
-
-
 def restart_during_split(cluster, send_op):
     table = create(send_op, 'rep1_split')
     rows = [{'id': key, 'value': key * 3} for key in (1, 9)]
@@ -1391,11 +1346,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True)
     parser.add_argument('--test-executable', required=True)
-    parser.add_argument('--suite', choices=('all', 'rollback', 'restart', 'replacement-check', 'replacement-mixed',
+    parser.add_argument('--suite', choices=('all', 'rollback', 'restart', 'replacement-check',
                                              'replacement-abandon', 'replacement-wipe', 'replacement-data-trust',
                                              'replacement-cold', 'replacement-voter-refresh', 'scale'),
                         default='all')
-    parser.add_argument('--legacy-binary', type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='nabedra-rep1-') as directory:
         root = Path(directory).resolve()
@@ -1425,12 +1379,6 @@ def main():
             assert Rf3Cluster.mounts_available(), 'the RF3 process check requires Linux and passwordless sudo'
             o06_o17_system_replacement_check(args.binary, args.test_executable, root / 'replacement-voter-refresh',
                                              variant='voter-refresh')
-
-        if args.suite == 'replacement-mixed':
-            assert Rf3Cluster.mounts_available(), 'the RF3 process check requires Linux and passwordless sudo'
-            assert args.legacy_binary, 'the mixed startup check requires the pre-execution binary'
-            o17_mixed_binary_retained_enrollment_refused(
-                args.binary, args.test_executable, args.legacy_binary.resolve(), root / 'replacement-mixed')
 
 
 if __name__ == '__main__':

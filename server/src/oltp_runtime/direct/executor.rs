@@ -12,7 +12,7 @@ use crate::{
     oltp::{
         mvcc::{
             CanonicalJson, MAX_FIXED_COMMAND_BYTES, MvccKey,
-            planner::{index_entry_changes, primary_key_of, updated_row},
+            planner::{index_entry_changes, primary_key_of, updated_row, whole_row},
             store::{
                 Fault, LatestRead, ParticipantCommand, ParticipantEpochs, ParticipantHandle,
                 ParticipantReply, compare_keys,
@@ -327,7 +327,7 @@ impl DirectExecutor {
             Operation::Get(p) | Operation::Delete(p) => Some(p.table_id),
             Operation::Insert(p) | Operation::Upsert(p) => Some(p.table_id),
             Operation::Update(p) => Some(p.table_id),
-            Operation::InsertMany(p) if !p.rows.is_empty() => Some(p.table_id),
+            Operation::InsertRows(p) if !p.rows.is_empty() => Some(p.table_id),
             _ => None,
         };
         match table {
@@ -561,7 +561,7 @@ impl DirectExecutor {
         handle: &Arc<ParticipantHandle>,
         clock: &RangeClock,
         request: &DirectRequest,
-        operation: &Operation,
+        operation: &mut Operation,
         deadline: Instant,
     ) -> Result<(Option<GroupSchema>, Arc<DirectTable>), DirectResponse> {
         if let Some(epochs) = self.known_epochs(handle)
@@ -583,7 +583,20 @@ impl DirectExecutor {
         &self,
         request: &DirectRequest,
         epochs: &ParticipantEpochs,
-        operation: &Operation,
+        operation: &mut Operation,
+        deadline: Instant,
+    ) -> Result<Arc<DirectTable>, DirectResponse> {
+        let table = self.current_table(request, epochs, deadline).await?;
+        operation
+            .validate_for_oltp_table(&table.descriptor)
+            .map_err(failed)?;
+        Ok(table)
+    }
+
+    async fn current_table(
+        &self,
+        request: &DirectRequest,
+        epochs: &ParticipantEpochs,
         deadline: Instant,
     ) -> Result<Arc<DirectTable>, DirectResponse> {
         let lookup = catalog_read(
@@ -596,26 +609,18 @@ impl DirectExecutor {
             ),
         )
         .await?;
-        let table = match lookup {
-            SchemaLookup::Table(table) => table,
-            SchemaLookup::Blocked => {
-                return Err(DirectResponse::Fallback {
-                    reason: FallbackReason::Schema,
-                });
-            }
-            SchemaLookup::StaleEpoch => return Err(stale_route(Some(epochs))),
-            SchemaLookup::Missing => {
-                return Err(failed(ProtocolError::new(
-                    ErrorCode::NotFound,
-                    "table or shard not found",
-                    Outcome::NotApplied,
-                )));
-            }
-        };
-        operation
-            .validate_for_table(&table.descriptor)
-            .map_err(failed)?;
-        Ok(table)
+        match lookup {
+            SchemaLookup::Table(table) => Ok(table),
+            SchemaLookup::Blocked => Err(DirectResponse::Fallback {
+                reason: FallbackReason::Schema,
+            }),
+            SchemaLookup::StaleEpoch => Err(stale_route(Some(epochs))),
+            SchemaLookup::Missing => Err(failed(ProtocolError::new(
+                ErrorCode::NotFound,
+                "table or shard not found",
+                Outcome::NotApplied,
+            ))),
+        }
     }
 
     /// Waits out a transient failure, or reports the deadline.
@@ -741,11 +746,15 @@ impl DirectExecutor {
                 )
                 .await?;
                 self.learn_epochs(handle, epochs);
-                timed(
+                let table = timed(
                     perf_stage!("leader.get.table"),
-                    self.table(request, &epochs, &parsed.operation, deadline),
+                    self.current_table(request, &epochs, deadline),
                 )
                 .await?;
+                parsed
+                    .operation
+                    .validate_for_table(&table.descriptor)
+                    .map_err(failed)?;
                 match snapshot.latest {
                     Err(error) if error.code == ErrorCode::StorageUnavailable => {
                         if !self.pause(deadline, RetryCause::Unavailable).await {
@@ -771,10 +780,10 @@ impl DirectExecutor {
                             }
                             Err(error) => return Err(failed(error)),
                             Ok(Some(found)) => return self.settled(found, request.digest),
-                            Ok(None) => return self.get_result(read, &epochs),
+                            Ok(None) => return self.get_result(read, &epochs, &table),
                         }
                     }
-                    Ok(read) => return self.get_result(read, &epochs),
+                    Ok(read) => return self.get_result(read, &epochs, &table),
                 }
             }
         }
@@ -786,6 +795,7 @@ impl DirectExecutor {
         &self,
         read: LatestRead,
         epochs: &ParticipantEpochs,
+        table: &DirectTable,
     ) -> Result<DirectResponse, DirectResponse> {
         match read {
             LatestRead::Blocked => Err(DirectResponse::Fallback {
@@ -803,7 +813,8 @@ impl DirectExecutor {
             } => {
                 // Re-encode the decoded row exactly as the queued path does.
                 let row: Row = serde_json::from_str(raw.get()).map_err(|_| failed(corrupt()))?;
-                let encoded = serde_json::to_string(&row).map_err(|_| failed(corrupt()))?;
+                let encoded = serde_json::to_string(&*whole_row(&table.descriptor, &row))
+                    .map_err(|_| failed(corrupt()))?;
                 Ok(DirectResponse::Done(
                     DirectData::from_json(&encoded).map_err(failed)?,
                 ))
@@ -826,7 +837,7 @@ impl DirectExecutor {
             Operation::Insert(p) | Operation::Upsert(p) => {
                 vec![key(primary_key_of(&table.descriptor.key, &p.row))]
             }
-            Operation::InsertMany(p) => p
+            Operation::InsertRows(p) => p
                 .rows
                 .iter()
                 .map(|row| key(primary_key_of(&table.descriptor.key, row)))
@@ -862,7 +873,7 @@ impl DirectExecutor {
         &self,
         handle: &Arc<ParticipantHandle>,
         request: &DirectRequest,
-        parsed: Parsed,
+        mut parsed: Parsed,
         deadline: Instant,
     ) -> DirectResponse {
         let result = async {
@@ -877,7 +888,7 @@ impl DirectExecutor {
             loop {
                 let (table_schema, table) = timed(
                     perf_stage!("leader.mutation.table"),
-                    self.mutation_table(handle, clock, request, &parsed.operation, deadline),
+                    self.mutation_table(handle, clock, request, &mut parsed.operation, deadline),
                 )
                 .await?;
                 let keys = self.row_keys(&table, &parsed.operation)?;
@@ -1395,7 +1406,7 @@ impl DirectExecutor {
                 changes.push((keys[0].clone(), version, old, Some(p.row.clone())));
                 serde_json::Value::Null
             }
-            Operation::InsertMany(p) => {
+            Operation::InsertRows(p) => {
                 let mut rows: HashMap<Vec<u8>, &Row> = HashMap::with_capacity(p.rows.len());
                 for row in &p.rows {
                     let key = MvccKey::Row {

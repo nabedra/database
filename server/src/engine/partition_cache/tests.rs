@@ -113,18 +113,18 @@ fn nullable_arrays_survive_an_independent_cache_copy() {
         "units".into(),
     ]);
     let batch = arrow_array::record_batch!(
-        ("active", Boolean, [None, Some(false)]),
         ("id", Int64, [1, 2]),
-        ("score", Float64, [Some(-0.0), None]),
         ("text", Utf8, [None, Some("")]),
+        ("active", Boolean, [None, Some(false)]),
+        ("score", Float64, [Some(-0.0), None]),
         ("units", Int64, [None, Some(0)])
     )
     .unwrap();
     let mut builder = PartitionBuilder::new(&table, &file, 128 << 10).unwrap();
     builder.push(&batch).unwrap();
     let cached = builder.finish().unwrap();
-    let copied = &cached.batches()[0];
-    assert_eq!(copied.column(0).null_count(), 1);
+    let (copied, _) = cached.find(&Key::Int64(1)).unwrap();
+    assert_eq!(copied.column(1).null_count(), 1);
     assert_eq!(copied.column(2).null_count(), 1);
     assert_eq!(copied.column(3).null_count(), 1);
     assert_eq!(copied.column(4).null_count(), 1);
@@ -217,7 +217,6 @@ fn u01_exact_identity_and_sparse_key_index() {
     let pin = first.publish(key, allocation, &permit).unwrap();
     assert_eq!(pin.row_count(), 2);
     assert_eq!(pin.payload_bytes() as u64, file.payload_bytes);
-    assert_eq!(pin.batches().len(), 2);
     let (batch, index) = pin.find(&Key::Int64(2)).unwrap();
     let ids = batch
         .column(0)
@@ -417,7 +416,7 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
         .initialize_standalone_namespace(fence, false)
         .await
         .unwrap();
-    assert_eq!(engine.partition_cache_reserved_bytes(), 0);
+    assert_eq!(engine.cache_reserved_bytes(), 0);
     assert_eq!(
         engine
             .install_standalone_partition_cache(&ExecutionConfig::default())
@@ -432,7 +431,7 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
                 "table.create",
                 json!({
                     "name": "items", "key": "id", "format": "parquet",
-                    "schema": {"id": "int64", "text": "utf8"}
+                    "columns": [["id", "int"], ["text", "text"]]
                 }),
             ),
             fence,
@@ -484,57 +483,6 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
     assert_eq!(gets(), cold + 1);
     assert_eq!(read(original.clone()).await, "old");
     assert_eq!(gets(), cold + 1);
-
-    let query = |operation, select, group_by, aggregates| {
-        let input = request(
-            operation,
-            json!({
-                "table_id": table_id,
-                "query": {
-                    "select": select,
-                    "filter": {"op": "eq", "column": "text", "value": "old"},
-                    "group_by": group_by,
-                    "aggregates": aggregates,
-                    "order_by": null, "limit": null
-                }
-            }),
-        );
-        let capture = original.clone();
-        let engine = &engine;
-        async move {
-            let response = engine
-                .execute_table_request(&input, fence, Some(&capture))
-                .await
-                .unwrap();
-            assert_eq!(response.status, 200);
-            serde_json::from_slice::<Value>(&response.body).unwrap()["data"].clone()
-        }
-    };
-    assert_eq!(
-        query("query.collect", json!(["text"]), Value::Null, Value::Null).await,
-        json!([{"text": "old"}])
-    );
-    let aggregates = json!([{"name": "least", "fn": "min", "column": "text"}]);
-    assert_eq!(
-        query(
-            "query.collect",
-            Value::Null,
-            json!(["id"]),
-            aggregates.clone()
-        )
-        .await,
-        json!([{"id": 1, "least": "old"}])
-    );
-    assert_eq!(
-        query("query.count", Value::Null, json!(["id"]), aggregates).await,
-        json!("1")
-    );
-    assert_eq!(gets(), cold + 1);
-    assert_eq!(
-        query("query.count", Value::Null, Value::Null, Value::Null).await,
-        json!("1")
-    );
-    assert_eq!(gets(), cold + 2);
 
     assert_eq!(
         engine

@@ -105,6 +105,7 @@ impl<B: ObjectStore> Storage<B> {
                 pin,
                 None,
                 Some(1),
+                None,
             )
             .await?;
         if captured.renewable_version != Some(1)

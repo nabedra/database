@@ -2,7 +2,8 @@
 //! installation and must replicate each returned record before exposing its state.
 #[cfg(feature = "olap")]
 pub(crate) mod admission;
-use crate::protocol::{self, ProtocolError};
+pub(crate) mod text;
+use crate::protocol::{self, ProtocolError, parse_request};
 use crate::storage::context::{RequestContext, StorageKey};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "olap")]
@@ -16,9 +17,6 @@ use uuid::Uuid;
 
 const SMALL_RESULT_BYTES: usize = 4 << 10;
 const MIN_VARIABLE_RESULT_BYTES: usize = 16 << 10;
-const ESTIMATED_CELL_BYTES: u64 = 64;
-const UNPROJECTED_COLUMNS: u64 = 8;
-const ESTIMATED_UNLIMITED_COLLECT_ROWS: u64 = 256;
 
 #[derive(Debug, Clone, Copy)]
 pub struct QueueLimits {
@@ -93,15 +91,18 @@ pub struct RequestRecord {
     pub digest: String,
     pub sequence: u64,
     pub version: u64,
+    #[serde(with = "text")]
     pub body: Vec<u8>,
     pub accepted: bool,
     pub state: RequestState,
+    #[serde(with = "text::option")]
     pub pinned_catalog: Option<Vec<u8>>,
     /// The scheduler grows an accepted read's charge before sending its output.
     #[cfg(feature = "olap")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_result_reservation: Option<u32>,
     pub response_status: Option<u16>,
+    #[serde(with = "text::option")]
     pub response_body: Option<Vec<u8>>,
     pub completed_at_ms: Option<u64>,
     pub result_expired: bool,
@@ -152,6 +153,25 @@ impl RequestRecord {
                 ))
             }
         }
+    }
+    /// Names the content of an accepted record, without who else has it. The body is named by its
+    /// own digest, which every member checked when it installed the record.
+    #[cfg(feature = "olap")]
+    pub(crate) fn copy_digest(&self) -> Result<String, QueueError> {
+        let bytes = serde_json::to_vec(&(
+            (self.run_id, self.scheduler_term, self.membership_revision),
+            (self.request_id, self.sequence, self.version),
+            (self.accepted, self.state, &self.digest, self.body.len()),
+            (
+                &self.context,
+                &self.pinned_catalog,
+                self.read_result_reservation,
+            ),
+            (self.response_status, &self.response_body),
+            (self.completed_at_ms, self.result_expired),
+        ))
+        .map_err(|_| QueueError::Invalid)?;
+        Ok(digest(&bytes))
     }
     fn result_bytes(&self) -> usize {
         self.response_body.as_ref().map_or(0, Vec::len)
@@ -237,12 +257,15 @@ pub use nabedra_protocol::QueueError;
 pub struct RequestQueue {
     run_id: Uuid,
     scheduler_term: u64,
+    /// The member change that running attempts are bound to.
     membership_revision: u64,
     members: BTreeSet<Uuid>,
+    /// The control root that `members` came from. Later than `membership_revision` when members
+    /// were only added, because that leaves the running attempts alone.
+    members_revision: u64,
     limits: QueueLimits,
     metadata_bytes_per_record: usize,
     reserve_read_results: bool,
-    estimate_unlimited_collects: bool,
     next_sequence: u64,
     records: BTreeMap<Arc<RequestKey>, StoredRecord>,
     sequences: BTreeSet<u64>,
@@ -288,15 +311,11 @@ pub struct ValidatedRecord {
 }
 impl ValidatedRecord {
     pub fn prepare(record: RequestRecord) -> Result<Self, QueueError> {
-        Self::prepare_for_queue(record, false)
+        Self::prepare_for_queue(record)
     }
 
-    fn prepare_for_queue(
-        record: RequestRecord,
-        estimate_unlimited_collects: bool,
-    ) -> Result<Self, QueueError> {
-        let initial_read_reservation =
-            validate_record_contents(&record, estimate_unlimited_collects)?;
+    fn prepare_for_queue(record: RequestRecord) -> Result<Self, QueueError> {
+        let initial_read_reservation = validate_record_contents(&record)?;
         Ok(Self {
             record,
             initial_read_reservation,
@@ -331,47 +350,12 @@ impl ValidatedResponse {
     }
 }
 
-fn initial_read_reservation(
-    operation: &protocol::Operation,
-    estimate_unlimited_collects: bool,
-) -> Option<usize> {
+/// What a read holds for its result until it has one. The result's own size is charged before it is
+/// given, and a larger one has to obtain the difference.
+fn initial_read_reservation(operation: &protocol::Operation) -> Option<usize> {
+    use protocol::Operation;
     match operation {
-        protocol::Operation::Count(_) | protocol::Operation::Explain(_) => Some(SMALL_RESULT_BYTES),
-        protocol::Operation::Collect(payload) => {
-            // Column count and row limit estimate the typical size. Variable
-            // values can exceed this estimate and must obtain more capacity.
-            // An aggregate row has its group keys and aggregates as columns.
-            // A global aggregate returns at most one row. For other local
-            // collects without a limit, reserve for a dashboard-sized result.
-            // Settlement charges the encoded size before it reports success.
-            let query = &payload.query;
-            let rows = match (&query.aggregates, &query.group_by) {
-                (Some(_), None) => Some(query.limit_u64().unwrap_or(1).min(1)),
-                _ => query
-                    .limit
-                    .as_ref()
-                    .map(|limit| limit.as_u64().unwrap_or(u64::MAX))
-                    .or(estimate_unlimited_collects.then_some(ESTIMATED_UNLIMITED_COLLECT_ROWS)),
-            };
-            Some(rows.map_or(protocol::MAX_BODY_BYTES, |rows| {
-                let columns = match &query.aggregates {
-                    Some(aggregates) => {
-                        (aggregates.len() + query.group_by.as_ref().map_or(0, Vec::len)) as u64
-                    }
-                    None => query
-                        .select
-                        .as_ref()
-                        .map_or(UNPROJECTED_COLUMNS, |fields| fields.len() as u64),
-                };
-                (rows
-                    .saturating_mul(columns)
-                    .saturating_mul(ESTIMATED_CELL_BYTES)
-                    .clamp(
-                        MIN_VARIABLE_RESULT_BYTES as u64,
-                        protocol::MAX_BODY_BYTES as u64,
-                    )) as usize
-            }))
-        }
+        Operation::Count(_) | Operation::Explain(_) => Some(SMALL_RESULT_BYTES),
         operation if !operation.is_mutation() => Some(MIN_VARIABLE_RESULT_BYTES),
         _ => None,
     }
@@ -384,10 +368,7 @@ struct FinishOptions {
     replicate_read: bool,
 }
 
-fn validate_record_contents(
-    record: &RequestRecord,
-    estimate_unlimited_collects: bool,
-) -> Result<Option<usize>, QueueError> {
+fn validate_record_contents(record: &RequestRecord) -> Result<Option<usize>, QueueError> {
     // Recovery validates accepted credentials at their original epoch.
     if let Some(c) = &record.context {
         c.validate(0).map_err(|_| QueueError::Invalid)?;
@@ -400,11 +381,11 @@ fn validate_record_contents(
     let initial_read_reservation = if expired_identity {
         None
     } else {
-        let request = protocol::parse_request(&record.body).map_err(|_| QueueError::Invalid)?;
+        let request = parse_request(&record.body).map_err(|_| QueueError::Invalid)?;
         if record.digest != digest(&record.body) || request.request_id != record.request_id {
             return Err(QueueError::Invalid);
         }
-        initial_read_reservation(&request.operation, estimate_unlimited_collects)
+        initial_read_reservation(&request.operation)
     };
     if record.grown_result_reservation().is_some_and(|bytes| {
         !record.accepted
@@ -490,11 +471,7 @@ impl RequestQueue {
         limits: QueueLimits,
         member: Uuid,
     ) -> Result<Self, QueueError> {
-        let mut queue = Self::new_olap(run_id, scheduler_term, 1, limits, [member].into())?;
-        // Standalone can grow its reservation atomically at settlement.
-        // Replicated queues keep their existing estimate and wire validation.
-        queue.estimate_unlimited_collects = true;
-        Ok(queue)
+        Self::new_olap(run_id, scheduler_term, 1, limits, [member].into())
     }
 
     /// Additional fixed worker metadata shares the queue-byte ceiling. Existing
@@ -520,10 +497,10 @@ impl RequestQueue {
             scheduler_term,
             membership_revision,
             members,
+            members_revision: membership_revision,
             limits,
             metadata_bytes_per_record,
             reserve_read_results: false,
-            estimate_unlimited_collects: false,
             next_sequence: 1,
             records: BTreeMap::new(),
             sequences: BTreeSet::new(),
@@ -548,6 +525,10 @@ impl RequestQueue {
     }
     pub fn members(&self) -> &BTreeSet<Uuid> {
         &self.members
+    }
+    #[cfg(feature = "olap")]
+    pub(crate) fn members_revision(&self) -> u64 {
+        self.members_revision
     }
     pub fn record(&self, id: impl Into<RequestKey>) -> Option<&RequestRecord> {
         let id = id.into();
@@ -625,7 +606,7 @@ impl RequestQueue {
         if let Some(c) = &context {
             c.validate(now_ms / 1000).map_err(|_| QueueError::Invalid)?;
         }
-        let request = protocol::parse_request(&body).map_err(|_| QueueError::Invalid)?;
+        let request = parse_request(&body).map_err(|_| QueueError::Invalid)?;
         if let Some(record) = self.record(RequestKey {
             storage: context
                 .as_ref()
@@ -683,10 +664,7 @@ impl RequestQueue {
         Ok(())
     }
     pub fn install(&mut self, record: RequestRecord) -> Result<(), QueueError> {
-        self.install_validated(ValidatedRecord::prepare_for_queue(
-            record,
-            self.estimate_unlimited_collects,
-        )?)
+        self.install_validated(ValidatedRecord::prepare_for_queue(record)?)
     }
     #[cfg(feature = "oltp")]
     pub(crate) fn reconcile_validated(
@@ -1012,7 +990,7 @@ impl RequestQueue {
         ) {
             return Err(QueueError::Conflict);
         }
-        let mutation = protocol::parse_request(&record.body)
+        let mutation = parse_request(&record.body)
             .map_err(|_| QueueError::Invalid)?
             .operation
             .is_mutation();
@@ -1040,7 +1018,7 @@ impl RequestQueue {
         record.version = record.version.checked_add(1).ok_or(QueueError::Invalid)?;
         record.replicas.clear();
         self.install_with_reservation(
-            ValidatedRecord::prepare_for_queue(record.clone(), self.estimate_unlimited_collects)?,
+            ValidatedRecord::prepare_for_queue(record.clone())?,
             terminal_reservation,
         )?;
         Ok(record)
@@ -1415,7 +1393,6 @@ impl RequestQueue {
             self.metadata_bytes_per_record,
         )?;
         replacement.reserve_read_results = self.reserve_read_results;
-        replacement.estimate_unlimited_collects = self.estimate_unlimited_collects;
         for record in snapshot.records {
             replacement.install(record)?;
         }
@@ -1456,7 +1433,7 @@ impl RequestQueue {
         members: BTreeSet<Uuid>,
     ) -> Result<(), QueueError> {
         if term < self.scheduler_term
-            || membership_revision < self.membership_revision
+            || membership_revision < self.members_revision
             || term == self.scheduler_term && membership_revision == self.membership_revision
             || members.is_empty()
             || members.iter().any(Uuid::is_nil)
@@ -1469,16 +1446,13 @@ impl RequestQueue {
         {
             return Err(QueueError::Invalid);
         }
-        let queue_bytes = self
-            .records
-            .len()
-            .checked_mul(members.len())
-            .and_then(|n| n.checked_mul(32))
-            .and_then(|n| n.checked_add(self.queue_bytes))
-            .ok_or(QueueError::Overloaded)?;
-        if queue_bytes > self.limits.max_queue_bytes_per_replica {
-            return Err(QueueError::Overloaded);
-        }
+        self.check_member_count(members.len())?;
+        // Within a term every member derives the same rebased record from the copy it has. So a
+        // copy that all of them had is still one that all of them have.
+        #[cfg(feature = "olap")]
+        let keep = self.reserve_read_results && term == self.scheduler_term;
+        #[cfg(not(feature = "olap"))]
+        let keep = false;
         self.acknowledgments = 0;
         for entry in self.records.values_mut() {
             let record = &mut entry.record;
@@ -1492,7 +1466,16 @@ impl RequestQueue {
             }
             record.scheduler_term = term;
             record.membership_revision = membership_revision;
-            record.replicas.clear();
+            if keep
+                && record.accepted
+                && record.replicas == self.members
+                && !entry.awaiting_terminal_copies
+            {
+                record.replicas.retain(|member| members.contains(member));
+                self.acknowledgments += record.replicas.len();
+            } else {
+                record.replicas.clear();
+            }
             if matches!(
                 record.state,
                 RequestState::Running | RequestState::Committing
@@ -1503,9 +1486,138 @@ impl RequestQueue {
         }
         self.scheduler_term = term;
         self.membership_revision = membership_revision;
+        self.members_revision = membership_revision;
         self.members = members;
         Ok(())
     }
+
+    /// Whether every accepted record leaves room for the acknowledgment of `members` members.
+    pub(crate) fn check_member_count(&self, members: usize) -> Result<(), QueueError> {
+        let queue_bytes = self
+            .records
+            .len()
+            .checked_mul(members)
+            .and_then(|n| n.checked_mul(32))
+            .and_then(|n| n.checked_add(self.queue_bytes))
+            .ok_or(QueueError::Overloaded)?;
+        if queue_bytes > self.limits.max_queue_bytes_per_replica {
+            return Err(QueueError::Overloaded);
+        }
+        Ok(())
+    }
+
+    /// Add members without a new attempt for anybody: a request that runs keeps running, and a
+    /// record keeps its version. `copied` has the version of each record that all new members
+    /// have. A record that they lack is no longer ready, so the scheduler sends it, and only to
+    /// them. A member that is not the scheduler leaves that to the scheduler and passes nothing:
+    /// what everybody had, everybody has.
+    #[cfg(feature = "olap")]
+    pub(crate) fn admit_members(
+        &mut self,
+        revision: u64,
+        members: BTreeSet<Uuid>,
+        copied: Option<&BTreeMap<RequestKey, u64>>,
+    ) -> Result<(), QueueError> {
+        if revision < self.members_revision || !members.is_superset(&self.members) {
+            return Err(QueueError::Stale);
+        }
+        self.check_member_count(members.len())?;
+        let added: Vec<Uuid> = members.difference(&self.members).copied().collect();
+        for (key, entry) in &mut self.records {
+            let record = &mut entry.record;
+            if match copied {
+                Some(copied) => copied.get(key.as_ref()) == Some(&record.version),
+                None => record.replicas == self.members,
+            } {
+                record.replicas.extend(&added);
+                self.acknowledgments += added.len();
+            }
+        }
+        self.members = members;
+        self.members_revision = revision;
+        Ok(())
+    }
+
+    /// Keep of a copy made earlier what the scheduler has as well, and return its sequences. The
+    /// scheduler lists only records that all `members` have.
+    #[cfg(feature = "olap")]
+    pub(crate) fn keep_copies(
+        &mut self,
+        members: BTreeSet<Uuid>,
+        held: &BTreeMap<u64, &str>,
+    ) -> Vec<u64> {
+        let (kept, dropped): (Vec<_>, Vec<_>) = self
+            .records
+            .iter()
+            .map(|(key, entry)| (key.clone(), &entry.record))
+            .partition(|(_, record)| {
+                held.get(&record.sequence)
+                    .is_some_and(|digest| record.copy_digest().as_deref() == Ok(*digest))
+            });
+        let kept: Vec<_> = kept
+            .into_iter()
+            .map(|(key, record)| (key, record.sequence))
+            .collect();
+        let dropped: Vec<_> = dropped.into_iter().map(|(key, _)| key).collect();
+        for key in dropped {
+            self.take_record(&key);
+        }
+        self.acknowledgments = kept.len() * members.len();
+        for (key, _) in &kept {
+            let entry = self.records.get_mut(key.as_ref()).expect("kept record");
+            entry.record.replicas = members.clone();
+        }
+        self.members = members;
+        self.members_revision = self.membership_revision;
+        kept.into_iter().map(|(_, sequence)| sequence).collect()
+    }
+
+    /// Note who has a copy of each record, after a takeover for which the new owner read the
+    /// copies of all the others. A copy counts when it is the same as the owner's. If a member
+    /// has a later version, this one gets a version after it, which that member can accept.
+    #[cfg(feature = "olap")]
+    pub(crate) fn note_copies(&mut self, own: Uuid, copies: &BTreeMap<RequestKey, PeerCopies>) {
+        for (key, entry) in &mut self.records {
+            let record = &mut entry.record;
+            if !record.accepted {
+                continue;
+            }
+            let copies = copies.get(key.as_ref());
+            // The takeover added one to the version here, and does the same at each member.
+            let before = record.version - 1;
+            let highest = copies.map_or(0, |copies| copies.highest);
+            self.acknowledgments -= record.replicas.len();
+            record.replicas.clear();
+            if copies.is_some_and(|copies| highest > before || copies.different == Some(before))
+                && let Some(version) = highest.checked_add(2).filter(|v| *v != u64::MAX)
+            {
+                record.version = version;
+            } else if let Some(copies) = copies {
+                record.replicas.extend(
+                    copies
+                        .same
+                        .iter()
+                        .filter(|(member, version)| {
+                            *version == before && self.members.contains(member)
+                        })
+                        .map(|(member, _)| *member),
+                );
+            }
+            record.replicas.insert(own);
+            self.acknowledgments += record.replicas.len();
+        }
+    }
+}
+/// The copies of one record that a new owner found at the other members.
+#[cfg(feature = "olap")]
+#[derive(Default)]
+pub(crate) struct PeerCopies {
+    /// The latest version that a member has.
+    pub(crate) highest: u64,
+    /// The members whose copy is the same as the owner's, and its version.
+    pub(crate) same: Vec<(Uuid, u64)>,
+    /// The version of a copy that differs from the owner's.
+    pub(crate) different: Option<u64>,
 }
 fn validate_response(id: Uuid, status: u16, body: &[u8]) -> Result<(), QueueError> {
     if body.len() > protocol::MAX_BODY_BYTES {

@@ -1,10 +1,11 @@
 //! Route mutations through the captured range index and stage only changed shards.
 use super::{
-    Engine, ExecuteResult, evolve_snapshot, failure, mutation, open_accounted_index, partition,
-    validate_row_mutation,
+    Engine, ExecuteResult, evolve_snapshot, failure,
+    mutation::{self, Change, ChangeSize},
+    open_accounted_index, partition,
 };
 use crate::{
-    protocol::{BatchPayload, ErrorCode, Operation, ProtocolError, TableDescriptor},
+    protocol::{ErrorCode, Operation, ProtocolError, TableDescriptor},
     scheduling::{MemoryCharge, check_task_memory, with_task_limit},
     snapshot::{self, EncodedPartition},
     storage::{
@@ -97,23 +98,22 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let table = &base.descriptor;
         let table_id = table.id;
         let store = self.storage();
-        validate_row_mutation(table, operation)?;
+        operation.validate_for_table(table)?;
         let pool = self.worker_pool();
         let index = open_accounted_index(store, pool, table_id, &base.index, false).await?;
-        let mut jobs: Vec<(RangeIndexPosition, Operation)> = Vec::new();
+        let mut jobs: Vec<(RangeIndexPosition, Change)> = Vec::new();
         let mut prefetched = None;
         let mut result = mutation::MutationResult::Null;
         match operation {
-            Operation::InsertMany(batch) => {
-                result = mutation::MutationResult::Count(batch.rows.len());
-                let mut rows: Vec<_> = batch.rows.iter().collect();
-                rows.sort_unstable_by(|a, b| {
-                    crate::query_semantics::compare(&a[&table.key], &b[&table.key])
-                });
+            Operation::InsertMany(payload) => {
+                let batch = crate::columns::read_rows_by_column(table, payload)?.batch;
+                result = mutation::MutationResult::Count(batch.num_rows());
+                // The rows are in key order, so every shard gets one piece of them.
+                let mut pieces: Vec<(RangeIndexPosition, usize)> = Vec::new();
                 let mut upper = None;
-                for row in rows {
-                    let key = partition::row_key(table, row);
-                    if jobs.is_empty()
+                for row in 0..batch.num_rows() {
+                    let key = snapshot::batch_key(table, &batch, row);
+                    if pieces.is_empty()
                         || !index
                             .below_upper_bound(&key, upper.as_ref())
                             .await
@@ -125,19 +125,17 @@ impl<B: ObjectStore + 'static> Engine<B> {
                             .map_err(partition::storage_failure)?
                             .unwrap_or_else(|| (RangeIndexPosition::first(), None));
                         upper = end;
-                        jobs.push((
-                            position,
-                            Operation::InsertMany(BatchPayload {
-                                table_id,
-                                rows: Vec::new(),
-                            }),
-                        ));
+                        pieces.push((position, row));
                     }
-                    let (_, Operation::InsertMany(batch)) = jobs.last_mut().expect("routed shard")
-                    else {
-                        unreachable!()
-                    };
-                    batch.rows.push(row.clone());
+                }
+                let ends: Vec<usize> = pieces
+                    .iter()
+                    .skip(1)
+                    .map(|(_, start)| *start)
+                    .chain([batch.num_rows()])
+                    .collect();
+                for ((position, start), end) in pieces.into_iter().zip(ends) {
+                    jobs.push((position, Change::Columns(batch.slice(start, end - start))));
                 }
             }
             operation => {
@@ -163,7 +161,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                     .map_or_else(RangeIndexPosition::first, |source| {
                         source.lower_position.clone()
                     });
-                jobs.push((position, operation.clone()));
+                jobs.push((position, Change::Rows(operation.clone())));
             }
         }
         let empty = index.head().is_empty();
@@ -204,7 +202,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                             let budget = mutation::rewrite_memory(
                                 table,
                                 file,
-                                mutation::rewrite_inputs(&job),
+                                ChangeSize::of(table, &job)?,
                                 self.partition_size(),
                             )?
                             .min(task_budget);
@@ -271,7 +269,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         &self,
         table: &TableDescriptor,
         source: Option<LocatedShard>,
-        job: Operation,
+        job: Change,
         request: u64,
         charge: MemoryCharge,
         decision_id: Uuid,
@@ -330,14 +328,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                         |_, part| emit(part),
                     )?
                 } else {
-                    apply_and_encode(
-                        &worker_table,
-                        &job,
-                        Vec::new(),
-                        FULL_RANGE,
-                        target,
-                        &mut emit,
-                    )?
+                    apply_and_encode(&worker_table, &job, FULL_RANGE, target, &mut emit)?
                 };
                 Ok((result, changed, shards, metadata_bytes))
             })
@@ -409,13 +400,20 @@ pub(crate) async fn splice_shard<B: ObjectStore>(
 
 fn apply_and_encode(
     table: &crate::protocol::TableDescriptor,
-    operation: &Operation,
-    rows: Vec<crate::protocol::Row>,
+    change: &Change,
     range: KeyRange,
     target: crate::partition_size::PartitionSize,
     emit: impl FnMut(EncodedPartition) -> Result<(), ProtocolError>,
 ) -> Result<(mutation::MutationResult, bool), ProtocolError> {
-    let applied = mutation::apply(table, operation, rows)?;
+    let operation = match change {
+        Change::Rows(operation) => operation,
+        Change::Columns(batch) => {
+            let rows = batch.num_rows();
+            snapshot::encode_batch_range_each(table, batch.clone(), range, target, emit)?;
+            return Ok((mutation::MutationResult::Count(rows), rows != 0));
+        }
+    };
+    let applied = mutation::apply(table, operation, Vec::new())?;
     if applied.changed {
         snapshot::encode_partition_range_each(table, applied.rows, range, target, emit)?;
     }

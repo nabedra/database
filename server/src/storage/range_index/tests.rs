@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     config::WorkerResources,
-    protocol::{MAX_CATALOG_BYTES, Row, Scalar, TableDescriptor, TableFormat},
+    protocol::{ColumnType, MAX_CATALOG_BYTES, Row, Scalar, Schema, TableDescriptor, TableFormat},
     snapshot,
     storage::{Catalog, CatalogEntry, Download, Namespace, PartitionFile, TableData},
 };
@@ -170,7 +170,7 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
     let shards = int_shards(count);
     let st = storage();
     let head = st
-        .build_range_index(TABLE, ColumnType::Int64, &shards)
+        .build_range_index(TABLE, KeyType::Int64, &shards)
         .await
         .unwrap();
     let totals = st.range_index_totals(TABLE, &head).await.unwrap();
@@ -183,7 +183,7 @@ async fn large_manifest_routes_and_streams_from_a_small_pinned_head() {
         "large".into(),
         CatalogEntry {
             id: TABLE,
-            schema: BTreeMap::from([("id".into(), ColumnType::Int64)]),
+            schema: Schema::from([("id".into(), ColumnType::Int64)]),
             key: "id".into(),
             format: TableFormat::Parquet,
             data: TableData::Partitioned {
@@ -372,7 +372,7 @@ async fn cross_page_delete_and_replanning_preserve_other_shards() {
     let st = storage();
     let shards = int_shards(MAX_ENTRIES * 3);
     let base = st
-        .build_range_index(TABLE, ColumnType::Int64, &shards)
+        .build_range_index(TABLE, KeyType::Int64, &shards)
         .await
         .unwrap();
     let reader = open(&st, &base).await;
@@ -470,7 +470,7 @@ async fn external_bounds_are_charged_together_and_follow_the_returned_shard() {
         shard(2, Some(upper), None),
     ];
     let head = st
-        .build_range_index(TABLE, ColumnType::Utf8, &shards)
+        .build_range_index(TABLE, KeyType::Utf8, &shards)
         .await
         .unwrap();
     let scheduler = ResourceScheduler::new(vec![(
@@ -538,7 +538,7 @@ async fn external_keys_route_across_authenticated_chunks() {
         shard(2, Some(upper.clone()), None),
     ];
     let head = st
-        .build_range_index(TABLE, ColumnType::Utf8, &shards)
+        .build_range_index(TABLE, KeyType::Utf8, &shards)
         .await
         .unwrap();
     let pinned = open(&st, &head).await;
@@ -643,11 +643,11 @@ async fn malformed_page_content_and_head_descriptors_fail_closed() {
     let st = storage();
     let shards = int_shards(3);
     let head = st
-        .build_range_index(TABLE, ColumnType::Int64, &shards)
+        .build_range_index(TABLE, KeyType::Int64, &shards)
         .await
         .unwrap();
     assert!(
-        st.open_range_index(TABLE, &head, ColumnType::Utf8)
+        st.open_range_index(TABLE, &head, KeyType::Utf8)
             .await
             .is_err()
     );
@@ -663,7 +663,7 @@ async fn malformed_page_content_and_head_descriptors_fail_closed() {
     wrong["totals"]["shard_count"] = serde_json::json!(4);
     let wrong = serde_json::from_value::<RangeIndexHead>(wrong).unwrap();
     assert_eq!(
-        st.open_range_index(TABLE, &wrong, ColumnType::Int64)
+        st.open_range_index(TABLE, &wrong, KeyType::Int64)
             .await
             .err(),
         Some(INVALID)
@@ -746,7 +746,7 @@ async fn subtree_summary_mismatch_only_surfaces_on_audited_paths() {
     let st = storage();
     let shards = int_shards(MAX_ENTRIES * 3);
     let original = st
-        .build_range_index(TABLE, ColumnType::Int64, &shards)
+        .build_range_index(TABLE, KeyType::Int64, &shards)
         .await
         .unwrap();
     let Page::Internal(mut children) = page(&st, &original) else {
@@ -806,7 +806,7 @@ async fn seek_and_splice_a_physical_shard_after_synthetic_wide_prefixes() {
     let io = IndexStore {
         storage: &st,
         table_id: TABLE,
-        key_type: ColumnType::Utf8,
+        key_type: KeyType::Utf8,
     };
     let right_leaf = Page::Leaf(vec![Leaf {
         lower: lower.clone(),
@@ -841,7 +841,7 @@ async fn seek_and_splice_a_physical_shard_after_synthetic_wide_prefixes() {
         let head = RangeIndexHead::new(
             store_page(&st, &root),
             root.summarize(&io, true).await.unwrap(),
-            ColumnType::Utf8,
+            KeyType::Utf8,
         );
         let wire = serde_json::to_vec(&head).unwrap();
         assert!(wire.len() < 400);
@@ -899,7 +899,7 @@ async fn deep_paths_resume_after_evicted_ancestors_and_allow_mutation() {
     let st = storage();
     let shards = int_shards(4);
     let base = st
-        .build_range_index(TABLE, ColumnType::Int64, &shards)
+        .build_range_index(TABLE, KeyType::Int64, &shards)
         .await
         .unwrap();
     let scheduler = ResourceScheduler::new(vec![(
@@ -1016,7 +1016,7 @@ async fn wide_comb_rewrite_reloads_evicted_parents_with_minimum_grant() {
     let io = IndexStore {
         storage: &st,
         table_id: TABLE,
-        key_type: ColumnType::Utf8,
+        key_type: KeyType::Utf8,
     };
     let store_shard = async |ordinal: usize| {
         let part = shard(ordinal as u32, fence(ordinal), fence(ordinal + 1));
@@ -1057,7 +1057,7 @@ async fn wide_comb_rewrite_reloads_evicted_parents_with_minimum_grant() {
             totals: page.summarize(&io, false).await.unwrap(),
         };
     }
-    let head = RangeIndexHead::new(tail.hash, tail.totals, ColumnType::Utf8);
+    let head = RangeIndexHead::new(tail.hash, tail.totals, KeyType::Utf8);
     let original = shard((SHARDS - 1) as u32, fence(SHARDS - 1), None);
     let replacement = rewritten(&original, (SHARDS - 1) as u32);
     let scheduler = ResourceScheduler::new(vec![(
@@ -1150,11 +1150,11 @@ async fn create_reconciles_matching_bytes_and_rejects_conflicting_bytes() {
     let st = storage();
     st.backend().0.lock().unwrap().ambiguous_create = true;
     let head = st
-        .build_range_index(TABLE, ColumnType::Int64, &[])
+        .build_range_index(TABLE, KeyType::Int64, &[])
         .await
         .unwrap();
     let again = st
-        .build_range_index(TABLE, ColumnType::Int64, &[])
+        .build_range_index(TABLE, KeyType::Int64, &[])
         .await
         .unwrap();
     assert_eq!(head, again);
@@ -1182,7 +1182,7 @@ async fn create_reconciles_matching_bytes_and_rejects_conflicting_bytes() {
             .insert(key, b"different named bytes".to_vec());
     }
     assert_eq!(
-        st.build_range_index(TABLE, ColumnType::Int64, &[]).await,
+        st.build_range_index(TABLE, KeyType::Int64, &[]).await,
         Err(INVALID)
     );
 }

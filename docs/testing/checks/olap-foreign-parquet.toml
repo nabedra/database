@@ -1,0 +1,9 @@
+id = "olap-foreign-parquet"
+module = "olap"
+kinds = ["D"]
+guarantees = []
+tiers = ["T1"]
+command = ["cargo", "test", "--no-default-features", "--features", "olap", "--test", "foreign_parquet"]
+cwd = "server"
+timeout_s = 1800
+result_parser = "cargo-test"

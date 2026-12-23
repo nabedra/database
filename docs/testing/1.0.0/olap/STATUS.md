@@ -13,18 +13,18 @@ The engine for large questions over tables in a bucket. The references are PySpa
 | OLAP-005 | I can query a table as it was | use-case | PENDING | Not built. A candidate the owner may leave out. |
 | OLAP-006 | The same query gives the same answer as DuckDB and PySpark | invariant | PENDING | Compared in part with DuckDB, PySpark and SQLite in benchmarks on 0.3 and 0.5. Covers OLAP-G06 and part of OLAP-G08. |
 | OLAP-007 | Sums, counts and averages are exact or an error | invariant | PENDING | Integers and floats exist. Decimals are not built. |
-| OLAP-008 | I can compute, sort and filter as in PySpark | use-case | PENDING | Not built, except filters, a sort by one column and totals by group. |
-| OLAP-009 | I can join any tables in any way | use-case | PENDING | Preview only: inner joins of two tables on one worker. |
-| OLAP-010 | I can rank and compare rows inside groups | use-case | PENDING | Not built. |
-| OLAP-011 | I can count distinct values and get percentiles | use-case | PENDING | Not built. |
-| OLAP-012 | It answers all 22 TPC-H questions | use-case | PENDING | Not possible today: needs joins of several tables, expressions, decimals and dates. |
+| OLAP-008 | I can compute, sort and filter as in PySpark | use-case | PENDING | Built. Compared with DuckDB with the plan vectors and random queries. |
+| OLAP-009 | I can join any tables in any way | use-case | PENDING | Built. The joining itself runs on one worker. |
+| OLAP-010 | I can rank and compare rows inside groups | use-case | PENDING | Built. Compared with DuckDB. |
+| OLAP-011 | I can count distinct values and get percentiles | use-case | PENDING | Built. Compared with DuckDB. |
+| OLAP-012 | It answers all 22 TPC-H questions | use-case | PENDING | Built. All 22 equal DuckDB's at scale 0.1 from both ORMs, and at scale 1 from Python. |
 | OLAP-013 | It has the types analysis needs | use-case | PENDING | Not built. Four types: text, integer, float and boolean. |
-| OLAP-014 | I can see why a query is slow | use-case | PENDING | Partly built: an estimate exists, without real numbers for each step. |
-| OLAP-015 | A query larger than memory finishes or fails alone | invariant | PENDING | Partly built: only the join preview uses temporary disk. Covers part of OLAP-G07. |
+| OLAP-014 | I can see why a query is slow | use-case | PENDING | Built: what will be read before, and what each step did after. |
+| OLAP-015 | A query larger than memory finishes or fails alone | invariant | PENDING | Built: sorts, joins, totals and windows use temporary disk. Covers part of OLAP-G07. |
 | OLAP-016 | I can write the result of a query to a table | use-case | PENDING | Not built. |
 | OLAP-017 | I can load and query files in my bucket | use-case | PENDING | Not built. |
 | OLAP-018 | I can read my data without this database | use-case | PENDING | Partly built: an offline export exists, for importing into OLTP. |
-| OLAP-019 | A result of any size arrives complete | use-case | PENDING | Partly built: tables stream, results of groups and joins are limited to 10,000 rows. |
+| OLAP-019 | A result of any size arrives complete | use-case | PENDING | Built. Seen with 5,001,154 rows and one cut connection, from both ORMs. |
 | OLAP-020 | A worker that dies doesn't fail my query | liveness | PENDING | Seen once on 0.4: a run over 1,000,000 rows in 167 shards with a worker replaced. Covers part of OLAP-G07. |
 | OLAP-021 | Losing the API or the leading process is short | liveness | PENDING | Not checked on this version. Covers part of OLAP-G07. |
 | OLAP-022 | Everything goes off and comes back with the data | liveness | PENDING | Seen in process runs on 0.3. Covers SCHED-G04, OLAP-STR-G05 and part of OLAP-G07. |

@@ -1,6 +1,6 @@
 import { floatString } from "../transport.js"
-import { Decimal } from "decimal.js"
 import { NabedraError, ProtocolError } from "../errors.js"
+import { Decimal } from "./decimal.js"
 import { Transport, isJsonObject, parseJson } from "../transport.js"
 
 export const maxEventBytes = 64 * 1024
@@ -12,7 +12,6 @@ const tokenPattern = /^[A-Za-z0-9._~+/\-]+=*(?![\s\S])/
 const codePattern = /^[a-z][a-z0-9_]{0,63}(?![\s\S])/
 const offsetPattern = /^(?:0|[1-9][0-9]{0,19})(?![\s\S])/
 const minInteger = -(1n << 63n)
-const decimalTokens = new WeakMap<Decimal, string>()
 
 export type EventData = string | boolean | number | bigint | Decimal | null
   | readonly EventData[] | { readonly [key: string]: EventData }
@@ -111,9 +110,7 @@ export function jsonLoads(raw: Uint8Array, exactNumbers = false): unknown {
         if (exponent !== undefined && exponent.replace(/^[+-]?0*/, "").length > 18) {
           throw new RangeError("JSON number is outside the supported range")
         }
-        const decimal = new Decimal(token)
-        decimalTokens.set(decimal, decimalString(token))
-        return decimal
+        return new Decimal(token)
       }
       if (Number.isSafeInteger(number)) return number === 0 ? 0 : number
       if (token.length - Number(token.startsWith("-")) > 4_300) {
@@ -185,8 +182,8 @@ export function canonicalJson(data: unknown, limit = maxBodyBytes): Buffer {
       if (!Number.isFinite(value)) throw new RangeError("JSON numbers must be finite")
       append(Number.isSafeInteger(value) && !Object.is(value, -0) ? String(value) : floatString(value))
     } else if (value instanceof Decimal) {
-      if (!value.isFinite() || !Number.isFinite(value.toNumber())) throw new RangeError("JSON number is outside the supported range")
-      append(decimalTokens.get(value) ?? decimalString(value.valueOf()))
+      if (!Number.isFinite(value.toNumber())) throw new RangeError("JSON number is outside the supported range")
+      append(decimalString(value.toString()))
     } else if (typeof value === "boolean" || value === null) {
       append(String(value))
     } else {

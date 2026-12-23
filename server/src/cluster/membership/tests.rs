@@ -190,6 +190,7 @@ fn expiry(c: &Control) -> ExpiryInput {
         last_sequence: Some(8),
         last_advance: Some(t),
         sampled_at: t + std::time::Duration::from_millis(c.timing.expiry_ms),
+        advised: false,
     }
 }
 #[test]
@@ -202,7 +203,7 @@ fn unassigned_election_keeps_term_and_retires_only_the_proved_old_run() {
     };
     unassigned.scheduler.scheduler_term = fence.scheduler_term;
     // A prior API may publish readiness and crash before assigning the term.
-    let incumbent = ready_candidate(&unassigned, owner(), &readiness(&unassigned), id(11))
+    let incumbent = ready_candidate(&unassigned, owner(), &[readiness(&unassigned)], id(11))
         .unwrap()
         .result;
     let mut joining = claims(None);
@@ -411,19 +412,20 @@ fn external_admission_replacement_and_permanent_retirement() {
     next["session_id"] = json!(id(9));
     out.nodes[0].retired_incarnations = (100..116).map(id).collect();
     out.validate().unwrap();
-    assert!(matches!(
-        registration_plan(&out, owner(), &proof(&next), id(11)),
-        Err(StorageError::LimitExceeded)
-    ));
+    // A machine may restart any number of times. The list stays at 16 with the last one in it.
+    let replaced = change(registration_plan(&out, owner(), &proof(&next), id(11)).unwrap());
+    assert_eq!(replaced.nodes[0].retired_incarnations.len(), 16);
+    assert!(replaced.nodes[0].retired_incarnations.contains(&id(4)));
+    assert!(registration_plan(&replaced, owner(), &p, id(12)).is_err());
     assert!(registration_plan(&c, owner(), &proof(&claims(Some(id(6)))), id(10)).is_err());
 }
 #[test]
 fn readiness_binds_initialized_challenge_resource_and_complete_root() {
     let mut c = registered();
-    assert!(ready_candidate(&c, owner(), &readiness(&c), id(11)).is_err());
+    assert!(ready_candidate(&c, owner(), &[readiness(&c)], id(11)).is_err());
     c.nodes[0].resource_id = Some("resource".into());
     c.validate().unwrap();
-    let out = ready_candidate(&c, owner(), &readiness(&c), id(11))
+    let out = ready_candidate(&c, owner(), &[readiness(&c)], id(11))
         .unwrap()
         .result;
     assert_eq!(out.nodes[0].state, NodeState::Ready);
@@ -446,12 +448,12 @@ fn readiness_binds_initialized_challenge_resource_and_complete_root() {
                 e.observation = OwnershipObservation::new(&other).unwrap();
             }
         }
-        assert!(ready_candidate(&c, owner(), &e, id(11)).is_err());
+        assert!(ready_candidate(&c, owner(), std::slice::from_ref(&e), id(11)).is_err());
     }
     for state in [NodeState::Draining, NodeState::Lost, NodeState::Stopped] {
         c.nodes[0].state = state;
         c.validate().unwrap();
-        assert!(ready_candidate(&c, owner(), &readiness(&c), id(11)).is_err());
+        assert!(ready_candidate(&c, owner(), &[readiness(&c)], id(11)).is_err());
     }
 }
 #[test]
@@ -515,7 +517,7 @@ fn owner_proposal_and_revision_exhaustion() {
     ));
     c.nodes[0].resource_id = Some("resource".into());
     assert!(matches!(
-        ready_candidate(&c, owner(), &readiness(&c), id(11)),
+        ready_candidate(&c, owner(), &[readiness(&c)], id(11)),
         Err(StorageError::LimitExceeded)
     ));
     let mut base = managed();

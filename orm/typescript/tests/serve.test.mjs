@@ -10,6 +10,7 @@ import { createInterface } from "node:readline"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { CallbackBridge } from "../dist/callbackBridge.js"
+import { int, model, text } from "nabedra"
 import { Database } from "nabedra/client"
 import { serve } from "nabedra/serve"
 
@@ -310,9 +311,10 @@ test("U01/R04 supervised OLTP serves ORM operations, reaps and cold-starts commi
   }
 
   const first = await start(false)
-  const table = await first.db.createTable("serve_records", { id: String, value: BigInt }, "id")
+  const table = await first.db.createTable(model("serve_records", { id: text(), value: int() }, { key: "id" }))
+  const { id: tableId } = await table.describe()
   const row = { id: "retained", value: 9_223_372_036_854_775_807n }
-  const receipt = await (await first.db.submit("table.upsert", { table_id: table.id, row })).wait({ timeout: 5 })
+  const receipt = await (await first.db.submit("table.upsert", { table_id: tableId, row })).wait({ timeout: 5 })
   assert.equal(receipt.state, "succeeded")
   assert.equal(receipt.runId, first.run)
   assert.deepEqual(await table.get(row.id), row)
@@ -322,7 +324,7 @@ test("U01/R04 supervised OLTP serves ORM operations, reaps and cold-starts commi
   const restarted = await start(true)
   assert.notEqual(restarted.run, first.run)
   const retained = await restarted.db.table("serve_records")
-  assert.equal(retained.id, table.id)
+  assert.equal((await retained.describe()).id, tableId)
   assert.deepEqual(await retained.get(row.id), row)
   const old = await restarted.db.receipt(receipt.runId, receipt.requestId)
   assert.equal(old.state, "succeeded")

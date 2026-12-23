@@ -30,6 +30,7 @@ from oltp_runtime_acceptance import (
 )
 from oltp_transaction_acceptance import Transactions
 from nabedra.errors import OverloadedError
+from oltp_tables import by_column, create_table, open_table, rows_of
 
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1 << 20
@@ -63,7 +64,7 @@ def o02(binary, test_executable):
             status, ready = call(server.url, '/health/ready', token=server.token)
             assert status == 200 and ready['engine'] == 'oltp', ready
             with closing(Database(url=server.url, token=server.token, database=DATABASE)) as db:
-                table = db.create_table('o02_identity', {'id': int}, key='id')
+                table = create_table(db, 'o02_identity', {'id': int}, key='id')
                 table.insert({'id': 1})
                 assert table.get(1) == {'id': 1}
             assertion('O02', 'credential-free-startup', version)
@@ -73,7 +74,7 @@ def o02(binary, test_executable):
         original = json.loads(manifest.read_text())
         for field, foreign, diagnostic in (
                 ('engine', 'olap', 'identity mismatch'),
-                ('pool_format_version', 1, 'pool_format_version 1')):
+                ('pool_format_version', 2, 'pool_format_version 2')):
             changed = json.dumps({**original, field: foreign})
             manifest.write_text(changed)
             refused = subprocess.run(
@@ -86,7 +87,7 @@ def o02(binary, test_executable):
         try:
             server.start(cold_start=True)
             with closing(Database(url=server.url, token=server.token, database=DATABASE)) as db:
-                assert db.table('o02_identity').get(1) == {'id': 1}
+                assert open_table(db, 'o02_identity').get(1) == {'id': 1}
         finally:
             server.close()
     run_native_assertions(test_executable, [
@@ -99,7 +100,13 @@ def o02(binary, test_executable):
                   'Manifest checks ran. Cross-engine worker startup needs the installed OLAP binary.', 'not-run')
         return
     with OlapServer(olap_binary) as olap, cluster_process(binary, test_executable, 'o02-enrollment') as cluster:
-        olap_bootstrap, = [path for path in olap.root.glob('nabedra-*/*.json') if path.name != 'api.json']
+        # `serve` runs an OLAP machine without a file like this, but the worker command still takes one.
+        olap_bootstrap = olap.root / 'worker.json'
+        write_json(olap_bootstrap, {
+            'version': 1, 'cluster_id': uid(), 'node_id': uid(), 'request_id': None, 'listen': '127.0.0.1:0',
+            'operation_slots': 2, 'partition_slots': 2, 'queue_size': 4, 'partition_size': '4 KiB',
+            'api_urls': [olap.url], 'advertise_url': 'http://127.0.0.1:1', 'tls': None, 'enrollment_token': uid(),
+            'storage': {**olap.storage, 'options': {**olap.storage['options'], 'namespace': olap.namespace}}}, mode=0o600)
         oltp_bootstrap = cluster.root / f'{WORKERS[0]}.json'
         for engine_binary, foreign_bootstrap, diagnostic in (
                 (binary, olap_bootstrap, 'registered worker configuration invalid'),
@@ -115,9 +122,9 @@ def o02(binary, test_executable):
 
 
 @contextmanager
-def transactions(binary, test_executable, scenario, *, queue_bytes=None):
+def transactions(binary, test_executable, scenario, *, queue_bytes=None, result_bytes=None):
     with tempfile.TemporaryDirectory(prefix=f'nabedra-{scenario.lower()}-') as root:
-        cluster = Acc6Cluster(binary, root, test_executable, queue_bytes=queue_bytes,
+        cluster = Acc6Cluster(binary, root, test_executable, queue_bytes=queue_bytes, result_bytes=result_bytes,
                               maintenance=scenario == 'O05')
         fixture = Transactions(cluster, DIRECT)
         try:
@@ -132,7 +139,7 @@ def transactions(binary, test_executable, scenario, *, queue_bytes=None):
 
 
 def seed_and_source(fixture, table, rows):
-    seed = operation('table.insert_many', {'table_id': table.id, 'rows': rows})
+    seed = operation('table.insert_many', {'table_id': table.id, **by_column(rows)})
     fixture.select(seed['request_id'], {'participants': False})
     fixture.admit(seed)
     owner, source = fixture.reached(seed['request_id'], 'participants')
@@ -167,7 +174,7 @@ def error(response, code):
 
 def o03(binary, test_executable):
     with transactions(binary, test_executable, 'O03') as fixture:
-        table = fixture.db.create_table('o03_ints', {'id': int, 'number': float}, key='id')
+        table = create_table(fixture.db, 'o03_ints', {'id': int, 'number': float}, key='id')
         keys = [-(2**63), -2, -1, 0, 2**63 - 1]
         rows = [{'id': key, 'number': -0.0 if key < 0 else 0.0} for key in keys]
         cluster = fixture.cluster
@@ -200,7 +207,7 @@ def o03(binary, test_executable):
         error(fixture.api('api1', OPERATIONS, operation('table.get', {
             'table_id': uid(), 'key': 0})), 'not_found')
         with closing(database(cluster, 'api2')) as observer:
-            current = observer.table('o03_ints')
+            current = open_table(observer, 'o03_ints')
             assert current.id == table.id
             before = cluster.all_stats()
             for key, expected in ((keys[0], rows[0]), (keys[-1], rows[-1]), (3, None)):
@@ -211,11 +218,11 @@ def o03(binary, test_executable):
         assert stage_delta(before, after, 'test.data.scan') == 0
         ranges = set()
         for key in (keys[0], keys[-1]):
-            explanation = table.where(id=key).explain()
+            explanation = table.where(col.id == key).explain()
             assert 'access primary point seek on id' in explanation and 'scope shards 1; owning shard ' in explanation, explanation
             ranges.add(explanation.split('scope shards 1; owning shard ', 1)[1].splitlines()[0])
         assert len(ranges) == 2, ranges
-        assert table.where(col('id') >= 0).collect() == rows[-2:]
+        assert table.where(col.id >= 0).collect() == rows[-2:]
         assertion('O03', 'owning-shard-point-lookup', {'point_reads': 3, 'scan_pages': 0, 'data_ranges': 2})
         copies = {name: after[name]['queue']['accepted_records'] - before[name]['queue']['accepted_records']
                   for name in after}
@@ -224,19 +231,19 @@ def o03(binary, test_executable):
                        - before[name]['queue']['charged_queue_bytes'] for name in after}
         assertion('O03', 'admission-cost',
                   {'replicated_records': copies, 'retained_queue_bytes_delta': queue_bytes, 'application_reads': 3})
-        assert table.query().collect() == rows
+        assert table.collect() == rows
         for key, sign in ((-1, -1), (0, 1)):
             assert math.copysign(1, table.get(key)['number']) == sign
-        assert table.where(number=-0.0).collect() == table.where(number=0.0).collect() == rows
-        words = fixture.db.create_table('o03_strings', {'id': str}, key='id')
+        assert table.where(col.number == -0.0).collect() == table.where(col.number == 0.0).collect() == rows
+        words = create_table(fixture.db, 'o03_strings', {'id': str}, key='id')
         strings = ['', '\x00', '\x00a', 'a', 'a\x00', 'é', '😀', '\U0010ffff']
         assert words.insert_many([{'id': key} for key in reversed(strings)]) == len(strings)
-        assert [row['id'] for row in words.query().collect()] == strings
+        assert [row['id'] for row in words.collect()] == strings
         assert all(words.get(key) == {'id': key} for key in strings)
         assertion('O03', 'typed-key-boundaries',
                   'Int64 extrema and negatives, UTF-8 order and embedded NUL, and signed-zero float values survived round trips.')
         assert words.delete('a\x00') and words.get('a\x00') is None
-        assert words.where(id='a\x00').collect() == [] and not words.delete('a\x00')
+        assert words.where(col.id == 'a\x00').collect() == [] and not words.delete('a\x00')
         for bad_key in ('-1', 2**63, -(2**63)-1, -0.0, 0.0, True, float('inf'), float('nan')):
             error(fixture.api('api1', OPERATIONS, operation('table.get', {
                 'table_id': table.id, 'key': bad_key})), 'validation_error')
@@ -249,7 +256,7 @@ def o03(binary, test_executable):
             error((reply.status, json.load(reply)), 'validation_error')
         assert table.get(-1) == rows[2]
         table.drop()
-        replacement = fixture.db.create_table('o03_ints', {'id': int}, key='id')
+        replacement = create_table(fixture.db, 'o03_ints', {'id': int}, key='id')
         assert replacement.id != table.id
         error(fixture.api('api1', OPERATIONS, operation('table.get', {
             'table_id': table.id, 'key': -1})), 'not_found')
@@ -267,42 +274,51 @@ COMPARISONS = {'eq': operator.eq, 'ne': operator.ne, 'lt': operator.lt, 'le': op
                'gt': operator.gt, 'ge': operator.ge}
 
 
-def evaluate(predicate, row):
-    op = predicate['op']
-    if op == 'and':
-        return all(evaluate(arg, row) for arg in predicate['args'])
-    if op == 'or':
-        return any(evaluate(arg, row) for arg in predicate['args'])
-    if op == 'not':
-        return not evaluate(predicate['arg'], row)
-    return COMPARISONS[op](row[predicate['column']], predicate['value'])
+def evaluate(expression, row):
+    form, *args = expression
+    if form == 'col':
+        return list(row.values())[args[0]]
+    if form in ('int', 'text'):
+        return int(args[0]) if form == 'int' else args[0]
+    if form == 'and':
+        return all(evaluate(arg, row) for arg in args)
+    if form == 'or':
+        return any(evaluate(arg, row) for arg in args)
+    if form == 'not':
+        return not evaluate(args[0], row)
+    return COMPARISONS[form](*(evaluate(arg, row) for arg in args))
 
 
-def oracle(rows, query):
-    matching = sorted((row for row in rows if not query['filter'] or evaluate(query['filter'], row)),
-                      key=lambda row: row['id'])
-    if order := query['order_by']:
-        matching.sort(key=lambda row: row[order['column']], reverse=order['desc'])
-    matching = matching[:query['limit']]
-    if query['select']:
-        matching = [{column: row[column] for column in query['select']} for row in matching]
-    return matching
+def oracle(rows, plan):
+    rows = sorted(rows, key=lambda row: row['id'])
+    for step in plan['steps']:
+        match step['do']:
+            case 'where':
+                rows = [row for row in rows if all(evaluate(each, row) for each in step['all'])]
+            case 'sort':
+                for direction, expression in reversed(step['by']):
+                    rows = sorted(rows, key=lambda row: evaluate(expression, row), reverse=direction == 'desc')
+            case 'limit':
+                rows = rows[:step['rows']]
+            case 'select':
+                rows = [{name: evaluate(expression, row) for name, expression in step['columns']} for row in rows]
+    return rows
 
 
 def query_cases(fixture, table, rows, *, shards, indexed):
-    category = col('category') == 1
-    residual = (col('label') != 'x') & ~((col('value') < 2) | (col('label') == 'y'))
+    category = col.category == 1
+    residual = (col.label != 'x') & ~((col.value < 2) | (col.label == 'y'))
     cases = [
-        table.query(),
+        table,
         table.where(category & residual),
-        table.where(category & residual).order_by('value', desc=True).select('id', 'label').limit(5),
-        table.where((col('id') < -6) | ~(col('value') >= 2)).order_by('value', desc=True),
-        table.where(category).order_by('value', desc=True).limit(1),
+        table.where(category & residual).order_by(col.value.desc()).select(col.id, col.label).limit(5),
+        table.where((col.id < -6) | ~(col.value >= 2)).order_by(col.value.desc()),
+        table.where(category).order_by(col.value.desc()).limit(1),
         table.where(category).limit(0),
-        table.where(col('category') == 99),
+        table.where(col.category == 99),
     ]
     for query in cases:
-        wire = query._to_wire()
+        wire = query.plan()['plan']
         expected = oracle(rows, wire)
         assert query.collect() == expected, (wire, expected)
         assert query.count() == len(expected), wire
@@ -312,8 +328,8 @@ def query_cases(fixture, table, rows, *, shards, indexed):
 
 
 def o04(binary, test_executable):
-    with transactions(binary, test_executable, 'O04', queue_bytes=64 * MIB) as fixture:
-        table = fixture.db.create_table('o04_rows', {'id': int, 'category': int, 'value': int, 'label': str}, key='id')
+    with transactions(binary, test_executable, 'O04', queue_bytes=64 * MIB, result_bytes=64 * MIB) as fixture:
+        table = create_table(fixture.db, 'o04_rows', {'id': int, 'category': int, 'value': int, 'label': str}, key='id')
         rng = random.Random(406)
         rows = [{'id': key, 'category': key % 3, 'value': key % 4, 'label': rng.choice('xyzz')}
                 for key in range(-48, 48)]
@@ -334,19 +350,22 @@ def o04(binary, test_executable):
         for clause in ('predicate-oracle', 'residual-filters', 'ordering', 'projection-and-top-k',
                        'bounded-count-and-empty-results', 'index-duplicates-and-mutations'):
             assertion('O04', clause, 'Seed 406 matched the serial evaluator for the one-range scan, two-range scan, and two-range index before and after update/delete.')
-        bounds = fixture.db.create_table('o04_bounds', {'id': int, 'value': str}, key='id')
+        bounds = create_table(fixture.db, 'o04_bounds', {'id': int, 'value': str}, key='id')
         payload = 'x' * (72 << 10)
         for start in range(0, 128, 16):
             assert bounds.insert_many([{'id': key, 'value': payload} for key in range(start, start + 16)]) == 16
-        error(fixture.api('api1', OPERATIONS, fixture.query(bounds)), 'limit_exceeded')
-        assert bounds.query().select('id').collect() == [{'id': key} for key in range(128)]
+        # More than a reply holds comes in parts, which the ORM puts together.
+        status, reply = fixture.api('api1', OPERATIONS, fixture.query(bounds))
+        assert status == 200 and reply['data']['next'] and 0 < len(reply['data']['values'][0]) < 128, status
+        assert bounds.collect() == [{'id': key, 'value': payload} for key in range(128)]
+        assert bounds.select(col.id).collect() == [{'id': key} for key in range(128)]
         with closing(gateway(fixture.cluster)) as client:
             body = json.dumps(operation('table.insert', {'table_id': bounds.id, 'row': {
                 'id': 128, 'value': 'x' * (8 * MIB)}})).encode()
             client.connection.request('POST', OPERATIONS, body, client.headers)
             reply = client.connection.getresponse()
             error((reply.status, json.load(reply)), 'limit_exceeded')
-        assert bounds.get(128) is None and bounds.query().count() == 128
+        assert bounds.get(128) is None and bounds.count() == 128
         assertion('O04', 'bounded-errors',
                   'Oversized request and encoded collect returned typed errors. Projection, count and an unrelated point lookup succeeded.')
     run_native_assertions(test_executable, [
@@ -358,12 +377,13 @@ class Acc6Cluster(Rf3Cluster):
     """Use the standard registered topology with optional unequal limits and copy probes."""
 
     def __init__(self, binary, root, test_executable, *, unequal=False, traced=(), mounts=False,
-                 queue_bytes=None, pending=None, maintenance=False):
+                 queue_bytes=None, result_bytes=None, pending=None, maintenance=False):
         super().__init__(binary, root, test_executable=test_executable,
                          direct=dict.fromkeys(WORKERS, DIRECT), api_direct=(DIRECT, DIRECT), mounts=mounts)
         self.unequal = unequal
         self.traced = traced
         self.queue_bytes = queue_bytes
+        self.result_bytes = result_bytes
         self.pending = pending
         self.maintenance = maintenance
 
@@ -374,6 +394,9 @@ class Acc6Cluster(Rf3Cluster):
             self.config[name]['execution']['max_workers_per_request'] = 2
         if self.queue_bytes is not None:
             self.config[name]['execution']['max_queue_bytes_per_replica'] = self.queue_bytes
+        # Every part of a result is an answer that stays for its receipt.
+        if self.result_bytes is not None:
+            self.config[name]['execution']['max_retained_result_bytes_per_worker'] = self.result_bytes
         if self.pending is not None:
             self.config[name]['execution']['max_pending_requests'] = self.pending
         if self.traced:
@@ -497,12 +520,11 @@ def o05_maintenance(fixture, table, owner, source, rows, baseline):
     directory = cluster.barrier_dir(owner)
     # Drive several successive immutable runs with overlapping key spans.
     # The real background compactor holds its merge at the first output sync.
-    churn = fixture.db.create_table('o05_churn', {'id': int, 'value': int}, key='id')
+    churn = create_table(fixture.db, 'o05_churn', {'id': int, 'value': int}, key='id')
     assert churn.insert_many([dict(id=0, value=0), dict(id=1, value=0)]) == 2
     compact = directory / 'reached-compaction'
     (directory / 'hold-compaction').touch()
-    scan = operation('query.collect', {
-        'table_id': table.id, 'query': table.query().select('id')._to_wire()})
+    scan = operation('query.collect', table.select(col.id).plan())
     snapshot_stage = f"snapshot-{source['group_id']}"
     index = uid()
     index_stage = f'index-{index}'
@@ -583,7 +605,7 @@ def o05_maintenance(fixture, table, owner, source, rows, baseline):
         building.result(timeout=60)
 
     fixture.terminal(scan['request_id'], [{'id': row['id']} for row in rows])
-    assert table.where(category=2).count() == 24
+    assert table.where(col.category == 2).count() == 24
     settled = storage_observation(cluster, measure_cache=True)
     assert settled[owner]['storage']['flush_bytes'] > baseline[owner]['storage']['flush_bytes']
     assert settled[owner]['storage']['compaction_bytes'] > baseline[owner]['storage']['compaction_bytes']
@@ -616,7 +638,7 @@ def o05(binary, test_executable):
         'd10_c07_o05_exhausted_lane_overloads_while_raft_progress_advances',
     ])
     with transactions(binary, test_executable, 'O05') as fixture:
-        table = fixture.db.create_table('o05_rows', {
+        table = create_table(fixture.db, 'o05_rows', {
             'id': int, 'category': int, 'value': int, 'blob': str}, key='id')
         rows = [dict(id=index, category=index % 4, value=index, blob='p' * (32 << 10))
                 for index in range(96)]
@@ -641,22 +663,25 @@ def o05(binary, test_executable):
 
 
 def malformed_requests(open_client, table):
-    def limit_shape(depth):
-        predicate = {'op': 'eq', 'column': 'id', 'value': 1}
+    def nested(depth):
+        condition = ['eq', ['col', 0], ['int', '1']]
         for _ in range(depth):
-            predicate = {'op': 'not', 'arg': predicate}
-        return predicate
+            condition = ['not', condition]
+        return condition
 
-    query = operation('query.collect', {'table_id': table.id, 'query': table.query()._to_wire()})
+    query = operation('query.collect', table.plan())
+    plan = query['payload']['plan']
+
+    def steps(step):
+        return json.dumps({**query, 'payload': {'plan': {**plan, 'steps': [step]}}}).encode()
+
     valid = json.dumps(query).encode()
     cases = [
         (valid[:-1], 'validation_error', None),
         (valid.replace(b'"operation":', b'"operation": "table.list", "operation":', 1), 'validation_error', None),
         (json.dumps(operation('table.get', {'table_id': table.id, 'key': []})).encode(), 'validation_error', None),
-        (json.dumps({**query, 'payload': {'table_id': table.id, 'query': {
-            **query['payload']['query'], 'filter': limit_shape(64)}}}).encode(), 'validation_error', None),
-        (json.dumps({**query, 'payload': {'table_id': table.id, 'query': {
-            **query['payload']['query'], 'limit': -(2**65)}}}).encode(), 'validation_error', None),
+        (steps({'do': 'where', 'all': [nested(64)]}), 'validation_error', None),
+        (steps({'do': 'limit', 'rows': -(2**65)}), 'validation_error', None),
         (valid, 'unauthorized', 'Bearer rejected-o22-token'),
     ]
     for payload, code, token in cases:
@@ -668,8 +693,7 @@ def malformed_requests(open_client, table):
 
 
 def huge_query_count(table):
-    query = dict(table.query()._to_wire(), limit=2**65)
-    return operation('query.count', {'table_id': table.id, 'query': query})
+    return operation('query.count', table.limit(2**65).plan())
 
 
 def rejected_registered_configs(cluster, binary):
@@ -731,10 +755,10 @@ def reject_live_enrollments(cluster):
 
 
 def saturated_history(db, exchange, worker_stats, directories, run, memory_limits, *, membership_faults=None):
-    table = db.create_table('o22_saturation', {'id': int, 'value': int}, key='id')
+    table = create_table(db, 'o22_saturation', {'id': int, 'value': int}, key='id')
     rows = [dict(id=key, value=key) for key in range(8)]
     assert table.insert_many(rows) == len(rows)
-    collection = {'table_id': table.id, 'query': table.query()._to_wire()}
+    collection = table.plan()
     count = operation('query.count', collection)
     get = operation('table.get', {'table_id': table.id, 'key': 0})
     update = operation('table.update', {'table_id': table.id, 'key': 1, 'values': {'value': 10}})
@@ -789,7 +813,7 @@ def saturated_history(db, exchange, worker_stats, directories, run, memory_limit
             receipt = exact_receipt(exchange, run, request, result)
             results.append((receipt['state'], receipt['result']))
         expected = [dict(row, value=10) if row['id'] == 1 else row for row in rows]
-        assert table.query().collect() == expected
+        assert table.collect() == expected
         assert table.get(8) is None
         settled = worker_stats()
         assert all(not any(stats['queue'][field] for field in
@@ -809,9 +833,9 @@ def o22_recovered_table(db, expected_id, rows):
         nonlocal current, overloads
         try:
             if current is None:
-                current = db.table('o22_rows')
+                current = open_table(db, 'o22_rows')
                 assert current.id == expected_id
-            return current.query().collect()
+            return current.collect()
         except OverloadedError as error:
             # Recovery can briefly fill owner actor slots after the ready-view
             # change invalidates the terminal-copy confirmations.
@@ -843,18 +867,18 @@ def o22(binary, test_executable):
     ])
     mounts = Rf3Cluster.mounts_available()
     with cluster_process(binary, test_executable, 'o22', unequal=True, mounts=mounts, pending=4) as cluster, closing(database(cluster)) as db:
-        table = db.create_table('o22_rows', {'id': int}, key='id')
+        table = create_table(db, 'o22_rows', {'id': int}, key='id')
         rows = [dict(id=index) for index in range(-192, 192)]
         fixture = Transactions(cluster, DIRECT)
         _, source = seed_and_source(fixture, table, rows)
         split = split_at_zero(fixture, source)
         shard_ids = [child['group_id'] for child in split['children']]
         assert len(set(shard_ids)) == 2, split
-        assert 'scope shards 2;' in table.query().explain()
+        assert 'scope shards 2;' in table.explain()
         limits = [cluster.stats(name)['native_thread_budget']['query_threads'] for name in WORKERS]
         assert limits == [1, 2, 4], limits
         rejected_registered_configs(cluster, binary)
-        held = [operation('query.collect', {'table_id': table.id, 'query': table.query()._to_wire()})
+        held = [operation('query.collect', table.plan())
                 for _ in range(2)]
         directories = [cluster.barrier_dir(name) for name in WORKERS]
         for directory in directories:
@@ -889,7 +913,7 @@ def o22(binary, test_executable):
                 malformed_requests(lambda: gateway(cluster, 'api2'), table)
                 assert {name: stats['queue'] for name, stats in cluster.all_stats().items()} == {
                     name: stats['queue'] for name, stats in before_errors.items()}
-                assert table.where(id=5).collect() == [{'id': 5}]
+                assert table.where(col.id == 5).collect() == [{'id': 5}]
                 count = huge_query_count(table)
                 assert_accepted(second.exchange(REQUESTS, count), cluster.run_id, count)
                 exact_receipt(second.exchange, cluster.run_id, count, len(rows))
@@ -921,7 +945,7 @@ def o22(binary, test_executable):
             owner = next(name for name in WORKERS if cluster.enrollments[name]['worker_id'] == owner_id)
             target = next(name for name in WORKERS if name != owner)
             survivors = tuple(name for name in WORKERS if name != target)
-            route_before = [table.where(id=key).explain().split('owning shard ', 1)[1].splitlines()[0]
+            route_before = [table.where(col.id == key).explain().split('owning shard ', 1)[1].splitlines()[0]
                             for key in (-1, 1)]
             original_view = ready_replica_view(cluster, WORKERS)
             cluster.workers[target].kill()
@@ -934,7 +958,7 @@ def o22(binary, test_executable):
             ready_replica_view(cluster, WORKERS, newer_than=removed_view['membership_revision'])
             assert cluster.stats(target)['native_thread_budget']['query_threads'] == 3
             current, overloads = o22_recovered_table(db, table.id, rows)
-            route_after = [current.where(id=key).explain().split('owning shard ', 1)[1].splitlines()[0]
+            route_after = [current.where(col.id == key).explain().split('owning shard ', 1)[1].splitlines()[0]
                            for key in (-1, 1)]
             assert route_after == route_before, (route_before, route_after)
             evidence('O22', 'C03-same-store-reconfiguration', worker=target, old_threads=limits[WORKERS.index(target)],
@@ -953,13 +977,13 @@ def o22(binary, test_executable):
         local.test_executable = test_executable
         with local:
             with closing(Database(url=local.url, token=local.token, database=DATABASE)) as db:
-                table = db.create_table('o22_rows', {'id': int}, key='id')
+                table = create_table(db, 'o22_rows', {'id': int}, key='id')
                 assert table.insert_many(rows) == len(rows)
                 baseline = local.stats()['queue']
                 malformed_requests(lambda: Http(local.url, local.token), table)
                 assert local.stats()['queue'] == baseline
-                assert table.where(id=5).collect() == [{'id': 5}]
-                assert table.query().collect() == rows
+                assert table.where(col.id == 5).collect() == [{'id': 5}]
+                assert table.collect() == rows
                 count = huge_query_count(table)
                 with closing(Http(local.url, local.token)) as client:
                     status, ready = client.exchange('/health/ready')
@@ -1018,10 +1042,10 @@ def queue_workload(cluster, ready, source, target, identities):
                 identity = next(sample)
                 if offset < writes_per_batch:
                     rows = [dict(id=f'{identity}_{index}', payload='b' * 8192) for index in range(8)]
-                    request = operation('table.insert_many', {'table_id': target.id, 'rows': rows}, identity)
+                    request = operation('table.insert_many', {'table_id': target.id, **by_column(rows)}, identity)
                     expected = len(rows)
                 else:
-                    request = operation('query.count', {'table_id': source.id, 'query': source.query()._to_wire()}, identity)
+                    request = operation('query.count', source.plan(), identity)
                     expected = 128
                 jobs.append((request, expected))
 
@@ -1074,7 +1098,7 @@ def queue_workload(cluster, ready, source, target, identities):
             assert sum(sum(row['counts']) for row in queue_wait.values()) == len(jobs), queue_wait
             assert len({row['request_id'] for row in measurements}) == len(jobs)
             written = {row['id'] for req, _ in jobs if req['operation'] == 'table.insert_many'
-                       for row in req['payload']['rows']}
+                       for row in rows_of(req['payload']['columns'], req['payload']['values'])}
             assert not write_keys.intersection(written)
             write_keys.update(written)
             if repetition:
@@ -1098,16 +1122,16 @@ def o23(binary, test_executable):
     traced = [uid() for _ in range(66)]
     mounts = Rf3Cluster.mounts_available()
     with cluster_process(binary, test_executable, 'o23', mounts=mounts, traced=traced) as cluster, closing(database(cluster)) as db:
-        table = db.create_table('o23_data', {'id': int, 'payload': str}, key='id')
+        table = create_table(db, 'o23_data', {'id': int, 'payload': str}, key='id')
         source_rows = [dict(id=i, payload='x' * 8192) for i in range(128)]
         assert table.insert_many(source_rows) == len(source_rows)
-        out = db.create_table('o23_output', {'id': int, 'payload': str}, key='id')
-        workload_out = db.create_table('o23_workload_output', {'id': str, 'payload': str}, key='id')
+        out = create_table(db, 'o23_output', {'id': int, 'payload': str}, key='id')
+        workload_out = create_table(db, 'o23_workload_output', {'id': str, 'payload': str}, key='id')
         three, write_keys = queue_workload(cluster, WORKERS, table, workload_out, traced[2:34])
         two = None
-        read = operation('query.collect', {'table_id': table.id, 'query': table.query().select('id')._to_wire()}, traced[0])
+        read = operation('query.collect', table.select(col.id).plan(), traced[0])
         write_rows = [dict(id=i, payload='y' * 8192) for i in range(16)]
-        write = operation('table.insert_many', {'table_id': out.id, 'rows': write_rows}, traced[1])
+        write = operation('table.insert_many', {'table_id': out.id, **by_column(write_rows)}, traced[1])
         run = cluster.run_id
         owner, = {name for name, stats in cluster.all_stats().items()
                   if stats['accept_to_dispatch']['owner']['worker_id'] == cluster.enrollments[name]['worker_id']}
@@ -1147,7 +1171,7 @@ def o23(binary, test_executable):
             metrics = [copy_metrics(cluster, request, 3) for request in (read, write)]
             assert all(sample['remote_installations'] == 2 for sample in metrics), metrics
             assert_accepted(observer.exchange(REQUESTS, write), run, write)
-            changed = {**write, 'payload': {**write['payload'], 'rows': [{'id': -1, 'payload': 'wrong'}]}}
+            changed = {**write, 'payload': {**write['payload'], **by_column([{'id': -1, 'payload': 'wrong'}])}}
             error(observer.exchange(REQUESTS, changed), 'conflict')
             assertion('O23', 'required-queue-and-receipts',
                       'Measured explicit /v1/requests reads and writes returned exact terminal receipts. A duplicate kept its original UUID and a conflicting body was refused.')
@@ -1182,9 +1206,9 @@ def o23(binary, test_executable):
         cluster.connection = cluster.admin('cluster.connection', {})
         cluster.start_api('api1', DIRECT)
         with closing(database(cluster)) as recovered:
-            settled = recovered.table('o23_output')
-            assert settled.id == out.id and settled.query().collect() == write_rows
-            updated = recovered.table('o23_workload_output').query().select('id').collect()
+            settled = open_table(recovered, 'o23_output')
+            assert settled.id == out.id and settled.collect() == write_rows
+            updated = open_table(recovered, 'o23_workload_output').select(col.id).collect()
         assert updated == [{'id': key} for key in sorted(write_keys)], updated
         evidence('O23', 'mixed-load', ready_three=three, ready_two=two,
                  cpu_max=(Path('/sys/fs/cgroup/cpu.max').read_text().strip()

@@ -7,10 +7,12 @@ insert-scalars.json	accept
 invalid-scalar.json	reject
 list.json	accept
 malformed-uuid.json	reject
-missing-query-field.json	reject
+next.json	accept
 non-object-payload.json	reject
+old-schema.json	reject
 payload-first.json	accept
-query-nested-filter.json	accept
-query-saturating-limit.json	accept
+plan-limit-overflow.json	accept
+plan-nested-condition.json	accept
+plan-without-steps.json	reject
 trailing-value.json	reject
 unknown-operation.json	reject

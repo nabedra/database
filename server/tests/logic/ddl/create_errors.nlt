@@ -1,43 +1,43 @@
 # name: ddl/create_errors
 
 statement error validation_error
-{"op":"table.create","name":"9bad","schema":{"id":"int64"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"9bad","columns":[["id","int"]],"key":"id","format":"parquet"}
 
 statement error identifier must match
-{"op":"table.create","name":"has-dash","schema":{"id":"int64"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"has-dash","columns":[["id","int"]],"key":"id","format":"parquet"}
 
 statement error identifier must match
-{"op":"table.create","name":"","schema":{"id":"int64"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"","columns":[["id","int"]],"key":"id","format":"parquet"}
 
 statement error identifier must match
-{"op":"table.create","name":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":{"id":"int64"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","columns":[["id","int"]],"key":"id","format":"parquet"}
 
 statement error schema requires 1 to 128 columns
-{"op":"table.create","name":"t","schema":{},"key":"id","format":"parquet"}
+{"op":"table.create","name":"t","columns":[],"key":"id","format":"parquet"}
 
-statement error primary key must name a utf8 or int64 column
-{"op":"table.create","name":"t","schema":{"id":"int64"},"key":"other","format":"parquet"}
+statement error the key "other" isn't one of the columns
+{"op":"table.create","name":"t","columns":[["id","int"]],"key":"other","format":"parquet"}
 
-statement error primary key must name a utf8 or int64 column
-{"op":"table.create","name":"t","schema":{"id":"float64"},"key":"id","format":"parquet"}
+statement error the key "id" is text or int, not float
+{"op":"table.create","name":"t","columns":[["id","float"]],"key":"id","format":"parquet"}
 
-statement error primary key must name a utf8 or int64 column
-{"op":"table.create","name":"t","schema":{"id":"bool"},"key":"id","format":"parquet"}
-
-statement error validation_error
-{"op":"table.create","name":"t","schema":{"id":"int32"},"key":"id","format":"parquet"}
+statement error the key "id" is text or int, not bool
+{"op":"table.create","name":"t","columns":[["id","bool"]],"key":"id","format":"parquet"}
 
 statement error validation_error
-{"op":"table.create","name":"t","schema":{"id":"int64"},"key":"id","format":"csv"}
+{"op":"table.create","name":"t","columns":[["id","int64"]],"key":"id","format":"parquet"}
 
 statement error validation_error
-{"op":"table.create","name":"t","schema":{"id":"int64"},"key":"id"}
+{"op":"table.create","name":"t","columns":[["id","int"]],"key":"id","format":"csv"}
 
 statement error validation_error
-{"op":"table.create","name":"t","schema":{"id":"int64"},"key":"id","format":"parquet","extra":1}
+{"op":"table.create","name":"t","columns":[["id","int"]],"key":"id"}
+
+statement error validation_error
+{"op":"table.create","name":"t","columns":[["id","int"]],"key":"id","format":"parquet","extra":1}
 
 statement error identifier must match
-{"op":"table.create","name":"t","schema":{"id":"int64","bad col":"utf8"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"t","columns":[["id","int"],["bad col","text"]],"key":"id","format":"parquet"}
 
 # Nothing above was created.
 query nosort

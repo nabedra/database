@@ -9,7 +9,6 @@ use crate::{
 use serde_json::json;
 use std::time::Duration;
 
-mod join_pins;
 mod namespace_oracle;
 mod renewable_stream;
 
@@ -19,7 +18,7 @@ const NS: &str = "sharded/";
 async fn warm_replayed_read_does_not_release_the_original_pin_during_drop() {
     use crate::{
         config::WorkerResources,
-        node::queue_runtime::{QueueCapture, release_settled_capture},
+        node::queue_runtime::{QueueCapture, ReadCapture, release_settled_capture},
         scheduling::ResourceScheduler,
     };
     let store = storage(SimObjectStore::new());
@@ -50,9 +49,11 @@ async fn warm_replayed_read_does_not_release_the_original_pin_during_drop() {
     release_settled_capture(
         &store,
         Some(QueueCapture::Reader {
-            table,
-            pin,
-            index: captured.snapshot().index.clone(),
+            tables: vec![ReadCapture {
+                table,
+                pin,
+                index: captured.snapshot().index.clone(),
+            }],
         }),
         next,
     )
@@ -303,7 +304,7 @@ async fn create_candidate(
     };
     let snapshot = TableSnapshot {
         index: store
-            .build_range_index(table, ColumnType::Int64, &[])
+            .build_range_index(table, crate::protocol::KeyType::Int64, &[])
             .await
             .unwrap(),
         descriptor,
@@ -315,7 +316,7 @@ async fn create_candidate(
         None,
         "table.create",
         json!({
-            "name": name, "schema": {"id": "int64"}, "key": "id", "format": "parquet",
+            "name": name, "columns": [["id", "int"]], "key": "id", "format": "parquet",
         }),
     );
     decision.response_body =
@@ -695,7 +696,7 @@ async fn delayed_drop_column_cannot_remove_a_readded_column() {
             request,
             Some(head),
             "table.add_column",
-            json!({"table_id": table, "column": "v", "type": "int64"}),
+            json!({"table_id": table, "column": ["v", "int?"]}),
         )
     };
     let drop = |head, commit, request| {

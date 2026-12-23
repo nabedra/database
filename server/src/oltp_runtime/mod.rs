@@ -33,6 +33,8 @@ pub mod replica;
 #[cfg(test)]
 mod replication_tests;
 mod scoped_worker;
+#[cfg(test)]
+pub(crate) mod test_wire;
 mod transaction;
 pub mod worker_endpoint;
 pub(crate) mod worker_runtime;

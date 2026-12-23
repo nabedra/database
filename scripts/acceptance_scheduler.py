@@ -21,7 +21,9 @@ import threading
 import time
 import uuid
 
-from acceptance_nodes import FrontDoor, announcement, target, write, send, receive, call
+from acceptance_nodes import (
+    ITEMS, FrontDoor, announcement, answer, batch, call, plan, receive, send, target, write,
+)
 
 
 class JobGate:
@@ -515,13 +517,14 @@ def run(binary):
             capacities = {n['resources']['max_threads'] for n in cluster.control()['nodes'] if n['state'] == 'ready'}
             assert capacities == {1, 2, 4}, capacities
             evidence.append('C01: ready heterogeneous 1/2/4 compute pools and distinct memory ceilings')
-            status, result = cluster.operation('table.create', {'name': 'items', 'schema': {'id': 'int64', 'text': 'utf8'}, 'key': 'id', 'format': 'parquet'})
+            status, result = cluster.operation('table.create', {'name': 'items', 'columns': ITEMS, 'key': 'id', 'format': 'parquet'})
             assert status == 200, result
             table = result['data']['id']
             rows = [{'id': n, 'text': 'row-' + str(n) + 'x' * 160} for n in range(1000)]
-            status, inserted = cluster.operation('table.insert_many', {'table_id': table, 'rows': rows})
+            expected = answer(ITEMS, rows)
+            status, inserted = cluster.operation('table.insert_many', batch(table, ITEMS, rows))
             assert status == 200 and inserted['data'] == len(rows), inserted
-            query = {'table_id': table, 'query': {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}}
+            query = plan(table)
             # C05/C07: legacy operation_slots=1 does not serialize coordinator actors.
             large_a_id, large_b_id = str(uuid.uuid4()), str(uuid.uuid4())
             gate_a, gate_b = cluster.gate(large_a_id), cluster.gate(large_b_id)
@@ -546,8 +549,8 @@ def run(binary):
             assert cluster.receipt(large_b)[1]['state'] not in ('succeeded', 'failed')
             gate_a.release.set()
             gate_b.release.set()
-            assert cluster.terminal(large_a)['result'] == rows
-            assert cluster.terminal(large_b)['result'] == rows
+            assert cluster.terminal(large_a)['result'] == expected
+            assert cluster.terminal(large_b)['result'] == expected
             evidence.append('C05/C07: small query completed while both large queries remained gated, with legacy operation_slots=1')
             # Q04: the API process owns no accepted queue records.
             identity = str(uuid.uuid4())
@@ -559,7 +562,7 @@ def run(binary):
             assert cluster.receipt(accepted)[0] in (200, 503)
             gate.release.set()
             terminal = cluster.terminal(accepted)
-            assert terminal['state'] == 'succeeded' and terminal['result'] == rows, terminal
+            assert terminal['state'] == 'succeeded' and terminal['result'] == expected, terminal
             evidence.append('Q04: API restart retained run/accepted identity and pinned result')
             # C03: replace one incarnation with different CPU capacity, preserving immutable files.
             files = cluster.partition_objects()
@@ -568,7 +571,7 @@ def run(binary):
             c = cluster.start_worker(30, 3)
             assert next(n for n in cluster.control()['nodes'] if n['node_id'] == c)['resources']['max_threads'] == 3
             status, collected = cluster.operation('query.collect', query)
-            assert status == 200 and collected['data'] == rows, collected
+            assert status == 200 and collected['data'] == expected, collected
             assert cluster.partition_objects() == files, 'capacity change rewrote immutable partitions'
             evidence.append('C03: same node restarted with 4->3 threads; exact rows and immutable partition identities/bytes preserved')
             # Q05: independent API processes race the exact original body and converge on one decision.
@@ -656,7 +659,7 @@ def run(binary):
                 paused_process.send_signal(signal.SIGCONT)
                 # Drain all stale requests with a new operation before checking the durable root.
                 status, verified = cluster.operation('query.collect', query)
-                assert status == 200 and verified['data'] == rows, verified
+                assert status == 200 and verified['data'] == expected, verified
                 assert cluster.decision_count(paused_id) == 1
                 with sqlite3.connect(cluster.database) as db:
                     catalog_after_resume = json.loads(db.execute(
@@ -679,7 +682,7 @@ def run(binary):
             process.wait(10)
             gate.release.set()
             terminal = cluster.terminal(accepted, 50)
-            assert terminal['state'] == 'succeeded' and terminal['result'] == rows, terminal
+            assert terminal['state'] == 'succeeded' and terminal['result'] == expected, terminal
             assert cluster.control()['scheduler']['coordinator_node'] != old
             evidence.append('R01/R06: SIGKILL recovery from surviving worker, exact serial result')
             # R03/C01: a joining node copies current outstanding requests before ready.
@@ -693,7 +696,7 @@ def run(binary):
                     assert node['resources']['max_threads'] == 3
             gate.release.set()
             terminal = cluster.terminal(accepted)
-            assert terminal['state'] == 'succeeded' and terminal['result'] == rows
+            assert terminal['state'] == 'succeeded' and terminal['result'] == expected
             evidence.append('R03: joining worker retries after all peers refuse a snapshot and receives outstanding request state before readiness')
             # R02: retain one accepted request while reducing every ready replica to one.
             one_holder_id = str(uuid.uuid4())
@@ -713,7 +716,7 @@ def run(binary):
             assert [n['node_id'] for n in cluster.control()['nodes'] if n['state'] == 'ready'] == [holder]
             one_holder_gate.release.set()
             one_holder_terminal = cluster.terminal(one_holder, 50)
-            assert one_holder_terminal['state'] == 'succeeded' and one_holder_terminal['result'] == rows
+            assert one_holder_terminal['state'] == 'succeeded' and one_holder_terminal['result'] == expected
             evidence.append('R02: sequential worker SIGKILL retained accepted identity/pin through one surviving queue holder')
             # R04: full loss abandons outstanding reads; committed decisions remain durable.
             mutation = cluster.submit('table.insert', {'table_id': table, 'row': {'id': 1000, 'text': 'durable'}})
@@ -736,7 +739,7 @@ def run(binary):
             assert abandoned['state'] == 'abandoned' and abandoned['result'] is None
             assert committed['state'] == 'succeeded'
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == '1001', count
+            assert status == 200 and count['data'] == 1001, count
             evidence.append('R04/T04: explicit cold fence abandoned outstanding read, retained durable mutation')
             print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))
         except BaseException:
@@ -761,19 +764,17 @@ def check_snapshot_overlap(binary):
             peers = [cluster.start_worker(node, 1) for node in (10, 20, 30)]
             old = cluster.control()['scheduler']['coordinator_node']
             owner, other = sorted(set(peers) - {old})
+            columns = [['id', 'int']]
             status, created = cluster.operation('table.create', {
-                'name': 'sales', 'schema': {'id': 'int64'}, 'key': 'id', 'format': 'parquet',
+                'name': 'sales', 'columns': columns, 'key': 'id', 'format': 'parquet',
             })
             assert status == 200
             table = created['data']['id']
             rows = [{'id': 42}]
-            assert cluster.operation('table.insert_many', {'table_id': table, 'rows': rows})[0] == 200
+            assert cluster.operation('table.insert_many', batch(table, columns, rows))[0] == 200
             identity = str(uuid.uuid4())
             job = cluster.gate(identity)
-            accepted = cluster.submit('query.collect', {'table_id': table, 'query': {
-                'select': None, 'filter': None, 'group_by': None, 'aggregates': None,
-                'order_by': None, 'limit': None,
-            }}, identity)
+            accepted = cluster.submit('query.collect', plan(table), identity)
             assert job.entered.wait(10)
 
             outgoing = SnapshotProbe(unblock=release)
@@ -791,7 +792,7 @@ def check_snapshot_overlap(binary):
             assert incoming.statuses[:1] == [200], incoming.statuses
             job.release.set()
             terminal = cluster.terminal(accepted)
-            assert terminal['state'] == 'succeeded' and terminal['result'] == rows, terminal
+            assert terminal['state'] == 'succeeded' and terminal['result'] == answer(columns, rows), terminal
             assert terminal['run_id'] == accepted['run_id']
             print('R03: the new scheduler served an inbound snapshot while its outbound snapshot was paused')
         finally:

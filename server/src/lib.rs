@@ -23,6 +23,8 @@ pub mod cli;
 #[cfg(feature = "olap")]
 pub mod cluster;
 #[cfg(feature = "olap")]
+pub mod columns;
+#[cfg(feature = "olap")]
 pub mod commit;
 #[cfg(any(feature = "olap", feature = "oltp"))]
 pub mod config;
@@ -57,7 +59,7 @@ pub use nabedra_oltp_replication::oltp_replication;
 pub mod oltp_runtime;
 #[cfg(any(feature = "olap", feature = "oltp"))]
 pub use nabedra_protocol::protocol;
-#[cfg(any(feature = "olap", feature = "oltp"))]
+#[cfg(feature = "olap")]
 pub(crate) use nabedra_protocol::query_semantics;
 #[cfg(any(feature = "olap", feature = "oltp"))]
 pub use nabedra_resources::partition_size;

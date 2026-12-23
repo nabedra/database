@@ -1,5 +1,6 @@
 use super::*;
 use crate::oltp::mvcc::index::IndexDefinition;
+use crate::oltp_runtime::test_wire::{insert_many, plan, rows};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -59,74 +60,60 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         ).await.unwrap();
         let app = runtime.application_with_admin(DATA.into(), ADMIN.into()).unwrap();
         let table = data(&app, "table.create", json!({
-            "name":"items", "schema":{"id":"int64","label":"utf8","score":"float64"},
+            "name":"items", "columns":[["id","int"],["label","text"],["score","float"]],
             "key":"id", "format":"parquet",
         })).await;
         let table_id = &table["id"];
-        assert_eq!(data(&app, "table.insert_many", json!({"table_id":table_id,"rows":[
+        assert_eq!(data(&app, "table.insert_many", insert_many(table_id, json!([
             {"id":i64::MIN,"label":"private-point-literal","score":2.0},
             {"id":-2,"label":"same","score":-0.0},
             {"id":-1,"label":"other","score":0.0},
             {"id":0,"label":"hidden","score":3.0},
             {"id":1,"label":"same","score":5.0},
             {"id":i64::MAX,"label":"same","score":6.0},
-        ]})).await, json!(6));
+        ]))).await, json!(6));
 
-        let point = json!({"table_id":table_id,"query":{
-            "select":["id"],"group_by":null,"aggregates":null,"order_by":null,"limit":null,
-            "filter":{"op":"and","args":[
-                {"column":"id","op":"eq","value":i64::MIN},
-                {"column":"label","op":"eq","value":"private-point-literal"},
-            ]},
-        }});
+        let id = json!({"do":"select","columns":[["id",["col",0]]]});
+        let labelled = |key: i64, label: &str| plan(table_id, json!([
+            {"do":"where","all":[["eq",["col",0],["int",key.to_string()]], ["eq",["col",1],["text",label]]]}, id,
+        ]));
+        let point = labelled(i64::MIN, "private-point-literal");
         let explain = data(&app, "query.explain", point.clone()).await;
         let explain = explain.as_str().unwrap();
         assert!(explain.contains("access primary point seek on id\nscope shards 1; owning shard "));
         assert!(explain.contains("merge none; one candidate"));
         assert!(explain.contains("Catalog leader quorum/applied barrier; Data leader quorum/applied barrier"));
-        assert_eq!(data(&app, "query.collect", point.clone()).await, json!([{"id":i64::MIN}]));
-        let mut miss = point;
-        miss["query"]["filter"]["args"][1]["value"] = json!("another-private-literal");
-        assert_eq!(data(&app, "query.collect", miss).await, json!([]));
+        assert_eq!(rows(&data(&app, "query.collect", point).await), json!([{"id":i64::MIN}]));
+        let miss = labelled(i64::MIN, "another-private-literal");
+        assert_eq!(rows(&data(&app, "query.collect", miss).await), json!([]));
 
-        let range = json!({"table_id":table_id,"query":{
-            "select":["id"],"group_by":null,"aggregates":null,"order_by":{"column":"score","desc":true},"limit":2,
-            "filter":{"op":"and","args":[
-                {"column":"id","op":"ge","value":-2},
-                {"column":"id","op":"lt","value":1},
-                {"op":"or","args":[
-                    {"column":"label","op":"eq","value":"same"},
-                    {"op":"not","arg":{"column":"label","op":"eq","value":"hidden"}},
-                ]},
+        let range = |limit: u64| plan(table_id, json!([
+            {"do":"where","all":[
+                ["ge",["col",0],["int","-2"]],
+                ["lt",["col",0],["int","1"]],
+                ["or",["eq",["col",1],["text","same"]],["not",["eq",["col",1],["text","hidden"]]]],
             ]},
-        }});
-        let explain = data(&app, "query.explain", range.clone()).await;
+            {"do":"sort","by":[["desc",["col",2]]]}, {"do":"limit","rows":limit}, id,
+        ]));
+        let explain = data(&app, "query.explain", range(2)).await;
         let explain = explain.as_str().unwrap();
         assert!(explain.contains("access primary range seek on id\nscope shards 1; primary-key lower inclusive, upper exclusive; linked routing pages read 1"));
         assert!(explain.contains("merge bounded top-k (2 candidates); score descending; primary-key ascending ties"));
-        assert_eq!(data(&app, "query.collect", range.clone()).await, json!([{"id":-2},{"id":-1}]));
-        let mut limited_count = range;
-        limited_count["query"]["limit"] = json!(1);
-        assert_eq!(data(&app, "query.count", limited_count).await, json!(1));
+        assert_eq!(rows(&data(&app, "query.collect", range(2)).await), json!([{"id":-2},{"id":-1}]));
+        assert_eq!(data(&app, "query.count", range(1)).await, json!(1));
 
-        let empty = json!({"table_id":table_id,"query":{
-            "select":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null,
-            "filter":{"op":"and","args":[
-                {"column":"id","op":"ge","value":i64::MAX},
-                {"column":"id","op":"lt","value":i64::MAX},
-            ]},
-        }});
+        let empty = plan(table_id, json!([{"do":"where","all":[
+            ["ge",["col",0],["int",i64::MAX.to_string()]], ["lt",["col",0],["int",i64::MAX.to_string()]],
+        ]}]));
         let explain = data(&app, "query.explain", empty.clone()).await;
         assert!(explain.as_str().unwrap().contains("access empty result\nscope shards 0\nresidual none\nmerge none"));
-        assert_eq!(data(&app, "query.collect", empty).await, json!([]));
+        assert_eq!(rows(&data(&app, "query.collect", empty).await), json!([]));
 
-        let scan = json!({"table_id":table_id,"query":{
-            "select":["id"],"group_by":null,"aggregates":null,"order_by":null,"limit":null,
-            "filter":{"column":"label","op":"eq","value":"private-point-literal"},
-        }});
+        let labels = json!({"do":"where","all":[["eq",["col",1],["text","private-point-literal"]]]});
+        let scan = plan(table_id, json!([labels, id]));
         let explain = data(&app, "query.explain", scan.clone()).await;
         assert!(explain.as_str().unwrap().contains("access primary scan on id\nscope shards 1; primary-key lower unbounded, upper unbounded"));
-        assert_eq!(data(&app, "query.collect", scan.clone()).await, json!([{"id":i64::MIN}]));
+        assert_eq!(rows(&data(&app, "query.collect", scan.clone()).await), json!([{"id":i64::MIN}]));
 
         let endpoint = "/v1/cluster/operations";
         let (denied, _) = request(&app, endpoint, DATA, "query.statistics", json!({})).await;
@@ -158,12 +145,11 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         }, nabedra_rt::ids::uuid_v4(), 1).await.unwrap();
         let covering = data(&app, "query.explain", scan.clone()).await;
         assert!(covering.as_str().unwrap().contains("access secondary by_label seek; composite-prefix 1; lower unbounded; upper unbounded; covering true\nscope shards 1"));
-        assert_eq!(data(&app, "query.collect", scan.clone()).await, json!([{"id":i64::MIN}]));
-        let mut lookup = scan;
-        lookup["query"]["select"] = json!(null);
+        assert_eq!(rows(&data(&app, "query.collect", scan.clone()).await), json!([{"id":i64::MIN}]));
+        let lookup = plan(table_id, json!([labels]));
         let noncover = data(&app, "query.explain", lookup.clone()).await;
         assert!(noncover.as_str().unwrap().contains("access secondary by_label seek; composite-prefix 1; lower unbounded; upper unbounded; covering false\nscope shards 1"));
-        assert_eq!(data(&app, "query.collect", lookup).await, json!([{
+        assert_eq!(rows(&data(&app, "query.collect", lookup).await), json!([{
             "id":i64::MIN, "label":"private-point-literal", "score":2.0,
         }]));
         let (allowed, report) = request(&app, endpoint, ADMIN, "query.statistics", json!({})).await;

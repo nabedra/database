@@ -412,7 +412,10 @@ pub fn child_digest(binding: &SplitBinding) -> Result<Digest, ProtocolError> {
 
 pub(super) fn validate_read(config: &Config, read_ts: ReadTs) -> Result<(), ProtocolError> {
     if read_ts.get() < config.gc_floor {
-        return Err(invalid());
+        return Err(failure(
+            ErrorCode::ValidationError,
+            "the rows of this moment are no longer kept, so ask the query again",
+        ));
     }
     if config.split_source.as_ref().is_some_and(|source| {
         source.published_at.is_none() && read_ts > source.statement.read_ts

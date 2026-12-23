@@ -103,11 +103,11 @@ export function origin(value: unknown): URL {
   return parsed
 }
 
-function listen(value: unknown, tls: unknown): void {
+function listen(value: unknown, tls: unknown, plain = false): void {
   const match = /^(.*):([0-9]+)(?![\s\S])/.exec(text(value))
   if (!match) throw new ConfigError("Invalid listener")
   integer(Number(match[2]), 0, 65_535)
-  if (!tls && !loopback(match[1])) throw new ConfigError("External listeners require TLS")
+  if (!tls && !plain && !loopback(match[1])) throw new ConfigError("External listeners require TLS")
 }
 
 export function s3Storage(uri: unknown, region: unknown): JsonObject {
@@ -119,10 +119,10 @@ export function s3Storage(uri: unknown, region: unknown): JsonObject {
   if (prefix && prefix.replace(/\/+$/, "").split("/").some(item => [".", "..", ""].includes(item))) {
     throw new ConfigError("Invalid storage prefix")
   }
-  if (typeof region !== "string" || !/^[a-z]{2}(?:-[a-z0-9]+)+-\d+(?![\s\S])/.test(region)) {
+  if (region !== undefined && (typeof region !== "string" || !/^[a-z]{2}(?:-[a-z0-9]+)+-\d+(?![\s\S])/.test(region))) {
     throw new ConfigError("A valid AWS region is required")
   }
-  return { driver: "s3", options: { bucket: match[1], namespace: prefix, region } }
+  return { driver: "s3", options: { bucket: match[1], namespace: prefix, ...(region === undefined ? {} : { region }) } }
 }
 
 function validateUuid(value: unknown, allowZero = true): void {
@@ -215,7 +215,7 @@ function validateOltp(value: unknown): JsonObject {
 export function validate(value: unknown): JsonObject {
   if (isJsonObject(value) && value.engine === "oltp") return validateOltp(value)
   const config = fields(value, ["version", "cluster_id", "bind", "advertise_url", "api_urls", "storage", "auth_file", "tls", "worker"],
-    ["mode", "lifecycle"])
+    ["mode", "lifecycle", "address", "cluster_name"])
   integer(config.version, 1, 2)
   if (config.version === 2 && config.mode !== "fixed" && config.mode !== "serverless") {
     throw new ConfigError("Version 2 requires mode fixed or serverless")
@@ -225,7 +225,11 @@ export function validate(value: unknown): JsonObject {
   if (config.tls !== null) {
     for (const path of Object.values(fields(config.tls, ["cert_file", "key_file", "ca_file"]))) text(path)
   }
-  listen(config.bind, config.tls)
+  // Without a certificate only programs on the machine itself can send requests, wherever it
+  // listens: other machines of the database come in with their keys.
+  listen(config.bind, config.tls, true)
+  if (Object.hasOwn(config, "address")) listen(config.address, config.tls, true)
+  if (Object.hasOwn(config, "cluster_name")) validateIdentifier(config.cluster_name)
   if (!Array.isArray(config.api_urls) || config.api_urls.length < 1 || config.api_urls.length > 64) {
     throw new ConfigError("Invalid API URL list")
   }
@@ -267,6 +271,10 @@ export function load(path: string): JsonObject {
     return validate(readJson(path))
   } catch (error) {
     if (error instanceof SetupError) throw error
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new SetupError(`There is no ${path} here. Run this where the database was made or joined, `
+        + "or make a database with nabedra database init.")
+    }
     throw new ConfigError("Invalid API configuration; see nabedra database init --help")
   }
 }
@@ -294,15 +302,25 @@ export function resolvePaths(config: JsonObject, source: string): JsonObject {
   return result
 }
 
-export function example(mode: string, storage: JsonObject, authFile: string, threads = 4): JsonObject {
-  const bind = "127.0.0.1:8000"
-  const endpoint = "http://" + bind
+/** The settings of a new database. Every machine gets them from the one that lets it in. */
+export function example(mode: string, storage: JsonObject, authFile: string, threads?: number): JsonObject {
+  const serverless = mode === "serverless"
+  const here = "http://127.0.0.1:8000"
   return {
-    version: 2, mode, cluster_id: randomUUID(), bind, advertise_url: endpoint, api_urls: [endpoint],
+    version: 2, mode, cluster_id: randomUUID(), bind: "0.0.0.0:8000", advertise_url: here, api_urls: [here],
     storage, auth_file: authFile, tls: null,
     worker: {
-      listen: "127.0.0.1:0", operation_slots: 4, partition_slots: threads, queue_size: 64, partition_size: "64 MiB",
-      resources: defaultResources(threads),
+      listen: "127.0.0.1:0", operation_slots: 4, partition_slots: 256, queue_size: 64, partition_size: "64 MiB",
+      execution: {
+        max_workers_per_request: 1024, max_pending_requests: 1024, max_queue_bytes_per_replica: 256 * 2 ** 20,
+        max_retained_result_bytes_per_worker: 512 * 2 ** 20, result_retention_ms: 300_000,
+        queue_replication: "all_ready_workers", queue_lifetime: "live_cluster", partition_size: "64 MiB",
+      },
+      // With serverless compute the size that a provider makes its machines for. Otherwise more
+      // memory than a machine has, so that only the threads are a limit.
+      ...(threads === undefined && !serverless ? {} : { resources: { max_threads: threads ?? 4,
+        memory_limit_bytes: serverless ? 3 * 2 ** 30 : 2 ** 50,
+        task_memory_limit_bytes: 2 ** 30, control_memory_reserve_bytes: 256 * 2 ** 20 } }),
     },
   }
 }
@@ -329,10 +347,4 @@ function workerMemory(worker: JsonObject): void {
     throw new SetupError(`worker.resources.memory_limit_bytes is ${total} but the queue, retained results, control `
       + `reserve and one task need ${needed}. Raise memory_limit_bytes or lower the other limits.`)
   }
-}
-
-/** The 0.3.0 standalone server defaults: 3 GiB per worker, 1 GiB per task. */
-export function defaultResources(threads: number): JsonObject {
-  return { max_threads: threads, memory_limit_bytes: 3 * 2 ** 30, task_memory_limit_bytes: 2 ** 30,
-    control_memory_reserve_bytes: 256 * 2 ** 20 }
 }

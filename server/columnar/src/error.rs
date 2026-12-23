@@ -27,6 +27,8 @@ pub enum Error {
     },
     Io(std::io::Error),
     Arrow(ArrowError),
+    /// What gives the rows failed, or stopped the query. The caller gets its own error back.
+    Source(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl std::fmt::Display for Error {
@@ -40,6 +42,7 @@ impl std::fmt::Display for Error {
             Self::Column { column, error } => write!(f, "'{column}': {error}"),
             Self::Io(error) => error.fmt(f),
             Self::Arrow(error) => error.fmt(f),
+            Self::Source(error) => error.fmt(f),
         }
     }
 }

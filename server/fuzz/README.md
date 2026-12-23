@@ -47,7 +47,7 @@ cargo +nightly-2026-11-20 fuzz run "$target" --no-default-features --features "$
 | `events_ack` | `events,olap,libfuzzer` | Checkpoint JSON and canonical offset decoding. Appending trailing garbage to accepted JSON is rejected. |
 | `events_lease` | `events,olap,libfuzzer` | Claim, renew and release bodies. Appending trailing garbage to an accepted body is rejected. |
 | `olap_operation` | `events,olap,libfuzzer` | `/v1/operations` JSON envelope and operation. Accepted requests round-trip when the encoded body fits the size limit. |
-| `olap_predicate` | `events,olap,libfuzzer` | Query predicate JSON. Accepted predicates round-trip, including nested nodes and numeric scalar types. |
+| `olap_plan` | `events,olap,libfuzzer` | The plan of a query. A plan that is accepted is the same when it is read from the text it is passed on as, and checking it for an OLTP table never panics. |
 | `olap_catalog` | `events,olap,libfuzzer` | Cluster catalog JSON. Accepted v3, v4 and v5 records round-trip when the encoded catalog fits the size limit. |
 
 Events uses the actual HTTP router and test grants. Its in-process backend returns 404 at route

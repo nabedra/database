@@ -84,10 +84,11 @@ impl NativePlanner {
         let (table_version, table) = value(self.catalog.describe(pin, table_id).await?)?;
         let table = table.ok_or_else(not_found)?;
         boundary.validate(
-            *table
+            table
                 .descriptor
                 .schema
                 .get(&table.descriptor.key)
+                .and_then(|ty| ty.key_type())
                 .ok_or_else(not_found)?,
         )?;
         self.check_split_indexes(pin, table_id).await?;

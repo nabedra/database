@@ -3,7 +3,7 @@ use crate::{
     executor::{Admission, Executor},
     network::StreamWriteDeadline,
     node::{http, stream::wire},
-    protocol::{ErrorCode, MAX_PREDICATE_DEPTH, Outcome, ProtocolError},
+    protocol::{ErrorCode, Outcome, PlanText, ProtocolError},
     scheduling::{MemoryCharge, ResourceScheduler},
     storage::context::RequestContext,
 };
@@ -258,13 +258,13 @@ async fn execute<B: Backend>(
         } else {
             None
         };
-        // The shared query decoder holds one raw JSON value per predicate level.
         let receive_bytes = if is_batch {
             B::PROXY_BATCH_BYTES + 2 * EGRESS_CHUNK_BYTES
         } else {
             0
         };
-        let staged_bytes = CONTROL_BYTES + length * (MAX_PREDICATE_DEPTH + 8) + receive_bytes;
+        let staged_bytes =
+            CONTROL_BYTES + length * nabedra_protocol::plan::PLAN_READ_FACTOR + receive_bytes;
         let mut charge = state
             .scheduler()
             .charge_memory(0, staged_bytes as u64)
@@ -317,10 +317,7 @@ async fn execute<B: Backend>(
                 if size == 0 || size > wire::MAX_BATCH_BYTES {
                     return Err(internal().into());
                 }
-                let content_type = match batch.format {
-                    wire::Format::Rows => "application/json",
-                    wire::Format::Arrow => "application/vnd.apache.arrow.stream",
-                };
+                let content_type = batch.format.content_type();
                 let proxy_bytes = B::PROXY_BATCH_BYTES.min(size + wire::BATCH_FRAME_PREFIX_BYTES);
                 charge.shrink_to((proxy_bytes + 2 * EGRESS_CHUNK_BYTES) as u64)?;
                 let live = delivery.as_ref().map(|delivery| delivery.live.clone());
@@ -444,7 +441,18 @@ fn parse_open<T: DeserializeOwned>(body: &[u8]) -> std::result::Result<T, Protoc
     {
         return Err(invalid());
     }
-    serde_json::from_slice(body).map_err(|_| invalid())
+    serde_json::from_slice(body).map_err(|_| plan_error(body).unwrap_or_else(invalid))
+}
+
+/// What is wrong with the plan of a request, in the words that `query.collect` uses.
+fn plan_error(body: &[u8]) -> Option<ProtocolError> {
+    #[derive(serde::Deserialize)]
+    struct Asked<'a> {
+        #[serde(borrow)]
+        plan: &'a serde_json::value::RawValue,
+    }
+    let asked: Asked = serde_json::from_slice(body).ok()?;
+    PlanText::parse(asked.plan.get()).err()
 }
 
 fn uuid(value: &str) -> std::result::Result<Uuid, ProtocolError> {

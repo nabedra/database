@@ -2,9 +2,9 @@ use nabedra_protocol::protocol::{ErrorCode, Outcome, ProtocolError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Pool format 2: a `nabedra-kv` store in `kv/`. Format 1 (the previous engine) is
-/// refused (Q1).
-pub const POOL_FORMAT_VERSION: u32 = 2;
+/// Pool format 3: a `nabedra-kv` store in `kv/`, with tables whose columns have an order. An older
+/// one is refused (Q1).
+pub const POOL_FORMAT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

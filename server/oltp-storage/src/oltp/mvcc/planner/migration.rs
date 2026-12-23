@@ -11,13 +11,21 @@ impl NativePlanner {
         owner: Arc<crate::oltp::pool::ScratchLease>,
     ) -> Result<MutationPlan, PlanError> {
         descriptor.validate()?;
-        if !descriptor.nullable_columns.is_empty() || !descriptor.column_ids.is_empty() {
+        if !descriptor.column_ids.is_empty() {
             return Err(failure(
                 ErrorCode::ValidationError,
                 "OLAP schema metadata is unsupported by OLTP import",
             )
             .into());
         }
+        Operation::Create(protocol::CreatePayload {
+            name: descriptor.name.clone(),
+            schema: descriptor.schema.clone(),
+            key: descriptor.key.clone(),
+            format: descriptor.format,
+            nullable_columns: descriptor.nullable_columns.clone(),
+        })
+        .validate_oltp()?;
         if descriptor.id.is_nil() {
             return Err(failure(ErrorCode::ValidationError, "import table UUID is nil").into());
         }

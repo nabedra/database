@@ -4,6 +4,7 @@
 //! over the worker's own mTLS session, and the executor T7 installs on
 //! activation (remote Catalog schema, in-process `AllocateDirect`).
 use super::*;
+use crate::oltp_runtime::test_wire::{by_column, insert_many, plan};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -73,7 +74,7 @@ fn program(table: &Value, base: i64) -> Vec<(&'static str, Value)> {
         ("table.upsert", with(json!({"row": row(2, 21, "c")}))),
         (
             "table.insert_many",
-            with(json!({"rows": [row(4, 4, "d"), row(3, 3, "e")]})),
+            with(by_column(&json!([row(4, 4, "d"), row(3, 3, "e")]))),
         ),
         ("table.delete", with(json!({"key": base + 3}))),
         ("table.delete", with(json!({"key": base + 3}))),
@@ -93,7 +94,7 @@ fn program(table: &Value, base: i64) -> Vec<(&'static str, Value)> {
         ("table.get", with(json!({"key": "1"}))),
         (
             "table.insert_many",
-            with(json!({"rows": [row(7, 1, "f"), row(7, 2, "g")]})),
+            with(by_column(&json!([row(7, 1, "f"), row(7, 2, "g")]))),
         ),
     ]
 }
@@ -164,7 +165,7 @@ async fn create(app: &Router) -> Value {
             "table.create",
             json!({
                 "name": "items", "key": "id", "format": "parquet",
-                "schema": {"id": "int64", "value": "int64", "tag": "utf8"},
+                "columns":[["id","int"],["value","int"],["tag","text"]],
             }),
         ),
         true,
@@ -197,13 +198,13 @@ async fn o07_o13_q01_accepted_batch_waits_for_prepare_storage_lane() {
         let batch = body(
             id,
             "table.insert_many",
-            json!({
-                "table_id": table,
-                "rows": [
+            insert_many(
+                &table,
+                json!([
                     {"id": -1, "value": 10, "tag": "left"},
                     {"id": 1, "value": 20, "tag": "right"},
-                ],
-            }),
+                ]),
+            ),
         );
         let preparing = register_checkpoint(id, Checkpoint::QueuedPrepare);
         // A streaming body takes the queued path in both direct modes.
@@ -301,7 +302,7 @@ async fn o07_q01_accepted_query_waits_for_catalog_storage_lane() {
         let seed = body(
             seed_id,
             "table.insert_many",
-            json!({"table_id": table, "rows": [row]}),
+            insert_many(&table, json!([row])),
         );
         assert_eq!(
             call(&app, seed, false).await,
@@ -309,14 +310,7 @@ async fn o07_q01_accepted_query_waits_for_catalog_storage_lane() {
         );
 
         let id = nabedra_rt::ids::uuid_v4();
-        let query = body(
-            id,
-            "query.collect",
-            json!({
-                "table_id": table,
-                "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null},
-            }),
-        );
+        let query = body(id, "query.collect", plan(&table, json!([])));
         let pinned = register_checkpoint(id, Checkpoint::ReadPin);
         let result = call(&app, query.clone(), false);
         tokio::pin!(result);
@@ -341,13 +335,25 @@ async fn o07_q01_accepted_query_waits_for_catalog_storage_lane() {
         drop(storage);
 
         let original = result.await;
-        assert_eq!(original, (200, json!({"request_id": id, "data": [row]})));
+        assert_eq!(
+            original,
+            (
+                200,
+                json!({"request_id": id, "data": {
+                    "columns": [["id", "int"], ["value", "int"], ["tag", "text"]],
+                    "values": [[1], [20], ["seed"]], "next": null,
+                }}),
+            )
+        );
         assert_eq!(call(&app, query, false).await, original);
         {
             let replica = runtime.services.replica.lock().unwrap();
             let record = replica.record(id).unwrap();
             assert_eq!(record.state, RequestState::Succeeded);
-            assert_eq!(record.pinned_catalog.as_deref(), Some(accepted_pin.as_slice()));
+            assert_eq!(
+                record.pinned_catalog.as_deref(),
+                Some(accepted_pin.as_slice())
+            );
         }
         runtime.drain().await.unwrap();
     })
@@ -693,7 +699,7 @@ async fn d03_o08_insert_conflict_texts_are_the_ones_the_history_checker_knows() 
         };
         let batch = |keys: [i64; 2]| {
             let rows = keys.map(|key| row(key, 1));
-            let payload = json!({"table_id": table, "rows": rows});
+            let payload = insert_many(&table, json!(rows));
             body(nabedra_rt::ids::uuid_v4(), "table.insert_many", payload)
         };
         let fresh = nabedra_rt::ids::uuid_v4;

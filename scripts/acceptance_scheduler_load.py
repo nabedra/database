@@ -29,21 +29,26 @@ import time
 import uuid
 
 from acceptance_scheduler import Cluster, WorkerDoor, request, wait_for
-from acceptance_nodes import target, write
+from acceptance_nodes import ITEMS, answer, batch, plan, target, write
 
 
 MAX_OBSERVED_JSON_BYTES = 2 << 20
+
+
+def carried(value):
+    """Bytes travel as text, or as a list of numbers when they are not text."""
+    return value.encode() if isinstance(value, str) else bytes(value or [])
 
 
 def record_metadata(record):
     """Count actual wire-carried payload bytes without retaining user contents."""
     metadata = dict(request_id=record['request_id'], version=record['version'], sequence=record['sequence'],
                 state=record['state'], result_expired=record['result_expired'],
-                request_body_bytes=len(record['body']), pinned_catalog_bytes=len(record['pinned_catalog'] or []),
-                result_payload_bytes=len(record['response_body'] or []), replica_count=len(record['replicas']))
-    body = record['response_body']
+                request_body_bytes=len(carried(record['body'])), pinned_catalog_bytes=len(carried(record['pinned_catalog'])),
+                result_payload_bytes=len(carried(record['response_body'])), replica_count=len(record['replicas']))
+    body = carried(record['response_body'])
     if body and len(body) <= 4096:
-        response = json.loads(bytes(body))
+        response = json.loads(body)
         if response.get('error') is not None:
             metadata['terminal_error'] = response['error']
     return metadata
@@ -379,15 +384,14 @@ def setup(cluster, seed, many=True, row_count=None):
     ready = [n for n in cluster.control()['nodes'] if n['state'] == 'ready']
     limits = {n['resources']['max_threads']: n['resources']['memory_limit_bytes'] for n in ready}
     assert set(limits) == {1, 2, 4} and len(set(limits.values())) == 3
-    status, result = cluster.operation('table.create', dict(name='items', schema={'id': 'int64', 'text': 'utf8'}, key='id', format='parquet'))
+    status, result = cluster.operation('table.create', dict(name='items', columns=ITEMS, key='id', format='parquet'))
     assert status == 200, (status, result)
     table = result['data']['id']
     rng = random.Random(seed)
     rows = [dict(id=n, text=''.join(rng.choices('abcdefghijklmnopqrstuvwxyz0123456789', k=256))) for n in range(row_count if row_count is not None else 1200 if many else 8)]
-    status, result = cluster.operation('table.insert_many', dict(table_id=table, rows=rows))
+    status, result = cluster.operation('table.insert_many', batch(table, ITEMS, rows))
     assert status == 200 and result['data'] == len(rows), (status, result)
-    query = dict(table_id=table, query=dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None))
-    return table, rows, query, limits
+    return table, rows, plan(table), limits
 
 
 def terminal_ok(cluster, accepted, expected, timeout=120):
@@ -422,7 +426,7 @@ def assert_cap_trace(cluster, identity, cap, minimum_partitions=100):
                 jobs_per_node=dict(per_node), reduction_observed=False)
 
 
-def caps_and_overlap(cluster, rows, query, cap):
+def caps_and_overlap(cluster, table, rows, query, cap):
     identity = str(uuid.uuid4())
     gate = cluster.gate(identity)
     accepted = cluster.submit('query.collect', query, identity)
@@ -430,7 +434,7 @@ def caps_and_overlap(cluster, rows, query, cap):
     wait_for(lambda: len(gate.entered_nodes) == cap, 'cap not exercised at deterministic barrier', 15)
     assert len(gate.entered_nodes) == cap
     gate.release.set()
-    terminal_ok(cluster, accepted, rows)
+    terminal_ok(cluster, accepted, answer(ITEMS, rows))
     wait_for(lambda: all(r['finished'] is not None for r in cluster.traces(identity)), 'trace cleanup')
     cap_result = assert_cap_trace(cluster, identity, cap)
     # Two independent accepted requests are both unfinished at concrete job
@@ -449,7 +453,7 @@ def caps_and_overlap(cluster, rows, query, cap):
             ga.release_one(node)
         releases += 1
         gb.entered.wait(.02)
-    small = cluster.submit('table.get', dict(table_id=query['table_id'], key=17))
+    small = cluster.submit('table.get', dict(table_id=table, key=17))
     end = time.monotonic() + 15
     while True:
         status, value = cluster.receipt(small)
@@ -467,8 +471,8 @@ def caps_and_overlap(cluster, rows, query, cap):
     assert all(state in ('queued', 'running', 'committing', 'reconciling') for state in states), states
     ga.release.set()
     gb.release.set()
-    terminal_ok(cluster, ra, rows)
-    terminal_ok(cluster, rb, str(len(rows)))
+    terminal_ok(cluster, ra, answer(ITEMS, rows))
+    terminal_ok(cluster, rb, len(rows))
     return dict(cap=cap, allocation_trace=cap_result, overlap=dict(small_result=rows[17]['id'],
                 large_states_at_small_completion=states, causal_release_rounds=releases))
 
@@ -489,7 +493,7 @@ def malformed_during_saturation(cluster):
     bad_id = str(uuid.uuid4())
     cases = [('{', 400),
              ('{"request_id":"' + bad_id + '","request_id":"' + bad_id + '","operation":"table.list","payload":{}}', 400),
-             (json.dumps(dict(request_id=bad_id, operation='query.count', payload=dict(table_id=17, query={}))), 400)]
+             (json.dumps(dict(request_id=bad_id, operation='query.count', payload=plan(17))), 400)]
     results = []
     for body, expected in cases:
         status, result = raw_request(cluster, body)
@@ -668,8 +672,7 @@ def overflow(cluster, table, rows, kind):
             # pinned catalog. Wait for its actual job gate before the next
             # admission so overflow is the replica budget, not pin-start races.
             operation = 'query.count'
-            payload = dict(table_id=table, query=dict(select=None, group_by=None, aggregates=None, order_by=None, limit=None,
-                           filter=dict(op='eq', column='text', value='q' * 9000)))
+            payload = plan(table, {'do': 'where', 'all': [['eq', ['col', 1], ['text', 'q' * 9000]]]})
             oracle = '0'
         else:
             operation = 'table.get'
@@ -811,7 +814,7 @@ def benchmark(cluster, observer, table, rows, requests_per_run=16, rates=(2, 8, 
     descriptor_status, descriptor = cluster.operation('table.describe', dict(name='items'))
     assert descriptor_status == 200, descriptor
     descriptor = descriptor['data']
-    query = dict(table_id=table, query=dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None))
+    query, collected = plan(table), answer(ITEMS, rows)
     repetitions = []
     result = dict(contract='B02 real HTTP/storage measurements; complement with resource/pool benchmark for exact scheduler metrics',
                   requests_per_run=requests_per_run, workload='25% collect, 25% count, 25% get, 25% describe', row_count=len(rows),
@@ -830,9 +833,9 @@ def benchmark(cluster, observer, table, rows, requests_per_run=16, rates=(2, 8, 
             def one(index, scheduled):
                 identity = str(uuid.uuid4())
                 if index % 4 == 0:
-                    operation, payload, oracle = 'query.collect', query, rows
+                    operation, payload, oracle = 'query.collect', query, collected
                 elif index % 4 == 1:
-                    operation, payload, oracle = 'query.count', query, str(len(rows))
+                    operation, payload, oracle = 'query.count', query, len(rows)
                 elif index % 4 == 2:
                     operation, payload, oracle = 'table.get', dict(table_id=table, key=index % len(rows)), rows[index % len(rows)]
                 else:
@@ -978,7 +981,7 @@ def run(args):
                                 args.benchmark_requests, tuple(args.benchmark_rates), args.storage_read_delay,
                                 args.admission_clients, evidence.setdefault('benchmarks', []))
                         else:
-                            evidence['caps'].append(dict(resources=limits, execution=execution(cap=cap), result=caps_and_overlap(cluster, rows, query, cap)))
+                            evidence['caps'].append(dict(resources=limits, execution=execution(cap=cap), result=caps_and_overlap(cluster, table, rows, query, cap)))
                         save()
                     except BaseException:
                         cluster.diagnostics.flush()

@@ -5,8 +5,8 @@ use super::auth::{
 };
 use crate::{
     cluster::{
-        controller::OwnershipObservation, member::Node, startup_material::files::TlsMaterial,
-        state::Control,
+        controller::OwnershipObservation, machine::directory::Connector, member::Node,
+        startup_material::files::TlsMaterial, state::Control,
     },
     network::connector,
     protocol::{ErrorCode, ErrorResponse, Outcome, ProtocolError},
@@ -186,9 +186,20 @@ pub(crate) async fn load_root(
     .await
 }
 
+fn one_exchange() -> hyper_util::client::legacy::Builder {
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        .retry_canceled_requests(false)
+        .pool_max_idle_per_host(0);
+    builder
+}
+
 #[derive(Clone)]
-pub(crate) struct HttpClient {
-    client: Client<HttpsConnector<connector::HttpConnector>, Body>,
+pub(crate) enum HttpClient {
+    /// To the URLs of a configuration, with its certificate authority.
+    Configured(Client<HttpsConnector<connector::HttpConnector>, Body>),
+    /// To machines on the list of the database, by their keys.
+    Machines(Client<Connector, Body>),
 }
 impl HttpClient {
     pub(crate) fn new(material: Option<&TlsMaterial>) -> Result<Self> {
@@ -208,18 +219,21 @@ impl HttpClient {
             .https_or_http()
             .enable_http1()
             .wrap_connector(connector);
-        let client = Client::builder(TokioExecutor::new())
-            .retry_canceled_requests(false)
-            .pool_max_idle_per_host(0)
-            .build(connector);
-        Ok(Self { client })
+        Ok(Self::Configured(one_exchange().build(connector)))
+    }
+    pub(crate) fn between_machines(connector: Connector) -> Self {
+        Self::Machines(one_exchange().build(connector))
     }
     pub(crate) async fn request(
         &self,
         request: Request<Body>,
         deadline: Instant,
     ) -> Result<Response<Body>> {
-        let response = timeout_at(deadline, self.client.request(request))
+        let response = match self {
+            Self::Configured(client) => client.request(request),
+            Self::Machines(client) => client.request(request),
+        };
+        let response = timeout_at(deadline, response)
             .await
             .map_err(|_| unavailable())?
             .map_err(|_| unavailable())?;

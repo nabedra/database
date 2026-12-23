@@ -186,6 +186,27 @@ def call(base, operation, payload, token, request_id=None, *, timeout=30):
         conn.close()
 
 
+ITEMS = [["id", "int"], ["text", "text"]]
+
+
+def plan(table, *steps):
+    return {"plan": {"version": 2, "from": {"table": table}, "steps": list(steps)}}
+
+
+def by_column(columns, rows):
+    return [[row[name] for row in rows] for name, _ in columns]
+
+
+def batch(table, columns, rows):
+    """What table.insert_many takes to add these rows."""
+    return {"table_id": table, "columns": [name for name, _ in columns], "values": by_column(columns, rows)}
+
+
+def answer(columns, rows):
+    """What query.collect gives when these rows fit in one part."""
+    return {"columns": columns, "values": by_column(columns, rows), "next": None}
+
+
 def check_count_root_faults(database, table, api_url, query, token):
     with contextlib.closing(sqlite3.connect(database)) as store:
         head_key = f"acceptance/table-control/heads/{table}.json"
@@ -287,22 +308,20 @@ def run(binary):
                 time.sleep(0.1)
             assert call(api_door.url, "table.list", {}, "invalid")[0] == 401
             status, value = call(api_door.url, "table.create", {
-                "name": "items", "schema": {"id": "int64", "text": "utf8"},
+                "name": "items", "columns": ITEMS,
                 "key": "id", "format": "parquet"}, auth["data_token"])
             assert status == 200, value
             table = value["data"]["id"]
-            query = {"table_id": table, "query": {"select": None, "filter": None,
-                                                  "group_by": None, "aggregates": None,
-                                                  "order_by": None, "limit": None}}
-            def check_count(expected, **changes):
-                payload = dict(query, query=dict(query["query"], **changes))
-                status, value = call(api_door.url, "query.count", payload, auth["data_token"])
-                assert status == 200 and value["data"] == str(expected), value
+            query = plan(table)
+            from_110 = {"do": "where", "all": [["ge", ["col", 0], ["int", "110"]]]}
+            def check_count(expected, *steps):
+                status, value = call(api_door.url, "query.count", plan(table, *steps), auth["data_token"])
+                assert status == 200 and value["data"] == expected, value
 
             check_count(0)
             rows = [{"id": n, "text": "row-%04d" % n + "x" * 90} for n in range(120)]
             request_id = str(uuid.uuid4())
-            payload = {"table_id": table, "rows": rows}
+            payload = batch(table, ITEMS, rows)
             result = call(api_door.url, "table.insert_many", payload, auth["data_token"], request_id)
             assert result[0] == 200 and result[1]["data"] == len(rows), result
             assert call(api_door.url, "table.insert_many", payload,
@@ -310,17 +329,17 @@ def run(binary):
             status, value = call(api_door.url, "table.get", {"table_id": table, "key": 17}, auth["data_token"])
             assert status == 200 and value["data"] == rows[17], value
             status, value = call(api_door.url, "query.collect", query, auth["data_token"])
-            assert status == 200 and value["data"] == rows, value
+            assert status == 200 and value["data"] == answer(ITEMS, rows), value
             with store_door.lock:
                 before = store_door.shard_gets
             check_count(len(rows))
-            check_count(1, limit=1)
-            check_count(0, limit=0)
-            check_count(len(rows), limit=18446744073709551616)
+            check_count(1, {"do": "limit", "rows": 1})
+            check_count(0, {"do": "limit", "rows": 0})
+            check_count(len(rows), {"do": "limit", "rows": 18446744073709551616})
             check_count_root_faults(root / "objects.sqlite", table, api_door.url, query, auth["data_token"])
             with store_door.lock:
                 assert store_door.shard_gets == before, "plain count downloaded a shard"
-            check_count(10, filter={"op": "ge", "column": "id", "value": 110})
+            check_count(10, from_110)
             with store_door.lock:
                 assert store_door.shard_gets > before, "filtered count did not scan"
             # A partition worker detects an existing primary key. A stale
@@ -334,7 +353,7 @@ def run(binary):
             missing_table = str(uuid.uuid4())
             for operation, payload in (
                 ("table.get", {"table_id": missing_table, "key": 17}),
-                ("query.count", dict(query, table_id=missing_table)),
+                ("query.count", plan(missing_table)),
             ):
                 status, value = call(api_door.url, operation, payload, auth["data_token"])
                 assert (status, value["error"]) == (404, {
@@ -357,7 +376,7 @@ def run(binary):
             assert all(status == 200 for status, _ in results), results
             assert gate["reads"] == 2, "both coordinators must capture the catalog before either publishes"
             rows.extend([{"id": n, "text": "competing"} for n in [120, 121]])
-            assert call(api_door.url, "query.collect", query, auth["data_token"])[1]["data"] == rows
+            assert call(api_door.url, "query.collect", query, auth["data_token"])[1]["data"] == answer(ITEMS, rows)
             check_count(len(rows))
 
             # Suppress a complete committed response at the actual API TCP door.
@@ -393,13 +412,12 @@ def run(binary):
                 time.sleep(0.1)
             replay = call(api_door.url, "table.insert", lost_payload, auth["data_token"], lost_id)
             assert replay == expected, (replay, expected)
-            ordered = {"table_id": table, "query": {
-                "select": ["id"], "filter": {"op": "ge", "column": "id", "value": 110},
-                "group_by": None, "aggregates": None, "order_by": {"column": "id", "desc": True}, "limit": 7}}
+            ordered = plan(table, from_110, {"do": "sort", "by": [["desc", ["col", 0]]]}, {"do": "limit", "rows": 7},
+                           {"do": "select", "columns": [["id", ["col", 0]]]})
             status, value = call(api_door.url, "query.collect", ordered, auth["data_token"])
-            assert status == 200 and value["data"] == [{"id": n} for n in range(122, 115, -1)], value
+            assert status == 200 and value["data"] == answer([["id", "int"]], [{"id": n} for n in range(122, 115, -1)]), value
             rows.append(lost_payload["row"])
-            assert call(api_door.url, "query.collect", query, auth["data_token"])[1]["data"] == rows
+            assert call(api_door.url, "query.collect", query, auth["data_token"])[1]["data"] == answer(ITEMS, rows)
             jobs = [record for door in worker_doors for record in door.requests
                     if record[0] == "/internal/v1/jobs"]
             assert all(any(r[0] == "/internal/v1/jobs" for r in door.requests)

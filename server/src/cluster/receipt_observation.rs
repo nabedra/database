@@ -6,9 +6,14 @@ use crate::{
     request_queue::{Receipt, RequestRecord, RequestState},
     storage::context::RequestContext,
 };
+use futures_util::FutureExt;
 use nabedra_rt::time;
 use nabedra_rt::time::timeout_at;
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub(super) trait QueueAccess {
@@ -68,11 +73,37 @@ pub(super) async fn route<Q: QueueAccess, S>(
     let mutation = parsed.operation.is_mutation();
     drop(parsed);
     let completion_end = time::now() + OPERATION_TIMEOUT;
-    let mut disconnect = std::pin::pin!(disconnect);
-    let submitted = timeout_at(
-        completion_end,
-        queue.submit(bytes, context.clone(), disconnect.as_mut()),
-    )
+    let gone = AtomicBool::new(false);
+    let mut disconnect = std::pin::pin!(
+        async {
+            disconnect.await;
+            gone.store(true, Ordering::Relaxed);
+        }
+        .fuse()
+    );
+    // While a machine joins, leaves or fails, the queue takes nothing for a moment. A request that
+    // provably got nowhere waits here instead of failing. It keeps its identity, so a copy that
+    // arrived after all is the same request.
+    let submitted = timeout_at(completion_end, async {
+        let mut pause = MIN_POLL_INTERVAL;
+        loop {
+            let submitted = queue
+                .submit(bytes.clone(), context.clone(), disconnect.as_mut())
+                .await;
+            match submitted {
+                Err(error)
+                    if error.code == protocol::ErrorCode::StorageUnavailable
+                        && error.outcome == protocol::Outcome::NotApplied
+                        && !gone.load(Ordering::Relaxed)
+                        && time::now() + pause < completion_end =>
+                {
+                    time::sleep(pause).await;
+                    pause = (pause * 2).min(MAX_POLL_INTERVAL);
+                }
+                submitted => return submitted,
+            }
+        }
+    })
     .await;
     let record = match submitted {
         Ok(Ok(record)) if time::now() < completion_end => record,
@@ -84,6 +115,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
     let run_id = record.run_id;
     let request_id = record.request_id;
     drop(record);
+    drop(bytes);
     drop(staging);
     // The worker owns accepted work. The client only owns observation.
     tokio::select! {
@@ -174,10 +206,7 @@ mod tests {
     use nabedra_rt::{ids, time};
     use std::{
         collections::VecDeque,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
+        sync::{Arc, Mutex, atomic::AtomicUsize},
     };
     use tokio::time::Instant;
     struct IngressCharge(Arc<AtomicBool>);
@@ -243,7 +272,7 @@ mod tests {
         let id = ids::uuid_v4();
         let member = ids::uuid_v4();
         let context:RequestContext=serde_json::from_value(serde_json::json!({"version":1,"bucket":"tenant-data","region":"eu-west-1","prefix":"db/","credentials":{"access_key_id":"accepted","secret_access_key":"fixture-secret","session_token":null,"expires_at":null}})).unwrap();
-        let body=serde_json::to_vec(&serde_json::json!({"request_id":id,"operation":"table.create","payload":{"name":"original","schema":{"id":"int64"},"key":"id","format":"parquet"}})).unwrap();
+        let body=serde_json::to_vec(&serde_json::json!({"request_id":id,"operation":"table.create","payload":{"name":"original","columns":[["id","int"]],"key":"id","format":"parquet"}})).unwrap();
         let body = if mutation {
             body
         } else {

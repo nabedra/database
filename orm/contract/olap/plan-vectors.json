@@ -1,0 +1,1626 @@
+{
+  "about": "Questions with the exact plan both ORMs must send, and mistakes with the message both must give. The format is described in orm/contract/README.md.",
+  "tables": {
+    "orders": {"name": "orders", "model": "Order", "id": "00000000-0000-0000-0000-000000000001", "columns": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]], "key": "id"},
+    "customers": {"name": "customers", "model": "Customer", "id": "00000000-0000-0000-0000-000000000002", "columns": [["id", "text"], ["name", "text"], ["country", "text"]], "key": "id"},
+    "visits": {"name": "visits", "model": "Visit", "id": "00000000-0000-0000-0000-000000000003", "columns": [["id", "int"], ["started", "timestamp"], ["ended", "timestamp?"], ["page", "text"], ["seconds", "float"], ["weight", "float?"], ["paid", "bool"], ["tags", "list(text)"], ["address", "record{city: text, zip: text?}"], ["body", "bytes"]], "key": "id"},
+    "readings": {"name": "readings", "model": "Reading", "id": "00000000-0000-0000-0000-000000000004", "columns": [["id", "int"], ["place", "int16"], ["level", "int32"], ["heat", "float32"]], "key": "id"},
+    "tpch region": {"name": "region", "model": "Region", "id": "00000000-0000-0000-0000-000000000005", "columns": [["regionkey", "int"], ["name", "text"]], "key": "regionkey"},
+    "tpch nation": {"name": "nation", "model": "Nation", "id": "00000000-0000-0000-0000-000000000006", "columns": [["nationkey", "int"], ["name", "text"], ["regionkey", "int"]], "key": "nationkey"},
+    "tpch supplier": {"name": "supplier", "model": "Supplier", "id": "00000000-0000-0000-0000-000000000007", "columns": [["suppkey", "int"], ["name", "text"], ["address", "text"], ["nationkey", "int"], ["phone", "text"], ["acctbal", "decimal(15,2)"], ["comment", "text"]], "key": "suppkey"},
+    "tpch customer": {"name": "customer", "model": "Customer", "id": "00000000-0000-0000-0000-000000000008", "columns": [["custkey", "int"], ["name", "text"], ["address", "text"], ["nationkey", "int"], ["phone", "text"], ["acctbal", "decimal(15,2)"], ["mktsegment", "text"], ["comment", "text"]], "key": "custkey"},
+    "tpch part": {"name": "part", "model": "Part", "id": "00000000-0000-0000-0000-000000000009", "columns": [["partkey", "int"], ["name", "text"], ["mfgr", "text"], ["brand", "text"], ["type", "text"], ["size", "int"], ["container", "text"]], "key": "partkey"},
+    "tpch partsupp": {"name": "partsupp", "model": "PartSupp", "id": "00000000-0000-0000-0000-00000000000a", "columns": [["partkey", "int"], ["suppkey", "int"], ["availqty", "int"], ["supplycost", "decimal(15,2)"]], "key": null},
+    "tpch orders": {"name": "orders", "model": "Order", "id": "00000000-0000-0000-0000-00000000000b", "columns": [["orderkey", "int"], ["custkey", "int"], ["orderstatus", "text"], ["totalprice", "decimal(15,2)"], ["orderdate", "date"], ["orderpriority", "text"], ["shippriority", "int"], ["comment", "text"]], "key": "orderkey"},
+    "tpch lineitem": {"name": "lineitem", "model": "Line", "id": "00000000-0000-0000-0000-00000000000c", "columns": [["orderkey", "int"], ["partkey", "int"], ["suppkey", "int"], ["quantity", "decimal(15,2)"], ["extendedprice", "decimal(15,2)"], ["discount", "decimal(15,2)"], ["tax", "decimal(15,2)"], ["returnflag", "text"], ["linestatus", "text"], ["shipdate", "date"], ["commitdate", "date"], ["receiptdate", "date"], ["shipinstruct", "text"], ["shipmode", "text"]], "key": null}
+  },
+  "queries": [
+    {
+      "name": "whole table",
+      "python": "return db.table(Order)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": []
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "where all",
+      "python": "return db.table(Order).where(Order.price > Decimal(\"10.00\"), Order.country == \"ES\").where(Order.quantity >= 2)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "where", "all": [["gt", ["col", 3], ["decimal", "10.00"]], ["eq", ["col", 2], ["text", "ES"]]]},
+          {"do": "where", "all": [["ge", ["col", 4], ["int", "2"]]]}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "where any",
+      "python": "return db.table(Order).where(Order.country.is_in([\"ES\", \"PT\"]) | Order.coupon.is_null(), ~(Order.price < 5))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "where", "all": [["or", ["is_in", ["col", 2], ["text", "ES"], ["text", "PT"]], ["is_null", ["col", 6]]], ["not", ["lt", ["col", 3], ["decimal", "5"]]]]}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "the example of the plan",
+      "python": "return (db.table(Order)\n    .where(Order.at >= date(2026, 1, 1))\n    .select(Sales)\n    .order_by(Sales.revenue.desc())\n    .limit(10, per=Sales.month))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "where", "all": [["ge", ["col", 5], ["date", "2026-01-01"]]]},
+          {"do": "select", "columns": [["country", ["col", 2]], ["month", ["trunc", ["col", 5], "month"]], ["revenue", ["sum", ["mul", ["col", 3], ["col", 4]]]], ["buyers", ["count_distinct", ["col", 1]]]]},
+          {"do": "sort", "by": [["desc", ["col", 2]]]},
+          {"do": "limit", "rows": 10, "per": [["col", 1]]}
+        ]
+      },
+      "result": [["country", "text"], ["month", "date"], ["revenue", "decimal(38,2)"], ["buyers", "int"]]
+    },
+    {
+      "name": "select columns and calculations",
+      "python": "return db.table(Order).select(Order.id, Order.price, total=Order.price * Order.quantity)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["price", ["col", 3]], ["total", ["mul", ["col", 3], ["col", 4]]]]}
+        ]
+      },
+      "result": [["id", "text"], ["price", "decimal(12,2)"], ["total", "decimal(33,2)"]]
+    },
+    {
+      "name": "select totals without groups",
+      "python": "return db.table(Order).select(orders=count(), revenue=Order.price.sum(), dearest=Order.price.max())",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["orders", ["count_rows"]], ["revenue", ["sum", ["col", 3]]], ["dearest", ["max", ["col", 3]]]]}
+        ]
+      },
+      "result": [["orders", "int"], ["revenue", "decimal(38,2)?"], ["dearest", "decimal(12,2)?"]]
+    },
+    {
+      "name": "a column keeps its model after select",
+      "python": "return db.table(Order).select(Order.country, orders=count()).order_by(Order.country, col.orders.desc())",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["country", ["col", 2]], ["orders", ["count_rows"]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]], ["desc", ["col", 1]]]}
+        ]
+      },
+      "result": [["country", "text"], ["orders", "int"]]
+    },
+    {
+      "name": "select a model by name",
+      "python": "return db.table(Order).select(id=Order.customer_id, name=Order.country, country=Order.country).select(Customer)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 1]], ["name", ["col", 2]], ["country", ["col", 2]]]},
+          {"do": "select", "columns": [["id", ["col", 0]], ["name", ["col", 1]], ["country", ["col", 2]]]}
+        ]
+      },
+      "result": [["id", "text"], ["name", "text"], ["country", "text"]]
+    },
+    {
+      "name": "with columns adds and replaces",
+      "python": "return db.table(Order).with_columns(price=Order.price * 2, total=Order.price * Order.quantity)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["customer_id", ["col", 1]], ["country", ["col", 2]], ["price", ["mul", ["col", 3], ["decimal", "2"]]], ["quantity", ["col", 4]], ["at", ["col", 5]], ["coupon", ["col", 6]], ["total", ["mul", ["col", 3], ["col", 4]]]]}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(14,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"], ["total", "decimal(33,2)"]]
+    },
+    {
+      "name": "columns by name",
+      "python": "return (db.table(Order)\n    .where(col.price > 5, col[\"country\"] != \"ES\")\n    .select(country=col.country, revenue=col.price.sum())\n    .where(col.revenue > 100))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "where", "all": [["gt", ["col", 3], ["decimal", "5"]], ["ne", ["col", 2], ["text", "ES"]]]},
+          {"do": "select", "columns": [["country", ["col", 2]], ["revenue", ["sum", ["col", 3]]]]},
+          {"do": "where", "all": [["gt", ["col", 1], ["decimal", "100"]]]}
+        ]
+      },
+      "result": [["country", "text"], ["revenue", "decimal(38,2)"]]
+    },
+    {
+      "name": "join inner",
+      "python": "return (db.table(Order)\n    .join(db.table(Customer), on=Order.customer_id == Customer.id)\n    .select(Order.id, Customer.name))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "inner"},
+          {"do": "select", "columns": [["id", ["col", 0]], ["name", ["col", 8]]]}
+        ]
+      },
+      "result": [["id", "text"], ["name", "text"]]
+    },
+    {
+      "name": "join left with an optional answer",
+      "python": "class Buyer(Model):\n    order = Order.id\n    name = Customer.name.optional()\n    known = Customer.name.fill_null(\"?\")\n\nreturn db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"left\").select(Buyer)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "left"},
+          {"do": "select", "columns": [["order", ["col", 0]], ["name", ["col", 8]], ["known", ["fill_null", ["col", 8], ["text", "?"]]]]}
+        ]
+      },
+      "result": [["order", "text"], ["name", "text?"], ["known", "text"]]
+    },
+    {
+      "name": "join right",
+      "python": "return (db.table(Order)\n    .join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"right\")\n    .select(Customer.id, price=Order.price))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "right"},
+          {"do": "select", "columns": [["id", ["col", 7]], ["price", ["col", 3]]]}
+        ]
+      },
+      "result": [["id", "text"], ["price", "decimal(12,2)?"]]
+    },
+    {
+      "name": "join full",
+      "python": "return (db.table(Order)\n    .join(db.table(Customer), on=(Order.customer_id == Customer.id) & (Order.country == Customer.country), how=\"full\")\n    .select(order=Order.id, customer=Customer.id))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["and", ["eq", ["col", 1], ["col", 7]], ["eq", ["col", 2], ["col", 9]]], "how": "full"},
+          {"do": "select", "columns": [["order", ["col", 0]], ["customer", ["col", 7]]]}
+        ]
+      },
+      "result": [["order", "text?"], ["customer", "text?"]]
+    },
+    {
+      "name": "join semi",
+      "python": "return db.table(Order).join(db.table(Customer).where(Customer.country == \"PT\"),\n                            on=Order.customer_id == Customer.id, how=\"semi\")",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "where", "all": [["eq", ["col", 2], ["text", "PT"]]]}]}, "on": ["eq", ["col", 1], ["col", 7]], "how": "semi"}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "join anti",
+      "python": "return db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"anti\")",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "anti"}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "join by name keeps the column once",
+      "python": "people = db.table(Customer).select(customer_id=Customer.id, name=Customer.name)\nreturn db.table(Order).select(Order.customer_id, Order.price).join(people, on=\"customer_id\")",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["customer_id", ["col", 1]], ["price", ["col", 3]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 0], ["col", 2]], "how": "inner"},
+          {"do": "select", "columns": [["customer_id", ["col", 0]], ["price", ["col", 1]], ["name", ["col", 3]]]}
+        ]
+      },
+      "result": [["customer_id", "text"], ["price", "decimal(12,2)"], ["name", "text"]]
+    },
+    {
+      "name": "join by name right",
+      "python": "people = db.table(Customer).select(customer_id=Customer.id, name=Customer.name)\nreturn db.table(Order).select(Order.price, Order.customer_id).join(people, on=\"customer_id\", how=\"right\")",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["price", ["col", 3]], ["customer_id", ["col", 1]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 1], ["col", 2]], "how": "right"},
+          {"do": "select", "columns": [["price", ["col", 0]], ["customer_id", ["col", 2]], ["name", ["col", 3]]]}
+        ]
+      },
+      "result": [["price", "decimal(12,2)?"], ["customer_id", "text"], ["name", "text"]]
+    },
+    {
+      "name": "join by name full",
+      "python": "people = db.table(Customer).select(customer_id=Customer.id, name=Customer.name)\nreturn db.table(Order).select(Order.customer_id, Order.price).join(people, on=\"customer_id\", how=\"full\")",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["customer_id", ["col", 1]], ["price", ["col", 3]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "select", "columns": [["customer_id", ["col", 0]], ["name", ["col", 1]]]}]}, "on": ["eq", ["col", 0], ["col", 2]], "how": "full"},
+          {"do": "select", "columns": [["customer_id", ["fill_null", ["col", 0], ["col", 2]]], ["price", ["col", 1]], ["name", ["col", 3]]]}
+        ]
+      },
+      "result": [["customer_id", "text"], ["price", "decimal(12,2)?"], ["name", "text?"]]
+    },
+    {
+      "name": "join by name semi",
+      "python": "return db.table(Order).join(db.table(Customer), on=\"country\", how=\"semi\")",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": []}, "on": ["eq", ["col", 2], ["col", 9]], "how": "semi"}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "join with itself",
+      "python": "Other = Order.alias()\nreturn (db.table(Order)\n    .join(db.table(Other), on=(Order.country == Other.country) & (Order.price < Other.price))\n    .select(Order.id, dearer=Other.id))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000001"}, "steps": []}, "on": ["and", ["eq", ["col", 2], ["col", 9]], ["lt", ["col", 3], ["col", 10]]], "how": "inner"},
+          {"do": "select", "columns": [["id", ["col", 0]], ["dearer", ["col", 7]]]}
+        ]
+      },
+      "result": [["id", "text"], ["dearer", "text"]]
+    },
+    {
+      "name": "order by several",
+      "python": "return db.table(Order).order_by(Order.country, Order.price.desc(), Order.coupon.asc(nulls_first=True),\n                                Order.at.desc(nulls_first=True))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "sort", "by": [["asc", ["col", 2]], ["desc", ["col", 3]], ["asc", ["col", 6], "first"], ["desc", ["col", 5], "first"]]}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "limit and skip",
+      "python": "return db.table(Order).order_by(Order.id).limit(20, skip=40)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "sort", "by": [["asc", ["col", 0]]]},
+          {"do": "limit", "rows": 20, "skip": 40}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "limit per several",
+      "python": "return db.table(Order).order_by(Order.price.desc()).limit(3, per=[Order.country, Order.at.year()])",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "sort", "by": [["desc", ["col", 3]]]},
+          {"do": "limit", "rows": 3, "per": [["col", 2], ["year", ["col", 5]]]}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "distinct rows",
+      "python": "return db.table(Order).select(Order.country).distinct()",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["country", ["col", 2]]]},
+          {"do": "distinct"}
+        ]
+      },
+      "result": [["country", "text"]]
+    },
+    {
+      "name": "union of two",
+      "python": "return (db.table(Order).select(place=Order.country, amount=Order.quantity)\n    .union(db.table(Customer).select(place=Customer.country, amount=Customer.name.length()))\n    .distinct())",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["place", ["col", 2]], ["amount", ["col", 4]]]},
+          {"do": "union", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002"}, "steps": [{"do": "select", "columns": [["place", ["col", 2]], ["amount", ["length", ["col", 1]]]]}]}},
+          {"do": "distinct"}
+        ]
+      },
+      "result": [["place", "text"], ["amount", "int"]]
+    },
+    {
+      "name": "explode a list",
+      "python": "return db.table(Visit).explode(Visit.tags).select(tag=col.tags, visits=count()).order_by(col.visits.desc())",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "steps": [
+          {"do": "explode", "column": 7},
+          {"do": "select", "columns": [["tag", ["col", 7]], ["visits", ["count_rows"]]]},
+          {"do": "sort", "by": [["desc", ["col", 1]]]}
+        ]
+      },
+      "result": [["tag", "text"], ["visits", "int"]]
+    },
+    {
+      "name": "explode split text",
+      "python": "return db.table(Visit).with_columns(word=Visit.page.split(\"/\")).explode(col.word).select(col.word)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["started", ["col", 1]], ["ended", ["col", 2]], ["page", ["col", 3]], ["seconds", ["col", 4]], ["weight", ["col", 5]], ["paid", ["col", 6]], ["tags", ["col", 7]], ["address", ["col", 8]], ["body", ["col", 9]], ["word", ["split", ["col", 3], ["text", "/"]]]]},
+          {"do": "explode", "column": 10},
+          {"do": "select", "columns": [["word", ["col", 10]]]}
+        ]
+      },
+      "result": [["word", "text"]]
+    },
+    {
+      "name": "two totals in two steps",
+      "python": "return (db.table(Order)\n    .select(Order.customer_id, spent=Order.price.sum())\n    .select(average=col.spent.avg(), customers=count()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["customer_id", ["col", 1]], ["spent", ["sum", ["col", 3]]]]},
+          {"do": "select", "columns": [["average", ["avg", ["col", 1]]], ["customers", ["count_rows"]]]}
+        ]
+      },
+      "result": [["average", "decimal(38,6)?"], ["customers", "int"]]
+    },
+    {
+      "name": "filter after a total",
+      "python": "return db.table(Order).select(Sales).where(Sales.revenue > 1000, Sales.buyers >= 10)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["country", ["col", 2]], ["month", ["trunc", ["col", 5], "month"]], ["revenue", ["sum", ["mul", ["col", 3], ["col", 4]]]], ["buyers", ["count_distinct", ["col", 1]]]]},
+          {"do": "where", "all": [["gt", ["col", 2], ["decimal", "1000"]], ["ge", ["col", 3], ["int", "10"]]]}
+        ]
+      },
+      "result": [["country", "text"], ["month", "date"], ["revenue", "decimal(38,2)"], ["buyers", "int"]]
+    },
+    {
+      "name": "read parquet with a model",
+      "python": "return db.read(\"s3://raw/orders/*.parquet\", Order).where(Order.quantity > 1)",
+      "plan": {
+        "version": 2,
+        "from": {"files": "s3://raw/orders/*.parquet", "format": "parquet", "columns": {"id": "text", "customer_id": "text", "country": "text", "price": "decimal(12,2)", "quantity": "int", "at": "date", "coupon": "text?"}, "bad_rows": "stop"},
+        "steps": [
+          {"do": "where", "all": [["gt", ["col", 4], ["int", "1"]]]}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "read csv and skip bad rows",
+      "python": "return db.read(\"s3://raw/orders/*.csv.gz\", Order, bad_rows=\"skip\")",
+      "plan": {
+        "version": 2,
+        "from": {"files": "s3://raw/orders/*.csv.gz", "format": "csv", "columns": {"id": "text", "customer_id": "text", "country": "text", "price": "decimal(12,2)", "quantity": "int", "at": "date", "coupon": "text?"}, "bad_rows": "skip"},
+        "steps": []
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]]
+    },
+    {
+      "name": "read json and keep bad rows",
+      "python": "return db.read(\"s3://raw/customers/*.jsonl\", Customer, bad_rows=\"keep\").where(~col.bad_row.is_null())",
+      "plan": {
+        "version": 2,
+        "from": {"files": "s3://raw/customers/*.jsonl", "format": "json", "columns": {"id": "text?", "name": "text?", "country": "text?"}, "bad_rows": "keep"},
+        "steps": [
+          {"do": "where", "all": [["not", ["is_null", ["col", 3]]]]}
+        ]
+      },
+      "result": [["id", "text?"], ["name", "text?"], ["country", "text?"], ["bad_row", "text?"]]
+    },
+    {
+      "name": "read with a given format",
+      "python": "return db.read(\"s3://raw/customers/2026\", Customer, format=\"csv\")",
+      "plan": {
+        "version": 2,
+        "from": {"files": "s3://raw/customers/2026", "format": "csv", "columns": {"id": "text", "name": "text", "country": "text"}, "bad_rows": "stop"},
+        "steps": []
+      },
+      "result": [["id", "text"], ["name", "text"], ["country", "text"]]
+    },
+    {
+      "name": "join files with a table",
+      "python": "return (db.table(Order)\n    .join(db.read(\"s3://raw/customers.parquet\", Customer), on=Order.customer_id == Customer.id)\n    .select(Order.id, Customer.name))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"files": "s3://raw/customers.parquet", "format": "parquet", "columns": {"id": "text", "name": "text", "country": "text"}, "bad_rows": "stop"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 7]], "how": "inner"},
+          {"do": "select", "columns": [["id", ["col", 0]], ["name", ["col", 8]]]}
+        ]
+      },
+      "result": [["id", "text"], ["name", "text"]]
+    },
+    {
+      "name": "over everything",
+      "python": "return db.table(Order).select(Order.id, share=Order.price / Order.price.sum().over())",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["share", ["div", ["col", 3], ["over", ["sum", ["col", 3]], {}]]]]}
+        ]
+      },
+      "result": [["id", "text"], ["share", "decimal(38,26)"]]
+    },
+    {
+      "name": "over groups",
+      "python": "return db.table(Order).with_columns(usual=Order.price.avg().over(Order.country, Order.at.year()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["customer_id", ["col", 1]], ["country", ["col", 2]], ["price", ["col", 3]], ["quantity", ["col", 4]], ["at", ["col", 5]], ["coupon", ["col", 6]], ["usual", ["over", ["avg", ["col", 3]], {"per": [["col", 2], ["year", ["col", 5]]]}]]]}
+        ]
+      },
+      "result": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"], ["usual", "decimal(16,6)"]]
+    },
+    {
+      "name": "over the rows so far",
+      "python": "return db.table(Order).select(Order.id, so_far=Order.quantity.sum().over(Order.country, order_by=Order.at))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["so_far", ["over", ["sum", ["col", 4]], {"per": [["col", 2]], "order": [["asc", ["col", 5]]]}]]]}
+        ]
+      },
+      "result": [["id", "text"], ["so_far", "int"]]
+    },
+    {
+      "name": "over the last rows",
+      "python": "return db.table(Order).select(Order.id, recent=Order.price.max().over(order_by=[Order.at, Order.id.desc()], last=7))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["recent", ["over", ["max", ["col", 3]], {"order": [["asc", ["col", 5]], ["desc", ["col", 0]]], "last": {"rows": 7}}]]]}
+        ]
+      },
+      "result": [["id", "text"], ["recent", "decimal(12,2)"]]
+    },
+    {
+      "name": "over the last days",
+      "python": "return (db.table(Order)\n    .select(Order.at, sold=Order.quantity.sum())\n    .select(Order.at, week=col.sold.sum().over(order_by=Order.at, last=timedelta(days=7))))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["at", ["col", 5]], ["sold", ["sum", ["col", 4]]]]},
+          {"do": "select", "columns": [["at", ["col", 0]], ["week", ["over", ["sum", ["col", 1]], {"order": [["asc", ["col", 0]]], "last": {"seconds": 604800}}]]]}
+        ]
+      },
+      "result": [["at", "date"], ["week", "int"]]
+    },
+    {
+      "name": "ranks",
+      "python": "dearest = Order.price.desc()\nreturn db.table(Order).select(\n    Order.id,\n    place=rank().over(Order.country, order_by=dearest),\n    dense=dense_rank().over(Order.country, order_by=dearest),\n    number=row_number().over(order_by=Order.id),\n    quarter=buckets(4).over(order_by=dearest),\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["place", ["over", ["rank"], {"per": [["col", 2]], "order": [["desc", ["col", 3]]]}]], ["dense", ["over", ["dense_rank"], {"per": [["col", 2]], "order": [["desc", ["col", 3]]]}]], ["number", ["over", ["row_number"], {"order": [["asc", ["col", 0]]]}]], ["quarter", ["over", ["buckets", 4], {"order": [["desc", ["col", 3]]]}]]]}
+        ]
+      },
+      "result": [["id", "text"], ["place", "int"], ["dense", "int"], ["number", "int"], ["quarter", "int"]]
+    },
+    {
+      "name": "neighbours",
+      "python": "return db.table(Order).select(\n    Order.id,\n    before=Order.price.previous().over(Order.customer_id, order_by=Order.at),\n    two_before=Order.quantity.previous(2, default=0).over(Order.customer_id, order_by=Order.at),\n    after=Order.price.next().over(Order.customer_id, order_by=Order.at),\n    opening=Order.price.first().over(Order.customer_id, order_by=Order.at),\n    latest=Order.price.last().over(Order.customer_id, order_by=Order.at),\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["before", ["over", ["previous", ["col", 3]], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]], ["two_before", ["over", ["previous", ["col", 4], {"offset": 2, "default": ["int", "0"]}], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]], ["after", ["over", ["next", ["col", 3]], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]], ["opening", ["over", ["first", ["col", 3]], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]], ["latest", ["over", ["last", ["col", 3]], {"per": [["col", 1]], "order": [["asc", ["col", 5]]]}]]]}
+        ]
+      },
+      "result": [["id", "text"], ["before", "decimal(12,2)?"], ["two_before", "int"], ["after", "decimal(12,2)?"], ["opening", "decimal(12,2)"], ["latest", "decimal(12,2)"]]
+    },
+    {
+      "name": "math on decimals and ints",
+      "python": "return db.table(Order).select(\n    plus=Order.price + 1, minus=1 - Order.price, times=Order.price * Decimal(\"1.21\"), over=Order.price / 3,\n    rest=Order.price % 10, half=Order.quantity // 2, ratio=Order.quantity / 2, taxed=Order.quantity * Decimal(\"0.21\"),\n    negative=-Order.price, size=abs(Order.price), whole=Order.price.round(), tenths=Order.price.round(1),\n    floor=Order.price.floor(), ceil=Order.price.ceil(), sign=Order.price.sign(),\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["plus", ["add", ["col", 3], ["decimal", "1"]]], ["minus", ["sub", ["decimal", "1"], ["col", 3]]], ["times", ["mul", ["col", 3], ["decimal", "1.21"]]], ["over", ["div", ["col", 3], ["decimal", "3"]]], ["rest", ["mod", ["col", 3], ["decimal", "10"]]], ["half", ["floordiv", ["col", 4], ["int", "2"]]], ["ratio", ["div", ["col", 4], ["int", "2"]]], ["taxed", ["mul", ["col", 4], ["decimal", "0.21"]]], ["negative", ["neg", ["col", 3]]], ["size", ["abs", ["col", 3]]], ["whole", ["round", ["col", 3]]], ["tenths", ["round", ["col", 3], {"digits": 1}]], ["floor", ["floor", ["col", 3]]], ["ceil", ["ceil", ["col", 3]]], ["sign", ["sign", ["col", 3]]]]}
+        ]
+      },
+      "result": [["plus", "decimal(13,2)"], ["minus", "decimal(13,2)"], ["times", "decimal(16,4)"], ["over", "decimal(16,6)"], ["rest", "decimal(4,2)"], ["half", "int"], ["ratio", "float"], ["taxed", "decimal(23,2)"], ["negative", "decimal(12,2)"], ["size", "decimal(12,2)"], ["whole", "decimal(12,2)"], ["tenths", "decimal(12,2)"], ["floor", "int"], ["ceil", "int"], ["sign", "int"]]
+    },
+    {
+      "name": "math on small numbers",
+      "python": "place, heat = Reading.place, Reading.heat\nreturn db.table(Reading).select(\n    half=place // 2, more=place + 1, less=1000 - place, times=place * 3, rest=place % 10, ratio=place / 2,\n    both=Reading.level // place, part=place * 0.5, exact=place * Decimal(\"0.05\"), total=place.sum().over(),\n    most=greatest(place, 5), filled=place.null_if(100000).fill_null(0), kind=when(place > 100000, 1).otherwise(place),\n    warm=heat * 0.5, warmer=heat + 1, cold=heat / 2)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000004"},
+        "steps": [
+          {"do": "select", "columns": [["half", ["floordiv", ["col", 1], ["int", "2"]]], ["more", ["add", ["col", 1], ["int", "1"]]], ["less", ["sub", ["int", "1000"], ["col", 1]]], ["times", ["mul", ["col", 1], ["int", "3"]]], ["rest", ["mod", ["col", 1], ["int", "10"]]], ["ratio", ["div", ["col", 1], ["int", "2"]]], ["both", ["floordiv", ["col", 2], ["col", 1]]], ["part", ["mul", ["col", 1], ["float", 0.5]]], ["exact", ["mul", ["col", 1], ["decimal", "0.05"]]], ["total", ["over", ["sum", ["col", 1]], {}]], ["most", ["greatest", ["col", 1], ["int", "5"]]], ["filled", ["fill_null", ["null_if", ["col", 1], ["int", "100000"]], ["int", "0"]]], ["kind", ["when", ["gt", ["col", 1], ["int", "100000"]], ["int", "1"], ["col", 1]]], ["warm", ["mul", ["col", 3], ["float", 0.5]]], ["warmer", ["add", ["col", 3], ["float", 1]]], ["cold", ["div", ["col", 3], ["float", 2]]]]}
+        ]
+      },
+      "result": [["half", "int16"], ["more", "int16"], ["less", "int16"], ["times", "int16"], ["rest", "int16"], ["ratio", "float"], ["both", "int32"], ["part", "float"], ["exact", "decimal(8,2)"], ["total", "int"], ["most", "int16"], ["filled", "int16"], ["kind", "int16"], ["warm", "float32"], ["warmer", "float32"], ["cold", "float32"]]
+    },
+    {
+      "name": "math on floats",
+      "python": "x = Visit.seconds\nreturn db.table(Visit).select(\n    root=x.sqrt(), square=x ** 2, cube=x.pow(3), e=x.exp(), ln=x.ln(), log10=x.log10(), log2=x.log2(),\n    sin=x.sin(), cos=x.cos(), tan=x.tan(), angle=x.atan2(1.5), sized=x.abs() * 0.5 + 1, id_too=Visit.id * 0.5,\n    weighted=x * Visit.weight,\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "steps": [
+          {"do": "select", "columns": [["root", ["sqrt", ["col", 4]]], ["square", ["pow", ["col", 4], ["int", "2"]]], ["cube", ["pow", ["col", 4], ["int", "3"]]], ["e", ["exp", ["col", 4]]], ["ln", ["ln", ["col", 4]]], ["log10", ["log10", ["col", 4]]], ["log2", ["log2", ["col", 4]]], ["sin", ["sin", ["col", 4]]], ["cos", ["cos", ["col", 4]]], ["tan", ["tan", ["col", 4]]], ["angle", ["atan2", ["col", 4], ["float", 1.5]]], ["sized", ["add", ["mul", ["abs", ["col", 4]], ["float", 0.5]], ["float", 1]]], ["id_too", ["mul", ["col", 0], ["float", 0.5]]], ["weighted", ["mul", ["col", 4], ["col", 5]]]]}
+        ]
+      },
+      "result": [["root", "float"], ["square", "float"], ["cube", "float"], ["e", "float"], ["ln", "float?"], ["log10", "float?"], ["log2", "float?"], ["sin", "float"], ["cos", "float"], ["tan", "float"], ["angle", "float"], ["sized", "float"], ["id_too", "float"], ["weighted", "float?"]]
+    },
+    {
+      "name": "comparisons",
+      "python": "return db.table(Order).select(\n    eq=Order.country == \"ES\", ne=Order.country != \"ES\", lt=Order.price < 10, le=Order.price <= Decimal(\"9.99\"),\n    gt=Order.quantity > 1, ge=Order.at >= date(2026, 1, 31), between=Order.price.between(5, Decimal(\"7.5\")),\n    one_of=Order.quantity.is_in([1, 2, 3]), empty=Order.coupon.is_null(), same=Order.coupon.same_as(\"X\"),\n    greatest=greatest(Order.price, Order.price * 2), least=least(Order.quantity, 10),\n    coupon=Order.coupon == Order.country,\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["eq", ["eq", ["col", 2], ["text", "ES"]]], ["ne", ["ne", ["col", 2], ["text", "ES"]]], ["lt", ["lt", ["col", 3], ["decimal", "10"]]], ["le", ["le", ["col", 3], ["decimal", "9.99"]]], ["gt", ["gt", ["col", 4], ["int", "1"]]], ["ge", ["ge", ["col", 5], ["date", "2026-01-31"]]], ["between", ["between", ["col", 3], ["decimal", "5"], ["decimal", "7.5"]]], ["one_of", ["is_in", ["col", 4], ["int", "1"], ["int", "2"], ["int", "3"]]], ["empty", ["is_null", ["col", 6]]], ["same", ["same_as", ["col", 6], ["text", "X"]]], ["greatest", ["greatest", ["col", 3], ["mul", ["col", 3], ["decimal", "2"]]]], ["least", ["least", ["col", 4], ["int", "10"]]], ["coupon", ["eq", ["col", 6], ["col", 2]]]]}
+        ]
+      },
+      "result": [["eq", "bool"], ["ne", "bool"], ["lt", "bool"], ["le", "bool"], ["gt", "bool"], ["ge", "bool"], ["between", "bool"], ["one_of", "bool"], ["empty", "bool"], ["same", "bool"], ["greatest", "decimal(14,2)"], ["least", "int"], ["coupon", "bool?"]]
+    },
+    {
+      "name": "conditions",
+      "python": "cheap, spanish = Order.price < 10, Order.country == \"ES\"\nsize = when(Order.price > 100, \"big\").when(Order.price > 10, \"medium\").otherwise(\"small\")\nreturn db.table(Order).select(\n    both=cheap & spanish, either=cheap | spanish, neither=~(cheap | spanish), size=size,\n    maybe=when(spanish, Order.price), money=when(spanish, Order.price).otherwise(0),\n    mixed=when(spanish, 1).otherwise(Decimal(\"0.5\")),\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["both", ["and", ["lt", ["col", 3], ["decimal", "10"]], ["eq", ["col", 2], ["text", "ES"]]]], ["either", ["or", ["lt", ["col", 3], ["decimal", "10"]], ["eq", ["col", 2], ["text", "ES"]]]], ["neither", ["not", ["or", ["lt", ["col", 3], ["decimal", "10"]], ["eq", ["col", 2], ["text", "ES"]]]]], ["size", ["when", ["gt", ["col", 3], ["decimal", "100"]], ["text", "big"], ["gt", ["col", 3], ["decimal", "10"]], ["text", "medium"], ["text", "small"]]], ["maybe", ["when", ["eq", ["col", 2], ["text", "ES"]], ["col", 3]]], ["money", ["when", ["eq", ["col", 2], ["text", "ES"]], ["col", 3], ["decimal", "0"]]], ["mixed", ["when", ["eq", ["col", 2], ["text", "ES"]], ["decimal", "1"], ["decimal", "0.5"]]]]}
+        ]
+      },
+      "result": [["both", "bool"], ["either", "bool"], ["neither", "bool"], ["size", "text"], ["maybe", "decimal(12,2)?"], ["money", "decimal(12,2)"], ["mixed", "decimal(2,1)"]]
+    },
+    {
+      "name": "empty values",
+      "python": "return db.table(Order).select(\n    coupon=Order.coupon.fill_null(\"none\"), first=Order.coupon.fill_null(Order.country),\n    safe=Order.price / Order.quantity.null_if(0),\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["coupon", ["fill_null", ["col", 6], ["text", "none"]]], ["first", ["fill_null", ["col", 6], ["col", 2]]], ["safe", ["div", ["col", 3], ["null_if", ["col", 4], ["int", "0"]]]]]}
+        ]
+      },
+      "result": [["coupon", "text"], ["first", "text"], ["safe", "decimal(33,23)?"]]
+    },
+    {
+      "name": "text functions",
+      "python": "page = Visit.page\nreturn db.table(Visit).select(\n    lower=page.lower(), upper=page.upper(), title=page.title(), trim=page.trim(), start=page.trim_start(),\n    end=page.trim_end(), length=page.length(), contains=page.contains(\"shop\"), starts=page.starts_with(\"/\"),\n    ends=page.ends_with(\".html\"), find=page.find(\"?\"), matches=page.matches(r\"^/\\d+\"),\n    extract=page.extract(r\"/(\\w+)/(\\d+)\", 2), whole=page.extract(r\"\\d+\"), replace=page.replace(\"-\", \" \"),\n    digits=page.replace_matches(r\"\\D+\", \"\"), slice=page.slice(0, 2), rest=page.slice(1), split=page.split(\"/\"),\n    joined=concat(page, \"#\", Visit.address.field(Address.city)), left=page.pad_start(10, \"0\"), right=page.pad_end(10),\n    repeat=page.repeat(2), reverse=page.reverse(), sha=page.sha256(),\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "steps": [
+          {"do": "select", "columns": [["lower", ["lower", ["col", 3]]], ["upper", ["upper", ["col", 3]]], ["title", ["title", ["col", 3]]], ["trim", ["trim", ["col", 3]]], ["start", ["trim_start", ["col", 3]]], ["end", ["trim_end", ["col", 3]]], ["length", ["length", ["col", 3]]], ["contains", ["contains", ["col", 3], ["text", "shop"]]], ["starts", ["starts_with", ["col", 3], ["text", "/"]]], ["ends", ["ends_with", ["col", 3], ["text", ".html"]]], ["find", ["find", ["col", 3], ["text", "?"]]], ["matches", ["matches", ["col", 3], "^/\\d+"]], ["extract", ["extract", ["col", 3], "/(\\w+)/(\\d+)", {"group": 2}]], ["whole", ["extract", ["col", 3], "\\d+"]], ["replace", ["replace", ["col", 3], ["text", "-"], ["text", " "]]], ["digits", ["replace_matches", ["col", 3], "\\D+", ""]], ["slice", ["slice", ["col", 3], ["int", "0"], ["int", "2"]]], ["rest", ["slice", ["col", 3], ["int", "1"]]], ["split", ["split", ["col", 3], ["text", "/"]]], ["joined", ["concat", ["col", 3], ["text", "#"], ["field", ["col", 8], "city"]]], ["left", ["pad_start", ["col", 3], ["int", "10"], ["text", "0"]]], ["right", ["pad_end", ["col", 3], ["int", "10"], ["text", " "]]], ["repeat", ["repeat", ["col", 3], ["int", "2"]]], ["reverse", ["reverse", ["col", 3]]], ["sha", ["sha256", ["col", 3]]]]}
+        ]
+      },
+      "result": [["lower", "text"], ["upper", "text"], ["title", "text"], ["trim", "text"], ["start", "text"], ["end", "text"], ["length", "int"], ["contains", "bool"], ["starts", "bool"], ["ends", "bool"], ["find", "int"], ["matches", "bool"], ["extract", "text?"], ["whole", "text?"], ["replace", "text"], ["digits", "text"], ["slice", "text"], ["rest", "text"], ["split", "list(text)"], ["joined", "text"], ["left", "text"], ["right", "text"], ["repeat", "text"], ["reverse", "text"], ["sha", "text"]]
+    },
+    {
+      "name": "date functions",
+      "python": "at, started = Order.at, Visit.started\nreturn (db.table(Order).join(db.table(Visit), on=Order.quantity == Visit.id).select(\n    year=at.year(), quarter=at.quarter(), month=at.month(), week=at.week(), day=at.day(), weekday=at.weekday(),\n    day_of_year=at.day_of_year(), first=at.trunc(\"quarter\"), last=at.last_day(), next_week=at + timedelta(days=7),\n    week_ago=at - timedelta(days=7), later=at.add_days(Order.quantity), next_month=at.add_months(1),\n    days=at.days_until(date(2026, 12, 31)), months=at.months_until(date(2026, 12, 31)), text=at.format(\"dd/MM/yyyy\"),\n    hour=started.hour(), minute=started.minute(), second=started.second(), hourly=started.trunc_time(\"hour\"),\n    started_on=started.trunc(\"day\"), soon=started.add_seconds(90), sooner=started - timedelta(minutes=5),\n    took=started.seconds_until(Visit.ended), there=started.in_zone(\"Europe/Madrid\"),\n    old=started < datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc),\n))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000003"}, "steps": []}, "on": ["eq", ["col", 4], ["col", 7]], "how": "inner"},
+          {"do": "select", "columns": [["year", ["year", ["col", 5]]], ["quarter", ["quarter", ["col", 5]]], ["month", ["month", ["col", 5]]], ["week", ["week", ["col", 5]]], ["day", ["day", ["col", 5]]], ["weekday", ["weekday", ["col", 5]]], ["day_of_year", ["day_of_year", ["col", 5]]], ["first", ["trunc", ["col", 5], "quarter"]], ["last", ["last_day", ["col", 5]]], ["next_week", ["add_days", ["col", 5], ["int", "7"]]], ["week_ago", ["add_days", ["col", 5], ["int", "-7"]]], ["later", ["add_days", ["col", 5], ["col", 4]]], ["next_month", ["add_months", ["col", 5], ["int", "1"]]], ["days", ["days_until", ["col", 5], ["date", "2026-12-31"]]], ["months", ["months_until", ["col", 5], ["date", "2026-12-31"]]], ["text", ["format", ["col", 5], "dd/MM/yyyy"]], ["hour", ["hour", ["col", 8]]], ["minute", ["minute", ["col", 8]]], ["second", ["second", ["col", 8]]], ["hourly", ["trunc_time", ["col", 8], "hour"]], ["started_on", ["trunc", ["col", 8], "day"]], ["soon", ["add_seconds", ["col", 8], ["int", "90"]]], ["sooner", ["add_seconds", ["col", 8], ["int", "-300"]]], ["took", ["seconds_until", ["col", 8], ["col", 9]]], ["there", ["in_zone", ["col", 8], "Europe/Madrid"]], ["old", ["lt", ["col", 8], ["timestamp", "2026-01-02T03:04:05.678901Z"]]]]}
+        ]
+      },
+      "result": [["year", "int"], ["quarter", "int"], ["month", "int"], ["week", "int"], ["day", "int"], ["weekday", "int"], ["day_of_year", "int"], ["first", "date"], ["last", "date"], ["next_week", "date"], ["week_ago", "date"], ["later", "date"], ["next_month", "date"], ["days", "int"], ["months", "int"], ["text", "text"], ["hour", "int"], ["minute", "int"], ["second", "int"], ["hourly", "timestamp"], ["started_on", "date"], ["soon", "timestamp"], ["sooner", "timestamp"], ["took", "int?"], ["there", "timestamp"], ["old", "bool"]]
+    },
+    {
+      "name": "conversions",
+      "python": "page = Visit.page\nreturn db.table(Visit).select(\n    text=Visit.id.to_text(), number=page.to_int(), number_or_not=page.to_int(errors=\"null\"), real=page.to_float(),\n    money=page.to_decimal(12, 2), money_or_not=page.to_decimal(12, 2, errors=\"null\"), yes=page.to_bool(),\n    day=Visit.started.to_date(), day_from_text=page.to_date(\"dd/MM/yyyy\", errors=\"null\"),\n    plain_day=page.to_date(errors=\"null\"), moment=page.to_timestamp(), since_1970=Visit.id.to_timestamp(),\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "steps": [
+          {"do": "select", "columns": [["text", ["to_text", ["col", 0]]], ["number", ["to_int", ["col", 3]]], ["number_or_not", ["to_int", ["col", 3], {"errors": "null"}]], ["real", ["to_float", ["col", 3]]], ["money", ["to_decimal", ["col", 3], 12, 2]], ["money_or_not", ["to_decimal", ["col", 3], 12, 2, {"errors": "null"}]], ["yes", ["to_bool", ["col", 3]]], ["day", ["to_date", ["col", 1]]], ["day_from_text", ["to_date", ["col", 3], {"pattern": "dd/MM/yyyy", "errors": "null"}]], ["plain_day", ["to_date", ["col", 3], {"errors": "null"}]], ["moment", ["to_timestamp", ["col", 3]]], ["since_1970", ["to_timestamp", ["col", 0]]]]}
+        ]
+      },
+      "result": [["text", "text"], ["number", "int"], ["number_or_not", "int?"], ["real", "float"], ["money", "decimal(12,2)"], ["money_or_not", "decimal(12,2)?"], ["yes", "bool"], ["day", "date"], ["day_from_text", "date?"], ["plain_day", "date?"], ["moment", "timestamp"], ["since_1970", "timestamp"]]
+    },
+    {
+      "name": "lists and records",
+      "python": "return db.table(Visit).select(\n    many=Visit.tags.list_length(), news=Visit.tags.list_contains(\"new\"), first=Visit.tags.list_get(0),\n    city=Visit.address.field(Address.city), zip=Visit.address.field(\"zip\"), body=Visit.body == b\"\\x00\\xff\",\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "steps": [
+          {"do": "select", "columns": [["many", ["list_length", ["col", 7]]], ["news", ["list_contains", ["col", 7], ["text", "new"]]], ["first", ["list_get", ["col", 7], ["int", "0"]]], ["city", ["field", ["col", 8], "city"]], ["zip", ["field", ["col", 8], "zip"]], ["body", ["eq", ["col", 9], ["bytes", "AP8="]]]]}
+        ]
+      },
+      "result": [["many", "int"], ["news", "bool"], ["first", "text?"], ["city", "text"], ["zip", "text?"], ["body", "bool"]]
+    },
+    {
+      "name": "totals",
+      "python": "return db.table(Visit).select(\n    Visit.page, visits=count(), ended=Visit.ended.count(), days=Visit.started.trunc(\"day\").count_distinct(),\n    about=Visit.id.count_distinct(error=0.01), pairs=Visit.id.count_distinct(Visit.page), total=Visit.seconds.sum(),\n    ids=Visit.id.sum(), mean=Visit.id.avg(), shortest=Visit.seconds.min(), longest=Visit.seconds.max(),\n    median=Visit.seconds.percentile(0.5), p95=Visit.id.percentile(0.95, error=0.01), spread=Visit.seconds.stddev(),\n    variance=Visit.seconds.variance(), together=Visit.seconds.correlation(Visit.weight), any_paid=Visit.paid.any(),\n    all_paid=Visit.paid.all(), first_page=Visit.address.min_by(Visit.started), last_id=Visit.id.max_by(Visit.started),\n    ids_list=Visit.id.to_list(),\n)",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003"},
+        "steps": [
+          {"do": "select", "columns": [["page", ["col", 3]], ["visits", ["count_rows"]], ["ended", ["count", ["col", 2]]], ["days", ["count_distinct", ["trunc", ["col", 1], "day"]]], ["about", ["count_distinct", ["col", 0], {"error": 0.01}]], ["pairs", ["count_distinct", ["col", 0], ["col", 3]]], ["total", ["sum", ["col", 4]]], ["ids", ["sum", ["col", 0]]], ["mean", ["avg", ["col", 0]]], ["shortest", ["min", ["col", 4]]], ["longest", ["max", ["col", 4]]], ["median", ["percentile", ["col", 4], 0.5]], ["p95", ["percentile", ["col", 0], 0.95, {"error": 0.01}]], ["spread", ["stddev", ["col", 4]]], ["variance", ["variance", ["col", 4]]], ["together", ["correlation", ["col", 4], ["col", 5]]], ["any_paid", ["any", ["col", 6]]], ["all_paid", ["all", ["col", 6]]], ["first_page", ["min_by", ["col", 8], ["col", 1]]], ["last_id", ["max_by", ["col", 0], ["col", 1]]], ["ids_list", ["to_list", ["col", 0]]]]}
+        ]
+      },
+      "result": [["page", "text"], ["visits", "int"], ["ended", "int"], ["days", "int"], ["about", "int"], ["pairs", "int"], ["total", "float"], ["ids", "int"], ["mean", "float"], ["shortest", "float"], ["longest", "float"], ["median", "float"], ["p95", "float"], ["spread", "float?"], ["variance", "float?"], ["together", "float?"], ["any_paid", "bool"], ["all_paid", "bool"], ["first_page", "record{city: text, zip: text?}"], ["last_id", "int"], ["ids_list", "list(int)"]]
+    },
+    {
+      "name": "totals of decimals",
+      "python": "return db.table(Order).select(Order.country, total=Order.price.sum(), mean=Order.price.avg(),\n                              median=Order.price.percentile(0.5), net=(Order.price * Decimal(\"0.79\")).sum() / count())",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001"},
+        "steps": [
+          {"do": "select", "columns": [["country", ["col", 2]], ["total", ["sum", ["col", 3]]], ["mean", ["avg", ["col", 3]]], ["median", ["percentile", ["col", 3], 0.5]], ["net", ["div", ["sum", ["mul", ["col", 3], ["decimal", "0.79"]]], ["count_rows"]]]]}
+        ]
+      },
+      "result": [["country", "text"], ["total", "decimal(38,2)"], ["mean", "decimal(16,6)"], ["median", "decimal(16,6)"], ["net", "decimal(38,6)"]]
+    },
+    {
+      "name": "oltp filter sort and limit",
+      "engine": "oltp",
+      "python": "return (db.table(Customer)\n    .where(Customer.country.is_in([\"ES\", \"PT\"]), ~Customer.name.is_null())\n    .select(Customer.id, person=Customer.name)\n    .order_by(Customer.id.desc())\n    .limit(10, skip=20))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000002"},
+        "steps": [
+          {"do": "where", "all": [["is_in", ["col", 2], ["text", "ES"], ["text", "PT"]], ["not", ["is_null", ["col", 1]]]]},
+          {"do": "select", "columns": [["id", ["col", 0]], ["person", ["col", 1]]]},
+          {"do": "sort", "by": [["desc", ["col", 0]]]},
+          {"do": "limit", "rows": 10, "skip": 20}
+        ]
+      },
+      "result": [["id", "text"], ["person", "text"]]
+    },
+    {
+      "name": "tpch q1",
+      "python": "class Summary(Model):\n    returnflag = Line.returnflag\n    linestatus = Line.linestatus\n    quantity = Line.quantity.sum()\n    base_price = Line.extendedprice.sum()\n    net_price = net.sum()\n    charge = (net * (1 + Line.tax)).sum()\n    avg_quantity = Line.quantity.avg()\n    avg_price = Line.extendedprice.avg()\n    avg_discount = Line.discount.avg()\n    lines = count()\n\nreturn (db.table(Line)\n    .where(Line.shipdate <= date(1998, 9, 2))\n    .select(Summary)\n    .order_by(Summary.returnflag, Summary.linestatus))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "steps": [
+          {"do": "where", "all": [["le", ["col", 9], ["date", "1998-09-02"]]]},
+          {"do": "select", "columns": [["returnflag", ["col", 7]], ["linestatus", ["col", 8]], ["quantity", ["sum", ["col", 3]]], ["base_price", ["sum", ["col", 4]]], ["net_price", ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]], ["charge", ["sum", ["mul", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]], ["add", ["decimal", "1"], ["col", 6]]]]], ["avg_quantity", ["avg", ["col", 3]]], ["avg_price", ["avg", ["col", 4]]], ["avg_discount", ["avg", ["col", 5]]], ["lines", ["count_rows"]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]], ["asc", ["col", 1]]]}
+        ]
+      },
+      "result": [["returnflag", "text"], ["linestatus", "text"], ["quantity", "decimal(38,2)"], ["base_price", "decimal(38,2)"], ["net_price", "decimal(38,4)"], ["charge", "decimal(38,6)"], ["avg_quantity", "decimal(19,6)"], ["avg_price", "decimal(19,6)"], ["avg_discount", "decimal(19,6)"], ["lines", "int"]]
+    },
+    {
+      "name": "tpch q2",
+      "python": "class Offer(Model):\n    acctbal = Supplier.acctbal\n    supplier = Supplier.name\n    nation = Nation.name\n    partkey = Part.partkey\n    mfgr = Part.mfgr\n    address = Supplier.address\n    phone = Supplier.phone\n    comment = Supplier.comment\n    cost = PartSupp.supplycost\n    cheapest = PartSupp.supplycost.min().over(Part.partkey)\n\nreturn (db.table(Part)\n    .join(db.table(PartSupp), on=Part.partkey == PartSupp.partkey)\n    .join(db.table(Supplier), on=PartSupp.suppkey == Supplier.suppkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .join(db.table(Region), on=Nation.regionkey == Region.regionkey)\n    .where(Part.size == 15, Part.type.ends_with(\"BRASS\"), Region.name == \"EUROPE\")\n    .select(Offer)\n    .where(Offer.cost == Offer.cheapest)\n    .select(Offer.acctbal, Offer.supplier, Offer.nation, Offer.partkey, Offer.mfgr, Offer.address, Offer.phone,\n            Offer.comment)\n    .order_by(Offer.acctbal.desc(), Offer.nation, Offer.supplier, Offer.partkey)\n    .limit(100))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000009"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["eq", ["col", 8], ["col", 11]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 14], ["col", 18]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005"}, "steps": []}, "on": ["eq", ["col", 20], ["col", 21]], "how": "inner"},
+          {"do": "where", "all": [["eq", ["col", 5], ["int", "15"]], ["ends_with", ["col", 4], ["text", "BRASS"]], ["eq", ["col", 22], ["text", "EUROPE"]]]},
+          {"do": "select", "columns": [["acctbal", ["col", 16]], ["supplier", ["col", 12]], ["nation", ["col", 19]], ["partkey", ["col", 0]], ["mfgr", ["col", 2]], ["address", ["col", 13]], ["phone", ["col", 15]], ["comment", ["col", 17]], ["cost", ["col", 10]], ["cheapest", ["over", ["min", ["col", 10]], {"per": [["col", 0]]}]]]},
+          {"do": "where", "all": [["eq", ["col", 8], ["col", 9]]]},
+          {"do": "select", "columns": [["acctbal", ["col", 0]], ["supplier", ["col", 1]], ["nation", ["col", 2]], ["partkey", ["col", 3]], ["mfgr", ["col", 4]], ["address", ["col", 5]], ["phone", ["col", 6]], ["comment", ["col", 7]]]},
+          {"do": "sort", "by": [["desc", ["col", 0]], ["asc", ["col", 2]], ["asc", ["col", 1]], ["asc", ["col", 3]]]},
+          {"do": "limit", "rows": 100}
+        ]
+      },
+      "result": [["acctbal", "decimal(15,2)"], ["supplier", "text"], ["nation", "text"], ["partkey", "int"], ["mfgr", "text"], ["address", "text"], ["phone", "text"], ["comment", "text"]]
+    },
+    {
+      "name": "tpch q3",
+      "python": "class Unshipped(Model):\n    orderkey = Line.orderkey\n    revenue = net.sum()\n    orderdate = Order.orderdate\n    shippriority = Order.shippriority\n\nreturn (db.table(Customer)\n    .join(db.table(Order), on=Customer.custkey == Order.custkey)\n    .join(db.table(Line), on=Line.orderkey == Order.orderkey)\n    .where(Customer.mktsegment == \"BUILDING\", Order.orderdate < date(1995, 3, 15),\n           Line.shipdate > date(1995, 3, 15))\n    .select(Unshipped)\n    .order_by(Unshipped.revenue.desc(), Unshipped.orderdate)\n    .limit(10))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
+          {"do": "where", "all": [["eq", ["col", 6], ["text", "BUILDING"]], ["lt", ["col", 12], ["date", "1995-03-15"]], ["gt", ["col", 25], ["date", "1995-03-15"]]]},
+          {"do": "select", "columns": [["orderkey", ["col", 16]], ["revenue", ["sum", ["mul", ["col", 20], ["sub", ["decimal", "1"], ["col", 21]]]]], ["orderdate", ["col", 12]], ["shippriority", ["col", 14]]]},
+          {"do": "sort", "by": [["desc", ["col", 1]], ["asc", ["col", 2]]]},
+          {"do": "limit", "rows": 10}
+        ]
+      },
+      "result": [["orderkey", "int"], ["revenue", "decimal(38,4)"], ["orderdate", "date"], ["shippriority", "int"]]
+    },
+    {
+      "name": "tpch q4",
+      "python": "late = db.table(Line).where(Line.commitdate < Line.receiptdate)\nreturn (db.table(Order)\n    .where(Order.orderdate >= date(1993, 7, 1), Order.orderdate < date(1993, 10, 1))\n    .join(late, on=Order.orderkey == Line.orderkey, how=\"semi\")\n    .select(Order.orderpriority, orders=count())\n    .order_by(Order.orderpriority))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000b"},
+        "steps": [
+          {"do": "where", "all": [["ge", ["col", 4], ["date", "1993-07-01"]], ["lt", ["col", 4], ["date", "1993-10-01"]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "where", "all": [["lt", ["col", 10], ["col", 11]]]}]}, "on": ["eq", ["col", 0], ["col", 8]], "how": "semi"},
+          {"do": "select", "columns": [["orderpriority", ["col", 5]], ["orders", ["count_rows"]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]]]}
+        ]
+      },
+      "result": [["orderpriority", "text"], ["orders", "int"]]
+    },
+    {
+      "name": "tpch q5",
+      "python": "class Local(Model):\n    nation = Nation.name\n    revenue = net.sum()\n\nreturn (db.table(Customer)\n    .join(db.table(Order), on=Customer.custkey == Order.custkey)\n    .join(db.table(Line), on=Line.orderkey == Order.orderkey)\n    .join(db.table(Supplier), on=(Line.suppkey == Supplier.suppkey) & (Customer.nationkey == Supplier.nationkey))\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .join(db.table(Region), on=Nation.regionkey == Region.regionkey)\n    .where(Region.name == \"ASIA\", Order.orderdate >= date(1994, 1, 1), Order.orderdate < date(1995, 1, 1))\n    .select(Local)\n    .order_by(Local.revenue.desc()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["and", ["eq", ["col", 18], ["col", 30]], ["eq", ["col", 3], ["col", 33]]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 33], ["col", 37]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005"}, "steps": []}, "on": ["eq", ["col", 39], ["col", 40]], "how": "inner"},
+          {"do": "where", "all": [["eq", ["col", 41], ["text", "ASIA"]], ["ge", ["col", 12], ["date", "1994-01-01"]], ["lt", ["col", 12], ["date", "1995-01-01"]]]},
+          {"do": "select", "columns": [["nation", ["col", 38]], ["revenue", ["sum", ["mul", ["col", 20], ["sub", ["decimal", "1"], ["col", 21]]]]]]},
+          {"do": "sort", "by": [["desc", ["col", 1]]]}
+        ]
+      },
+      "result": [["nation", "text"], ["revenue", "decimal(38,4)"]]
+    },
+    {
+      "name": "tpch q6",
+      "python": "class Forecast(Model):\n    revenue = (Line.extendedprice * Line.discount).sum().optional()\n\nreturn (db.table(Line)\n    .where(Line.shipdate >= date(1994, 1, 1), Line.shipdate < date(1995, 1, 1),\n           Line.discount.between(Decimal(\"0.05\"), Decimal(\"0.07\")), Line.quantity < 24)\n    .select(Forecast))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "steps": [
+          {"do": "where", "all": [["ge", ["col", 9], ["date", "1994-01-01"]], ["lt", ["col", 9], ["date", "1995-01-01"]], ["between", ["col", 5], ["decimal", "0.05"], ["decimal", "0.07"]], ["lt", ["col", 3], ["decimal", "24"]]]},
+          {"do": "select", "columns": [["revenue", ["sum", ["mul", ["col", 4], ["col", 5]]]]]}
+        ]
+      },
+      "result": [["revenue", "decimal(38,4)?"]]
+    },
+    {
+      "name": "tpch q7",
+      "python": "Buyer = Nation.alias()\n\nclass Shipping(Model):\n    supp_nation = Nation.name\n    cust_nation = Buyer.name\n    year = Line.shipdate.year()\n    revenue = net.sum()\n\nfrance_germany = (Nation.name == \"FRANCE\") & (Buyer.name == \"GERMANY\")\ngermany_france = (Nation.name == \"GERMANY\") & (Buyer.name == \"FRANCE\")\nreturn (db.table(Supplier)\n    .join(db.table(Line), on=Supplier.suppkey == Line.suppkey)\n    .join(db.table(Order), on=Order.orderkey == Line.orderkey)\n    .join(db.table(Customer), on=Customer.custkey == Order.custkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .join(db.table(Buyer), on=Customer.nationkey == Buyer.nationkey)\n    .where(france_germany | germany_france, Line.shipdate.between(date(1995, 1, 1), date(1996, 12, 31)))\n    .select(Shipping)\n    .order_by(Shipping.supp_nation, Shipping.cust_nation, Shipping.year))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000007"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 21], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000008"}, "steps": []}, "on": ["eq", ["col", 29], ["col", 22]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 3], ["col", 37]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 32], ["col", 40]], "how": "inner"},
+          {"do": "where", "all": [["or", ["and", ["eq", ["col", 38], ["text", "FRANCE"]], ["eq", ["col", 41], ["text", "GERMANY"]]], ["and", ["eq", ["col", 38], ["text", "GERMANY"]], ["eq", ["col", 41], ["text", "FRANCE"]]]], ["between", ["col", 16], ["date", "1995-01-01"], ["date", "1996-12-31"]]]},
+          {"do": "select", "columns": [["supp_nation", ["col", 38]], ["cust_nation", ["col", 41]], ["year", ["year", ["col", 16]]], ["revenue", ["sum", ["mul", ["col", 11], ["sub", ["decimal", "1"], ["col", 12]]]]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]], ["asc", ["col", 1]], ["asc", ["col", 2]]]}
+        ]
+      },
+      "result": [["supp_nation", "text"], ["cust_nation", "text"], ["year", "int"], ["revenue", "decimal(38,4)"]]
+    },
+    {
+      "name": "tpch q8",
+      "python": "Seller = Nation.alias()\n\nclass Share(Model):\n    year = Order.orderdate.year()\n    share = when(Seller.name == \"BRAZIL\", net).otherwise(Decimal(0)).sum() / net.sum()\n\nreturn (db.table(Part)\n    .join(db.table(Line), on=Part.partkey == Line.partkey)\n    .join(db.table(Supplier), on=Supplier.suppkey == Line.suppkey)\n    .join(db.table(Order), on=Line.orderkey == Order.orderkey)\n    .join(db.table(Customer), on=Order.custkey == Customer.custkey)\n    .join(db.table(Nation), on=Customer.nationkey == Nation.nationkey)\n    .join(db.table(Region), on=Nation.regionkey == Region.regionkey)\n    .join(db.table(Seller), on=Supplier.nationkey == Seller.nationkey)\n    .where(Region.name == \"AMERICA\", Order.orderdate.between(date(1995, 1, 1), date(1996, 12, 31)),\n           Part.type == \"ECONOMY ANODIZED STEEL\")\n    .select(Share)\n    .order_by(Share.year))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000009"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["eq", ["col", 21], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 7], ["col", 28]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000008"}, "steps": []}, "on": ["eq", ["col", 29], ["col", 36]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 39], ["col", 44]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000005"}, "steps": []}, "on": ["eq", ["col", 46], ["col", 47]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 24], ["col", 49]], "how": "inner"},
+          {"do": "where", "all": [["eq", ["col", 48], ["text", "AMERICA"]], ["between", ["col", 32], ["date", "1995-01-01"], ["date", "1996-12-31"]], ["eq", ["col", 4], ["text", "ECONOMY ANODIZED STEEL"]]]},
+          {"do": "select", "columns": [["year", ["year", ["col", 32]]], ["share", ["div", ["sum", ["when", ["eq", ["col", 50], ["text", "BRAZIL"]], ["mul", ["col", 11], ["sub", ["decimal", "1"], ["col", 12]]], ["decimal", "0"]]], ["sum", ["mul", ["col", 11], ["sub", ["decimal", "1"], ["col", 12]]]]]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]]]}
+        ]
+      },
+      "result": [["year", "int"], ["share", "decimal(38,6)"]]
+    },
+    {
+      "name": "tpch q9",
+      "python": "class Profit(Model):\n    nation = Nation.name\n    year = Order.orderdate.year()\n    profit = (net - PartSupp.supplycost * Line.quantity).sum()\n\nreturn (db.table(Part)\n    .join(db.table(Line), on=Part.partkey == Line.partkey)\n    .join(db.table(Supplier), on=Supplier.suppkey == Line.suppkey)\n    .join(db.table(PartSupp), on=(PartSupp.suppkey == Line.suppkey) & (PartSupp.partkey == Line.partkey))\n    .join(db.table(Order), on=Order.orderkey == Line.orderkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .where(Part.name.contains(\"green\"))\n    .select(Profit)\n    .order_by(Profit.nation, Profit.year.desc()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000009"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["eq", ["col", 21], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a"}, "steps": []}, "on": ["and", ["eq", ["col", 29], ["col", 9]], ["eq", ["col", 28], ["col", 8]]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 32], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 24], ["col", 40]], "how": "inner"},
+          {"do": "where", "all": [["contains", ["col", 1], ["text", "green"]]]},
+          {"do": "select", "columns": [["nation", ["col", 41]], ["year", ["year", ["col", 36]]], ["profit", ["sum", ["sub", ["mul", ["col", 11], ["sub", ["decimal", "1"], ["col", 12]]], ["mul", ["col", 31], ["col", 10]]]]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]], ["desc", ["col", 1]]]}
+        ]
+      },
+      "result": [["nation", "text"], ["year", "int"], ["profit", "decimal(38,4)"]]
+    },
+    {
+      "name": "tpch q10",
+      "python": "class Returned(Model):\n    custkey = Customer.custkey\n    name = Customer.name\n    revenue = net.sum()\n    acctbal = Customer.acctbal\n    nation = Nation.name\n    address = Customer.address\n    phone = Customer.phone\n    comment = Customer.comment\n\nreturn (db.table(Customer)\n    .join(db.table(Order), on=Customer.custkey == Order.custkey)\n    .join(db.table(Line), on=Line.orderkey == Order.orderkey)\n    .join(db.table(Nation), on=Customer.nationkey == Nation.nationkey)\n    .where(Order.orderdate >= date(1993, 10, 1), Order.orderdate < date(1994, 1, 1), Line.returnflag == \"R\")\n    .select(Returned)\n    .order_by(Returned.revenue.desc())\n    .limit(20))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 16], ["col", 8]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 3], ["col", 30]], "how": "inner"},
+          {"do": "where", "all": [["ge", ["col", 12], ["date", "1993-10-01"]], ["lt", ["col", 12], ["date", "1994-01-01"]], ["eq", ["col", 23], ["text", "R"]]]},
+          {"do": "select", "columns": [["custkey", ["col", 0]], ["name", ["col", 1]], ["revenue", ["sum", ["mul", ["col", 20], ["sub", ["decimal", "1"], ["col", 21]]]]], ["acctbal", ["col", 5]], ["nation", ["col", 31]], ["address", ["col", 2]], ["phone", ["col", 4]], ["comment", ["col", 7]]]},
+          {"do": "sort", "by": [["desc", ["col", 2]]]},
+          {"do": "limit", "rows": 20}
+        ]
+      },
+      "result": [["custkey", "int"], ["name", "text"], ["revenue", "decimal(38,4)"], ["acctbal", "decimal(15,2)"], ["nation", "text"], ["address", "text"], ["phone", "text"], ["comment", "text"]]
+    },
+    {
+      "name": "tpch q11",
+      "python": "class Stock(Model):\n    partkey = PartSupp.partkey\n    value = (PartSupp.supplycost * PartSupp.availqty).sum()\n\nclass Compared(Model):\n    partkey = Stock.partkey\n    value = Stock.value\n    all_parts = Stock.value.sum().over()\n\nreturn (db.table(PartSupp)\n    .join(db.table(Supplier), on=PartSupp.suppkey == Supplier.suppkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .where(Nation.name == \"GERMANY\")\n    .select(Stock)\n    .select(Compared)\n    .where(Compared.value > Compared.all_parts * Decimal(\"0.0001\"))\n    .select(Compared.partkey, Compared.value)\n    .order_by(Compared.value.desc()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000a"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 4]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 7], ["col", 11]], "how": "inner"},
+          {"do": "where", "all": [["eq", ["col", 12], ["text", "GERMANY"]]]},
+          {"do": "select", "columns": [["partkey", ["col", 0]], ["value", ["sum", ["mul", ["col", 3], ["col", 2]]]]]},
+          {"do": "select", "columns": [["partkey", ["col", 0]], ["value", ["col", 1]], ["all_parts", ["over", ["sum", ["col", 1]], {}]]]},
+          {"do": "where", "all": [["gt", ["col", 1], ["mul", ["col", 2], ["decimal", "0.0001"]]]]},
+          {"do": "select", "columns": [["partkey", ["col", 0]], ["value", ["col", 1]]]},
+          {"do": "sort", "by": [["desc", ["col", 1]]]}
+        ]
+      },
+      "result": [["partkey", "int"], ["value", "decimal(38,2)"]]
+    },
+    {
+      "name": "tpch q12",
+      "python": "urgent = Order.orderpriority.is_in([\"1-URGENT\", \"2-HIGH\"])\n\nclass Modes(Model):\n    shipmode = Line.shipmode\n    high = when(urgent, 1).otherwise(0).sum()\n    low = when(urgent, 0).otherwise(1).sum()\n\nreturn (db.table(Order)\n    .join(db.table(Line), on=Order.orderkey == Line.orderkey)\n    .where(Line.shipmode.is_in([\"MAIL\", \"SHIP\"]), Line.commitdate < Line.receiptdate,\n           Line.shipdate < Line.commitdate, Line.receiptdate >= date(1994, 1, 1),\n           Line.receiptdate < date(1995, 1, 1))\n    .select(Modes)\n    .order_by(Modes.shipmode))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000b"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 8]], "how": "inner"},
+          {"do": "where", "all": [["is_in", ["col", 21], ["text", "MAIL"], ["text", "SHIP"]], ["lt", ["col", 18], ["col", 19]], ["lt", ["col", 17], ["col", 18]], ["ge", ["col", 19], ["date", "1994-01-01"]], ["lt", ["col", 19], ["date", "1995-01-01"]]]},
+          {"do": "select", "columns": [["shipmode", ["col", 21]], ["high", ["sum", ["when", ["is_in", ["col", 5], ["text", "1-URGENT"], ["text", "2-HIGH"]], ["int", "1"], ["int", "0"]]]], ["low", ["sum", ["when", ["is_in", ["col", 5], ["text", "1-URGENT"], ["text", "2-HIGH"]], ["int", "0"], ["int", "1"]]]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]]]}
+        ]
+      },
+      "result": [["shipmode", "text"], ["high", "int"], ["low", "int"]]
+    },
+    {
+      "name": "tpch q13",
+      "python": "class Placed(Model):\n    custkey = Customer.custkey\n    orders = Order.orderkey.count()\n\nclass Spread(Model):\n    orders = Placed.orders\n    customers = count()\n\nnormal = db.table(Order).where(~Order.comment.matches(\"special.*requests\"))\nreturn (db.table(Customer)\n    .join(normal, on=Customer.custkey == Order.custkey, how=\"left\")\n    .select(Placed)\n    .select(Spread)\n    .order_by(Spread.customers.desc(), Spread.orders.desc()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": [{"do": "where", "all": [["not", ["matches", ["col", 7], "special.*requests"]]]}]}, "on": ["eq", ["col", 0], ["col", 9]], "how": "left"},
+          {"do": "select", "columns": [["custkey", ["col", 0]], ["orders", ["count", ["col", 8]]]]},
+          {"do": "select", "columns": [["orders", ["col", 1]], ["customers", ["count_rows"]]]},
+          {"do": "sort", "by": [["desc", ["col", 1]], ["desc", ["col", 0]]]}
+        ]
+      },
+      "result": [["orders", "int"], ["customers", "int"]]
+    },
+    {
+      "name": "tpch q14",
+      "python": "promo = when(Part.type.starts_with(\"PROMO\"), net).otherwise(Decimal(0))\n\nclass Promo(Model):\n    percent = (100 * promo.sum() / net.sum()).optional()\n\nreturn (db.table(Line)\n    .join(db.table(Part), on=Line.partkey == Part.partkey)\n    .where(Line.shipdate >= date(1995, 9, 1), Line.shipdate < date(1995, 10, 1))\n    .select(Promo))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": []}, "on": ["eq", ["col", 1], ["col", 14]], "how": "inner"},
+          {"do": "where", "all": [["ge", ["col", 9], ["date", "1995-09-01"]], ["lt", ["col", 9], ["date", "1995-10-01"]]]},
+          {"do": "select", "columns": [["percent", ["div", ["mul", ["decimal", "100"], ["sum", ["when", ["starts_with", ["col", 18], ["text", "PROMO"]], ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]], ["decimal", "0"]]]], ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]]]]}
+        ]
+      },
+      "result": [["percent", "decimal(38,6)?"]]
+    },
+    {
+      "name": "tpch q15",
+      "python": "class Sold(Model):\n    suppkey = Line.suppkey\n    revenue = net.sum()\n\nclass Best(Model):\n    suppkey = Sold.suppkey\n    revenue = Sold.revenue\n    highest = Sold.revenue.max().over()\n\nsold = (db.table(Line)\n    .where(Line.shipdate >= date(1996, 1, 1), Line.shipdate < date(1996, 4, 1))\n    .select(Sold)\n    .select(Best)\n    .where(Best.revenue == Best.highest))\nreturn (db.table(Supplier)\n    .join(sold, on=Supplier.suppkey == Best.suppkey)\n    .select(Supplier.suppkey, Supplier.name, Supplier.address, Supplier.phone, Best.revenue)\n    .order_by(Supplier.suppkey))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000007"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "where", "all": [["ge", ["col", 9], ["date", "1996-01-01"]], ["lt", ["col", 9], ["date", "1996-04-01"]]]}, {"do": "select", "columns": [["suppkey", ["col", 2]], ["revenue", ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]]]}, {"do": "select", "columns": [["suppkey", ["col", 0]], ["revenue", ["col", 1]], ["highest", ["over", ["max", ["col", 1]], {}]]]}, {"do": "where", "all": [["eq", ["col", 1], ["col", 2]]]}]}, "on": ["eq", ["col", 0], ["col", 7]], "how": "inner"},
+          {"do": "select", "columns": [["suppkey", ["col", 0]], ["name", ["col", 1]], ["address", ["col", 2]], ["phone", ["col", 4]], ["revenue", ["col", 8]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]]]}
+        ]
+      },
+      "result": [["suppkey", "int"], ["name", "text"], ["address", "text"], ["phone", "text"], ["revenue", "decimal(38,4)"]]
+    },
+    {
+      "name": "tpch q16",
+      "python": "class Choice(Model):\n    brand = Part.brand\n    type = Part.type\n    size = Part.size\n    suppliers = PartSupp.suppkey.count_distinct()\n\ncomplaints = db.table(Supplier).where(Supplier.comment.matches(\"Customer.*Complaints\"))\nreturn (db.table(PartSupp)\n    .join(db.table(Part), on=Part.partkey == PartSupp.partkey)\n    .where(Part.brand != \"Brand#45\", ~Part.type.starts_with(\"MEDIUM POLISHED\"),\n           Part.size.is_in([49, 14, 23, 45, 19, 3, 36, 9]))\n    .join(complaints, on=PartSupp.suppkey == Supplier.suppkey, how=\"anti\")\n    .select(Choice)\n    .order_by(Choice.suppliers.desc(), Choice.brand, Choice.type, Choice.size))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000a"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": []}, "on": ["eq", ["col", 4], ["col", 0]], "how": "inner"},
+          {"do": "where", "all": [["ne", ["col", 7], ["text", "Brand#45"]], ["not", ["starts_with", ["col", 8], ["text", "MEDIUM POLISHED"]]], ["is_in", ["col", 9], ["int", "49"], ["int", "14"], ["int", "23"], ["int", "45"], ["int", "19"], ["int", "3"], ["int", "36"], ["int", "9"]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000007"}, "steps": [{"do": "where", "all": [["matches", ["col", 6], "Customer.*Complaints"]]}]}, "on": ["eq", ["col", 1], ["col", 11]], "how": "anti"},
+          {"do": "select", "columns": [["brand", ["col", 7]], ["type", ["col", 8]], ["size", ["col", 9]], ["suppliers", ["count_distinct", ["col", 1]]]]},
+          {"do": "sort", "by": [["desc", ["col", 3]], ["asc", ["col", 0]], ["asc", ["col", 1]], ["asc", ["col", 2]]]}
+        ]
+      },
+      "result": [["brand", "text"], ["type", "text"], ["size", "int"], ["suppliers", "int"]]
+    },
+    {
+      "name": "tpch q17",
+      "python": "class Small(Model):\n    price = Line.extendedprice\n    quantity = Line.quantity\n    usual = Line.quantity.avg().over(Line.partkey)\n\nreturn (db.table(Line)\n    .join(db.table(Part), on=Part.partkey == Line.partkey)\n    .where(Part.brand == \"Brand#23\", Part.container == \"MED BOX\")\n    .select(Small)\n    .where(Small.quantity < Small.usual * Decimal(\"0.2\"))\n    .select(yearly=(Small.price.sum() / 7).optional()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": []}, "on": ["eq", ["col", 14], ["col", 1]], "how": "inner"},
+          {"do": "where", "all": [["eq", ["col", 17], ["text", "Brand#23"]], ["eq", ["col", 20], ["text", "MED BOX"]]]},
+          {"do": "select", "columns": [["price", ["col", 4]], ["quantity", ["col", 3]], ["usual", ["over", ["avg", ["col", 3]], {"per": [["col", 1]]}]]]},
+          {"do": "where", "all": [["lt", ["col", 1], ["mul", ["col", 2], ["decimal", "0.2"]]]]},
+          {"do": "select", "columns": [["yearly", ["div", ["sum", ["col", 0]], ["decimal", "7"]]]]}
+        ]
+      },
+      "result": [["yearly", "decimal(38,6)?"]]
+    },
+    {
+      "name": "tpch q18",
+      "python": "class Size(Model):\n    orderkey = Line.orderkey\n    quantity = Line.quantity.sum()\n\nreturn (db.table(Customer)\n    .join(db.table(Order), on=Customer.custkey == Order.custkey)\n    .join(db.table(Line).select(Size).where(Size.quantity > 300), on=Order.orderkey == Size.orderkey)\n    .select(Customer.name, Customer.custkey, Order.orderkey, Order.orderdate, Order.totalprice, Size.quantity)\n    .order_by(Order.totalprice.desc(), Order.orderdate)\n    .limit(100))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "select", "columns": [["orderkey", ["col", 0]], ["quantity", ["sum", ["col", 3]]]]}, {"do": "where", "all": [["gt", ["col", 1], ["decimal", "300"]]]}]}, "on": ["eq", ["col", 8], ["col", 16]], "how": "inner"},
+          {"do": "select", "columns": [["name", ["col", 1]], ["custkey", ["col", 0]], ["orderkey", ["col", 8]], ["orderdate", ["col", 12]], ["totalprice", ["col", 11]], ["quantity", ["col", 17]]]},
+          {"do": "sort", "by": [["desc", ["col", 4]], ["asc", ["col", 3]]]},
+          {"do": "limit", "rows": 100}
+        ]
+      },
+      "result": [["name", "text"], ["custkey", "int"], ["orderkey", "int"], ["orderdate", "date"], ["totalprice", "decimal(15,2)"], ["quantity", "decimal(38,2)"]]
+    },
+    {
+      "name": "tpch q19",
+      "python": "def fits(brand: str, containers: list[str], low: int, size: int) -> Column[bool]:\n    return ((Part.brand == brand) & Part.container.is_in(containers)\n            & Line.quantity.between(Decimal(low), Decimal(low + 10)) & Part.size.between(1, size))\n\nreturn (db.table(Line)\n    .join(db.table(Part), on=Part.partkey == Line.partkey)\n    .where(Line.shipmode.is_in([\"AIR\", \"AIR REG\"]), Line.shipinstruct == \"DELIVER IN PERSON\",\n           fits(\"Brand#12\", [\"SM CASE\", \"SM BOX\", \"SM PACK\", \"SM PKG\"], 1, 5)\n           | fits(\"Brand#23\", [\"MED BAG\", \"MED BOX\", \"MED PKG\", \"MED PACK\"], 10, 10)\n           | fits(\"Brand#34\", [\"LG CASE\", \"LG BOX\", \"LG PACK\", \"LG PKG\"], 20, 15))\n    .select(revenue=net.sum().optional()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-00000000000c"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": []}, "on": ["eq", ["col", 14], ["col", 1]], "how": "inner"},
+          {"do": "where", "all": [["is_in", ["col", 13], ["text", "AIR"], ["text", "AIR REG"]], ["eq", ["col", 12], ["text", "DELIVER IN PERSON"]], ["or", ["or", ["and", ["and", ["and", ["eq", ["col", 17], ["text", "Brand#12"]], ["is_in", ["col", 20], ["text", "SM CASE"], ["text", "SM BOX"], ["text", "SM PACK"], ["text", "SM PKG"]]], ["between", ["col", 3], ["decimal", "1"], ["decimal", "11"]]], ["between", ["col", 19], ["int", "1"], ["int", "5"]]], ["and", ["and", ["and", ["eq", ["col", 17], ["text", "Brand#23"]], ["is_in", ["col", 20], ["text", "MED BAG"], ["text", "MED BOX"], ["text", "MED PKG"], ["text", "MED PACK"]]], ["between", ["col", 3], ["decimal", "10"], ["decimal", "20"]]], ["between", ["col", 19], ["int", "1"], ["int", "10"]]]], ["and", ["and", ["and", ["eq", ["col", 17], ["text", "Brand#34"]], ["is_in", ["col", 20], ["text", "LG CASE"], ["text", "LG BOX"], ["text", "LG PACK"], ["text", "LG PKG"]]], ["between", ["col", 3], ["decimal", "20"], ["decimal", "30"]]], ["between", ["col", 19], ["int", "1"], ["int", "15"]]]]]},
+          {"do": "select", "columns": [["revenue", ["sum", ["mul", ["col", 4], ["sub", ["decimal", "1"], ["col", 5]]]]]]}
+        ]
+      },
+      "result": [["revenue", "decimal(38,4)?"]]
+    },
+    {
+      "name": "tpch q20",
+      "python": "class Shipped(Model):\n    partkey = Line.partkey\n    suppkey = Line.suppkey\n    quantity = Line.quantity.sum()\n\nshipped = (db.table(Line)\n    .where(Line.shipdate >= date(1994, 1, 1), Line.shipdate < date(1995, 1, 1))\n    .select(Shipped))\nsurplus = (db.table(PartSupp)\n    .join(db.table(Part).where(Part.name.starts_with(\"forest\")), on=PartSupp.partkey == Part.partkey, how=\"semi\")\n    .join(shipped, on=(PartSupp.partkey == Shipped.partkey) & (PartSupp.suppkey == Shipped.suppkey))\n    .where(PartSupp.availqty * Decimal(\"1.0\") > Shipped.quantity * Decimal(\"0.5\")))\nreturn (db.table(Supplier)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .where(Nation.name == \"CANADA\")\n    .join(surplus, on=Supplier.suppkey == PartSupp.suppkey, how=\"semi\")\n    .select(Supplier.name, Supplier.address)\n    .order_by(Supplier.name))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000007"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 3], ["col", 7]], "how": "inner"},
+          {"do": "where", "all": [["eq", ["col", 8], ["text", "CANADA"]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000a"}, "steps": [{"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000009"}, "steps": [{"do": "where", "all": [["starts_with", ["col", 1], ["text", "forest"]]]}]}, "on": ["eq", ["col", 0], ["col", 4]], "how": "semi"}, {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "where", "all": [["ge", ["col", 9], ["date", "1994-01-01"]], ["lt", ["col", 9], ["date", "1995-01-01"]]]}, {"do": "select", "columns": [["partkey", ["col", 1]], ["suppkey", ["col", 2]], ["quantity", ["sum", ["col", 3]]]]}]}, "on": ["and", ["eq", ["col", 0], ["col", 4]], ["eq", ["col", 1], ["col", 5]]], "how": "inner"}, {"do": "where", "all": [["gt", ["mul", ["col", 2], ["decimal", "1.0"]], ["mul", ["col", 6], ["decimal", "0.5"]]]]}]}, "on": ["eq", ["col", 0], ["col", 11]], "how": "semi"},
+          {"do": "select", "columns": [["name", ["col", 1]], ["address", ["col", 2]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]]]}
+        ]
+      },
+      "result": [["name", "text"], ["address", "text"]]
+    },
+    {
+      "name": "tpch q21",
+      "python": "Other, Late = Line.alias(), Line.alias()\nothers = db.table(Other)\nlate_others = db.table(Late).where(Late.receiptdate > Late.commitdate)\nreturn (db.table(Supplier)\n    .join(db.table(Line), on=Supplier.suppkey == Line.suppkey)\n    .join(db.table(Order), on=Order.orderkey == Line.orderkey)\n    .join(db.table(Nation), on=Supplier.nationkey == Nation.nationkey)\n    .where(Order.orderstatus == \"F\", Line.receiptdate > Line.commitdate, Nation.name == \"SAUDI ARABIA\")\n    .join(others, on=(Other.orderkey == Line.orderkey) & (Other.suppkey != Line.suppkey), how=\"semi\")\n    .join(late_others, on=(Late.orderkey == Line.orderkey) & (Late.suppkey != Line.suppkey), how=\"anti\")\n    .select(supplier=Supplier.name, waiting=count())\n    .order_by(col.waiting.desc(), Supplier.name)\n    .limit(100))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000007"},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 9]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 21], ["col", 7]], "how": "inner"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000006"}, "steps": []}, "on": ["eq", ["col", 3], ["col", 29]], "how": "inner"},
+          {"do": "where", "all": [["eq", ["col", 23], ["text", "F"]], ["gt", ["col", 18], ["col", 17]], ["eq", ["col", 30], ["text", "SAUDI ARABIA"]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": []}, "on": ["and", ["eq", ["col", 32], ["col", 7]], ["ne", ["col", 34], ["col", 9]]], "how": "semi"},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000c"}, "steps": [{"do": "where", "all": [["gt", ["col", 11], ["col", 10]]]}]}, "on": ["and", ["eq", ["col", 32], ["col", 7]], ["ne", ["col", 34], ["col", 9]]], "how": "anti"},
+          {"do": "select", "columns": [["supplier", ["col", 1]], ["waiting", ["count_rows"]]]},
+          {"do": "sort", "by": [["desc", ["col", 1]], ["asc", ["col", 0]]]},
+          {"do": "limit", "rows": 100}
+        ]
+      },
+      "result": [["supplier", "text"], ["waiting", "int"]]
+    },
+    {
+      "name": "tpch q22",
+      "python": "prefix = Customer.phone.slice(0, 2)\n\nclass Caller(Model):\n    custkey = Customer.custkey\n    code = prefix\n    acctbal = Customer.acctbal\n    usual = when(Customer.acctbal > 0, Customer.acctbal).avg().over()\n\nclass Quiet(Model):\n    code = Caller.code\n    customers = count()\n    acctbal = Caller.acctbal.sum()\n\nreturn (db.table(Customer)\n    .where(prefix.is_in([\"13\", \"31\", \"23\", \"29\", \"30\", \"18\", \"17\"]))\n    .select(Caller)\n    .where(Caller.acctbal > Caller.usual.fill_null(Decimal(0)))\n    .join(db.table(Order), on=Caller.custkey == Order.custkey, how=\"anti\")\n    .select(Quiet)\n    .order_by(Quiet.code))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000008"},
+        "steps": [
+          {"do": "where", "all": [["is_in", ["slice", ["col", 4], ["int", "0"], ["int", "2"]], ["text", "13"], ["text", "31"], ["text", "23"], ["text", "29"], ["text", "30"], ["text", "18"], ["text", "17"]]]},
+          {"do": "select", "columns": [["custkey", ["col", 0]], ["code", ["slice", ["col", 4], ["int", "0"], ["int", "2"]]], ["acctbal", ["col", 5]], ["usual", ["over", ["avg", ["when", ["gt", ["col", 5], ["decimal", "0"]], ["col", 5]]], {}]]]},
+          {"do": "where", "all": [["gt", ["col", 2], ["fill_null", ["col", 3], ["decimal", "0"]]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-00000000000b"}, "steps": []}, "on": ["eq", ["col", 0], ["col", 5]], "how": "anti"},
+          {"do": "select", "columns": [["code", ["col", 1]], ["customers", ["count_rows"]], ["acctbal", ["sum", ["col", 2]]]]},
+          {"do": "sort", "by": [["asc", ["col", 0]]]}
+        ]
+      },
+      "result": [["code", "text"], ["customers", "int"], ["acctbal", "decimal(38,2)"]]
+    }
+  ],
+  "mistakes": [
+    {
+      "name": "a misspelled column",
+      "python": "db.table(Order).where(Order.contry == \"ES\")",
+      "message": "{0} has no column \"contry\". Did you mean \"country\"?",
+      "names": [["Order", "orders"]]
+    },
+    {
+      "name": "a column that is not there",
+      "python": "db.table(Order).where(Order.colour == \"red\")",
+      "message": "{0} has no column \"colour\". It has: id, customer_id, country, price, quantity, at, coupon.",
+      "names": [["Order", "orders"]]
+    },
+    {
+      "name": "a misspelled name of this step",
+      "python": "db.table(Order).select(Order.country, revenue=Order.price.sum()).order_by(col.revenu)",
+      "message": "There is no column \"revenu\" in this step. Did you mean \"revenue\"?"
+    },
+    {
+      "name": "a name that is not in this step",
+      "python": "db.table(Order).select(Order.country, revenue=Order.price.sum()).where(col.stock > 1)",
+      "message": "There is no column \"stock\" in this step. It has: country, revenue."
+    },
+    {
+      "name": "a table that was not joined",
+      "python": "db.table(Order).where(Customer.name == \"Ana\")",
+      "message": "{0}.name is not in this step. Did you forget to join {0}?",
+      "names": [["Customer", "customers"]]
+    },
+    {
+      "name": "a column that select left out",
+      "python": "db.table(Order).select(Order.country, orders=count()).where(Order.price > 5)",
+      "message": "{0}.price is no longer here: this step has country, orders. Add it to the select() before.",
+      "names": [["Order", "orders"]]
+    },
+    {
+      "name": "a column that was replaced",
+      "python": "db.table(Order).with_columns(price=Order.price * 2).where(Order.price > 5)",
+      "message": "{0}.price was replaced in an earlier step. Write {1} for the new one.",
+      "names": [["Order", "orders"], ["col.price", "s => s.price"]]
+    },
+    {
+      "name": "a name that two tables have",
+      "python": "db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id).where(col.country == \"ES\")",
+      "message": "Two tables have a column \"country\". Write {0}.country or {1}.country.",
+      "names": [["Order", "orders"], ["Customer", "customers"]]
+    },
+    {
+      "name": "two columns with one name",
+      "only": "python",
+      "python": "db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id).select(Order.id, Customer.id)",
+      "message": "select() has two columns called \"id\". Give one another name: {0}.",
+      "names": [["select(other_id=...)", "select({ other_id: ... })"]]
+    },
+    {
+      "name": "an answer with two equal names",
+      "python": "db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id).collect()",
+      "message": "Two tables have a column \"id\". Pick the columns with select() after the join, and give one of them another name."
+    },
+    {
+      "name": "a calculation without a name",
+      "only": "python",
+      "python": "db.table(Order).select(Order.country, Order.price.sum())",
+      "message": "A calculation needs a name. Write {0} for the calculation on \"price\".",
+      "names": [["select(total=...)", "select({ total: ... })"]]
+    },
+    {
+      "name": "a text compared with a number",
+      "python": "db.table(Order).where(Order.country == 5)",
+      "message": "\"country\" is text, so it can't be compared with 5. Write \"5\"."
+    },
+    {
+      "name": "a decimal compared with a text",
+      "only": "python",
+      "python": "db.table(Order).where(Order.price > \"10\")",
+      "message": "\"price\" is a decimal, so it can't be compared with \"10\". Write Decimal(\"10\")."
+    },
+    {
+      "name": "a date compared with a year",
+      "python": "db.table(Order).where(Order.at >= 2026)",
+      "message": "\"at\" is a date, so it can't be compared with 2026. Write {0}.",
+      "names": [["date(2026, 1, 1)", "\"2026-01-01\""]]
+    },
+    {
+      "name": "a date compared with a text",
+      "only": "python",
+      "python": "db.table(Order).where(Order.at >= \"2026-03-01\")",
+      "message": "\"at\" is a date, so it can't be compared with \"2026-03-01\". Write date(2026, 3, 1)."
+    },
+    {
+      "name": "a moment without a time zone",
+      "only": "python",
+      "python": "db.table(Visit).where(Visit.started >= datetime(2026, 1, 1))",
+      "message": "2026-01-01T00:00:00 has no time zone, so it could be several moments. Write datetime(..., tzinfo=timezone.utc)."
+    },
+    {
+      "name": "two columns of different types",
+      "python": "db.table(Order).where(Order.price == Order.country)",
+      "message": "\"price\" is a decimal and \"country\" is text, so they can't be compared. Convert \"country\" with {0}.",
+      "names": [[".to_decimal(12, 2)", ".toDecimal(12, 2)"]]
+    },
+    {
+      "name": "a decimal with a float value",
+      "only": "python",
+      "python": "db.table(Order).select(half=Order.price * 0.5)",
+      "message": "\"price\" is a decimal and 0.5 is a float, and mixing them loses digits. Write Decimal(\"0.5\")."
+    },
+    {
+      "name": "a float with a decimal",
+      "python": "(db.table(Order).join(db.table(Visit), on=Order.quantity == Visit.id)\n    .select(both=Visit.seconds * Order.price))",
+      "message": "\"seconds\" is a float and \"price\" is a decimal, and mixing them loses digits. Convert one with {0} or {1}.",
+      "names": [[".to_decimal(12, 2)", ".toDecimal(12, 2)"], [".to_float()", ".toFloat()"]]
+    },
+    {
+      "name": "the sum of a text",
+      "python": "db.table(Order).select(total=Order.country.sum())",
+      "message": "sum() needs a number, and \"country\" is text. Write {0} or {1} first.",
+      "names": [[".to_decimal(12, 2)", ".toDecimal(12, 2)"], [".to_float()", ".toFloat()"]]
+    },
+    {
+      "name": "the average of a date",
+      "python": "db.table(Order).select(mean=Order.at.avg())",
+      "message": "avg() needs a number, and \"at\" is a date. Take a part of it first, such as .year()."
+    },
+    {
+      "name": "a text function on a number",
+      "python": "db.table(Order).where(Order.price.contains(\"5\"))",
+      "message": "contains() needs text, and \"price\" is a decimal. Write {0} first.",
+      "names": [[".to_text()", ".toText()"]]
+    },
+    {
+      "name": "a date function on a text",
+      "python": "db.table(Order).select(year=Order.country.year())",
+      "message": "year() needs a date or a timestamp, and \"country\" is text. Write {0} first.",
+      "names": [[".to_date()", ".toDate()"]]
+    },
+    {
+      "name": "the hour of a date",
+      "python": "db.table(Order).select(hour=Order.at.hour())",
+      "message": "hour() needs a timestamp, and \"at\" is a date. Write {0} first.",
+      "names": [[".to_timestamp()", ".toTimestamp()"]]
+    },
+    {
+      "name": "two texts added",
+      "python": "db.table(Order).select(both=Order.country + Order.id)",
+      "message": "+ adds numbers, and \"country\" is text. Write concat(a, b) to join texts."
+    },
+    {
+      "name": "two dates subtracted",
+      "python": "db.table(Order).select(days=date(2026, 12, 31) - Order.at)",
+      "message": "Dates aren't subtracted here. Write {0}.",
+      "names": [["start.days_until(end)", "start.daysUntil(end)"]]
+    },
+    {
+      "name": "a date plus a number",
+      "python": "db.table(Order).select(later=Order.at + 7)",
+      "message": "\"at\" is a date, and a number could be days or months. Write {0} or {1}.",
+      "names": [[".add_days(1)", ".addDays(1)"], [".add_months(1)", ".addMonths(1)"]]
+    },
+    {
+      "name": "a number joined to a text",
+      "python": "db.table(Order).select(label=concat(Order.country, Order.price))",
+      "message": "concat() needs text, and \"price\" is a decimal. Write {0} first.",
+      "names": [[".to_text()", ".toText()"]]
+    },
+    {
+      "name": "a when with two types",
+      "python": "db.table(Order).select(size=when(Order.price > 100, \"big\").otherwise(5))",
+      "message": "when() gives text in one case and 5 in another. Write \"5\"."
+    },
+    {
+      "name": "an empty text filled with a number",
+      "python": "db.table(Order).select(coupon=Order.coupon.fill_null(Order.price))",
+      "message": "\"coupon\" is text and \"price\" is a decimal, so they can't fill one column. Convert \"price\" with {0}.",
+      "names": [[".to_text()", ".toText()"]]
+    },
+    {
+      "name": "the greatest of two types",
+      "python": "db.table(Order).select(most=greatest(Order.country, Order.price))",
+      "message": "\"country\" is text and \"price\" is a decimal, so they can't be compared. Convert \"price\" with {0}.",
+      "names": [[".to_text()", ".toText()"]]
+    },
+    {
+      "name": "a list that has other items",
+      "python": "db.table(Visit).where(Visit.tags.list_contains(3))",
+      "message": "An item of \"tags\" is text, so it can't be compared with 3. Write \"3\"."
+    },
+    {
+      "name": "the length of a list that is a text",
+      "python": "db.table(Visit).select(many=Visit.page.list_length())",
+      "message": "{0}() needs a list, and \"page\" is text. Write .split(\",\") first.",
+      "names": [["list_length", "listLength"]]
+    },
+    {
+      "name": "a field that is not there",
+      "python": "db.table(Visit).select(town=Visit.address.field(\"town\"))",
+      "message": "\"address\" has no field \"town\". It has: city, zip."
+    },
+    {
+      "name": "a misspelled unit",
+      "python": "db.table(Order).select(month=Order.at.trunc(\"mounth\"))",
+      "message": "trunc() has no unit \"mounth\". Did you mean \"month\"?"
+    },
+    {
+      "name": "the hour as a date",
+      "python": "db.table(Visit).select(hour=Visit.started.trunc(\"hour\"))",
+      "message": "trunc() gives a date, which has no hour. Write {0}.",
+      "names": [[".trunc_time(\"hour\")", ".truncTime(\"hour\")"]]
+    },
+    {
+      "name": "a percentile out of a hundred",
+      "python": "db.table(Order).select(high=Order.price.percentile(95))",
+      "message": "percentile() takes a part from 0 to 1, not 95. Write percentile(0.95)."
+    },
+    {
+      "name": "digits and scale the wrong way round",
+      "python": "db.table(Order).select(price=Order.country.to_decimal(2, 12))",
+      "message": "A decimal has 1 to 38 digits, and its scale is part of them. 2 and 12 don't fit. Write {0}(12, 2).",
+      "names": [["to_decimal", "toDecimal"]]
+    },
+    {
+      "name": "a slice from the end",
+      "python": "db.table(Order).select(last=Order.country.slice(-3))",
+      "message": "slice() counts from 0, not -3. For the last characters write {0}.",
+      "names": [["column.reverse().slice(0, 3).reverse()", "column.reverse().slice(0, 3).reverse()"]]
+    },
+    {
+      "name": "a pattern with percent signs",
+      "python": "db.table(Order).select(day=Order.at.format(\"%Y-%m-%d\"))",
+      "message": "format() has no % signs in its patterns. Write \"yyyy-MM-dd HH:mm:ss\"."
+    },
+    {
+      "name": "one value instead of a list",
+      "python": "db.table(Order).where(Order.country.is_in(\"ES\"))",
+      "message": "{0}() needs a list. Write {0}([\"ES\"]).",
+      "names": [["is_in", "isIn"]]
+    },
+    {
+      "name": "an empty value in a list",
+      "python": "db.table(Order).where(Order.coupon.is_in([\"A\", None]))",
+      "message": "{0}() never finds an empty value. Write {1}.",
+      "names": [["is_in", "isIn"], ["column.is_in([...]) | column.is_null()", "column.isIn([...]).or(column.isNull())"]]
+    },
+    {
+      "name": "equal to nothing",
+      "python": "db.table(Order).where(Order.coupon == None)  # noqa: E711",
+      "message": "Nothing equals an empty value. Write {0}.",
+      "names": [["column.is_null()", "column.isNull()"]]
+    },
+    {
+      "name": "different from nothing",
+      "python": "db.table(Order).where(Order.coupon != None)  # noqa: E711",
+      "message": "Nothing equals an empty value. Write {0}.",
+      "names": [["~column.is_null()", "column.isNull().not()"]]
+    },
+    {
+      "name": "a column that is not a condition",
+      "python": "db.table(Order).where(Order.price)",
+      "message": "where() needs a condition, and \"price\" is a decimal. Write a comparison, such as {0}.",
+      "names": [["column > 0", "column.gt(0)"]]
+    },
+    {
+      "name": "a condition in sql",
+      "python": "db.table(Order).where(\"country = 'ES'\")",
+      "message": "where() takes conditions, not text. Write it with columns, such as {0}.",
+      "names": [["col.country == \"ES\"", "s => s.country.eq(\"ES\")"]]
+    },
+    {
+      "name": "two conditions with and",
+      "only": "python",
+      "python": "db.table(Order).where(Order.price > 5 and Order.quantity > 1)",
+      "message": "A column has no value yet, so and, or, not, if and in can't use it. Write a & b, a | b, ~a, when(a, x).otherwise(y), column.between(1, 5) or column.is_in([...])."
+    },
+    {
+      "name": "a condition with not",
+      "only": "python",
+      "python": "db.table(Order).where(not Order.country == \"ES\")",
+      "message": "A column has no value yet, so and, or, not, if and in can't use it. Write a & b, a | b, ~a, when(a, x).otherwise(y), column.between(1, 5) or column.is_in([...])."
+    },
+    {
+      "name": "a column with if",
+      "only": "python",
+      "python": "db.table(Order).select(size=\"big\" if Order.price > 100 else \"small\")",
+      "message": "A column has no value yet, so and, or, not, if and in can't use it. Write a & b, a | b, ~a, when(a, x).otherwise(y), column.between(1, 5) or column.is_in([...])."
+    },
+    {
+      "name": "a column in a list",
+      "only": "python",
+      "python": "db.table(Order).where(Order.country in [\"ES\", \"PT\"])",
+      "message": "A column has no value yet, so and, or, not, if and in can't use it. Write a & b, a | b, ~a, when(a, x).otherwise(y), column.between(1, 5) or column.is_in([...])."
+    },
+    {
+      "name": "comparisons without brackets",
+      "only": "python",
+      "python": "db.table(Order).where(Order.price > 5 & Order.quantity < 3)",
+      "message": "& joins two conditions, and 5 is a value. Put each comparison in brackets: (a > 5) & (b < 3)."
+    },
+    {
+      "name": "a total in where",
+      "python": "db.table(Order).where(Order.price.sum() > 100)",
+      "message": "where() looks at one row at a time. Put the total or rank in select() first, then use its name in where()."
+    },
+    {
+      "name": "a total in with columns",
+      "python": "db.table(Order).with_columns(total=Order.price.sum())",
+      "message": "\"total\" is a total, which joins rows into one. Put it in select(), or write {0} to keep every row.",
+      "names": [["column.sum().over()", "column.sum().over()"]]
+    },
+    {
+      "name": "a total of a total",
+      "python": "db.table(Order).select(most=Order.price.sum().max())",
+      "message": "max() is a total of a total, which takes two steps. Put the first one in select(), and this one in the next select()."
+    },
+    {
+      "name": "a total with a row",
+      "python": "db.table(Order).select(share=Order.price / Order.price.sum())",
+      "message": "This mixes a total with a column of each row. Write {0} to have the total next to each row.",
+      "names": [["column.sum().over()", "column.sum().over()"]]
+    },
+    {
+      "name": "totals and over in one step",
+      "python": "db.table(Order).select(Order.country, total=Order.price.sum(), share=Order.price.max().over())",
+      "message": "\"share\" looks at other rows with over(), and other columns are totals. Put the totals in this select(), and over() in the next one."
+    },
+    {
+      "name": "over without a total",
+      "python": "db.table(Order).select(price=Order.price.over(Order.country))",
+      "message": ".over() goes right after a total or a rank. Write column.sum().over(...)."
+    },
+    {
+      "name": "a rank without an order",
+      "python": "db.table(Order).select(place=rank().over(Order.country))",
+      "message": "{0}() needs an order. Write {1}.",
+      "names": [["rank", "rank"], [".over(order_by=column)", ".over({ orderBy: column })"]]
+    },
+    {
+      "name": "a rank without over",
+      "python": "db.table(Order).select(place=rank())",
+      "message": "rank() needs to know which rows it looks at. Write {0}.",
+      "names": [["rank().over(order_by=column)", "rank().over({ orderBy: column })"]]
+    },
+    {
+      "name": "the last rows without an order",
+      "python": "db.table(Order).select(week=Order.price.sum().over(last=7))",
+      "message": "{0} needs an order: the last rows of what? Write {1}.",
+      "names": [["last=", "last"], [".over(order_by=column, last=7)", ".over({ orderBy: column, last: 7 })"]]
+    },
+    {
+      "name": "the last days in the order of a text",
+      "python": "db.table(Order).select(week=Order.price.sum().over(order_by=Order.country, last=timedelta(days=7)))",
+      "message": "{0} needs an order by one date or timestamp. Write {1} for the last 7 rows.",
+      "names": [["last=timedelta(...)", "last: { days }"], ["last=7", "last: 7"]]
+    },
+    {
+      "name": "an order by text",
+      "python": "db.table(Order).order_by(\"price\")",
+      "message": "{0} takes columns, not text. Write {1}.",
+      "names": [["order_by()", "orderBy()"], ["col.price", "s => s.price"]]
+    },
+    {
+      "name": "a negative limit",
+      "python": "db.table(Order).limit(-1)",
+      "message": "limit() needs a whole number from 0, not -1. Write limit(10)."
+    },
+    {
+      "name": "a misspelled join",
+      "python": "db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"lefft\")",
+      "message": "There is no join \"lefft\". Did you mean \"left\"?"
+    },
+    {
+      "name": "a join on a name of one side",
+      "python": "db.table(Order).join(db.table(Customer), on=\"customer_id\")",
+      "message": "on=\"customer_id\" needs that column on both sides, and the right one has id, name, country. Write {0}.",
+      "names": [["on=Order.customer_id == Customer.id", "orders.customer_id.eq(customers.id)"]]
+    },
+    {
+      "name": "a table joined with itself",
+      "python": "db.table(Order).join(db.table(Order), on=Order.id == Order.id)",
+      "message": "Both sides have the columns of {0}. Use a second name for one: Other = {1}, then db.table(Other).",
+      "names": [["Order", "orders"], ["Order.alias()", "alias(orders)"]]
+    },
+    {
+      "name": "a join with a model",
+      "python": "db.table(Order).join(Customer, on=Order.customer_id == Customer.id)",
+      "message": "join() needs a query. Write {0}.",
+      "names": [["join(db.table(Customer), on=...)", "join(db.table(customers), ...)"]]
+    },
+    {
+      "name": "a union with other columns",
+      "python": "db.table(Order).union(db.table(Customer))",
+      "message": "union() needs the same columns on both sides, and there are 7 here and 3 there. Pick them with select() on each side."
+    },
+    {
+      "name": "a union with other types",
+      "python": "db.table(Order).select(Order.id, Order.price).union(db.table(Customer).select(Customer.id, Customer.name))",
+      "message": "union() needs the same types on both sides. Column 2 is \"price\", a decimal, here and \"name\", text, there. Put them in the same order with select() on each side."
+    },
+    {
+      "name": "an explode of a text",
+      "python": "db.table(Order).explode(Order.country)",
+      "message": "explode() needs a list, and \"country\" is text. Write {0}.",
+      "names": [["with_columns(part=column.split(\",\")).explode(col.part)", "withColumns({ part: column.split(\",\") }).explode(s => s.part)"]]
+    },
+    {
+      "name": "a left join in a filled answer",
+      "python": "class Buyer(Model):\n    name = Customer.name\n\ndb.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"left\").select(Buyer)",
+      "message": "\"name\" can be empty when the join finds no row. Add .optional() or {0}.",
+      "names": [[".fill_null(\"\")", ".fillNull(\"\")"]]
+    },
+    {
+      "name": "a total of nothing",
+      "python": "class Total(Model):\n    revenue = Order.price.sum()\n\ndb.table(Order).select(Total)",
+      "message": "\"revenue\" can be empty when there are no rows. Add .optional() or {0}.",
+      "names": [[".fill_null(0)", ".fillNull(0)"]]
+    },
+    {
+      "name": "a comparison with an empty value",
+      "python": "class Flag(Model):\n    cheap = Order.coupon == \"CHEAP\"\n\ndb.table(Order).select(Flag)",
+      "message": "\"cheap\" can be empty. Add .optional() or {0}.",
+      "names": [[".fill_null(False)", ".fillNull(false)"]]
+    },
+    {
+      "name": "a declared column that can be empty",
+      "only": "python",
+      "python": "class Noted(Model):\n    note: Column[str]\n\ndb.table(Order).select(note=Order.coupon).select(Noted)",
+      "message": "\"note\" can be empty, and Noted says it can't. Write note: Column[... | None]."
+    },
+    {
+      "name": "a declared column of another type",
+      "only": "python",
+      "python": "class Totals(Model):\n    total: Column[int]\n\ndb.table(Order).select(Order.id, total=Order.price).select(Totals)",
+      "message": "\"total\" is a decimal here, and an int in Totals. Change its type in Totals, or convert the column before."
+    },
+    {
+      "name": "files of an unknown kind",
+      "python": "db.read(\"s3://raw/orders.dat\", Order)",
+      "message": "The name \"orders.dat\" doesn't say what kind of files these are. Write {0}, {1} or {2}.",
+      "names": [["format=\"parquet\"", "{ format: \"parquet\" }"], ["format=\"csv\"", "{ format: \"csv\" }"], ["format=\"json\"", "{ format: \"json\" }"]]
+    },
+    {
+      "name": "the mode of pyspark",
+      "python": "db.table(Order).save(\"orders_copy\", mode=\"overwrite\")",
+      "message": "{0} is {1} here.",
+      "names": [["mode=\"overwrite\"", "mode \"overwrite\""], ["mode=\"replace\"", "\"replace\""]]
+    },
+    {
+      "name": "a table name with a space",
+      "python": "db.table(Order).save(\"best countries\")",
+      "message": "\"best countries\" can't be the name of a table. Use letters, digits and _, such as save(\"best_countries\")."
+    },
+    {
+      "name": "group by",
+      "python": "db.table(Order).groupBy(\"country\").sum(\"price\")",
+      "message": "groupBy() is {0}: what isn't a total is a group here.",
+      "names": [["select(country=..., total=...)", "select({ country: ..., total: ... })"]]
+    },
+    {
+      "name": "filter ",
+      "python": "db.table(Order).filter(Order.price > 5)",
+      "message": "filter() is where(condition) here."
+    },
+    {
+      "name": "with column",
+      "python": "db.table(Order).withColumn(\"total\", Order.price * 2)",
+      "message": "withColumn() is {0} here.",
+      "names": [["with_columns(name=...)", "withColumns({ name: ... })"]]
+    },
+    {
+      "name": "to pandas",
+      "only": "python",
+      "python": "db.table(Order).toPandas()",
+      "message": "toPandas() is to_pandas() here."
+    },
+    {
+      "name": "drop duplicates",
+      "python": "db.table(Order).dropDuplicates()",
+      "message": "dropDuplicates() is distinct() here."
+    },
+    {
+      "name": "isin",
+      "python": "db.table(Order).where(Order.country.isin(\"ES\", \"PT\"))",
+      "message": "isin() is {0} here.",
+      "names": [[".is_in([...])", ".isIn([...])"]]
+    },
+    {
+      "name": "cast",
+      "python": "db.table(Order).select(price=Order.price.cast(\"double\"))",
+      "message": "cast() is {0} here.",
+      "names": [[".to_int(), .to_float(), .to_decimal(12, 2), .to_text() or .to_date()", ".toInt(), .toFloat(), .toDecimal(12, 2), .toText() or .toDate()"]]
+    },
+    {
+      "name": "alias",
+      "python": "db.table(Order).select(Order.price.alias(\"cost\"))",
+      "message": "alias() is {0} here.",
+      "names": [["select(new_name=column)", "select({ newName: column })"]]
+    },
+    {
+      "name": "lag",
+      "python": "db.table(Order).select(before=Order.price.lag(1))",
+      "message": "lag() is .previous() here."
+    },
+    {
+      "name": "left semi",
+      "python": "db.table(Order).join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"left_semi\")",
+      "message": "{0} is {1} here.",
+      "names": [["how=\"left_semi\"", "join \"left_semi\""], ["how=\"semi\"", "\"semi\""]]
+    },
+    {
+      "name": "col as a function",
+      "only": "python",
+      "python": "db.table(Order).where(col(\"price\") > 5)",
+      "message": "col is not a function here. Write col.price or col[\"price\"]."
+    },
+    {
+      "name": "a value too large for the column",
+      "python": "db.table(Reading).select(more=Reading.place + 100000)",
+      "message": "100000 doesn't fit in an int of 16 bits. Convert the column with {0}.",
+      "names": [[".to_int()", ".toInt()"]]
+    },
+    {
+      "name": "oltp join",
+      "engine": "oltp",
+      "python": "db.table(Customer).join(db.table(Order), on=Order.customer_id == Customer.id)",
+      "message": "{0} needs an OLAP table. This database is OLTP, which takes where(), select() of plain columns, {1} and limit(). For the rest open an OLAP one: {2}.",
+      "names": [["join()", "join()"], ["order_by()", "orderBy()"], ["Database(url, mode=\"olap\")", "new Database(url, { mode: \"olap\" })"]]
+    },
+    {
+      "name": "oltp total",
+      "engine": "oltp",
+      "python": "db.table(Customer).select(Customer.country, people=count())",
+      "message": "{0} needs an OLAP table. This database is OLTP, which takes where(), select() of plain columns, {1} and limit(). For the rest open an OLAP one: {2}.",
+      "names": [["A calculation or a total in select()", "A calculation or a total in select()"], ["order_by()", "orderBy()"], ["Database(url, mode=\"olap\")", "new Database(url, { mode: \"olap\" })"]]
+    },
+    {
+      "name": "oltp text function",
+      "engine": "oltp",
+      "python": "db.table(Customer).where(Customer.name.contains(\"a\"))",
+      "message": "{0} needs an OLAP table. This database is OLTP, which takes where(), select() of plain columns, {1} and limit(). For the rest open an OLAP one: {2}.",
+      "names": [["contains() in a condition", "contains() in a condition"], ["order_by()", "orderBy()"], ["Database(url, mode=\"olap\")", "new Database(url, { mode: \"olap\" })"]]
+    },
+    {
+      "name": "oltp limit per",
+      "engine": "oltp",
+      "python": "db.table(Customer).limit(3, per=Customer.country)",
+      "message": "{0} needs an OLAP table. This database is OLTP, which takes where(), select() of plain columns, {1} and limit(). For the rest open an OLAP one: {2}.",
+      "names": [["limit(per=...)", "limit() with per"], ["order_by()", "orderBy()"], ["Database(url, mode=\"olap\")", "new Database(url, { mode: \"olap\" })"]]
+    }
+  ]
+}

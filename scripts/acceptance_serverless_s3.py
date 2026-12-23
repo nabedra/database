@@ -172,8 +172,7 @@ class NativeCluster:
                 if len(parts:=line.split())==2 and int(parts[1])==self.process.pid]
 
     def start(self, report):
-        self.process = subprocess.Popen([*self.cli,'database','serve','--config',str(self.path),
-            '--local-workers','2','--threads-per-worker','2'], env=self.env,
+        self.process = subprocess.Popen([*self.cli,'database','serve','--config',str(self.path)], env=self.env,
             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         report['enrollment_step']='announcement'
         message=announcement(self.process)
@@ -182,15 +181,15 @@ class NativeCluster:
         self.pids=self.children()
         report['enrollment_step']='owned_process_count'
         report['owned_process_count']=len(self.pids)
-        check(len(self.pids)==3)
+        check(not self.pids)
         report['enrollment_step']='ready_workers'
         admin=_ControlTransport(self.url,self.auth['admin_token'],timeout=10)
         deadline=time.monotonic()+60
         while time.monotonic()<deadline:
             check(self.process.poll() is None)
             _, status=admin.request('cluster.status',{},deadline=min(deadline,time.monotonic()+10))
-            if status['counts']['ready']==2:
-                check(len([n for n in status['nodes'] if n['state']=='ready'])==2)
+            if status['counts']['ready']==1:
+                check(len([n for n in status['nodes'] if n['state']=='ready'])==1)
                 return
             time.sleep(.2)
         raise CheckFailed('worker enrollment timeout')
@@ -213,7 +212,7 @@ class NativeCluster:
             raise CheckFailed('native drain timeout') from None
         finally:
             process.stdout.close()
-        check(process.returncode==-signal.SIGTERM)
+        check(process.returncode==0)
         for pid in self.pids:
             try: os.kill(pid,0)
             except ProcessLookupError: continue
@@ -412,7 +411,7 @@ print(json.dumps({'isolated_installed_import':True,'optional_dependencies_absent
                         return value['data']
                     phase('cross-database-identities')
                     create_id=str(uuid.uuid4())
-                    create=envelope('table.create',dict(name='same',schema={'id':'int64','value':'utf8'},key='id',format='parquet'),create_id)
+                    create=envelope('table.create',dict(name='same',columns=[['id','int'],['value','text']],key='id',format='parquet'),create_id)
                     tables={db:success(db,create)['id'] for db in ('a','b')}
                     check(success('a',create)['id']==tables['a'])
                     query_id=str(uuid.uuid4())

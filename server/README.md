@@ -28,19 +28,19 @@ Set up the database once, then start it from the saved configuration.
 
 ```sh
 export AWS_PROFILE='<configured-profile>'
-nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
-  --region eu-west-1 --output nabedra-database.json --non-interactive
-nabedra database serve --config nabedra-database.json --local-workers 1
+nabedra database init --storage s3://your-bucket/nabedra
+nabedra database serve
 ```
 
-Replace the profile, bucket, prefix and region with your own values. You can
+Replace the profile, bucket and prefix with your own values. You can
 omit `AWS_PROFILE` when you use environment credentials or an instance role.
 The server does not read `.env` files or create buckets. For an S3-compatible
 store, set `AWS_ENDPOINT_URL_S3` and, if required by the store,
 `NABEDRA_S3_FORCE_PATH_STYLE=true` before starting the server.
 
-Keep `nabedra-database.json` and the protected `nabedra-database.auth.json`.
-Both are needed to reopen the database. In another terminal, wait for
+Keep `nabedra-database.json`, the protected `nabedra-database.auth.json` and
+`nabedra-database.key`, the key of this machine, which the first start makes.
+In another terminal, wait for
 `/health/ready` to return HTTP 200, then get the data token for your client.
 
 ```sh
@@ -54,18 +54,13 @@ using the server URL and that token. Keep AWS credentials and the other
 tokens on the server.
 
 Press Ctrl-C to stop the server. It stops accepting requests and attempts
-to drain the work it already admitted. After every API and worker process
-from the previous run has exited, restart with the same files.
+to drain the work it already admitted. Start it again with the same command.
 
-```sh
-nabedra database serve --config nabedra-database.json --local-workers 1 --cold-start
-```
-
-The new run starts with an empty queue. Keep your receipt IDs to reconcile
-durable writes. If setup is interrupted, keep the prefix intact and contact
-support. See the
-[CLI guide](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)
-for startup, restarts and cluster deployment.
+To add a machine, run `nabedra database invite` here. It prints two lines.
+Run them on the new machine, which needs the program, its own access to the
+bucket, and a network on which the machines reach each other on port 8000,
+TCP and UDP. See
+[more machines](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md#more-machines).
 
 ## Develop from this checkout
 
@@ -110,11 +105,10 @@ OLTP doesn't need S3 or AWS credentials. Building it needs Rust and a C
 compiler, which `ring` (the TLS crypto library) uses. You don't need a C++
 compiler, CMake or libclang.
 
-OLTP data uses pool format 2, which keeps the store under `<pool>/kv`. Data
-directories from releases before `nabedra-kv` (format 1, or RocksDB files)
-won't open. The server refuses them with an error that names the path and
-leaves them unchanged, and there is no in-place migration, so start those
-workers on empty volumes.
+OLTP data uses pool format 3, which keeps the store under `<pool>/kv`. Data
+directories from versions before 0.6 won't open. The server refuses them with
+an error that names the path and leaves them unchanged, and there is no
+migration, so start those workers on empty volumes.
 
 A standalone OLTP server has one worker and one data directory:
 

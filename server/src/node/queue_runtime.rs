@@ -10,7 +10,8 @@ use crate::{
         state::Control,
     },
     request_queue::{
-        QueueLimits, QueueSnapshot, Receipt, RequestKey, RequestQueue, RequestRecord, RequestState,
+        PeerCopies, QueueLimits, QueueSnapshot, Receipt, RequestKey, RequestQueue, RequestRecord,
+        RequestState,
     },
     storage::{
         CatalogFence, LoadedTableNamespace, ObjectStore, ReaderPin, RuntimeStore, Storage,
@@ -72,6 +73,15 @@ pub(in crate::node) enum JoinReset {
 const SNAPSHOT_PAGE_BYTES: usize = 1 << 20;
 const BOOTSTRAP_IDLE: Duration = Duration::from_secs(10);
 const BOOTSTRAP_MAX: Duration = Duration::from_secs(40);
+
+/// Record installs that a member accepts at the same time. It refuses more.
+const REPLICA_EXCHANGES: usize = 8;
+/// Record installs that the scheduler sends to one member at the same time. The others wait here,
+/// because a refusal would fail a request. Below the limit of the member, which also takes the
+/// records of streams and lets go of an exchange a moment after its answer has arrived.
+const OUTGOING_INSTALLS: usize = 6;
+/// How often a wait for a member looks whether it is still one.
+const PRESENCE_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(super) struct BootstrapProgress {
     end: tokio::time::Instant,
@@ -175,10 +185,18 @@ impl BootstrapSnapshot {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HeldRecord {
+    sequence: u64,
+    digest: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
     Submit {
+        #[serde(with = "crate::request_queue::text")]
         body: Vec<u8>,
         #[serde(default)]
         context: Option<crate::storage::context::RequestContext>,
@@ -201,9 +219,13 @@ pub(crate) enum Command {
         snapshot: QueueSnapshot,
         /// The control-root base of the join that sends this reset.
         base: JoinBase,
+        /// Records that stay if the joiner has the same copy from when it started.
+        held: Vec<HeldRecord>,
     },
+    /// Copy the queue to all these machines and hold it still until the control root names the
+    /// ones that have a complete copy.
     FencedJoin {
-        node_id: Uuid,
+        node_ids: BTreeSet<Uuid>,
         base: JoinBase,
     },
     Unseal {
@@ -374,8 +396,14 @@ pub(crate) enum Reply {
     Joined {
         token: Uuid,
     },
+    /// The sequences of the listed records that the joiner has.
+    Held {
+        sequences: Vec<u64>,
+    },
     FencedJoined {
         base: JoinBase,
+        /// The machines that have a complete copy.
+        copied: BTreeSet<Uuid>,
     },
     Error {
         error: crate::protocol::ProtocolError,
@@ -452,8 +480,6 @@ impl Reply {
 }
 pub(super) struct QueueRuntime {
     pub(super) streams: Arc<super::stream::Registry>,
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) join_retry: super::stream::join_retry::JoinRetry,
     queue: Mutex<Option<RequestQueue>>,
     retained_data: Mutex<BTreeMap<RequestKey, super::runtime::DataGrant>>,
     pub(super) seen: Mutex<queue_transport::ReplayCache>,
@@ -473,12 +499,20 @@ pub(super) struct QueueRuntime {
     replicas: Arc<tokio::sync::Semaphore>,
     bootstrap: Arc<tokio::sync::Semaphore>,
     progress: Arc<tokio::sync::Semaphore>,
+    outgoing: Mutex<BTreeMap<Uuid, Arc<tokio::sync::Semaphore>>>,
 }
 
-#[derive(Clone, Copy)]
 enum SealRelease {
     Deadline(tokio::time::Instant),
-    Successor { base: JoinBase, joiner: Uuid },
+    Successor { base: JoinBase, join: Arc<JoinCopy> },
+}
+
+/// What the machines that join have when the queue is sealed for them.
+#[derive(Default)]
+struct JoinCopy {
+    joiners: BTreeSet<Uuid>,
+    /// The version of each record that every one of them has.
+    records: BTreeMap<RequestKey, u64>,
 }
 
 struct QueueSeal {
@@ -491,8 +525,6 @@ impl QueueRuntime {
     pub(super) fn new() -> Self {
         Self {
             streams: Arc::new(super::stream::Registry::new()),
-            #[cfg(any(test, feature = "olap-join-preview"))]
-            join_retry: super::stream::join_retry::JoinRetry::new(),
             queue: Mutex::new(None),
             retained_data: Mutex::new(BTreeMap::new()),
             seen: Mutex::new(queue_transport::ReplayCache::new()),
@@ -507,9 +539,10 @@ impl QueueRuntime {
             first_seen: Mutex::new(BTreeMap::new()),
             ingress: Arc::new(tokio::sync::Semaphore::new(8)),
             receipts: Arc::new(tokio::sync::Semaphore::new(8)),
-            replicas: Arc::new(tokio::sync::Semaphore::new(8)),
+            replicas: Arc::new(tokio::sync::Semaphore::new(REPLICA_EXCHANGES)),
             bootstrap: Arc::new(tokio::sync::Semaphore::new(4)),
             progress: Arc::new(tokio::sync::Semaphore::new(8)),
+            outgoing: Mutex::new(BTreeMap::new()),
         }
     }
     #[cfg(test)]
@@ -592,13 +625,22 @@ impl QueueRuntime {
             .min()
     }
 
-    fn fenced_join(&self) -> Option<(Uuid, JoinBase, Uuid)> {
+    fn outgoing(&self, node: Uuid) -> Arc<tokio::sync::Semaphore> {
+        self.outgoing
+            .lock()
+            .unwrap()
+            .entry(node)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(OUTGOING_INSTALLS)))
+            .clone()
+    }
+
+    fn fenced_join(&self) -> Option<(Uuid, JoinBase, Arc<JoinCopy>)> {
         self.seals
             .lock()
             .unwrap()
             .iter()
-            .find_map(|(token, seal)| match seal.release {
-                SealRelease::Successor { base, joiner } => Some((*token, base, joiner)),
+            .find_map(|(token, seal)| match &seal.release {
+                SealRelease::Successor { base, join } => Some((*token, *base, join.clone())),
                 SealRelease::Deadline(_) => None,
             })
     }
@@ -640,19 +682,39 @@ impl QueueRuntime {
         Ok(applied)
     }
 
-    fn install_join_queue(&self, base: JoinBase, root: &Control, q: RequestQueue) -> Result<()> {
+    /// Starts the joiner's copy with `q`, which is empty, and with what it has already. Returns
+    /// the sequences of the latter.
+    fn install_join_queue(
+        &self,
+        base: JoinBase,
+        root: &Control,
+        q: RequestQueue,
+        held: &[HeldRecord],
+    ) -> Result<Vec<u64>> {
         self.admit_join_reset(JoinReset::Queue, base, root, || {
             let mut current = self.queue.lock().unwrap();
             // A first enrollment can become Ready without another reset.
             // A newer queue may have started after the last control read.
             if current.as_ref().is_some_and(|installed| {
                 installed.scheduler_term() > q.scheduler_term()
-                    || installed.membership_revision() > base.revision
+                    || installed.members_revision() > base.revision
             }) {
                 return Err(unavailable());
             }
+            if let Some(copy) = current.as_mut().filter(|copy| {
+                copy.run_id() == q.run_id()
+                    && copy.scheduler_term() == q.scheduler_term()
+                    && copy.membership_revision() == q.membership_revision()
+                    && copy.check_member_count(q.members().len()).is_ok()
+            }) {
+                let held = held
+                    .iter()
+                    .map(|record| (record.sequence, record.digest.as_str()))
+                    .collect();
+                return Ok(copy.keep_copies(q.members().clone(), &held));
+            }
             *current = Some(q);
-            Ok(())
+            Ok(Vec::new())
         })
     }
 
@@ -718,6 +780,27 @@ impl QueueRuntime {
         }
         .try_acquire_owned()
         .map_err(|_| http::failure(crate::protocol::ErrorCode::Overloaded))
+    }
+    /// Whether one more failure settles the read.
+    fn last_attempt(&self, key: &RequestKey) -> bool {
+        self.retries
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|(failed, _)| failed + 1 >= READ_SETTLE_ATTEMPTS)
+    }
+    /// Takes back one failure, unless a change of the members took back all of them.
+    fn grant_attempt(&self, key: &RequestKey) {
+        if let Some((failed, _)) = self.retries.lock().unwrap().get_mut(key) {
+            *failed = READ_SETTLE_ATTEMPTS - 2;
+        }
+    }
+    /// Whether every member has this version, or the record has moved on.
+    fn holds(&self, key: &RequestKey, version: u64) -> bool {
+        self.queue.lock().unwrap().as_ref().is_none_or(|q| {
+            q.record(key.clone())
+                .is_none_or(|record| record.version != version || q.ready(key.clone()))
+        })
     }
     pub(super) fn has_pending(&self) -> bool {
         self.queue
@@ -831,14 +914,21 @@ impl QueueRuntime {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum QueueCapture {
     NoSnapshot,
+    /// Every table that is read, all as they were at one moment.
     Reader {
-        table: Uuid,
-        pin: Uuid,
-        index: crate::storage::RangeIndexHead,
+        tables: Vec<ReadCapture>,
     },
     Mutation {
         schema: crate::protocol::TableDescriptor,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadCapture {
+    pub table: Uuid,
+    pub pin: Uuid,
+    pub index: crate::storage::RangeIndexHead,
 }
 
 pub(crate) fn queue_capture(record: &RequestRecord) -> Result<Option<QueueCapture>> {
@@ -849,18 +939,13 @@ pub(crate) fn queue_capture(record: &RequestRecord) -> Result<Option<QueueCaptur
         .transpose()
 }
 
-/// The partition dispatcher needs only the replicated pin identity. Receipt
-/// authorization also decodes the captured index from the same queue record.
-pub(super) enum RequestCapture {
-    Reader { table: Uuid, pin: Uuid },
-}
-
-pub(super) fn request_capture(record: &RequestRecord) -> Result<Option<RequestCapture>> {
+/// Whether the request holds this pin of a table.
+pub(super) fn request_has_pin(record: &RequestRecord, table: Uuid, pin: Uuid) -> Result<bool> {
     Ok(match queue_capture(record)? {
-        Some(QueueCapture::Reader { table, pin, .. }) => {
-            Some(RequestCapture::Reader { table, pin })
-        }
-        _ => None,
+        Some(QueueCapture::Reader { tables }) => tables
+            .iter()
+            .any(|held| (held.table, held.pin) == (table, pin)),
+        _ => false,
     })
 }
 
@@ -873,48 +958,143 @@ pub(super) fn request_mutation_schema(
     })
 }
 
-pub(super) async fn request_reader_pin(
+/// The pins of the tables that a request reads, in the order it names them.
+pub(super) async fn request_reader_pins(
     record: &RequestRecord,
     storage: &Storage<RuntimeStore>,
-) -> Result<Option<ReaderPin>> {
-    let Some(QueueCapture::Reader { table, pin, index }) = queue_capture(record)? else {
-        return Ok(None);
+) -> Result<Vec<ReaderPin>> {
+    let Some(QueueCapture::Reader { tables }) = queue_capture(record)? else {
+        return Ok(Vec::new());
     };
     let operation = crate::protocol::parse_request(&record.body)?.operation;
-    if reader_table(&operation) != Some(table) {
+    if !reader_tables(&operation)
+        .iter()
+        .eq(tables.iter().map(|held| &held.table))
+    {
         return Err(invalid());
     }
-    let count = matches!(operation, crate::protocol::Operation::Count(_));
-    let active = storage.load_reader_pin(table, pin).await.map_err(|error| {
-        if count {
-            super::count_failure(record.request_id, None, "coordinator_pin_load", error);
+    let load = tables.into_iter().map(|held| async move {
+        let active = storage
+            .load_reader_pin(held.table, held.pin)
+            .await
+            .map_err(|_| unavailable())?;
+        if active.fence().run_id != record.run_id
+            || active.fence().scheduler_term > record.scheduler_term
+            || active.snapshot().index != held.index
+        {
+            return Err(unavailable());
         }
-        unavailable()
-    })?;
-    if active.fence().run_id != record.run_id
-        || active.fence().scheduler_term > record.scheduler_term
-        || active.snapshot().index != index
-    {
-        if count {
-            super::count_failure(
-                record.request_id,
-                None,
-                "coordinator_pin_binding",
-                crate::protocol::ErrorCode::StorageUnavailable,
-            );
-        }
-        return Err(unavailable());
-    }
-    Ok(Some(active))
+        Ok(active)
+    });
+    futures_util::future::try_join_all(load).await
 }
 
-pub(crate) fn reader_table(operation: &crate::protocol::Operation) -> Option<Uuid> {
+/// The tables that an operation only reads, each once.
+pub(crate) fn reader_tables(operation: &crate::protocol::Operation) -> Vec<Uuid> {
     use crate::protocol::Operation;
     match operation {
-        Operation::Get(_) | Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_) => {
-            crate::engine::operation_table_id(operation)
+        Operation::Get(payload) => vec![payload.table_id],
+        Operation::Collect(payload) | Operation::Count(payload) | Operation::Explain(payload) => {
+            plan_tables(payload.plan.plan())
         }
-        _ => None,
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn plan_tables(plan: &nabedra_protocol::plan::Plan) -> Vec<Uuid> {
+    let mut tables = Vec::new();
+    for table in plan.tables() {
+        if !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+    tables
+}
+
+/// Tries to find a moment at which no table was being changed.
+const MOMENT_ATTEMPTS: u32 = 20;
+
+/// Pins tables as they were at one moment. `pin` pins one table as it is when it is called.
+pub(crate) async fn pin_at_one_moment<B: ObjectStore, F>(
+    storage: &Storage<B>,
+    tables: &[Uuid],
+    pin: impl Fn(Uuid) -> F,
+) -> Result<Vec<ReaderPin>>
+where
+    F: Future<Output = std::result::Result<ReaderPin, StorageError>>,
+{
+    let missing = |error| match error {
+        StorageError::NotFound => {
+            http::operation_error(crate::protocol::ErrorCode::NotFound, "table not found")
+        }
+        StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
+        _ => unavailable(),
+    };
+    let release = |pins: Vec<ReaderPin>| async move {
+        for pin in pins {
+            release_pin(storage, pin.snapshot().descriptor.id, pin.pin_id()).await;
+        }
+    };
+    let found = futures_util::future::join_all(tables.iter().map(|table| pin(*table))).await;
+    let mut pins = Vec::with_capacity(tables.len());
+    let mut failed = None;
+    for one in found {
+        match one {
+            Ok(one) => pins.push(one),
+            Err(error) => failed = Some(missing(error)),
+        }
+    }
+    let mut attempt = 0;
+    while failed.is_none() && pins.len() > 1 {
+        // Each table is looked at twice. One whose last change is the same both times didn't change
+        // between them, and all the first looks came before all the second ones.
+        let look = || async {
+            let heads = tables.iter().map(|table| storage.load_table_head(*table));
+            futures_util::future::try_join_all(heads).await
+        };
+        let (first, second) = match (look().await, look().await) {
+            (Ok(first), Ok(second)) => (first, second),
+            (Err(error), _) | (_, Err(error)) => {
+                failed = Some(missing(error));
+                break;
+            }
+        };
+        let old: Vec<usize> = (0..pins.len())
+            .filter(|at| {
+                first[*at].decision_head() != second[*at].decision_head()
+                    || first[*at].snapshot() != pins[*at].snapshot()
+            })
+            .collect();
+        if old.is_empty() {
+            break;
+        }
+        attempt += 1;
+        if attempt == MOMENT_ATTEMPTS {
+            failed = Some(http::operation_error(
+                crate::protocol::ErrorCode::Overloaded,
+                "the tables of the query change too often to read them at one moment. Try again",
+            ));
+            break;
+        }
+        for at in old {
+            match pin(tables[at]).await {
+                Ok(new) => {
+                    let old = std::mem::replace(&mut pins[at], new);
+                    release(vec![old]).await;
+                }
+                Err(error) => {
+                    failed = Some(missing(error));
+                    break;
+                }
+            }
+        }
+    }
+    match failed {
+        Some(error) => {
+            release(pins).await;
+            Err(error)
+        }
+        None => Ok(pins),
     }
 }
 
@@ -1012,24 +1192,22 @@ pub(crate) async fn capture_request<B: ObjectStore>(
                 schema: schema.clone(),
             });
         }
-    } else if let Some(table) = reader_table(&request.operation) {
-        let pin = nabedra_rt::ids::uuid_v4();
-        let active =
-            storage
-                .pin_table_reader(table, fence, pin)
-                .await
-                .map_err(|error| match error {
-                    StorageError::NotFound => http::operation_error(
-                        crate::protocol::ErrorCode::NotFound,
-                        "table not found",
-                    ),
-                    StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
-                    _ => unavailable(),
-                })?;
+    } else {
+        let tables = reader_tables(&request.operation);
+        if tables.is_empty() {
+            return Ok(QueueCapture::NoSnapshot);
+        }
+        let pins = pin_at_one_moment(storage, &tables, |table| {
+            storage.pin_table_reader(table, fence, nabedra_rt::ids::uuid_v4())
+        })
+        .await?;
+        let tables = pins.iter().map(|pin| ReadCapture {
+            table: pin.snapshot().descriptor.id,
+            pin: pin.pin_id(),
+            index: pin.snapshot().index.clone(),
+        });
         return Ok(QueueCapture::Reader {
-            table,
-            pin,
-            index: active.snapshot().index.clone(),
+            tables: tables.collect(),
         });
     }
     Ok(QueueCapture::NoSnapshot)
@@ -1056,10 +1234,11 @@ async fn authorize_retained_read(
                 ObjectAccessError::Storage(_) => unavailable(),
             })
     };
-    if let Some(table) = crate::engine::operation_table_id(&operation) {
+    let Some(QueueCapture::Reader { tables }) = queue_capture(record)? else {
+        return Ok(());
+    };
+    for ReadCapture { table, index, .. } in tables {
         authorize(ObjectKey::table_head(table)).await?;
-    }
-    if let Some(QueueCapture::Reader { table, index, .. }) = queue_capture(record)? {
         let root_key = ObjectKey::range_index_page(table, index.root.as_bytes());
         authorize(root_key).await?;
         let root = crate::engine::open_accounted_index(storage, pool, table, &index, true).await?;
@@ -1075,14 +1254,20 @@ async fn authorize_retained_read(
     Ok(())
 }
 
+async fn release_pin<B: ObjectStore>(storage: &Storage<B>, table: Uuid, pin: Uuid) {
+    if let Err(error) = storage.release_reader_pin(table, pin).await {
+        eprintln!("nabedra-db: OLAP reader pin release for {table} will need recovery ({error})");
+    }
+}
+
 pub(crate) async fn release_capture<B: ObjectStore>(
     storage: &Storage<B>,
     capture: Option<QueueCapture>,
 ) {
-    if let Some(QueueCapture::Reader { table, pin, .. }) = capture
-        && let Err(error) = storage.release_reader_pin(table, pin).await
-    {
-        eprintln!("nabedra-db: OLAP reader pin release for {table} will need recovery ({error})");
+    if let Some(QueueCapture::Reader { tables }) = capture {
+        for held in tables {
+            release_pin(storage, held.table, held.pin).await;
+        }
     }
 }
 /// A replay at a later term cannot drain a read begun under the pin's
@@ -1092,18 +1277,27 @@ pub(crate) async fn release_settled_capture<B: ObjectStore>(
     capture: Option<QueueCapture>,
     attempt: CatalogFence,
 ) {
-    if let Some(QueueCapture::Reader { table, pin, .. }) = &capture
-        && storage
-            .load_reader_pin(*table, *pin)
-            .await
-            .is_ok_and(|active| active.fence() == attempt)
-    {
-        release_capture(storage, capture).await;
+    if let Some(QueueCapture::Reader { tables }) = capture {
+        for held in tables {
+            if storage
+                .load_reader_pin(held.table, held.pin)
+                .await
+                .is_ok_and(|active| active.fence() == attempt)
+            {
+                release_pin(storage, held.table, held.pin).await;
+            }
+        }
     }
 }
 
 /// Installs in flight to one joiner during a join copy.
 const JOIN_COPY_CONCURRENCY: usize = 3;
+/// Joiners that get their copy at the same time.
+const JOIN_COPY_WIDTH: usize = 8;
+/// How long a joiner may take for one step of its copy. The others do not wait longer for it.
+const JOIN_STEP: Duration = Duration::from_secs(5);
+/// Members whose copies a new owner reads at the same time.
+const PEER_COPY_CONCURRENCY: usize = 4;
 
 /// Longest wait between attempts of one accepted record.
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
@@ -1127,7 +1321,13 @@ fn retry_backoff(attempts: u32) -> Duration {
 /// store or network interruption does not fail a dashboard read, and a
 /// persistent fault still settles well inside the 25 s synchronous deadline
 /// (DR-3). Mutations never settle here: their failed attempts reconcile.
+///
+/// While a member does not answer, no read settles. Every attempt fails at once
+/// until the control root stops counting on that member, and that says nothing
+/// about the read.
 const READ_SETTLE_ATTEMPTS: u32 = 6;
+/// How long a member may take to show that it answers.
+const MEMBER_ANSWER: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AttemptScope {
@@ -1216,6 +1416,22 @@ fn dispatch_candidates<'a>(
         .collect::<Vec<_>>();
     candidates.sort_unstable_by_key(|r| r.sequence);
     candidates
+}
+
+/// The joiners whose copy succeeded. Fails when there is none.
+fn copied_joiners<T>(copies: Vec<Result<T>>) -> Result<Vec<T>> {
+    let mut failed = None;
+    let mut copied = Vec::new();
+    for copy in copies {
+        match copy {
+            Ok(copy) => copied.push(copy),
+            Err(error) => failed = Some(error),
+        }
+    }
+    match failed {
+        Some(error) if copied.is_empty() => Err(error),
+        _ => Ok(copied),
+    }
 }
 
 /// How long a replica keeps an unaccepted proposal it never saw promoted.
@@ -1320,6 +1536,24 @@ fn peer_record_advances(local: Option<&RequestRecord>, peer: &RequestRecord) -> 
             .is_none_or(|local| peer.state.terminal() && !local.state.terminal() || !local.accepted)
 }
 
+/// Whether a member has the same version of a record with the same content. A read's reservation
+/// ends with the term, and who else has a copy is for the owner to find out.
+fn same_copy(local: &RequestRecord, peer: &RequestRecord) -> bool {
+    local.version == peer.version
+        && local.accepted
+        && peer.accepted
+        && local.sequence == peer.sequence
+        && local.state == peer.state
+        && local.digest == peer.digest
+        && local.context == peer.context
+        && local.body == peer.body
+        && local.pinned_catalog == peer.pinned_catalog
+        && local.response_status == peer.response_status
+        && local.response_body == peer.response_body
+        && local.completed_at_ms == peer.completed_at_ms
+        && local.result_expired == peer.result_expired
+}
+
 fn merge_peer_records(q: &mut RequestQueue, records: Vec<RequestRecord>) -> usize {
     let mut merged = 0;
     for mut record in records {
@@ -1375,6 +1609,15 @@ pub(crate) fn scheduler(root: &Control) -> Result<&Node> {
                 && n.registration == Registration::Verified
         })
         .ok_or_else(unavailable)
+}
+/// Whether `node` is still the member of `then` that it was, under the same scheduler term.
+fn still_member(then: &Control, now: &Control, node: &Node) -> bool {
+    now.scheduler.scheduler_term == then.scheduler.scheduler_term
+        && now.nodes.iter().any(|current| {
+            current.node_id == node.node_id
+                && current.incarnation == node.incarnation
+                && !matches!(current.state, NodeState::Lost | NodeState::Stopped)
+        })
 }
 /// A nonce-bound empty page identifies the existing queue run and needs no
 /// new wire command. No sequence can exceed this exclusive lower bound.
@@ -1728,7 +1971,7 @@ impl Worker {
             fence: Option<CatalogFence>,
             initialization_allowed: bool,
         }
-        for endpoint in &self.ready.prepared.input.value.template.api_urls {
+        for endpoint in self.api_urls() {
             let request = Request::builder()
                 .method("GET")
                 .uri(format!(
@@ -1746,7 +1989,7 @@ impl Worker {
                 .body(Body::empty())
                 .map_err(|_| invalid())?;
             if let Ok(response) = self
-                .client
+                .api_client
                 .request(request, nabedra_rt::time::now() + Duration::from_secs(5))
                 .await
             {
@@ -1815,6 +2058,58 @@ impl Worker {
         command: &Command,
         class: Option<&str>,
     ) -> Result<Reply> {
+        // A machine that is gone may never close its connections. Whoever waits for its answer
+        // holds up the queue, so the wait ends when the control root no longer counts on it.
+        let gone = async {
+            loop {
+                nabedra_rt::time::sleep(PRESENCE_INTERVAL).await;
+                if let Ok(current) = self.root().await
+                    && !still_member(root, &current, node)
+                {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            reply = self.queue_exchange_unwatched(root, node, command, class) => reply,
+            _ = gone => Err(unavailable()),
+        }
+    }
+    /// Whether a machine that the control root counts on does not answer.
+    async fn member_is_silent(&self, root: &Control) -> bool {
+        let own = self.signer.sender().node_id();
+        let ready = members(root);
+        let ask = Command::Snapshot {
+            after: Some(u64::MAX),
+        };
+        let ask = &ask;
+        let answers = root
+            .nodes
+            .iter()
+            .filter(|n| ready.contains(&n.node_id) && Some(n.node_id) != own)
+            .map(|node| async move {
+                let asked = self.queue_exchange(root, node, ask);
+                match nabedra_rt::time::timeout(MEMBER_ANSWER, asked).await {
+                    Ok(Ok(Reply::Error { error }) | Err(error)) => {
+                        error.code != crate::protocol::ErrorCode::StorageUnavailable
+                    }
+                    Ok(Ok(_)) => true,
+                    Err(_) => false,
+                }
+            })
+            .collect::<Vec<_>>();
+        futures_util::future::join_all(answers)
+            .await
+            .contains(&false)
+    }
+    async fn queue_exchange_unwatched(
+        &self,
+        root: &Control,
+        node: &Node,
+        command: &Command,
+        class: Option<&str>,
+    ) -> Result<Reply> {
         let logical = match command {
             Command::Install { record } => {
                 record
@@ -1850,6 +2145,8 @@ impl Worker {
         let response_cap = match command {
             Command::Install { .. } => encoded.saturating_add(1024),
             Command::Snapshot { .. } => (capacity as usize).saturating_sub(encoded) / 2,
+            // An answer names a part of what the command lists.
+            Command::Bootstrap { .. } => encoded.max(64 << 10),
             _ => 64 << 10,
         }
         .min(queue_transport::MAX_BYTES);
@@ -1917,10 +2214,11 @@ impl Worker {
         // A new owner first collects every surviving peer's copy. All ready
         // peers must answer: an unreachable one is either recovering or about
         // to be published lost, and the owner admits nothing until then.
-        let recovered = if new_term && scheduler(root).is_ok_and(|n| Some(n.node_id) == own) {
-            Some(self.peer_records(root, fence).await?)
-        } else {
-            None
+        let recovered = match own {
+            Some(own) if new_term && scheduler(root).is_ok_and(|n| n.node_id == own) => {
+                Some((own, self.peer_records(root, fence).await?))
+            }
+            _ => None,
         };
         let mut lock = self.queue.queue.lock().unwrap();
         let q = lock.as_mut().ok_or_else(unavailable)?;
@@ -1928,8 +2226,24 @@ impl Worker {
             return Err(unavailable());
         }
         let term_changed = q.scheduler_term() != fence.scheduler_term;
-        if term_changed || q.members() != &desired {
-            q.takeover(fence.scheduler_term, root.revision, desired)
+        if !term_changed && q.members() != &desired && root.revision < q.members_revision() {
+            // A join was completed after this root was read.
+            return Ok(());
+        }
+        if !term_changed && desired.is_superset(q.members()) {
+            // Nobody who runs a request has left, so all requests go on. What the new members
+            // do not have yet is sent to them.
+            if q.members() != &desired {
+                q.admit_members(root.revision, desired, Some(&BTreeMap::new()))
+                    .map_err(|e| e.protocol())?;
+            }
+        } else {
+            self.queue
+                .outgoing
+                .lock()
+                .unwrap()
+                .retain(|node, _| desired.contains(node));
+            q.takeover_in_place(fence.scheduler_term, root.revision, desired)
                 .map_err(|e| e.protocol())?;
             if term_changed {
                 // Never-acknowledged proposals of the fenced owner cannot be
@@ -1944,8 +2258,9 @@ impl Worker {
                         self.queue.forget_proposal(&key);
                     }
                 }
-                if let Some(records) = recovered {
+                if let Some((own, (records, copies))) = recovered {
                     merge_peer_records(q, records);
+                    q.note_copies(own, &copies);
                 }
             }
             self.queue.retries.lock().unwrap().clear();
@@ -1953,66 +2268,77 @@ impl Worker {
         Ok(())
     }
 
-    /// Every record held by the other ready members, page by page.
+    /// What the other ready members hold: the records that can change the local copy, and who has
+    /// the same copy of the others.
     async fn peer_records(
         &self,
         root: &Control,
         fence: CatalogFence,
-    ) -> Result<Vec<RequestRecord>> {
+    ) -> Result<(Vec<RequestRecord>, BTreeMap<RequestKey, PeerCopies>)> {
+        use futures_util::StreamExt;
         let own = self.signer.sender().node_id();
         let ready = members(root);
-        let mut records = Vec::new();
-        for node in root
+        let found = Mutex::new((Vec::new(), BTreeMap::<RequestKey, PeerCopies>::new()));
+        let found_by = &found;
+        let reads = root
             .nodes
             .iter()
             .filter(|n| ready.contains(&n.node_id) && Some(n.node_id) != own)
-        {
-            let mut after = None;
-            loop {
-                match self
-                    .queue_exchange(root, node, &Command::Snapshot { after })
-                    .await?
-                {
-                    Reply::Snapshot { snapshot, done } => {
-                        if snapshot.run_id != fence.run_id {
-                            return Err(unavailable());
+            .map(|node| async move {
+                let mut after = None;
+                loop {
+                    match self
+                        .queue_exchange(root, node, &Command::Snapshot { after })
+                        .await?
+                    {
+                        Reply::Snapshot { snapshot, done } => {
+                            if snapshot.run_id != fence.run_id {
+                                return Err(unavailable());
+                            }
+                            let last = snapshot.records.last().map(|r| r.sequence);
+                            // Keep only what can change the local copy, so the
+                            // owner never buffers a second full queue per peer.
+                            let lock = self.queue.queue.lock().unwrap();
+                            let q = lock.as_ref().ok_or_else(unavailable)?;
+                            let mut found = found_by.lock().unwrap();
+                            for record in snapshot.records {
+                                let key = record.identity();
+                                let local = q.record(key.clone());
+                                let copies = found.1.entry(key).or_default();
+                                copies.highest = copies.highest.max(record.version);
+                                if local.is_some_and(|local| same_copy(local, &record)) {
+                                    copies.same.push((node.node_id, record.version));
+                                } else {
+                                    copies.different = copies.different.max(Some(record.version));
+                                }
+                                if peer_record_advances(local, &record) {
+                                    found.0.push(record);
+                                }
+                            }
+                            drop(found);
+                            drop(lock);
+                            if done {
+                                return Ok(());
+                            }
+                            after = Some(last.ok_or_else(invalid)?);
                         }
-                        let last = snapshot.records.last().map(|r| r.sequence);
-                        // Keep only what can change the local copy, so the
-                        // owner never buffers a second full queue per peer.
-                        let lock = self.queue.queue.lock().unwrap();
-                        let q = lock.as_ref().ok_or_else(unavailable)?;
-                        records.extend(
-                            snapshot
-                                .records
-                                .into_iter()
-                                .filter(|r| peer_record_advances(q.record(r.identity()), r)),
-                        );
-                        drop(lock);
-                        if done {
-                            break;
-                        }
-                        after = Some(last.ok_or_else(invalid)?);
+                        Reply::Error { error } => return Err(error),
+                        _ => return Err(invalid()),
                     }
-                    Reply::Error { error } => return Err(error),
-                    _ => return Err(invalid()),
                 }
-            }
+            })
+            .collect::<Vec<_>>();
+        let mut peers = futures_util::stream::iter(reads).buffer_unordered(PEER_COPY_CONCURRENCY);
+        while let Some(read) = peers.next().await {
+            read?;
         }
-        Ok(records)
+        drop(peers);
+        Ok(found.into_inner().unwrap())
     }
     pub(super) async fn replicate_record(
         &self,
         _root: &Control,
-        record: RequestRecord,
-    ) -> Result<RequestRecord> {
-        self.replicate_record_class(_root, record, false).await
-    }
-    async fn replicate_record_class(
-        &self,
-        _root: &Control,
         mut record: RequestRecord,
-        bootstrap: bool,
     ) -> Result<RequestRecord> {
         #[cfg(test)]
         if record.state.terminal() {
@@ -2034,22 +2360,23 @@ impl Worker {
             return Err(unavailable());
         }
         let own = self.signer.sender().node_id().ok_or_else(invalid)?;
-        let required = {
-            self.queue
-                .queue
-                .lock()
-                .unwrap()
-                .as_ref()
-                .ok_or_else(unavailable)?
-                .members()
-                .clone()
+        // Members that joined or were taken over with a copy need no other one.
+        let (required, copied) = {
+            let lock = self.queue.queue.lock().unwrap();
+            let q = lock.as_ref().ok_or_else(unavailable)?;
+            let copied = q
+                .record(record.identity())
+                .filter(|current| current.version == record.version && current.accepted)
+                .map(|current| current.replicas.clone())
+                .unwrap_or_default();
+            (q.members().clone(), copied)
         };
         // Install on every other member concurrently: one round trip per
         // replication round instead of one per member (SCHED-7). An ACK is
         // recorded only after every install of the round succeeded.
         let peers = required
             .iter()
-            .filter(|id| **id != own)
+            .filter(|id| **id != own && !copied.contains(id))
             .map(|id| {
                 root.nodes
                     .iter()
@@ -2057,7 +2384,7 @@ impl Worker {
                     .ok_or_else(unavailable)
             })
             .collect::<Result<Vec<_>>>()?;
-        self.install_on(root, &peers, &record, bootstrap).await?;
+        self.install_on(root, &peers, &record).await?;
         for id in required {
             record = self
                 .queue
@@ -2078,13 +2405,18 @@ impl Worker {
                 .ok_or_else(unavailable)?
                 .release_terminal_reservation(&record.identity(), record.version);
         }
-        // Replicate acceptance evidence as well as complete payload bytes.
+        // Replicate acceptance evidence as well as complete payload bytes. A
+        // member that had this version before has the evidence as well.
         let replicas = root
             .nodes
             .iter()
-            .filter(|n| record.replicas.contains(&n.node_id) && n.node_id != own)
+            .filter(|n| {
+                record.replicas.contains(&n.node_id)
+                    && n.node_id != own
+                    && !copied.contains(&n.node_id)
+            })
             .collect::<Vec<_>>();
-        self.install_on(root, &replicas, &record, bootstrap).await?;
+        self.install_on(root, &replicas, &record).await?;
         if record.state.terminal() {
             self.queue
                 .retained_data
@@ -2102,18 +2434,19 @@ impl Worker {
         root: &Control,
         nodes: &[&Node],
         record: &RequestRecord,
-        bootstrap: bool,
     ) -> Result<()> {
         let command = Command::Install {
             record: record.clone(),
         };
-        let replies = futures_util::future::join_all(nodes.iter().map(|node| {
-            self.queue_exchange_class(
-                root,
-                node,
-                &command,
-                if bootstrap { Some("bootstrap") } else { None },
-            )
+        let command = &command;
+        let replies = futures_util::future::join_all(nodes.iter().map(|node| async move {
+            let _slot = self
+                .queue
+                .outgoing(node.node_id)
+                .acquire_owned()
+                .await
+                .map_err(|_| unavailable())?;
+            self.queue_exchange(root, node, command).await
         }))
         .await;
         for reply in replies {
@@ -2228,7 +2561,7 @@ impl Worker {
                 let token = self.queue.retain_seal(seal, stream_seal);
                 Ok(Reply::Joined { token })
             }
-            Command::FencedJoin { node_id, base } => {
+            Command::FencedJoin { node_ids, base } => {
                 if base != JoinBase::of(root) {
                     return Err(unavailable());
                 }
@@ -2244,84 +2577,42 @@ impl Worker {
                 if self.queue.fenced_join().is_some() {
                     return Err(unavailable());
                 }
+                let joiners = root
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        node_ids.contains(&n.node_id)
+                            && n.state == NodeState::Starting
+                            && n.registration == Registration::Registered
+                    })
+                    .collect::<Vec<_>>();
+                if joiners.is_empty() {
+                    return Err(unavailable());
+                }
+                // Most of the copy is made while the queue goes on. Then only what changed in
+                // the meantime has to be sent while it stands still.
+                let copying = self.join_copies(root, base, joiners).await?;
                 let stream_view = self.recover_streams_before_handoff(root).await?;
                 let stream_seal = self.queue.lock_stream_changes().await;
                 let seal = self.queue.lock_changes().await;
                 self.verify_stream_handoff(stream_view).await?;
                 self.refresh_queue(root).await?;
-                let node = root
-                    .nodes
-                    .iter()
-                    .find(|n| {
-                        n.node_id == node_id
-                            && n.state == NodeState::Starting
-                            && n.registration == Registration::Registered
-                    })
-                    .ok_or_else(unavailable)?;
-                let (mut metadata, _) = self
-                    .queue
-                    .queue
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .ok_or_else(unavailable)?
-                    .snapshot_page(None);
-                metadata.records.clear();
-                match self
-                    .queue_exchange_class(
-                        root,
-                        node,
-                        &Command::Bootstrap {
-                            snapshot: metadata,
-                            base,
-                        },
-                        Some("bootstrap"),
-                    )
-                    .await?
-                {
-                    Reply::Snapshot { .. } => {}
-                    Reply::Error { error } => return Err(error),
-                    _ => return Err(invalid()),
-                }
-                // A few installs in flight at once, below the joiner's four
-                // bootstrap transport permits: the sealed copy takes about a
-                // third of the sequential time (SCHED-6, OLAPS-3).
-                use futures_util::StreamExt;
-                let mut installs = futures_util::stream::iter(self.records_in_order()?)
-                    .map(|record| async move {
-                        self.queue_exchange_class(
-                            root,
-                            node,
-                            &Command::Install { record },
-                            Some("bootstrap"),
-                        )
-                        .await
-                    })
-                    .buffer_unordered(JOIN_COPY_CONCURRENCY);
-                while let Some(reply) = installs.next().await {
-                    match reply? {
-                        Reply::Record { .. } => {}
-                        Reply::Error { error } => return Err(error),
-                        _ => return Err(invalid()),
-                    }
-                }
-                drop(installs);
-                self.copy_stream_replicas(root, node, self.queue.fence()?.run_id, base)
-                    .await?;
+                let join = self.finish_join_copies(root, base, copying).await?;
                 // An ownership or membership change while copying already
                 // fenced this attempt. It cannot authorize a new-root CAS.
                 if JoinBase::of(&self.root().await?) != base {
                     return Err(unavailable());
                 }
+                let copied = join.joiners.clone();
                 self.queue.insert_seal(
                     seal,
                     stream_seal,
                     SealRelease::Successor {
                         base,
-                        joiner: node_id,
+                        join: Arc::new(join),
                     },
                 );
-                Ok(Reply::FencedJoined { base })
+                Ok(Reply::FencedJoined { base, copied })
             }
             Command::Unseal { token } => {
                 if sender.is_some() {
@@ -2338,7 +2629,6 @@ impl Worker {
                     return Err(invalid());
                 }
                 self.refresh_queue(root).await?;
-                self.refresh_join_records(root).await?;
                 self.queue
                     .seals
                     .lock()
@@ -2348,10 +2638,11 @@ impl Worker {
                 self.queue.changed.notify_waiters();
                 Ok(Reply::Joined { token })
             }
-            Command::Bootstrap { snapshot, base } => {
-                for record in &snapshot.records {
-                    validate_context_mode(root, record.context.as_ref(), 0)?;
-                }
+            Command::Bootstrap {
+                snapshot,
+                base,
+                held,
+            } => {
                 if !snapshot.records.is_empty() {
                     return Err(invalid());
                 }
@@ -2365,22 +2656,17 @@ impl Worker {
                 {
                     return Err(http::failure(crate::protocol::ErrorCode::Unauthorized));
                 }
-                let mut q = RequestQueue::new_olap(
+                let q = RequestQueue::new_olap(
                     snapshot.run_id,
                     snapshot.scheduler_term,
                     snapshot.membership_revision,
                     limits(self),
-                    snapshot.members.clone(),
+                    snapshot.members,
                 )
                 .map_err(|e| e.protocol())?;
-                q.install_snapshot(snapshot).map_err(|e| e.protocol())?;
-                let snapshot = q.snapshot();
                 let current = self.root().await?;
-                self.queue.install_join_queue(base, &current, q)?;
-                Ok(Reply::Snapshot {
-                    snapshot,
-                    done: true,
-                })
+                let sequences = self.queue.install_join_queue(base, &current, q, &held)?;
+                Ok(Reply::Held { sequences })
             }
             Command::Snapshot { after } => {
                 let q = self.queue.queue.lock().unwrap();
@@ -2425,16 +2711,20 @@ impl Worker {
                     if q.run_id() != record.run_id {
                         return Err(unavailable());
                     }
+                    let ready = members(root);
                     if q.scheduler_term() != record.scheduler_term
-                        || q.members() != &members(root)
                         || q.membership_revision() != record.membership_revision
                     {
-                        q.takeover(
+                        q.takeover_in_place(
                             record.scheduler_term,
                             record.membership_revision,
-                            members(root),
+                            ready,
                         )
                         .map_err(|e| e.protocol())?;
+                    } else if q.members() != &ready {
+                        // The scheduler only added members. It knows what they have.
+                        q.admit_members(root.revision, ready, None)
+                            .map_err(|e| e.protocol())?;
                     }
                 }
                 // Preflight count/bytes/immutable identity before reserving a
@@ -2452,10 +2742,10 @@ impl Worker {
                         let grant = self.queue_data_for_record(&record).await?;
                         self.owned_namespace(root, &grant).await?;
                         let operation = crate::protocol::parse_request(&record.body)?.operation;
-                        if reader_table(&operation).is_some()
-                            && request_reader_pin(&record, &grant.storage())
+                        if !reader_tables(&operation).is_empty()
+                            && request_reader_pins(&record, &grant.storage())
                                 .await?
-                                .is_none()
+                                .is_empty()
                         {
                             return Err(unavailable());
                         }
@@ -2811,37 +3101,169 @@ impl Worker {
             }
         }
     }
-    async fn refresh_join_records(&self, root: &Control) -> Result<()> {
-        for record in self.records_in_order()? {
-            self.replicate_record_class(root, record, true).await?;
+    /// Bring the copy that each joiner made when it started up to date. A joiner that does not
+    /// keep up is left out and joins later.
+    async fn join_copies<'a>(
+        &self,
+        root: &Control,
+        base: JoinBase,
+        joiners: Vec<&'a Node>,
+    ) -> Result<Vec<(&'a Node, BTreeMap<RequestKey, u64>)>> {
+        use futures_util::StreamExt;
+        let (mut metadata, records) = {
+            let lock = self.queue.queue.lock().unwrap();
+            let q = lock.as_ref().ok_or_else(unavailable)?;
+            if q.members() != &members(root) || q.scheduler_term() != root.scheduler.scheduler_term
+            {
+                return Err(unavailable());
+            }
+            // With them, every record needs room for more acknowledgments.
+            q.check_member_count(q.members().len() + joiners.len())
+                .map_err(|e| e.protocol())?;
+            (q.snapshot_page(None).0, sequence_order(q))
+        };
+        metadata.records.clear();
+        // Every member has these, so the joiner may count its copy of them.
+        let ready = records
+            .into_iter()
+            .filter_map(|key| {
+                let lock = self.queue.queue.lock().unwrap();
+                let q = lock.as_ref()?;
+                let record = q.record(key.clone())?;
+                let held = HeldRecord {
+                    sequence: record.sequence,
+                    digest: record.copy_digest().ok()?,
+                };
+                let version = record.version;
+                q.ready(key.clone()).then_some((held, key, version))
+            })
+            .collect::<Vec<_>>();
+        let reset = Command::Bootstrap {
+            snapshot: metadata,
+            base,
+            held: ready.iter().map(|(held, ..)| held.clone()).collect(),
+        };
+        let (reset, ready) = (&reset, &ready);
+        let copies = joiners
+            .into_iter()
+            .map(|node| async move {
+                let has = match self.join_step(root, node, reset).await? {
+                    Reply::Held { sequences } => sequences.into_iter().collect::<BTreeSet<_>>(),
+                    Reply::Error { error } => return Err(error),
+                    _ => return Err(invalid()),
+                };
+                let mut copied = ready
+                    .iter()
+                    .filter(|(held, ..)| has.contains(&held.sequence))
+                    .map(|(_, key, version)| (key.clone(), *version))
+                    .collect::<BTreeMap<_, _>>();
+                self.copy_changed_records(root, node, &mut copied).await?;
+                Ok((node, copied))
+            })
+            .collect::<Vec<_>>();
+        let copies = futures_util::stream::iter(copies)
+            .buffer_unordered(JOIN_COPY_WIDTH)
+            .collect::<Vec<Result<_>>>()
+            .await;
+        copied_joiners(copies)
+    }
+
+    /// With the queue sealed, send what changed since and the streams.
+    async fn finish_join_copies(
+        &self,
+        root: &Control,
+        base: JoinBase,
+        copying: Vec<(&Node, BTreeMap<RequestKey, u64>)>,
+    ) -> Result<JoinCopy> {
+        use futures_util::StreamExt;
+        let run = self.queue.fence()?.run_id;
+        let copies = copying
+            .into_iter()
+            .map(|(node, mut copied)| async move {
+                self.copy_changed_records(root, node, &mut copied).await?;
+                nabedra_rt::time::timeout(
+                    JOIN_STEP,
+                    self.copy_stream_replicas(root, node, run, base),
+                )
+                .await
+                .map_err(|_| unavailable())??;
+                Ok((node.node_id, copied))
+            })
+            .collect::<Vec<_>>();
+        let copies = futures_util::stream::iter(copies)
+            .buffer_unordered(JOIN_COPY_WIDTH)
+            .collect::<Vec<Result<_>>>()
+            .await;
+        let mut join = JoinCopy::default();
+        for (node, copied) in copied_joiners(copies)? {
+            if join.joiners.is_empty() {
+                join.records = copied;
+            } else {
+                join.records
+                    .retain(|key, version| copied.get(key) == Some(version));
+            }
+            join.joiners.insert(node);
+        }
+        Ok(join)
+    }
+
+    /// Send each record of which `copied` does not have the current version. A few installs are
+    /// in flight at once, below the joiner's four bootstrap transport permits (SCHED-6, OLAPS-3).
+    async fn copy_changed_records(
+        &self,
+        root: &Control,
+        node: &Node,
+        copied: &mut BTreeMap<RequestKey, u64>,
+    ) -> Result<()> {
+        use futures_util::StreamExt;
+        let changed = {
+            let lock = self.queue.queue.lock().unwrap();
+            let q = lock.as_ref().ok_or_else(unavailable)?;
+            sequence_order(q)
+                .into_iter()
+                .filter(|key| {
+                    q.record(key.clone()).is_some_and(|record| {
+                        record.accepted && copied.get(key) != Some(&record.version)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut installs = futures_util::stream::iter(changed)
+            .map(|key| async move {
+                // Read one at a time, so a copy never clones the whole queue.
+                let Some(record) = self.queue.record(key.clone()).ok() else {
+                    return Ok(None);
+                };
+                let version = record.version;
+                match self
+                    .join_step(root, node, &Command::Install { record })
+                    .await?
+                {
+                    Reply::Record { .. } => Ok(Some((key, version))),
+                    Reply::Error { error } => Err(error),
+                    _ => Err(invalid()),
+                }
+            })
+            .buffer_unordered(JOIN_COPY_CONCURRENCY);
+        while let Some(installed) = installs.next().await {
+            if let Some((key, version)) = installed? {
+                copied.insert(key, version);
+            }
         }
         Ok(())
     }
 
-    /// Current records in acceptance order, read one at a time so a copy
-    /// never clones the whole queue. Records removed meanwhile are skipped.
-    fn records_in_order(&self) -> Result<impl Iterator<Item = RequestRecord> + '_> {
-        let keys = sequence_order(
-            self.queue
-                .queue
-                .lock()
-                .unwrap()
-                .as_ref()
-                .ok_or_else(unavailable)?,
-        );
-        Ok(keys.into_iter().filter_map(move |key| {
-            self.queue
-                .queue
-                .lock()
-                .unwrap()
-                .as_ref()?
-                .record(key)
-                .cloned()
-        }))
+    async fn join_step(&self, root: &Control, node: &Node, command: &Command) -> Result<Reply> {
+        nabedra_rt::time::timeout(
+            JOIN_STEP,
+            self.queue_exchange_class(root, node, command, Some("bootstrap")),
+        )
+        .await
+        .map_err(|_| unavailable())?
     }
 
     async fn resolve_fenced_join(&self, root: &Control) -> Result<()> {
-        let Some((token, base, joiner)) = self.queue.fenced_join() else {
+        let Some((token, base, join)) = self.queue.fenced_join() else {
             return Ok(());
         };
         let successor = JoinBase::of(root);
@@ -2849,10 +3271,21 @@ impl Worker {
             return Ok(());
         }
         if self.owns_queue_scheduler(root) {
-            self.refresh_queue(root).await?;
-            if members(root).contains(&joiner) {
-                self.refresh_join_records(root).await?;
+            {
+                let ready = members(root);
+                let mut lock = self.queue.queue.lock().unwrap();
+                let q = lock.as_mut().ok_or_else(unavailable)?;
+                if q.scheduler_term() == root.scheduler.scheduler_term
+                    && ready.is_superset(q.members())
+                    && ready
+                        .difference(q.members())
+                        .all(|node| join.joiners.contains(node))
+                {
+                    q.admit_members(root.revision, ready, Some(&join.records))
+                        .map_err(|e| e.protocol())?;
+                }
             }
+            self.refresh_queue(root).await?;
         }
         self.queue.release_join(token, successor);
         Ok(())
@@ -2871,11 +3304,8 @@ impl Worker {
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
         mut cursor: crate::cluster::olap::MaintenanceCursor,
-        _recover_join: bool,
     ) {
         let mut scope = None;
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        let mut join_after = None;
         while !*stop.borrow() {
             tokio::select! {
                 _ = stop.changed() => break,
@@ -2889,10 +3319,6 @@ impl Worker {
             if !self.owns_queue_scheduler(&root) {
                 continue;
             }
-            #[cfg(any(test, feature = "olap-join-preview"))]
-            let join_complete = join_after.is_none();
-            #[cfg(not(any(test, feature = "olap-join-preview")))]
-            let join_complete = true;
             let context = {
                 let queue = self.queue.queue.lock().unwrap();
                 queue.as_ref().and_then(|q| {
@@ -2902,8 +3328,7 @@ impl Worker {
                             let identity = context.storage_key().ok()?;
                             if context.validate(now_ms() / 1000).is_err()
                                 || scope.as_ref().is_some_and(|last| {
-                                    &identity < last
-                                        || (&identity == last && cursor.complete() && join_complete)
+                                    &identity < last || (&identity == last && cursor.complete())
                                 })
                             {
                                 return None;
@@ -2917,18 +3342,10 @@ impl Worker {
             let Some((key, context)) = context else {
                 scope = None;
                 cursor.reset();
-                #[cfg(any(test, feature = "olap-join-preview"))]
-                {
-                    join_after = None;
-                }
                 continue;
             };
             if scope.as_ref() != Some(&key) {
                 cursor.reset();
-                #[cfg(any(test, feature = "olap-join-preview"))]
-                {
-                    join_after = None;
-                }
             }
             scope = Some(key);
             let page = async {
@@ -2941,28 +3358,14 @@ impl Worker {
                     .await
                     .map_err(|_| StorageError::Unavailable)?;
                 let store = grant.storage();
-                if !cursor.complete() {
-                    crate::cluster::olap::sweep_page(
-                        &store,
-                        Some(root.cluster_id),
-                        namespace.fence(),
-                        &mut cursor,
-                        false,
-                    )
-                    .await?;
-                }
-                #[cfg(any(test, feature = "olap-join-preview"))]
-                if _recover_join {
-                    join_after = super::stream::recover_join_intents(
-                        &self,
-                        &store,
-                        &root,
-                        namespace.fence(),
-                        join_after,
-                    )
-                    .await?;
-                }
-                Ok(())
+                crate::cluster::olap::sweep_page(
+                    &store,
+                    Some(root.cluster_id),
+                    namespace.fence(),
+                    &mut cursor,
+                    false,
+                )
+                .await
             };
             let swept = tokio::select! {
                 _ = stop.changed() => break,
@@ -2986,14 +3389,12 @@ impl Worker {
             let stop = stop.clone();
             nabedra_rt::task::spawn(async move {
                 tokio::join!(
-                    state.clone().scoped_maintenance(stop.clone(), tables, true),
-                    state.scoped_maintenance(stop, metadata, false),
+                    state.clone().scoped_maintenance(stop.clone(), tables),
+                    state.scoped_maintenance(stop, metadata),
                 );
             })
         });
         let stream_reaper = super::stream::start_pin_reaper(&self, stop.clone());
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        let join_reaper = super::stream::join_retry::start(&self, stop.clone());
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             if *stop.borrow() {
@@ -3093,6 +3494,12 @@ impl Worker {
                                 return Ok(());
                             }
                             error = reconcile_attempt_error(mutation, error);
+                            if !mutation
+                                && owner.queue.last_attempt(&id)
+                                && owner.member_is_silent(&fresh).await
+                            {
+                                owner.queue.grant_attempt(&id);
+                            }
                             let record = {
                                 let mut lock = owner.queue.queue.lock().unwrap();
                                 let q = lock.as_mut().ok_or_else(unavailable)?;
@@ -3127,8 +3534,6 @@ impl Worker {
         }
         while tasks.join_next().await.is_some() {}
         let _ = stream_reaper.await;
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        let _ = join_reaper.await;
         if let Some(sweeper) = sweeper {
             let _ = sweeper.await;
         }
@@ -3143,8 +3548,8 @@ impl Worker {
         let attempt = AttemptScope::of(&record);
         // A record every member already acknowledged at this version needs no
         // second copy before it starts: two install rounds fewer per request
-        // (SCHED-7). Takeovers, joins and expiry clear the ACKs, so those
-        // records are still re-replicated here.
+        // (SCHED-7). A record that a new member lacks, or that expired, is
+        // sent here to the members that need it.
         let ready = self
             .queue
             .queue
@@ -3281,6 +3686,7 @@ impl Worker {
         {
             return Err(unavailable());
         }
+        let mut grown_everywhere = false;
         if read && status == 200 {
             let growth = {
                 let mut queue = self.queue.queue.lock().unwrap();
@@ -3293,8 +3699,15 @@ impl Worker {
             match growth {
                 Ok(Some(reservation)) => {
                     version = reservation.version;
-                    match self.replicate_record(&root, reservation).await {
-                        Ok(_) => {}
+                    let mut grown = self.replicate_record(&root, reservation).await;
+                    // A member that joined meanwhile has to hold the larger place as well.
+                    while let Ok(record) = &grown
+                        && !self.queue.holds(&id, version)
+                    {
+                        grown = self.replicate_record(&root, record.clone()).await;
+                    }
+                    match grown {
+                        Ok(_) => grown_everywhere = true,
                         Err(error) if error.code == crate::protocol::ErrorCode::Overloaded => {
                             // Without all ACKs settlement can only use the
                             // original slot, so this read records a typed 429.
@@ -3311,7 +3724,8 @@ impl Worker {
             let q = queue.as_mut().ok_or_else(unavailable)?;
             if q.record(id.clone()).is_none_or(|current| {
                 AttemptScope::of(current) != attempt || (read && current.version != version)
-            }) {
+            }) || grown_everywhere && !q.ready(id.clone())
+            {
                 return Err(unavailable());
             }
             q.finish_for_replication(id.clone(), status, body, now_ms())
@@ -3590,7 +4004,7 @@ mod join_tests {
         // with no second reset and acknowledged work in the successor term.
         assert!(
             runtime
-                .install_join_queue(base, &authenticated, old_copy)
+                .install_join_queue(base, &authenticated, old_copy, &[])
                 .is_err()
         );
         assert!(runtime.record(record.identity()).unwrap().accepted);
@@ -3748,12 +4162,13 @@ mod join_tests {
         let (mut owner, _) = queues();
         let mut writes = Vec::new();
         for request in 1..=4 {
-            let rows = (0..1024)
-                .map(|key| serde_json::json!({"id": key, "payload": "x".repeat(1024)}))
-                .collect::<Vec<_>>();
+            let keys: Vec<_> = (0..1024).collect();
+            let texts = vec!["x".repeat(1024); 1024];
             let body = serde_json::to_vec(&serde_json::json!({
                 "request_id": id(request), "operation": "table.insert_many",
-                "payload": {"table_id": id(90), "rows": rows},
+                "payload": {
+                    "table_id": id(90), "columns": ["id", "payload"], "values": [keys, texts],
+                },
             }))
             .unwrap();
             assert!(body.len() > SNAPSHOT_PAGE_BYTES);
@@ -4217,12 +4632,10 @@ mod join_tests {
         let point = rows[0].clone();
         let rows = serde_json::to_value(rows).unwrap();
         let query = serde_json::json!({
-            "table_id": id(51),
-            "query": {"select": null, "filter": null, "group_by": null, "aggregates": null,
-                "order_by": null, "limit": 20},
+            "plan": {"version": 2, "from": {"table": id(51)}, "steps": [{"do": "limit", "rows": 20}]},
         });
         let get = serde_json::json!({"table_id": id(51), "key": 0});
-        let count = serde_json::json!("100000");
+        let count = serde_json::json!(100000);
         for refresh in 0..60 {
             let now = (refresh * 1_000) as u64;
             let mut results = Vec::new();
@@ -4497,7 +4910,7 @@ mod class_capacity_tests {
             stream_seal,
             SealRelease::Successor {
                 base,
-                joiner: Uuid::from_u128(3),
+                join: Arc::default(),
             },
         );
 

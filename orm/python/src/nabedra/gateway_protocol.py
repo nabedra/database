@@ -7,16 +7,22 @@ import uuid
 from types import MappingProxyType
 
 MAX_BODY = 8 * 1024 * 1024
-MUTATIONS = frozenset({'table.create', 'table.drop', 'table.insert', 'table.insert_many',
-                       'table.update', 'table.upsert', 'table.delete'})
+MUTATIONS = frozenset({'table.create', 'table.drop', 'table.add_column', 'table.drop_column', 'table.insert',
+                       'table.insert_many', 'table.update', 'table.upsert', 'table.delete', 'table.load', 'query.save'})
 FIELDS = {
-    'table.create': {'name', 'schema', 'key', 'format'}, 'table.describe': {'name'},
+    'table.create': {'name', 'columns', 'key', 'format'}, 'table.describe': {'name'},
     'table.describe_id': {'table_id'}, 'table.list': set(), 'table.drop': {'table_id'},
-    'table.insert': {'table_id', 'row'}, 'table.insert_many': {'table_id', 'rows'},
+    'table.add_column': {'table_id', 'column'}, 'table.drop_column': {'table_id', 'column'},
+    'table.insert': {'table_id', 'row'}, 'table.insert_many': {'table_id', 'columns', 'values'},
     'table.get': {'table_id', 'key'}, 'table.update': {'table_id', 'key', 'values'},
     'table.upsert': {'table_id', 'row'}, 'table.delete': {'table_id', 'key'},
-    'query.collect': {'table_id', 'query'}, 'query.count': {'table_id', 'query'},
-    'query.explain': {'table_id', 'query'},
+    'table.load': {'table_id', 'files', 'format', 'bad_rows'}, 'files.describe': {'files', 'format'},
+    'query.collect': {'plan'}, 'query.count': {'plan'}, 'query.explain': {'plan'},
+    'query.save': {'plan', 'name', 'mode', 'job'},
+}
+STEPS = {
+    'where': {'all'}, 'select': {'columns'}, 'join': {'with', 'on', 'how'}, 'sort': {'by'}, 'limit': {'rows', 'skip', 'per'},
+    'distinct': set(), 'union': {'with'}, 'explode': {'column'},
 }
 
 def require(ok):
@@ -40,29 +46,60 @@ def scalar(value):
     if type(value) is float:
         require(math.isfinite(value))
 
+def text(value):
+    require(type(value) is str and 0 < len(value) <= 65536)
+
+def cell(value):
+    """A value of a table. Lists and records hold others, and loads() has limited how deep."""
+    if type(value) is list:
+        for item in value:
+            cell(item)
+    elif type(value) is dict:
+        row(value)
+    elif value is not None:
+        scalar(value)
+
 def row(value):
     require(type(value) is dict and len(value) <= 128)
     for key, item in value.items():
         identifier(key)
-        scalar(item)
+        cell(item)
 
-def predicate(value, depth=1):
-    require(depth <= 32 and type(value) is dict)
-    op = value.get('op')
-    if op in ('and', 'or'):
-        fields(value, {'op', 'args'})
-        require(type(value['args']) is list and len(value['args']) >= 1)
-        for arg in value['args']:
-            predicate(arg, depth + 1)
-    elif op == 'not':
-        fields(value, {'op', 'arg'})
-        predicate(value['arg'], depth + 1)
+def names(value):
+    require(type(value) is list and 0 < len(value) <= 128)
+    for name in value:
+        identifier(name)
+    require(len(set(value)) == len(value))
+
+def typed(value):
+    require(type(value) is list and len(value) == 2)
+    identifier(value[0])
+    text(value[1])
+
+def files(value, bad_rows):
+    text(value['files'])
+    require(value['format'] in ('parquet', 'csv', 'json') and value.get('bad_rows', 'stop') in bad_rows)
+
+def source(value):
+    """Where a plan reads and its steps. The server checks the expressions."""
+    require(type(value) is dict and value.keys() >= {'from', 'steps'})
+    start = value['from']
+    require(type(start) is dict)
+    if 'table' in start:
+        fields(start, {'table'})
+        identity(start['table'])
     else:
-        fields(value, {'op', 'column', 'value'})
-        require(op in ('eq', 'ne', 'gt', 'ge', 'lt', 'le'))
-        identifier(value['column'])
-        scalar(value['value'])
-        require(type(value['value']) is not bool or op in ('eq', 'ne'))
+        fields(start, {'files', 'format', 'columns', 'bad_rows'})
+        files(start, ('stop', 'skip', 'keep'))
+        require(type(start['columns']) is dict)
+    require(type(value['steps']) is list and len(value['steps']) <= 1024)
+    for step in value['steps']:
+        require(type(step) is dict and type(step.get('do')) is str and step['do'] in STEPS)
+        require(step.keys() - {'do'} <= STEPS[step['do']])
+        if step['do'] in ('join', 'union'):
+            require('with' in step)
+            fields(step['with'], {'from', 'steps'})
+            source(step['with'])
 
 def payload(name, p):
     if name == 'table.list_page':
@@ -73,60 +110,53 @@ def payload(name, p):
             identity(cursor)
         return
     require(type(name) is str and name in FIELDS)
+    if name == 'query.collect' and type(p) is dict:
+        if 'next' in p:
+            fields(p, {'next'})
+            text(p['next'])
+            return
+        require(p.get('format', 'arrow') == 'arrow')
+        p = {key: each for key, each in p.items() if key != 'format'}
     fields(p, FIELDS[name])
     if 'table_id' in p:
         identity(p['table_id'])
     if 'name' in p:
         identifier(p['name'])
+    if 'plan' in p:
+        fields(p['plan'], {'version', 'from', 'steps'})
+        require(type(p['plan']['version']) is int and p['plan']['version'] == 2)
+        source(p['plan'])
     if name == 'table.create':
-        s = p['schema']
-        require(type(s) is dict and 0 < len(s) <= 128)
-        for key, typ in s.items():
-            identifier(key)
-            require(type(typ) is str and typ in ('utf8', 'int64', 'float64', 'bool'))
-        identifier(p['key'])
-        require(s.get(p['key']) in ('utf8', 'int64') and p['format'] == 'parquet')
+        require(type(p['columns']) is list and 0 < len(p['columns']) <= 128)
+        for column in p['columns']:
+            typed(column)
+        names([column[0] for column in p['columns']])
+        require(p['key'] in [column[0] for column in p['columns']] and p['format'] == 'parquet')
+    elif name == 'table.insert_many':
+        names(p['columns'])
+        values = p['values']
+        require(type(values) is list and len(values) == len(p['columns']) and all(type(each) is list for each in values))
+        require(0 < len(values[0]) <= 10000 and all(len(each) == len(values[0]) for each in values))
+        for each in values:
+            for item in each:
+                cell(item)
+    elif name == 'table.add_column':
+        typed(p['column'])
+    elif name == 'table.drop_column':
+        identifier(p['column'])
+    elif name == 'query.save':
+        require(p['mode'] in ('create', 'append', 'replace', 'merge'))
+        if p['job'] is not None:
+            text(p['job'])
+    elif 'files' in p:
+        files(p, ('stop', 'skip'))
     elif 'key' in p:
         require(type(p['key']) in (str, int))
         scalar(p['key'])
-    for key in ('row', 'values'):
-        if key in p:
-            row(p[key])
-    if 'rows' in p:
-        require(type(p['rows']) is list and 0 < len(p['rows']) <= 10000)
-        for item in p['rows']:
-            row(item)
-    if 'query' in p:
-        q = p['query']
-        fields(q, {'select', 'filter', 'group_by', 'aggregates', 'order_by', 'limit'})
-        if q['select'] is not None:
-            cols = q['select']
-            require(type(cols) is list and 0 < len(cols) <= 128)
-            for col in cols:
-                identifier(col)
-            require(len(set(cols)) == len(cols))
-        if q['filter'] is not None:
-            predicate(q['filter'])
-        if q['group_by'] is not None:
-            keys = q['group_by']
-            require(type(keys) is list and 0 < len(keys) <= 16)
-            for key in keys:
-                identifier(key)
-            require(len(set(keys)) == len(keys))
-        if q['aggregates'] is not None:
-            aggregates = q['aggregates']
-            require(type(aggregates) is list and 0 < len(aggregates) <= 64)
-            for item in aggregates:
-                fields(item, {'name', 'fn', 'column'})
-                identifier(item['name'])
-                require(item['fn'] in ('count', 'sum', 'avg', 'min', 'max'))
-                if item['fn'] != 'count' or item['column'] is not None:
-                    identifier(item['column'])
-        if q['order_by'] is not None:
-            fields(q['order_by'], {'column', 'desc'})
-            identifier(q['order_by']['column'])
-            require(type(q['order_by']['desc']) is bool)
-        require(q['limit'] is None or type(q['limit']) is int and q['limit'] >= 0)
+        if 'values' in p:
+            row(p['values'])
+    if 'row' in p:
+        row(p['row'])
 
 def loads(raw):
     require(type(raw) is bytes and len(raw) <= MAX_BODY)
