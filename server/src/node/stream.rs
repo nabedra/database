@@ -40,7 +40,6 @@ use crate::{
     worker_pool::WorkerPool,
 };
 use bytes::Bytes;
-use nabedra_protocol::ExactCount;
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
@@ -1503,7 +1502,6 @@ async fn answer<D: Driver>(
         Operation::CollectPlan(payload) => (payload.plan, Some(payload.format)),
         Operation::CountPlan(payload) => {
             let count = ask(driver, context, payload.plan, pins).await?.count().await?;
-            let count = ExecuteResult::Count(ExactCount::from(count));
             return Ok(encode_success(id, &count, false));
         }
         Operation::ExplainPlan(payload) => {

@@ -323,15 +323,26 @@ fn typed_step(step: &Step, input: &[Column], tables: &impl Schemas) -> Result<Ty
                 ));
             }
             for (column, other) in columns.iter_mut().zip(other) {
-                if !same_shape(&column.ty, &other.ty) {
+                let side = |of: &Column| Expr {
+                    kind: Kind::Column(0),
+                    ty: of.ty.clone(),
+                    nullable: of.nullable,
+                };
+                let numbers = column.ty.is_number() && other.ty.is_number();
+                let ty = if numbers {
+                    common(&side(column), &side(other))
+                } else {
+                    same_shape(&column.ty, &other.ty).then(|| either_empty(&column.ty, &other.ty))
+                };
+                let Some(ty) = ty else {
                     return wrong(format!(
                         "column \"{}\" is {} here and {} on the other side. Convert one of them",
                         column.name, column.ty, other.ty
                     ));
-                }
+                };
                 *column = Column {
                     name: std::mem::take(&mut column.name),
-                    ty: either_empty(&column.ty, &other.ty),
+                    ty,
                     nullable: column.nullable || other.nullable,
                 };
             }
