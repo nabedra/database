@@ -1417,8 +1417,7 @@ async fn catalog_header(
         }
         _ => return Err(route_unavailable()),
     };
-    if table.descriptor.id != table_id
-    {
+    if table.descriptor.id != table_id {
         return Err(route_unavailable());
     }
     Ok(Some(CatalogHeader {
